@@ -1,13 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import {
-  lstat,
-  mkdir,
-  open,
-  readFile,
-  realpath,
-  rename,
-  unlink,
-} from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -21,6 +14,9 @@ import { z } from "zod";
 import {
   assertLoopbackEndpoint,
   createVoiceCompanionLogger,
+  fetchLoopbackWithLimit,
+  hasAsciiControlChars,
+  parseSafeJson,
   VoiceCompanionError,
 } from "./loopback.js";
 
@@ -46,6 +42,11 @@ const SAFE_PROFILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const PROFILES_INDEX_FILE = "profiles.json";
 const CLIPS_DIR_NAME = "clips";
 const FRAME_DURATION_SEC = 0.02;
+const MAX_WAV_CHUNKS = 256;
+const MAX_FLOAT32_PCM_ABS = 4;
+const MAX_PROFILES_INDEX_BYTES = 2 * 1024 * 1024;
+const MAX_VOICE_PROFILES = 128;
+const MAX_CLONE_JSON_RESPONSE_BYTES = 256 * 1024;
 
 export type VoiceQualityWarning =
   | "low_sample_rate"
@@ -131,6 +132,21 @@ export interface LocalVoiceCloneTtsAdapter {
   deleteReference?(profileId: string, signal?: AbortSignal): Promise<void>;
 }
 
+export const DEFAULT_LOCAL_TTS_ENDPOINT_URL =
+  "http://127.0.0.1:18772/v1/audio/speech";
+export const DEFAULT_LOCAL_TTS_MODEL = "kokoro-v1.1-zh";
+const DEFAULT_LOCAL_TTS_SAMPLE_RATE_HZ = 24_000;
+
+export interface HttpLoopbackTtsAdapterOptions {
+  readonly endpointUrl?: string;
+  readonly modelId?: string;
+  readonly defaultVoice?: string;
+  readonly defaultSampleRateHz?: number;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly logger?: JsonLogger;
+}
+
 export interface HttpLoopbackVoiceCloneAdapterOptions {
   readonly endpointUrl: string;
   readonly modelId?: string;
@@ -161,11 +177,11 @@ const qualityMetricsSchema = z.object({
   sampleRateHz: z.number().int().positive(),
   channels: z.number().int().positive(),
   bitsPerSample: z.number().int().positive(),
-  durationSec: z.number().positive(),
-  rmsDbfs: z.number(),
-  peakDbfs: z.number(),
-  snrDb: z.number(),
-  clippingRatio: z.number().min(0).max(1),
+  durationSec: z.number().finite().positive(),
+  rmsDbfs: z.number().finite(),
+  peakDbfs: z.number().finite(),
+  snrDb: z.number().finite(),
+  clippingRatio: z.number().finite().min(0).max(1),
   qualityScore: z.number().int().min(0).max(100),
   warnings: z.array(
     z.enum([
@@ -180,21 +196,21 @@ const qualityMetricsSchema = z.object({
 });
 
 const storedProfileSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
+  id: z.string().min(1).max(64),
+  name: z.string().min(1).max(80),
   role: voiceProfileRoleSchema,
-  referenceAudioPath: z.string().min(1),
+  referenceAudioPath: z.string().min(1).max(4_096),
   sampleRateHz: z.number().int().positive(),
-  durationSec: z.number().positive(),
+  durationSec: z.number().finite().positive(),
   qualityScore: z.number().int().min(0).max(100),
-  createdAt: z.string().min(1),
+  createdAt: z.string().min(1).max(64),
   qualityMetrics: qualityMetricsSchema.optional(),
-  providerVoiceId: z.string().optional(),
+  providerVoiceId: z.string().max(256).optional(),
 });
 
 const storedIndexSchema = z.object({
   version: z.literal(1),
-  profiles: z.array(storedProfileSchema),
+  profiles: z.array(storedProfileSchema).max(MAX_VOICE_PROFILES),
   assignments: z.object({
     another_me: z.string().nullable(),
     podcast_host: z.string().nullable(),
@@ -209,29 +225,99 @@ export function assertSafeProfileId(profileId: string): string {
     !SAFE_PROFILE_ID_PATTERN.test(trimmed) ||
     isWindowsReservedName(trimmed)
   ) {
+    const safeDisplay =
+      profileId.length > 64 ? `${profileId.slice(0, 61)}...` : profileId;
     throw new VoiceCompanionError({
       code: "path_traversal_rejected",
-      message: `Voice profile id "${profileId}" contains disallowed characters or reserved segments.`,
-      details: { profile_id: profileId },
+      message: `Voice profile id "${safeDisplay}" contains disallowed characters or reserved segments.`,
+      details: { profile_id: safeDisplay },
     });
   }
   return trimmed;
 }
 
+function assertSafePathComponent(component: string): void {
+  if (
+    component.length === 0 ||
+    component === "." ||
+    component === ".." ||
+    component.includes("\0") ||
+    component.includes("\\") ||
+    component.includes("/") ||
+    component.includes(":") ||
+    hasAsciiControlChars(component) ||
+    /[.\s]$/u.test(component) ||
+    isWindowsReservedName(component)
+  ) {
+    throw new VoiceCompanionError({
+      code: "path_traversal_rejected",
+      message: "Path segment is not permitted inside voice storage.",
+    });
+  }
+}
+
+function assertSafeReferenceAudioPath(referenceAudioPath: string): void {
+  if (
+    referenceAudioPath.length === 0 ||
+    referenceAudioPath.length > 4_096 ||
+    referenceAudioPath.includes("\0") ||
+    hasAsciiControlChars(referenceAudioPath) ||
+    referenceAudioPath.startsWith("\\\\") ||
+    referenceAudioPath.startsWith("//")
+  ) {
+    throw new VoiceCompanionError({
+      code: "path_traversal_rejected",
+      message: "Reference audio path contains disallowed characters.",
+    });
+  }
+  const components = referenceAudioPath.split(/[\\/]+/u).filter(Boolean);
+  for (const component of components) {
+    if (component === ".." || isWindowsReservedName(component)) {
+      throw new VoiceCompanionError({
+        code: "path_traversal_rejected",
+        message: "Reference audio path contains disallowed segments.",
+      });
+    }
+  }
+}
+
 /**
  * Resolves a path strictly inside `rootDir`, rejecting relative traversal (`..`),
- * null bytes, and symlink escapes.
+ * null bytes, Windows UNC/device/reserved segments, and symlink escapes.
  */
 export async function resolveConfinedPath(
   rootDir: string,
   ...segments: readonly string[]
 ): Promise<string> {
+  if (
+    !rootDir ||
+    rootDir.includes("\0") ||
+    hasAsciiControlChars(rootDir) ||
+    segments.length === 0
+  ) {
+    throw new VoiceCompanionError({
+      code: "path_traversal_rejected",
+      message: "Path segment is not permitted inside voice storage.",
+    });
+  }
+
   for (const segment of segments) {
-    if (segment.includes("\0") || isWindowsReservedName(segment)) {
+    if (
+      segment.length === 0 ||
+      segment.includes("\0") ||
+      segment.includes("\\") ||
+      segment.includes(":") ||
+      hasAsciiControlChars(segment) ||
+      segment.startsWith("/") ||
+      isWindowsReservedName(segment)
+    ) {
       throw new VoiceCompanionError({
         code: "path_traversal_rejected",
         message: "Path segment is not permitted inside voice storage.",
       });
+    }
+    for (const part of segment.split("/")) {
+      assertSafePathComponent(part);
     }
   }
 
@@ -261,7 +347,9 @@ export async function resolveConfinedPath(
   // Walk existing path prefixes to ensure no intermediate symlink escapes root.
   const parts = relative.split(path.sep);
   let cursor = canonicalRoot;
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    assertSafePathComponent(part);
     cursor = path.join(cursor, part);
     try {
       const stat = await lstat(cursor);
@@ -269,6 +357,12 @@ export async function resolveConfinedPath(
         throw new VoiceCompanionError({
           code: "path_traversal_rejected",
           message: "Symbolic links are not permitted inside voice storage.",
+        });
+      }
+      if (i < parts.length - 1 && !stat.isDirectory()) {
+        throw new VoiceCompanionError({
+          code: "path_traversal_rejected",
+          message: "Intermediate path component is not a directory.",
         });
       }
     } catch (error) {
@@ -282,32 +376,142 @@ export async function resolveConfinedPath(
   return path.resolve(canonicalRoot, relative);
 }
 
+/**
+ * Reads a confined regular file atomically using `O_NOFOLLOW` (where supported),
+ * rejecting symlinks, special files (FIFOs/devices), and payloads exceeding `maxBytes`.
+ */
+async function readConfinedFile(
+  rootDir: string,
+  segments: readonly string[],
+  maxBytes: number,
+): Promise<Buffer> {
+  const targetPath = await resolveConfinedPath(rootDir, ...segments);
+  const flags = (fsConstants.O_RDONLY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(targetPath, flags);
+  } catch (error) {
+    if (isNodeError(error, "ELOOP")) {
+      throw new VoiceCompanionError({
+        code: "path_traversal_rejected",
+        message: "Symbolic links are not permitted inside voice storage.",
+        cause: error,
+      });
+    }
+    throw error;
+  }
+
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new VoiceCompanionError({
+        code: "path_traversal_rejected",
+        message: "Voice storage path must reference a regular file.",
+      });
+    }
+    if (st.size > maxBytes) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        statusCode: 413,
+        message: `Stored voice file exceeds the ${maxBytes} byte size limit.`,
+      });
+    }
+
+    // Re-verify parent directory confinement after opening to mitigate parent-swap races.
+    const canonicalRoot = await realpath(path.resolve(rootDir));
+    const canonicalParent = await realpath(path.dirname(targetPath));
+    const parentRel = path.relative(canonicalRoot, canonicalParent);
+    if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
+      throw new VoiceCompanionError({
+        code: "path_traversal_rejected",
+        message: "Resolved file escapes the voice companion storage directory.",
+      });
+    }
+
+    const chunks: Buffer[] = [];
+    const chunkSize = Math.min(64 * 1024, Math.max(4_096, maxBytes));
+    let totalBytes = 0;
+    while (true) {
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const { bytesRead } = await handle.read(buf, 0, chunkSize, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new VoiceCompanionError({
+          code: "invalid_input",
+          statusCode: 413,
+          message: `Stored voice file exceeds the ${maxBytes} byte size limit.`,
+        });
+      }
+      chunks.push(bytesRead === chunkSize ? buf : buf.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, totalBytes);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 /** Writes `content` atomically to `targetPath` via temp file + fsync + rename. */
 export async function atomicWriteFile(
   targetPath: string,
   content: Buffer | string,
 ): Promise<void> {
+  if (
+    !targetPath ||
+    targetPath.includes("\0") ||
+    hasAsciiControlChars(targetPath)
+  ) {
+    throw new VoiceCompanionError({
+      code: "path_traversal_rejected",
+      message: "Invalid target file path for atomic write.",
+    });
+  }
   const dir = path.dirname(targetPath);
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  const dirStat = await lstat(dir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new VoiceCompanionError({
+      code: "path_traversal_rejected",
+      message: "Target directory cannot be a symbolic link.",
+    });
+  }
+  try {
+    const existingStat = await lstat(targetPath);
+    if (existingStat.isSymbolicLink() || existingStat.isDirectory()) {
+      throw new VoiceCompanionError({
+        code: "path_traversal_rejected",
+        message: "Target path cannot overwrite a symbolic link or directory.",
+      });
+    }
+  } catch (error) {
+    if (!isNodeError(error, "ENOENT")) {
+      throw error;
+    }
+  }
+
   const tempPath = path.join(
     dir,
     `.${path.basename(targetPath)}.${randomBytes(8).toString("hex")}.tmp`,
   );
-  const handle = await open(tempPath, "wx", 0o600);
+  const openFlags =
+    (fsConstants.O_CREAT ?? 0) |
+    (fsConstants.O_EXCL ?? 0) |
+    (fsConstants.O_WRONLY ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await open(tempPath, openFlags, 0o600);
+  let closed = false;
   try {
     const payload =
       typeof content === "string" ? Buffer.from(content, "utf8") : content;
     await handle.writeFile(payload);
     await handle.sync();
-  } catch (error) {
-    await handle.close().catch(() => {});
-    await unlink(tempPath).catch(() => {});
-    throw error;
-  }
-  await handle.close();
-  try {
+    await handle.close();
+    closed = true;
     await rename(tempPath, targetPath);
   } catch (error) {
+    if (!closed) {
+      await handle.close().catch(() => {});
+    }
     await unlink(tempPath).catch(() => {});
     throw error;
   }
@@ -349,12 +553,24 @@ export function parseWavPcm(wavBuffer: Buffer): ParsedWavPcm {
   let dataLength: number | undefined;
 
   let offset = 12;
+  let chunkCount = 0;
   while (offset + 8 <= wavBuffer.length) {
+    chunkCount += 1;
+    if (chunkCount > MAX_WAV_CHUNKS) {
+      throw new VoiceCompanionError({
+        code: "reference_audio_invalid_wav",
+        message: "WAV file contains too many chunks.",
+      });
+    }
     const chunkId = wavBuffer.toString("ascii", offset, offset + 4);
     const chunkSize = wavBuffer.readUInt32LE(offset + 4);
     const payloadStart = offset + 8;
     const payloadEnd = payloadStart + chunkSize;
-    if (payloadEnd > wavBuffer.length) {
+    if (
+      !Number.isSafeInteger(payloadEnd) ||
+      payloadEnd < payloadStart ||
+      payloadEnd > wavBuffer.length
+    ) {
       throw new VoiceCompanionError({
         code: "reference_audio_invalid_wav",
         message: `Truncated WAV chunk "${chunkId}".`,
@@ -379,7 +595,14 @@ export function parseWavPcm(wavBuffer: Buffer): ParsedWavPcm {
     }
 
     // RIFF chunks are word-aligned (padded to an even byte boundary).
-    offset = payloadEnd + (chunkSize % 2);
+    const nextOffset = payloadEnd + (chunkSize % 2);
+    if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset) {
+      throw new VoiceCompanionError({
+        code: "reference_audio_invalid_wav",
+        message: "Malformed WAV chunk offset.",
+      });
+    }
+    offset = nextOffset;
   }
 
   if (
@@ -434,6 +657,12 @@ export function parseWavPcm(wavBuffer: Buffer): ParsedWavPcm {
   }
 
   const totalFrames = dataLength / frameSizeBytes;
+  if (!Number.isSafeInteger(totalFrames) || totalFrames <= 0) {
+    throw new VoiceCompanionError({
+      code: "reference_audio_invalid_wav",
+      message: "WAV data chunk contains an invalid frame count.",
+    });
+  }
   const monoSamples = new Float32Array(totalFrames);
 
   for (let frame = 0; frame < totalFrames; frame += 1) {
@@ -453,10 +682,14 @@ export function parseWavPcm(wavBuffer: Buffer): ParsedWavPcm {
         normalized = signed / 8_388_608;
       } else {
         normalized = wavBuffer.readFloatLE(sampleOffset);
-        if (!Number.isFinite(normalized)) {
+        if (
+          !Number.isFinite(normalized) ||
+          Math.abs(normalized) > MAX_FLOAT32_PCM_ABS
+        ) {
           throw new VoiceCompanionError({
             code: "reference_audio_invalid_wav",
-            message: "WAV float PCM contains non-finite sample values.",
+            message:
+              "WAV float PCM contains non-finite or out-of-range sample values.",
           });
         }
       }
@@ -540,6 +773,18 @@ export function analyzeReferenceVoiceClip(
   const peakDbfs = toDbfs(peak);
   const clippingRatio = clippedSamples / monoSamples.length;
 
+  if (
+    !Number.isFinite(overallRms) ||
+    !Number.isFinite(rmsDbfs) ||
+    !Number.isFinite(peakDbfs) ||
+    !Number.isFinite(clippingRatio)
+  ) {
+    throw new VoiceCompanionError({
+      code: "reference_audio_invalid_wav",
+      message: "Reference voice clip produced non-finite signal metrics.",
+    });
+  }
+
   if (rmsDbfs < MIN_RMS_DBFS) {
     throw new VoiceCompanionError({
       code: "reference_audio_too_quiet",
@@ -601,7 +846,7 @@ export function analyzeReferenceVoiceClip(
     }
   }
 
-  if (snrDb < MIN_SNR_DB) {
+  if (!Number.isFinite(snrDb) || snrDb < MIN_SNR_DB) {
     throw new VoiceCompanionError({
       code: "reference_audio_low_snr",
       message: `Reference voice clip has too much background noise (estimated SNR ${snrDb} dB).`,
@@ -660,7 +905,26 @@ export function encodeMonoWav16(
   samples: Float32Array,
   sampleRateHz: number,
 ): Buffer {
+  if (
+    !Number.isSafeInteger(sampleRateHz) ||
+    sampleRateHz < MIN_SAMPLE_RATE_HZ ||
+    sampleRateHz > MAX_SAMPLE_RATE_HZ
+  ) {
+    throw new VoiceCompanionError({
+      code: "invalid_input",
+      message: `Sample rate ${sampleRateHz} Hz is outside the supported range (${MIN_SAMPLE_RATE_HZ}-${MAX_SAMPLE_RATE_HZ} Hz).`,
+    });
+  }
   const dataByteLength = samples.length * 2;
+  if (
+    !Number.isSafeInteger(dataByteLength) ||
+    36 + dataByteLength > 0xffff_ffff
+  ) {
+    throw new VoiceCompanionError({
+      code: "invalid_input",
+      message: "WAV audio buffer exceeds maximum RIFF size.",
+    });
+  }
   const buffer = Buffer.allocUnsafe(44 + dataByteLength);
   buffer.write("RIFF", 0, 4, "ascii");
   buffer.writeUInt32LE(36 + dataByteLength, 4);
@@ -690,17 +954,16 @@ export function encodeMonoWav16(
  */
 export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter {
   readonly endpointUrl: string;
-  readonly #baseUrl: URL;
   readonly #modelId: string;
   readonly #fetchImpl: typeof fetch;
   readonly #timeoutMs: number;
   readonly #logger: JsonLogger;
 
   constructor(options: HttpLoopbackVoiceCloneAdapterOptions) {
-    this.#baseUrl = assertLoopbackEndpoint(options.endpointUrl, {
+    const baseUrl = assertLoopbackEndpoint(options.endpointUrl, {
       label: "local TTS endpoint",
     });
-    this.endpointUrl = this.#baseUrl.toString().replace(/\/$/u, "");
+    this.endpointUrl = baseUrl.toString().replace(/\/$/u, "");
     this.#modelId = options.modelId ?? "local-voice-clone";
     this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#timeoutMs = options.timeoutMs ?? 45_000;
@@ -715,11 +978,14 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
     readonly referenceTranscript?: string;
     readonly signal?: AbortSignal;
   }): Promise<{ readonly providerVoiceId: string }> {
-    assertLoopbackEndpoint(this.endpointUrl, { label: "local TTS endpoint" });
+    assertSafeProfileId(input.profileId);
+    assertSafeReferenceAudioPath(input.referenceAudioPath);
     const url = `${this.endpointUrl}/v1/voices/clone`;
-    const response = await this.#fetchWithTimeout(
+    const { response, body } = await fetchLoopbackWithLimit({
       url,
-      {
+      label: "local TTS endpoint",
+      errorCode: "local_tts_failed",
+      init: {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -729,8 +995,11 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
           reference_transcript: input.referenceTranscript,
         }),
       },
-      input.signal,
-    );
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#timeoutMs,
+      maxResponseBytes: MAX_CLONE_JSON_RESPONSE_BYTES,
+      callerSignal: input.signal,
+    });
     if (!response.ok) {
       throw new VoiceCompanionError({
         code: "local_tts_failed",
@@ -738,7 +1007,10 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
         details: { status: response.status },
       });
     }
-    const payload: unknown = await response.json();
+    const payload = parseSafeJson(body.toString("utf8"), {
+      code: "local_tts_failed",
+      message: "Local TTS voice registration returned invalid JSON.",
+    });
     const parsed = z.object({ voice_id: z.string().min(1) }).safeParse(payload);
     if (!parsed.success) {
       return { providerVoiceId: input.profileId };
@@ -749,16 +1021,20 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
   async synthesize(
     input: LocalTtsSynthesizeInput,
   ): Promise<LocalTtsSynthesizeResult> {
-    assertLoopbackEndpoint(this.endpointUrl, { label: "local TTS endpoint" });
+    if (input.referenceAudioPath !== undefined) {
+      assertSafeReferenceAudioPath(input.referenceAudioPath);
+    }
     const url = `${this.endpointUrl}/v1/audio/speech`;
     this.#logger.log("info", "voice_companion.tts_synthesize_start", {
       has_reference: Boolean(input.referenceAudioPath),
       char_count: input.text.length,
       speed: input.speed ?? 1,
     });
-    const response = await this.#fetchWithTimeout(
+    const { response, body: wavAudio } = await fetchLoopbackWithLimit({
       url,
-      {
+      label: "local TTS endpoint",
+      errorCode: "local_tts_failed",
+      init: {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -771,8 +1047,11 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
           response_format: "wav",
         }),
       },
-      input.signal,
-    );
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#timeoutMs,
+      maxResponseBytes: MAX_REFERENCE_AUDIO_BYTES,
+      callerSignal: input.signal,
+    });
     if (!response.ok) {
       throw new VoiceCompanionError({
         code: "local_tts_failed",
@@ -780,7 +1059,6 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
         details: { status: response.status },
       });
     }
-    const wavAudio = Buffer.from(await response.arrayBuffer());
     const parsed = parseWavPcm(wavAudio);
     return {
       wavAudio,
@@ -794,13 +1072,18 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
     profileId: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    assertLoopbackEndpoint(this.endpointUrl, { label: "local TTS endpoint" });
-    const url = `${this.endpointUrl}/v1/voices/${encodeURIComponent(profileId)}`;
-    const response = await this.#fetchWithTimeout(
+    const safeId = assertSafeProfileId(profileId);
+    const url = `${this.endpointUrl}/v1/voices/${encodeURIComponent(safeId)}`;
+    const { response } = await fetchLoopbackWithLimit({
       url,
-      { method: "DELETE" },
-      signal,
-    );
+      label: "local TTS endpoint",
+      errorCode: "local_tts_failed",
+      init: { method: "DELETE" },
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#timeoutMs,
+      maxResponseBytes: MAX_CLONE_JSON_RESPONSE_BYTES,
+      callerSignal: signal,
+    });
     if (!response.ok && response.status !== 404) {
       throw new VoiceCompanionError({
         code: "local_tts_failed",
@@ -809,31 +1092,202 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
       });
     }
   }
+}
 
-  async #fetchWithTimeout(
-    url: string,
-    init: RequestInit,
-    callerSignal?: AbortSignal,
-  ): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
-    const onCallerAbort = (): void => controller.abort();
-    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
-    try {
-      return await this.#fetchImpl(url, {
-        ...init,
-        signal: controller.signal,
+function resolveSpeechEndpointUrl(rawEndpoint: string): string {
+  const validated = assertLoopbackEndpoint(rawEndpoint, {
+    label: "local TTS endpoint",
+  });
+  const trimmedPath = validated.pathname.replace(/\/+$/u, "");
+  if (trimmedPath.endsWith("/v1/audio/speech")) {
+    return validated.toString();
+  }
+  const normalizedBase = validated.toString().replace(/\/+$/u, "");
+  return `${normalizedBase}/v1/audio/speech`;
+}
+
+function parseSampleRateFromHeaders(
+  headers: Headers,
+  fallback: number,
+): number {
+  const raw = headers.get("x-audio-sample-rate")?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (
+    Number.isSafeInteger(parsed) &&
+    parsed >= MIN_SAMPLE_RATE_HZ &&
+    parsed <= MAX_SAMPLE_RATE_HZ
+  ) {
+    return parsed;
+  }
+  return fallback;
+}
+
+function wrapRawPcm16AsWav(
+  pcmBuffer: Buffer,
+  sampleRateHz: number,
+): LocalTtsSynthesizeResult {
+  const sampleCount = Math.floor(pcmBuffer.byteLength / 2);
+  if (sampleCount === 0) {
+    throw new VoiceCompanionError({
+      code: "local_tts_failed",
+      message: "Local TTS returned empty PCM audio.",
+    });
+  }
+  const samples = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    samples[i] = pcmBuffer.readInt16LE(i * 2) / 32_768;
+  }
+  const wavAudio = encodeMonoWav16(samples, sampleRateHz);
+  return {
+    wavAudio,
+    sampleRateHz,
+    durationMs: Math.max(1, Math.round((sampleCount / sampleRateHz) * 1_000)),
+    contentType: "audio/wav",
+  };
+}
+
+/**
+ * Loopback-only OpenAI-compatible local TTS adapter (default `kokoro-v1.1-zh`
+ * on `http://127.0.0.1:18772/v1/audio/speech`). Does not require voice-cloning
+ * registration routes, validates RIFF/WAVE headers, wraps raw PCM16 if needed,
+ * and throws typed `VoiceCompanionError("local_tts_failed")` when unreachable.
+ */
+export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
+  readonly endpointUrl: string;
+  readonly #speechUrl: string;
+  readonly #modelId: string;
+  readonly #defaultVoice: string;
+  readonly #defaultSampleRateHz: number;
+  readonly #fetchImpl: typeof fetch;
+  readonly #timeoutMs: number;
+  readonly #logger: JsonLogger;
+
+  constructor(options: HttpLoopbackTtsAdapterOptions = {}) {
+    const rawEndpoint = options.endpointUrl ?? DEFAULT_LOCAL_TTS_ENDPOINT_URL;
+    const validated = assertLoopbackEndpoint(rawEndpoint, {
+      label: "local TTS endpoint",
+    });
+    this.endpointUrl = validated.toString().replace(/\/+$/u, "");
+    this.#speechUrl = resolveSpeechEndpointUrl(this.endpointUrl);
+    this.#modelId = options.modelId ?? DEFAULT_LOCAL_TTS_MODEL;
+    this.#defaultVoice = options.defaultVoice ?? "default";
+    this.#defaultSampleRateHz =
+      options.defaultSampleRateHz ?? DEFAULT_LOCAL_TTS_SAMPLE_RATE_HZ;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.#timeoutMs = options.timeoutMs ?? 30_000;
+    this.#logger =
+      options.logger ?? createVoiceCompanionLogger("local-loopback-tts");
+  }
+
+  async synthesize(
+    input: LocalTtsSynthesizeInput,
+  ): Promise<LocalTtsSynthesizeResult> {
+    const text = input.text.trim();
+    if (!text) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        message: "Local TTS synthesis requires non-empty input text.",
       });
-    } catch (cause) {
+    }
+    if (input.referenceAudioPath !== undefined) {
+      assertSafeReferenceAudioPath(input.referenceAudioPath);
+    }
+
+    const { response, body: rawAudio } = await fetchLoopbackWithLimit({
+      url: this.#speechUrl,
+      label: "local TTS endpoint",
+      errorCode: "local_tts_failed",
+      init: {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: this.#modelId,
+          input: text,
+          voice: input.voiceProfileId ?? this.#defaultVoice,
+          response_format: "wav",
+          speed: input.speed ?? 1,
+          ...(input.referenceAudioPath
+            ? { reference_audio_path: input.referenceAudioPath }
+            : {}),
+          ...(input.language ? { language: input.language } : {}),
+        }),
+      },
+      fetchImpl: this.#fetchImpl,
+      timeoutMs: this.#timeoutMs,
+      maxResponseBytes: MAX_REFERENCE_AUDIO_BYTES,
+      callerSignal: input.signal,
+      onUnreachable: (endpointHost) => {
+        this.#logger.log("warn", "voice_companion.local_tts_unreachable", {
+          endpoint_host: endpointHost,
+        });
+      },
+    });
+
+    if (!response.ok) {
+      this.#logger.log("warn", "voice_companion.local_tts_http_error", {
+        status: response.status,
+      });
       throw new VoiceCompanionError({
         code: "local_tts_failed",
-        message: "Failed to reach loopback local TTS endpoint.",
-        cause,
+        message: `Local TTS synthesis failed with HTTP ${response.status}.`,
+        details: { status: response.status },
       });
-    } finally {
-      clearTimeout(timer);
-      callerSignal?.removeEventListener("abort", onCallerAbort);
     }
+
+    if (rawAudio.byteLength === 0) {
+      throw new VoiceCompanionError({
+        code: "local_tts_failed",
+        message: "Local TTS synthesis returned empty audio.",
+      });
+    }
+
+    const isRiffWave =
+      rawAudio.byteLength >= 44 &&
+      rawAudio.toString("ascii", 0, 4) === "RIFF" &&
+      rawAudio.toString("ascii", 8, 12) === "WAVE";
+
+    if (isRiffWave) {
+      try {
+        const parsed = parseWavPcm(rawAudio);
+        return {
+          wavAudio: rawAudio,
+          sampleRateHz: parsed.sampleRateHz,
+          durationMs: Math.max(1, Math.round(parsed.durationSec * 1_000)),
+          contentType: "audio/wav",
+        };
+      } catch (cause) {
+        throw new VoiceCompanionError({
+          code: "local_tts_failed",
+          message: "Local TTS returned a malformed WAV payload.",
+          cause,
+        });
+      }
+    }
+
+    const contentType = (
+      response.headers.get("content-type") ?? ""
+    ).toLowerCase();
+    const isTextOrJson =
+      contentType.includes("application/json") ||
+      contentType.startsWith("text/");
+    if (
+      !isTextOrJson &&
+      rawAudio.byteLength >= 2 &&
+      rawAudio.byteLength % 2 === 0
+    ) {
+      const sampleRateHz = parseSampleRateFromHeaders(
+        response.headers,
+        this.#defaultSampleRateHz,
+      );
+      return wrapRawPcm16AsWav(rawAudio, sampleRateHz);
+    }
+
+    throw new VoiceCompanionError({
+      code: "local_tts_failed",
+      message: "Local TTS returned unsupported non-WAV audio data.",
+      details: { content_type: contentType || "unknown" },
+    });
   }
 }
 
@@ -850,10 +1304,14 @@ export class VoiceCloneRegistry {
   #writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: VoiceCloneRegistryOptions) {
-    if (!options.storageDir.trim()) {
+    if (
+      !options.storageDir.trim() ||
+      options.storageDir.includes("\0") ||
+      hasAsciiControlChars(options.storageDir)
+    ) {
       throw new VoiceCompanionError({
         code: "invalid_input",
-        message: "VoiceCloneRegistry requires a non-empty storageDir.",
+        message: "VoiceCloneRegistry requires a valid non-empty storageDir.",
       });
     }
     if (options.ttsAdapter) {
@@ -929,6 +1387,12 @@ export class VoiceCloneRegistry {
     return this.#serialized(async () => {
       await mkdir(this.#storageDir, { recursive: true, mode: 0o700 });
       const index = await this.#loadIndex();
+      if (index.profiles.length >= MAX_VOICE_PROFILES) {
+        throw new VoiceCompanionError({
+          code: "conflict",
+          message: `Voice profile limit (${MAX_VOICE_PROFILES}) reached.`,
+        });
+      }
       if (index.profiles.some((existing) => existing.id === profileId)) {
         throw new VoiceCompanionError({
           code: "conflict",
@@ -945,6 +1409,7 @@ export class VoiceCloneRegistry {
       await atomicWriteFile(clipPath, input.wavAudio);
 
       let providerVoiceId: string | undefined;
+      let providerRegistered = false;
       if (this.#ttsAdapter?.registerReference) {
         try {
           const registered = await this.#ttsAdapter.registerReference({
@@ -955,6 +1420,7 @@ export class VoiceCloneRegistry {
             signal: input.signal,
           });
           providerVoiceId = registered.providerVoiceId;
+          providerRegistered = true;
         } catch (error) {
           await unlink(clipPath).catch(() => {});
           throw error;
@@ -980,10 +1446,18 @@ export class VoiceCloneRegistry {
         ? { ...index.assignments, [input.role]: profile.id }
         : index.assignments;
 
-      await this.#saveIndex({
-        profiles: [...index.profiles, profile],
-        assignments: nextAssignments,
-      });
+      try {
+        await this.#saveIndex({
+          profiles: [...index.profiles, profile],
+          assignments: nextAssignments,
+        });
+      } catch (error) {
+        await unlink(clipPath).catch(() => {});
+        if (providerRegistered && this.#ttsAdapter?.deleteReference) {
+          await this.#ttsAdapter.deleteReference(profileId).catch(() => {});
+        }
+        throw error;
+      }
 
       this.#logger.log("info", "voice_companion.profile_registered", {
         profile_id: profile.id,
@@ -1057,9 +1531,18 @@ export class VoiceCloneRegistry {
         CLIPS_DIR_NAME,
         `${safeId}.wav`,
       );
-      await unlink(clipPath).catch((error: unknown) => {
+      try {
+        const clipStat = await lstat(clipPath);
+        if (clipStat.isSymbolicLink() || !clipStat.isFile()) {
+          throw new VoiceCompanionError({
+            code: "path_traversal_rejected",
+            message: "Reference audio clip must be a regular file.",
+          });
+        }
+        await unlink(clipPath);
+      } catch (error: unknown) {
         if (!isNodeError(error, "ENOENT")) throw error;
-      });
+      }
 
       const nextProfiles = index.profiles.filter(
         (existing) => existing.id !== safeId,
@@ -1093,13 +1576,12 @@ export class VoiceCloneRegistry {
 
   async readReferenceAudio(profileId: string): Promise<Buffer> {
     const safeId = assertSafeProfileId(profileId);
-    const clipPath = await resolveConfinedPath(
-      this.#storageDir,
-      CLIPS_DIR_NAME,
-      `${safeId}.wav`,
-    );
     try {
-      return await readFile(clipPath);
+      return await readConfinedFile(
+        this.#storageDir,
+        [CLIPS_DIR_NAME, `${safeId}.wav`],
+        MAX_REFERENCE_AUDIO_BYTES,
+      );
     } catch (error) {
       if (isNodeError(error, "ENOENT")) {
         throw new VoiceCompanionError({
@@ -1113,13 +1595,13 @@ export class VoiceCloneRegistry {
   }
 
   async #loadIndex(): Promise<VoiceRegistrySnapshot> {
-    const indexPath = await resolveConfinedPath(
-      this.#storageDir,
-      PROFILES_INDEX_FILE,
-    );
-    let raw: string;
+    let rawBytes: Buffer;
     try {
-      raw = await readFile(indexPath, "utf8");
+      rawBytes = await readConfinedFile(
+        this.#storageDir,
+        [PROFILES_INDEX_FILE],
+        MAX_PROFILES_INDEX_BYTES,
+      );
     } catch (error) {
       if (isNodeError(error, "ENOENT")) {
         return {
@@ -1134,16 +1616,10 @@ export class VoiceCloneRegistry {
       throw error;
     }
 
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(raw);
-    } catch (cause) {
-      throw new VoiceCompanionError({
-        code: "invalid_input",
-        message: "Stored voice profile registry index is corrupted JSON.",
-        cause,
-      });
-    }
+    const parsedJson = parseSafeJson(rawBytes.toString("utf8"), {
+      code: "invalid_input",
+      message: "Stored voice profile registry index is corrupted JSON.",
+    });
 
     const result = storedIndexSchema.safeParse(parsedJson);
     if (!result.success) {
@@ -1154,9 +1630,47 @@ export class VoiceCloneRegistry {
       });
     }
 
+    const validatedProfiles: VoiceProfile[] = [];
+    for (const profile of result.data.profiles) {
+      const safeId = assertSafeProfileId(profile.id);
+      const expectedClipPath = await resolveConfinedPath(
+        this.#storageDir,
+        CLIPS_DIR_NAME,
+        `${safeId}.wav`,
+      );
+      if (path.resolve(profile.referenceAudioPath) !== expectedClipPath) {
+        throw new VoiceCompanionError({
+          code: "path_traversal_rejected",
+          message:
+            "Stored voice profile reference audio path escapes voice storage.",
+          details: { profile_id: safeId },
+        });
+      }
+      validatedProfiles.push({
+        ...profile,
+        id: safeId,
+        referenceAudioPath: expectedClipPath,
+      });
+    }
+
+    const assignments: VoiceRoleAssignments = {
+      another_me:
+        result.data.assignments.another_me === null
+          ? null
+          : assertSafeProfileId(result.data.assignments.another_me),
+      podcast_host:
+        result.data.assignments.podcast_host === null
+          ? null
+          : assertSafeProfileId(result.data.assignments.podcast_host),
+      co_host:
+        result.data.assignments.co_host === null
+          ? null
+          : assertSafeProfileId(result.data.assignments.co_host),
+    };
+
     return {
-      profiles: result.data.profiles,
-      assignments: result.data.assignments,
+      profiles: validatedProfiles,
+      assignments,
     };
   }
 

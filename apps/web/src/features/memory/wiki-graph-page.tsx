@@ -179,10 +179,12 @@ export function WikiGraphPage() {
         {arriving ? (
           <p className="mb-4 text-sm text-foreground" role="status">
             {arriving.day
-              ? `${arriving.name} just landed on ${arriving.day}.`
-              : `${arriving.name} just landed on the graph.`}
+              ? t(m.arrivingOnDay, { day: arriving.day, name: arriving.name })
+              : t(m.arrivingOnGraph, { name: arriving.name })}
             {arrivingLinks.length
-              ? ` It connects to ${arrivingLinks.join(", ")}.`
+              ? ` ${t(m.arrivingConnectsTo, {
+                  links: arrivingLinks.join(t(wikiMessages.listSeparator)),
+                })}`
               : ""}
           </p>
         ) : null}

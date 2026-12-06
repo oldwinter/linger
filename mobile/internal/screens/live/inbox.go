@@ -11,7 +11,6 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
-	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -41,7 +40,7 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 
 	needsYouCount := len(snap.PendingDecisions) + len(snap.BlockedTerminals) + len(failedRuns)
 	waitingCount := len(waitingItems)
-	runningCount := len(activeRuns)
+	runningCount := len(activeRuns) + len(snap.RunningTasks)
 	snoozedCount := len(snap.SnoozedDecisions) + len(snap.SnoozedWorkItems) + len(snap.SnoozedTerminals)
 
 	needsYouLbl := i18n.T("live.inbox.needs_you")
@@ -61,7 +60,7 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 		snoozedLbl = i18n.Tf("live.inbox.snoozed_count", map[string]any{"count": snoozedCount})
 	}
 
-	if components.FilterPillBar(c, &filter, needsYouLbl, waitingLbl, runningLbl, snoozedLbl) {
+	if components.CompactFilterPillBar(c, &filter, needsYouLbl, waitingLbl, runningLbl, snoozedLbl) {
 		ctl.SelectInboxFilter(filter)
 	}
 
@@ -69,7 +68,7 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 	case InboxFilterWaiting:
 		ctl.viewWaitingBucket(c, snap, waitingItems)
 	case InboxFilterRunning:
-		ctl.viewRunningBucket(c, activeRuns, roomNames, delegatedByRoom)
+		ctl.viewRunningBucket(c, snap.RunningTasks, activeRuns, roomNames, delegatedByRoom)
 	case InboxFilterSnoozed:
 		ctl.viewSnoozedBucket(c, snap)
 	default:
@@ -117,8 +116,8 @@ func (ctl *Controller) viewNeedsYouBucket(
 		OnDecide: func(roomID, decisionID string, req api.DecisionRequest) {
 			st := ctl.decisionStateFor(decisionID)
 			ctl.store.Notify()
-			go func() {
-				_, err := ctl.store.DecideCard(context.Background(), roomID, decisionID, req)
+			ctl.launchBg(func(parent context.Context) {
+				_, err := ctl.store.DecideCard(parent, roomID, decisionID, req)
 				st.SetBusy("")
 				if err != nil {
 					st.SetError(api.PresentError(err))
@@ -126,7 +125,7 @@ func (ctl *Controller) viewNeedsYouBucket(
 					st.SetError("")
 				}
 				ctl.store.Notify()
-			}()
+			})
 		},
 		OnOpenSettingsKey: ctl.nav.OnOpenSettingsKey,
 		OnOpenCompute:     ctl.OpenComputeSection,
@@ -134,12 +133,8 @@ func (ctl *Controller) viewNeedsYouBucket(
 		OnJumpToRoom:      ctl.nav.OnOpenRoom,
 	}
 	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
-		em := ctl.store.EdgeModel()
 		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {
-			res, err := em.TriageTeamHubDecision(context.Background(), card)
-			if err != nil {
-				return nil
-			}
+			res := edgemodel.TriageTeamHubDecisionFast(card)
 			return &res
 		}
 	}
@@ -271,14 +266,14 @@ func (ctl *Controller) viewWaitingBucket(c *ui.Context, snap state.Snapshot, ite
 		components.ApplyCardElevation(card, t)
 		card.Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Row(c).Grow(1).Basis(0).Clip().AlignItems(ui.Center).Gap(6).Children(func() {
 					theme.IconBox(c, 14, t.Warning, theme.IconIssueWaiting)
-					ui.Text(c, fmt.Sprintf("#%d", wi.Number)).Font("monospace").FontSize(12).FontWeight(600).TextColor(ex.TextSubtle)
+					ui.Text(c, fmt.Sprintf("#%d", wi.Number)).Font("monospace").FontSize(12).FontWeight(600).TextColor(ex.TextSubtle).NoWrap().Shrink(0)
 					if entry.OriginRoomName != nil && strings.TrimSpace(*entry.OriginRoomName) != "" {
-						ui.Text(c, "\u00b7 "+strings.TrimSpace(*entry.OriginRoomName)).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+						ui.Text(c, "\u00b7 "+strings.TrimSpace(*entry.OriginRoomName)).FontSize(12).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
 					}
 				})
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if entry.NeedsApproval {
 						components.StatusPill(c, i18n.T("live.inbox.needs_approval_pill"), components.ToneDanger)
 					}
@@ -332,11 +327,12 @@ func (ctl *Controller) viewWaitingBucket(c *ui.Context, snap state.Snapshot, ite
 
 func (ctl *Controller) viewRunningBucket(
 	c *ui.Context,
+	runningTasks []api.TenantRunningTask,
 	activeRuns []api.RoomRunStatus,
 	roomNames map[string]string,
 	delegatedByRoom map[string]api.WorkItem,
 ) {
-	if len(activeRuns) == 0 {
+	if len(runningTasks) == 0 && len(activeRuns) == 0 {
 		components.EmptyState(c, theme.IconLive, i18n.T("live.runs_idle_title"),
 			i18n.T("live.runs_idle_body"),
 			i18n.T("common.refresh"), func() {
@@ -344,13 +340,7 @@ func (ctl *Controller) viewRunningBucket(
 			})
 		return
 	}
-	cols := 1
-	if layout.Of(c).Class == layout.ClassExpanded {
-		cols = 2
-	}
-	layout.TwoColumnCards(c, cols, 10, len(activeRuns), func(i int) {
-		ctl.renderRunCard(c, activeRuns[i], roomNames, delegatedByRoom)
-	})
+	ctl.renderRunsAndBackgroundTasks(c, runningTasks, activeRuns, roomNames, delegatedByRoom)
 }
 
 func (ctl *Controller) viewSnoozedBucket(c *ui.Context, snap state.Snapshot) {
@@ -427,7 +417,7 @@ func (ctl *Controller) viewSnoozedCard(
 	card := ui.Column(c.Key("snoozed_"+key)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
 	components.ApplyCardElevation(card, t)
 	card.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			components.StatusPill(c, kindBadge, components.ToneNeutral)
 			if snoozedUntil != nil && !snoozedUntil.IsZero() {
 				components.StatusPill(c, i18n.Tf("live.inbox.snoozed_until", map[string]any{

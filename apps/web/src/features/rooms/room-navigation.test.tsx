@@ -149,7 +149,15 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["Messages", "Library", "Wiki", "Dashboard", "Connectors"]);
+    ).toEqual([
+      "Messages",
+      "Library",
+      "Wiki",
+      "Dashboard",
+      "Bot FM & Briefing",
+      "Live Studio",
+      "Connectors",
+    ]);
     expect(
       within(navigation).getByRole("button", { name: "Pocket Notes" }),
     ).toBeVisible();
@@ -235,7 +243,15 @@ describe("Room navigation", () => {
         links.map((link) =>
           link.querySelector(".primary-navigation-label")?.textContent?.trim(),
         ),
-      ).toEqual(["Messages", "Library", "Wiki", "Dashboard", "Connectors"]);
+      ).toEqual([
+        "Messages",
+        "Library",
+        "Wiki",
+        "Dashboard",
+        "Bot FM & Briefing",
+        "Live Studio",
+        "Connectors",
+      ]);
       const toolbar = await screen.findByRole("toolbar", {
         name: "Message actions",
       });
@@ -386,12 +402,14 @@ describe("Room navigation", () => {
       within(
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
-    ).toHaveLength(5);
+    ).toHaveLength(7);
     for (const label of [
       "Messages",
       "Library",
       "Wiki",
       "Dashboard",
+      "Bot FM & Briefing",
+      "Live Studio",
       "Connectors",
     ]) {
       expect(
@@ -514,6 +532,7 @@ describe("Room navigation", () => {
 
   it.each([
     ["/work-items/wi-1", "Dashboard"],
+    ["/studio", "Live Studio"],
     ["/wiki-preview", "Wiki"],
     ["/library/remembered", "Wiki"],
     ["/library/introduction", "Wiki"],
@@ -799,6 +818,84 @@ describe("Room navigation", () => {
     const calmBadge = calmTrigger.querySelector(".room-rail-badge");
     expect(calmBadge?.className).toContain("bg-app-info");
   });
+
+  it("reflects background running_tasks on the rail badge with calm green tone and surfaces them in Action Center", async () => {
+    const fixture = await navigationFixture();
+    const originRoom = fixture.rooms[0]!;
+    fixture.rooms = fixture.rooms.map((room) => ({
+      ...room,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+    }));
+    fixture.runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+        failed_room_ids: [],
+        running_room_ids: [],
+        running_tasks: [
+          {
+            assignee_agent_id: "actor-specialist",
+            assignee_name: "UX Reviewer",
+            latest_summary: "Inspecting layout tokens",
+            origin_room_id: originRoom.id,
+            started_at: "2026-12-04T10:00:00Z",
+            status: "running",
+            task_id: "task-bg-1",
+            title: "Audit sidebar hierarchy",
+            work_item_id: "task-bg-1",
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-04T10:01:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderNavigation(fixture, new QueryClient());
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    const trigger = await within(primary).findByRole("button", {
+      name: "Action center (1)",
+    });
+    const badge = trigger.querySelector(".room-rail-badge");
+    expect(badge?.className).toContain("bg-app-success");
+    expect(badge?.className).toContain("motion-safe:animate-pulse");
+    expect(badge?.className).not.toContain("bg-(--app-unread)");
+
+    fireEvent.click(trigger);
+    const drawer = await screen.findByRole("dialog", { name: "Action center" });
+    fireEvent.click(within(drawer).getByRole("tab", { name: /Running/ }));
+    expect(within(drawer).getByText("Audit sidebar hierarchy")).toBeVisible();
+  });
+
+  it("closes the mobile navigation drawer when opening Action center so it is never trapped behind the modal drawer", async () => {
+    const fixture = await navigationFixture();
+    const onCloseMobile = vi.fn();
+    renderNavigation(
+      fixture,
+      new QueryClient(),
+      undefined,
+      undefined,
+      undefined,
+      onCloseMobile,
+    );
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    onCloseMobile.mockClear();
+    fireEvent.click(
+      within(primary).getByRole("button", { name: /^Action center/ }),
+    );
+    expect(onCloseMobile).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByRole("dialog", { name: "Action center" }),
+    ).toBeVisible();
+  });
 });
 
 async function navigationFixture() {
@@ -830,6 +927,7 @@ function renderNavigation(
   initialEntry = `/t/${fixture.tenant.id}/rooms/${fixture.rooms[0]!.id}/chat`,
   anotherMeRoomId?: string,
   onOpenSearch?: () => void,
+  onCloseMobile: () => void = vi.fn(),
 ) {
   const navigation = (
     <>
@@ -839,7 +937,7 @@ function renderNavigation(
         accountMenu={<button aria-label="Account menu test slot" />}
         anotherMeRoomId={anotherMeRoomId}
         mobileOpen
-        onCloseMobile={vi.fn()}
+        onCloseMobile={onCloseMobile}
         onCreateRoom={vi.fn()}
         rooms={fixture.rooms}
         tenant={fixture.tenant}
@@ -861,6 +959,7 @@ function renderNavigation(
             <Route element={navigation} path="/t/:tenantId/wiki-preview" />
             <Route element={navigation} path="/t/:tenantId/dashboard/*" />
             <Route element={navigation} path="/t/:tenantId/work-items/*" />
+            <Route element={navigation} path="/t/:tenantId/studio" />
             <Route element={navigation} path="/t/:tenantId/apps" />
             <Route element={navigation} path="/t/:tenantId/computers" />
             <Route element={navigation} path="/t/:tenantId/settings/*" />

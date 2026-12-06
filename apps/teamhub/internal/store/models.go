@@ -208,6 +208,10 @@ type AgentLocalRun struct {
 	VisibilityKind             pgtype.Text        `json:"visibility_kind"`
 	QueueAhead                 pgtype.Int4        `json:"queue_ahead"`
 	VisibilityTitle            pgtype.Text        `json:"visibility_title"`
+	ContextKind                pgtype.Text        `json:"context_kind"`
+	ContextID                  pgtype.Text        `json:"context_id"`
+	PolicyMode                 string             `json:"policy_mode"`
+	ExternalTaint              []byte             `json:"external_taint"`
 }
 
 type AgentLocalRunInput struct {
@@ -347,6 +351,23 @@ type AgentRegistration struct {
 	ReceivesAllMessages          bool               `json:"receives_all_messages"`
 	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
 	InheritSharedMcps            bool               `json:"inherit_shared_mcps"`
+}
+
+type AgentRunToken struct {
+	Jti                string             `json:"jti"`
+	TenantID           string             `json:"tenant_id"`
+	AgentActorID       string             `json:"agent_actor_id"`
+	AgentManagementID  string             `json:"agent_management_id"`
+	RunID              string             `json:"run_id"`
+	ContextKind        string             `json:"context_kind"`
+	ContextID          string             `json:"context_id"`
+	ParticipantTaskID  string             `json:"participant_task_id"`
+	PolicyMode         string             `json:"policy_mode"`
+	ExternalTaint      []byte             `json:"external_taint"`
+	AssignmentRevision int64              `json:"assignment_revision"`
+	IssuedAt           pgtype.Timestamptz `json:"issued_at"`
+	ExpiresAt          pgtype.Timestamptz `json:"expires_at"`
+	RevokedAt          pgtype.Timestamptz `json:"revoked_at"`
 }
 
 type AgentRuntimeInput struct {
@@ -564,6 +585,15 @@ type Decision struct {
 	Screenshot          []byte             `json:"screenshot"`
 	ScreenshotMediaType pgtype.Text        `json:"screenshot_media_type"`
 	DecidedByActorID    pgtype.Text        `json:"decided_by_actor_id"`
+}
+
+type DesktopHandoffState struct {
+	AccountID     string             `json:"account_id"`
+	ComputerID    string             `json:"computer_id"`
+	LockState     string             `json:"lock_state"`
+	HandoffActive bool               `json:"handoff_active"`
+	ContentState  []byte             `json:"content_state"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
 
 type Document struct {
@@ -869,6 +899,12 @@ type ExternalChannelBinding struct {
 	CreatedByActorID       string             `json:"created_by_actor_id"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ExternalChannelInboundDedupe struct {
+	BindingID  string             `json:"binding_id"`
+	DedupeKey  string             `json:"dedupe_key"`
+	ReceivedAt pgtype.Timestamptz `json:"received_at"`
 }
 
 type ExternalConnection struct {
@@ -1545,22 +1581,27 @@ type NeedsYouInboxSnooze struct {
 }
 
 type PairedPhone struct {
-	ID               string             `json:"id"`
-	AccountID        string             `json:"account_id"`
-	PublicKey        []byte             `json:"public_key"`
-	Name             string             `json:"name"`
-	Platform         string             `json:"platform"`
-	ConfirmationCode string             `json:"confirmation_code"`
-	ApprovedAt       pgtype.Timestamptz `json:"approved_at"`
-	SessionID        pgtype.Text        `json:"session_id"`
-	PushGrant        pgtype.Text        `json:"push_grant"`
-	PushServiceUrl   pgtype.Text        `json:"push_service_url"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	LastSeenAt       pgtype.Timestamptz `json:"last_seen_at"`
-	RemovedAt        pgtype.Timestamptz `json:"removed_at"`
-	PushReplies      bool               `json:"push_replies"`
-	PushDecisions    bool               `json:"push_decisions"`
-	PushWhenActive   bool               `json:"push_when_active"`
+	ID                    string             `json:"id"`
+	AccountID             string             `json:"account_id"`
+	PublicKey             []byte             `json:"public_key"`
+	Name                  string             `json:"name"`
+	Platform              string             `json:"platform"`
+	ConfirmationCode      string             `json:"confirmation_code"`
+	ApprovedAt            pgtype.Timestamptz `json:"approved_at"`
+	SessionID             pgtype.Text        `json:"session_id"`
+	PushGrant             pgtype.Text        `json:"push_grant"`
+	PushServiceUrl        pgtype.Text        `json:"push_service_url"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	LastSeenAt            pgtype.Timestamptz `json:"last_seen_at"`
+	RemovedAt             pgtype.Timestamptz `json:"removed_at"`
+	PushReplies           bool               `json:"push_replies"`
+	PushDecisions         bool               `json:"push_decisions"`
+	PushWhenActive        bool               `json:"push_when_active"`
+	PushToStartGrant      string             `json:"push_to_start_grant"`
+	ActiveActivityGrant   string             `json:"active_activity_grant"`
+	ActivityID            string             `json:"activity_id"`
+	HandoffEnabled        bool               `json:"handoff_enabled"`
+	LiveActivityUpdatedAt pgtype.Timestamptz `json:"live_activity_updated_at"`
 }
 
 type PersonalInsight struct {
@@ -1995,6 +2036,13 @@ type RoomRoutineListener struct {
 	PollIntervalSeconds int32              `json:"poll_interval_seconds"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
+type RoomSidebarOrganization struct {
+	AccountID    string             `json:"account_id"`
+	TenantID     string             `json:"tenant_id"`
+	Organization []byte             `json:"organization"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
 type RoutineEventDelivery struct {
@@ -2574,6 +2622,7 @@ type WorkItem struct {
 	WakeSource                    pgtype.Text        `json:"wake_source"`
 	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks                 []byte             `json:"external_links"`
+	ExternalTaint                 []byte             `json:"external_taint"`
 }
 
 type WorkItemAccessGrant struct {

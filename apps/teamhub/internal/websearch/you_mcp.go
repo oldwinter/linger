@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // mcpProtocolVersion is the MCP revision TeamHub speaks to You.com's keyless
@@ -137,6 +138,9 @@ func (p *providers) mcpCall(ctx context.Context, session string, id int, method 
 // mcpPost sends one JSON-RPC message and, for a request (id > 0), returns the
 // result whose id matches, from a JSON or an event-stream answer.
 func (p *providers) mcpPost(ctx context.Context, session string, message any, id int) (string, json.RawMessage, error) {
+	if !p.validateEndpointURL(p.endpoints.YouMCP) {
+		return "", nil, &Failure{Code: CodeProviderUnavailable, Backend: You}
+	}
 	encoded, err := json.Marshal(message)
 	if err != nil {
 		return "", nil, err
@@ -158,22 +162,26 @@ func (p *providers) mcpPost(ctx context.Context, session string, message any, id
 	defer response.Body.Close()
 	switch {
 	case response.StatusCode == http.StatusTooManyRequests:
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxErrorDrainBytes))
 		return "", nil, &Failure{Code: CodeFreeLimit, Backend: You, RetryAfter: retryAfter(response.Header)}
 	case response.StatusCode < 200 || response.StatusCode >= 300:
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxErrorDrainBytes))
 		return "", nil, &Failure{Code: CodeProviderUnavailable, Backend: You}
 	}
 	if session == "" {
-		session = response.Header.Get("Mcp-Session-Id")
+		if candidate := strings.TrimSpace(response.Header.Get("Mcp-Session-Id")); validMCPSessionID(candidate) {
+			session = candidate
+		}
 	}
 	if id == 0 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseBody))
 		return session, nil, nil
 	}
-	body := io.LimitReader(response.Body, maxResponseBody)
 	var messages iter.Seq[json.RawMessage]
-	if strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
-		messages = eventStreamData(body)
-	} else if read, err := io.ReadAll(body); err == nil {
+	contentType := strings.ToLower(strings.TrimSpace(response.Header.Get("Content-Type")))
+	if strings.HasPrefix(contentType, "text/event-stream") {
+		messages = eventStreamData(io.LimitReader(response.Body, maxResponseBody))
+	} else if read, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1)); err == nil && len(read) <= maxResponseBody {
 		messages = slices.Values([]json.RawMessage{read})
 	} else {
 		return session, nil, &Failure{Code: CodeProviderUnavailable, Backend: You}
@@ -227,6 +235,17 @@ func eventStreamData(body io.Reader) iter.Seq[json.RawMessage] {
 				data = append(data, strings.TrimPrefix(value, " "))
 			}
 		}
-		flush()
+		if scanner.Err() == nil {
+			flush()
+		}
 	}
+}
+
+func validMCPSessionID(session string) bool {
+	if session == "" || len(session) > maxMCPSessionIDBytes {
+		return false
+	}
+	return strings.IndexFunc(session, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	}) < 0
 }

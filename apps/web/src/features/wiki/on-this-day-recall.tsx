@@ -8,7 +8,8 @@ import {
   type MemoryRecall,
 } from "@/features/memory/on-this-day";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { formatReportDay, parseDailyReport } from "./wiki-daily-card";
 import { wikiMessages as m } from "./wiki.messages";
@@ -30,9 +31,10 @@ export function OnThisDayRecall({
   recall: MemoryRecall;
   tenantId?: string;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const summaryId = useId();
-  const label = memoryRecallLabel(recall);
+  const label = memoryRecallLabel(recall, t);
   const { summary } = parseDailyReport(recall.entry, t);
   return (
     <section aria-label={label} className="mt-3 flex flex-col gap-2">
@@ -48,7 +50,7 @@ export function OnThisDayRecall({
           className="block text-xs font-medium text-muted-foreground tabular-nums"
           dateTime={recall.day}
         >
-          {formatReportDay(recall.day)}
+          {formatReportDay(recall.day, locale)}
         </time>
         <span
           className="mt-1.5 line-clamp-3 block min-w-0 text-[15px] leading-relaxed font-medium text-foreground"

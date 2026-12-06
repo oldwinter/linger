@@ -1,14 +1,21 @@
 package native
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
+)
 
 // Invocation is how a CLI is called: a program, wrapper arguments placed
 // before every call's own arguments, and the child environment. A nil Env
 // inherits the host environment; a non-nil empty Env inherits nothing.
 type Invocation struct {
-	Program string
-	Leading []string
-	Env     []string
+	Program             string
+	Leading             []string
+	Env                 []string
+	SandboxPolicy       *sandbox.Policy
+	SandboxApplyOptions sandbox.ApplyOptions
+	OnSandboxCleanup    func(func())
 }
 
 func NewInvocation(program string, leading []string) Invocation {
@@ -28,6 +35,25 @@ func (i Invocation) WithEnvironment(env map[string]string) Invocation {
 	out := i
 	out.Leading = append([]string(nil), i.Leading...)
 	out.Env = renderEnvironment(env)
+	return out
+}
+
+// WithSandbox attaches an optional OS-level sandbox policy and cleanup hook
+// applied when ownedCommand builds the child exec.Cmd.
+func (i Invocation) WithSandbox(policy *sandbox.Policy, opts sandbox.ApplyOptions, onCleanup func(func())) Invocation {
+	out := i
+	out.Leading = append([]string(nil), i.Leading...)
+	if i.Env != nil {
+		out.Env = append([]string(nil), i.Env...)
+	}
+	if policy != nil {
+		cloned := *policy
+		out.SandboxPolicy = &cloned
+	} else {
+		out.SandboxPolicy = nil
+	}
+	out.SandboxApplyOptions = opts
+	out.OnSandboxCleanup = onCleanup
 	return out
 }
 

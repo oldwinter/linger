@@ -122,20 +122,44 @@ func windowsReleaseID(appSHA256, depsSHA256 string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+// isLoopbackWebOriginHost reports whether host names this machine's loopback
+// interface only, which is the only case where plain HTTP upgrades are allowed.
+func isLoopbackWebOriginHost(host string) bool {
+	switch strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateWebOrigin verifies that origin is a bare HTTP(S) origin and enforces
+// HTTPS for all non-loopback hosts.
+func validateWebOrigin(origin string) error {
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
+		return errors.New("web-origin is not an origin")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return errors.New("web-origin is not an HTTP(S) origin")
+	}
+	if scheme == "http" && !isLoopbackWebOriginHost(parsed.Hostname()) {
+		return errors.New("web-origin must use https for non-loopback hosts")
+	}
+	return nil
+}
+
 // readWebOrigin returns the Linger Web origin the installer was configured
-// with. Upgrades are fetched from it over HTTPS or HTTP.
+// with. Upgrades require HTTPS except on loopback hosts for local testing.
 func (l layout) readWebOrigin() (string, error) {
 	content, err := os.ReadFile(filepath.Join(l.root, webOriginFile))
 	if err != nil {
 		return "", err
 	}
 	origin := strings.TrimSpace(string(content))
-	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
-		return "", errors.New("web-origin is not an origin")
-	}
-	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return "", errors.New("web-origin is not an HTTP(S) origin")
+	if err := validateWebOrigin(origin); err != nil {
+		return "", err
 	}
 	return origin, nil
 }

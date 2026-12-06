@@ -116,7 +116,7 @@ export function MyRulesPage() {
         </div>
       ) : rules.isError ? (
         <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-border bg-background p-6">
-          <p className="text-sm text-destructive" role="alert">
+          <p className="text-sm text-(--app-status-danger-text)" role="alert">
             {t(m.loadFailed)}
           </p>
           <Button
@@ -185,7 +185,7 @@ function RuleBook({
           ) : null}
         </div>
         {commandError ? (
-          <p className="text-sm text-destructive" role="alert">
+          <p className="text-sm text-(--app-status-danger-text)" role="alert">
             {t(m.changeNotSaved)}
           </p>
         ) : null}
@@ -247,11 +247,13 @@ function RuleBook({
                 className="flex flex-wrap items-center gap-x-3 gap-y-1 py-3 first:pt-1 last:pb-0 text-sm"
                 key={`${clue.matter}\u0000${clue.kind}`}
               >
-                <span className="text-foreground">{clue.matter}</span>
-                <span className="text-muted-foreground">
+                <span className="text-foreground [overflow-wrap:anywhere]">
+                  {clue.matter}
+                </span>
+                <span className="text-muted-foreground [overflow-wrap:anywhere]">
                   {[clue.kind, clue.time].filter(Boolean).join(", ")}
                 </span>
-                <span className="ml-auto text-muted-foreground">
+                <span className="ml-auto tabular-nums text-muted-foreground">
                   {t(m.clueLeaningSeen, {
                     count: clue.seen,
                     leaning: t(leaningLabel[clue.leaning]),
@@ -509,14 +511,15 @@ function RuleRow({
           className="flex flex-col gap-1 text-xs text-muted-foreground"
         >
           {mandates.map((mandate) => (
-            <li key={mandate.work_item_id}>
+            <li className="[overflow-wrap:anywhere]" key={mandate.work_item_id}>
               <Link
-                className="font-medium text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground"
+                className="rounded-sm font-medium text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={dashboardWorkItemPath(tenantId, mandate.work_item_id)}
               >
-                #{mandate.number} {mandate.title}
+                <span className="tabular-nums">#{mandate.number}</span>{" "}
+                {mandate.title}
               </Link>
-              :{" "}
+              {t(m.mandateEntrySeparator)}
               {t(m.mandateForSource, {
                 action: t(
                   mandate.strength === "create_and_delegate"
@@ -536,7 +539,7 @@ function RuleRow({
           className="flex flex-col gap-1 text-xs text-muted-foreground"
         >
           {divergences.map((divergence) => (
-            <li key={divergence.id}>
+            <li className="[overflow-wrap:anywhere]" key={divergence.id}>
               {t(m.divergenceLine, {
                 matter: divergence.matter,
                 shadow: t(actionLabel[divergence.shadow_action]).toLowerCase(),

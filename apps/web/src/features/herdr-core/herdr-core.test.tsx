@@ -16,6 +16,7 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createHerdrCoreClient,
   HerdrCoreApiError,
+  isHerdrCoreNotInstalledError,
   type HerdrCoreClient,
 } from "./api";
 import { HerdrCoreCockpitCard } from "./herdr-core-cockpit-card";
@@ -305,6 +306,86 @@ describe("herdr-core API client", () => {
     });
     expect(wsUrl).toContain("ws://127.0.0.1:49123/herdr-core/attach?");
     expect(wsUrl).toContain("token=secret-bridge-token");
+  });
+
+  it("classifies 503 not-installed responses separately from stopped-server unavailability", async () => {
+    const fetchMock: typeof fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "HERDR_CORE_UNAVAILABLE",
+              message: "herdr-core is not installed on this Computer",
+            },
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "HERDR_CORE_NOT_INSTALLED",
+              message: "Binary missing",
+            },
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "HERDR_CORE_UNAVAILABLE",
+              message: "herdr-core daemon is not running",
+            },
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        ),
+      );
+
+    const client = createHerdrCoreClient({
+      computerId: "comp-1",
+      baseOrigin: "https://linger.example.com",
+      fetchImpl: fetchMock,
+    });
+
+    const err1 = await client.getStatus().catch((error: unknown) => error);
+    expect(err1).toMatchObject({
+      kind: "not_installed",
+      status: 503,
+      code: "HERDR_CORE_UNAVAILABLE",
+    });
+    expect(isHerdrCoreNotInstalledError(err1)).toBe(true);
+
+    const err2 = await client.getStatus().catch((error: unknown) => error);
+    expect(err2).toMatchObject({
+      kind: "not_installed",
+      status: 503,
+      code: "HERDR_CORE_NOT_INSTALLED",
+    });
+    expect(isHerdrCoreNotInstalledError(err2)).toBe(true);
+
+    const err3 = await client.getStatus().catch((error: unknown) => error);
+    expect(err3).toMatchObject({
+      kind: "unavailable",
+      status: 503,
+      code: "HERDR_CORE_UNAVAILABLE",
+    });
+    expect(isHerdrCoreNotInstalledError(err3)).toBe(false);
+
+    // Defensive check when an unavailable error carries "not installed" directly.
+    expect(
+      isHerdrCoreNotInstalledError(
+        new HerdrCoreApiError({
+          status: 503,
+          kind: "unavailable",
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "herdr-core is not installed on this Computer",
+        }),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -733,6 +814,82 @@ describe("HerdrCoreWorkbench UI", () => {
       await screen.findByText("Terminal control plane unavailable"),
     ).toBeVisible();
   });
+
+  it("shows not-installed state without start command, pauses 503 polling, and re-checks on manual refresh", async () => {
+    vi.useFakeTimers();
+    const getStatus = vi.fn(async () => {
+      throw new HerdrCoreApiError({
+        status: 503,
+        kind: "unavailable",
+        code: "HERDR_CORE_UNAVAILABLE",
+        message: "herdr-core is not installed on this Computer",
+      });
+    });
+    const client = createMockClient({ getStatus });
+
+    renderWithQuery(<HerdrCoreWorkbench client={client} computerId="comp-1" />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(
+      screen.getByText("herdr-core is not installed on this Computer"),
+    ).toBeVisible();
+    expect(screen.queryByText("herdr-core is not running")).toBeNull();
+    expect(screen.queryByText("hc server start")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Start herdr-core" }),
+    ).toBeNull();
+    expect(getStatus).toHaveBeenCalledTimes(1);
+
+    // Waiting beyond multiple 10s intervals must not repeat background 503 polls.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25_000);
+    });
+    expect(getStatus).toHaveBeenCalledTimes(1);
+
+    // Explicit Check again triggers a single on-demand re-check.
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(getStatus).toHaveBeenCalledTimes(2);
+
+    // Still no background polling after the manual re-check returns not-installed.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(getStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps not-running guidance and 10s polling when herdr-core is installed but stopped", async () => {
+    vi.useFakeTimers();
+    const getStatus = vi.fn(async () => {
+      throw new HerdrCoreApiError({
+        status: 503,
+        kind: "unavailable",
+        code: "HERDR_CORE_UNAVAILABLE",
+        message: "herdr-core server is stopped",
+      });
+    });
+    const client = createMockClient({ getStatus });
+
+    renderWithQuery(<HerdrCoreWorkbench client={client} computerId="comp-1" />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByText("herdr-core is not running")).toBeVisible();
+    expect(screen.getByText("hc server start")).toBeVisible();
+    expect(getStatus).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+    expect(getStatus).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("LazyXtermView interactive PTY attach", () => {
@@ -1053,6 +1210,32 @@ describe("HerdrCoreCockpitCard Magpie telemetry widget", () => {
       </QueryClientProvider>,
     );
     expect(screen.getByText("herdr-core offline")).toBeVisible();
+  });
+
+  it("reports not-installed status without start command when status returns not installed", async () => {
+    const client = createHerdrCoreClient({
+      computerId: "comp-1",
+      baseOrigin: "https://linger.example.com",
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "HERDR_CORE_UNAVAILABLE",
+                message: "herdr-core is not installed on this Computer",
+              },
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          ),
+      ),
+    });
+
+    renderWithQuery(
+      <HerdrCoreCockpitCard client={client} computerId="comp-1" />,
+    );
+
+    expect(await screen.findByText("herdr-core not installed")).toBeVisible();
+    expect(screen.queryByText("hc server start")).toBeNull();
   });
 });
 

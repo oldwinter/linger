@@ -215,3 +215,73 @@ func TestCacheMigrationsFTS5AndOutboxDrain(t *testing.T) {
 		t.Fatalf("expected local_models_snapshot cleared, got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestOutboxPoisonPillQuarantineAndMaxAttempts(t *testing.T) {
+	ctx := context.Background()
+	store, err := cache.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("cache.Open: %v", err)
+	}
+	defer store.Close()
+
+	// 1. Permanent failure on poison_1 must quarantine/drop poison_1 and still deliver good_1 in the same drain.
+	if err := store.EnqueueOutbox(ctx, "poison_1", "pocket_handoff.quick_ask", "ten_1", map[string]string{"text": "bad"}); err != nil {
+		t.Fatalf("EnqueueOutbox poison_1: %v", err)
+	}
+	if err := store.EnqueueOutbox(ctx, "good_1", "pocket_handoff.quick_ask", "ten_1", map[string]string{"text": "ok"}); err != nil {
+		t.Fatalf("EnqueueOutbox good_1: %v", err)
+	}
+
+	var delivered []string
+	sent, drainErr := store.DrainOutboxByKind(ctx, "pocket_handoff.quick_ask", func(_ context.Context, item cache.OutboxItem) error {
+		if item.IdempotencyKey == "poison_1" {
+			return cache.PermanentOutboxError(errors.New("400 invalid payload"))
+		}
+		delivered = append(delivered, item.IdempotencyKey)
+		return nil
+	})
+	if sent != 1 || !errors.Is(drainErr, cache.ErrPermanentOutboxFailure) {
+		t.Fatalf("expected sent=1 with permanent failure reported, got sent=%d err=%v", sent, drainErr)
+	}
+	if len(delivered) != 1 || delivered[0] != "good_1" {
+		t.Fatalf("expected good_1 delivered despite preceding poison pill, got %v", delivered)
+	}
+	if rem, _ := store.ListOutboxByKind(ctx, "pocket_handoff.quick_ask"); len(rem) != 0 {
+		t.Fatalf("expected poison_1 removed after quarantine, remaining=%+v", rem)
+	}
+
+	// 2. Transient failure retries up to MaxOutboxAttempts, then quarantines and unblocks good_2.
+	if err := store.EnqueueOutbox(ctx, "flaky_1", "pocket_handoff.quick_ask", "ten_1", map[string]string{"text": "flaky"}); err != nil {
+		t.Fatalf("EnqueueOutbox flaky_1: %v", err)
+	}
+	if err := store.EnqueueOutbox(ctx, "good_2", "pocket_handoff.quick_ask", "ten_1", map[string]string{"text": "after flaky"}); err != nil {
+		t.Fatalf("EnqueueOutbox good_2: %v", err)
+	}
+	for attempt := 1; attempt < cache.MaxOutboxAttempts; attempt++ {
+		s, e := store.DrainOutboxByKind(ctx, "pocket_handoff.quick_ask", func(_ context.Context, item cache.OutboxItem) error {
+			if item.IdempotencyKey == "flaky_1" {
+				return errors.New("503 service unavailable")
+			}
+			t.Fatalf("attempt %d: good_2 should wait in FIFO order until flaky_1 succeeds or reaches max attempts", attempt)
+			return nil
+		})
+		if s != 0 || e == nil {
+			t.Fatalf("attempt %d: expected transient failure with sent=0, got sent=%d err=%v", attempt, s, e)
+		}
+	}
+	// Final (MaxOutboxAttempts-th) failure quarantines flaky_1 and delivers good_2!
+	delivered = nil
+	sent, drainErr = store.DrainOutboxByKind(ctx, "pocket_handoff.quick_ask", func(_ context.Context, item cache.OutboxItem) error {
+		if item.IdempotencyKey == "flaky_1" {
+			return errors.New("503 service unavailable")
+		}
+		delivered = append(delivered, item.IdempotencyKey)
+		return nil
+	})
+	if sent != 1 || drainErr == nil || len(delivered) != 1 || delivered[0] != "good_2" {
+		t.Fatalf("expected flaky_1 quarantined on attempt %d and good_2 delivered, sent=%d err=%v delivered=%v", cache.MaxOutboxAttempts, sent, drainErr, delivered)
+	}
+	if rem, _ := store.ListOutboxByKind(ctx, "pocket_handoff.quick_ask"); len(rem) != 0 {
+		t.Fatalf("expected empty outbox after quarantine, remaining=%+v", rem)
+	}
+}

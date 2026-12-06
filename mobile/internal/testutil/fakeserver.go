@@ -62,6 +62,8 @@ type FakeServer struct {
 	MessagesByRoom     map[string][]api.Message
 	RoomEventsByRoom   map[string][]api.RoomEventEnvelope
 	RunStatusesByRoom  map[string][]api.RoomRunStatus
+	RunningTasks       []api.TenantRunningTask
+	SidebarOrgByTenant map[string]api.RoomSidebarOrganizationState
 	PresentationByRun  map[string][]json.RawMessage
 	WorkItems          []api.WorkItem
 	RoutinesByRoom     map[string][]api.Routine
@@ -89,13 +91,15 @@ type FakeServer struct {
 	ObservedSecFetch   int
 	RequestedEndpoints []string
 
-	closed       bool
-	sseSubs      map[chan SSEFrame]struct{}
-	voiceSSESubs map[chan SSEFrame]struct{}
-	voiceState   *VoiceServerState
-	c2           *C2FakeServer
-	vnext        *VNextFakeState
-	beforeServe  func(w http.ResponseWriter, r *http.Request) bool
+	closed        bool
+	sseSubs       map[chan SSEFrame]struct{}
+	voiceSSESubs  map[chan SSEFrame]struct{}
+	voiceState    *VoiceServerState
+	briefingState *BriefingServerState
+	handoffState  *HandoffServerState
+	c2            *C2FakeServer
+	vnext         *VNextFakeState
+	beforeServe   func(w http.ResponseWriter, r *http.Request) bool
 }
 
 // SetBeforeServe installs an optional request interceptor invoked at the start
@@ -128,11 +132,25 @@ func (f *FakeServer) CancelledBackgroundTaskIDs() []string {
 	return append([]string(nil), f.CancelledBackgroundTasks...)
 }
 
+// SetRunningTasks replaces the tenant-wide running background tasks served by GET /v0/tenants/:id/room-activity.
+func (f *FakeServer) SetRunningTasks(tasks []api.TenantRunningTask) {
+	f.mu.Lock()
+	f.RunningTasks = append([]api.TenantRunningTask(nil), tasks...)
+	f.mu.Unlock()
+}
+
 // SnapshotRequestedEndpoints returns a thread-safe copy of recorded "METHOD /path" requests.
 func (f *FakeServer) SnapshotRequestedEndpoints() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.RequestedEndpoints...)
+}
+
+// SnapshotRoomMessages returns a thread-safe copy of all stored messages for roomID.
+func (f *FakeServer) SnapshotRoomMessages(roomID string) []api.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]api.Message(nil), f.MessagesByRoom[roomID]...)
 }
 
 // SeedAllFixtures populates rich fixtures for all 5 tabs (Wave C-1 Rooms & Live Ops
@@ -172,20 +190,21 @@ func NewFakeServer(useTLS bool) (*FakeServer, error) {
 	liveEnabled := false
 
 	fs := &FakeServer{
-		TLS:            useTLS,
-		HostID:         "host_studio_mac",
-		HostName:       "Studio Mac",
-		DesktopVersion: "0.9.4",
-		PairingOpen:    true,
-		PairCode:       "pair_code_secret_123",
-		PairPIN:        "482910",
-		ValidToken:     "lmc_test_token_001",
-		ValidCookie:    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-		DeviceID:       "dev_mobile_01",
-		TenantID:       "ten_1",
-		RejectCSRF:     true,
-		sseSubs:        map[chan SSEFrame]struct{}{},
-		voiceSSESubs:   map[chan SSEFrame]struct{}{},
+		TLS:                useTLS,
+		HostID:             "host_studio_mac",
+		HostName:           "Studio Mac",
+		DesktopVersion:     "0.9.4",
+		PairingOpen:        true,
+		PairCode:           "pair_code_secret_123",
+		PairPIN:            "482910",
+		ValidToken:         "lmc_test_token_001",
+		ValidCookie:        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		DeviceID:           "dev_mobile_01",
+		TenantID:           "ten_1",
+		RejectCSRF:         true,
+		sseSubs:            map[chan SSEFrame]struct{}{},
+		voiceSSESubs:       map[chan SSEFrame]struct{}{},
+		SidebarOrgByTenant: map[string]api.RoomSidebarOrganizationState{},
 		Identity: api.CurrentIdentity{
 			Account: api.Account{
 				ID:          "acc_1",
@@ -569,6 +588,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case f.serveWaveC1Route(w, r):
 		return
+	case f.serveSidebarOrgRoute(w, r):
+		return
 	case path == "/companion/v1/status" && r.Method == http.MethodGet:
 		f.handleCompanionStatus(w)
 	case path == "/companion/v1/token/rotate" && r.Method == http.MethodPost:
@@ -582,6 +603,10 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/v0/voice-sessions/") && strings.HasSuffix(path, "/events/stream") && r.Method == http.MethodGet:
 		f.handleVoiceSSE(w, r)
 	case f.serveVoiceRoute(w, r):
+		return
+	case f.serveBriefingRoute(w, r):
+		return
+	case f.serveHandoffRoute(w, r):
 		return
 	case path == "/v0/session" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		f.handleSession(w, r)
@@ -607,10 +632,12 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		runningTasks := append([]api.TenantRunningTask(nil), f.RunningTasks...)
 		f.mu.Unlock()
 		writeJSON(w, http.StatusOK, api.TenantRoomActivity{
 			RunningRoomIDs: running,
 			FailedRoomIDs:  []string{},
+			RunningTasks:   runningTasks,
 		})
 	case strings.HasPrefix(path, "/v0/rooms/") && strings.HasSuffix(path, "/messages") && r.Method == http.MethodGet:
 		roomID := extractMiddleSegment(path, "/v0/rooms/", "/messages")

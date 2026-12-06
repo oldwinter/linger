@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -158,5 +158,97 @@ describe("SavingsLedger", () => {
     expect(ledger.getSnapshot("2026-12").referenceModelId).toBe(
       "claude-opus-4-1",
     );
+  });
+
+  it("enforces month/pricing caps, rejects NaN/prototype inputs, and blocks symlink state files", async () => {
+    const dir = await makeTempDir();
+    const outsideDir = await makeTempDir();
+
+    // computeTokenCostUsd safely handles NaN and Infinity.
+    const sonnet = DEFAULT_CLOUD_PRICING_TABLE["claude-sonnet-4-5"]!;
+    expect(
+      computeTokenCostUsd(
+        {
+          inputTokens: Number.NaN,
+          outputTokens: Number.POSITIVE_INFINITY,
+        },
+        sonnet,
+      ),
+    ).toBe(0);
+
+    const ledger = createSavingsLedger({
+      maxRetainedMonths: 2,
+      maxPricingModels: 5,
+      logger: createJsonLogger({ service: "test", level: "off" }),
+    });
+
+    await expect(
+      ledger.record({
+        taskKind: "__proto__" as unknown as "background_memory",
+        executedOn: "local",
+        inputTokens: 100,
+        outputTokens: 50,
+      }),
+    ).rejects.toThrow(/Unsupported taskKind/i);
+
+    await expect(
+      ledger.record({
+        taskKind: "background_memory",
+        executedOn: "local",
+        inputTokens: Number.NaN,
+        outputTokens: 50,
+      }),
+    ).rejects.toThrow(/finite numbers/i);
+
+    expect(() =>
+      ledger.setPricingRate({
+        modelId: "__proto__",
+        displayName: "Bad",
+        inputUsdPerMillion: 1,
+        outputUsdPerMillion: 2,
+      }),
+    ).toThrow(/Invalid modelId/i);
+
+    // Record 3 distinct months -> oldest (2026-01) is evicted under maxRetainedMonths=2.
+    await ledger.record({
+      taskKind: "background_memory",
+      executedOn: "local",
+      inputTokens: 100,
+      outputTokens: 10,
+      timestamp: Date.UTC(2026, 0, 15),
+    });
+    await ledger.record({
+      taskKind: "background_memory",
+      executedOn: "local",
+      inputTokens: 200,
+      outputTokens: 20,
+      timestamp: Date.UTC(2026, 1, 15),
+    });
+    await ledger.record({
+      taskKind: "background_memory",
+      executedOn: "local",
+      inputTokens: 300,
+      outputTokens: 30,
+      timestamp: Date.UTC(2026, 2, 15),
+    });
+    expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(0);
+    expect(ledger.getSnapshot("2026-02").total_saved_tokens).toBe(220);
+    expect(ledger.getSnapshot("2026-03").total_saved_tokens).toBe(330);
+
+    // Symlink stateFilePath must be refused on persist.
+    const symlinkPath = path.join(dir, "ledger-link.json");
+    await symlink(path.join(outsideDir, "victim.json"), symlinkPath);
+    const symlinkLedger = createSavingsLedger({
+      stateFilePath: symlinkPath,
+      logger: createJsonLogger({ service: "test", level: "off" }),
+    });
+    await expect(
+      symlinkLedger.record({
+        taskKind: "background_memory",
+        executedOn: "local",
+        inputTokens: 10,
+        outputTokens: 5,
+      }),
+    ).rejects.toThrow(/symlink/i);
   });
 });

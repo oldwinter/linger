@@ -8,6 +8,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import type {
   GlossaryEntry,
   PendingAirlockDecision,
@@ -16,7 +19,10 @@ import type {
 } from "./api";
 import { PrivacyShieldPopover } from "./privacy-shield-popover";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 function sampleAudit(): SessionAuditSummary {
   return {
@@ -208,5 +214,135 @@ describe("PrivacyShieldPopover", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Abort" }));
     expect(onSubmitDecision).toHaveBeenCalledWith("dec-1", "abort");
+  });
+
+  it("localizes policy badge in zh-CN and provides an accessible close button inside the viewport-safe popover", async () => {
+    await setLanguage("zh-CN");
+    render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", {
+      name: new RegExp(zhCN.privacyRouter.shieldBadgeLabel),
+    });
+    fireEvent.click(trigger);
+
+    const dialog = screen.getByRole("dialog", {
+      name: zhCN.privacyRouter.shieldPopoverTitle,
+    });
+    expect(dialog).toHaveClass("fixed", "inset-x-4", "sm:absolute");
+    expect(
+      within(dialog).getByText(zhCN.privacyRouter.policyModeBadgeStandard),
+    ).toBeVisible();
+    expect(within(dialog).queryByText("STANDARD")).toBeNull();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: zhCN.common.close }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps the popover open when interacting with a portaled Select listbox and ignores prevented Escape events", () => {
+    render(
+      <div>
+        <button type="button">Outside control</button>
+        <PrivacyShieldPopover
+          glossary={sampleGlossary()}
+          onPolicyModeChange={vi.fn()}
+          onPurgeSession={vi.fn()}
+          onUpdateGlossary={vi.fn()}
+          pendingDecisions={[]}
+          policy={samplePolicy()}
+          sessionAudit={sampleAudit()}
+        />
+      </div>,
+    );
+
+    const trigger = screen.getByRole("button", { name: /Privacy Shield/i });
+    fireEvent.click(trigger);
+
+    const portal = document.createElement("div");
+    portal.setAttribute("data-select-portal", "");
+    const option = document.createElement("button");
+    portal.append(option);
+    document.body.append(portal);
+    try {
+      fireEvent.mouseDown(option);
+      expect(
+        screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+      ).toBeInTheDocument();
+    } finally {
+      portal.remove();
+    }
+
+    const preventedEscape = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    preventedEscape.preventDefault();
+    document.dispatchEvent(preventedEscape);
+    expect(
+      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+    ).toBeInTheDocument();
+
+    fireEvent.mouseDown(
+      screen.getByRole("button", { name: "Outside control" }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("ignores Enter and Escape during IME composition in the custom glossary input", () => {
+    const onUpdateGlossary = vi.fn();
+
+    render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={onUpdateGlossary}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
+    const input = screen.getByLabelText("Protected term");
+    fireEvent.change(input, { target: { value: "tianshuxiangmu" } });
+
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 229,
+    });
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(input, {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+    });
+
+    expect(onUpdateGlossary).not.toHaveBeenCalled();
+    expect(input).toHaveValue("tianshuxiangmu");
+    expect(
+      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+    ).toBeInTheDocument();
+
+    // Non-composing Enter commits the term cleanly.
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onUpdateGlossary).toHaveBeenCalledWith([
+      { term: "Project Nightingale", category: "COMPANY", whole_word: true },
+      { term: "tianshuxiangmu", category: "COMPANY", whole_word: true },
+    ]);
   });
 });

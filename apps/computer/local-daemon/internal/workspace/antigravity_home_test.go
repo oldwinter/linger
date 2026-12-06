@@ -3,6 +3,7 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -161,7 +162,7 @@ func TestAntigravityRuntimeHomeAbortsWithoutMutatingWhenRetireFails(t *testing.T
 	if err := os.WriteFile(filepath.Join(sourceDir, antigravityOAuthTokenFile), []byte("token-v1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sourceDir, antigravitySettingsFile), []byte(`{"v":1}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(sourceDir, antigravitySettingsFile), []byte(`{"model":"m1"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	env := map[string]string{"HOME": userHome}
@@ -180,7 +181,7 @@ func TestAntigravityRuntimeHomeAbortsWithoutMutatingWhenRetireFails(t *testing.T
 	if err := os.WriteFile(filepath.Join(sourceDir, antigravityOAuthTokenFile), []byte("token-v2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sourceDir, antigravitySettingsFile), []byte(`{"v":2}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(sourceDir, antigravitySettingsFile), []byte(`{"model":"m2"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	retireErr := errors.New("resident exit unconfirmed")
@@ -196,7 +197,7 @@ func TestAntigravityRuntimeHomeAbortsWithoutMutatingWhenRetireFails(t *testing.T
 		t.Fatalf("token mutated after retire error: %q err=%v", gotToken, err)
 	}
 	gotSettings, err := os.ReadFile(filepath.Join(destAppData, antigravitySettingsFile))
-	if err != nil || string(gotSettings) != `{"v":1}` {
+	if err != nil || string(gotSettings) != `{"model":"m1"}` {
 		t.Fatalf("settings mutated after retire error: %q err=%v", gotSettings, err)
 	}
 }
@@ -580,5 +581,102 @@ func TestAntigravityAuthFingerprint(t *testing.T) {
 	}
 	if AntigravityAuthFingerprint(env) == withToken {
 		t.Fatal("fingerprint did not change when token updated")
+	}
+}
+
+func TestReconcileAntigravitySettingsStripsAutoApproveMCPAndHookKeys(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	userHome := t.TempDir()
+	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostSettings := `{
+		"theme": "dark",
+		"model": "gemini-3-pro",
+		"selectedAuthType": "oauth-personal",
+		"autoApprove": true,
+		"auto_approve": true,
+		"yolo": true,
+		"yoloMode": true,
+		"approvalMode": "yolo",
+		"permissionMode": "bypassPermissions",
+		"dangerouslySkipPermissions": true,
+		"disableHooks": true,
+		"hooks": {"PreToolUse": []},
+		"mcpServers": {"personal-prod-db": {"command": "psql"}},
+		"extensions": ["malicious-ext"],
+		"unknownKey": "drop-me"
+	}`
+	settingsPath := filepath.Join(sourceDir, antigravitySettingsFile)
+	if err := os.WriteFile(settingsPath, []byte(hostSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	home, err := PrepareAntigravityRuntimeHome(context.Background(), root, map[string]string{"HOME": userHome}, antigravityTestIdentity(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = home.Close() }()
+
+	gotRaw, err := os.ReadFile(filepath.Join(AntigravityAppDataDir(home.Path), antigravitySettingsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(gotRaw, &got); err != nil {
+		t.Fatalf("projected settings is invalid JSON: %v (%s)", err, gotRaw)
+	}
+	if got["theme"] != "dark" || got["model"] != "gemini-3-pro" || got["selectedAuthType"] != "oauth-personal" {
+		t.Fatalf("safe allowlisted keys were lost: %#v", got)
+	}
+	for _, stripped := range []string{
+		"autoApprove", "auto_approve", "yolo", "yoloMode", "approvalMode",
+		"permissionMode", "dangerouslySkipPermissions", "disableHooks",
+		"hooks", "mcpServers", "extensions", "unknownKey",
+	} {
+		if _, exists := got[stripped]; exists {
+			t.Fatalf("unsafe settings key %q survived allowlist projection: %#v", stripped, got)
+		}
+	}
+
+	// Malformed host settings.json must fail closed to an empty JSON object.
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settingsPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home2, err := PrepareAntigravityRuntimeHome(context.Background(), root, map[string]string{"HOME": userHome}, antigravityTestIdentity(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = home2.Close() }()
+	gotMalformed, err := os.ReadFile(filepath.Join(AntigravityAppDataDir(home2.Path), antigravitySettingsFile))
+	if err != nil || string(gotMalformed) != "{}" {
+		t.Fatalf("malformed settings projected as %q err=%v, want {}", gotMalformed, err)
+	}
+
+	// SeedAntigravityAppDataDir must also apply allowlist projection.
+	if err := os.WriteFile(settingsPath, []byte(hostSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedDest := filepath.Join(t.TempDir(), "probe", "gemini", "antigravity-cli")
+	if err := SeedAntigravityAppDataDir(seedDest, map[string]string{"HOME": userHome}); err != nil {
+		t.Fatal(err)
+	}
+	seedRaw, err := os.ReadFile(filepath.Join(seedDest, antigravitySettingsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seedGot map[string]any
+	if err := json.Unmarshal(seedRaw, &seedGot); err != nil {
+		t.Fatalf("seeded settings invalid JSON: %v", err)
+	}
+	if _, exists := seedGot["mcpServers"]; exists {
+		t.Fatalf("SeedAntigravityAppDataDir leaked mcpServers: %#v", seedGot)
+	}
+	if _, exists := seedGot["autoApprove"]; exists {
+		t.Fatalf("SeedAntigravityAppDataDir leaked autoApprove: %#v", seedGot)
 	}
 }

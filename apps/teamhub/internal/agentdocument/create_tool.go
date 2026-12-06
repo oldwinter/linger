@@ -3,9 +3,9 @@ package agentdocument
 import (
 	"context"
 	"errors"
+	"strings"
 	"unicode/utf8"
 
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 )
 
@@ -56,7 +56,8 @@ func (s *CreateTool) Create(
 	}
 	if !validInvocationID(input.InvocationID) ||
 		!document.ValidDocumentTitle(input.Title) ||
-		!utf8.ValidString(input.Markdown) || len(input.Markdown) > 1048576 {
+		!utf8.ValidString(input.Markdown) || len(input.Markdown) > 1048576 ||
+		strings.ContainsRune(input.Markdown, '\x00') {
 		return CreateResult{}, document.ErrInvalidInput
 	}
 	authorization, err := s.contexts.Authorize(
@@ -65,8 +66,20 @@ func (s *CreateTool) Create(
 	if err != nil {
 		return CreateResult{}, err
 	}
+	if authorization.Principal == nil || authorization.AgentID == "" ||
+		authorization.AgentActorID == "" || authorization.TenantID == "" {
+		return CreateResult{}, ErrCreateForbidden
+	}
 
-	target := agentauth.TargetFromContext(ctx)
+	// Always trust the server-authorized target rather than untrusted request
+	// context headers (which Run Tokens explicitly override).
+	target := authorization.Target
+	if target.Kind == "room" && authorization.RoomID != "" {
+		if target.ID != "" && target.ID != authorization.RoomID {
+			return CreateResult{}, ErrCreateForbidden
+		}
+		target.ID = authorization.RoomID
+	}
 	created, err := s.documents.CreateAgentDocument(ctx, document.CreateAgentDocumentInput{
 		Principal: authorization.Principal, TargetKind: target.Kind, TargetID: target.ID,
 		SourceInvocationID: input.InvocationID, Title: input.Title, Markdown: input.Markdown,

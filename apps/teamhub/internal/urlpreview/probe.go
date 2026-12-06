@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // Framing is what a probe learned about framing a page.
@@ -82,6 +84,9 @@ func New() *Prober {
 }
 
 func newProber(s settings) *Prober {
+	if s.names == nil {
+		s.names = net.DefaultResolver
+	}
 	guarded := &net.Dialer{
 		Timeout: probeTimeout,
 		Control: func(_, address string, _ syscall.RawConn) error {
@@ -91,6 +96,61 @@ func newProber(s settings) *Prober {
 			}
 			return nil
 		},
+	}
+	// Resolve hostnames up front and fail closed if any resolved address is
+	// disallowed, then dial the verified IP literal through guarded so DNS
+	// rebinding and mixed public/private records cannot bypass SSRF checks.
+	directDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, errNotProbed
+		}
+		if err := checkHostSyntaxWithPolicy(host, s.allowed); err != nil {
+			return nil, err
+		}
+		normalized := netaddr.NormalizeHost(host)
+		if addr, err := netip.ParseAddr(normalized); err == nil {
+			if addr.Zone() != "" || !s.allowed(addr.Unmap()) {
+				return nil, errNotProbed
+			}
+			return guarded.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+		}
+		addrs, err := s.names.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) == 0 {
+			return nil, errNotProbed
+		}
+		allowedAddrs := make([]netip.Addr, 0, len(addrs))
+		for _, addr := range addrs {
+			if addr.Zone() != "" || !s.allowed(addr.Unmap()) {
+				return nil, errNotProbed
+			}
+			allowedAddrs = append(allowedAddrs, addr.Unmap())
+		}
+		var lastErr error
+		for _, addr := range netaddr.PreferIPv4(allowedAddrs) {
+			conn, dialErr := guarded.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errNotProbed
+	}
+	strictProxy := func(req *http.Request) (*url.URL, error) {
+		if s.proxy == nil {
+			return nil, errNotProbed
+		}
+		proxyURL, err := s.proxy(req)
+		if err != nil || proxyURL == nil {
+			return nil, errNotProbed
+		}
+		return proxyURL, nil
 	}
 	// Redirects are followed by Probe so each hop is checked.
 	lastResponse := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -109,9 +169,9 @@ func newProber(s settings) *Prober {
 	return &Prober{
 		settings: s,
 		slots:    make(chan struct{}, maxConcurrentProbes),
-		direct:   &http.Client{Transport: transport(nil, guarded.DialContext), CheckRedirect: lastResponse},
+		direct:   &http.Client{Transport: transport(nil, directDial), CheckRedirect: lastResponse},
 		proxied: &http.Client{
-			Transport:     transport(s.proxy, (&net.Dialer{Timeout: probeTimeout}).DialContext),
+			Transport:     transport(strictProxy, (&net.Dialer{Timeout: probeTimeout}).DialContext),
 			CheckRedirect: lastResponse,
 		},
 	}
@@ -148,9 +208,15 @@ func (p *Prober) Probe(ctx context.Context, rawURL, pageScheme string) (Framing,
 		if err != nil {
 			return Unknown, nil
 		}
-		if target, err = checkPage(next); err != nil {
+		checked, err := checkPage(next)
+		if err != nil {
 			return Unknown, nil
 		}
+		// Never downgrade an HTTPS target to plaintext HTTP across redirects.
+		if target.Scheme == "https" && checked.Scheme == "http" {
+			return Unknown, nil
+		}
+		target = checked
 	}
 	return Unknown, nil
 }
@@ -167,6 +233,9 @@ func (p *Prober) headers(ctx context.Context, target *url.URL) (http.Header, str
 		response, err = p.send(ctx, http.MethodGet, target)
 	}
 	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return nil, "", err
 	}
 	// The body is never read; closing it ends the request.
@@ -214,78 +283,49 @@ var ipv4Loopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 // checkHostSyntax rejects non-canonical IPv4 shorthand literals (such as hex,
 // octal, or integer addresses) that proxy resolvers may interpret differently
-// from netip, as well as local-only hostnames when loopback is disallowed.
+// from netip, zoned IPs, control/whitespace characters, cloud metadata
+// hostnames, and single-label or local-only hostnames when loopback is
+// disallowed.
 func (p *Prober) checkHostSyntax(host string) error {
-	trimmed := strings.TrimSuffix(strings.ToLower(host), ".")
-	if trimmed == "" {
+	return checkHostSyntaxWithPolicy(host, p.allowed)
+}
+
+func checkHostSyntaxWithPolicy(host string, allowed func(netip.Addr) bool) error {
+	if hasASCIIControlOrSpace(host) {
+		return errNotProbed
+	}
+	trimmed := netaddr.NormalizeHost(host)
+	if trimmed == "" || strings.Contains(host, "%") {
 		return errNotProbed
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
+		if addr.Zone() != "" || !allowed(addr.Unmap()) {
 			return errNotProbed
 		}
 		return nil
 	}
 	if addr, err := netip.ParseAddr(trimmed); err == nil {
-		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
+		if addr.Zone() != "" || !allowed(addr.Unmap()) {
 			return errNotProbed
 		}
 		return nil
 	}
-	if isNonCanonicalIPv4Host(trimmed) {
+	if netaddr.IsNonCanonicalNumericHost(trimmed) || netaddr.IsMetadataHostname(trimmed) {
 		return errNotProbed
 	}
-	if !p.allowed(ipv4Loopback) && isLocalOnlyHost(trimmed) {
+	if !allowed(ipv4Loopback) && (netaddr.IsLocalOrInternalHostname(trimmed) || !strings.Contains(trimmed, ".")) {
 		return errNotProbed
 	}
 	return nil
 }
 
-func isLocalOnlyHost(host string) bool {
-	return host == "localhost" ||
-		strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".internal")
-}
-
-// isNonCanonicalIPv4Host reports whether host consists of 1 to 4 dot-separated
-// numeric (decimal, octal, or 0x-prefixed hex) labels, which legacy inet_aton
-// resolvers treat as IPv4 addresses even though netip.ParseAddr rejects them.
-func isNonCanonicalIPv4Host(host string) bool {
-	parts := strings.Split(host, ".")
-	if len(parts) < 1 || len(parts) > 4 {
-		return false
-	}
-	for _, part := range parts {
-		if !isNumericIPLabel(part) {
-			return false
+func hasASCIIControlOrSpace(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] <= 0x20 || value[i] == 0x7f {
+			return true
 		}
 	}
-	return true
-}
-
-func isNumericIPLabel(label string) bool {
-	if label == "" {
-		return false
-	}
-	if strings.HasPrefix(label, "0x") {
-		if len(label) == 2 {
-			return false
-		}
-		for i := 2; i < len(label); i++ {
-			c := label[i]
-			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-				return false
-			}
-		}
-		return true
-	}
-	for i := 0; i < len(label); i++ {
-		if label[i] < '0' || label[i] > '9' {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 // checkName requires every address of host to be public. The proxy resolves
@@ -295,7 +335,7 @@ func (p *Prober) checkName(ctx context.Context, host string) error {
 	if err := p.checkHostSyntax(host); err != nil {
 		return err
 	}
-	trimmed := strings.TrimSuffix(host, ".")
+	trimmed := netaddr.NormalizeHost(host)
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
 			return errNotProbed
@@ -360,47 +400,8 @@ func checkPage(page *url.URL) (*url.URL, error) {
 	return page, nil
 }
 
-// Ranges that are not public beyond what netip's predicates cover.
-var nonPublicPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/96"),
-	netip.MustParsePrefix("::ffff:0:0:0/96"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("2001::/32"),
-	netip.MustParsePrefix("2001:2::/48"),
-	netip.MustParsePrefix("2001:10::/28"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("3fff::/20"),
-	netip.MustParsePrefix("5f00::/16"),
-	netip.MustParsePrefix("fec0::/10"),
-}
-
-// publicAddress reports whether addr is a public unicast address, never a
-// loopback, private, link-local, shared, documentation, translated, tunneled,
-// zoned, or reserved one.
+// publicAddress reports whether addr is a public unicast address, delegating
+// to the shared secguard-go/netaddr classifier.
 func publicAddress(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.Zone() != "" {
-		return false
-	}
-	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
-		return false
-	}
-	for _, prefix := range nonPublicPrefixes {
-		if prefix.Contains(addr) {
-			return false
-		}
-	}
-	return true
+	return netaddr.IsPublicIP(addr)
 }

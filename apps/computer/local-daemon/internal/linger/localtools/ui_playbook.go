@@ -14,17 +14,18 @@ func uiExecDescription(targetOS string) string {
 	var desktopLine string
 	switch targetOS {
 	case "linux":
-		desktopLine = "Linux desktop: call await ui.computer.get_window_state({}) then click_element(n), set_value(n, value), or run_actions; use ui.emit(await ui.computer.screenshot({})) for screenshot pixels."
+		desktopLine = "Linux desktop: call await ui.computer.get_window_state({}) for numbered controls, then act with click_element(n), set_value(n,value), or run_actions; ui.emit(await ui.computer.screenshot({})) for pixels."
 	case "windows":
-		desktopLine = "Windows desktop: open/attach with const app=await ui.app(name); let v=await app.observe(); return v; act with v.click/v.type/v.clickMany. All input stays in the background."
+		desktopLine = "Windows desktop: open/attach with const app=await ui.app(name); let v=await app.observe(); return v; act via v.click/clickMany/type. All input stays in the background."
 	default:
-		desktopLine = "macOS desktop: open/attach with const app=await ui.app(nameOrBundle); let v=await app.observe(); return v; act with v.click/v.type/v.clickMany or app.openSheet/saveSheet."
+		desktopLine = "macOS desktop: open/attach with const app=await ui.app(nameOrBundle); let v=await app.observe(); return v; ({screenshot:true} for pixels); act via v.click/clickMany/type or app.openSheet/saveSheet(path)."
 	}
-	return "Execute one async JavaScript body for live browser or desktop GUI automation only (never for chat replies, ask-user cards, web search, shell/teamhub commands, or delivering generated HTML files), then return the verified outcome. " +
-		"Write top-level await directly (no IIFE); v is not a Playwright Page—read v.text and `return v;` or `return await v.screenshot();`. Only plain data on global state persists across calls; uncaught errors reset state. " +
-		"Browser: use `let v=await ui.page(url)` (or `ui.page()` to read current) when explicitly asked to browse; act via v.click/v.type/v.select/v.press/v.scroll/v.fill using refs or (role, name); for visual grids capture then ui.clickAt(x,y,{visual:'always'}). " +
+	return "Execute one async JavaScript body ONLY for live browser or desktop GUI automation (including signed-in or bot-watched sites)—NEVER for chat replies, math/coding/writing tasks, ask-user cards, web search, shell/teamhub commands, or generating local files. " +
+		"Write top-level await directly (no IIFE); v is NOT a Playwright Page—v.text holds the snapshot/AX tree, and `return v;` or `return await v.screenshot();` delivers text/pixels. " +
+		"Only plain data on global state persists across calls (never view objects) and survives settled script errors (call ui_reset only to clear state). " +
+		"Browser: let v=await ui.page(url) (or ui.page() for current page; use ui.humanPage(homeURL) per humanlike-browse on signed-in/watched sites); act via v.click/type/select/hover/press/scroll/fill using ref 'e4' or (role,name), or return await v.capture() then await ui.clickAt(x,y,{visual:'always'}). " +
 		desktopLine + " " +
-		"First call returns the full OS playbook in ui_guide; call ui.help('guide') after compaction, or ui.help('computer'), ui.help('browser'), or ui.help() for method schemas. Never replay an unknown write."
+		"First call returns the full OS playbook in ui_guide (ui.help('guide') reloads it; ui.help('computer'), ui.help('browser'), or ui.help() lists schemas). Never replay an unknown write."
 }
 
 // uiExecCompactDescription returns an ultra-lean ui_exec tool description for
@@ -57,7 +58,7 @@ Core ui_exec workflow:
 - Batch deterministic multi-step actions and bounded stage loops into one ui_exec script; return to the model only on completion, ambiguity, or visual judgment.
 - When the user explicitly asks to complete a local desktop workflow (such as slicing, exporting, or starting a print job), carry it through to completion using the app's existing defaults instead of pausing to re-confirm intermediate or final steps; stop and ask only for a genuine blocker, an unexpected error/warning, or a missing choice that cannot be inferred.
 - Observation helpers include built-in settle waits; do not insert redundant sleeps between actions. For genuine async transitions (slicing, exports, modals, or delayed badges), use bounded await v.waitFor(textOrRoleTupleOrObjOrFn, {timeoutMs?}) (or app.waitFor(...)) in the same ui_exec turn instead of multi-turn polling.
-- Only plain values on global state persist across ui_exec calls (e.g. state.pid, state.window_id, state.viewport). Never store view handles in state; local variables do not persist across calls, and an uncaught throw resets state.
+- Only plain values on global state persist across ui_exec calls (e.g. state.pid, state.window_id, state.viewport). Never store view handles in state; local variables do not persist across calls. State and window caches survive ordinary script errors (call ui_reset only to clear them; unawaited calls, timeouts, or memory/output limits still reset the sandbox).
 - Returning an observation or calling ui.emit(result) delivers retained images to the model in the same call. Inspect existing field values before retrying after an error, and never replay an action whose receipt status is unknown.
 - Failed ui_exec replies include escalation ("retry" to adjust and retry safely, "use_different_tool" to switch tool/channel, "ask_user" for permissions/locks/browser connection, or "stop" to halt without replaying a write) and optional UPPER_SNAKE error_code.
 - Call await ui.help('guide') to reload this playbook after context compaction, or await ui.help('browser') / await ui.help('computer') for raw method schemas.

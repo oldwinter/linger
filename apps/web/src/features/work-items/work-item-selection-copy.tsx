@@ -53,7 +53,7 @@ export function WorkItemSelectionCopyLinks({
         </p>
       ) : null}
       {state === "failed" ? (
-        <p className="text-app-danger" role="alert">
+        <p className="text-(--app-status-danger-text)" role="alert">
           {t(m.copyFailed)}
         </p>
       ) : null}

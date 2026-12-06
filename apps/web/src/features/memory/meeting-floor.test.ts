@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { floorSentence, meetingFloor } from "./meeting-floor";
 
 const markdown = [
@@ -33,5 +35,25 @@ describe("meetingFloor", () => {
     expect(
       meetingFloor("Speaker 1 Hello.\n\nSpeaker 2 There."),
     ).toBeUndefined();
+  });
+
+  it("localizes floor summaries in Chinese", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const words = zhCN.meetings;
+    const minutes = (count: number) =>
+      words.minutesCount.other.replace("{count}", String(count));
+    const floor = meetingFloor(markdown);
+    expect(floorSentence(floor!)).toBe(
+      [
+        words.speakerSpokeFor
+          .replace("{speaker}", "Speaker 1")
+          .replace("{duration}", minutes(12)),
+        words.speakerSpokeFor
+          .replace("{speaker}", "Speaker 2")
+          .replace("{duration}", minutes(2)),
+        words.roomQuietFor.replace("{duration}", minutes(8)),
+      ].join(" "),
+    );
   });
 });

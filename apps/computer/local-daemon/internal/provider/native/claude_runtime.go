@@ -191,7 +191,7 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 			}
 		}
 	}
-	cmd := ownedCommand(context.Background(), profileInvocation(launch.resolved, nil, ClaudeEnvironment(r.profile.Env)), argv...)
+	cmd := ownedCommand(context.Background(), profileInvocation(launch.resolved, nil, ClaudeEnvironment(r.profile.Env)).WithSandbox(r.profile.SandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), argv...)
 	cmd.Dir = spec.Dir
 	pipes, err := claudeOpenPipes()
 	if err != nil {

@@ -752,6 +752,159 @@ func TestTeamHubLatestWireContracts(t *testing.T) {
 	}
 }
 
+func TestSidebarOrganizationWireContractsStrict(t *testing.T) {
+	ctx := context.Background()
+	savedAt := "2026-12-05T09:15:00Z"
+
+	var (
+		mu          sync.Mutex
+		initialized bool
+		stored      api.RoomSidebarOrganization
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/v0/tenants/ten_1/sidebar-organization" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		switch r.Method {
+		case http.MethodGet:
+			mu.Lock()
+			init := initialized
+			cur := stored
+			mu.Unlock()
+			if !init {
+				_, _ = w.Write([]byte(`{"organization":{"sort_mode":"default","pinned_order":[],"manual_order":[],"custom_sections":[],"collapsed_sections":{}}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(api.RoomSidebarOrganizationState{
+				Organization: cur,
+				UpdatedAt:    savedAt,
+			})
+		case http.MethodPut:
+			var rawTop map[string]json.RawMessage
+			decodeStrict(t, r, &rawTop)
+			rawOrg, ok := rawTop["organization"]
+			if !ok || len(rawTop) != 1 {
+				t.Fatalf("expected strict {\"organization\": ...} envelope, got keys %v", rawTop)
+			}
+			// Verify non-null arrays and object on the wire (OpenAPI non-nullable fields).
+			var orgFields map[string]json.RawMessage
+			if err := json.Unmarshal(rawOrg, &orgFields); err != nil {
+				t.Fatalf("decode organization object: %v", err)
+			}
+			for _, field := range []string{"sort_mode", "pinned_order", "manual_order", "custom_sections", "collapsed_sections"} {
+				v, exists := orgFields[field]
+				if !exists {
+					t.Fatalf("missing required wire field %q in %s", field, string(rawOrg))
+				}
+				if strings.TrimSpace(string(v)) == "null" {
+					t.Fatalf("wire field %q must not serialize as null: %s", field, string(rawOrg))
+				}
+			}
+
+			var org api.RoomSidebarOrganization
+			dec := json.NewDecoder(strings.NewReader(string(rawOrg)))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&org); err != nil {
+				t.Fatalf("strict decode RoomSidebarOrganization failed: %v", err)
+			}
+			if org.SortMode != "default" && org.SortMode != "running-first" && org.SortMode != "manual" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"code":"INVALID_REQUEST","message":"Sidebar organization settings are invalid"}}`))
+				return
+			}
+			mu.Lock()
+			initialized = true
+			stored = org
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(api.RoomSidebarOrganizationState{
+				Organization: org,
+				UpdatedAt:    savedAt,
+			})
+		default:
+			t.Fatalf("unexpected method: %s", r.Method)
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_sidebar_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if _, err := cl.GetSidebarOrganization(ctx, "   "); err == nil {
+		t.Fatal("expected error for empty tenantID on GetSidebarOrganization")
+	}
+	if _, err := cl.PutSidebarOrganization(ctx, "", api.RoomSidebarOrganization{}); err == nil {
+		t.Fatal("expected error for empty tenantID on PutSidebarOrganization")
+	}
+
+	// 1. Uninitialized GET returns default organization with empty UpdatedAt.
+	initial, err := cl.GetSidebarOrganization(ctx, "ten_1")
+	if err != nil {
+		t.Fatalf("GetSidebarOrganization initial: %v", err)
+	}
+	if initial.UpdatedAt != "" || initial.Organization.SortMode != "default" ||
+		initial.Organization.PinnedOrder == nil || initial.Organization.ManualOrder == nil ||
+		initial.Organization.CustomSections == nil || initial.Organization.CollapsedSections == nil {
+		t.Fatalf("unexpected initial state: %+v", initial)
+	}
+
+	// 2. Zero-value PUT serializes non-null empty arrays/map and defaults sort_mode.
+	zeroRes, err := cl.PutSidebarOrganization(ctx, "ten_1", api.RoomSidebarOrganization{})
+	if err != nil || zeroRes.UpdatedAt != savedAt || zeroRes.Organization.SortMode != "default" {
+		t.Fatalf("PutSidebarOrganization zero-value: res=%+v err=%v", zeroRes, err)
+	}
+
+	// 3. Rich PUT round-trips full sorting, manual order, custom sections, and collapsed state.
+	rich := api.RoomSidebarOrganization{
+		SortMode:    "manual",
+		PinnedOrder: []string{"room_pin_1"},
+		ManualOrder: []string{"room_a", "room_b"},
+		CustomSections: []api.RoomSidebarCustomSection{
+			{ID: "sec_1", Name: "Release Ops", RoomIDs: []string{"room_ops"}},
+			{ID: "sec_empty", Name: "Backlog", RoomIDs: nil}, // nil must serialize as []
+		},
+		CollapsedSections: map[string]bool{
+			"custom:sec_1": true,
+		},
+	}
+	putRes, err := cl.PutSidebarOrganization(ctx, "ten_1", rich)
+	if err != nil {
+		t.Fatalf("PutSidebarOrganization rich: %v", err)
+	}
+	if putRes.UpdatedAt != savedAt || putRes.Organization.SortMode != "manual" ||
+		len(putRes.Organization.CustomSections) != 2 || putRes.Organization.CustomSections[1].RoomIDs == nil {
+		t.Fatalf("unexpected PutSidebarOrganization response: %+v", putRes)
+	}
+
+	// 4. Subsequent GET returns exact persisted state with UpdatedAt populated.
+	got, err := cl.GetSidebarOrganization(ctx, "ten_1")
+	if err != nil {
+		t.Fatalf("GetSidebarOrganization readback: %v", err)
+	}
+	if got.UpdatedAt != savedAt || got.Organization.SortMode != "manual" ||
+		len(got.Organization.PinnedOrder) != 1 || got.Organization.PinnedOrder[0] != "room_pin_1" ||
+		len(got.Organization.ManualOrder) != 2 || got.Organization.ManualOrder[0] != "room_a" ||
+		len(got.Organization.CustomSections) != 2 || got.Organization.CustomSections[0].Name != "Release Ops" ||
+		!got.Organization.CollapsedSections["custom:sec_1"] {
+		t.Fatalf("unexpected readback state: %+v", got)
+	}
+
+	// 5. Invalid sort_mode surfaces structured HTTP 400 APIError.
+	_, invalidErr := cl.PutSidebarOrganization(ctx, "ten_1", api.RoomSidebarOrganization{SortMode: "bogus"})
+	var apiErr *api.APIError
+	if !errors.As(invalidErr, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 APIError for invalid sort_mode, got %v", invalidErr)
+	}
+}
+
 func newTestSelfSignedTLS(t *testing.T) (tls.Certificate, string) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

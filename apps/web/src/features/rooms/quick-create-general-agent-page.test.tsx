@@ -1417,6 +1417,31 @@ describe("quick Local Agent creation", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
   });
+
+  it("omits main landmarks inside QuickCreateLocalAgentDialog while keeping standalone QuickCreateGeneralAgent accessible", async () => {
+    const { runtime } = await stalledRuntime();
+    renderCreation(runtime, "local");
+
+    await chooseLocalRuntime();
+    const dialog = await screen.findByRole("dialog", {
+      name: "Create local agent",
+    });
+    expect(
+      await within(dialog).findByText("Your Agent is ready"),
+    ).toBeVisible();
+    expect(within(dialog).queryByRole("main")).toBeNull();
+    expect(dialog.querySelectorAll("main")).toHaveLength(0);
+  });
+
+  it("keeps a main landmark when QuickCreateGeneralAgent is rendered standalone", async () => {
+    const { runtime } = await stalledRuntime();
+    renderCreation(runtime, "direct");
+
+    expect(await screen.findByText("Your Agent is ready")).toBeVisible();
+    expect(screen.getByRole("main")).toBeVisible();
+    expect(document.querySelectorAll("main")).toHaveLength(1);
+    expect(document.querySelectorAll("main main")).toHaveLength(0);
+  });
 });
 
 async function chooseLocalRuntime(name = "Jenny's Mac") {

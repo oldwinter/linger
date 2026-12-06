@@ -52,6 +52,7 @@ export type ServiceFeature =
   | "local_models_concurrency_probe"
   | "local_model_unavailable"
   | "model_gateway_unavailable"
+  | "byok_authentication_failed"
   | "local_models_external_holders"
   | "runtime_failure_detail"
   | "operation_background_wait"
@@ -77,7 +78,10 @@ export type ServiceFeature =
   | "local_models_download_source"
   | "quota_limit_metadata"
   | "subscription_pool_sync"
-  | "google_direct";
+  | "google_direct"
+  | "local_models_forward_compat"
+  | "local_speech_forward_compat"
+  | "windows_git_bash";
 export type JsonValue =
   | null
   | boolean
@@ -721,7 +725,10 @@ export type LocalSpeechRuntimeState =
   | "loading"
   | "loaded"
   | "error";
-export type LocalSpeechEngine = "sherpa-onnx" | "whisper.cpp";
+/**
+ * Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine). Engines outside sherpa-onnx and whisper.cpp travel only when runner.welcome service_features names local_speech_forward_compat.
+ */
+export type LocalSpeechEngine = string;
 export type LocalSpeechRequestedDevice = "gpu" | "cpu";
 export type LocalSpeechEffectiveDevice =
   | "cuda"
@@ -743,7 +750,10 @@ export type LocalSpeechFallbackReason =
   | "runtime_oom_fallback"
   | "yielded_to_llm"
   | "no_supported_gpu";
-export type LocalSpeechQualityRating = "fast-cjk" | "high-multilingual";
+/**
+ * Known speech quality tier, or empty string when a newer kit reports an unrecognized tier (empty string travels only when runner.welcome service_features names local_speech_forward_compat).
+ */
+export type LocalSpeechQualityRating = "fast-cjk" | "high-multilingual" | "";
 export type LocalSpeechModelState =
   | "absent"
   | "downloading"
@@ -2106,6 +2116,10 @@ export interface RunnerRuntimeDiagnostics {
   sent_at: Timestamp;
   revision: PositiveInteger;
   runtime_diagnostics: RuntimeDiagnostics;
+  /**
+   * Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.
+   */
+  windows_git_bash?: boolean;
 }
 /**
  * One herdr agent pane that just became blocked, or finished work (working to idle or done), on this Computer. Sent once per pane state change while connected; nothing is resent after a reconnect.
@@ -2202,7 +2216,7 @@ export interface LocalModelsSnapshot {
    */
   pools: LocalModelPool[];
   /**
-   * @maxItems 256
+   * @maxItems 1024
    */
   models: LocalModel[];
   debug?: LocalModelsDebugInfo;
@@ -4033,6 +4047,7 @@ export interface RuntimeExecutionFailure {
     | "session_not_found"
     | "protocol_incompatible"
     | "authentication_required"
+    | "byok_authentication_failed"
     | "network_error"
     | "rate_limited"
     | "model_unavailable"

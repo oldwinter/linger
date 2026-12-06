@@ -324,6 +324,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_concurrency_probe",
         "local_model_unavailable",
         "model_gateway_unavailable",
+        "byok_authentication_failed",
         "local_models_external_holders",
         "runtime_failure_detail",
         "operation_background_wait",
@@ -350,6 +351,9 @@ export const runnerGatewayEnvelopeSchema = {
         "quota_limit_metadata",
         "subscription_pool_sync",
         "google_direct",
+        "local_models_forward_compat",
+        "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     },
     ReasoningEffort: {
@@ -5002,7 +5006,7 @@ export const runnerGatewayEnvelopeSchema = {
         },
         models: {
           type: "array",
-          maxItems: 256,
+          maxItems: 1024,
           items: {
             $ref: "#/$defs/LocalModel",
           },
@@ -5264,12 +5268,17 @@ export const runnerGatewayEnvelopeSchema = {
       maxLength: 32,
     },
     LocalSpeechEngine: {
+      description:
+        "Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine). Engines outside sherpa-onnx and whisper.cpp travel only when runner.welcome service_features names local_speech_forward_compat.",
       type: "string",
-      enum: ["sherpa-onnx", "whisper.cpp"],
+      minLength: 1,
+      maxLength: 64,
     },
     LocalSpeechQualityRating: {
+      description:
+        "Known speech quality tier, or empty string when a newer kit reports an unrecognized tier (empty string travels only when runner.welcome service_features names local_speech_forward_compat).",
       type: "string",
-      enum: ["fast-cjk", "high-multilingual"],
+      enum: ["fast-cjk", "high-multilingual", ""],
     },
     LocalSpeechModelState: {
       type: "string",
@@ -7120,6 +7129,11 @@ export const runnerGatewayEnvelopeSchema = {
         },
         runtime_diagnostics: {
           $ref: "#/$defs/RuntimeDiagnostics",
+        },
+        windows_git_bash: {
+          description:
+            "Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.",
+          type: "boolean",
         },
       },
     },
@@ -9975,6 +9989,7 @@ export const runnerGatewayEnvelopeSchema = {
             "session_not_found",
             "protocol_incompatible",
             "authentication_required",
+            "byok_authentication_failed",
             "network_error",
             "rate_limited",
             "model_unavailable",

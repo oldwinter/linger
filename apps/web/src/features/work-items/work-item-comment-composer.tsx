@@ -100,7 +100,10 @@ export function WorkItemCommentComposer({
         </Button>
       </div>
       {createComment.error ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p
+          className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {createComment.error instanceof Error && createComment.error.message
             ? createComment.error.message
             : t(m.commentCouldNotBeAdded)}

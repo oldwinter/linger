@@ -10,13 +10,18 @@ const menu = (state: TrayMenuState) => trayMenu(state, en);
 const notice = (update: AnnouncedUpdate) => updateNotice(update, en);
 
 describe("trayMenu", () => {
-  it("leads with the status and ends with quit", () => {
+  it("leads with the status, offers running tasks shortcut when busy, and ends with quit", () => {
     const items = menu({
-      status: { tone: "busy", label: "Running 2 Tasks" },
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
       preventSleep: true,
       enrolled: true,
     });
     expect(items[0]).toEqual({ kind: "label", label: "Running 2 Tasks" });
+    expect(items[1]).toEqual({
+      kind: "action",
+      action: "open-action-center",
+      label: "View Running Tasks (2)…",
+    });
     expect(items).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
@@ -25,37 +30,62 @@ describe("trayMenu", () => {
     });
     const actions = items.flatMap((i) => (i.kind === "action" ? i.action : []));
     expect(actions).toEqual([
+      "open-action-center",
       "open",
       "quick-note",
       "enroll",
       "toggle-prevent-sleep",
       "mobile-companion",
+      "toggle-hud-island",
       "show-logs",
       "save-diagnostics",
       "quit",
     ]);
   });
 
-  it("offers a new note next to opening the app", () => {
-    const items = menu({
-      status: { tone: "online", label: "Online" },
+  it("offers Action Center next to New Note when enrolled and idle, and omits it before setup completes", () => {
+    const idleItems = menu({
+      status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
       enrolled: true,
     });
-    const open = items.findIndex(
+    const open = idleItems.findIndex(
       (item) => item.kind === "action" && item.action === "open",
     );
-    expect(items[open + 1]).toEqual({
+    expect(idleItems[open + 1]).toEqual({
       kind: "action",
       action: "quick-note",
       label: "New Note",
     });
+    expect(idleItems[open + 2]).toEqual({
+      kind: "action",
+      action: "open-action-center",
+      label: "Action Center…",
+    });
+    expect(
+      idleItems.filter(
+        (item) =>
+          item.kind === "action" && item.action === "open-action-center",
+      ),
+    ).toHaveLength(1);
+
+    const setupItems = menu({
+      status: { tone: "setup", label: "Not Connected", running: 0 },
+      preventSleep: false,
+      enrolled: false,
+    });
+    expect(
+      setupItems.some(
+        (item) =>
+          item.kind === "action" && item.action === "open-action-center",
+      ),
+    ).toBe(false);
   });
 
   it("offers Send Diagnostics only while a receiver is set up", () => {
     const actions = (canSendDiagnostics: boolean) =>
       menu({
-        status: { tone: "error", label: "Offline" },
+        status: { tone: "error", label: "Offline", running: 0 },
         preventSleep: false,
         enrolled: true,
         canSendDiagnostics,
@@ -69,7 +99,7 @@ describe("trayMenu", () => {
   it("connects an unenrolled computer and reconnects an enrolled one", () => {
     const label = (enrolled: boolean) =>
       menu({
-        status: { tone: "setup", label: "Not Connected" },
+        status: { tone: "setup", label: "Not Connected", running: 0 },
         preventSleep: false,
         enrolled,
       }).find((i) => i.kind === "action" && i.action === "enroll");
@@ -80,17 +110,22 @@ describe("trayMenu", () => {
   it("offers a downloaded update and says when it waits for tasks", () => {
     const items = (waiting: boolean) =>
       menu({
-        status: { tone: "busy", label: "Running 1 Task" },
+        status: { tone: "busy", label: "Running 1 Task", running: 1 },
         preventSleep: false,
         enrolled: true,
         update: { kind: waiting ? "waiting" : "ready", version: "0.17.0" },
-      }).slice(0, 2);
+      }).slice(0, 3);
     expect(items(false)[1]).toEqual({
+      kind: "action",
+      action: "open-action-center",
+      label: "View Running Task (1)…",
+    });
+    expect(items(false)[2]).toEqual({
       kind: "action",
       action: "install-update",
       label: "Restart to Update (0.17.0)",
     });
-    expect(items(true)[1]).toEqual({
+    expect(items(true)[2]).toEqual({
       kind: "label",
       label: "Updating to 0.17.0 When Tasks Finish",
     });
@@ -98,7 +133,7 @@ describe("trayMenu", () => {
 
   it("shows a download in progress", () => {
     const items = menu({
-      status: { tone: "online", label: "Online" },
+      status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
       enrolled: true,
       update: { kind: "downloading", version: "0.17.0" },
@@ -111,7 +146,7 @@ describe("trayMenu", () => {
 
   it("says why an update failed and offers to try again", () => {
     const items = menu({
-      status: { tone: "online", label: "Online" },
+      status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
       enrolled: true,
       update: { kind: "failed", error: `Couldn't unpack ${"x".repeat(200)}` },
@@ -129,7 +164,7 @@ describe("trayMenu", () => {
 
   it("offers Check for Updates while idle, shows Checking while checking, and omits update items when updater state is absent", () => {
     const idleItems = menu({
-      status: { tone: "online", label: "Online" },
+      status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
       enrolled: true,
       update: { kind: "idle" },
@@ -141,7 +176,7 @@ describe("trayMenu", () => {
     });
 
     const checkingItems = menu({
-      status: { tone: "online", label: "Online" },
+      status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
       enrolled: true,
       update: { kind: "checking" },
@@ -152,7 +187,7 @@ describe("trayMenu", () => {
     });
 
     const absentItems = menu({
-      status: { tone: "online", label: "Online" },
+      status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
       enrolled: true,
     });
@@ -161,7 +196,7 @@ describe("trayMenu", () => {
 
   it("links a release this installation cannot apply itself", () => {
     const item = menu({
-      status: { tone: "online", label: "Online" },
+      status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
       enrolled: true,
       update: {
@@ -192,12 +227,12 @@ describe("trayMenu", () => {
     };
 
     const single = menu({
-      status: { tone: "busy", label: "Running 1 Task" },
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
       preventSleep: false,
       enrolled: true,
       computerUseApps: [notes],
     });
-    expect(single[1]).toEqual({
+    expect(single[2]).toEqual({
       kind: "submenu",
       label: "Computer Use",
       icon: "computer-use",
@@ -212,12 +247,12 @@ describe("trayMenu", () => {
     });
 
     const multi = menu({
-      status: { tone: "busy", label: "Running 2 Tasks" },
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
       preventSleep: false,
       enrolled: true,
       computerUseApps: [notes, safari],
     });
-    expect(multi[1]).toEqual({
+    expect(multi[2]).toEqual({
       kind: "submenu",
       label: "Computer Use",
       icon: "computer-use",
@@ -243,6 +278,68 @@ describe("trayMenu", () => {
       ],
     });
   });
+
+  it("offers Dynamic Island HUD toggle and 1-click Reset HUD to Top Center when visible or repositioned", () => {
+    const hidden = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      hudIslandVisible: false,
+      hudIslandCustomPosition: false,
+    });
+    expect(hidden).toContainEqual({
+      kind: "action",
+      action: "toggle-hud-island",
+      label: "Dynamic Island HUD",
+      checked: false,
+    });
+    expect(
+      hidden.some(
+        (i) => i.kind === "action" && i.action === "reset-hud-island-position",
+      ),
+    ).toBe(false);
+
+    const visible = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      hudIslandVisible: true,
+      hudIslandCustomPosition: true,
+    });
+    expect(visible).toContainEqual({
+      kind: "action",
+      action: "toggle-hud-island",
+      label: "Dynamic Island HUD",
+      checked: true,
+    });
+    expect(visible).toContainEqual({
+      kind: "action",
+      action: "reset-hud-island-position",
+      label: "Reset HUD to Top Center",
+    });
+
+    const zh = translator("zh-CN");
+    const visibleZh = trayMenu(
+      {
+        status: { tone: "online", label: zhCN.status.idle, running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        hudIslandVisible: true,
+      },
+      zh,
+    );
+    expect(visibleZh).toContainEqual({
+      kind: "action",
+      action: "toggle-hud-island",
+      label: zhCN.tray.hudIsland,
+      checked: true,
+    });
+    expect(visibleZh).toContainEqual({
+      kind: "action",
+      action: "reset-hud-island-position",
+      label: zhCN.tray.resetHudPosition,
+    });
+  });
 });
 
 describe("updateNotice", () => {
@@ -265,7 +362,7 @@ describe("the tray in Chinese", () => {
     const zh = translator("zh-CN");
     const items = trayMenu(
       {
-        status: { tone: "online", label: zhCN.status.idle },
+        status: { tone: "online", label: zhCN.status.idle, running: 0 },
         preventSleep: false,
         enrolled: true,
         update: { kind: "ready", version: "0.17.0" },
@@ -276,6 +373,11 @@ describe("the tray in Chinese", () => {
       kind: "action",
       action: "quick-note",
       label: zhCN.tray.newNote,
+    });
+    expect(items).toContainEqual({
+      kind: "action",
+      action: "open-action-center",
+      label: zhCN.tray.actionCenter,
     });
     expect(items).toContainEqual({
       kind: "action",
@@ -298,9 +400,27 @@ describe("the tray in Chinese", () => {
       body: zhCN.tray.ready.replace("{version}", "0.17.0"),
     });
 
+    const busyZh = trayMenu(
+      {
+        status: {
+          tone: "busy",
+          label: zhCN.status.running.other.replace("{count}", "2"),
+          running: 2,
+        },
+        preventSleep: false,
+        enrolled: true,
+      },
+      zh,
+    );
+    expect(busyZh[1]).toEqual({
+      kind: "action",
+      action: "open-action-center",
+      label: zhCN.tray.viewRunningTasks.other.replace("{count}", "2"),
+    });
+
     const idleZh = trayMenu(
       {
-        status: { tone: "online", label: zhCN.status.idle },
+        status: { tone: "online", label: zhCN.status.idle, running: 0 },
         preventSleep: false,
         enrolled: true,
         update: { kind: "idle" },
@@ -319,7 +439,7 @@ describe("the tray in Chinese", () => {
     for (const scope of ["web", "backend"] as const) {
       expect(
         menu({
-          status: { tone: "online", label: "Online" },
+          status: { tone: "online", label: "Online", running: 0 },
           preventSleep: false,
           enrolled: true,
           update: { kind: "ready", version: "0.1.10-v2test.1", scope },
@@ -331,7 +451,7 @@ describe("the tray in Chinese", () => {
       });
       expect(
         menu({
-          status: { tone: "online", label: "Online" },
+          status: { tone: "online", label: "Online", running: 0 },
           preventSleep: false,
           enrolled: true,
           update: { kind: "downloading", version: "0.1.10-v2test.1", scope },
@@ -342,18 +462,18 @@ describe("the tray in Chinese", () => {
       });
       expect(
         menu({
-          status: { tone: "busy", label: "Running 1 Task" },
+          status: { tone: "busy", label: "Running 1 Task", running: 1 },
           preventSleep: false,
           enrolled: true,
           update: { kind: "waiting", version: "0.1.10-v2test.1", scope },
-        })[1],
+        })[2],
       ).toEqual({
         kind: "label",
         label: "Will Update Services When Tasks Finish",
       });
       expect(
         menu({
-          status: { tone: "online", label: "Online" },
+          status: { tone: "online", label: "Online", running: 0 },
           preventSleep: false,
           enrolled: true,
           update: { kind: "installing", version: "0.1.10-v2test.1", scope },
@@ -365,7 +485,7 @@ describe("the tray in Chinese", () => {
       expect(
         trayMenu(
           {
-            status: { tone: "online", label: zhCN.status.idle },
+            status: { tone: "online", label: zhCN.status.idle, running: 0 },
             preventSleep: false,
             enrolled: true,
             update: { kind: "ready", version: "0.1.10-v2test.1", scope },
@@ -382,7 +502,7 @@ describe("the tray in Chinese", () => {
     // Shell major updates keep Restart to Update wording.
     expect(
       menu({
-        status: { tone: "online", label: "Online" },
+        status: { tone: "online", label: "Online", running: 0 },
         preventSleep: false,
         enrolled: true,
         update: { kind: "ready", version: "0.2.0", scope: "shell" },
@@ -392,5 +512,46 @@ describe("the tray in Chinese", () => {
       action: "install-update",
       label: "Restart to Update (0.2.0)",
     });
+
+    // Waiting state offers both immediate force-install and cancel-wait actions.
+    const waitingShell = menu({
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "waiting", version: "0.3.4" },
+    });
+    expect(waitingShell.slice(2, 5)).toEqual([
+      { kind: "label", label: "Updating to 0.3.4 When Tasks Finish" },
+      {
+        kind: "action",
+        action: "install-update-now",
+        label: "Stop Tasks & Update Now (0.3.4)",
+      },
+      {
+        kind: "action",
+        action: "cancel-update-wait",
+        label: "Cancel Waiting",
+      },
+    ]);
+
+    const waitingService = menu({
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "waiting", version: "0.3.4", scope: "backend" },
+    });
+    expect(waitingService.slice(2, 5)).toEqual([
+      { kind: "label", label: "Will Update Services When Tasks Finish" },
+      {
+        kind: "action",
+        action: "install-update-now",
+        label: "Stop Tasks & Update Services Now",
+      },
+      {
+        kind: "action",
+        action: "cancel-update-wait",
+        label: "Cancel Waiting",
+      },
+    ]);
   });
 });

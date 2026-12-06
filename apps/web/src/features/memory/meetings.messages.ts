@@ -160,4 +160,20 @@ export const meetingsMessages = defineMessages("meetings", {
   copyActions: "Copy actions",
   outcomesProgress: "{done} of {total} done",
   resumedAt: "Resumed at {position} / {duration}",
+  ranTogether:
+    "{later} began {minutes} after {earlier}, while it was still underway.",
+  secondsCount: { one: "{count} second", other: "{count} seconds" },
+  minutesCount: { one: "{count} minute", other: "{count} minutes" },
+  hoursCount: { one: "{count} hour", other: "{count} hours" },
+  speakerSpokeFor: "{speaker} spoke for {duration}.",
+  roomQuietFor: "The room was quiet for {duration}.",
+  quiet: "Quiet",
+  minutesPassed: {
+    one: "{count} minute passed",
+    other: "{count} minutes passed",
+  },
+  hoursPassed: {
+    one: "{count} hour passed",
+    other: "{count} hours passed",
+  },
 });

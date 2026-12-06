@@ -3,6 +3,7 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createZstdDecompress } from "node:zlib";
+import { isWindowsReservedName } from "@linger/service-kit";
 import { x as extractTar, type ReadEntry } from "tar";
 import {
   DEFAULT_MAX_ZIP_BYTES,
@@ -35,28 +36,89 @@ function createByteLimiter(getMaxBytes: () => number): Transform {
   });
 }
 
+const ALLOWED_TAR_ENTRY_TYPES = new Set([
+  "File",
+  "OldFile",
+  "ContiguousFile",
+  "Directory",
+  "SymbolicLink",
+  "Link",
+]);
+
+function hasTarControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isAppleDoubleTarEntry(
+  entry: ReadEntry,
+  strippedParts: readonly string[],
+): boolean {
+  if (
+    entry.type !== "File" &&
+    entry.type !== "OldFile" &&
+    entry.type !== "ContiguousFile"
+  ) {
+    return false;
+  }
+  const leaf = strippedParts[strippedParts.length - 1];
+  return Boolean(leaf && leaf.startsWith("._"));
+}
+
+function tarStrippedParts(rawPath: string, strip: number): string[] {
+  return rawPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((part) => part.length > 0 && part !== ".")
+    .slice(strip);
+}
+
 function validateTarEntry(
   entry: ReadEntry,
   resolvedDest: string,
   strip: number,
 ): Error | undefined {
+  if (!ALLOWED_TAR_ENTRY_TYPES.has(entry.type)) {
+    return new Error(
+      `Unsupported tar archive entry type rejected: ${entry.type}`,
+    );
+  }
   const rawPath = entry.path;
-  if (!rawPath || rawPath.includes("\0")) {
+  if (!rawPath || hasTarControlChar(rawPath)) {
     return new Error(`Unsafe tar archive entry rejected: ${rawPath}`);
   }
   const normalized = rawPath.replace(/\\/g, "/");
+  const segments = normalized.split("/");
   if (
     normalized.startsWith("/") ||
     /^[A-Za-z]:/.test(normalized) ||
-    normalized.split("/").includes("..")
+    segments.includes("..")
   ) {
     return new Error(`Unsafe tar archive entry rejected: ${rawPath}`);
   }
 
-  const strippedParts = normalized
-    .split("/")
+  const strippedParts = segments
     .filter((part) => part.length > 0 && part !== ".")
     .slice(strip);
+  const appleDouble = isAppleDoubleTarEntry(entry, strippedParts);
+  const partsToValidate = appleDouble
+    ? strippedParts.slice(0, -1)
+    : strippedParts;
+  const leaf = strippedParts[strippedParts.length - 1];
+  if (
+    partsToValidate.some(
+      (part) =>
+        part.includes(":") || /[. ]$/.test(part) || isWindowsReservedName(part),
+    ) ||
+    (appleDouble &&
+      leaf !== undefined &&
+      (leaf.includes(":") || leaf.endsWith(" ")))
+  ) {
+    return new Error(`Unsafe tar archive entry rejected: ${rawPath}`);
+  }
   const entryTarget = path.resolve(resolvedDest, ...strippedParts);
   const entryRel = path.relative(resolvedDest, entryTarget);
   if (entryRel.startsWith("..") || path.isAbsolute(entryRel)) {
@@ -67,7 +129,7 @@ function validateTarEntry(
 
   if (entry.type === "SymbolicLink" || entry.type === "Link") {
     const linkpath = entry.linkpath;
-    if (!linkpath || linkpath.includes("\0")) {
+    if (!linkpath || hasTarControlChar(linkpath)) {
       return new Error(`Unsafe tar link entry rejected: ${rawPath}`);
     }
     const normalizedLink = linkpath.replace(/\\/g, "/");
@@ -168,11 +230,16 @@ export async function extractArchiveFallback(
           extractor.abort(err);
         }
       },
-      filter: (_entryPath, entry) => {
+      filter: (entryPath, entry) => {
         if (validationError) return false;
         entries += 1;
         const size =
           "size" in entry && typeof entry.size === "number" ? entry.size : 0;
+        if (!Number.isFinite(size) || size < 0) {
+          limitError = new Error("Archive exceeds extraction limit.");
+          limiter.destroy(limitError);
+          return false;
+        }
         extractedBytes += size;
         if (
           entries > maxEntries ||
@@ -181,6 +248,20 @@ export async function extractArchiveFallback(
         ) {
           limitError = new Error("Archive exceeds extraction limit.");
           limiter.destroy(limitError);
+          return false;
+        }
+        if (
+          "type" in entry &&
+          isAppleDoubleTarEntry(
+            entry,
+            tarStrippedParts(
+              "path" in entry && typeof entry.path === "string"
+                ? entry.path
+                : entryPath,
+              strip,
+            ),
+          )
+        ) {
           return false;
         }
         return !limitError;

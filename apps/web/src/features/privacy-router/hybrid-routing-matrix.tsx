@@ -8,6 +8,7 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import {
@@ -16,6 +17,7 @@ import {
   SettingsRowText,
 } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -106,6 +108,26 @@ interface ThresholdDraft {
   readonly maxConsecutiveToolErrors: string;
 }
 
+interface ThresholdErrors {
+  readonly latencyBudgetMs?: string;
+  readonly minConfidencePct?: string;
+  readonly maxConsecutiveToolErrors?: string;
+}
+
+function parseStrictInteger(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function parseStrictDecimal(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : null;
+}
+
 function draftFromPolicy(policy: TaskRoutingPolicy): ThresholdDraft {
   return {
     latencyBudgetMs: String(policy.latencyBudgetMs),
@@ -128,12 +150,41 @@ export function HybridRoutingMatrix({
   const [drafts, setDrafts] = useState<
     Partial<Record<HybridTaskKind, ThresholdDraft>>
   >({});
+  const [errorsByKind, setErrorsByKind] = useState<
+    Partial<Record<HybridTaskKind, ThresholdErrors>>
+  >({});
+
+  function clearKindErrors(kind: HybridTaskKind) {
+    setErrorsByKind((current) => {
+      if (!current[kind]) return current;
+      const next = { ...current };
+      delete next[kind];
+      return next;
+    });
+  }
+
+  function clearFieldError(kind: HybridTaskKind, field: keyof ThresholdErrors) {
+    setErrorsByKind((current) => {
+      const existing = current[kind];
+      if (!existing?.[field]) return current;
+      const nextKindErrors = { ...existing };
+      delete nextKindErrors[field];
+      if (Object.keys(nextKindErrors).length === 0) {
+        const next = { ...current };
+        delete next[kind];
+        return next;
+      }
+      return { ...current, [kind]: nextKindErrors };
+    });
+  }
 
   function toggleThresholds(kind: HybridTaskKind, policy: TaskRoutingPolicy) {
     if (expandedKind === kind) {
+      clearKindErrors(kind);
       setExpandedKind(null);
       return;
     }
+    clearKindErrors(kind);
     setDrafts((current) => ({
       ...current,
       [kind]: draftFromPolicy(policy),
@@ -143,25 +194,39 @@ export function HybridRoutingMatrix({
 
   function saveThresholds(kind: HybridTaskKind, policy: TaskRoutingPolicy) {
     const draft = drafts[kind] ?? draftFromPolicy(policy);
-    const latency = Number.parseInt(draft.latencyBudgetMs, 10);
-    const confidencePct = Number.parseFloat(draft.minConfidencePct);
-    const toolErrors = Number.parseInt(draft.maxConsecutiveToolErrors, 10);
+    const latency = parseStrictInteger(draft.latencyBudgetMs);
+    const confidencePct = parseStrictDecimal(draft.minConfidencePct);
+    const toolErrors = parseStrictInteger(draft.maxConsecutiveToolErrors);
 
+    const nextErrors: {
+      latencyBudgetMs?: string;
+      minConfidencePct?: string;
+      maxConsecutiveToolErrors?: string;
+    } = {};
+
+    if (latency === null || latency < 500) {
+      nextErrors.latencyBudgetMs = t(m.latencyBudgetError);
+    }
+    if (confidencePct === null || confidencePct < 0 || confidencePct > 100) {
+      nextErrors.minConfidencePct = t(m.minConfidenceError);
+    }
+    if (toolErrors === null || toolErrors < 1) {
+      nextErrors.maxConsecutiveToolErrors = t(m.maxToolErrorsError);
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrorsByKind((current) => ({
+        ...current,
+        [kind]: nextErrors,
+      }));
+      return;
+    }
+
+    clearKindErrors(kind);
     onUpdatePolicy(kind, {
-      latencyBudgetMs:
-        Number.isFinite(latency) && latency >= 500
-          ? latency
-          : policy.latencyBudgetMs,
-      minConfidence:
-        Number.isFinite(confidencePct) &&
-        confidencePct >= 0 &&
-        confidencePct <= 100
-          ? Math.round(confidencePct) / 100
-          : policy.minConfidence,
-      maxConsecutiveToolErrors:
-        Number.isFinite(toolErrors) && toolErrors >= 1
-          ? toolErrors
-          : policy.maxConsecutiveToolErrors,
+      latencyBudgetMs: latency!,
+      minConfidence: Math.round(confidencePct!) / 100,
+      maxConsecutiveToolErrors: toolErrors!,
     });
     setExpandedKind(null);
   }
@@ -176,6 +241,12 @@ export function HybridRoutingMatrix({
           const isExpanded =
             expandedKind === kind && policy.tier === "local_first_escalate";
           const draft = drafts[kind] ?? draftFromPolicy(policy);
+          const errors = errorsByKind[kind];
+          const hasErrors = Boolean(
+            errors?.latencyBudgetMs ||
+            errors?.minConfidencePct ||
+            errors?.maxConsecutiveToolErrors,
+          );
 
           const badge =
             policy.tier === "local_only" ? (
@@ -196,50 +267,53 @@ export function HybridRoutingMatrix({
           return (
             <div data-routing-row={kind} key={kind}>
               <SettingsRow icon={<Icon icon={rowIcon} size={16} />}>
-                <SettingsRowText
-                  description={t(workloadDescMessage(kind))}
-                  title={workloadName}
-                />
+                <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                  <SettingsRowText
+                    description={t(workloadDescMessage(kind))}
+                    title={workloadName}
+                  />
 
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  {badge}
+                  <div className="flex flex-wrap items-center gap-2 sm:shrink-0 sm:justify-end">
+                    {badge}
 
-                  {policy.tier === "local_first_escalate" ? (
-                    <Button
-                      aria-expanded={isExpanded}
-                      data-routing-thresholds-toggle={kind}
-                      onClick={() => toggleThresholds(kind, policy)}
-                      size="compact"
-                      tone="ghost"
-                    >
-                      <Icon icon={SlidersHorizontalIcon} size={14} />
-                      {t(m.thresholdsToggle)}
-                    </Button>
-                  ) : null}
+                    {policy.tier === "local_first_escalate" ? (
+                      <Button
+                        aria-controls={`routing-thresholds-${kind}`}
+                        aria-expanded={isExpanded}
+                        data-routing-thresholds-toggle={kind}
+                        onClick={() => toggleThresholds(kind, policy)}
+                        size="compact"
+                        tone="ghost"
+                      >
+                        <Icon icon={SlidersHorizontalIcon} size={14} />
+                        {t(m.thresholdsToggle)}
+                      </Button>
+                    ) : null}
 
-                  <div className="w-48">
-                    <Select
-                      aria-label={t(m.routingTierAria, {
-                        workload: workloadName,
-                      })}
-                      disabled={isSaving}
-                      onValueChange={(value) => {
-                        if (isRoutingTier(value)) {
-                          onUpdatePolicy(kind, {
-                            tier: value,
-                            requirePrivacyAirlockOnCloud:
-                              value !== "cloud_direct",
-                          });
-                        }
-                      }}
-                      value={policy.tier}
-                    >
-                      {ROUTING_TIERS.map((tier) => (
-                        <SelectItem key={tier} value={tier}>
-                          {t(tierLabelMessage(tier))}
-                        </SelectItem>
-                      ))}
-                    </Select>
+                    <div className="w-full sm:w-48">
+                      <Select
+                        aria-label={t(m.routingTierAria, {
+                          workload: workloadName,
+                        })}
+                        disabled={isSaving}
+                        onValueChange={(value) => {
+                          if (isRoutingTier(value)) {
+                            onUpdatePolicy(kind, {
+                              tier: value,
+                              requirePrivacyAirlockOnCloud:
+                                value !== "cloud_direct",
+                            });
+                          }
+                        }}
+                        value={policy.tier}
+                      >
+                        {ROUTING_TIERS.map((tier) => (
+                          <SelectItem key={tier} value={tier}>
+                            {t(tierLabelMessage(tier))}
+                          </SelectItem>
+                        ))}
+                      </Select>
+                    </div>
                   </div>
                 </div>
               </SettingsRow>
@@ -248,62 +322,90 @@ export function HybridRoutingMatrix({
                 <div
                   className="border-t border-border/60 bg-muted/40 px-4 py-3"
                   data-routing-thresholds-editor={kind}
+                  id={`routing-thresholds-${kind}`}
                 >
                   <p className="mb-2.5 text-xs font-medium text-app-ink">
                     {t(m.thresholdsHeading)}
                   </p>
+                  {hasErrors ? (
+                    <div className="mb-3">
+                      <FormFeedback tone="danger">
+                        {t(m.thresholdsValidationSummary)}
+                      </FormFeedback>
+                    </div>
+                  ) : null}
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <Field
+                      className="tabular-nums"
+                      error={errors?.latencyBudgetMs}
                       inputMode="numeric"
                       label={t(m.latencyBudgetLabel)}
                       min={500}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        clearFieldError(kind, "latencyBudgetMs");
                         setDrafts((current) => ({
                           ...current,
                           [kind]: {
                             ...draft,
                             latencyBudgetMs: event.target.value,
                           },
-                        }))
-                      }
+                        }));
+                      }}
                       type="number"
                       value={draft.latencyBudgetMs}
                     />
                     <Field
+                      className="tabular-nums"
+                      error={errors?.minConfidencePct}
                       inputMode="numeric"
                       label={t(m.minConfidenceLabel)}
                       max={100}
                       min={0}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        clearFieldError(kind, "minConfidencePct");
                         setDrafts((current) => ({
                           ...current,
                           [kind]: {
                             ...draft,
                             minConfidencePct: event.target.value,
                           },
-                        }))
-                      }
+                        }));
+                      }}
                       type="number"
                       value={draft.minConfidencePct}
                     />
                     <Field
+                      className="tabular-nums"
+                      error={errors?.maxConsecutiveToolErrors}
                       inputMode="numeric"
                       label={t(m.maxToolErrorsLabel)}
                       min={1}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        clearFieldError(kind, "maxConsecutiveToolErrors");
                         setDrafts((current) => ({
                           ...current,
                           [kind]: {
                             ...draft,
                             maxConsecutiveToolErrors: event.target.value,
                           },
-                        }))
-                      }
+                        }));
+                      }}
                       type="number"
                       value={draft.maxConsecutiveToolErrors}
                     />
                   </div>
-                  <div className="mt-3 flex justify-end">
+                  <div className="mt-3 flex flex-wrap justify-end gap-2">
+                    <Button
+                      disabled={isSaving}
+                      onClick={() => {
+                        clearKindErrors(kind);
+                        setExpandedKind(null);
+                      }}
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {t(commonMessages.cancel)}
+                    </Button>
                     <Button
                       loading={isSaving}
                       onClick={() => saveThresholds(kind, policy)}

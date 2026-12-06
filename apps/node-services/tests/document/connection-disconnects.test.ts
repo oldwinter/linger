@@ -30,8 +30,10 @@ describe("ConnectionDisconnects", () => {
 
     first.release();
     first.release();
+    expect(disconnects.hasHolders("document_1")).toBe(true);
     expect(disconnects.size).toBe(1);
     second.release();
+    expect(disconnects.hasHolders("document_1")).toBe(false);
     expect(disconnects.size).toBe(0);
 
     // With no holder a disconnect has nothing to cover and keeps no entry.

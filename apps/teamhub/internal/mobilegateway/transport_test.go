@@ -2,15 +2,27 @@ package mobilegateway
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/curve25519"
 )
 
 func TestDirectURLsFromAddrs(t *testing.T) {
@@ -108,7 +120,28 @@ func TestCheckRelayDialAddressEnforcesPublicOnly(t *testing.T) {
 			t.Errorf("checkRelayDialAddress(%q, false) = %v, want nil", addr, err)
 		}
 	}
-	for _, addr := range []string{"169.254.169.254:80", "0.0.0.0:7787", "224.0.0.1:7787"} {
+	for _, addr := range []string{
+		"169.254.169.254:80",
+		"100.100.100.200:80",
+		"[fd00:ec2::254]:80",
+		"[fd00:ec2::254%en0]:80",
+		"[fe80::1%en0]:7787",
+		"[::1%lo0]:7787",
+		"2852039166:80",
+		"0.0.0.0:7787",
+		"0.1.2.3:7787",
+		"[64:ff9b::7f00:1]:7787",
+		"[64:ff9b:1::1]:7787",
+		"[2002:7f00:1::]:7787",
+		"[2001::1]:7787",
+		"198.18.0.1:7787",
+		"240.0.0.1:7787",
+		"255.255.255.255:7787",
+		"224.0.0.1:7787",
+		"[100::1]:7787",
+		"[fec0::1]:7787",
+		"[::ffff:0.1.2.3]:7787",
+	} {
 		if err := checkRelayDialAddress(addr, false); !errors.Is(err, errRelayAddress) {
 			t.Errorf("checkRelayDialAddress(%q, false) = %v, want errRelayAddress", addr, err)
 		}
@@ -116,8 +149,18 @@ func TestCheckRelayDialAddressEnforcesPublicOnly(t *testing.T) {
 			t.Errorf("checkRelayDialAddress(%q, true) = %v, want errRelayAddress", addr, err)
 		}
 	}
-	if err := checkRelayDialAddress("120.26.232.218:7787", true); err != nil {
-		t.Errorf("public address rejected: %v", err)
+	for _, addr := range []string{"192.0.2.1:7787", "203.0.113.7:7787", "[2001:db8::1]:7787"} {
+		if err := checkRelayDialAddress(addr, true); !errors.Is(err, errRelayAddress) {
+			t.Errorf("checkRelayDialAddress(%q, true) = %v, want errRelayAddress", addr, err)
+		}
+	}
+	for _, addr := range []string{"120.26.232.218:7787", "[2606:4700:4700::1111]:443"} {
+		if err := checkRelayDialAddress(addr, true); err != nil {
+			t.Errorf("public address %q rejected: %v", addr, err)
+		}
+	}
+	if dialer := relayDialer(true); dialer.Proxy != nil {
+		t.Error("relayDialer(true).Proxy must be nil")
 	}
 }
 
@@ -162,4 +205,356 @@ func TestGatewaySetRelaysConcurrentWithShutdown(t *testing.T) {
 	runDone.Wait()
 	close(stopWriters)
 	writers.Wait()
+}
+
+type testRelayServer struct {
+	identityPub  ed25519.PublicKey
+	identityPriv ed25519.PrivateKey
+	sign         bool
+	forceBadSig  bool
+	helloCount   atomic.Int32
+	activeMu     sync.Mutex
+	activeSlot   *websocket.Conn
+	slotReplaced atomic.Int32
+}
+
+func (r *testRelayServer) handleHost(w http.ResponseWriter, req *http.Request) {
+	u := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	conn, err := u.Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	relayPriv := make([]byte, curve25519.ScalarSize)
+	_, _ = rand.Read(relayPriv)
+	relayPub, err := curve25519.X25519(relayPriv, curve25519.Basepoint)
+	if err != nil {
+		return
+	}
+	nonce := make([]byte, 24)
+	_, _ = rand.Read(nonce)
+
+	msg := relayMessage{
+		Type:     "challenge",
+		RelayKey: base64.RawURLEncoding.EncodeToString(relayPub),
+		Nonce:    base64.RawURLEncoding.EncodeToString(nonce),
+	}
+	if r.sign && len(r.identityPriv) == ed25519.PrivateKeySize {
+		hostEndpoint := strings.ToLower(req.Host) + req.URL.Path
+		sig := ed25519.Sign(r.identityPriv, relayChallengeSignatureInput(relayPub, nonce, hostEndpoint))
+		if r.forceBadSig {
+			sig[0] ^= 0xff
+		}
+		msg.RelayIdentityKey = base64.RawURLEncoding.EncodeToString(r.identityPub)
+		msg.ChallengeSig = base64.RawURLEncoding.EncodeToString(sig)
+	}
+	if err := conn.WriteJSON(msg); err != nil {
+		return
+	}
+	var hello relayMessage
+	if err := conn.ReadJSON(&hello); err != nil {
+		return
+	}
+	r.helloCount.Add(1)
+	if hello.Type != "hello" {
+		return
+	}
+	hostKey, err1 := base64.RawURLEncoding.DecodeString(hello.HostKey)
+	proof, err2 := base64.RawURLEncoding.DecodeString(hello.Proof)
+	if err1 != nil || err2 != nil || len(hostKey) != 32 {
+		_ = conn.WriteJSON(relayMessage{Type: "error", Code: "BAD_PROOF"})
+		return
+	}
+	shared, err := curve25519.X25519(relayPriv, hostKey)
+	if err != nil {
+		_ = conn.WriteJSON(relayMessage{Type: "error", Code: "BAD_PROOF"})
+		return
+	}
+	mac := hmac.New(sha256.New, shared)
+	mac.Write([]byte(relayProofLabel))
+	mac.Write(nonce)
+	mac.Write(hostKey)
+	if !hmac.Equal(mac.Sum(nil), proof) {
+		_ = conn.WriteJSON(relayMessage{Type: "error", Code: "BAD_PROOF"})
+		return
+	}
+	r.activeMu.Lock()
+	if r.activeSlot != nil {
+		r.slotReplaced.Add(1)
+		_ = r.activeSlot.Close()
+	}
+	r.activeSlot = conn
+	r.activeMu.Unlock()
+
+	if err := conn.WriteJSON(relayMessage{Type: "ready"}); err != nil {
+		return
+	}
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+	}
+}
+
+func spkiPinOfServer(srv *httptest.Server) string {
+	sum := sha256.Sum256(srv.Certificate().RawSubjectPublicKeyInfo)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func TestRelayControlSPKIPinningRotationAndTLSDowngrade(t *testing.T) {
+	t.Parallel()
+
+	idPub, idPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idPubB64 := base64.RawURLEncoding.EncodeToString(idPub)
+
+	relayA := &testRelayServer{identityPub: idPub, identityPriv: idPriv, sign: true}
+	muxA := http.NewServeMux()
+	muxA.HandleFunc("/v1/host", relayA.handleHost)
+	srvA := httptest.NewTLSServer(muxA)
+	defer srvA.Close()
+
+	relayB := &testRelayServer{identityPub: idPub, identityPriv: idPriv, sign: true}
+	muxB := http.NewServeMux()
+	muxB.HandleFunc("/v1/host", relayB.handleHost)
+	srvB := httptest.NewTLSServer(muxB)
+	defer srvB.Close()
+
+	pinA := spkiPinOfServer(srvA)
+	pinB := spkiPinOfServer(srvB)
+	wrongPin := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	wssA := "wss" + strings.TrimPrefix(srvA.URL, "https")
+	wssB := "wss" + strings.TrimPrefix(srvB.URL, "https")
+
+	key, err := NewStaticKey(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := New(Config{Key: key, ComputerName: "PinHost"}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// 1. Primary + backup dual-pin rotation: pin list [pinA, pinB] works against BOTH cert A and cert B.
+	for name, targetURL := range map[string]string{"primary_cert": wssA, "backup_cert": wssB} {
+		t.Run("dual_pin_"+name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			link := &relayLink{
+				url:             targetURL,
+				spkiPins:        []string{pinA, pinB},
+				staticPublicKey: idPubB64,
+			}
+			errCh := make(chan error, 1)
+			go func() { errCh <- gw.relayControl(ctx, link) }()
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) && !link.ready.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !link.ready.Load() {
+				cancel()
+				t.Fatalf("expected relay link %s to become ready; err=%v", name, <-errCh)
+			}
+			cancel()
+			<-errCh
+		})
+	}
+
+	// 2. SPKI pin mismatch fails closed before WebSocket handshake finishes.
+	t.Run("spki_mismatch_fails_closed", func(t *testing.T) {
+		before := relayA.helloCount.Load()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := gw.relayControl(ctx, &relayLink{
+			url:             wssA,
+			spkiPins:        []string{wrongPin},
+			staticPublicKey: idPubB64,
+		})
+		if !errors.Is(err, ErrRelaySPKIPinMismatch) {
+			t.Fatalf("relayControl with mismatched SPKI pin = %v, want ErrRelaySPKIPinMismatch", err)
+		}
+		if relayA.helloCount.Load() != before {
+			t.Fatal("host sent hello despite SPKI mismatch")
+		}
+	})
+
+	// 3. Plaintext ws:// with SPKI pins fails closed immediately.
+	t.Run("plaintext_ws_with_pins_fails_closed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		err := gw.relayControl(ctx, &relayLink{
+			url:      "ws://127.0.0.1:1",
+			spkiPins: []string{pinA},
+		})
+		if !errors.Is(err, ErrRelayPlaintextPinned) {
+			t.Fatalf("relayControl on ws:// with pins = %v, want ErrRelayPlaintextPinned", err)
+		}
+	})
+
+	// 4. TLS downgrade below 1.2 fails closed.
+	t.Run("tls_downgrade_fails_closed", func(t *testing.T) {
+		downgradeSrv := httptest.NewUnstartedServer(muxA)
+		downgradeSrv.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS10,
+			MaxVersion: tls.VersionTLS11,
+		}
+		downgradeSrv.StartTLS()
+		defer downgradeSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := gw.relayControl(ctx, &relayLink{
+			url:      "wss" + strings.TrimPrefix(downgradeSrv.URL, "https"),
+			spkiPins: []string{spkiPinOfServer(downgradeSrv)},
+		})
+		if err == nil {
+			t.Fatal("expected TLS 1.1 server to be rejected")
+		}
+	})
+}
+
+func TestRelayControlStaticKeyRejectsMITMChallengeForwardingAndSlotHijack(t *testing.T) {
+	t.Parallel()
+
+	realPub, realPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realPubB64 := base64.RawURLEncoding.EncodeToString(realPub)
+
+	// Start the honest Relay with its persistent static Ed25519 key.
+	honestRelay := &testRelayServer{identityPub: realPub, identityPriv: realPriv, sign: true}
+	honestMux := http.NewServeMux()
+	honestMux.HandleFunc("/v1/host", honestRelay.handleHost)
+	honestSrv := httptest.NewTLSServer(honestMux)
+	defer honestSrv.Close()
+	honestPin := spkiPinOfServer(honestSrv)
+	honestWSS := "wss" + strings.TrimPrefix(honestSrv.URL, "https")
+
+	key, err := NewStaticKey(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := New(Config{Key: key, ComputerName: "VictimHost"}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// Bring the legitimate host online on the honest Relay.
+	honestCtx, honestCancel := context.WithCancel(context.Background())
+	defer honestCancel()
+	honestLink := &relayLink{
+		url:             honestWSS,
+		spkiPins:        []string{honestPin},
+		staticPublicKey: realPubB64,
+	}
+	honestDone := make(chan error, 1)
+	go func() { honestDone <- gw.relayControl(honestCtx, honestLink) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !honestLink.ready.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !honestLink.ready.Load() {
+		t.Fatal("honest host link did not become ready")
+	}
+
+	// Simulate an active challenge-forwarding MITM relay that connects to the
+	// honest Relay, forwards the honest Relay's real signed challenge to the
+	// victim host, and tries to forward the victim host's hello/proof back to
+	// hijack the online slot.
+	var mitmCapturedHello atomic.Int32
+	mitmSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		u := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		victimConn, err := u.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer victimConn.Close()
+
+		// Open upstream connection to honest Relay to obtain a live challenge.
+		upDialer := websocket.Dialer{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		}
+		upConn, resp, err := upDialer.Dial(honestWSS+"/v1/host", nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			return
+		}
+		defer upConn.Close()
+
+		var realChallenge relayMessage
+		if err := upConn.ReadJSON(&realChallenge); err != nil {
+			return
+		}
+		if err := victimConn.WriteJSON(realChallenge); err != nil {
+			return
+		}
+		var stolenHello relayMessage
+		if err := victimConn.ReadJSON(&stolenHello); err != nil {
+			return
+		}
+		mitmCapturedHello.Add(1)
+		_ = upConn.WriteJSON(stolenHello)
+	}))
+	defer mitmSrv.Close()
+	mitmPin := spkiPinOfServer(mitmSrv)
+	mitmWSS := "wss" + strings.TrimPrefix(mitmSrv.URL, "https")
+
+	// Even if TLS were terminated by the MITM (e.g. misconfigured proxy/pin),
+	// verifying the Relay's static Ed25519 signature over (relay_key, nonce,
+	// host_endpoint) rejects the forwarded challenge BEFORE computing proof.
+	t.Run("forwarded_challenge_rejected_without_leaking_proof_or_hijacking_slot", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := gw.relayControl(ctx, &relayLink{
+			url:             mitmWSS,
+			spkiPins:        []string{mitmPin},
+			staticPublicKey: realPubB64,
+		})
+		if !errors.Is(err, ErrRelayChallengeSignature) {
+			t.Fatalf("MITM forwarded challenge err = %v, want ErrRelayChallengeSignature", err)
+		}
+		if mitmCapturedHello.Load() != 0 {
+			t.Fatalf("MITM captured %d hello/proof frame(s); want 0", mitmCapturedHello.Load())
+		}
+		if honestRelay.slotReplaced.Load() != 0 {
+			t.Fatalf("honest host slot was hijacked %d time(s); want 0", honestRelay.slotReplaced.Load())
+		}
+	})
+
+	// Simulate an attacker Relay signing challenges with its own key or omitting
+	// the signature entirely.
+	t.Run("unsigned_and_wrong_key_challenges_rejected", func(t *testing.T) {
+		attackerPub, attackerPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, srvImpl := range map[string]*testRelayServer{
+			"unsigned":     {sign: false},
+			"wrong_key":    {identityPub: attackerPub, identityPriv: attackerPriv, sign: true},
+			"tampered_sig": {identityPub: realPub, identityPriv: realPriv, sign: true, forceBadSig: true},
+		} {
+			t.Run(name, func(t *testing.T) {
+				mux := http.NewServeMux()
+				mux.HandleFunc("/v1/host", srvImpl.handleHost)
+				ts := httptest.NewTLSServer(mux)
+				defer ts.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				err := gw.relayControl(ctx, &relayLink{
+					url:             "wss" + strings.TrimPrefix(ts.URL, "https"),
+					spkiPins:        []string{spkiPinOfServer(ts)},
+					staticPublicKey: realPubB64,
+				})
+				if !errors.Is(err, ErrRelayChallengeSignature) {
+					t.Fatalf("%s: err = %v, want ErrRelayChallengeSignature", name, err)
+				}
+				if srvImpl.helloCount.Load() != 0 {
+					t.Fatalf("%s: rogue relay received %d hello(s); want 0", name, srvImpl.helloCount.Load())
+				}
+			})
+		}
+	})
+
+	honestCancel()
+	<-honestDone
 }

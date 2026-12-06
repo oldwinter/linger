@@ -10,7 +10,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createModelArenaForgeClient, type ModelArenaForgeClient } from "./api";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
+import {
+  createModelArenaForgeClient,
+  ModelArenaForgeApiError,
+  type ModelArenaForgeClient,
+} from "./api";
 import { ModelArenaForgePage } from "./model-arena-forge-page";
 import type {
   CategoryScoreboardView,
@@ -22,6 +29,7 @@ import type {
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
 });
 
 function createFakeClient(
@@ -447,6 +455,14 @@ function renderPage(
 }
 
 describe("ModelArenaForgePage", () => {
+  it("does not render its own main landmark when nested inside SettingsLayout", () => {
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    expect(screen.queryByRole("main")).toBeNull();
+    expect(document.querySelectorAll("main")).toHaveLength(0);
+  });
+
   it("runs a multi-round Cyber Debate and renders transcript plus Consensus vs Divergence synthesis", async () => {
     const client = createFakeClient();
     renderPage(client, "cyber_debate");
@@ -642,14 +658,147 @@ describe("ModelArenaForgePage", () => {
     ).toBeDisabled();
   });
 
-  it("calls expected HTTP endpoints from createModelArenaForgeClient", async () => {
-    const requests: string[] = [];
+  it("calls all 16 HTTP endpoints with credentials: 'include' and resolved TeamHub base URL", async () => {
+    const calls: {
+      readonly url: string;
+      readonly init: RequestInit | undefined;
+    }[] = [];
     const client = createModelArenaForgeClient({
-      basePath: "/v0",
-      fetchImpl: async (input) => {
-        requests.push(requestUrlText(input));
+      baseUrl: "https://teamhub.example.test/hub",
+      fetchImpl: async (input, init) => {
+        const url = requestUrlText(input);
+        calls.push({ url, init });
+        if (url.endsWith("/local-arena/self-refine/proposals")) {
+          return Response.json({ proposals: [] });
+        }
+        if (url.endsWith("/local-arena/self-refine/run")) {
+          return Response.json({ proposalsCreated: [] });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    await client.runCyberDebate({
+      topic: "Cache policy",
+      rounds: 2,
+      moderatorModelId: "qwen3-8b-local",
+      personas: [],
+    });
+    await client.startBlindBattle({
+      prompt: "Write retry queue",
+      category: "coding",
+      modelIds: ["qwen3-8b-local", "gemma3-12b-local"],
+    });
+    await client.submitBattleVote("battle/1", "a_better");
+    await client.getScoreboard("coding");
+    await client.listSelfRefineProposals();
+    await client.runSelfRefinePass("qwen3-8b-local");
+    await client.acceptSelfRefineProposal("prop/1", "var-1");
+    await client.dismissSelfRefineProposal("prop/1", "not needed");
+    await client.getLoraForgeOverview();
+    await client.buildPersonalDataset({
+      format: "dpo",
+      sources: {
+        wiki: true,
+        pocketNotes: true,
+        myRules: false,
+        blindBattles: true,
+      },
+    });
+    await client.startLoraTraining({
+      backend: "mlx",
+      baseModelId: "qwen3-8b-local",
+      datasetFormat: "dpo",
+    });
+    await client.cancelLoraTraining("job/7");
+    await client.activateAdapter("adapter/2");
+    await client.rollbackAdapter("qwen3-8b-local");
+    await client.runSandboxComparison({
+      adapterId: "adapter/2",
+      prompts: ["Summarize my day"],
+    });
+    await client.rateSandboxPrompt("run/9", "p-1", "lora_better");
+
+    expect(calls).toHaveLength(16);
+    expect(calls.map((call) => [call.init?.method ?? "GET", call.url])).toEqual(
+      [
+        ["POST", "https://teamhub.example.test/hub/v0/local-arena/debates"],
+        ["POST", "https://teamhub.example.test/hub/v0/local-arena/battles"],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/local-arena/battles/battle%2F1/vote",
+        ],
+        [
+          "GET",
+          "https://teamhub.example.test/hub/v0/local-arena/scoreboard?category=coding",
+        ],
+        [
+          "GET",
+          "https://teamhub.example.test/hub/v0/local-arena/self-refine/proposals",
+        ],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/local-arena/self-refine/run",
+        ],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/local-arena/self-refine/proposals/prop%2F1/accept",
+        ],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/local-arena/self-refine/proposals/prop%2F1/dismiss",
+        ],
+        ["GET", "https://teamhub.example.test/hub/v0/lora-forge/overview"],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/lora-forge/datasets/build",
+        ],
+        ["POST", "https://teamhub.example.test/hub/v0/lora-forge/jobs"],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/lora-forge/jobs/job%2F7/cancel",
+        ],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/lora-forge/adapters/adapter%2F2/activate",
+        ],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/lora-forge/adapters/rollback",
+        ],
+        ["POST", "https://teamhub.example.test/hub/v0/lora-forge/sandbox/run"],
+        [
+          "POST",
+          "https://teamhub.example.test/hub/v0/lora-forge/sandbox/run%2F9/rate",
+        ],
+      ],
+    );
+
+    for (const call of calls) {
+      expect(call.init?.credentials).toBe("include");
+      const headers = call.init?.headers as Record<string, string>;
+      expect(headers.accept).toBe("application/json");
+      if (call.init?.body !== undefined) {
+        expect(headers["content-type"]).toBe("application/json");
+      } else {
+        expect(headers["content-type"]).toBeUndefined();
+      }
+    }
+  });
+
+  it("resolves default TeamHub origin, honors custom basePath, and parses API errors", async () => {
+    const recorded: {
+      readonly url: string;
+      readonly credentials: RequestCredentials | undefined;
+    }[] = [];
+    const defaultClient = createModelArenaForgeClient({
+      fetchImpl: async (input, init) => {
+        recorded.push({
+          url: requestUrlText(input),
+          credentials: init?.credentials,
+        });
         return Response.json({
-          category: "coding",
+          category: "overall",
           totalBattles: 0,
           ratings: [],
           headToHead: [],
@@ -657,9 +806,90 @@ describe("ModelArenaForgePage", () => {
       },
     });
 
-    const board = await client.getScoreboard("coding");
-    expect(board.category).toBe("coding");
-    expect(requests).toEqual(["/v0/local-arena/scoreboard?category=coding"]);
+    await defaultClient.getScoreboard("overall");
+    const expectedOrigin = globalThis.location?.origin ?? "http://localhost";
+    expect(recorded).toEqual([
+      {
+        url: `${expectedOrigin}/v0/local-arena/scoreboard?category=overall`,
+        credentials: "include",
+      },
+    ]);
+
+    const errorClient = createModelArenaForgeClient({
+      basePath: "/custom/v1/",
+      baseUrl: "https://teamhub.example.test/",
+      fetchImpl: async (input, init) => {
+        expect(requestUrlText(input)).toBe(
+          "https://teamhub.example.test/custom/v1/lora-forge/overview",
+        );
+        expect(init?.credentials).toBe("include");
+        return Response.json(
+          {
+            error: {
+              code: "UNAUTHORIZED",
+              message: "Session cookie required",
+              request_id: "req_443",
+            },
+          },
+          { status: 401 },
+        );
+      },
+    });
+
+    await expect(errorClient.getLoraForgeOverview()).rejects.toMatchObject({
+      name: "ModelArenaForgeApiError",
+      status: 401,
+      code: "UNAUTHORIZED",
+      message: "Session cookie required",
+      requestId: "req_443",
+    });
+
+    const malformedErrorClient = createModelArenaForgeClient({
+      baseUrl: "https://teamhub.example.test",
+      fetchImpl: async () =>
+        new Response("null", {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    await expect(
+      malformedErrorClient.getLoraForgeOverview(),
+    ).rejects.toBeInstanceOf(ModelArenaForgeApiError);
+  });
+
+  it("forwards baseUrl from ModelArenaForgePage to the default client with credentials: 'include'", async () => {
+    const fetchSpy = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json(await createFakeClient().getLoraForgeOverview()),
+      );
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ModelArenaForgePage
+            availableModels={["qwen3-8b-local"]}
+            baseUrl="https://teamhub.desktop.test"
+            initialTab="lora_forge"
+          />
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledWith(
+          "https://teamhub.desktop.test/v0/lora-forge/overview",
+          expect.objectContaining({
+            credentials: "include",
+            method: "GET",
+          }),
+        );
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("navigates across all four tabs and supports Dismiss and Rollback actions", async () => {
@@ -744,5 +974,153 @@ describe("ModelArenaForgePage", () => {
       await screen.findByText("LoRA Forge backend unreachable"),
     ).toBeVisible();
     expect(screen.queryByText("Gate Blocked")).toBeNull();
+  });
+
+  it("localizes built-in personas and idle-gate status badges in zh-CN and exposes pressed states", async () => {
+    await setLanguage("zh-CN");
+    const baseClient = createFakeClient();
+    const mixedGateClient = createFakeClient({
+      getLoraForgeOverview: vi.fn(
+        async (): Promise<LoraForgeOverviewView> => ({
+          ...(await baseClient.getLoraForgeOverview()),
+          idleGate: {
+            permitted: false,
+            checks: [
+              { id: "power", passed: true, detail: "AC power" },
+              { id: "user_idle", passed: false, detail: "Active 1m ago" },
+            ],
+            blockingReasons: ["user_idle"],
+            evaluatedAt: "2026-12-02T03:00:00Z",
+          },
+        }),
+      ),
+    });
+
+    renderPage(mixedGateClient, "cyber_debate");
+    expect(
+      screen.getByText(zhCN.modelArenaForge.personaSharpPmName),
+    ).toBeVisible();
+    expect(screen.queryByText("Sharp PM")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabBlindBattle }),
+    );
+    const overallFilter = await screen.findByRole("button", {
+      name: zhCN.modelArenaForge.battleCategoryOverall,
+    });
+    expect(overallFilter).toHaveAttribute("aria-pressed", "true");
+
+    // Selecting the same model in both contenders surfaces an inline hint.
+    const secondSelect = screen.getByLabelText(
+      zhCN.modelArenaForge.battleModelSecondLabel,
+    );
+    fireEvent.change(secondSelect, { target: { value: "qwen3-8b-local" } });
+    expect(
+      screen.getByText(zhCN.modelArenaForge.battleSameModelsHint),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.forgeCheckPassed),
+    ).toBeVisible();
+    expect(screen.getByText(zhCN.modelArenaForge.forgeCheckHold)).toBeVisible();
+    expect(screen.queryByText("OK")).toBeNull();
+    expect(screen.queryByText("Hold")).toBeNull();
+  });
+
+  it("localizes idle-gate backend details and transport failures in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const baseClient = createFakeClient();
+    const client = createFakeClient({
+      runCyberDebate: vi.fn(async () => {
+        throw new Error("Failed to fetch");
+      }),
+      getLoraForgeOverview: vi.fn(
+        async (): Promise<LoraForgeOverviewView> => ({
+          ...(await baseClient.getLoraForgeOverview()),
+          idleGate: {
+            permitted: false,
+            checks: [
+              { id: "power", passed: true, detail: "Plugged into AC power" },
+              {
+                id: "idle_slots",
+                passed: true,
+                detail: "All local inference slots are idle",
+              },
+              {
+                id: "user_idle",
+                passed: false,
+                detail: "User active (idle 30s < required 300s)",
+              },
+              {
+                id: "thermal",
+                passed: true,
+                detail: "Thermal nominal (42 C)",
+              },
+              {
+                id: "memory",
+                passed: true,
+                detail: "12.4 GiB free memory headroom",
+              },
+            ],
+            blockingReasons: ["user_idle"],
+            evaluatedAt: "2026-12-02T03:00:00Z",
+          },
+        }),
+      ),
+    });
+
+    renderPage(client, "cyber_debate");
+    fireEvent.change(
+      screen.getByLabelText(zhCN.modelArenaForge.debateTopicLabel),
+      { target: { value: "Should we adopt oMLX prefix cache?" } },
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.modelArenaForge.debateStart }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.localInferenceUnavailable),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.forgeDetailPowerAc),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.modelArenaForge.forgeDetailSlotsIdle),
+    ).toBeVisible();
+    const checksGrid = screen.getByTestId("idle-gate-checks-grid");
+    expect(checksGrid.className).toContain("lg:grid-cols-3");
+    expect(checksGrid.className).toContain("2xl:grid-cols-5");
+    expect(checksGrid.className).not.toContain("lg:grid-cols-5");
+  });
+
+  it("gives cyber debate persona toggle buttons accessible touch targets and aligns LoRA My Rules copy in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    const personaButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>("button[data-persona-chip]"),
+    );
+    expect(personaButtons.length).toBeGreaterThanOrEqual(4);
+    for (const button of personaButtons) {
+      expect(button).toHaveClass("inline-flex", "min-h-9", "md:min-h-8");
+    }
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.forgeSourceRules),
+    ).toBeVisible();
+    expect(zhCN.modelArenaForge.forgeSourceRules).toContain(
+      zhCN.settings.myRules,
+    );
+    expect(zhCN.modelArenaForge.forgeSourceRules).not.toContain("My Rules");
   });
 });

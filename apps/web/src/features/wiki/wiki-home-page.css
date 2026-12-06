@@ -90,6 +90,7 @@
    squeezing a section under its cards nor stretching cards to fill. */
 .landing-section {
   display: flex;
+  min-width: 0;
   flex: 0 0 auto;
   flex-direction: column;
 }
@@ -215,6 +216,11 @@
 @media (max-width: 860px) {
   .landing-grid {
     flex-direction: column;
+    align-items: stretch;
+    gap: 32px;
+  }
+  .landing-col {
+    width: 100%;
   }
   .projects-grid {
     grid-template-columns: 1fr;

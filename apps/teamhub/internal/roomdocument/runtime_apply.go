@@ -10,13 +10,20 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 )
 
-const applyTimeout = 30 * time.Second
+const (
+	applyTimeout                 = 30 * time.Second
+	maxSemanticOperationsBytes   = 8 << 20
+	maxCommentAnchorQuotedRunes  = 10000
+	maxCommentAnchorBlockIDRunes = 255
+	maxCommentAnchorContextRunes = 2000
+)
 
 // Apply asks the Runtime to apply one authorized change to a Document's body
 // and waits until the body is saved and broadcast, or the change conflicted.
@@ -36,6 +43,9 @@ func (r *HTTPRuntime) Apply(ctx context.Context, input document.ApplyRequest) (d
 		ExpectedSeq: input.ExpectedSeq, Change: change,
 	})
 	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return document.ApplyResult{}, fmt.Errorf("%w: call Document Runtime apply: %w", ErrRuntimeUnavailable, err)
 	}
 	defer response.Body.Close()
@@ -54,6 +64,12 @@ func wireDocumentChange(input document.ApplyRequest) (nodeservicesinternal.Docum
 	var err error
 	switch {
 	case input.Semantic != nil && input.Restore == nil && input.CommentAnchor == nil:
+		if len(input.Semantic.Operations) == 0 || len(input.Semantic.Operations) > maxSemanticOperationsBytes ||
+			strings.TrimSpace(input.Semantic.SchemaVersion) == "" || len(input.Semantic.SchemaVersion) > 64 ||
+			strings.ContainsFunc(input.Semantic.SchemaVersion, unicode.IsControl) ||
+			(input.Semantic.CurrentTitle != "" && !document.ValidDocumentTitle(input.Semantic.CurrentTitle)) {
+			return change, ErrInvalidState
+		}
 		var operations nodeservicesinternal.DocumentSemanticOperations
 		decoder := json.NewDecoder(bytes.NewReader(input.Semantic.Operations))
 		decoder.DisallowUnknownFields()
@@ -81,7 +97,13 @@ func wireDocumentChange(input document.ApplyRequest) (nodeservicesinternal.Docum
 		anchor := input.CommentAnchor
 		if !validDocumentSessionID(anchor.ThreadID) || strings.TrimSpace(anchor.QuotedText) == "" ||
 			!utf8.ValidString(anchor.QuotedText) || !utf8.ValidString(anchor.BlockID) ||
-			!utf8.ValidString(anchor.ContextBefore) || !utf8.ValidString(anchor.ContextAfter) {
+			!utf8.ValidString(anchor.ContextBefore) || !utf8.ValidString(anchor.ContextAfter) ||
+			strings.ContainsRune(anchor.QuotedText, '\x00') || strings.ContainsRune(anchor.BlockID, '\x00') ||
+			strings.ContainsRune(anchor.ContextBefore, '\x00') || strings.ContainsRune(anchor.ContextAfter, '\x00') ||
+			utf8.RuneCountInString(anchor.QuotedText) > maxCommentAnchorQuotedRunes ||
+			utf8.RuneCountInString(anchor.BlockID) > maxCommentAnchorBlockIDRunes ||
+			utf8.RuneCountInString(anchor.ContextBefore) > maxCommentAnchorContextRunes ||
+			utf8.RuneCountInString(anchor.ContextAfter) > maxCommentAnchorContextRunes {
 			return change, ErrInvalidState
 		}
 		err = change.FromCommentAnchorDocumentChange(nodeservicesinternal.CommentAnchorDocumentChange{

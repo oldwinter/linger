@@ -70,6 +70,12 @@ const serviceFeatureLocalModelUnavailable = "local_model_unavailable"
 // execution_failed to it instead.
 const serviceFeatureModelGatewayUnavailable = "model_gateway_unavailable"
 
+// serviceFeatureByokAuthenticationFailed in runner.welcome's service_features
+// says the Agent Service accepts the byok_authentication_failed Run failure
+// code. An older service rejects the frame, so the Daemon downgrades it to
+// authentication_required on the wire.
+const serviceFeatureByokAuthenticationFailed = "byok_authentication_failed"
+
 // serviceFeatureRuntimeFailureDetail in runner.welcome's service_features says
 // the Agent Service accepts the optional detail property on
 // RuntimeExecutionFailure. Older services reject unknown properties on that
@@ -117,10 +123,26 @@ const serviceFeatureLocalModelsBestForTier = "local_models_best_for_tier"
 // Older services close the connection on unknown LocalModelDownload properties.
 const serviceFeatureLocalModelsDownloadSource = "local_models_download_source"
 
+// serviceFeatureLocalModelsForwardCompat in runner.welcome's service_features
+// says the Agent Service accepts extended LocalModelEngine values (omlx, mlx)
+// and up to 1024 catalog rows in LocalModelsSnapshot.models. Older services
+// reject unknown engine values or more than 256 model rows with protocol violation.
+const serviceFeatureLocalModelsForwardCompat = "local_models_forward_compat"
+
+const legacyLocalModelsSnapshotMaxItems = 256
+
 // serviceFeatureLocalModelLoadingStatus in runner.welcome's service_features
 // says the Agent Service accepts pre-run.started status.changed events carrying
 // stage loading_local_model while EnsureLoaded wakes a standby model.
 const serviceFeatureLocalModelLoadingStatus = "local_model_loading_status"
+
+// serviceFeatureWindowsGitBash in runner.welcome's service_features says the
+// Agent Service accepts windows_git_bash on post-welcome
+// runner.runtime_diagnostics frames and serves POSIX-dialect prompts for
+// Windows Pi when reported true. Older Agent Services close the connection on
+// unknown runner.hello capabilities or runner.runtime_diagnostics fields, so
+// Windows Pi stays on PowerShell-only unless this feature is advertised.
+const serviceFeatureWindowsGitBash = "windows_git_bash"
 
 // LocalModelLibrary runs the actions a Computer owner chooses on this
 // Computer's localmodels library. The Daemon never picks a model: on its
@@ -254,6 +276,10 @@ type localModelNativeSchemaProvider interface {
 	SupportsNativeJSONSchema(piModel string) bool
 }
 
+type localModelEngineProvider interface {
+	EngineForModel(piModel string) string
+}
+
 type localModelPiSpecProvider interface {
 	PiSpecForModel(piModel string) (localmodels.DirectPiModelSpec, bool)
 }
@@ -278,7 +304,8 @@ func (d *Daemon) resolveLocalPiThinkingLevel(runtimeType, model, requested strin
 }
 
 // piSupportsNativeJSONSchema reports whether runtimeType and model target a
-// managed local llama.cpp model that supports GBNF response_format json_schema.
+// managed local model (llama.cpp, oMLX, or MLX) that supports native
+// response_format json_schema output.
 func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string) bool {
 	if runtimeType != "pi" || model == "" {
 		return false
@@ -289,6 +316,39 @@ func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string) bool {
 	}
 	if schemaProvider, ok := d.localModels.(localModelNativeSchemaProvider); ok {
 		return schemaProvider.SupportsNativeJSONSchema(normalized)
+	}
+	return false
+}
+
+func (d *Daemon) resolveLocalPiEngine(runtimeType, model string) string {
+	if runtimeType != "pi" || model == "" {
+		return ""
+	}
+	normalized := localmodels.NormalizeLocalPiModel(model)
+	if localmodels.IsByokRuntimeModel(normalized) {
+		return ""
+	}
+	if engineProvider, ok := d.localModels.(localModelEngineProvider); ok {
+		return engineProvider.EngineForModel(normalized)
+	}
+	return ""
+}
+
+// isByokRun reports whether a Run targets a Daemon-managed BYOK model, either
+// explicitly by model ID or implicitly through Pi's default model / active BYOK
+// model source when no explicit non-BYOK model was selected.
+func (d *Daemon) isByokRun(spec provider.OperationSpec) bool {
+	if spec.Provider != "pi" {
+		return false
+	}
+	if localmodels.IsByokRuntimeModel(spec.Model) {
+		return true
+	}
+	if spec.Model == "" || spec.Model == "default" || spec.Model == "pi-default" {
+		if localmodels.IsByokRuntimeModel(spec.DefaultModel) {
+			return true
+		}
+		return d.modelSource != nil && d.modelSource.GatewayMode(spec.Provider) == "byok"
 	}
 	return false
 }
@@ -323,7 +383,13 @@ func (d *Daemon) managedPiDirForModel(runtimeType, model string) (piDir, normali
 // rewrites legacy Bifrost localmodels-library/ selectors to direct form, and
 // aligns omitted or unsupported thinking levels with the loaded model's spec.
 func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
-	if spec == nil || spec.Provider != "pi" || spec.Model == "" {
+	if spec == nil || spec.Provider != "pi" {
+		return
+	}
+	if spec.Model == "" || spec.Model == "default" || spec.Model == "pi-default" {
+		if spec.DefaultModel != "" {
+			spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.DefaultModel)
+		}
 		return
 	}
 	piDir, normalized := d.managedPiDirForModel(spec.Provider, spec.Model)
@@ -331,6 +397,7 @@ func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
 		spec.Model = normalized
 	}
 	spec.ThinkingLevel = d.resolveLocalPiThinkingLevel(spec.Provider, spec.Model, spec.ThinkingLevel)
+	spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.Model)
 	if piDir == "" || spec.Environment["PI_CODING_AGENT_DIR"] == piDir {
 		return
 	}
@@ -451,6 +518,15 @@ func (d *Daemon) cancelWelcomeBootstrap() {
 	}
 }
 
+const defaultLocalModelsPublishTimeout = 3 * time.Second
+
+func (d *Daemon) localModelsSendTimeout() time.Duration {
+	if d.localModelsPublishTimeout > 0 {
+		return d.localModelsPublishTimeout
+	}
+	return defaultLocalModelsPublishTimeout
+}
+
 // PublishLocalModels sends one runner.local_models snapshot on the live
 // connection when its Agent Service accepts them. Otherwise it does nothing:
 // every connection starts with a fresh read.
@@ -490,6 +566,9 @@ func (d *Daemon) PublishLocalModels(snapshot wire.LocalModelsSnapshot) {
 	if !d.localModelsDownloadSource.Load() {
 		snapshot = stripLocalModelsDownloadSource(snapshot)
 	}
+	if !d.localModelsForwardCompat.Load() {
+		snapshot = downgradeLocalModelsForwardCompat(snapshot)
+	}
 	d.localModelsRevision++
 	sentAt := time.Now().UTC()
 	frame := wire.RunnerLocalModels{
@@ -498,7 +577,9 @@ func (d *Daemon) PublishLocalModels(snapshot wire.LocalModelsSnapshot) {
 	}
 	payload, err := json.Marshal(frame)
 	if err == nil {
-		err = stream.Send(context.Background(), protocol.Event{
+		sendCtx, cancel := context.WithTimeout(context.Background(), d.localModelsSendTimeout())
+		defer cancel()
+		err = stream.Send(sendCtx, protocol.Event{
 			Type: protocol.EventLocalModels, ProtocolVersion: d.protocolVersion, RunnerID: d.computerID,
 			Revision: d.localModelsRevision, SentAt: sentAt, Payload: payload,
 		})
@@ -784,6 +865,72 @@ func stripLocalModelsDownloadSource(snapshot wire.LocalModelsSnapshot) wire.Loca
 			copied := *model.Download
 			copied.Source = ""
 			model.Download = &copied
+		}
+		models[i] = model
+	}
+	snapshot.Models = models
+	return snapshot
+}
+
+// downgradeLocalModelsForwardCompat keeps LocalModelsSnapshot compatible with
+// older Agent Services that accept only legacy LocalModelEngine values
+// (llama.cpp, polystrata, strata) and at most 256 catalog rows.
+func downgradeLocalModelsForwardCompat(snapshot wire.LocalModelsSnapshot) wire.LocalModelsSnapshot {
+	if len(snapshot.Models) == 0 {
+		return snapshot
+	}
+	selected := snapshot.Models
+	if len(selected) > legacyLocalModelsSnapshotMaxItems {
+		prioritized := make([]wire.LocalModel, 0, legacyLocalModelsSnapshotMaxItems)
+		// Keep installed and active rows (including loaded oMLX/MLX models)
+		// ahead of absent catalog recommendations when truncating for older
+		// Agent Services that enforce maxItems: 256.
+		for _, model := range selected {
+			if model.State != "absent" {
+				prioritized = append(prioritized, model)
+				if len(prioritized) == legacyLocalModelsSnapshotMaxItems {
+					break
+				}
+			}
+		}
+		if len(prioritized) < legacyLocalModelsSnapshotMaxItems {
+			for _, model := range selected {
+				if model.State == "absent" && model.Recommended {
+					prioritized = append(prioritized, model)
+					if len(prioritized) == legacyLocalModelsSnapshotMaxItems {
+						break
+					}
+				}
+			}
+		}
+		if len(prioritized) < legacyLocalModelsSnapshotMaxItems {
+			for _, model := range selected {
+				if model.State == "absent" && !model.Recommended {
+					prioritized = append(prioritized, model)
+					if len(prioritized) == legacyLocalModelsSnapshotMaxItems {
+						break
+					}
+				}
+			}
+		}
+		selected = prioritized
+	}
+	models := make([]wire.LocalModel, len(selected))
+	for i, model := range selected {
+		switch model.Engine {
+		case "", "llama.cpp", "polystrata", "strata":
+		case localmodels.EngineOMLX:
+			if model.EngineLabel == "" {
+				model.EngineLabel = "oMLX"
+			}
+			model.Engine = ""
+		case localmodels.EngineMLX:
+			if model.EngineLabel == "" {
+				model.EngineLabel = "MLX"
+			}
+			model.Engine = ""
+		default:
+			model.Engine = ""
 		}
 		models[i] = model
 	}

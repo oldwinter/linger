@@ -17,6 +17,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
+import { formatArenaForgeError } from "./formatters";
 import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import {
   useAcceptSelfRefineMutation,
@@ -43,6 +44,10 @@ export function SelfRefineQueuePanel({
   const [selectedVariantByProposal, setSelectedVariantByProposal] = useState<
     Readonly<Record<string, string>>
   >({});
+  const [pendingAction, setPendingAction] = useState<{
+    readonly proposalId: string;
+    readonly kind: "accept" | "dismiss";
+  } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const proposals = proposalsQuery.data ?? [];
@@ -62,31 +67,39 @@ export function SelfRefineQueuePanel({
       await runPassMutation.mutateAsync(defaultModelId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Failed to run self-refine pass.",
+        formatArenaForgeError(error, t(m.refineRunPassErrorFallback), t),
       );
     }
   }
 
   async function handleAccept(proposalId: string, variantId: string) {
     setErrorMessage(null);
+    setPendingAction({ proposalId, kind: "accept" });
     try {
       await acceptMutation.mutateAsync({ proposalId, variantId });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to accept rewrite.",
+        formatArenaForgeError(error, t(m.refineAcceptErrorFallback), t),
+      );
+    } finally {
+      setPendingAction((current) =>
+        current?.proposalId === proposalId ? null : current,
       );
     }
   }
 
   async function handleDismiss(proposalId: string) {
     setErrorMessage(null);
+    setPendingAction({ proposalId, kind: "dismiss" });
     try {
       await dismissMutation.mutateAsync({ proposalId });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to dismiss proposal.",
+        formatArenaForgeError(error, t(m.refineDismissErrorFallback), t),
+      );
+    } finally {
+      setPendingAction((current) =>
+        current?.proposalId === proposalId ? null : current,
       );
     }
   }
@@ -112,7 +125,9 @@ export function SelfRefineQueuePanel({
             onClick={() => void handleRunPass()}
             tone="secondary"
           >
-            <Icon icon={RefreshIcon} size={14} />
+            {runPassMutation.isPending ? null : (
+              <Icon icon={RefreshIcon} size={14} />
+            )}
             <span>
               {runPassMutation.isPending
                 ? t(m.refineRunningPass)
@@ -134,7 +149,14 @@ export function SelfRefineQueuePanel({
       ) : null}
 
       {proposalsQuery.isLoading ? (
-        <div className="space-y-3" data-refine-loading="true">
+        <div
+          aria-busy="true"
+          aria-label={t(m.refineLoading)}
+          className="space-y-3"
+          data-refine-loading="true"
+          role="status"
+        >
+          <span className="sr-only">{t(m.refineLoading)}…</span>
           <Skeleton className="h-32 w-full rounded-xl" />
           <Skeleton className="h-32 w-full rounded-xl" />
         </div>
@@ -174,18 +196,18 @@ export function SelfRefineQueuePanel({
                 key={proposal.proposalId}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <StatusPill tone="info">
                       {proposal.documentKind === "wiki"
                         ? t(m.refineKindWiki)
                         : t(m.refineKindDraft)}
                     </StatusPill>
-                    <h3 className="text-sm font-semibold text-app-ink">
+                    <h3 className="min-w-0 break-words text-sm font-semibold text-app-ink">
                       {proposal.documentTitle}
                     </h3>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="break-all text-xs text-muted-foreground">
                       {proposal.modelId}
                     </span>
                     {proposal.status === "accepted" ? (
@@ -307,7 +329,7 @@ export function SelfRefineQueuePanel({
                     </div>
 
                     {activeVariant ? (
-                      <pre className="mt-2.5 overflow-x-auto whitespace-pre-wrap rounded-lg border border-border bg-card p-3 font-sans text-xs leading-5 text-foreground">
+                      <pre className="mt-2.5 overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-card p-3 font-sans text-xs leading-5 text-foreground">
                         {activeVariant.rewrittenContent}
                       </pre>
                     ) : null}
@@ -318,17 +340,32 @@ export function SelfRefineQueuePanel({
                   <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-border pt-3">
                     <Button
                       data-voice-close
-                      loading={dismissMutation.isPending}
+                      disabled={
+                        pendingAction?.proposalId === proposal.proposalId
+                      }
+                      loading={
+                        pendingAction?.proposalId === proposal.proposalId &&
+                        pendingAction.kind === "dismiss"
+                      }
                       onClick={() => void handleDismiss(proposal.proposalId)}
                       tone="secondary"
                     >
-                      <Icon icon={Cancel01Icon} size={14} />
+                      {pendingAction?.proposalId === proposal.proposalId &&
+                      pendingAction.kind === "dismiss" ? null : (
+                        <Icon icon={Cancel01Icon} size={14} />
+                      )}
                       <span>{t(m.refineDismiss)}</span>
                     </Button>
                     {activeVariant ? (
                       <Button
                         data-voice-risk="confirm"
-                        loading={acceptMutation.isPending}
+                        disabled={
+                          pendingAction?.proposalId === proposal.proposalId
+                        }
+                        loading={
+                          pendingAction?.proposalId === proposal.proposalId &&
+                          pendingAction.kind === "accept"
+                        }
                         onClick={() =>
                           void handleAccept(
                             proposal.proposalId,
@@ -337,7 +374,10 @@ export function SelfRefineQueuePanel({
                         }
                         tone="primary"
                       >
-                        <Icon icon={CheckmarkCircle02Icon} size={14} />
+                        {pendingAction?.proposalId === proposal.proposalId &&
+                        pendingAction.kind === "accept" ? null : (
+                          <Icon icon={CheckmarkCircle02Icon} size={14} />
+                        )}
                         <span>{t(m.refineAccept)}</span>
                       </Button>
                     ) : null}

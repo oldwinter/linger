@@ -1,0 +1,203 @@
+package relaytransport
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+var (
+	// ErrSPKIPinMismatch is returned when a Relay server's leaf certificate
+	// SubjectPublicKeyInfo SHA-256 digest does not match any configured pin.
+	ErrSPKIPinMismatch = errors.New("relaytransport: TLS SPKI pin mismatch")
+	// ErrTLSDowngrade is returned when a TLS connection negotiates below TLS 1.2.
+	ErrTLSDowngrade = errors.New("relaytransport: TLS version below 1.2")
+	// ErrPlaintextPinnedRelay is returned when a pinned Relay endpoint uses
+	// plaintext ws:// or http:// instead of wss:// or https://.
+	ErrPlaintextPinnedRelay = errors.New("relaytransport: pinned relay endpoint requires wss://")
+)
+
+// ComputeSPKIPin returns the canonical 43-character unpadded base64url SHA-256
+// digest of a certificate's DER RawSubjectPublicKeyInfo bytes.
+func ComputeSPKIPin(spkiDER []byte) string {
+	sum := sha256.Sum256(spkiDER)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// ParseSPKIPin parses a SHA-256 SPKI pin encoded as unpadded base64url (43
+// chars), standard base64 (44 chars), or hex (64 chars), with optional
+// "sha256//" / "sha256/" / "sha256:" prefix, and returns the 32-byte digest.
+func ParseSPKIPin(raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "sha256//")
+	trimmed = strings.TrimPrefix(trimmed, "sha256/")
+	trimmed = strings.TrimPrefix(trimmed, "sha256:")
+	if trimmed == "" {
+		return nil, errors.New("relaytransport: SPKI pin must not be empty")
+	}
+	var digest []byte
+	var err error
+	switch len(trimmed) {
+	case 43:
+		digest, err = base64.RawURLEncoding.DecodeString(trimmed)
+	case 44:
+		digest, err = base64.StdEncoding.DecodeString(trimmed)
+	case 64:
+		digest, err = hex.DecodeString(trimmed)
+	default:
+		return nil, fmt.Errorf("relaytransport: invalid SPKI pin length %d", len(trimmed))
+	}
+	if err != nil || len(digest) != sha256.Size {
+		return nil, errors.New("relaytransport: invalid SPKI SHA-256 pin encoding")
+	}
+	return digest, nil
+}
+
+func parseSPKIPins(pins []string) ([][]byte, error) {
+	if len(pins) == 0 {
+		return nil, nil
+	}
+	out := make([][]byte, 0, len(pins))
+	for _, raw := range pins {
+		digest, err := ParseSPKIPin(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, digest)
+	}
+	return out, nil
+}
+
+// NormalizeRelayEndpointKey normalizes a Relay endpoint URL to a canonical map
+// key (lowercase scheme and host, no trailing slash, http(s) mapped to ws(s))
+// so SPKI pins match regardless of formatting differences.
+func NormalizeRelayEndpointKey(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return strings.ToLower(trimmed)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "https":
+		scheme = "wss"
+	case "http":
+		scheme = "ws"
+	}
+	return scheme + "://" + strings.ToLower(parsed.Host)
+}
+
+// VerifySPKIPinsConnection returns a tls.Config.VerifyConnection callback that
+// enforces TLS >= 1.2 and constant-time DER RawSubjectPublicKeyInfo SHA-256
+// matching against one or more pins (supporting primary + backup rotation) on
+// both fresh and resumed TLS sessions.
+func VerifySPKIPinsConnection(pins []string) (func(tls.ConnectionState) error, error) {
+	parsedPins, err := parseSPKIPins(pins)
+	if err != nil {
+		return nil, err
+	}
+	if len(parsedPins) == 0 {
+		return nil, errors.New("relaytransport: at least one SPKI pin is required")
+	}
+	return verifyParsedSPKIPins(parsedPins), nil
+}
+
+func verifyParsedSPKIPins(parsedPins [][]byte) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if cs.Version < tls.VersionTLS12 {
+			return fmt.Errorf("%w: negotiated 0x%04x", ErrTLSDowngrade, cs.Version)
+		}
+		if len(cs.PeerCertificates) == 0 {
+			return fmt.Errorf("%w: peer presented no certificate", ErrSPKIPinMismatch)
+		}
+		sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		matched := 0
+		for _, pin := range parsedPins {
+			matched |= subtle.ConstantTimeCompare(sum[:], pin)
+		}
+		if matched != 1 {
+			got := base64.RawURLEncoding.EncodeToString(sum[:])
+			return fmt.Errorf("%w: leaf SPKI %s did not match any configured pin", ErrSPKIPinMismatch, got)
+		}
+		return nil
+	}
+}
+
+// NewPinnedTLSConfig returns a *tls.Config enforcing MinVersion >= TLS 1.2 and,
+// when pins is non-empty, constant-time leaf SPKI verification via
+// VerifyConnection (supporting primary + backup dual pins).
+func NewPinnedTLSConfig(pins []string) (*tls.Config, error) {
+	parsedPins, err := parseSPKIPins(pins)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if len(parsedPins) > 0 {
+		// InsecureSkipVerify disables default CA chain validation so IP-SAN or
+		// self-signed Relay certificates authenticate directly against
+		// constant-time leaf SPKI pins on fresh and resumed TLS sessions.
+		cfg.InsecureSkipVerify = true //nolint:gosec // G402: enforced via VerifyConnection SPKI pin check
+		cfg.VerifyConnection = verifyParsedSPKIPins(parsedPins)
+	}
+	return cfg, nil
+}
+
+func dialerForRelay(baseDialer *websocket.Dialer, targetURL string, spkiPins []string) (*websocket.Dialer, error) {
+	parsedPins, err := parseSPKIPins(spkiPins)
+	if err != nil {
+		return nil, err
+	}
+	if len(parsedPins) > 0 && !strings.HasPrefix(strings.ToLower(targetURL), "wss://") {
+		return nil, fmt.Errorf("%w: %q", ErrPlaintextPinnedRelay, targetURL)
+	}
+	var d websocket.Dialer
+	if baseDialer != nil {
+		d = *baseDialer
+	} else {
+		d = websocket.Dialer{
+			HandshakeTimeout: 10 * time.Second,
+			ReadBufferSize:   16 * 1024,
+			WriteBufferSize:  16 * 1024,
+		}
+	}
+	var tlsCfg *tls.Config
+	if d.TLSClientConfig != nil {
+		tlsCfg = d.TLSClientConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	if tlsCfg.MinVersion < tls.VersionTLS12 {
+		tlsCfg.MinVersion = tls.VersionTLS12
+	}
+	if len(parsedPins) > 0 {
+		pinVerify := verifyParsedSPKIPins(parsedPins)
+		prevVerify := tlsCfg.VerifyConnection
+		if tlsCfg.RootCAs == nil {
+			tlsCfg.InsecureSkipVerify = true //nolint:gosec // G402: enforced via VerifyConnection SPKI pin check
+		}
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if prevVerify != nil {
+				if err := prevVerify(cs); err != nil {
+					return err
+				}
+			}
+			return pinVerify(cs)
+		}
+	}
+	d.TLSClientConfig = tlsCfg
+	return &d, nil
+}

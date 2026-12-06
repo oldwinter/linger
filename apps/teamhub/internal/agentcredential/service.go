@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -20,21 +21,62 @@ import (
 var ErrInvalid = errors.New("Agent access credential is invalid")
 var ErrForbidden = errors.New("Agent access credential operation is forbidden")
 
+// Principal identifies an authenticated Agent credential or short-lived Run Token.
 type Principal struct {
 	CredentialID, TenantID, AgentActorID, AgentID, AgentType string
 	UserArtifactOwnerActorID, SponsorActorID                 string
+	// PlacementBound reports whether the authenticated credential is bound to a
+	// Local Computer placement (assignment_revision IS NOT NULL) or a Run Token.
+	PlacementBound bool
+	// RunToken holds the verified server-signed claims when this Principal
+	// authenticated with a short-lived th_run_* Run Token.
+	RunToken *RunTokenClaims
 	// Authenticated requests retain the presented token hash across delayed work.
 	// Principals restored from persisted operation receipts intentionally have no
 	// bearer hash: their domain admission, not the original token, is replayed.
 	tokenHash []byte
 }
 
+// IsRunToken reports whether the Principal authenticated using a signed th_run_* token.
+func (p Principal) IsRunToken() bool { return p.RunToken != nil }
+
+// RunID returns the cryptographically bound Run identifier when authenticated
+// with a Run Token, or "" otherwise.
+func (p Principal) RunID() string {
+	if p.RunToken == nil {
+		return ""
+	}
+	return p.RunToken.RunID
+}
+
+// PolicyMode returns the Run Token's policy mode, or PolicyModeDefault when
+// authenticated with a durable credential.
+func (p Principal) PolicyMode() string {
+	if p.RunToken == nil || p.RunToken.PolicyMode == "" {
+		return PolicyModeDefault
+	}
+	return p.RunToken.PolicyMode
+}
+
+// IsReadOnlySweep reports whether this Principal is locked to read_only_sweep.
+func (p Principal) IsReadOnlySweep() bool {
+	return p.PolicyMode() == PolicyModeReadOnlySweep
+}
+
+// IsExternalNonOwner reports whether this Principal carries immutable external
+// non-Owner taint from a Run Token.
+func (p Principal) IsExternalNonOwner() bool {
+	return p.RunToken != nil && p.RunToken.ExternalNonOwner
+}
+
 type principalKey struct{}
 
+// WithPrincipal stores an authenticated Agent Principal in ctx.
 func WithPrincipal(ctx context.Context, principal Principal) context.Context {
 	return context.WithValue(ctx, principalKey{}, principal)
 }
 
+// PrincipalFromContext retrieves the authenticated Agent Principal from ctx.
 func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	principal, ok := ctx.Value(principalKey{}).(Principal)
 	return principal, ok && principal.CredentialID != ""
@@ -53,6 +95,9 @@ const LiveSQL = `(credential.expires_at IS NULL OR credential.expires_at>clock_t
 func RevalidateInTx(ctx context.Context, tx interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, principal Principal) error {
+	if principal.RunToken != nil || strings.HasPrefix(principal.CredentialID, runTokenIDPrefix) {
+		return revalidateRunTokenInTx(ctx, tx, principal)
+	}
 	var valid bool
 	err := tx.QueryRow(ctx, `SELECT true FROM agent_access_credentials credential JOIN agent_registrations registration
  ON registration.actor_id=credential.agent_actor_id AND registration.tenant_id=credential.tenant_id
@@ -74,9 +119,74 @@ type Issued struct {
 	TenantID     string `json:"tenant_id"`
 }
 
-type Service struct{ pool *pgxpool.Pool }
+// Service manages Agent bootstrap access credentials and short-lived Run Tokens.
+type Service struct {
+	pool       *pgxpool.Pool
+	mu         sync.RWMutex
+	signingKey []byte
+	now        func() time.Time
+}
 
+// New constructs an agentcredential Service backed by pool.
 func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+
+// NewWithSigningKey constructs an agentcredential Service capable of signing
+// and verifying short-lived th_run_* Run Tokens.
+func NewWithSigningKey(pool *pgxpool.Pool, signingKey []byte) *Service {
+	return &Service{pool: pool, signingKey: append([]byte(nil), signingKey...)}
+}
+
+// SetSigningKey configures the HMAC key used to mint and verify th_run_* tokens.
+func (s *Service) SetSigningKey(signingKey []byte) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.signingKey = append([]byte(nil), signingKey...)
+	s.mu.Unlock()
+}
+
+// SetClock overrides the clock used for Run Token issuance and expiry in tests.
+func (s *Service) SetClock(now func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.now = now
+	s.mu.Unlock()
+}
+
+func (s *Service) getSigningKey(ctx context.Context) []byte {
+	if s != nil {
+		s.mu.RLock()
+		key := s.signingKey
+		s.mu.RUnlock()
+		if len(key) > 0 {
+			return key
+		}
+	}
+	return RunTokenSigningKeyFromContext(ctx)
+}
+
+func (s *Service) getClock() func() time.Time {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	clock := s.now
+	s.mu.RUnlock()
+	return clock
+}
+
+func (s *Service) customClockNow(ctx context.Context) (time.Time, bool) {
+	if clock, ok := ctx.Value(runTokenClockContextKey{}).(func() time.Time); ok && clock != nil {
+		return clock().UTC(), true
+	}
+	if clock := s.getClock(); clock != nil {
+		return clock().UTC(), true
+	}
+	return time.Time{}, false
+}
 
 // ExpectedPlacement is the Computer and workspace grant the Runner Gateway
 // installs a credential on. Issuance refuses a placement the registration no
@@ -132,8 +242,12 @@ func (s *Service) RevokeAgent(ctx context.Context, agentID string) (int64, error
 		return 0, ErrInvalid
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE agent_access_credentials SET expires_at=clock_timestamp()
- WHERE agent_management_id=$1 AND (expires_at IS NULL OR expires_at>clock_timestamp())`, agentID)
+ WHERE agent_management_id=$1 AND (expires_at IS NULL OR expires_at>now())`, agentID)
 	if err != nil {
+		return 0, err
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE agent_run_tokens SET revoked_at=clock_timestamp()
+ WHERE agent_management_id=$1 AND revoked_at IS NULL`, agentID); err != nil {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
@@ -226,23 +340,31 @@ func Authenticate(ctx context.Context, pool *pgxpool.Pool, token string) (Princi
 	return principal, tx.Commit(ctx)
 }
 
-// The shared row locks keep Agent deactivation ordered with a business
-// transaction that authorizes and commits using this principal.
+// AuthenticateInTx validates a durable th_agent_* credential or short-lived
+// th_run_* Run Token inside tx. The shared row locks keep Agent deactivation
+// ordered with a business transaction that authorizes and commits using this
+// principal.
 func AuthenticateInTx(ctx context.Context, tx pgx.Tx, token string) (Principal, error) {
-	if tx == nil || !ValidToken(token) {
+	if tx == nil {
+		return Principal{}, ErrInvalid
+	}
+	if strings.HasPrefix(token, RunTokenPrefix) {
+		return AuthenticateRunTokenInTx(ctx, tx, token, RunTokenSigningKeyFromContext(ctx))
+	}
+	if !ValidToken(token) {
 		return Principal{}, ErrInvalid
 	}
 	digest := sha256.Sum256([]byte(token))
 	var p Principal
 	err := tx.QueryRow(ctx, `SELECT credential.id,registration.tenant_id,registration.actor_id,
  registration.agent_management_id,registration.agent_type,COALESCE(registration.user_artifact_owner_actor_id,''),
- registration.created_by_actor_id
+ registration.created_by_actor_id,credential.assignment_revision IS NOT NULL
  FROM agent_access_credentials credential JOIN agent_registrations registration
  ON registration.actor_id=credential.agent_actor_id AND registration.tenant_id=credential.tenant_id
  AND registration.agent_management_id=credential.agent_management_id AND registration.status='active'
  WHERE credential.token_hash=$1 AND `+LiveSQL+`
  FOR SHARE OF credential,registration`, digest[:]).Scan(
-		&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType, &p.UserArtifactOwnerActorID, &p.SponsorActorID)
+		&p.CredentialID, &p.TenantID, &p.AgentActorID, &p.AgentID, &p.AgentType, &p.UserArtifactOwnerActorID, &p.SponsorActorID, &p.PlacementBound)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrInvalid
 	}
@@ -295,7 +417,16 @@ func validateExpectedIdentity(ctx context.Context, p Principal) error {
 	return nil
 }
 
-// Authenticate resolves a live Agent credential to its Principal.
+// Authenticate resolves a live Agent credential or Run Token to its Principal.
 func (s *Service) Authenticate(ctx context.Context, token string) (Principal, error) {
+	if s == nil {
+		return Principal{}, ErrInvalid
+	}
+	if signingKey := s.getSigningKey(ctx); len(signingKey) > 0 && len(RunTokenSigningKeyFromContext(ctx)) == 0 {
+		ctx = WithRunTokenSigningKey(ctx, signingKey)
+	}
+	if clock := s.getClock(); clock != nil {
+		ctx = WithClock(ctx, clock)
+	}
 	return Authenticate(ctx, s.pool, token)
 }

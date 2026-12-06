@@ -1346,7 +1346,7 @@ describe("RunnerGateway local Computer reconnect wait", () => {
       },
     });
 
-    const fetchPrefixes = async (epoch: number) => {
+    const fetchPrefixes = async (epoch: number, query = "") => {
       const content = gateway.contextViewContent;
       expect(content).toBeDefined();
       const baseUrl = content!.contentUrl("runner-local", epoch);
@@ -1355,7 +1355,7 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         token,
         "static-prefixes",
         "v1",
-        new Request(`${baseUrl}/static-prefixes/v1`),
+        new Request(`${baseUrl}/static-prefixes/v1${query}`),
       );
       expect(response.status).toBe(200);
       return (await response.json()) as {
@@ -1396,22 +1396,225 @@ describe("RunnerGateway local Computer reconnect wait", () => {
       ...hello(),
       platform: "win32",
     });
-    const windows = await fetchPrefixes(3);
-    expect(windows.prefixes).toEqual(
+    const windowsFallback = await fetchPrefixes(3);
+    expect(windowsFallback.prefixes).toEqual(
       renderStaticPrefixBundle({
         connectedApps: true,
         permissionReview: false,
         shellDialect: "windows-pi",
       }).prefixes,
     );
-    expect(windows.prefixes.meta.full).toContain("$env:NODE_PATH");
-    expect(windows.prefixes.meta.full).toContain("'Doing well, you?'");
-    expect(windows.prefixes.meta.compact).toContain("'ARR is $6.4M'");
-    expect(windows.prefixes.meta.minimal).toContain("'ARR is $6.4M'");
-    expect(windows.prefixes.meta.full).not.toContain("<<'EOF'");
-    expect(windows.prefixes.meta.compact).not.toContain("<<'EOF'");
-    expect(windows.prefixes.meta.minimal).not.toContain("<<'EOF'");
-    expect(windows.prefixes.alter_ego.minimal).not.toContain("find -L");
+    expect(windowsFallback.prefixes.meta.full).toContain("powershell");
+    expect(windowsFallback.prefixes.meta.full).not.toContain("<<'EOF'");
     winConn.disconnect();
+
+    const winBashPeer = new RecordingPeer();
+    const winBashConn = await acceptReadyConnection(gateway, winBashPeer, {
+      ...hello(),
+      platform: "win32",
+    });
+    const welcome = winBashPeer.sent.find(
+      (frame) => frame.type === "runner.welcome",
+    );
+    expect(welcome?.service_features).toContain("windows_git_bash");
+    const beforeBashReport = await fetchPrefixes(4);
+    expect(beforeBashReport.prefixes).toEqual(
+      renderStaticPrefixBundle({
+        connectedApps: true,
+        permissionReview: false,
+        shellDialect: "windows-pi",
+      }).prefixes,
+    );
+    // Warm-up requests carrying ?windows_git_bash=1 never race WebSocket diagnostics.
+    const explicitQueryDualShell = await fetchPrefixes(
+      4,
+      "?windows_git_bash=1",
+    );
+    expect(explicitQueryDualShell.prefixes).toEqual(
+      renderStaticPrefixBundle({
+        connectedApps: true,
+        permissionReview: false,
+        shellDialect: "posix",
+      }).prefixes,
+    );
+    await winBashConn.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "runner-local",
+      sent_at: "2026-07-29T00:00:15.000Z",
+      revision: 1,
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"] }),
+      windows_git_bash: true,
+    });
+    const windowsDualShell = await fetchPrefixes(4);
+    expect(windowsDualShell.prefixes).toEqual(
+      renderStaticPrefixBundle({
+        connectedApps: true,
+        permissionReview: false,
+        shellDialect: "posix",
+      }).prefixes,
+    );
+    expect(windowsDualShell.prefixes.meta.full).toContain("<<'EOF'");
+    expect(windowsDualShell.prefixes.alter_ego.minimal).toContain("find -L");
+    winBashConn.disconnect();
+
+    // Reconnecting the same Windows Computer preserves windowsGitBash immediately.
+    const reconnectedWinBash = await acceptReadyConnection(
+      gateway,
+      new RecordingPeer(),
+      {
+        ...hello(),
+        platform: "win32",
+      },
+    );
+    expect(gateway.localComputerHasWindowsGitBash("runner-local")).toBe(true);
+    const reconnectedPrefixes = await fetchPrefixes(5);
+    expect(reconnectedPrefixes.prefixes).toEqual(windowsDualShell.prefixes);
+    // Warm-up requests carrying ?windows_git_bash=0 override cached true immediately.
+    const explicitQueryFallback = await fetchPrefixes(5, "?windows_git_bash=0");
+    expect(explicitQueryFallback.prefixes).toEqual(beforeBashReport.prefixes);
+    // Post-welcome windows_git_bash=false resets both the live connection and cached value.
+    await reconnectedWinBash.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "runner-local",
+      sent_at: "2026-07-29T00:00:25.000Z",
+      revision: 1,
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"] }),
+      windows_git_bash: false,
+    });
+    expect(gateway.localComputerHasWindowsGitBash("runner-local")).toBe(false);
+    const resetPrefixes = await fetchPrefixes(5);
+    expect(resetPrefixes.prefixes).toEqual(beforeBashReport.prefixes);
+    reconnectedWinBash.disconnect();
+
+    // Subsequent same-version reconnect retains the reset false value.
+    const afterResetReconnect = await acceptReadyConnection(
+      gateway,
+      new RecordingPeer(),
+      {
+        ...hello(),
+        platform: "win32",
+      },
+    );
+    expect(gateway.localComputerHasWindowsGitBash("runner-local")).toBe(false);
+    const afterResetPrefixes = await fetchPrefixes(6);
+    expect(afterResetPrefixes.prefixes).toEqual(beforeBashReport.prefixes);
+    afterResetReconnect.disconnect();
+  });
+
+  it("evicts expired and over-capacity per-runner metadata and clears caches on close()", async () => {
+    let nowMs = 1_700_000_000_000;
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      now: () => nowMs,
+      localComputerReconnectWaitMs: 30_000,
+      runnerMetadataTtlMs: 60_000,
+      maxCachedRunnerMetadata: 2,
+    });
+
+    const connectWinRunner = async (runnerId: string) => {
+      const peer = new RecordingPeer();
+      const connection = await gateway.acceptConnection(
+        { ...authenticatedPrincipal(), runnerId },
+        {
+          ...hello(),
+          runner_id: runnerId,
+          platform: "win32",
+        },
+        peer,
+      );
+      return { connection, peer };
+    };
+
+    const reportGitBash = async (
+      connection: RunnerGatewayConnection,
+      runnerId: string,
+      enabled: boolean,
+    ) => {
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: runnerId,
+        sent_at: "2026-07-29T00:00:15.000Z",
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"] }),
+        windows_git_bash: enabled,
+      });
+    };
+
+    // Advance past startup reconnect window so only #lastDisconnectedAtMs drives reconnect waits.
+    nowMs += 40_000;
+
+    // 1. Capacity eviction (LRU cap = 2) on #lastWindowsGitBash and #lastDisconnectedAtMs.
+    const r1 = await connectWinRunner("runner-1");
+    await reportGitBash(r1.connection, "runner-1", true);
+    r1.connection.disconnect();
+
+    nowMs += 1_000;
+    const r2 = await connectWinRunner("runner-2");
+    await reportGitBash(r2.connection, "runner-2", true);
+    r2.connection.disconnect();
+
+    nowMs += 1_000;
+    const r3 = await connectWinRunner("runner-3");
+    await reportGitBash(r3.connection, "runner-3", true);
+    r3.connection.disconnect();
+
+    // runner-1 was evicted from #lastDisconnectedAtMs (LRU cap 2), so reconnect wait returns immediately.
+    const abortR1 = new AbortController();
+    await expect(
+      gateway.awaitLocalComputerReconnect("runner-1", abortR1.signal),
+    ).resolves.toBeUndefined();
+
+    // runner-2 and runner-3 are still within reconnect window and retained in #lastDisconnectedAtMs.
+    const abortR2 = new AbortController();
+    const waitR2 = gateway.awaitLocalComputerReconnect(
+      "runner-2",
+      abortR2.signal,
+    );
+    abortR2.abort(new Error("still-waiting"));
+    await expect(waitR2).rejects.toThrow("still-waiting");
+
+    // runner-1 was evicted from #lastWindowsGitBash while runner-2 and runner-3 remain cached.
+    const r1Reconnected = await connectWinRunner("runner-1");
+    expect(gateway.localComputerHasWindowsGitBash("runner-1")).toBe(false);
+    r1Reconnected.connection.disconnect();
+
+    const r2Reconnected = await connectWinRunner("runner-2");
+    expect(gateway.localComputerHasWindowsGitBash("runner-2")).toBe(true);
+    r2Reconnected.connection.disconnect();
+
+    const r3Reconnected = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(true);
+
+    // 2. Staying connected longer than TTL preserves windowsGitBash across a subsequent quick reconnect.
+    nowMs += 100_000; // > 60_000ms TTL while r3 is still connected
+    r3Reconnected.connection.disconnect();
+    nowMs += 5_000; // 5s after disconnect (< 60_000ms TTL)
+    const r3QuickReconnect = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(true);
+    r3QuickReconnect.connection.disconnect();
+
+    // 3. TTL expiration (> 60_000ms after disconnect) evicts #lastWindowsGitBash.
+    nowMs += 60_001;
+    const r3ExpiredReconnect = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(false);
+
+    // 4. close() disconnects active runners and clears all cached per-runner metadata.
+    await reportGitBash(r3ExpiredReconnect.connection, "runner-3", true);
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(true);
+    gateway.close();
+    expect(gateway.localComputerPlatform("runner-3")).toBeUndefined();
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(false);
+
+    gateway.openConnections();
+    const r3AfterClose = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(false);
+    const welcomeAfterClose = r3AfterClose.peer.sent.find(
+      (frame) => frame.type === "runner.welcome",
+    );
+    expect(welcomeAfterClose?.connection_epoch).toBe(1);
+    r3AfterClose.connection.disconnect();
   });
 });

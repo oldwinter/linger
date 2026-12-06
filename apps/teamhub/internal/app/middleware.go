@@ -192,7 +192,7 @@ func (a *App) requireSession() gin.HandlerFunc {
 }
 
 func (a *App) streamSessionInvalidationCode(ctx context.Context, digest []byte) (string, error) {
-	if _, err := a.sessions.Active(ctx, digest); err == nil {
+	if _, err := a.activeStreamSession(ctx, digest); err == nil {
 		return "", nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return "", err

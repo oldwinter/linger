@@ -236,3 +236,268 @@ func TestLocalMediaRoutesAuthPlacementAndRelay(t *testing.T) {
 		t.Fatalf("cross-tenant artifact status = %d, want 404", bobArtRec.Code)
 	}
 }
+
+var testLocalMediaMP4 = []byte{
+	0x00, 0x00, 0x00, 0x18,
+	'f', 't', 'y', 'p',
+	'i', 's', 'o', 'm',
+	0x00, 0x00, 0x02, 0x00,
+	'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+}
+
+func TestLocalMediaVideoRouteAsyncPollAndDownload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const daemonToken = "daemon-local-video-secret"
+	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+daemonToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"available": true,
+				"installed": true,
+				"video": map[string]any{
+					"installed": true,
+					"running":   false,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/local-media/videos/generations":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(localmedia.JobResponse{
+				RequestID:       "lvid_d1",
+				Modality:        "video",
+				Model:           localmedia.PresetWan21T2V13B,
+				Status:          "queued",
+				Width:           832,
+				Height:          480,
+				FPS:             16,
+				DurationSeconds: 3,
+				ArbiterStrategy: "exclusive_lease",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/jobs/lvid_d1":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(localmedia.JobResponse{
+				RequestID:       "lvid_d1",
+				Modality:        "video",
+				Model:           localmedia.PresetWan21T2V13B,
+				Status:          "completed",
+				SizeBytes:       len(testLocalMediaMP4),
+				ContentType:     "video/mp4",
+				ArtifactID:      "lart_v1",
+				ArbiterStrategy: "exclusive_lease",
+				YieldReason:     "yielded_to_modality:video",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/artifacts/lart_v1":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(testLocalMediaMP4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer daemonSrv.Close()
+
+	authz := stubLocalMediaAuthorizer{
+		byToken: map[string]agentauth.Authorization{
+			"th_agent_alice": {
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentID:                  "agent_alice",
+					AgentActorID:             "actor_alice",
+					AgentType:                "anotherme",
+					UserArtifactOwnerActorID: "owner_1",
+				},
+			},
+		},
+	}
+
+	app := &App{
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		agentAuth: authz,
+		localMedia: localmedia.NewService(localmedia.Config{
+			GatewayURL:   daemonSrv.URL,
+			GatewayToken: daemonToken,
+			HTTPClient:   daemonSrv.Client(),
+		}),
+		localMediaPlacement: func(_ context.Context, _, _ string) (string, string, error) {
+			return "comp_1", "owner_1", nil
+		},
+	}
+
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-video-test") })
+	app.registerLocalMediaRoutes(engine)
+
+	// 1. List video presets.
+	listRec := httptest.NewRecorder()
+	listReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/models", bytes.NewReader([]byte(`{"output_type":"video"}`)))
+	listReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	listReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("video models status = %d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// 2. Reject 14B OOM video model with 409 OPERATION_FORBIDDEN.
+	oomRec := httptest.NewRecorder()
+	oomReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", bytes.NewReader([]byte(`{"model":"wan2.1-t2v-14b","prompt":"snow"}`)))
+	oomReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	oomReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(oomRec, oomReq)
+	if oomRec.Code != http.StatusConflict {
+		t.Fatalf("14b video status = %d, want 409", oomRec.Code)
+	}
+
+	// 3. Submit Wan2.1-T2V-1.3B async video job -> 202 Accepted.
+	genRec := httptest.NewRecorder()
+	genReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", bytes.NewReader([]byte(`{"model":"wan2.1-t2v-1.3b","prompt":"misty pine forest"}`)))
+	genReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	genReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(genRec, genReq)
+	if genRec.Code != http.StatusAccepted {
+		t.Fatalf("video generate status = %d body=%s", genRec.Code, genRec.Body.String())
+	}
+	var queued localmedia.JobResponse
+	if err := json.Unmarshal(genRec.Body.Bytes(), &queued); err != nil {
+		t.Fatalf("decode queued video job: %v", err)
+	}
+	if queued.RequestID == "" || queued.Status != "queued" {
+		t.Fatalf("unexpected queued job: %+v", queued)
+	}
+
+	// 4. Poll job -> completed with opaque TeamHub artifact path.
+	pollRec := httptest.NewRecorder()
+	pollReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/jobs/"+queued.RequestID, nil)
+	pollReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	engine.ServeHTTP(pollRec, pollReq)
+	if pollRec.Code != http.StatusOK {
+		t.Fatalf("poll video job status = %d body=%s", pollRec.Code, pollRec.Body.String())
+	}
+	var done localmedia.JobResponse
+	if err := json.Unmarshal(pollRec.Body.Bytes(), &done); err != nil {
+		t.Fatalf("decode completed video job: %v", err)
+	}
+	if done.Status != "completed" || done.ArtifactPath == "" {
+		t.Fatalf("unexpected completed video job: %+v", done)
+	}
+
+	// 5. Download MP4 artifact.
+	artRec := httptest.NewRecorder()
+	artReq := httptest.NewRequest(http.MethodGet, done.ArtifactPath, nil)
+	artReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	engine.ServeHTTP(artRec, artReq)
+	if artRec.Code != http.StatusOK || !bytes.Equal(artRec.Body.Bytes(), testLocalMediaMP4) {
+		t.Fatalf("video artifact download status=%d len=%d", artRec.Code, artRec.Body.Len())
+	}
+}
+
+func TestLocalMediaRoutesSecurityGuards(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const daemonToken = "daemon-sec-secret"
+	busySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_MEDIA_BUSY","message":"Too many pending video jobs"}}`))
+	}))
+	defer busySrv.Close()
+
+	authz := stubLocalMediaAuthorizer{
+		byToken: map[string]agentauth.Authorization{
+			"th_agent_alice": {
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentID:                  "agent_alice",
+					AgentActorID:             "actor_alice",
+					AgentType:                "anotherme",
+					UserArtifactOwnerActorID: "owner_1",
+				},
+			},
+			"th_agent_empty_comp": {
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentID:                  "agent_empty",
+					AgentActorID:             "actor_empty",
+					AgentType:                "general",
+					UserArtifactOwnerActorID: "owner_1",
+				},
+			},
+		},
+	}
+
+	app := &App{
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		agentAuth: authz,
+		localMedia: localmedia.NewService(localmedia.Config{
+			GatewayURL:   busySrv.URL,
+			GatewayToken: daemonToken,
+			HTTPClient:   busySrv.Client(),
+		}),
+		localMediaPlacement: func(_ context.Context, _, agentActorID string) (string, string, error) {
+			if agentActorID == "actor_empty" {
+				return "", "owner_1", nil
+			}
+			return "comp_1", "owner_1", nil
+		},
+	}
+
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-media-sec-test") })
+	app.registerLocalMediaRoutes(engine)
+
+	// 1. Empty computerID placement must fail closed with 403.
+	emptyCompRec := httptest.NewRecorder()
+	emptyCompReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/models", bytes.NewReader([]byte(`{}`)))
+	emptyCompReq.Header.Set("Authorization", "Bearer th_agent_empty_comp")
+	emptyCompReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(emptyCompRec, emptyCompReq)
+	if emptyCompRec.Code != http.StatusForbidden {
+		t.Fatalf("empty computerID status = %d, want 403", emptyCompRec.Code)
+	}
+
+	// 2. Multipart part-flood (> localMediaMaxMultipartParts) rejected with 400.
+	var flood bytes.Buffer
+	mw := multipart.NewWriter(&flood)
+	for range localMediaMaxMultipartParts + 2 {
+		_ = mw.WriteField("spam", "x")
+	}
+	_ = mw.Close()
+	floodRec := httptest.NewRecorder()
+	floodReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", &flood)
+	floodReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	floodReq.Header.Set("Content-Type", mw.FormDataContentType())
+	engine.ServeHTTP(floodRec, floodReq)
+	if floodRec.Code != http.StatusBadRequest {
+		t.Fatalf("multipart flood status = %d, want 400", floodRec.Code)
+	}
+
+	// 3. Multipart guidance=NaN rejected with 400.
+	var nanMP bytes.Buffer
+	nanW := multipart.NewWriter(&nanMP)
+	_ = nanW.WriteField("prompt", "fox")
+	_ = nanW.WriteField("guidance", "NaN")
+	_ = nanW.Close()
+	nanRec := httptest.NewRecorder()
+	nanReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", &nanMP)
+	nanReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	nanReq.Header.Set("Content-Type", nanW.FormDataContentType())
+	engine.ServeHTTP(nanRec, nanReq)
+	if nanRec.Code != http.StatusBadRequest {
+		t.Fatalf("NaN guidance multipart status = %d, want 400", nanRec.Code)
+	}
+
+	// 4. Daemon HTTP 429 LOCAL_MEDIA_BUSY maps to HTTP 429 PROVIDER_RATE_LIMITED.
+	busyRec := httptest.NewRecorder()
+	busyReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", bytes.NewReader([]byte(`{"model":"wan2.1-t2v-1.3b","prompt":"snow"}`)))
+	busyReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	busyReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(busyRec, busyReq)
+	if busyRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("busy status = %d, want 429 body=%s", busyRec.Code, busyRec.Body.String())
+	}
+	assertAgentAPIError(t, busyRec, agentapi.AgentApiErrorCodeProviderRateLimited)
+}

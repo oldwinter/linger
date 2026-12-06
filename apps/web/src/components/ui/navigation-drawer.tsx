@@ -96,7 +96,11 @@ export function NavigationDrawer({
     dialog?.addEventListener("click", handleBackdropClick);
     return () => {
       dialog?.removeEventListener("click", handleBackdropClick);
-      if (dialog?.open && typeof dialog.close === "function") dialog.close();
+      if (dialog?.open && typeof dialog.close === "function") {
+        dialog.close();
+      } else {
+        dialog?.removeAttribute("open");
+      }
       modalOpenRef.current = false;
     };
   }, []);

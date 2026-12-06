@@ -113,6 +113,8 @@ export const composerMessages = defineMessages("composer", {
   effortMaximum: "Maximum",
   effortUltra: "Ultra",
   loadingSettings: "Loading settings…",
+  switchModelCurrent: "Switch model (current: {model})",
+  switchModelCurrentWithEffort: "Switch model (current: {model}, {effort})",
 
   // Notices above the input.
   agentsUnavailable: "Your agents are unavailable",

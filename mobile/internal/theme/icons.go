@@ -16,18 +16,13 @@ func iconStrokeWidth(r ui.Rect) float32 {
 	return w
 }
 
-// IconBrandMark draws the signature LingerX obsidian squircle, crisp curve, and luminous cobalt orb.
+// IconBrandMark draws the flat matte LingerX carbon squircle, ceramic curve, and precision dot.
 func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
 	rad := r.W * 0.26
-	p.FillGradient(r, ui.LinearGradient{
-		From:  ui.Hex("#1E1D1C"),
-		To:    ui.Hex("#0E0E0D"),
-		Angle: 155,
-		Oklab: true,
-	}, rad)
-	p.Stroke(r, ui.RGBA(255, 253, 248, 0.14), rad, 1)
+	p.Fill(r, ui.Hex("#161618"), rad)
+	p.Stroke(r, ui.RGBA(255, 255, 255, 0.12), rad, 1)
 
-	// Sculpted warm-ivory L-curve matching mobile/resources/icon.png.
+	// Sculpted porcelain L-curve matching mobile/resources/icon.png.
 	var curve ui.Path
 	x0 := r.X + r.W*0.23
 	y0 := r.Y + r.H*0.23
@@ -45,18 +40,13 @@ func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
 		LineTo(x0+cr, y1).
 		QuadTo(x0, y1, x0, y1-cr).
 		Close()
-	p.FillPath(&curve, ui.Hex("#F5F4F0"))
+	p.FillPath(&curve, ui.Hex("#F2F2F4"))
 
-	// Luminous cobalt orb.
+	// Flat brushed-ceramic precision dot (no glossy gradient).
 	orbD := r.W * 0.23
 	orbX := r.X + r.W*0.58 - orbD/2
 	orbY := r.Y + r.H*0.42 - orbD/2
-	p.FillGradient(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.LinearGradient{
-		From:  ui.Hex("#5B94FF"),
-		To:    ui.Hex("#2563EB"),
-		Angle: 145,
-		Oklab: true,
-	}, orbD/2)
+	p.Fill(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.Hex("#A1A1AA"), orbD/2)
 }
 
 // IconRooms draws an editorial rounded chat bubble icon for the Rooms tab.
@@ -100,7 +90,7 @@ func IconLive(p *ui.Painter, r ui.Rect, color ui.Color) {
 func IconLiveActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	IconLive(p, r, color)
 	dot := r.W * 0.18
-	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, ui.Hex("#3B82F6"), dot/2)
+	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, color, dot/2)
 }
 
 // IconWork draws a refined rounded checklist card icon for the Work tab.
@@ -153,18 +143,18 @@ func IconMore(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Stroke(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color, rad, sw)
 }
 
-// IconMoreActive draws a duotone four-squircle icon with a crisp cobalt accent for the active More tab.
+// IconMoreActive draws a duotone four-squircle icon for the active More tab.
 func IconMoreActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	s := r.W * 0.28
 	gap := r.W * 0.14
 	x0 := r.X + (r.W-2*s-gap)/2
 	y0 := r.Y + (r.H-2*s-gap)/2
 	rad := s * 0.36
-	p.Fill(ui.Rect{X: x0, Y: y0, W: s, H: s}, color.Alpha(0.18), rad)
-	p.Fill(ui.Rect{X: x0, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
-	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
+	p.Fill(ui.Rect{X: x0, Y: y0, W: s, H: s}, color.Alpha(0.22), rad)
+	p.Fill(ui.Rect{X: x0, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.22), rad)
+	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.22), rad)
 	IconMore(p, r, color)
-	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, ui.Hex("#3B82F6"), rad)
+	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, color, rad)
 }
 
 // IconIssueOpen draws Linear's crisp hollow todo status ring.
@@ -203,7 +193,15 @@ func IconIssueWaiting(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Fill(ui.Rect{X: cx + gap - barW/2, Y: cy - barH/2, W: barW, H: barH}, color, barW/2)
 }
 
-// IconIssueDone draws Linear's crisp filled emerald check circle.
+func contrastGlyphColor(bg ui.Color) ui.Color {
+	luma := 0.299*float64(bg.R) + 0.587*float64(bg.G) + 0.114*float64(bg.B)
+	if luma > 165 {
+		return ui.Hex("#0B0B0C")
+	}
+	return ui.Hex("#FFFFFF")
+}
+
+// IconIssueDone draws Linear's crisp filled check circle.
 func IconIssueDone(p *ui.Painter, r ui.Rect, color ui.Color) {
 	inset := r.W * 0.12
 	circle := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
@@ -214,7 +212,7 @@ func IconIssueDone(p *ui.Painter, r ui.Rect, color ui.Color) {
 	check.MoveTo(r.X+r.W*0.32, r.Y+r.H*0.52).
 		LineTo(r.X+r.W*0.45, r.Y+r.H*0.65).
 		LineTo(r.X+r.W*0.70, r.Y+r.H*0.37)
-	p.StrokePath(&check, sw, ui.Hex("#FFFFFF"))
+	p.StrokePath(&check, sw, contrastGlyphColor(color))
 }
 
 // IconIssueArchived draws Linear's muted canceled/archived slash ring.
@@ -233,9 +231,10 @@ func IconPriorityUrgent(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Fill(box, color, r.W*0.22)
 	sw := iconStrokeWidth(r) * 1.15
 	cx := r.X + r.W/2
-	p.Line(cx, r.Y+r.H*0.30, cx, r.Y+r.H*0.54, sw, ui.Hex("#FFFFFF"))
+	glyphCol := contrastGlyphColor(color)
+	p.Line(cx, r.Y+r.H*0.30, cx, r.Y+r.H*0.54, sw, glyphCol)
 	dot := sw * 1.05
-	p.Fill(ui.Rect{X: cx - dot/2, Y: r.Y + r.H*0.65 - dot/2, W: dot, H: dot}, ui.Hex("#FFFFFF"), dot/2)
+	p.Fill(ui.Rect{X: cx - dot/2, Y: r.Y + r.H*0.65 - dot/2, W: dot, H: dot}, glyphCol, dot/2)
 }
 
 // IconPriorityBars draws Linear's iconic 3-bar signal strength priority glyph (level 1=low, 2=medium, 3=high).
@@ -681,6 +680,97 @@ func IconChevronDown(p *ui.Painter, r ui.Rect, color ui.Color) {
 		LineTo(r.X+r.W*0.50, r.Y+r.H*0.64).
 		LineTo(r.X+r.W*0.76, r.Y+r.H*0.38)
 	p.StrokePath(&chevron, sw, color)
+}
+
+// IconSort draws a refined three-bar descending sort/organize glyph for the Rooms toolbar.
+func IconSort(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var bars ui.Path
+	bars.Cap(ui.RoundCap)
+	bars.MoveTo(r.X+r.W*0.18, r.Y+r.H*0.30).LineTo(r.X+r.W*0.82, r.Y+r.H*0.30)
+	bars.MoveTo(r.X+r.W*0.28, r.Y+r.H*0.52).LineTo(r.X+r.W*0.72, r.Y+r.H*0.52)
+	bars.MoveTo(r.X+r.W*0.40, r.Y+r.H*0.74).LineTo(r.X+r.W*0.60, r.Y+r.H*0.74)
+	p.StrokePath(&bars, sw, color)
+}
+
+// IconHeadphones draws a crisp overhead band and twin earcups for Bot FM & Briefing.
+func IconHeadphones(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var band ui.Path
+	band.Cap(ui.RoundCap)
+	band.MoveTo(r.X+r.W*0.18, r.Y+r.H*0.56).
+		LineTo(r.X+r.W*0.18, r.Y+r.H*0.46).
+		QuadTo(r.X+r.W*0.18, r.Y+r.H*0.16, r.X+r.W*0.50, r.Y+r.H*0.16).
+		QuadTo(r.X+r.W*0.82, r.Y+r.H*0.16, r.X+r.W*0.82, r.Y+r.H*0.46).
+		LineTo(r.X+r.W*0.82, r.Y+r.H*0.56)
+	p.StrokePath(&band, sw, color)
+	cupW := r.W * 0.19
+	cupH := r.H * 0.30
+	p.Stroke(ui.Rect{X: r.X + r.W*0.14, Y: r.Y + r.H*0.52, W: cupW, H: cupH}, color, cupW*0.42, sw)
+	p.Stroke(ui.Rect{X: r.X + r.W*0.86 - cupW, Y: r.Y + r.H*0.52, W: cupW, H: cupH}, color, cupW*0.42, sw)
+}
+
+// IconPlay draws a balanced right-pointing play triangle.
+func IconPlay(p *ui.Painter, r ui.Rect, color ui.Color) {
+	var tri ui.Path
+	tri.MoveTo(r.X+r.W*0.30, r.Y+r.H*0.20).
+		LineTo(r.X+r.W*0.80, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.30, r.Y+r.H*0.80).
+		Close()
+	p.FillPath(&tri, color)
+}
+
+// IconPause draws twin rounded vertical pause bars.
+func IconPause(p *ui.Painter, r ui.Rect, color ui.Color) {
+	barW := r.W * 0.18
+	barH := r.H * 0.56
+	topY := r.Y + (r.H-barH)/2
+	p.Fill(ui.Rect{X: r.X + r.W*0.27, Y: topY, W: barW, H: barH}, color, barW*0.35)
+	p.Fill(ui.Rect{X: r.X + r.W*0.55, Y: topY, W: barW, H: barH}, color, barW*0.35)
+}
+
+// IconSkipPrevious draws a previous-chapter bar and left-pointing triangle.
+func IconSkipPrevious(p *ui.Painter, r ui.Rect, color ui.Color) {
+	barW := r.W * 0.11
+	barH := r.H * 0.52
+	topY := r.Y + (r.H-barH)/2
+	p.Fill(ui.Rect{X: r.X + r.W*0.20, Y: topY, W: barW, H: barH}, color, barW*0.4)
+	var tri ui.Path
+	tri.MoveTo(r.X+r.W*0.78, r.Y+r.H*0.24).
+		LineTo(r.X+r.W*0.38, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.78, r.Y+r.H*0.76).
+		Close()
+	p.FillPath(&tri, color)
+}
+
+// IconSkipNext draws a next-chapter right-pointing triangle and bar.
+func IconSkipNext(p *ui.Painter, r ui.Rect, color ui.Color) {
+	var tri ui.Path
+	tri.MoveTo(r.X+r.W*0.22, r.Y+r.H*0.24).
+		LineTo(r.X+r.W*0.62, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.22, r.Y+r.H*0.76).
+		Close()
+	p.FillPath(&tri, color)
+	barW := r.W * 0.11
+	barH := r.H * 0.52
+	topY := r.Y + (r.H-barH)/2
+	p.Fill(ui.Rect{X: r.X + r.W*0.69, Y: topY, W: barW, H: barH}, color, barW*0.4)
+}
+
+// IconRewind draws twin crisp left-pointing rewind chevrons for -2s resume.
+func IconRewind(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var c1, c2 ui.Path
+	c1.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	c1.MoveTo(r.X+r.W*0.50, r.Y+r.H*0.26).
+		LineTo(r.X+r.W*0.24, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.50, r.Y+r.H*0.74)
+	p.StrokePath(&c1, sw, color)
+	c2.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	c2.MoveTo(r.X+r.W*0.78, r.Y+r.H*0.26).
+		LineTo(r.X+r.W*0.52, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.78, r.Y+r.H*0.74)
+	p.StrokePath(&c2, sw, color)
 }
 
 // IconBox renders a sized icon inside a layout box.

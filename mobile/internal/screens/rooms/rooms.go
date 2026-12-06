@@ -7,15 +7,16 @@ package rooms
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
@@ -47,15 +48,31 @@ type Controller struct {
 	refresh         ui.RefreshState
 	swipeStates     map[string]*mobile.SwipeState
 
-	// Catch-Up Walk & New Room / DM sheets
-	catchUpOpen   bool
-	newRoomOpen   bool
-	newRoomMode   int // 0: Group Room, 1: Direct Message
-	newRoomName   string
-	newRoomDesc   string
-	selectedPeers map[string]bool
-	creatingRoom  bool
-	inlineNotice  string
+	// Catch-Up Walk, New Room / DM & Room Organization sheets
+	catchUpOpen              bool
+	newRoomOpen              bool
+	newRoomMode              int // 0: Group Room, 1: Direct Message
+	newRoomName              string
+	newRoomDesc              string
+	selectedPeers            map[string]bool
+	creatingRoom             bool
+	inlineNotice             string
+	orgMenuOpen              bool
+	orgVisibleUnpinnedIDs    []string
+	manageSectionsOpen       bool
+	sectionEditorOpen        bool
+	sectionEditorRename      bool
+	sectionEditorID          string
+	sectionEditorName        string
+	sectionEditorInitRoom    string
+	sectionEditorErr         string
+	sectionActionOpen        bool
+	sectionActionTarget      config.RoomCustomSection
+	sectionDeleteConfirmOpen bool
+	sectionDeleteTarget      config.RoomCustomSection
+	roomActionOpen           bool
+	roomActionTarget         roomActionContext
+	roomMoveSectionOpen      bool
 
 	// Chat & Thread state
 	loadedRooms        map[string]bool
@@ -397,6 +414,7 @@ func (ctl *Controller) ViewSplitPane(c *ui.Context, router *ui.Router, snap stat
 	// Modal sheets render once at overlay root across both panes.
 	ctl.viewCatchUpSheet(c, snap)
 	ctl.viewNewRoomSheet(c, snap)
+	ctl.viewOrganizeSheets(c, snap)
 }
 
 func (ctl *Controller) rememberRoom(roomID string) {
@@ -421,13 +439,17 @@ func (ctl *Controller) resolveDefaultRoomID(snap state.Snapshot) string {
 			}
 		}
 	}
-	filtered := filterRooms(snap.Rooms, snap.WorkingRoomIDs, filter)
-	if len(filtered) > 0 {
-		return filtered[0].ID
+	sections := buildVisibleRoomSections(snap, filter, "")
+	for _, sec := range sections {
+		if len(sec.Rooms) > 0 {
+			return sec.Rooms[0].ID
+		}
 	}
-	all := filterRooms(snap.Rooms, snap.WorkingRoomIDs, 0)
-	if len(all) > 0 {
-		return all[0].ID
+	allSections := buildVisibleRoomSections(snap, 0, "")
+	for _, sec := range allSections {
+		if len(sec.Rooms) > 0 {
+			return sec.Rooms[0].ID
+		}
 	}
 	return ""
 }
@@ -436,6 +458,7 @@ func (ctl *Controller) viewRoomList(c *ui.Context, snap state.Snapshot) {
 	ctl.viewRoomListPane(c, snap, "", false)
 	ctl.viewCatchUpSheet(c, snap)
 	ctl.viewNewRoomSheet(c, snap)
+	ctl.viewOrganizeSheets(c, snap)
 }
 
 func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, selectedRoomID string, inSplitPane bool) {
@@ -501,60 +524,55 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				return
 			}
 
-			// Refined pill action strip: soft brand-tinted Catch-Up pill + monochrome New Room pill.
-			unreadCount := countUnreadRooms(snap.Rooms)
-			ex := theme.Extra(t)
-			actionGap := float32(8)
-			catchPadH := float32(15)
-			catchGap := float32(7)
-			catchFont := float32(13.5)
-			if inSplitPane {
-				actionGap = 6
-				catchPadH = 11
-				catchGap = 5
-				catchFont = 12.5
-			}
-			ui.Row(c).FillWidth().Gap(actionGap).AlignItems(ui.Center).Children(func() {
-				catchLabel := i18n.T("rooms.catch_up")
-				if unreadCount > 0 {
-					catchLabel = i18n.Tf("rooms.catch_up_count", map[string]any{"count": unreadCount})
-				}
-				catchBg := ex.MutedBg
-				catchFg := t.Text
-				catchIconCol := t.TextMuted
-				if unreadCount > 0 {
-					catchBg = ex.BrandTint
-					catchFg = ex.BrandText
-					catchIconCol = ex.BrandText
-				}
-				catchBtn := ui.Row(c).Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(8, catchPadH).Radius(22).
-					Background(catchBg).
-					AlignItems(ui.Center).Justify(ui.Start).Gap(catchGap).
-					Role(ui.RoleButton).Label(catchLabel)
-				if inSplitPane {
-					catchBtn.Clip()
-				}
-				if catchBtn.Pressed() {
-					catchBtn.Scale(0.985, 0.985)
-				}
-				catchBtn.Children(func() {
-					theme.IconBox(c, 16, catchIconCol, theme.IconSparkle)
-					txt := ui.Text(c, catchLabel).FontSize(catchFont).FontWeight(600).TextColor(catchFg).NoWrap().MaxLines(1)
-					if inSplitPane {
-						txt.Grow(1).Basis(0)
+			// Precompute visible sections so the Organize toolbar button can seed
+			// manual_order cleanly from the current visible room order.
+			sections := buildVisibleRoomSections(snap, filter, ctl.roomSearchQuery)
+			var visibleUnpinnedIDs []string
+			totalVisibleRooms := 0
+			for _, sec := range sections {
+				totalVisibleRooms += len(sec.Rooms)
+				if sec.Kind == state.SectionKindAll {
+					for _, rm := range sec.Rooms {
+						visibleUnpinnedIDs = append(visibleUnpinnedIDs, rm.ID)
 					}
-				})
-				if catchBtn.Clicked() {
-					ctl.mu.Lock()
-					ctl.catchUpOpen = true
-					ctl.mu.Unlock()
 				}
+			}
 
-				newBtn := components.CompactPrimaryButton(c, i18n.T("rooms.new_room"), theme.IconPlus, snap.ActiveHost == nil)
-				newBtn.MinHeight(theme.TouchTarget)
-				if inSplitPane {
-					newBtn.Padding(6, 12)
+			ex := theme.Extra(t)
+			unreadCount := countUnreadRooms(snap.Rooms)
+
+			// Row 1 (V3 Swiss Ceramic): Unified search bar + Organize trigger + crisp circular "+" New Room action.
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
+				ui.SearchField(c.Key("rooms_list_search"), &ctl.roomSearchQuery).Grow(1).Basis(0).MinHeight(42).Radius(999).
+					Placeholder(i18n.T("rooms.search_placeholder")).
+					Label(i18n.T("rooms.search_a11y"))
+				ctl.renderOrganizeTriggerButton(c, snap.RoomOrganization, visibleUnpinnedIDs)
+				newDisabled := snap.ActiveHost == nil
+				newBtn := ui.Row(c.Key("rooms_new_btn")).Size(theme.TouchTarget, theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+					Role(ui.RoleButton).Label(i18n.T("rooms.new_room")).Disabled(newDisabled)
+				if !newDisabled && newBtn.Pressed() {
+					newBtn.Scale(0.95, 0.95)
 				}
+				newBtn.Children(func() {
+					circBg := t.Surface
+					circFg := t.Text
+					if t.Dark {
+						circBg = ex.ElevatedBg
+					}
+					if newDisabled {
+						circBg = ex.MutedBg
+						circFg = ex.TextSubtle
+					}
+					circ := ui.Row(c).Size(40, 40).Radius(20).Background(circBg).
+						Border(1, ex.SubtleBorder).AlignItems(ui.Center).Justify(ui.Center)
+					if !newDisabled && !t.Dark {
+						circ.Shadow(0, 2, 8, 0, ex.CardShadow)
+					}
+					circ.Children(func() {
+						theme.IconBox(c, 18, circFg, theme.IconPlus)
+					})
+				})
 				if newBtn.Clicked() {
 					ctl.mu.Lock()
 					ctl.newRoomOpen = true
@@ -562,12 +580,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				}
 			})
 
-			// Compact search bar for instant room title/preview filtering.
-			ui.SearchField(c.Key("rooms_list_search"), &ctl.roomSearchQuery).FillWidth().MinHeight(42).Radius(999).
-				Placeholder(i18n.T("rooms.search_placeholder")).
-				Label(i18n.T("rooms.search_a11y"))
-
-			// Narrow-screen-safe (320px+) horizontal filter pill strip.
+			// Row 2: V3 Swiss minimal underline horizontal filter tabs (zero pill soup).
 			if components.SegmentedControl(c, &filter,
 				i18n.T("rooms.filter.all"),
 				i18n.T("rooms.filter.unread"),
@@ -578,8 +591,43 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				ctl.SetFilter(filter)
 			}
 
-			filtered := filterRoomsByQuery(filterRooms(snap.Rooms, snap.WorkingRoomIDs, filter), ctl.roomSearchQuery)
-			if len(filtered) == 0 {
+			// Row 3: Quiet V3 inline Catch-Up strip directly on canvas (replaces bulky pastel pill row).
+			catchLabel := i18n.T("rooms.catch_up")
+			if unreadCount > 0 {
+				catchLabel = i18n.Tf("rooms.catch_up_count", map[string]any{"count": unreadCount})
+			}
+			catchFg := t.TextMuted
+			catchIconCol := ex.TextSubtle
+			if unreadCount > 0 {
+				catchFg = t.Text
+				catchIconCol = ex.BrandText
+			}
+			catchBtn := ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(4, 4).Radius(12).
+				AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+				Role(ui.RoleButton).Label(catchLabel)
+			if catchBtn.Pressed() {
+				catchBtn.Background(ex.MutedBg.Alpha(0.75))
+			}
+			catchBtn.Children(func() {
+				ui.Row(c).Grow(1).Basis(0).Clip().AlignItems(ui.Center).Gap(7).Children(func() {
+					theme.IconBox(c, 15, catchIconCol, theme.IconSparkle)
+					ui.Text(c, catchLabel).FontSize(13).FontWeight(500).TextColor(catchFg).NoWrap().MaxLines(1)
+				})
+				ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
+					ui.Text(c, i18n.T("rooms.catch_up")).FontSize(12.5).FontWeight(600).TextColor(ex.BrandText).NoWrap()
+					theme.IconBox(c, 12, ex.BrandText, theme.IconChevronRight)
+				})
+			})
+			if catchBtn.Clicked() {
+				ctl.mu.Lock()
+				ctl.catchUpOpen = true
+				ctl.mu.Unlock()
+			}
+
+			// Non-default sort mode status indicator with one-tap reset.
+			ctl.renderActiveSortModeBar(c, snap.RoomOrganization)
+
+			if totalVisibleRooms == 0 && len(sections) == 0 {
 				components.EmptyState(c, theme.IconRooms, i18n.T("rooms.empty_filtered_title"),
 					i18n.T("rooms.empty_filtered_body"), i18n.T("rooms.show_all"), func() {
 						ctl.SetFilter(0)
@@ -588,118 +636,204 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				return
 			}
 
-			// Borderless editorial room list sitting directly on the warm canvas (no outer box cage).
-			ui.Column(c).FillWidth().Padding(2, 0).Children(func() {
-				for idx, rm := range filtered {
-					rm := rm
-					if idx > 0 {
-						components.InsetDivider(c, 64)
-					}
-					working := snap.WorkingRoomIDs[rm.ID]
-					pinned := rm.PinnedAt != nil
-					left := rm.Participation != nil && *rm.Participation == "left"
-					pinLabel := i18n.T("rooms.action.pin")
-					if pinned {
-						pinLabel = i18n.T("rooms.action.unpin")
-					}
-					muteLabel := i18n.T("rooms.action.snooze")
-					if left {
-						muteLabel = i18n.T("rooms.action.rejoin")
+			// V3 Swiss Ceramic grouped room cards with 1px cool inner hairlines & Cobalt unread counters.
+			ui.Column(c).FillWidth().Padding(2, 0).Gap(10).Children(func() {
+				for _, sec := range sections {
+					sec := sec
+					secRoomIDs := make([]string, len(sec.Rooms))
+					for i, rm := range sec.Rooms {
+						secRoomIDs[i] = rm.ID
 					}
 
-					mobile.SwipeRow(c.Key(rm.ID), ctl.swipeStateFor(rm.ID), mobile.SwipeOptions{
-						Leading: []mobile.SwipeAction{
-							{
-								Label: pinLabel,
-								OnTap: func() {
-									components.HapticLight()
-									go func() { _ = ctl.store.ToggleRoomPin(context.Background(), rm.ID, !pinned) }()
-								},
-							},
-						},
-						Trailing: []mobile.SwipeAction{
-							{
-								Label: i18n.T("rooms.action.read"),
-								OnTap: func() {
-									components.HapticLight()
-									go func() { _ = ctl.store.MarkRoomRead(context.Background(), rm.ID) }()
-								},
-							},
-							{
-								Label:       muteLabel,
-								Destructive: !left,
-								OnTap: func() {
-									next := "left"
-									if left {
-										next = "joined"
-									}
-									go func() { _ = ctl.store.SetRoomParticipation(context.Background(), rm.ID, next) }()
-								},
-							},
-						},
-					}, func() {
-						selected := inSplitPane && selectedRoomID != "" && rm.ID == selectedRoomID
-						rowBg := t.Background
-						if selected {
-							rowBg = ex.BrandTint
+					ui.Column(c.Key("sec_" + sec.ID)).FillWidth().Gap(4).Children(func() {
+						if sec.ShowHeader {
+							ctl.renderSectionHeader(c, sec, snap.RoomOrganization, inSplitPane)
 						}
-						rowPadH := float32(6)
-						if inSplitPane {
-							rowPadH = 8
+						if sec.Collapsed {
+							return
 						}
-						row := ui.Row(c).FillWidth().MinHeight(70).Padding(12, rowPadH).Gap(13).
-							Radius(14).Background(rowBg).AlignItems(ui.Center).
-							Role(ui.RoleButton).Label(i18n.Tf("rooms.a11y_row", map[string]any{"name": rm.Name, "unread": rm.UnreadMessageCount}))
-						if row.Pressed() {
-							row.Background(t.SurfaceHover)
+						if len(sec.Rooms) == 0 {
+							ui.Row(c).FillWidth().Padding(6, 12, 10, 12).Children(func() {
+								ui.Text(c, i18n.T("rooms.org.section_empty_hint")).FontSize(12.5).TextColor(t.TextMuted).Grow(1).Basis(0)
+							})
+							return
 						}
-						row.Children(func() {
-							renderRoomAvatarMosaic(c, rm, working, rowBg)
-							ui.Column(c).Grow(1).Basis(0).Gap(4).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-									ui.Row(c).Grow(1).Basis(0).AlignItems(ui.Center).Gap(5).Children(func() {
-										ui.Text(c, rm.Name).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).
-											TextColor(t.Text).MaxLines(1)
-										if pinned {
-											theme.IconBox(c, 12, ex.BrandText, theme.IconPin)
-										}
-									})
-									ts := i18n.FormatRoomTime(rm.UpdatedAt)
-									if rm.LatestMessage != nil {
-										ts = i18n.FormatRoomTime(rm.LatestMessage.CreatedAt)
+						components.GroupedCard(c, func() {
+							for idx, rm := range sec.Rooms {
+								rm := rm
+								if idx > 0 {
+									components.InsetDivider(c, 68)
+								}
+								working := snap.WorkingRoomIDs[rm.ID]
+								bgTasks := snap.RunningTasksForRoom(rm.ID)
+								pinned := rm.PinnedAt != nil
+								left := rm.Participation != nil && *rm.Participation == "left"
+								pinLabel := i18n.T("rooms.action.pin")
+								if pinned {
+									pinLabel = i18n.T("rooms.action.unpin")
+								}
+								muteLabel := i18n.T("rooms.action.snooze")
+								if left {
+									muteLabel = i18n.T("rooms.action.rejoin")
+								}
+								actCtx := roomActionContext{
+									Room:                  rm,
+									SectionKind:           sec.Kind,
+									CustomSectionID:       sec.CustomSectionID,
+									SectionRoomIDs:        secRoomIDs,
+									AllVisibleUnpinnedIDs: visibleUnpinnedIDs,
+								}
+
+								mobile.SwipeRow(c.Key(rm.ID), ctl.swipeStateFor(rm.ID), mobile.SwipeOptions{
+									Leading: []mobile.SwipeAction{
+										{
+											Label: pinLabel,
+											OnTap: func() {
+												components.HapticLight()
+												go func() { _ = ctl.store.ToggleRoomPin(context.Background(), rm.ID, !pinned) }()
+											},
+										},
+										{
+											Label: i18n.T("rooms.action.organize"),
+											OnTap: func() {
+												ctl.openRoomOrganizeActions(actCtx)
+											},
+										},
+									},
+									Trailing: []mobile.SwipeAction{
+										{
+											Label: i18n.T("rooms.action.read"),
+											OnTap: func() {
+												components.HapticLight()
+												go func() { _ = ctl.store.MarkRoomRead(context.Background(), rm.ID) }()
+											},
+										},
+										{
+											Label:       muteLabel,
+											Destructive: !left,
+											OnTap: func() {
+												next := "left"
+												if left {
+													next = "joined"
+												}
+												go func() { _ = ctl.store.SetRoomParticipation(context.Background(), rm.ID, next) }()
+											},
+										},
+									},
+								}, func() {
+									selected := inSplitPane && selectedRoomID != "" && rm.ID == selectedRoomID
+									rowBg := t.Surface
+									if selected {
+										rowBg = ex.BrandTint
 									}
-									ui.Text(c, ts).FontSize(12).TextColor(ex.TextSubtle).NoWrap()
-								})
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-									preview := i18n.T("rooms.no_messages")
-									if rm.LatestMessage != nil && strings.TrimSpace(rm.LatestMessage.RawMessage) != "" {
-										preview = rm.LatestMessage.Author.DisplayName + ": " + rm.LatestMessage.RawMessage
+									rowPadH := float32(14)
+									if inSplitPane {
+										rowPadH = 10
 									}
-									ui.Text(c, preview).FontSize(13.5).LineHeight(1.32).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
-									if rm.UnreadMessageCount > 0 {
-										ui.Row(c).MinWidth(21).Height(21).Padding(0, 6).Radius(10.5).
-											Background(ex.Brand).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-											Role(ui.RoleStatus).Label(i18n.Tf("rooms.unread_count", map[string]any{"count": rm.UnreadMessageCount})).Children(func() {
-											ui.Text(c, fmt.Sprintf("%d", rm.UnreadMessageCount)).FontSize(11).FontWeight(700).TextColor(ex.OnBrand).NoWrap()
+									rowLabel := i18n.Tf("rooms.a11y_row", map[string]any{"name": rm.Name, "unread": rm.UnreadMessageCount})
+									if len(bgTasks) > 0 {
+										rowLabel = i18n.Tf("rooms.a11y_row_running_tasks", map[string]any{
+											"name":   rm.Name,
+											"unread": rm.UnreadMessageCount,
+											"tasks":  len(bgTasks),
 										})
 									}
-								})
-								if working || left {
-									ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Padding(1, 0, 0, 0).Children(func() {
-										if working {
-											workLbl := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(i18n.T("rooms.working_dot")), "●"))
-											components.StatusDotPill(c, workLbl, components.ToneBrand)
+									row := ui.Row(c).FillWidth().MinHeight(72).Background(rowBg).AlignItems(ui.Center).Clip()
+									row.Children(func() {
+										openBtn := ui.Row(c.Key("open_"+rm.ID)).Grow(1).Basis(0).MinHeight(72).
+											Padding(13, 4, 13, rowPadH).Gap(13).Clip().
+											AlignItems(ui.Center).Role(ui.RoleButton).Label(rowLabel)
+										if openBtn.Pressed() {
+											openBtn.Background(t.SurfaceHover)
 										}
-										if left {
-											components.StatusDotPill(c, i18n.T("rooms.snoozed"), components.ToneNeutral)
+										openBtn.Children(func() {
+											renderRoomAvatarMosaic(c, rm, working, bgTasks, rowBg)
+											ui.Column(c).Grow(1).Basis(0).Clip().Gap(4).Children(func() {
+												ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+													ui.Row(c).Grow(1).Basis(0).Clip().AlignItems(ui.Center).Gap(5).Children(func() {
+														if pinned {
+															theme.IconBox(c, 12, ex.BrandText, theme.IconPin)
+														}
+														ui.Text(c, rm.Name).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).
+															TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+													})
+													ts := i18n.FormatRoomTime(rm.UpdatedAt)
+													if rm.LatestMessage != nil {
+														ts = i18n.FormatRoomTime(rm.LatestMessage.CreatedAt)
+													}
+													ui.Text(c, ts).Font("monospace").FontSize(11).TextColor(ex.TextSubtle).NoWrap().Shrink(0)
+												})
+												ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+													preview := i18n.T("rooms.no_messages")
+													if rm.LatestMessage != nil && strings.TrimSpace(rm.LatestMessage.RawMessage) != "" {
+														preview = rm.LatestMessage.Author.DisplayName + ": " + rm.LatestMessage.RawMessage
+													}
+													ui.Text(c, preview).FontSize(13.5).LineHeight(1.34).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
+													if rm.UnreadMessageCount > 0 {
+														ui.Row(c).MinWidth(21).Height(21).Padding(0, 6).Radius(10.5).
+															Background(ex.Brand).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+															Role(ui.RoleStatus).Label(i18n.Tf("rooms.unread_count", map[string]any{"count": rm.UnreadMessageCount})).Children(func() {
+															ui.Text(c, fmt.Sprintf("%d", rm.UnreadMessageCount)).FontSize(11).FontWeight(700).TextColor(ex.OnBrand).NoWrap()
+														})
+													}
+												})
+												if working || len(bgTasks) > 0 || left {
+													ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(10).Padding(2, 0, 0, 0).Children(func() {
+														if working {
+															workLbl := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(i18n.T("rooms.working_dot")), "●"))
+															ui.Row(c).AlignItems(ui.Center).Gap(5).Role(ui.RoleStatus).Label(workLbl).Children(func() {
+																ui.Box(c).Size(6, 6).Radius(3).Background(t.Success).Shrink(0)
+																ui.Text(c, workLbl).FontSize(11.5).FontWeight(600).TextColor(t.Success).NoWrap()
+															})
+														}
+														if len(bgTasks) > 0 {
+															pillLbl, pillTone := roomRunningTasksBadge(bgTasks)
+															dotCol := t.Success
+															if pillTone == components.ToneWarning {
+																dotCol = t.Warning
+															} else if pillTone == components.ToneBrand {
+																dotCol = ex.BrandText
+															}
+															ui.Row(c).AlignItems(ui.Center).Gap(5).Role(ui.RoleStatus).Label(pillLbl).Children(func() {
+																ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+																ui.Text(c, pillLbl).FontSize(11.5).FontWeight(600).TextColor(dotCol).NoWrap()
+															})
+														}
+														if left {
+															ui.Row(c).AlignItems(ui.Center).Gap(5).Role(ui.RoleStatus).Label(i18n.T("rooms.snoozed")).Children(func() {
+																ui.Box(c).Size(6, 6).Radius(3).Background(ex.TextSubtle).Shrink(0)
+																ui.Text(c, i18n.T("rooms.snoozed")).FontSize(11.5).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
+															})
+														}
+													})
+												}
+											})
+										})
+										if openBtn.LongPressed() || openBtn.RightClicked() {
+											ctl.openRoomOrganizeActions(actCtx)
+										} else if openBtn.Clicked() {
+											ctl.selectRoom(rm.ID, inSplitPane)
+										}
+
+										moreBtn := ui.Row(c.Key("more_"+rm.ID)).Size(theme.TouchTarget, theme.TouchTarget).
+											AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+											Role(ui.RoleButton).Label(i18n.Tf("rooms.org.row_actions_a11y", map[string]any{"name": rm.Name}))
+										moreBtn.Children(func() {
+											halo := ui.Row(c).Size(32, 32).Radius(16).AlignItems(ui.Center).Justify(ui.Center)
+											if moreBtn.Pressed() {
+												halo.Background(t.SurfacePressed)
+											}
+											halo.Children(func() {
+												theme.IconBox(c, 15, ex.TextSubtle, theme.IconMoreHorizontal)
+											})
+										})
+										if moreBtn.Clicked() {
+											ctl.openRoomOrganizeActions(actCtx)
 										}
 									})
-								}
-							})
+								})
+							}
 						})
-						if row.Clicked() {
-							ctl.selectRoom(rm.ID, inSplitPane)
-						}
 					})
 				}
 			})
@@ -707,17 +841,24 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 	})
 }
 
-func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool, haloBg ui.Color) {
+func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool, bgTasks []api.TenantRunningTask, haloBg ui.Color) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	wrap := ui.Box(c).Size(46, 46).Shrink(0)
-	if working {
+	if working || len(bgTasks) > 0 {
+		dotCol := ex.Brand
+		if !working {
+			dotCol = t.Success
+			if allTasksWaitingApproval(bgTasks) {
+				dotCol = t.Warning
+			}
+		}
 		wrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			dot := float32(9.5)
 			cx := r.X + r.W - 4
 			cy := r.Y + r.H - 4
 			p.Fill(ui.Rect{X: cx - dot/2 - 2.2, Y: cy - dot/2 - 2.2, W: dot + 4.4, H: dot + 4.4}, haloBg, (dot+4.4)/2)
-			p.Fill(ui.Rect{X: cx - dot/2, Y: cy - dot/2, W: dot, H: dot}, ex.Brand, dot/2)
+			p.Fill(ui.Rect{X: cx - dot/2, Y: cy - dot/2, W: dot, H: dot}, dotCol, dot/2)
 		})
 	}
 	wrap.Children(func() {
@@ -774,7 +915,7 @@ func (ctl *Controller) viewCatchUpSheet(c *ui.Context, snap state.Snapshot) {
 			layout.ReadableWrap(c, layout.Of(c).SheetMaxWidth, func() {
 				ui.Column(c).FillWidth().Padding(12, 16, 24, 16).Gap(10).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-						ui.Text(c, i18n.T("rooms.catch_up")).FontSize(18).Bold().TextColor(t.Text)
+						ui.Text(c, i18n.T("rooms.catch_up")).FontSize(18).Bold().TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
 						if len(unread) > 0 {
 							markBtn := components.CompactSecondaryButton(c, i18n.T("rooms.catchup_mark_all"), theme.IconCheck, false)
 							if markBtn.Clicked() {
@@ -971,7 +1112,66 @@ func (ctl *Controller) decisionStateFor(decisionID string) *components.DecisionC
 	return st
 }
 
-func filterRooms(rooms []api.RoomListItem, working map[string]bool, filter int) []api.RoomListItem {
+func allTasksWaitingApproval(tasks []api.TenantRunningTask) bool {
+	if len(tasks) == 0 {
+		return false
+	}
+	for _, task := range tasks {
+		if !task.IsWaitingForApproval() {
+			return false
+		}
+	}
+	return true
+}
+
+func roomRunningTasksBadge(tasks []api.TenantRunningTask) (string, components.Tone) {
+	allWaiting := allTasksWaitingApproval(tasks)
+	var earliest time.Time
+	for _, task := range tasks {
+		if !task.StartedAt.IsZero() && (earliest.IsZero() || task.StartedAt.Before(earliest)) {
+			earliest = task.StartedAt
+		}
+	}
+	tone := components.ToneSuccess
+	if allWaiting {
+		tone = components.ToneWarning
+	}
+	args := map[string]any{"count": len(tasks)}
+	if !earliest.IsZero() {
+		sec := int64(time.Since(earliest).Seconds())
+		if sec < 0 {
+			sec = 0
+		}
+		args["elapsed"] = i18n.FormatElapsed(sec)
+		if allWaiting {
+			return i18n.Tf("rooms.bg_tasks_waiting_elapsed", args), tone
+		}
+		return i18n.Tf("rooms.bg_tasks_running_elapsed", args), tone
+	}
+	if allWaiting {
+		return i18n.Tf("rooms.bg_tasks_waiting", args), tone
+	}
+	return i18n.Tf("rooms.bg_tasks_running", args), tone
+}
+
+func buildVisibleRoomSections(snap state.Snapshot, filter int, query string) []state.RoomSection {
+	filtered := filterRoomsByQuery(filterRoomsByTab(snap.Rooms, snap, filter), query)
+	isFiltered := filter != 0 || strings.TrimSpace(query) != ""
+	tasksByRoom := snap.RunningTasksByRoom
+	if tasksByRoom == nil && len(snap.RunningTasks) > 0 {
+		tasksByRoom = state.GroupRunningTasksByRoom(snap.RunningTasks)
+	}
+	return state.BuildRoomSections(state.RoomSectionBuildParams{
+		Rooms:              filtered,
+		Organization:       snap.RoomOrganization,
+		WorkingRoomIDs:     snap.WorkingRoomIDs,
+		RunningTasksByRoom: tasksByRoom,
+		IsFiltered:         isFiltered,
+		FilterRunningOnly:  filter == 2,
+	})
+}
+
+func filterRoomsByTab(rooms []api.RoomListItem, snap state.Snapshot, filter int) []api.RoomListItem {
 	out := make([]api.RoomListItem, 0, len(rooms))
 	for _, rm := range rooms {
 		if rm.Kind == "thread" {
@@ -983,7 +1183,7 @@ func filterRooms(rooms []api.RoomListItem, working map[string]bool, filter int) 
 				continue
 			}
 		case 2:
-			if !working[rm.ID] {
+			if !snap.HasRoomRunningActivity(rm.ID) {
 				continue
 			}
 		case 3:
@@ -997,14 +1197,6 @@ func filterRooms(rooms []api.RoomListItem, working map[string]bool, filter int) 
 		}
 		out = append(out, rm)
 	}
-	// Pinned rooms first, then updated_at descending.
-	sort.SliceStable(out, func(i, j int) bool {
-		pi, pj := out[i].PinnedAt != nil, out[j].PinnedAt != nil
-		if pi != pj {
-			return pi
-		}
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
-	})
 	return out
 }
 

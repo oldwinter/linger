@@ -101,10 +101,7 @@ func runBYORPermissionTurn(
 	if !ok {
 		t.Fatalf("unknown BYOR kind %q", kind)
 	}
-	proc, err := startBYORACPProcess(inv, byor, workDir, nil, nil)
-	if err != nil {
-		t.Fatalf("startBYORACPProcess(%s): %v", kind, err)
-	}
+	runCtx, runCancel := context.WithCancel(ctx)
 	turn := &byorACPTurn{
 		spec:    byor,
 		profile: Profile{Env: invocationEnvMap(inv.Env)},
@@ -112,14 +109,18 @@ func runBYORPermissionTurn(
 			Dir:                workDir,
 			PermissionReviewer: reviewer,
 		},
-		runCtx:  ctx,
-		cancel:  func() {},
-		proc:    proc,
+		runCtx:  runCtx,
+		cancel:  runCancel,
 		events:  make(chan Event, 32),
 		outcome: make(chan Outcome, 1),
 		tools:   map[string]BackgroundTool{},
 	}
-	proc.conn.handle = turn.handleFrame
+	proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+	if err != nil {
+		runCancel()
+		t.Fatalf("startBYORACPProcess(%s): %v", kind, err)
+	}
+	turn.proc = proc
 	go turn.drive("run dangerous command", []any{})
 
 	for range turn.events {

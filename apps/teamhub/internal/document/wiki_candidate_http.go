@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -20,7 +21,12 @@ import (
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 )
 
-const maxWikiCandidateResponseBytes = 256 << 20
+const (
+	maxWikiCandidateResponseBytes = 256 << 20
+	maxWikiPreviewFrames          = 256
+	maxWikiPreviewStreamBytes     = 2 * maxWikiCandidateResponseBytes
+	defaultWikiCandidateTimeout   = 10 * time.Minute
+)
 
 // wikiComputerOfflineCode is the LLM Wiki error code for a generation whose
 // owner's Computer is offline.
@@ -62,10 +68,18 @@ func NewHTTPWikiCandidateGenerator(
 	if serviceToken == "" || len(serviceToken) > 4096 || strings.ContainsAny(serviceToken, " \t\r\n,") {
 		return nil, errors.New("LLM Wiki candidate service token is invalid")
 	}
+	var httpClient http.Client
 	if client == nil {
-		client = &http.Client{}
+		httpClient = http.Client{Timeout: defaultWikiCandidateTimeout}
+	} else {
+		httpClient = *client
 	}
-	generated, err := nodeservicesinternal.NewClient(serviceURL, nodeservicesinternal.WithHTTPClient(client))
+	if httpClient.CheckRedirect == nil {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	generated, err := nodeservicesinternal.NewClient(serviceURL, nodeservicesinternal.WithHTTPClient(&httpClient))
 	if err != nil {
 		return nil, fmt.Errorf("create LLM Wiki candidate client: %w", err)
 	}
@@ -114,6 +128,9 @@ func (g *HTTPWikiCandidateGenerator) GenerateWikiCandidates(
 	cancelStream()
 	streamErr := <-finished
 	if streamErr != nil && err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return WikiCandidateGenerationResult{}, errors.Join(ErrRuntimeUnavailable, err, streamErr)
 	}
 	if streamErr != nil && response != nil && response.StatusCode == http.StatusOK {
@@ -131,7 +148,8 @@ func (g *HTTPWikiCandidateGenerator) GenerateWikiCandidates(
 	}
 	defer response.Body.Close()
 	var body []byte
-	if response.StatusCode == http.StatusOK && response.Header.Get("Content-Type") == "application/x-ndjson" && request.SavePreview != nil {
+	parsedMediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if response.StatusCode == http.StatusOK && parsedMediaType == "application/x-ndjson" && request.SavePreview != nil {
 		var status int
 		status, body, err = readWikiPreviewStream(response.Body, request.SavePreview)
 		if err != nil {
@@ -227,9 +245,16 @@ func (g *HTTPWikiCandidateGenerator) GenerateWikiCandidates(
 
 // readWikiPreviewStream delivers intermediate snapshots and requires a terminal response.
 func readWikiPreviewStream(reader io.Reader, save func(map[string]string) error) (int, []byte, error) {
-	scanner := bufio.NewScanner(reader)
+	limited := io.LimitReader(reader, maxWikiPreviewStreamBytes+1)
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 64<<10), maxWikiCandidateResponseBytes+1)
+	previewFrames := 0
+	var bytesRead int64
 	for scanner.Scan() {
+		bytesRead += int64(len(scanner.Bytes())) + 1
+		if bytesRead > maxWikiPreviewStreamBytes {
+			return 0, nil, ErrRuntimeUnavailable
+		}
 		var frame struct {
 			Kind   string
 			Status int
@@ -241,14 +266,15 @@ func readWikiPreviewStream(reader io.Reader, save func(map[string]string) error)
 		}
 		switch frame.Kind {
 		case "preview":
-			if frame.Pages == nil {
+			previewFrames++
+			if previewFrames > maxWikiPreviewFrames || frame.Pages == nil {
 				return 0, nil, ErrRuntimeUnavailable
 			}
 			if err := save(frame.Pages); err != nil {
 				return 0, nil, err
 			}
 		case "final":
-			if frame.Status < 200 || frame.Status > 599 || len(frame.Body) == 0 {
+			if frame.Status < 200 || frame.Status > 599 || len(frame.Body) == 0 || len(frame.Body) > maxWikiCandidateResponseBytes {
 				return 0, nil, ErrRuntimeUnavailable
 			}
 			return frame.Status, frame.Body, nil

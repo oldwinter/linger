@@ -16,9 +16,12 @@ import (
 // belonged to. Its upstream receipt records that TeamHub gave it up; the
 // River job is the only record of the revoke still to do. A disconnecting
 // Connection stays due, so the reconcile sweep queues its revoke again.
+// Provider is populated for orphan upstream links whose parent Connection
+// transaction did not commit.
 type CleanupArgs struct {
 	ConnectionID string `json:"connection_id"`
 	UpstreamID   string `json:"upstream_id"`
+	Provider     string `json:"provider,omitempty"`
 }
 
 const (
@@ -45,6 +48,51 @@ func enqueueRevokeTx(ctx context.Context, tx pgx.Tx, connectionID, upstreamID st
 	return jobs.InsertTx(ctx, tx, CleanupArgs{ConnectionID: connectionID, UpstreamID: upstreamID}, nil)
 }
 
+// recordAndEnqueueOrphanRevokeTx records a newly created upstream account as
+// immediately given up and enqueues its asynchronous revoke inside tx.
+func (s *Service) recordAndEnqueueOrphanRevokeTx(ctx context.Context, tx pgx.Tx, accountID, appKey, connectionID string, link composio.Link) error {
+	if isFeishuApp(appKey) || link.ConnectedAccountID == "" {
+		return nil
+	}
+	if s.managed == nil {
+		return ErrUnavailable
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO external_connection_upstreams(upstream_id,account_id,user_id,toolkit_slug,auth_config_id,revoke_requested_at)
+		VALUES($1,$2,$3,$4,$5,now())
+		ON CONFLICT (upstream_id) DO UPDATE SET revoke_requested_at=coalesce(external_connection_upstreams.revoke_requested_at,now())`,
+		link.ConnectedAccountID, accountID, s.managed.client.UserIDForAccount(accountID), toolkitForApp(appKey), link.AuthConfigID,
+	); err != nil {
+		return err
+	}
+	return jobs.InsertTx(ctx, tx, CleanupArgs{ConnectionID: connectionID, UpstreamID: link.ConnectedAccountID, Provider: appKey}, nil)
+}
+
+// enqueueOrphanUpstreamCleanup enqueues an asynchronous CleanupArgs revoke for
+// an upstream link created before a rolled-back connection or reauthorization
+// transaction. Callers must roll back the failed transaction before calling
+// this helper so it never nests pool acquisitions.
+func (s *Service) enqueueOrphanUpstreamCleanup(ctx context.Context, accountID, appKey, connectionID string, link composio.Link) {
+	if s.pool == nil || isFeishuApp(appKey) || link.ConnectedAccountID == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	tx, err := s.pool.Begin(cleanupCtx)
+	if err != nil {
+		s.logger.Warn("enqueue orphan external upstream cleanup failed", "connection_id", connectionID, "upstream_id", link.ConnectedAccountID, "provider", appKey, "error", err)
+		return
+	}
+	defer tx.Rollback(cleanupCtx)
+	if err = s.recordAndEnqueueOrphanRevokeTx(cleanupCtx, tx, accountID, appKey, connectionID, link); err != nil {
+		s.logger.Warn("enqueue orphan external upstream cleanup failed", "connection_id", connectionID, "upstream_id", link.ConnectedAccountID, "provider", appKey, "error", err)
+		return
+	}
+	if err = tx.Commit(cleanupCtx); err != nil {
+		s.logger.Warn("commit orphan external upstream cleanup failed", "connection_id", connectionID, "upstream_id", link.ConnectedAccountID, "provider", appKey, "error", err)
+	}
+}
+
 type cleanupWorker struct {
 	river.WorkerDefaults[CleanupArgs]
 	service *Service
@@ -53,7 +101,7 @@ type cleanupWorker struct {
 func (*cleanupWorker) Timeout(*river.Job[CleanupArgs]) time.Duration { return connectionJobTimeout }
 
 func (w *cleanupWorker) Work(ctx context.Context, job *river.Job[CleanupArgs]) error {
-	return w.service.runCleanupJob(ctx, job.Args.ConnectionID, job.Args.UpstreamID)
+	return w.service.runCleanupJob(ctx, job.Args)
 }
 
 // upstreamGone reports a Composio account that no longer exists.
@@ -68,24 +116,31 @@ func upstreamGone(err error) bool {
 // runCleanupJob revokes one upstream. A revoke failure snoozes the job, which
 // spends no attempt; a disconnecting Connection shows the failure meanwhile.
 // Revoking a disconnecting Connection's own upstream ends the Connection.
-func (s *Service) runCleanupJob(ctx context.Context, connectionID, upstreamID string) error {
+func (s *Service) runCleanupJob(ctx context.Context, args CleanupArgs) error {
+	connectionID, upstreamID := args.ConnectionID, args.UpstreamID
 	var accountID, provider string
+	connectionFound := true
 	err := s.pool.QueryRow(ctx, `SELECT account_id,provider FROM external_connections WHERE id=$1`, connectionID).Scan(&accountID, &provider)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+		if args.Provider == "" {
+			return nil
+		}
+		connectionFound = false
+		provider = args.Provider
+	} else if err != nil {
 		return err
 	}
 	retry := func(code string, cause error) error {
 		// A snooze never reaches River's error handler, so the cause is logged here.
 		s.logger.Warn("retry External Connection cleanup", "connection_id", connectionID, "upstream_id", upstreamID, "code", code, "error", cause)
-		err := s.commitAccountExternalConnectionsMutation(ctx, accountID, func(tx pgx.Tx) (bool, error) {
-			result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status_error_code=$3,next_status_check_at=now()+$4::interval,updated_at=now() WHERE id=$1 AND upstream_connection_id=$2 AND status='disconnecting' AND status_error_code IS DISTINCT FROM $3`, connectionID, upstreamID, code, durationInterval(cleanupRetryDelay))
-			return updateErr == nil && result.RowsAffected() == 1, updateErr
-		})
-		if err != nil {
-			return err
+		if connectionFound {
+			err := s.commitAccountExternalConnectionsMutation(ctx, accountID, func(tx pgx.Tx) (bool, error) {
+				result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status_error_code=$3,next_status_check_at=now()+$4::interval,updated_at=now() WHERE id=$1 AND upstream_connection_id=$2 AND status='disconnecting' AND status_error_code IS DISTINCT FROM $3`, connectionID, upstreamID, code, durationInterval(cleanupRetryDelay))
+				return updateErr == nil && result.RowsAffected() == 1, updateErr
+			})
+			if err != nil {
+				return err
+			}
 		}
 		return river.JobSnooze(cleanupRetryDelay)
 	}
@@ -96,6 +151,9 @@ func (s *Service) runCleanupJob(ctx context.Context, connectionID, upstreamID st
 	// An account Composio no longer has is as good as revoked.
 	if err = adapter.Revoke(ctx, upstreamID); err != nil && !upstreamGone(err) {
 		return retry("provider_revoke_failed", err)
+	}
+	if !connectionFound {
+		return nil
 	}
 	return s.commitAccountExternalConnectionsMutation(ctx, accountID, func(tx pgx.Tx) (bool, error) {
 		result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status='revoked',status_error_code=NULL,updated_at=now() WHERE id=$1 AND upstream_connection_id=$2 AND status IN ('disconnecting','revoke_pending')`, connectionID, upstreamID)

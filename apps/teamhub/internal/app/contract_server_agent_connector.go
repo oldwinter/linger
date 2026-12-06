@@ -173,6 +173,10 @@ func (a *App) postConnectorCard(c *gin.Context, token, action, prompt string, co
 	if a.writeAgentAuthError(c, "request connector authorization", err) {
 		return "", typedcard.CreateResult{}, false
 	}
+	if auth.IsReadOnlySweep() {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Decision card creation is forbidden during a read-only sweep")
+		return "", typedcard.CreateResult{}, false
+	}
 	if auth.Principal == nil || auth.SponsorActorID == "" {
 		a.writeAgentAPIError(c, 403, api.AgentApiErrorCodeForbidden, "Connection authorization requires an eligible chat and Human decision owner")
 		return "", typedcard.CreateResult{}, false
@@ -345,7 +349,7 @@ func (a *App) directGoogleActiveForToken(ctx context.Context, token, appKey stri
 	if err != nil {
 		return false, err
 	}
-	if auth.Principal == nil {
+	if auth.Principal == nil || !strings.EqualFold(strings.TrimSpace(auth.Principal.AgentType), "anotherme") {
 		return false, nil
 	}
 	return a.directGoogleActiveForAccount(ctx, auth.TenantID, auth.SponsorAccountID, appKey)

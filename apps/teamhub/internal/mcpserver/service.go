@@ -47,6 +47,12 @@ func New(pool *pgxpool.Pool, box *secretbox.Box, revoker RelayRevoker, logger *s
 // ListAgentServers returns redacted Per-Agent MCP servers plus Tenant-shared
 // servers and the Agent's shared inheritance setting.
 func (s *Service) ListAgentServers(ctx context.Context, accountID, tenantID, agentActorID string) (httpapi.AgentMcpServerListResponse, error) {
+	if s == nil || s.pool == nil {
+		return httpapi.AgentMcpServerListResponse{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) || !validIdentifier(agentActorID) {
+		return httpapi.AgentMcpServerListResponse{}, ErrNotFound
+	}
 	queries := store.New(s.pool)
 	auth, err := queries.AuthorizeAgentMCPServerRead(ctx, store.AuthorizeAgentMCPServerReadParams{
 		AgentActorID: agentActorID, TenantID: tenantID, AccountID: accountID,
@@ -77,6 +83,12 @@ func (s *Service) ListAgentServers(ctx context.Context, accountID, tenantID, age
 // CreateAgentServer creates a Per-Agent external MCP server after validating
 // sponsor ownership, SSRF/Stdio policy, and sealing any secret headers/env.
 func (s *Service) CreateAgentServer(ctx context.Context, accountID, tenantID, agentActorID string, req httpapi.AgentMcpServerCreateRequest) (httpapi.AgentMcpServer, error) {
+	if s == nil || s.pool == nil {
+		return httpapi.AgentMcpServer{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) || !validIdentifier(agentActorID) {
+		return httpapi.AgentMcpServer{}, ErrNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
@@ -134,6 +146,12 @@ func (s *Service) CreateAgentServer(ctx context.Context, accountID, tenantID, ag
 // server is disabled or its credentials/target change, active Local MCP Relay
 // routes are immediately revoked so stale authority cannot linger.
 func (s *Service) UpdateAgentServer(ctx context.Context, accountID, tenantID, agentActorID, mcpServerID string, req httpapi.AgentMcpServerUpdateRequest) (httpapi.AgentMcpServer, error) {
+	if s == nil || s.pool == nil {
+		return httpapi.AgentMcpServer{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) || !validIdentifier(agentActorID) || !validIdentifier(mcpServerID) {
+		return httpapi.AgentMcpServer{}, ErrNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
@@ -159,11 +177,14 @@ func (s *Service) UpdateAgentServer(ctx context.Context, accountID, tenantID, ag
 	current, err := queries.GetAgentMCPServerByIDForUpdate(ctx, store.GetAgentMCPServerByIDForUpdateParams{
 		McpServerID: mcpServerID, TenantID: tenantID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "agent" || !current.AgentActorID.Valid || current.AgentActorID.String != auth.ActorID {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return httpapi.AgentMcpServer{}, ErrNotFound
 	}
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
+	}
+	if current.Scope != "agent" || !current.AgentActorID.Valid || current.AgentActorID.String != auth.ActorID {
+		return httpapi.AgentMcpServer{}, ErrNotFound
 	}
 
 	updated, shouldRevoke, err := s.updateServerTx(ctx, queries, current, req)
@@ -187,6 +208,12 @@ func (s *Service) UpdateAgentServer(ctx context.Context, accountID, tenantID, ag
 // DeleteAgentServer removes a Per-Agent external MCP server and immediately
 // revokes active Local MCP Relay routes and in-flight streams.
 func (s *Service) DeleteAgentServer(ctx context.Context, accountID, tenantID, agentActorID, mcpServerID string) error {
+	if s == nil || s.pool == nil {
+		return errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) || !validIdentifier(agentActorID) || !validIdentifier(mcpServerID) {
+		return ErrNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -212,11 +239,14 @@ func (s *Service) DeleteAgentServer(ctx context.Context, accountID, tenantID, ag
 	current, err := queries.GetAgentMCPServerByIDForUpdate(ctx, store.GetAgentMCPServerByIDForUpdateParams{
 		McpServerID: mcpServerID, TenantID: tenantID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "agent" || !current.AgentActorID.Valid || current.AgentActorID.String != auth.ActorID {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
+	}
+	if current.Scope != "agent" || !current.AgentActorID.Valid || current.AgentActorID.String != auth.ActorID {
+		return ErrNotFound
 	}
 
 	if _, err := queries.DeleteAgentMCPServer(ctx, store.DeleteAgentMCPServerParams{
@@ -240,6 +270,12 @@ func (s *Service) DeleteAgentServer(ctx context.Context, accountID, tenantID, ag
 // servers. Disabling inheritance immediately revokes active shared MCP relay
 // streams owned by the Tenant.
 func (s *Service) SetAgentInheritShared(ctx context.Context, accountID, tenantID, agentActorID string, inherit bool) (httpapi.AgentMcpSettingsResponse, error) {
+	if s == nil || s.pool == nil {
+		return httpapi.AgentMcpSettingsResponse{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) || !validIdentifier(agentActorID) {
+		return httpapi.AgentMcpSettingsResponse{}, ErrNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.AgentMcpSettingsResponse{}, err
@@ -293,6 +329,12 @@ func (s *Service) SetAgentInheritShared(ctx context.Context, accountID, tenantID
 
 // ListTenantSharedServers lists redacted Tenant-shared MCP servers.
 func (s *Service) ListTenantSharedServers(ctx context.Context, accountID, tenantID string) (httpapi.TenantSharedMcpServerListResponse, error) {
+	if s == nil || s.pool == nil {
+		return httpapi.TenantSharedMcpServerListResponse{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) {
+		return httpapi.TenantSharedMcpServerListResponse{}, ErrNotFound
+	}
 	queries := store.New(s.pool)
 	if _, err := queries.AuthorizeTenantSharedMCPServerAccess(ctx, store.AuthorizeTenantSharedMCPServerAccessParams{
 		TenantID: tenantID, AccountID: accountID,
@@ -310,6 +352,12 @@ func (s *Service) ListTenantSharedServers(ctx context.Context, accountID, tenant
 
 // CreateTenantSharedServer registers a Tenant-shared external MCP server.
 func (s *Service) CreateTenantSharedServer(ctx context.Context, accountID, tenantID string, req httpapi.AgentMcpServerCreateRequest) (httpapi.AgentMcpServer, error) {
+	if s == nil || s.pool == nil {
+		return httpapi.AgentMcpServer{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) {
+		return httpapi.AgentMcpServer{}, ErrNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
@@ -355,6 +403,12 @@ func (s *Service) CreateTenantSharedServer(ctx context.Context, accountID, tenan
 // DeleteTenantSharedServer removes a Tenant-shared MCP server and revokes
 // active Local MCP Relay routes immediately.
 func (s *Service) DeleteTenantSharedServer(ctx context.Context, accountID, tenantID, mcpServerID string) error {
+	if s == nil || s.pool == nil {
+		return errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(accountID) || !validIdentifier(tenantID) || !validIdentifier(mcpServerID) {
+		return ErrNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -374,11 +428,14 @@ func (s *Service) DeleteTenantSharedServer(ctx context.Context, accountID, tenan
 	current, err := queries.GetAgentMCPServerByIDForUpdate(ctx, store.GetAgentMCPServerByIDForUpdateParams{
 		McpServerID: mcpServerID, TenantID: tenantID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "tenant_shared" {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
+	}
+	if current.Scope != "tenant_shared" {
+		return ErrNotFound
 	}
 	if current.CreatedByActorID != auth.CallerActorID {
 		return ErrForbidden
@@ -401,6 +458,12 @@ func (s *Service) DeleteTenantSharedServer(ctx context.Context, accountID, tenan
 // ListForAgentCLI returns effective redacted MCP server metadata for an Agent
 // calling through the TeamHub CLI. Plaintext secrets are never returned.
 func (s *Service) ListForAgentCLI(ctx context.Context, tenantID, agentActorID string) (teamhubagentapi.AgentCliMcpServerListResponse, error) {
+	if s == nil || s.pool == nil {
+		return teamhubagentapi.AgentCliMcpServerListResponse{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(tenantID) || !validIdentifier(agentActorID) {
+		return teamhubagentapi.AgentCliMcpServerListResponse{}, ErrNotFound
+	}
 	queries := store.New(s.pool)
 	reg, err := queries.GetAgentRegistrationByActorIDForMCP(ctx, store.GetAgentRegistrationByActorIDForMCPParams{
 		AgentActorID: agentActorID, TenantID: tenantID,
@@ -430,6 +493,12 @@ func (s *Service) ListForAgentCLI(ctx context.Context, tenantID, agentActorID st
 // credentials exclusively for Agent Service's Local MCP Relay registration.
 // agentID may be either the Agent's management ID or actor ID.
 func (s *Service) ResolveInternalCredentials(ctx context.Context, agentManagementID string) (teamhubinternal.InternalResolveAgentMcpCredentialsResponse, error) {
+	if s == nil || s.pool == nil {
+		return teamhubinternal.InternalResolveAgentMcpCredentialsResponse{}, errors.New("MCP server service is not configured")
+	}
+	if !validIdentifier(agentManagementID) {
+		return teamhubinternal.InternalResolveAgentMcpCredentialsResponse{}, ErrNotFound
+	}
 	queries := store.New(s.pool)
 	reg, err := queries.GetAgentRegistrationByManagementIDForMCP(ctx, agentManagementID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -445,6 +514,9 @@ func (s *Service) ResolveInternalCredentials(ctx context.Context, agentManagemen
 	deduped := deduplicateEffectiveServers(rows)
 	items := make([]teamhubinternal.InternalAgentMcpServerCredentials, 0, len(deduped))
 	for _, row := range deduped {
+		if row.TenantID != reg.TenantID {
+			return teamhubinternal.InternalResolveAgentMcpCredentialsResponse{}, errors.New("cross-tenant MCP server configuration mismatch")
+		}
 		item := teamhubinternal.InternalAgentMcpServerCredentials{
 			McpServerId:  row.McpServerID,
 			Name:         row.Name,
@@ -463,14 +535,14 @@ func (s *Service) ResolveInternalCredentials(ctx context.Context, agentManagemen
 			item.Args = &args
 		}
 		if len(row.HeadersCiphertext) > 0 {
-			hdrs, err := s.openStringMap(row.HeadersCiphertext)
+			hdrs, err := s.openStringMap(row.HeadersCiphertext, row.TenantID, row.McpServerID, "headers")
 			if err != nil {
 				return teamhubinternal.InternalResolveAgentMcpCredentialsResponse{}, err
 			}
 			item.Headers = &hdrs
 		}
 		if len(row.EnvCiphertext) > 0 {
-			env, err := s.openStringMap(row.EnvCiphertext)
+			env, err := s.openStringMap(row.EnvCiphertext, row.TenantID, row.McpServerID, "env")
 			if err != nil {
 				return teamhubinternal.InternalResolveAgentMcpCredentialsResponse{}, err
 			}
@@ -502,6 +574,7 @@ func (s *Service) insertServerTx(
 		enabled = *req.Enabled
 	}
 
+	mcpServerID := idgen.New("mcp")
 	var urlVal, cmdVal pgtype.Text
 	var args []string
 	var headersCiphertext, envCiphertext []byte
@@ -511,6 +584,9 @@ func (s *Service) insertServerTx(
 	case httpapi.AgentMcpTransportStreamableHttp, httpapi.AgentMcpTransportSse:
 		if req.Command != nil && strings.TrimSpace(*req.Command) != "" {
 			return store.AgentMcpServer{}, fmt.Errorf("%w: HTTP/SSE MCP server cannot specify command", ErrInvalid)
+		}
+		if req.Args != nil && len(*req.Args) > 0 {
+			return store.AgentMcpServer{}, fmt.Errorf("%w: HTTP/SSE MCP server cannot specify stdio args", ErrInvalid)
 		}
 		if req.Env != nil && len(*req.Env) > 0 {
 			return store.AgentMcpServer{}, fmt.Errorf("%w: HTTP/SSE MCP server cannot specify stdio env", ErrInvalid)
@@ -530,7 +606,7 @@ func (s *Service) insertServerTx(
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
-			sealed, err := s.sealStringMap(cleanHeaders)
+			sealed, err := s.sealStringMap(cleanHeaders, tenantID, mcpServerID, "headers")
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
@@ -559,7 +635,7 @@ func (s *Service) insertServerTx(
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
-			sealed, err := s.sealStringMap(cleanEnv)
+			sealed, err := s.sealStringMap(cleanEnv, tenantID, mcpServerID, "env")
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
@@ -573,12 +649,21 @@ func (s *Service) insertServerTx(
 	if metadata == nil {
 		metadata = []SecretMetadata{}
 	}
-	argsJSON, _ := json.Marshal(args)
-	metaJSON, _ := json.Marshal(metadata)
-	toolsJSON, _ := json.Marshal(allowedTools)
+	argsJSON, err := json.Marshal(args)
+	if err != nil {
+		return store.AgentMcpServer{}, fmt.Errorf("encode MCP server args: %w", err)
+	}
+	metaJSON, err := json.Marshal(metadata)
+	if err != nil {
+		return store.AgentMcpServer{}, fmt.Errorf("encode MCP server secret metadata: %w", err)
+	}
+	toolsJSON, err := json.Marshal(allowedTools)
+	if err != nil {
+		return store.AgentMcpServer{}, fmt.Errorf("encode MCP server allowed tools: %w", err)
+	}
 
 	row, err := queries.InsertAgentMCPServer(ctx, store.InsertAgentMCPServerParams{
-		McpServerID:        idgen.New("mcp"),
+		McpServerID:        mcpServerID,
 		TenantID:           tenantID,
 		Scope:              scope,
 		AgentActorID:       agentActorID,
@@ -637,6 +722,15 @@ func (s *Service) updateServerTx(
 
 	switch current.Transport {
 	case "streamable_http", "sse":
+		if (req.Command != nil && strings.TrimSpace(*req.Command) != "") ||
+			(req.Args != nil && len(*req.Args) > 0) ||
+			(req.Env != nil && len(*req.Env) > 0) ||
+			(req.ClearEnv != nil && *req.ClearEnv) {
+			return store.AgentMcpServer{}, false, fmt.Errorf("%w: HTTP/SSE MCP server cannot update stdio fields", ErrInvalid)
+		}
+		if req.ClearHeaders != nil && *req.ClearHeaders && req.Headers != nil && len(*req.Headers) > 0 {
+			return store.AgentMcpServer{}, false, fmt.Errorf("%w: cannot clear and set HTTP headers in the same request", ErrInvalid)
+		}
 		if req.Url != nil {
 			cleanURL, err := ValidateExternalURL(*req.Url)
 			if err != nil {
@@ -657,16 +751,28 @@ func (s *Service) updateServerTx(
 			if len(cleanHeaders) == 0 {
 				headersCiphertext = nil
 			} else {
-				sealed, err := s.sealStringMap(cleanHeaders)
+				sealed, err := s.sealStringMap(cleanHeaders, current.TenantID, current.McpServerID, "headers")
 				if err != nil {
 					return store.AgentMcpServer{}, false, err
 				}
 				headersCiphertext = sealed
 			}
-			metaJSON, _ = json.Marshal(previews)
+			encodedMeta, err := json.Marshal(previews)
+			if err != nil {
+				return store.AgentMcpServer{}, false, fmt.Errorf("encode MCP server secret metadata: %w", err)
+			}
+			metaJSON = encodedMeta
 			shouldRevoke = true
 		}
 	case "stdio":
+		if (req.Url != nil && strings.TrimSpace(*req.Url) != "") ||
+			(req.Headers != nil && len(*req.Headers) > 0) ||
+			(req.ClearHeaders != nil && *req.ClearHeaders) {
+			return store.AgentMcpServer{}, false, fmt.Errorf("%w: Stdio MCP server cannot update HTTP fields", ErrInvalid)
+		}
+		if req.ClearEnv != nil && *req.ClearEnv && req.Env != nil && len(*req.Env) > 0 {
+			return store.AgentMcpServer{}, false, fmt.Errorf("%w: cannot clear and set stdio env in the same request", ErrInvalid)
+		}
 		if req.Command != nil || req.Args != nil {
 			rawCmd := current.Command.String
 			if req.Command != nil {
@@ -696,19 +802,31 @@ func (s *Service) updateServerTx(
 			if len(cleanEnv) == 0 {
 				envCiphertext = nil
 			} else {
-				sealed, err := s.sealStringMap(cleanEnv)
+				sealed, err := s.sealStringMap(cleanEnv, current.TenantID, current.McpServerID, "env")
 				if err != nil {
 					return store.AgentMcpServer{}, false, err
 				}
 				envCiphertext = sealed
 			}
-			metaJSON, _ = json.Marshal(previews)
+			encodedMeta, err := json.Marshal(previews)
+			if err != nil {
+				return store.AgentMcpServer{}, false, fmt.Errorf("encode MCP server secret metadata: %w", err)
+			}
+			metaJSON = encodedMeta
 			shouldRevoke = true
 		}
+	default:
+		return store.AgentMcpServer{}, false, fmt.Errorf("%w: unsupported MCP transport", ErrInvalid)
 	}
 
-	argsJSON, _ := json.Marshal(args)
-	toolsJSON, _ := json.Marshal(allowedTools)
+	argsJSON, err := json.Marshal(args)
+	if err != nil {
+		return store.AgentMcpServer{}, false, fmt.Errorf("encode MCP server args: %w", err)
+	}
+	toolsJSON, err := json.Marshal(allowedTools)
+	if err != nil {
+		return store.AgentMcpServer{}, false, fmt.Errorf("encode MCP server allowed tools: %w", err)
+	}
 	row, err := queries.UpdateAgentMCPServer(ctx, store.UpdateAgentMCPServerParams{
 		Name:               name,
 		Url:                urlVal,
@@ -728,46 +846,72 @@ func (s *Service) updateServerTx(
 	return row, shouldRevoke, err
 }
 
-func (s *Service) sealStringMap(values map[string]string) ([]byte, error) {
-	if s.box == nil {
+func mcpServerSecretAAD(tenantID, mcpServerID, field string) ([]byte, error) {
+	return secretbox.BuildAAD("agent_mcp_servers", tenantID, mcpServerID, field)
+}
+
+func (s *Service) sealStringMap(values map[string]string, tenantID, mcpServerID, field string) ([]byte, error) {
+	if s == nil || s.box == nil {
 		return nil, ErrStorageMissing
+	}
+	aad, err := mcpServerSecretAAD(tenantID, mcpServerID, field)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(values)
 	if err != nil {
 		return nil, err
 	}
-	return s.box.Seal(raw)
+	defer clear(raw)
+	return s.box.SealWithAAD(raw, aad)
 }
 
-func (s *Service) openStringMap(sealed []byte) (map[string]string, error) {
-	if s.box == nil {
+func (s *Service) openStringMap(sealed []byte, tenantID, mcpServerID, field string) (map[string]string, error) {
+	if s == nil || s.box == nil {
 		return nil, ErrStorageMissing
 	}
-	plain, err := s.box.Open(sealed)
+	aad, err := mcpServerSecretAAD(tenantID, mcpServerID, field)
+	if err != nil {
+		return nil, fmt.Errorf("build MCP server credential AAD: %w", err)
+	}
+	plain, _, err := s.box.OpenWithAADOrLegacy(sealed, aad)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt MCP server credentials: %w", err)
 	}
+	defer clear(plain)
 	var out map[string]string
 	if err := json.Unmarshal(plain, &out); err != nil {
-		return nil, fmt.Errorf("decode MCP server credentials: %w", err)
+		return nil, errors.New("decode MCP server credentials: malformed payload")
+	}
+	if out == nil {
+		out = map[string]string{}
 	}
 	return out, nil
 }
 
 func (s *Service) revokeActiveRelayBestEffort(ctx context.Context, mcpServerID string) {
-	if s.revoker == nil {
+	if s == nil || s.revoker == nil {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	revoked, err := s.revoker.RevokeLocalMCPRelay(revokeCtx, mcpServerID)
 	if err != nil {
-		s.logger.Warn("mcp_server.relay_revoke_failed", "mcp_server_id", mcpServerID, "error", err)
+		if s.logger != nil {
+			s.logger.Warn("mcp_server.relay_revoke_failed", "mcp_server_id", mcpServerID, "error", err)
+		}
 		return
 	}
-	if revoked > 0 {
+	if revoked > 0 && s.logger != nil {
 		s.logger.Info("mcp_server.relay_revoked", "mcp_server_id", mcpServerID, "revoked_count", revoked)
 	}
+}
+
+func validIdentifier(id string) bool {
+	return id != "" && len(id) <= 256 && !containsControl(id)
 }
 
 func deduplicateEffectiveServers(rows []store.AgentMcpServer) []store.AgentMcpServer {

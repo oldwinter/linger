@@ -52,6 +52,7 @@ import {
 import {
   isWindowsShellDialect,
   shellDialectFromPlatform,
+  type ShellDialect,
 } from "../prompt/index.js";
 
 type CliRunContextScope = CliRunContext["scope"];
@@ -196,11 +197,13 @@ export interface LocalContextRuntimeGateway
     > {
   readonly readReadyLocalAgentRunnerRevision?: RunnerGateway["readReadyLocalAgentRunnerRevision"];
   readonly localComputerPlatform?: RunnerGateway["localComputerPlatform"];
+  readonly localComputerHasWindowsGitBash?: RunnerGateway["localComputerHasWindowsGitBash"];
   readonly contextViewContent?: ContextViewContent;
   readonly awaitLocalComputerReconnect?: RunnerGateway["awaitLocalComputerReconnect"];
   readonly inspectDetachedLocalHistory?: RunnerContextDebugInspector["inspectDetachedLocalHistory"];
   readonly inspectLocalContext?: RunnerContextDebugInspector["inspectLocalContext"];
   readonly ensureAgentCliCredential?: RunnerAgentCliCredentialController["ensureAgentCliCredential"];
+  readonly revokeAgentRunTokens?: RunnerAgentCliCredentialController["revokeAgentRunTokens"];
   readonly ensureLocalModelLoaded?: RunnerGateway["ensureLocalModelLoaded"];
 }
 
@@ -245,6 +248,12 @@ export function createLocalContextRuntimeBackend(
           request.runtime.placement.computerId,
         ),
         request.runtime.placement.runtimeType,
+        {
+          windowsGitBash:
+            options.gateway.localComputerHasWindowsGitBash?.(
+              request.runtime.placement.computerId,
+            ) === true,
+        },
       );
       return {
         instructionTier,
@@ -441,6 +450,16 @@ async function activateLocalContextRuntime(
       run: async () => {
         if (activeRelayRun) options.mcpRelay.revoke(activeRelayRun);
         activeRelayRun = null;
+        if (activeRunContext && options.gateway.revokeAgentRunTokens) {
+          const runId = activeRunContext.runId;
+          await options.gateway
+            .revokeAgentRunTokens({
+              tenantId: contextIdentity.tenantId,
+              agentId: contextIdentity.agentId,
+              runId,
+            })
+            .catch(() => undefined);
+        }
         activeRunContext = null;
       },
     });
@@ -694,16 +713,48 @@ async function activateLocalContextRuntime(
         resources: Object.freeze({ mcpServers: Object.freeze([]) }),
       }),
       setActiveRunContext(context: ToolRunContext | null): void {
+        const previousRunId = activeRunContext?.runId;
         cliRuntimeConfiguration?.setActiveRunContext(context);
         if (!context && activeRelayRun) {
           options.mcpRelay.revoke(activeRelayRun);
           activeRelayRun = null;
+        }
+        if (
+          previousRunId &&
+          previousRunId !== context?.runId &&
+          options.gateway.revokeAgentRunTokens
+        ) {
+          void options.gateway
+            .revokeAgentRunTokens({
+              tenantId: contextIdentity.tenantId,
+              agentId: contextIdentity.agentId,
+              runId: previousRunId,
+            })
+            .catch(() => undefined);
         }
         activeRunContext = context;
       },
       ...(cliRuntimeConfiguration
         ? { prepareRunInput: cliRuntimeConfiguration.prepareRunInput }
         : {}),
+      resolveShellDialect(): ShellDialect | undefined {
+        const platform = options.gateway.localComputerPlatform?.(
+          request.runtime.placement.computerId,
+        );
+        if (!platform) {
+          return undefined;
+        }
+        return shellDialectFromPlatform(
+          platform,
+          request.runtime.placement.runtimeType,
+          {
+            windowsGitBash:
+              options.gateway.localComputerHasWindowsGitBash?.(
+                request.runtime.placement.computerId,
+              ) === true,
+          },
+        );
+      },
       async resolveInstructionTier(
         nextSignal: AbortSignal,
         tierOptions?: { readonly onLoadingLocalModel?: () => void },

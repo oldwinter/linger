@@ -302,3 +302,94 @@ func TestProbeRejectsOversizedAndInvalidUTF8URLsAndBoundsIdleConns(t *testing.T)
 		}
 	}
 }
+
+func TestProbeBlocksSingleLabelHostsMixedDNSAndHTTPSDowngrade(t *testing.T) {
+	// 1. Single-label hostnames are rejected before DNS resolution or proxying.
+	var lookupCount atomic.Int32
+	countingNames := funcResolver(func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		lookupCount.Add(1)
+		return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
+	})
+	prober := newProber(settings{proxy: noProxy, allowed: publicAddress, names: countingNames})
+	for _, raw := range []string{"http://redis/", "http://metadata/", "http://intranet./", "https://db/"} {
+		framing, err := prober.Probe(context.Background(), raw, "https")
+		if err != nil || framing != Unknown {
+			t.Fatalf("%s: framing = %v, err = %v, want Unknown", raw, framing, err)
+		}
+	}
+	if got := lookupCount.Load(); got != 0 {
+		t.Fatalf("single-label host triggered %d DNS lookups, want 0", got)
+	}
+
+	// 2. Direct mode fails closed if DNS returns mixed public and private IPs.
+	var localHit atomic.Bool
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		localHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer localSrv.Close()
+	localURL, _ := url.Parse(localSrv.URL)
+	mixedNames := names{
+		"dual.example": {
+			netip.MustParseAddr("93.184.215.14"),
+			netip.MustParseAddr("127.0.0.1"),
+		},
+	}
+	mixedProber := newProber(settings{
+		proxy: noProxy,
+		allowed: func(addr netip.Addr) bool {
+			return addr == netip.MustParseAddr("127.0.0.1")
+		},
+		names:   mixedNames,
+		anyPort: true,
+	})
+	framing, err := mixedProber.Probe(context.Background(), "http://dual.example:"+localURL.Port()+"/", "http")
+	if err != nil || framing != Unknown || localHit.Load() {
+		t.Fatalf("mixed DNS: framing = %v, err = %v, localHit = %v", framing, err, localHit.Load())
+	}
+
+	// 3. HTTPS -> HTTP redirect downgrade is refused without contacting plaintext target.
+	var plaintextHit atomic.Bool
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plaintextHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plainSrv.Close()
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainSrv.URL+"/downgraded", http.StatusFound)
+	}))
+	defer tlsSrv.Close()
+
+	tlsProber := localProber()
+	tlsProber.direct.Transport.(*http.Transport).TLSClientConfig = tlsSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	framing, err = tlsProber.Probe(context.Background(), tlsSrv.URL+"/start", "https")
+	if err != nil || framing != Unknown || plaintextHit.Load() {
+		t.Fatalf("HTTPS downgrade: framing = %v, err = %v, plaintextHit = %v", framing, err, plaintextHit.Load())
+	}
+
+	// 4. Proxied transport fails closed if proxy callback unexpectedly returns nil.
+	var proxyCalls atomic.Int32
+	proxyURL, _ := url.Parse(plainSrv.URL)
+	flakyProxy := func(*http.Request) (*url.URL, error) {
+		if proxyCalls.Add(1) == 1 {
+			return proxyURL, nil
+		}
+		return nil, nil
+	}
+	flakyProber := newProber(settings{
+		proxy:   flakyProxy,
+		allowed: allowAll,
+		names:   names{"target.example": {netip.MustParseAddr("127.0.0.1")}},
+		anyPort: true,
+	})
+	framing, err = flakyProber.Probe(context.Background(), "http://target.example:"+localURL.Port()+"/", "http")
+	if err != nil || framing != Unknown || localHit.Load() {
+		t.Fatalf("flaky proxy: framing = %v, err = %v, localHit = %v", framing, err, localHit.Load())
+	}
+}
+
+type funcResolver func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+func (f funcResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return f(ctx, network, host)
+}

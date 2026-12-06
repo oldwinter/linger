@@ -9,8 +9,11 @@ APP_PKG := ./cmd/linger-mobile
 tidy:
 	go mod tidy
 
+# Align vet and non-race builds on CGO_ENABLED=0 -trimpath so they share one
+# GOCACHE entry set across commands and worktrees instead of recompiling all
+# dependencies separately.
 vet:
-	go vet ./...
+	CGO_ENABLED=0 go vet -trimpath ./...
 
 test:
 	go test -race -count=1 ./...
@@ -23,11 +26,11 @@ update-golden:
 
 build:
 	mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 go build -o $(BIN_DIR)/linger-mobile $(APP_PKG)
+	CGO_ENABLED=0 go build -trimpath -o $(BIN_DIR)/linger-mobile $(APP_PKG)
 
 build-e2e:
 	mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 go build -tags e2e -o $(BIN_DIR)/linger-mobile-e2e $(APP_PKG)
+	CGO_ENABLED=0 go build -trimpath -tags e2e -o $(BIN_DIR)/linger-mobile-e2e $(APP_PKG)
 
 build-release:
 	mkdir -p $(BIN_DIR)

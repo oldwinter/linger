@@ -426,8 +426,9 @@ func TestReadPlaylistRequiresSealedSafeRelativeSegments(t *testing.T) {
 
 func TestReadPlaylistRejectsUnsealedOrEscapingSegments(t *testing.T) {
 	for name, playlist := range map[string]string{
-		"unsealed": "#EXTM3U\n#EXTINF:2.0,\nepoch-0_00000.ts\n",
-		"escaping": "#EXTM3U\n#EXTINF:2.0,\n../other.ts\n#EXT-X-ENDLIST\n",
+		"unsealed":  "#EXTM3U\n#EXTINF:2.0,\nepoch-0_00000.ts\n",
+		"escaping":  "#EXTM3U\n#EXTINF:2.0,\n../other.ts\n#EXT-X-ENDLIST\n",
+		"backslash": "#EXTM3U\n#EXTINF:2.0,\n..\\other.ts\n#EXT-X-ENDLIST\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			materializer := &HLSMaterializer{staging: memoryStaging{objects: map[string]string{
@@ -640,4 +641,65 @@ func TestNewHLSMaterializerWithToolsBinPrefersToolsBinOverSystemPATH(t *testing.
 	if got, err := m.resolveFFprobe(); err != nil || got != bundledFFprobe {
 		t.Fatalf("cached resolveFFprobe = (%q, %v), want %q", got, err, bundledFFprobe)
 	}
+}
+
+func TestProbeRejectsNonFiniteDurationAndOversizedOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture executables require POSIX")
+	}
+	for _, tc := range []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "NaN duration",
+			script: "#!/bin/sh\nprintf '{\"format\":{\"duration\":\"NaN\"},\"streams\":[{\"codec_type\":\"audio\"}]}'\n",
+		},
+		{
+			name:   "Inf duration",
+			script: "#!/bin/sh\nprintf '{\"format\":{\"duration\":\"+Inf\"},\"streams\":[{\"codec_type\":\"audio\"}]}'\n",
+		},
+		{
+			name:   "oversized stdout",
+			script: "#!/bin/sh\ndd if=/dev/zero bs=4096 count=300 2>/dev/null | tr '\\0' 'a'\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "ffprobe")
+			if err := os.WriteFile(bin, []byte(tc.script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			m := &HLSMaterializer{ffprobe: bin}
+			if _, err := m.probe(t.Context(), "ignored.m4a"); err == nil {
+				t.Fatalf("probe accepted %s", tc.name)
+			}
+		})
+	}
+}
+
+type panickingStaging struct {
+	stagingStore
+}
+
+func (panickingStaging) Open(context.Context, string) (io.ReadCloser, error) {
+	panic("simulated staging panic")
+}
+
+func TestJoinSegmentsRecoversWorkerPanicAndDownloadValidatesBounds(t *testing.T) {
+	m := &HLSMaterializer{staging: panickingStaging{}}
+	tmp := t.TempDir()
+	err := m.joinSegments(t.Context(), []string{"segment-000.ts"}, tmp, filepath.Join(tmp, "out.m4a"))
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("joinSegments panic err = %v, want recovered panic error", err)
+	}
+
+	empty := &HLSMaterializer{}
+	if err := empty.downloadOutput(t.Context(), store.CaptureMediaOutput{SizeBytes: 10}, filepath.Join(tmp, "a.m4a")); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("nil objects downloadOutput err = %v, want ErrProviderUnavailable", err)
+	}
+	if err := empty.DeleteCaptureStaging(t.Context(), "cap-1"); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("nil staging DeleteCaptureStaging err = %v, want ErrProviderUnavailable", err)
+	}
+	var nilAudio *recoveryAudio
+	nilAudio.close()
 }

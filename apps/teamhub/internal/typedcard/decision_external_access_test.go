@@ -1,11 +1,13 @@
 package typedcard
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -138,4 +140,106 @@ func TestEncodeDecisionCardExternalAccessRequest(t *testing.T) {
 	if !ok || ext["provider"] != "github" || ext["external_user_id"] != "alice" {
 		t.Fatalf("unexpected external_access_request view: %+v", decoded["external_access_request"])
 	}
+}
+
+type recordingExternalAccessGrantStore struct {
+	ops          []string
+	lockKey      string
+	lockErr      error
+	existing     store.AgentExternalAsker
+	existingErr  error
+	activeCount  int64
+	countErr     error
+	upsertErr    error
+	upsertedArgs []store.UpsertExternalAskerParams
+}
+
+func (s *recordingExternalAccessGrantStore) AcquireAdvisoryTransactionLock(_ context.Context, lockKey string) error {
+	s.ops = append(s.ops, "lock:"+lockKey)
+	s.lockKey = lockKey
+	return s.lockErr
+}
+
+func (s *recordingExternalAccessGrantStore) GetExternalAskerByIdentity(_ context.Context, _ store.GetExternalAskerByIdentityParams) (store.AgentExternalAsker, error) {
+	s.ops = append(s.ops, "get")
+	return s.existing, s.existingErr
+}
+
+func (s *recordingExternalAccessGrantStore) CountActiveExternalAskersForAgent(_ context.Context, _ store.CountActiveExternalAskersForAgentParams) (int64, error) {
+	s.ops = append(s.ops, "count")
+	return s.activeCount, s.countErr
+}
+
+func (s *recordingExternalAccessGrantStore) UpsertExternalAsker(_ context.Context, arg store.UpsertExternalAskerParams) (store.AgentExternalAsker, error) {
+	s.ops = append(s.ops, "upsert")
+	s.upsertedArgs = append(s.upsertedArgs, arg)
+	return store.AgentExternalAsker{}, s.upsertErr
+}
+
+func TestGrantExternalAskerInTxAcquiresAdvisoryLockBeforeCountAndEnforcesCap(t *testing.T) {
+	t.Parallel()
+	req := externalAccessRequestPayload{
+		Provider:       "slack",
+		WorkspaceID:    "T123",
+		ExternalUserID: "U999",
+		DisplayName:    "Alice",
+	}
+
+	t.Run("acquires canonical advisory lock before get, count, and upsert", func(t *testing.T) {
+		st := &recordingExternalAccessGrantStore{
+			existingErr: pgx.ErrNoRows,
+			activeCount: MaxExternalAskersPerAgent - 1,
+		}
+		if err := grantExternalAskerInTx(context.Background(), st, "tenant_1", "actor_agent_1", "actor_sponsor_1", req, "Alice"); err != nil {
+			t.Fatalf("grantExternalAskerInTx failed: %v", err)
+		}
+		wantLock := "external-askers|tenant_1|actor_agent_1"
+		if st.lockKey != wantLock {
+			t.Fatalf("lockKey=%q want %q", st.lockKey, wantLock)
+		}
+		wantOps := []string{"lock:" + wantLock, "get", "count", "upsert"}
+		if strings.Join(st.ops, ",") != strings.Join(wantOps, ",") {
+			t.Fatalf("operation order=%v want %v", st.ops, wantOps)
+		}
+	})
+
+	t.Run("rejects new asker at cap after acquiring lock", func(t *testing.T) {
+		st := &recordingExternalAccessGrantStore{
+			existingErr: pgx.ErrNoRows,
+			activeCount: MaxExternalAskersPerAgent,
+		}
+		if err := grantExternalAskerInTx(context.Background(), st, "tenant_1", "actor_agent_1", "actor_sponsor_1", req, "Alice"); !errors.Is(err, ErrConflict) {
+			t.Fatalf("at cap: err=%v, want ErrConflict", err)
+		}
+		if len(st.upsertedArgs) != 0 {
+			t.Fatal("must not upsert when cap reached")
+		}
+		if len(st.ops) == 0 || !strings.HasPrefix(st.ops[0], "lock:") {
+			t.Fatalf("lock must be acquired first, ops=%v", st.ops)
+		}
+	})
+
+	t.Run("lock acquisition failure aborts before reading or writing", func(t *testing.T) {
+		lockErr := errors.New("lock timeout")
+		st := &recordingExternalAccessGrantStore{lockErr: lockErr}
+		if err := grantExternalAskerInTx(context.Background(), st, "tenant_1", "actor_agent_1", "actor_sponsor_1", req, "Alice"); !errors.Is(err, lockErr) {
+			t.Fatalf("lock failure: err=%v, want %v", err, lockErr)
+		}
+		if len(st.ops) != 1 {
+			t.Fatalf("must stop immediately on lock error, ops=%v", st.ops)
+		}
+	})
+
+	t.Run("already active asker succeeds idempotently even at cap", func(t *testing.T) {
+		st := &recordingExternalAccessGrantStore{
+			existing:    store.AgentExternalAsker{Status: "active"},
+			activeCount: MaxExternalAskersPerAgent,
+		}
+		if err := grantExternalAskerInTx(context.Background(), st, "tenant_1", "actor_agent_1", "actor_sponsor_1", req, "Alice"); err != nil {
+			t.Fatalf("already-active refresh failed: %v", err)
+		}
+		if len(st.upsertedArgs) != 1 {
+			t.Fatalf("expected 1 upsert, got %d", len(st.upsertedArgs))
+		}
+	})
 }

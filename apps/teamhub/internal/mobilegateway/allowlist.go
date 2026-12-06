@@ -1,6 +1,14 @@
 package mobilegateway
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
+
+// forbiddenGatewayRawPathEncodings blocks percent-encoded traversal, delimiter,
+// and ASCII control bytes before path matching, aligned with Desktop
+// companion/gateway.ts.
+var forbiddenGatewayRawPathEncodings = regexp.MustCompile(`(?i)(?:%2e|%2f|%5c|%3f|%23|%0[0-9a-f]|%1[0-9a-f]|%7f)`)
 
 // mobileRoutes is the Mobile API: every TeamHub route a phone may call. A
 // pattern segment ":" matches one path segment. Anything else answers 404
@@ -103,6 +111,8 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants"},
 	{"GET", "/v0/tenants/:"},
 	{"GET", "/v0/tenants/:/room-activity"},
+	{"GET", "/v0/tenants/:/sidebar-organization"},
+	{"PUT", "/v0/tenants/:/sidebar-organization"},
 	{"POST", "/v0/tenants/:/rooms"},
 	{"PATCH", "/v0/rooms/:"},
 	{"PUT", "/v0/rooms/:/pin"},
@@ -134,10 +144,46 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/local-computers/:/local-models"},
 	{"GET", "/v0/tenants/:/local-computers/:/model-source"},
 	{"GET", "/v0/tenants/:/local-computers/:/system-telemetry"},
+	// Top 3 experiences: Pocket Handoff, Bot FM commute briefings, and Live Studio snapshot.
+	{"GET", "/v1/voice-companion/briefings/latest"},
+	{"POST", "/v1/voice-companion/briefings/generate"},
+	{"POST", "/v1/voice-companion/briefings/:/playback"},
+	{"GET", "/v1/voice-companion/briefings/:/chapters/:/audio"},
+	{"POST", "/v1/voice-companion/audio/transcribe"},
+	{"GET", "/v0/tenants/:/voice-companion/briefing-context"},
+	{"POST", "/v0/tenants/:/voice-companion/barge-in"},
+	{"GET", "/v0/tenants/:/studio/snapshot"},
+	{"PUT", "/v0/me/phone/live-activity-grant"},
+	{"DELETE", "/v0/me/phone/live-activity-grant"},
+	{"POST", "/v0/tenants/:/quick-ask"},
+}
+
+func hasUnsafeGatewayPath(path string) bool {
+	if path == "" || !strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") || strings.Contains(path, "//") {
+		return true
+	}
+	if forbiddenGatewayRawPathEncodings.MatchString(path) {
+		return true
+	}
+	for i := 0; i < len(path); i++ {
+		ch := path[i]
+		if ch <= 0x20 || ch == 0x7f || ch == '\\' || ch == '?' || ch == '#' {
+			return true
+		}
+	}
+	return false
 }
 
 func allowed(method, path string) bool {
-	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if hasUnsafeGatewayPath(path) {
+		return false
+	}
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return false
+		}
+	}
 	for _, route := range mobileRoutes {
 		if route.method != method {
 			continue

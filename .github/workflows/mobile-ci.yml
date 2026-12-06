@@ -8,6 +8,7 @@ on:
       - "mobile/**"
       - "apps/desktop/src/main/companion/**"
       - "apps/desktop/src/main/mobile-companion*"
+      - "apps/teamhub/internal/mobilegateway/allowlist.go"
       - ".github/workflows/mobile-ci.yml"
   push:
     branches: [main]
@@ -15,6 +16,7 @@ on:
       - "mobile/**"
       - "apps/desktop/src/main/companion/**"
       - "apps/desktop/src/main/mobile-companion*"
+      - "apps/teamhub/internal/mobilegateway/allowlist.go"
       - ".github/workflows/mobile-ci.yml"
 
 permissions:
@@ -33,11 +35,12 @@ env:
 jobs:
   changes:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       mobile: ${{ steps.filter.outputs.mobile }}
       desktop: ${{ steps.filter.outputs.desktop }}
+      cross_stack: ${{ steps.filter.outputs.cross_stack }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
@@ -52,62 +55,101 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != pull_request ]; then
-            printf 'mobile=true\ndesktop=true\n' >>"$GITHUB_OUTPUT"
+            printf 'mobile=true\ndesktop=true\ncross_stack=true\n' >>"$GITHUB_OUTPUT"
             exit 0
           fi
           changed="$(git -c core.quotePath=false diff --name-only "origin/${BASE_REF}...HEAD")"
           mobile=false
           desktop=false
+          cross_stack=false
           while IFS= read -r path; do
             [ -n "$path" ] || continue
             case "$path" in
               .github/workflows/mobile-ci.yml)
                 mobile=true
                 desktop=true
+                cross_stack=true
                 ;;
               mobile/*)
                 mobile=true
+                cross_stack=true
                 ;;
-              apps/desktop/src/main/companion/* | apps/desktop/src/main/mobile-companion*)
+              apps/desktop/src/main/companion/* | apps/desktop/src/main/mobile-companion* | apps/teamhub/internal/mobilegateway/allowlist.go)
                 desktop=true
+                cross_stack=true
                 ;;
             esac
           done <<<"$changed"
-          printf 'mobile=%s\ndesktop=%s\n' "$mobile" "$desktop" >>"$GITHUB_OUTPUT"
+          printf 'mobile=%s\ndesktop=%s\ncross_stack=%s\n' "$mobile" "$desktop" "$cross_stack" >>"$GITHUB_OUTPUT"
 
   mobile-go-test:
     name: Mobile Go Vet, Race Tests & Builds
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      # Single writer for the shared Linux mobile Go cache (restored read-only
+      # by the other Linux mobile jobs and release.yml on the same ubuntu-24.04
+      # runner image), eliminating ubuntu24/ubuntu26 splits and parallel races.
+      - id: mobile-go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - if: github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
       - name: Install Linux UI build dependencies
         run: |
           sudo apt-get update
+          # Include fonts-noto-cjk so headless Pango layout tests measure real
+          # zh-Hans glyphs instead of oversized missing-glyph hexboxes on ubuntu-24.04.
           sudo apt-get install -y --no-install-recommends \
             libgl1-mesa-dev libwayland-dev libxkbcommon-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev \
-            pkg-config
+            pkg-config fonts-noto-cjk
       - name: Go vet
         working-directory: mobile
-        run: go vet ./...
+        run: make vet
       - name: Go test with race detector
         working-directory: mobile
-        run: go test -race -count=1 ./...
+        # Cap package concurrency at -p 2 so heavy headless UI test binaries under
+        # -race do not oversubscribe 4-vCPU runners and trigger scheduler starvation.
+        run: go test -race -p 2 -count=1 ./...
       - name: Build desktop preview & release binaries
         working-directory: mobile
+        run: make BIN_DIR=/tmp/linger-mobile-bin build build-e2e build-release
+      - name: Test Android emulator CI helper script
         run: |
-          CGO_ENABLED=0 go build ./cmd/linger-mobile
-          CGO_ENABLED=0 go build -tags e2e -o /tmp/linger-mobile-e2e ./cmd/linger-mobile
-          CGO_ENABLED=0 go build -trimpath -tags mygo_noinspector \
-            -ldflags "-s -w -X github.com/egoist/mygo.production=1" \
-            -o /tmp/linger-mobile-release ./cmd/linger-mobile
+          bash -n mobile/scripts/ci-android-emulator.sh
+          bash mobile/scripts/ci-android-emulator.test.sh
+      - name: Populate full mobile Go module cache and prune stale build entries
+        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          go mod download
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
 
   mobile-ios-sim-build:
     name: Mobile iOS Simulator Build
@@ -124,33 +166,64 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      - id: mobile-go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache pinned MyGo CLI
+        id: mygo-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/mygo
+          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
       - name: Install pinned MyGo CLI
+        if: steps.mygo-cache.outputs.cache-hit != 'true'
         run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
-      - name: Verify toolchain with mygo doctor
-        working-directory: mobile
-        run: mygo doctor || true
       - name: Build iOS Simulator app bundle
         working-directory: mobile
         run: mygo build -platform ios/simulator
+      - name: Collect toolchain diagnostics on failure
+        if: failure()
+        working-directory: mobile
+        run: mygo doctor || true
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
 
   mobile-android-apk-build:
     name: Mobile Android ARM64 APK Build
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: actions/cache@v6
+      - id: mobile-gradle-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.gradle/caches
@@ -176,7 +249,14 @@ jobs:
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+      - name: Cache pinned MyGo CLI
+        id: mygo-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/mygo
+          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
       - name: Install pinned MyGo CLI
+        if: steps.mygo-cache.outputs.cache-hit != 'true'
         run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
       - name: Build Android ARM64 APK
         working-directory: mobile
@@ -186,12 +266,19 @@ jobs:
           go mod download
           chmod -R u+w "$(go env GOMODCACHE)/github.com/egoist"
           mygo build -platform android/arm64
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.mobile-gradle-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.mobile-gradle-cache.outputs.cache-primary-key }}
 
   mobile-android-e2e:
     name: Mobile Android Emulator E2E (x86_64)
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       ANDROID_E2E_SYSTEM_IMAGE: system-images;android-34;aosp_atd;x86_64
@@ -202,12 +289,19 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: |
             ~/.gradle/caches
@@ -233,6 +327,7 @@ jobs:
           fi
           ls -la /dev/kvm
       - name: Install Android SDK, NDK, CMake, Emulator & API 34 x86_64 image
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -256,9 +351,17 @@ jobs:
             "cmake;3.22.1" \
             "${ANDROID_E2E_SYSTEM_IMAGE}"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+      - name: Cache pinned MyGo CLI
+        id: mygo-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/mygo
+          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
       - name: Install pinned MyGo CLI
+        if: steps.mygo-cache.outputs.cache-hit != 'true'
         run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
       - name: Build Android x86_64 APK matching emulator ABI
+        timeout-minutes: 10
         working-directory: mobile
         run: |
           set -euo pipefail
@@ -267,6 +370,7 @@ jobs:
           mygo build -platform android/amd64
           ls -lh dist/android/*.apk
       - name: Boot Android x86_64 Emulator and run Android E2E suite
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -299,8 +403,8 @@ jobs:
     name: Desktop Companion Gateway Tests & Typecheck
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -311,5 +415,78 @@ jobs:
           pnpm --filter @linger/desktop exec vitest run \
             src/main/companion \
             src/main/mobile-companion.test.ts
-      - name: Run Desktop typecheck and checks
-        run: make check-desktop
+      - name: Run Desktop typecheck
+        run: pnpm --filter @linger/desktop typecheck
+
+  companion-cross-stack-e2e:
+    name: Cross-Stack Mobile + Companion Gateway TLS 1.3 E2E
+    needs: changes
+    if: needs.changes.outputs.cross_stack == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: mobile/go.mod
+          cache: false
+      # Restore-only: never let this fast (~57s) E2E job write a partial Go
+      # cache ahead of mobile-go-test.
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run Cross-Stack Go Mobile + Node Companion Gateway TLS 1.3 E2E
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          go test -race -count=1 -v ./internal/e2e -run '^TestCrossStackGoMobile' | tee "$log"
+          if grep -q -- '--- SKIP: TestCrossStackGoMobile' "$log"; then
+            echo "ERROR: Cross-stack E2E test was unexpectedly skipped" >&2
+            exit 1
+          fi
+          passed="$(grep -c -- '--- PASS: TestCrossStackGoMobile' "$log" || true)"
+          if [ "$passed" -lt 4 ]; then
+            echo "ERROR: Expected at least 4 passing TestCrossStackGoMobile tests, got $passed" >&2
+            exit 1
+          fi
+
+  prune-caches:
+    needs:
+      - mobile-go-test
+      - mobile-ios-sim-build
+      - mobile-android-apk-build
+      - mobile-android-e2e
+    if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prune superseded Mobile Actions caches on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/ci/prune-actions-caches.mjs \
+            --ref refs/heads/main \
+            --keep 1 \
+            --keep-latest mobile-go-Linux-X64- \
+            --keep-latest mobile-go-macOS- \
+            --keep-latest mobile-gradle-Linux- \
+            --keep-latest mobile-android-sysimg-Linux- \
+            --keep-latest mygo-Linux-X64- \
+            --keep-latest mygo-macOS- \
+            --drop-prefix setup-go-Linux-x64-ubuntu26- \
+            --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \
+            --drop-if-present setup-go-macOS-:mobile-go-macOS-

@@ -26,6 +26,9 @@ type ClaudeToolPolicy struct {
 	ReviewPermissions bool
 	// AllowRules are managed Claude permission allow rules.
 	AllowRules []string
+	// ReadOnlySweep enforces deterministic code-level read-only restrictions
+	// for Look Around sweeps across both CLI flags and inline tool hooks.
+	ReadOnlySweep bool
 }
 
 // claudeBuiltinTools are the only tools --tools names. MCP tools are not
@@ -34,6 +37,9 @@ type ClaudeToolPolicy struct {
 // and the model loads a definition when it needs that tool, as with Skills.
 // Without it every request carries every MCP tool definition.
 var claudeBuiltinTools = []string{"Read", "Glob", "Grep", "Write", "Edit", "Bash", "TodoWrite", "Skill", "Agent", "WebSearch", "WebFetch", "ToolSearch"}
+
+// claudeReadOnlySweepTools restricts --tools under PolicyModeReadOnlySweep.
+var claudeReadOnlySweepTools = []string{"Read", "Glob", "Grep", "Bash"}
 
 // claudeWebTools are left out of --tools for a model served through the
 // localmodels gateway, which cannot run Anthropic's server-side web search.
@@ -62,6 +68,9 @@ const (
 // authorizedTools is the built-in list followed by qualifying MCP tools in
 // their given order, without duplicates.
 func (p *ClaudeToolPolicy) authorizedTools() []string {
+	if p != nil && p.ReadOnlySweep {
+		return slices.Clone(claudeReadOnlySweepTools)
+	}
 	tools := append([]string(nil), claudeBuiltinTools...)
 	seen := map[string]bool{}
 	for _, name := range tools {
@@ -78,6 +87,28 @@ func (p *ClaudeToolPolicy) authorizedTools() []string {
 
 // denyReason returns why the policy refuses a call, or "" when it allows it.
 func (p *ClaudeToolPolicy) denyReason(tool string, input map[string]any, agentID string) string {
+	if p != nil && p.ReadOnlySweep {
+		if (tool == "Agent" || tool == "Bash") && (input["run_in_background"] == true || input["background"] == true) {
+			return permission.ReadOnlySweepBlockedPrefix + "background execution disabled"
+		}
+		encoded, _ := json.Marshal(input)
+		command, _ := input["command"].(string)
+		verdict := permission.EvaluateReadOnlySweep(permission.Request{
+			Action: permission.Action{
+				Runtime: "claude",
+				Tool:    tool,
+				Command: command,
+				Input:   string(encoded),
+			},
+		}, p.Workspace)
+		if verdict.Decision != permission.Allow {
+			if verdict.Message != "" {
+				return verdict.Message
+			}
+			return permission.ReadOnlySweepBlockedPrefix + "tool call blocked by read_only_sweep policy"
+		}
+		return ""
+	}
 	authorized := false
 	for _, name := range p.authorizedTools() {
 		if name == tool {
@@ -133,7 +164,10 @@ func claudeCheckEffort(effort string) error {
 
 func claudeManagedSettings(policy *ClaudeToolPolicy) string {
 	permissions := map[string]any{"disableBypassPermissionsMode": "disable"}
-	if len(policy.AllowRules) > 0 {
+	if policy != nil && policy.ReadOnlySweep {
+		permissions["deny"] = permission.ClaudeReadOnlySweepDisallowedTools()
+	}
+	if policy != nil && !policy.ReadOnlySweep && len(policy.AllowRules) > 0 {
 		permissions["allow"] = append([]string(nil), policy.AllowRules...)
 	}
 	encoded, _ := json.Marshal(map[string]any{"allowManagedPermissionRulesOnly": true, "permissions": permissions})
@@ -193,11 +227,19 @@ func claudeSettings(contextWindow int) string {
 // session flags.
 func claudeBuildArgv(logger *slog.Logger, spec RunSpec) (shaped, launch []string) {
 	policy := spec.ClaudePolicy
+	permissionMode := "acceptEdits"
+	disallowedTools := "AskUserQuestion"
+	toolsArg := strings.Join(claudeLaunchTools(spec.WithoutNativeWebTools), ",")
+	if policy != nil && policy.ReadOnlySweep {
+		permissionMode = "default"
+		disallowedTools = strings.Join(permission.ClaudeReadOnlySweepDisallowedTools(), ",")
+		toolsArg = "Read,Glob,Grep,Bash"
+	}
 	head := []string{
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-		"--permission-mode", "acceptEdits", "--disallowedTools", "AskUserQuestion", "--replay-user-messages",
+		"--permission-mode", permissionMode, "--disallowedTools", disallowedTools, "--replay-user-messages",
 		"--permission-prompt-tool", "stdio",
-		"--tools", strings.Join(claudeLaunchTools(spec.WithoutNativeWebTools), ","),
+		"--tools", toolsArg,
 		"--strict-mcp-config",
 		"--setting-sources", "project,user",
 		"--managed-settings", claudeManagedSettings(policy),
@@ -235,7 +277,10 @@ func claudeBuildArgv(logger *slog.Logger, spec RunSpec) (shaped, launch []string
 // a separate environment message, but an older supported release may give
 // it only inside the prompt this replaces.
 func claudeInitializeFrame(spec RunSpec) []byte {
-	skills := append([]string{}, spec.ClaudePolicy.SkillNames...)
+	skills := []string{}
+	if spec.ClaudePolicy != nil && !spec.ClaudePolicy.ReadOnlySweep {
+		skills = append(skills, spec.ClaudePolicy.SkillNames...)
+	}
 	systemPrompt := spec.SystemPrompt
 	if spec.Dir != "" {
 		systemPrompt = strings.TrimSpace(systemPrompt + "\n\nCurrent working directory: " + spec.Dir)
@@ -350,6 +395,12 @@ func claudeAuthorizeInline(policy *ClaudeToolPolicy, requestID string, rawReques
 		case reason != "":
 			output["permissionDecision"] = "deny"
 			output["permissionDecisionReason"] = reason
+		case policy != nil && policy.ReadOnlySweep:
+			if hook.ToolName == "Bash" {
+				output["permissionDecision"] = "ask"
+			} else {
+				output["permissionDecision"] = "allow"
+			}
 		case policy.ReviewPermissions:
 			encoded, _ := json.Marshal(input)
 			if permission.LocalWriteTool(hook.ToolName, string(encoded)) {
@@ -365,4 +416,22 @@ func claudeAuthorizeInline(policy *ClaudeToolPolicy, requestID string, rawReques
 
 func claudeDeny(reason string) map[string]any {
 	return map[string]any{"behavior": "deny", "message": reason, "interrupt": false}
+}
+
+// ClaudeLaunchArgv exposes the computed Claude CLI launch arguments for
+// cross-package security contract testing.
+func ClaudeLaunchArgv(logger *slog.Logger, spec RunSpec) []string {
+	_, launch := claudeBuildArgv(logger, spec)
+	return launch
+}
+
+// ClaudeAuthorizeControl exposes the inline Claude control-request authorizer
+// for cross-package security contract testing.
+func ClaudeAuthorizeControl(policy *ClaudeToolPolicy, raw json.RawMessage) (map[string]any, error) {
+	resp, err := claudeAuthorizeInline(policy, "contract-req-1", raw)
+	if err != nil {
+		return nil, err
+	}
+	mapped, _ := resp.(map[string]any)
+	return mapped, nil
 }

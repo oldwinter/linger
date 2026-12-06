@@ -14,6 +14,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/fence"
 )
 
 // Event is one outside change that may deserve a reminder: a meeting about to
@@ -71,10 +72,10 @@ func (e Event) authorityCount() int {
 	if e.Grant != nil {
 		count++
 	}
-	if e.ComputerID != "" {
+	if strings.TrimSpace(e.ComputerID) != "" {
 		count++
 	}
-	if e.WebhookEndpointID != "" {
+	if strings.TrimSpace(e.WebhookEndpointID) != "" {
 		count++
 	}
 	return count
@@ -95,11 +96,11 @@ func (e Event) validate() error {
 // authorize returns reminder.ErrGrantRevoked, reminder.ErrComputerRemoved, or
 // reminder.ErrWebhookRevoked unless the authority that admitted the event still does.
 func (e Event) authorize(ctx context.Context, queries *store.Queries) error {
-	if e.ComputerID != "" {
-		return reminder.CheckComputer(ctx, queries, e.TenantID, e.OwnerActorID, e.ComputerID)
+	if computerID := strings.TrimSpace(e.ComputerID); computerID != "" {
+		return reminder.CheckComputer(ctx, queries, e.TenantID, e.OwnerActorID, computerID)
 	}
-	if e.WebhookEndpointID != "" {
-		return reminder.CheckWebhookEndpoint(ctx, queries, e.TenantID, e.OwnerActorID, e.WebhookEndpointID)
+	if webhookID := strings.TrimSpace(e.WebhookEndpointID); webhookID != "" {
+		return reminder.CheckWebhookEndpoint(ctx, queries, e.TenantID, e.OwnerActorID, webhookID)
 	}
 	if e.Grant == nil || e.Grant.TenantID != e.TenantID {
 		return reminder.ErrGrantRevoked
@@ -137,6 +138,9 @@ func EnqueueEventTx(ctx context.Context, tx pgx.Tx, event Event) error {
 
 // AddEventWorker registers the event worker.
 func AddEventWorker(workers *river.Workers, service *Service, logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	river.AddWorker(workers, &eventWorker{service: service, logger: logger})
 }
 
@@ -158,10 +162,12 @@ func (w *eventWorker) Work(ctx context.Context, job *river.Job[EventArgs]) error
 	if err != nil {
 		return err
 	}
-	w.logger.InfoContext(ctx, "proactive event handled",
-		"job_id", job.ID, "attempt", job.Attempt, "event_id", job.Args.Event.ExternalID,
-		"tenant_id", job.Args.Event.TenantID, "owner_actor_id", job.Args.Event.OwnerActorID,
-		"source", job.Args.Event.Source, "kind", job.Args.Event.Kind, "skipped", outcome.Skipped)
+	if w.logger != nil {
+		w.logger.InfoContext(ctx, "proactive event handled",
+			"job_id", job.ID, "attempt", job.Attempt, "event_id", job.Args.Event.ExternalID,
+			"tenant_id", job.Args.Event.TenantID, "owner_actor_id", job.Args.Event.OwnerActorID,
+			"source", job.Args.Event.Source, "kind", job.Args.Event.Kind, "skipped", outcome.Skipped)
+	}
 	return nil
 }
 
@@ -188,7 +194,7 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 		return FastRouteOutcome{}, err
 	}
 	owner := Owner{TenantID: event.TenantID, ActorID: event.OwnerActorID}
-	now := s.now()
+	now := s.clockNow()
 	queries := store.New(s.pool)
 	if err := event.authorize(ctx, queries); revoked(err) {
 		return FastRouteOutcome{Revoked: true}, nil
@@ -196,9 +202,9 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 		return FastRouteOutcome{}, err
 	}
 	var outcome FastRouteOutcome
-	if s.reminders != nil {
+	if reminders := s.reminderService(); reminders != nil {
 		if key, ok := matchableSubscriptionKey(event); ok {
-			triggered, err := s.reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
+			triggered, err := reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
 				TenantID:     owner.TenantID,
 				OwnerActorID: owner.ActorID,
 				Source:       string(key.SourceType),
@@ -236,7 +242,7 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		return Outcome{}, err
 	}
 	owner := Owner{TenantID: event.TenantID, ActorID: event.OwnerActorID}
-	now := s.now()
+	now := s.clockNow()
 	candidate := Candidate{
 		Source: "event", Kind: event.Kind, Content: strings.TrimSpace(event.Summary), DueAt: event.OccursAt,
 		SourceKey: SourceKey("event", eventMatter(event.Source, event.ExternalID, event.State), Day(now)),
@@ -258,9 +264,9 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		}
 	}
 	var triggeredOnceWaits []reminder.OnceWaitTriggerResult
-	if s.reminders != nil {
+	if reminders := s.reminderService(); reminders != nil {
 		if key, ok := matchableSubscriptionKey(event); ok {
-			triggered, waitErr := s.reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
+			triggered, waitErr := reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
 				TenantID:     owner.TenantID,
 				OwnerActorID: owner.ActorID,
 				Source:       string(key.SourceType),
@@ -480,19 +486,23 @@ func eventText(label string, event Event, accountLabel string, receivedAt time.T
 		lines = append(lines, "Priority: urgent")
 	}
 	lines = append(lines, strings.TrimSpace(event.Summary))
-	inner := neutralizeEventFenceTags(strings.Join(lines, "\n"))
+	inner := fence.NeutralizeTags(strings.Join(lines, "\n"))
 	text := label + "\n<event>\n" + inner + "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
 	if event.Herdr != nil && event.Kind == HerdrAgentBlocked {
-		text += "\n" + reminder.Prompt(reminder.HerdrBlocked, map[string]string{
-			"pane_id": event.Herdr.PaneID, "state": strconv.FormatInt(event.Herdr.StateChangeSeq, 10),
-		})
+		if paneID, ok := validHerdrTargetToken(event.Herdr.PaneID); ok {
+			text += "\n" + reminder.Prompt(reminder.HerdrBlocked, map[string]string{
+				"pane_id": paneID, "state": strconv.FormatInt(event.Herdr.StateChangeSeq, 10),
+			})
+		}
 	}
 	if event.HerdrCore != nil && event.Kind == HerdrCoreAgentBlocked {
-		text += "\n" + reminder.Prompt(reminder.HerdrCoreBlocked, map[string]string{
-			"address":   event.HerdrCore.Address,
-			"turn":      strconv.FormatInt(event.HerdrCore.Turn, 10),
-			"status_ms": strconv.FormatInt(event.HerdrCore.StatusMs, 10),
-		})
+		if address, ok := validHerdrTargetToken(event.HerdrCore.Address); ok {
+			text += "\n" + reminder.Prompt(reminder.HerdrCoreBlocked, map[string]string{
+				"address":   address,
+				"turn":      strconv.FormatInt(event.HerdrCore.Turn, 10),
+				"status_ms": strconv.FormatInt(event.HerdrCore.StatusMs, 10),
+			})
+		}
 	}
 	return text
 }

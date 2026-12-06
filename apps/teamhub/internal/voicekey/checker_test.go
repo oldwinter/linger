@@ -210,3 +210,61 @@ func TestHTTPCheckerRejectsBlockedXAIKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPCheckerNilClientBlocksRedirectsAndNeverLeaksKey(t *testing.T) {
+	redirectHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer source.Close()
+
+	// Nil Client must fall back safely without panicking or following redirects.
+	checker := &HTTPChecker{XAIBaseURL: source.URL}
+	err := checker.Check(t.Context(), XAI, "top-secret-xai-key")
+	if !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("Check on redirect = %v, want ErrProviderUnavailable", err)
+	}
+	if redirectHit {
+		t.Fatal("checker followed redirect and could leak API key")
+	}
+	if strings.Contains(err.Error(), "top-secret-xai-key") {
+		t.Fatalf("error leaked API key: %v", err)
+	}
+}
+
+func TestHTTPCheckerRealtimeProbeBoundsInfiniteNonTerminalFrames(t *testing.T) {
+	files := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer files.Close()
+
+	upgrader := websocket.Upgrader{}
+	realtime := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, _ = conn.ReadMessage()
+		_, _, _ = conn.ReadMessage()
+		for range maxSonioxProbeMessages + 10 {
+			if conn.WriteMessage(websocket.TextMessage, []byte(`{"tokens":[]}`)) != nil {
+				return
+			}
+		}
+	}))
+	defer realtime.Close()
+
+	checker := &HTTPChecker{SonioxBaseURL: files.URL, SonioxRealtimeURL: realtimeURL(realtime), Client: files.Client()}
+	err := checker.Check(t.Context(), Soniox, "soniox-secret-key")
+	if !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("Check on noisy stream = %v, want ErrProviderUnavailable", err)
+	}
+	if strings.Contains(err.Error(), "soniox-secret-key") {
+		t.Fatalf("error leaked API key: %v", err)
+	}
+}

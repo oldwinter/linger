@@ -16,9 +16,7 @@ type listedDocument struct {
 	SortTime time.Time
 }
 
-// effectiveDocumentSQL returns no row unless resolve_human_document_access_v2
-// grants the Account read access to the active Document.
-const effectiveDocumentSQL = `
+const effectiveDocumentSelectSQL = `
 SELECT document.id,document.tenant_id,document.title,document.format,
        CASE WHEN document.format='blocknote'
             THEN coalesce(document.native_representation_format,'markdown')
@@ -32,7 +30,11 @@ SELECT document.id,document.tenant_id,document.title,document.format,
        access.content_role,access.access_sources,
        EXISTS(SELECT 1 FROM document_context_bindings WHERE document_id=document.id
               AND tenant_id=document.tenant_id AND binding_kind='wiki_page' AND status='active'),
-       access.actor_id,clock_timestamp()
+       access.actor_id,clock_timestamp()`
+
+// effectiveDocumentSQL returns no row unless resolve_human_document_access_v2
+// grants the Account read access to the active Document.
+const effectiveDocumentSQL = effectiveDocumentSelectSQL + `
 FROM documents document
 CROSS JOIN LATERAL resolve_human_document_access_v2($1,document.id) access
 JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
@@ -41,13 +43,26 @@ LEFT JOIN document_versions version ON version.id=document.current_version_id
                                   AND version.tenant_id=document.tenant_id
 WHERE document.id=$2 AND document.status='active' AND access.can_read`
 
-func get(ctx context.Context, tx pgx.Tx, accountID, documentID string) (Document, error) {
+// effectiveDocumentsSQL hydrates a batch of active readable Documents in input
+// array order via unnest WITH ORDINALITY.
+const effectiveDocumentsSQL = effectiveDocumentSelectSQL + `
+FROM unnest($2::text[]) WITH ORDINALITY AS requested(id,ord)
+JOIN documents document ON document.id=requested.id
+CROSS JOIN LATERAL resolve_human_document_access_v2($1,document.id) access
+JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
+JOIN actors creator ON creator.id=document.creator_actor_id AND creator.tenant_id=document.tenant_id
+LEFT JOIN document_versions version ON version.id=document.current_version_id
+                                  AND version.tenant_id=document.tenant_id
+WHERE document.status='active' AND access.can_read
+ORDER BY requested.ord`
+
+func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, error) {
 	var value Document
 	var versionID, versionSHA *string
 	var versionNumber *int
 	var manage, write, comment, draftAvailable, wikiPage bool
 	var projection documentAccessProjection
-	err := tx.QueryRow(ctx, effectiveDocumentSQL, accountID, documentID).Scan(
+	err := scanner.Scan(
 		&value.ID, &value.TenantID, &value.Title, &value.Format, &value.RepresentationFormat, &value.Status,
 		&value.CreatedAt, &value.UpdatedAt,
 		&value.Owner.ID, &value.Owner.Kind, &value.Owner.DisplayName,
@@ -57,9 +72,6 @@ func get(ctx context.Context, tx pgx.Tx, accountID, documentID string) (Document
 		&projection.role, &projection.sourcesJSON, &wikiPage,
 		&value.currentActorID, &value.readAt,
 	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Document{}, ErrNotFound
-	}
 	if err != nil {
 		return Document{}, err
 	}
@@ -91,12 +103,64 @@ func get(ctx context.Context, tx pgx.Tx, accountID, documentID string) (Document
 		value.DraftCapability = "read"
 		value.CanEditNativeContent = false
 	}
+	return value, nil
+}
+
+func get(ctx context.Context, tx pgx.Tx, accountID, documentID string) (Document, error) {
+	value, err := scanEffectiveDocument(tx.QueryRow(ctx, effectiveDocumentSQL, accountID, documentID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Document{}, ErrNotFound
+	}
+	if err != nil {
+		return Document{}, err
+	}
 	from, err := listSources(ctx, tx, accountID, value.ID)
 	if err != nil {
 		return Document{}, err
 	}
 	value.From = from
 	return value, nil
+}
+
+// getMany hydrates a page of active readable Documents in two batched queries
+// (effective documents + context bindings) while preserving documentIDs order.
+func getMany(ctx context.Context, tx pgx.Tx, accountID string, documentIDs []string) ([]Document, error) {
+	if len(documentIDs) == 0 {
+		return make([]Document, 0), nil
+	}
+	rows, err := tx.Query(ctx, effectiveDocumentsSQL, accountID, documentIDs)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]Document, 0, len(documentIDs))
+	for rows.Next() {
+		value, scanErr := scanEffectiveDocument(rows)
+		if scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		items = append(items, value)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(items) != len(documentIDs) {
+		return nil, ErrNotFound
+	}
+	sourcesByDoc, err := listSourcesMany(ctx, tx, accountID, documentIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		if from := sourcesByDoc[items[i].ID]; from != nil {
+			items[i].From = append([]Source(nil), from...)
+		} else {
+			items[i].From = make([]Source, 0)
+		}
+	}
+	return items, nil
 }
 
 type documentAccessProjection struct {
@@ -183,8 +247,23 @@ func upsertRecentOpen(ctx context.Context, db execer, documentID string) error {
 }
 
 func listSources(ctx context.Context, tx pgx.Tx, accountID, documentID string) ([]Source, error) {
+	byDoc, err := listSourcesMany(ctx, tx, accountID, []string{documentID})
+	if err != nil {
+		return nil, err
+	}
+	if items := byDoc[documentID]; items != nil {
+		return items, nil
+	}
+	return make([]Source, 0), nil
+}
+
+func listSourcesMany(ctx context.Context, tx pgx.Tx, accountID string, documentIDs []string) (map[string][]Source, error) {
+	if len(documentIDs) == 0 {
+		return map[string][]Source{}, nil
+	}
 	rows, err := tx.Query(ctx, `
-		SELECT binding.binding_kind,
+		SELECT binding.document_id,
+		       binding.binding_kind,
 		       COALESCE(binding.room_id,binding.work_item_id,binding.wiki_id),
 		       COALESCE(room.name,item.title,'Personal Wiki'),
 		       COALESCE(wiki_page.page_key,'')
@@ -196,27 +275,28 @@ func listSources(ctx context.Context, tx pgx.Tx, accountID, documentID string) (
 		LEFT JOIN personal_wikis wiki ON wiki.id=binding.wiki_id AND wiki.tenant_id=binding.tenant_id
 		LEFT JOIN document_wiki_pages wiki_page ON wiki_page.wiki_id=binding.wiki_id
 		    AND wiki_page.tenant_id=binding.tenant_id AND wiki_page.document_id=binding.document_id
-		WHERE binding.document_id=$2 AND binding.status='active'
+		WHERE binding.document_id=ANY($2::text[]) AND binding.status='active'
 		  AND (
 		      (binding.binding_kind='room' AND room.deletion_started_at IS NULL)
 		      OR (binding.binding_kind='task' AND item.id IS NOT NULL)
 		      OR (binding.binding_kind IN ('wiki_source','wiki_page') AND wiki.deleted_at IS NULL)
 		  )
-		ORDER BY binding.binding_kind,COALESCE(binding.room_id,binding.work_item_id,binding.wiki_id)
-	`, accountID, documentID)
+		ORDER BY binding.document_id,binding.binding_kind,COALESCE(binding.room_id,binding.work_item_id,binding.wiki_id)
+	`, accountID, documentIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := make([]Source, 0)
+	byDoc := make(map[string][]Source, len(documentIDs))
 	for rows.Next() {
+		var docID string
 		var item Source
-		if err := rows.Scan(&item.BindingKind, &item.ContextID, &item.Label, &item.PageKey); err != nil {
+		if err := rows.Scan(&docID, &item.BindingKind, &item.ContextID, &item.Label, &item.PageKey); err != nil {
 			return nil, err
 		}
-		items = append(items, item)
+		byDoc[docID] = append(byDoc[docID], item)
 	}
-	return items, rows.Err()
+	return byDoc, rows.Err()
 }
 
 func listIDs(ctx context.Context, tx pgx.Tx, input ListInput, cursor *cursorState) ([]listedDocument, error) {
@@ -242,6 +322,9 @@ func listIDs(ctx context.Context, tx pgx.Tx, input ListInput, cursor *cursorStat
 		  AND ($2<>'shared' OR NOT EXISTS (SELECT 1 FROM document_context_bindings wiki_binding
 		      WHERE wiki_binding.document_id=document.id AND wiki_binding.tenant_id=document.tenant_id
 		        AND wiki_binding.binding_kind='wiki_page' AND wiki_binding.status='active'))
+		  AND ($2<>'shareable' OR NOT EXISTS (SELECT 1 FROM document_context_bindings wiki_binding
+		      WHERE wiki_binding.document_id=document.id AND wiki_binding.tenant_id=document.tenant_id
+		        AND wiki_binding.binding_kind='wiki_page'))
 		  AND ($2<>'unfiled' OR (document.owner_actor_id=principal.id AND NOT EXISTS (
 		      SELECT 1 FROM document_placements placement
 		      WHERE placement.document_id=document.id AND placement.scope_kind='personal'

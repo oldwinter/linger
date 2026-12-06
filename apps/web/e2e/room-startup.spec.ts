@@ -234,7 +234,7 @@ test("Room startup keeps chat usable while auxiliary services load", async ({
       await page.getByRole("link", { name, exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`${secondUrl}$`));
       await expect(
-        page.getByRole("region", { name: `Room ${name}`, exact: true }),
+        page.getByRole("main", { name: `Room ${name}`, exact: true }),
       ).toBeVisible();
       await expect(
         page.getByRole("textbox", { name: "Message Room", exact: true }),

@@ -1,21 +1,27 @@
 import { useRoomRenderTiming } from "./room-render-timing";
 /* oxlint-disable react-doctor/no-giant-component -- Navigation owns Room grouping, activity state, and the create-Agent flow so these controls share one sidebar lifecycle. */
 import {
+  Add01Icon,
   AlertCircleIcon,
   ArrowDown01Icon,
+  Cancel01Icon,
+  DragDropVerticalIcon,
   PinIcon,
   Search01Icon,
   SidebarLeftIcon,
   TickDouble02Icon,
 } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import {
   type CSSProperties,
+  type DragEvent,
   lazy,
   type MouseEvent,
   type PointerEvent,
   Suspense,
   type ReactNode,
+  useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -34,6 +40,7 @@ import { surprisePath } from "./surprise-room";
 import { whoIsAwakePath } from "./who-is-awake";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import { myRulesQueryOptions } from "@/features/settings/my-rules-queries";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -64,17 +71,27 @@ import { RoomAvatar } from "./members/room-avatar";
 import { spokenRoomFace } from "./members/room-spoken-face";
 import { QuietRemindersControl } from "./another-me-quiet-control";
 import { useAnotherMeQuiet } from "./another-me-quiet";
+import { roomBackgroundTasksQueryKey } from "./chat/use-room-background-tasks";
 import { PocketNoteLauncher } from "./pocket-notes/pocket-note-launcher";
 import {
   draftStorageEntries,
   roomsWithDrafts,
   subscribeRoomComposerDrafts,
 } from "./room-drafts";
-import { WorkingNowStrip } from "./working-now-strip";
+import { tenantRoomActivityQueryKey } from "./room-queries";
 import {
+  groupRunningTasksByRoom,
+  type TenantRunningTask,
+} from "./use-room-activity";
+import { RoomRunningTasksBadge, WorkingNowStrip } from "./working-now-strip";
+import {
+  buildRoomDisplayNameMap,
+  nextRecentlyCompletedTasks,
+  RECENTLY_COMPLETED_TTL_MS,
   trackRunsYouStarted,
   workingNowRooms,
   type FinishedRun,
+  type RecentlyCompletedTask,
   type RunYouStarted,
 } from "./working-now";
 import { RecordingEntry } from "./voice-control/recording-entry";
@@ -90,6 +107,7 @@ import {
   AgentRowMenu,
   pinnedFirst,
   RoomMentionMenu,
+  type RoomOrganizationMenuActions,
   RoomPinButton,
   useMarkAllRoomsRead,
   useRoomPin,
@@ -117,9 +135,33 @@ import {
   writeRoomFilterMode,
   type RoomFilterMode,
 } from "./room-unread-filter";
+import type { CustomSectionDialogIntent } from "./sidebar-organization/custom-section-dialog";
+import {
+  assignRoomToCustomSection,
+  buildSidebarSections,
+  createCustomSection,
+  deleteCustomSection,
+  findRoomCustomSectionId,
+  hasDuplicateSectionName,
+  renameCustomSection,
+  reorderRoomInSection,
+  setSidebarSortMode,
+  shiftRoomInSection,
+  toggleSidebarSectionCollapsed,
+  type SidebarSection,
+} from "./sidebar-organization/sidebar-organization";
+import type { RoomSidebarSortMode } from "./sidebar-organization/sidebar-organization-storage";
+import { useSyncedRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-sync";
+import { SidebarSectionHeader } from "./sidebar-organization/sidebar-section-header";
+import { SidebarSortMenu } from "./sidebar-organization/sidebar-sort-menu";
+import { useSidebarDragDrop } from "./sidebar-organization/use-sidebar-drag-drop";
 const QuickCreateLocalAgentDialog = lazy(async () => ({
   default: (await import("./quick-create-local-agent-dialog"))
     .QuickCreateLocalAgentDialog,
+}));
+const CustomSectionDialog = lazy(async () => ({
+  default: (await import("./sidebar-organization/custom-section-dialog"))
+    .CustomSectionDialog,
 }));
 
 /**
@@ -143,9 +185,13 @@ function useDraftRoomIds(
   return roomIds;
 }
 
+const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
+const EMPTY_RECENTLY_COMPLETED: readonly RecentlyCompletedTask[] = [];
+
 export function RoomSecondaryNavigation({
   accountId,
   activeRoomId,
+  activityHealthy = true,
   actorId,
   anotherMeRoomId,
   navigationStatus,
@@ -154,14 +200,19 @@ export function RoomSecondaryNavigation({
   onCreateRoom,
   onOpenJump,
   onOpenSearch,
+  pendingConfirmCount = 0,
   rooms,
   failedRoomIds = [],
   runningRoomIds = [],
+  runningTasks = EMPTY_RUNNING_TASKS,
+  runningTasksByRoom,
   tenant,
 }: {
   /** Scopes the away recap's dismissal to this Account in this Tenant. */
   accountId?: string;
   activeRoomId?: string;
+  /** False when the latest room-activity refresh errored or paused. */
+  activityHealthy?: boolean;
   /** The signed-in actor in this tenant, so a run they started can be told apart. */
   actorId?: string;
   anotherMeRoomId?: string;
@@ -175,12 +226,17 @@ export function RoomSecondaryNavigation({
   onCreateRoom: () => void;
   onOpenJump?: () => void;
   onOpenSearch?: () => void;
+  /** Count of pending decisions/approvals needing Human confirmation. */
+  pendingConfirmCount?: number;
   rooms: TeamHubRoomListItem[];
   failedRoomIds?: readonly string[];
   runningRoomIds?: readonly string[];
+  runningTasks?: readonly TenantRunningTask[];
+  runningTasksByRoom?: ReadonlyMap<string, readonly TenantRunningTask[]>;
   tenant: TeamHubTenant;
 }) {
   const { client } = useTeamHubRuntime();
+  const queryClient = useContext(QueryClientContext);
   const t = useT();
   const searchTitle = t(roomListMessages.searchShortcut, {
     shortcut: searchShortcutLabel(),
@@ -212,10 +268,19 @@ export function RoomSecondaryNavigation({
   const mentionSnooze = useRoomMentionSnooze(accountId);
   const mentionMute = useRoomMentionMute(accountId);
   const roomSnooze = useRoomSnooze(accountId);
+  const [organization, updateOrganization] = useSyncedRoomSidebarOrganization({
+    accountId,
+    client,
+    tenantId: tenant.id,
+  });
+  const [sectionDialogIntent, setSectionDialogIntent] =
+    useState<CustomSectionDialogIntent | null>(null);
+  const [manualOrderNoticeVisible, setManualOrderNoticeVisible] =
+    useState(false);
   // Rows judge expiry against this reading, so a snooze that ends passes on
   // the next render without a cleanup step.
   const now = new Date();
-  const runningRooms = new Set(runningRoomIds);
+  const runningRooms = useMemo(() => new Set(runningRoomIds), [runningRoomIds]);
   const [runsYouStarted, setRunsYouStarted] = useState<{
     finished: FinishedRun[];
     started: RunYouStarted[];
@@ -244,9 +309,177 @@ export function RoomSecondaryNavigation({
   ]);
   const failedRooms = new Set(failedRoomIds);
   const draftRoomIds = useDraftRoomIds(accountId, tenant.id);
-  const workingClock = useWorkingClock(runningRoomIds);
+  const effectiveRunningTasksByRoom = useMemo(
+    () => runningTasksByRoom ?? groupRunningTasksByRoom(runningTasks),
+    [runningTasks, runningTasksByRoom],
+  );
+  const roomNamesById = useMemo(() => buildRoomDisplayNameMap(rooms), [rooms]);
+  const [completedState, setCompletedState] = useState<{
+    items: RecentlyCompletedTask[];
+    tenantId: string;
+  }>(() => ({ items: [], tenantId: tenant.id }));
+  const prevRunningTasksRef = useRef<{
+    tasks: readonly TenantRunningTask[];
+    tenantId: string;
+  }>({ tasks: runningTasks, tenantId: tenant.id });
+  const dismissedCompletedRef = useRef<{
+    ids: Set<string>;
+    tenantId: string;
+  }>({ ids: new Set(), tenantId: tenant.id });
+  const [cancelingTaskIds, setCancelingTaskIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [cancelErrorState, setCancelErrorState] = useState<{
+    message: string | null;
+    tenantId: string;
+  }>(() => ({ message: null, tenantId: tenant.id }));
+  const recentlyCompleted =
+    completedState.tenantId === tenant.id
+      ? completedState.items
+      : EMPTY_RECENTLY_COMPLETED;
+  const cancelTaskError =
+    cancelErrorState.tenantId === tenant.id ? cancelErrorState.message : null;
+
+  useEffect(() => {
+    if (dismissedCompletedRef.current.tenantId !== tenant.id) {
+      dismissedCompletedRef.current = { ids: new Set(), tenantId: tenant.id };
+    }
+    if (prevRunningTasksRef.current.tenantId !== tenant.id) {
+      prevRunningTasksRef.current = {
+        tasks: runningTasks,
+        tenantId: tenant.id,
+      };
+      return;
+    }
+    if (!activityHealthy) return;
+    const previousTasks = prevRunningTasksRef.current.tasks;
+    prevRunningTasksRef.current = { tasks: runningTasks, tenantId: tenant.id };
+    const nowMs = Date.now();
+    const dismissedIds = dismissedCompletedRef.current.ids;
+    setCompletedState((current) => {
+      const priorItems = current.tenantId === tenant.id ? current.items : [];
+      const nextItems = nextRecentlyCompletedTasks({
+        currentTasks: runningTasks,
+        dismissedIds,
+        now: nowMs,
+        previousCompleted: priorItems,
+        previousTasks,
+      });
+      if (
+        current.tenantId === tenant.id &&
+        sameCompletedTasks(priorItems, nextItems)
+      ) {
+        return current;
+      }
+      return { items: nextItems, tenantId: tenant.id };
+    });
+  }, [activityHealthy, runningTasks, tenant.id]);
+
+  useEffect(() => {
+    if (recentlyCompleted.length === 0) return;
+    const earliestExpiry = recentlyCompleted.reduce(
+      (min, item) =>
+        Math.min(min, item.completedAt + RECENTLY_COMPLETED_TTL_MS),
+      Infinity,
+    );
+    const delay = Math.max(50, earliestExpiry - Date.now());
+    const timer = window.setTimeout(() => {
+      const currentNow = Date.now();
+      setCompletedState((current) => {
+        if (current.tenantId !== tenant.id) return current;
+        const kept = current.items.filter(
+          (item) => currentNow - item.completedAt < RECENTLY_COMPLETED_TTL_MS,
+        );
+        return kept.length === current.items.length
+          ? current
+          : { items: kept, tenantId: tenant.id };
+      });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [recentlyCompleted, tenant.id]);
+
+  function handleDismissCompleted(taskId: string) {
+    if (dismissedCompletedRef.current.tenantId !== tenant.id) {
+      dismissedCompletedRef.current = { ids: new Set(), tenantId: tenant.id };
+    }
+    dismissedCompletedRef.current.ids.add(taskId);
+    setCompletedState((current) =>
+      current.tenantId !== tenant.id
+        ? current
+        : {
+            items: current.items.filter((item) => item.taskId !== taskId),
+            tenantId: tenant.id,
+          },
+    );
+  }
+
+  async function handleCancelBackgroundTask(task: TenantRunningTask) {
+    if (
+      typeof client.api?.POST !== "function" ||
+      cancelingTaskIds.has(task.task_id)
+    ) {
+      return;
+    }
+    setCancelErrorState({ message: null, tenantId: tenant.id });
+    if (dismissedCompletedRef.current.tenantId !== tenant.id) {
+      dismissedCompletedRef.current = { ids: new Set(), tenantId: tenant.id };
+    }
+    dismissedCompletedRef.current.ids.add(task.task_id);
+    setCancelingTaskIds((current) => {
+      const next = new Set(current);
+      next.add(task.task_id);
+      return next;
+    });
+    try {
+      await teamHubData(
+        client.api.POST("/v0/rooms/{roomId}/background-tasks/{taskId}/cancel", {
+          params: {
+            path: { roomId: task.origin_room_id, taskId: task.task_id },
+          },
+        }),
+      );
+      if (queryClient) {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: tenantRoomActivityQueryKey(tenant.id),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: roomBackgroundTasksQueryKey(
+              tenant.id,
+              task.origin_room_id,
+            ),
+          }),
+        ]);
+      }
+    } catch {
+      dismissedCompletedRef.current.ids.delete(task.task_id);
+      setCancelErrorState({
+        message: t(roomListMessages.pulseStopTaskFailed),
+        tenantId: tenant.id,
+      });
+    } finally {
+      setCancelingTaskIds((current) => {
+        const next = new Set(current);
+        next.delete(task.task_id);
+        return next;
+      });
+    }
+  }
+
+  const clockIds = useMemo(
+    () => [...runningRoomIds, ...runningTasks.map((task) => task.task_id)],
+    [runningRoomIds, runningTasks],
+  );
+  const workingClock = useWorkingClock(clockIds);
   const durationFor = (roomId: string) =>
     workingDuration(workingClock.since[roomId], workingClock.now);
+  const waitingApprovalCount = runningTasks.filter(
+    (task) => task.status === "waiting_for_approval",
+  ).length;
+  const effectivePendingConfirmCount = Math.max(
+    pendingConfirmCount,
+    waitingApprovalCount,
+  );
   const catchUpCount = beginCatchUp(rooms).rooms.length;
   const storedCatchUp = accountId
     ? readCatchUpWalk(accountId, tenant.id)
@@ -341,8 +574,23 @@ export function RoomSecondaryNavigation({
     anotherMeRoom && visibleRoomIds.has(anotherMeRoom.id)
       ? anotherMeRoom
       : undefined;
+  const activeActivityRoomIds = useMemo(() => {
+    const ids = new Set(runningRoomIds);
+    for (const roomId of effectiveRunningTasksByRoom.keys()) {
+      ids.add(roomId);
+    }
+    return ids;
+  }, [effectiveRunningTasksByRoom, runningRoomIds]);
   const visibleChats = chats.filter((room) => visibleRoomIds.has(room.id));
-  const listedChats = roomFilterRows(visibleChats, activeRoomId, filterMode);
+  const runningChatCount = visibleChats.filter((room) =>
+    activeActivityRoomIds.has(room.id),
+  ).length;
+  const listedChats = roomFilterRows(
+    visibleChats,
+    activeRoomId,
+    filterMode,
+    activeActivityRoomIds,
+  );
   // A snoozed Room leaves the list until its instant passes; the active Room
   // stays, so opening one never hides it. Hidden rows are still the same Rooms
   // with the same unread counts, listed behind the snoozed line.
@@ -351,10 +599,193 @@ export function RoomSecondaryNavigation({
     roomSnoozedIds(roomSnooze, now),
     activeRoomId,
   );
+  const sections = useMemo(
+    () =>
+      buildSidebarSections({
+        activeActivityRoomIds,
+        filterMode,
+        organization,
+        rooms: shownChats,
+        runningRoomIds: runningRooms,
+        runningTasksByRoom: effectiveRunningTasksByRoom,
+      }),
+    [
+      activeActivityRoomIds,
+      effectiveRunningTasksByRoom,
+      filterMode,
+      organization,
+      runningRooms,
+      shownChats,
+    ],
+  );
+  const orderedShownChats = useMemo(
+    () => sections.flatMap((section) => section.rooms),
+    [sections],
+  );
+  const allVisibleUnpinnedIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const section of sections) {
+      if (section.kind === "pinned") continue;
+      for (const room of section.rooms) {
+        if (!room.pinned_at) ids.push(room.id);
+      }
+    }
+    return ids;
+  }, [sections]);
+  const roomById = useMemo(
+    () => new Map(shownChats.map((room) => [room.id, room])),
+    [shownChats],
+  );
+  const canPinOnServer = typeof client.api?.PUT === "function";
+
+  const handleSortModeChange = useCallback(
+    (mode: RoomSidebarSortMode) => {
+      updateOrganization((current) =>
+        setSidebarSortMode(current, mode, allVisibleUnpinnedIds),
+      );
+      if (mode !== "manual") {
+        setManualOrderNoticeVisible(false);
+      }
+    },
+    [allVisibleUnpinnedIds, updateOrganization],
+  );
+
+  const handleMoveToSection = useCallback(
+    (room: TeamHubRoomListItem, targetSectionId: string | null) => {
+      if (targetSectionId !== null && room.pinned_at && canPinOnServer) {
+        roomPin.mutate({ pinned: false, roomId: room.id });
+      }
+      updateOrganization((current) =>
+        assignRoomToCustomSection(current, room.id, targetSectionId),
+      );
+    },
+    [canPinOnServer, roomPin, updateOrganization],
+  );
+
+  const handleCreateSection = useCallback(
+    (name: string, initialRoomId?: string) => {
+      if (initialRoomId) {
+        const initialRoom = roomById.get(initialRoomId);
+        if (initialRoom?.pinned_at && canPinOnServer) {
+          roomPin.mutate({ pinned: false, roomId: initialRoomId });
+        }
+      }
+      updateOrganization(
+        (current) =>
+          createCustomSection(current, name, { initialRoomId })?.organization ??
+          current,
+      );
+    },
+    [canPinOnServer, roomById, roomPin, updateOrganization],
+  );
+
+  const handleDropOnRow = useCallback(
+    ({
+      position,
+      section,
+      sourceRoomId,
+      targetRoomId,
+    }: {
+      position: "before" | "after";
+      section: SidebarSection;
+      sourceRoomId: string;
+      targetRoomId: string;
+    }) => {
+      const sourceRoom = roomById.get(sourceRoomId);
+      if (!sourceRoom) return;
+      if (section.kind === "pinned") {
+        if (!sourceRoom.pinned_at && canPinOnServer) {
+          roomPin.mutate({ pinned: true, roomId: sourceRoomId });
+        }
+      } else if (sourceRoom.pinned_at && canPinOnServer) {
+        roomPin.mutate({ pinned: false, roomId: sourceRoomId });
+      }
+      let switched = false;
+      updateOrganization((current) => {
+        const result = reorderRoomInSection(current, {
+          allVisibleUnpinnedIds,
+          customSectionId: section.customSectionId,
+          position,
+          sectionKind: section.kind,
+          sectionRoomIds: section.rooms.map((item) => item.id),
+          sourceRoomId,
+          targetRoomId,
+        });
+        switched = result.switchedToManual;
+        return result.organization;
+      });
+      if (switched) {
+        setManualOrderNoticeVisible(true);
+      }
+    },
+    [
+      allVisibleUnpinnedIds,
+      canPinOnServer,
+      roomById,
+      roomPin,
+      updateOrganization,
+    ],
+  );
+
+  const handleDropOnSection = useCallback(
+    ({
+      section,
+      sourceRoomId,
+    }: {
+      section: SidebarSection;
+      sourceRoomId: string;
+    }) => {
+      const sourceRoom = roomById.get(sourceRoomId);
+      if (!sourceRoom) return;
+      if (section.kind === "custom" && section.customSectionId) {
+        if (sourceRoom.pinned_at && canPinOnServer) {
+          roomPin.mutate({ pinned: false, roomId: sourceRoomId });
+        }
+        updateOrganization((current) =>
+          assignRoomToCustomSection(
+            current,
+            sourceRoomId,
+            section.customSectionId!,
+          ),
+        );
+        return;
+      }
+      if (section.kind === "pinned") {
+        if (!sourceRoom.pinned_at && canPinOnServer) {
+          roomPin.mutate({ pinned: true, roomId: sourceRoomId });
+        }
+        return;
+      }
+      if (
+        section.kind === "groups" ||
+        section.kind === "agents" ||
+        section.kind === "all"
+      ) {
+        if (sourceRoom.pinned_at && canPinOnServer) {
+          roomPin.mutate({ pinned: false, roomId: sourceRoomId });
+        }
+        updateOrganization((current) =>
+          assignRoomToCustomSection(current, sourceRoomId, null),
+        );
+      }
+    },
+    [canPinOnServer, roomById, roomPin, updateOrganization],
+  );
+
+  const dragDrop = useSidebarDragDrop({
+    onDropOnRow: handleDropOnRow,
+    onDropOnSection: handleDropOnSection,
+  });
+
   const listRef = useRef<HTMLDivElement>(null);
-  const reorderKey = shownChats
-    .map((room) => `${room.id}:${room.pinned_at ? 1 : 0}`)
-    .join("|");
+  const reorderKeyParts: string[] = [];
+  for (const section of sections) {
+    if (section.collapsed) continue;
+    for (const room of section.rooms) {
+      reorderKeyParts.push(`${room.id}:${room.pinned_at ? 1 : 0}`);
+    }
+  }
+  const reorderKey = reorderKeyParts.join("|");
   useNavReorderFlip(listRef, reorderKey);
   const navigate = useNavigate();
   function completeNavigation(
@@ -427,7 +858,7 @@ export function RoomSecondaryNavigation({
               anotherMeRoomId={anotherMeRoomId}
               tenantId={tenant.id}
             />
-            <RoomListCopyMenu rooms={shownChats} tenantId={tenant.id} />
+            <RoomListCopyMenu rooms={orderedShownChats} tenantId={tenant.id} />
           </div>
           <button
             data-voice-close
@@ -457,7 +888,7 @@ export function RoomSecondaryNavigation({
             anotherMeRoomId={anotherMeRoomId}
             tenantId={tenant.id}
           />
-          <RoomListCopyMenu rooms={shownChats} tenantId={tenant.id} />
+          <RoomListCopyMenu rooms={orderedShownChats} tenantId={tenant.id} />
           <button
             aria-keyshortcuts="Control+k Meta+k"
             aria-label={t(roomListMessages.search)}
@@ -482,6 +913,29 @@ export function RoomSecondaryNavigation({
             }
             onClose={() => setLocalAgentDialogMode(null)}
             tenantId={tenant.id}
+          />
+        </Suspense>
+      ) : null}
+
+      {sectionDialogIntent ? (
+        <Suspense fallback={null}>
+          <CustomSectionDialog
+            hasDuplicateName={(candidate, ignoreId) =>
+              hasDuplicateSectionName(organization, candidate, ignoreId)
+            }
+            intent={sectionDialogIntent}
+            onClose={() => setSectionDialogIntent(null)}
+            onCreate={handleCreateSection}
+            onDelete={(sectionId) =>
+              updateOrganization((current) =>
+                deleteCustomSection(current, sectionId),
+              )
+            }
+            onRename={(sectionId, nextName) =>
+              updateOrganization((current) =>
+                renameCustomSection(current, sectionId, nextName),
+              )
+            }
           />
         </Suspense>
       ) : null}
@@ -578,9 +1032,23 @@ export function RoomSecondaryNavigation({
           </Link>
         ) : null}
         <WorkingNowStrip
+          cancelingTaskIds={cancelingTaskIds}
+          cancelError={cancelTaskError}
+          clockNow={workingClock.now}
+          clockSince={workingClock.since}
           finished={runsYouStarted.finished}
+          onCancelTask={
+            typeof client.api?.POST === "function"
+              ? handleCancelBackgroundTask
+              : undefined
+          }
+          onDismissCompleted={handleDismissCompleted}
           onNavigate={onCloseMobile}
+          pendingConfirmCount={effectivePendingConfirmCount}
+          recentlyCompleted={recentlyCompleted}
+          roomNamesById={roomNamesById}
           rooms={workingNowRooms(rooms, runningRoomIds, activeRoomId)}
+          runningTasks={runningTasks}
           tenantId={tenant.id}
         />
         {/* While the list loads only its skeleton shows; the card and list
@@ -602,6 +1070,7 @@ export function RoomSecondaryNavigation({
               <AnotherMeCard
                 accountId={accountId}
                 active={visibleAnotherMeRoom.id === activeRoomId}
+                clockNow={workingClock.now}
                 duration={durationFor(visibleAnotherMeRoom.id)}
                 failed={failedRooms.has(visibleAnotherMeRoom.id)}
                 shadowLine={shadowLine}
@@ -609,6 +1078,10 @@ export function RoomSecondaryNavigation({
                   completeNavigation(event, visibleAnotherMeRoom.id)
                 }
                 room={visibleAnotherMeRoom}
+                runningTasks={
+                  effectiveRunningTasksByRoom.get(visibleAnotherMeRoom.id) ??
+                  EMPTY_RUNNING_TASKS
+                }
                 tenantId={tenant.id}
                 working={runningRooms.has(visibleAnotherMeRoom.id)}
               />
@@ -616,6 +1089,13 @@ export function RoomSecondaryNavigation({
             <NavSection
               action={
                 <>
+                  <SidebarSortMenu
+                    onChangeSortMode={handleSortModeChange}
+                    onCreateSection={() =>
+                      setSectionDialogIntent({ mode: "create" })
+                    }
+                    sortMode={organization.sortMode}
+                  />
                   <Button
                     aria-label={t(roomListMessages.markAllRoomsAsRead)}
                     className="border-0 text-app-muted"
@@ -658,136 +1138,392 @@ export function RoomSecondaryNavigation({
                   {markAllRead.report.message}
                 </p>
               ) : null}
-              <RoomFilterChoice mode={filterMode} onChange={setFilterMode} />
+              <RoomFilterChoice
+                mode={filterMode}
+                onChange={setFilterMode}
+                runningCount={runningChatCount}
+              />
+              {manualOrderNoticeVisible &&
+              organization.sortMode === "manual" ? (
+                <div
+                  className="flex items-center justify-between gap-2 rounded-lg bg-app-hover/80 px-2.5 py-1.5 text-2xs text-app-muted"
+                  data-testid="manual-order-notice"
+                  role="status"
+                >
+                  <span className="min-w-0 truncate">
+                    {t(roomListMessages.switchedToManualOrder)}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      className="font-medium text-app-ink underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => handleSortModeChange("default")}
+                      type="button"
+                    >
+                      {t(roomListMessages.restoreSmartDefault)}
+                    </button>
+                    <button
+                      aria-label={t(roomListMessages.dismissSortNotice)}
+                      className="flex size-4 items-center justify-center rounded-sm text-app-muted transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      data-voice-close
+                      onClick={() => setManualOrderNoticeVisible(false)}
+                      type="button"
+                    >
+                      <Icon icon={Cancel01Icon} size={11} />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               {filterMode !== "all" && shownChats.length === 0 ? (
                 <FilterEmptyState
                   mode={filterMode}
                   onShowAll={() => setFilterMode("all")}
                 />
               ) : null}
-              {shownChats.map((room) => {
-                if (room.kind === "room") {
-                  const muted = isRoomMentionMuted(mentionMute, room.id);
-                  const snoozed = isRoomMentionSnoozed(
-                    mentionSnooze,
-                    room.id,
-                    now,
-                  );
-                  return (
-                    <NavRow
-                      actions={
-                        <>
-                          <RoomPinButton
-                            name={room.name}
-                            onToggle={() => togglePin(room)}
-                            pinned={Boolean(room.pinned_at)}
-                          />
-                          <RoomMentionMenu
-                            accountId={accountId}
-                            markReadThrough={roomMarkReadCursor(room)}
-                            muted={muted}
-                            name={room.name}
-                            roomId={room.id}
-                            roomSnoozed={isRoomSnoozed(
-                              roomSnooze,
+              {sections.map((section) => {
+                const sectionTitle =
+                  section.kind === "running"
+                    ? t(roomListMessages.sectionRunning)
+                    : section.kind === "pinned"
+                      ? t(roomListMessages.sectionPinned)
+                      : section.kind === "groups"
+                        ? t(roomListMessages.sectionGroupRooms)
+                        : section.kind === "agents"
+                          ? t(roomListMessages.sectionSpecialistAgents)
+                          : (section.name ?? "");
+                const customRecord = section.customSectionId
+                  ? organization.customSections.find(
+                      (item) => item.id === section.customSectionId,
+                    )
+                  : undefined;
+                const sectionRoomIds = section.rooms.map((item) => item.id);
+                const sectionDropActive =
+                  dragDrop.dropTarget?.kind === "section" &&
+                  dragDrop.dropTarget.sectionId === section.id;
+                const showGripAlways =
+                  organization.sortMode === "manual" ||
+                  section.kind === "pinned" ||
+                  section.kind === "custom";
+
+                return (
+                  <div
+                    className={
+                      section.showHeader
+                        ? "space-y-0.5 pt-1 first:pt-0"
+                        : "space-y-1"
+                    }
+                    data-sidebar-section={section.id}
+                    key={section.id}
+                  >
+                    {section.showHeader ? (
+                      <SidebarSectionHeader
+                        dropActive={sectionDropActive}
+                        onDelete={
+                          customRecord
+                            ? () =>
+                                setSectionDialogIntent({
+                                  mode: "delete",
+                                  section: customRecord,
+                                })
+                            : undefined
+                        }
+                        onDragLeave={(event) =>
+                          dragDrop.handleSectionDragLeave(event, section.id)
+                        }
+                        onDragOver={(event) =>
+                          dragDrop.handleSectionDragOver(event, section)
+                        }
+                        onDrop={(event) =>
+                          dragDrop.handleSectionDrop(event, section)
+                        }
+                        onRename={
+                          customRecord
+                            ? () =>
+                                setSectionDialogIntent({
+                                  mode: "rename",
+                                  section: customRecord,
+                                })
+                            : undefined
+                        }
+                        onToggleCollapse={() =>
+                          updateOrganization((current) =>
+                            toggleSidebarSectionCollapsed(current, section.id),
+                          )
+                        }
+                        section={section}
+                        title={sectionTitle}
+                      />
+                    ) : null}
+
+                    {section.collapsed ? null : section.rooms.length === 0 &&
+                      section.kind === "custom" ? (
+                      <div
+                        className={cn(
+                          "rounded-lg border border-dashed px-2.5 py-2 text-2xs text-app-muted transition-colors",
+                          sectionDropActive
+                            ? "border-ring bg-app-hover/80 text-app-ink"
+                            : "border-border/70",
+                        )}
+                        data-testid={`custom-section-empty-${section.customSectionId}`}
+                        onDragLeave={(event) =>
+                          dragDrop.handleSectionDragLeave(event, section.id)
+                        }
+                        onDragOver={(event) =>
+                          dragDrop.handleSectionDragOver(event, section)
+                        }
+                        onDrop={(event) =>
+                          dragDrop.handleSectionDrop(event, section)
+                        }
+                      >
+                        {t(roomListMessages.sectionEmptyDropHint)}
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        {section.rooms.map((room, roomIndex) => {
+                          const roomTasks =
+                            effectiveRunningTasksByRoom.get(room.id) ??
+                            EMPTY_RUNNING_TASKS;
+                          const rowDropIndicator =
+                            dragDrop.dropTarget?.kind === "row" &&
+                            dragDrop.dropTarget.roomId === room.id &&
+                            dragDrop.dropTarget.sectionId === section.id
+                              ? dragDrop.dropTarget.position
+                              : null;
+                          const shiftRow = (direction: "up" | "down") => {
+                            let switched = false;
+                            updateOrganization((current) => {
+                              const result = shiftRoomInSection(current, {
+                                allVisibleUnpinnedIds,
+                                customSectionId: section.customSectionId,
+                                direction,
+                                roomId: room.id,
+                                sectionKind: section.kind,
+                                sectionRoomIds,
+                              });
+                              switched = result.switchedToManual;
+                              return result.organization;
+                            });
+                            if (switched) {
+                              setManualOrderNoticeVisible(true);
+                            }
+                          };
+                          const organizationActions: RoomOrganizationMenuActions =
+                            {
+                              canMoveDown:
+                                section.kind !== "running" &&
+                                roomIndex < section.rooms.length - 1,
+                              canMoveUp:
+                                section.kind !== "running" && roomIndex > 0,
+                              currentCustomSectionId: findRoomCustomSectionId(
+                                organization,
+                                room.id,
+                              ),
+                              customSections: organization.customSections,
+                              onCreateSectionForRoom: () =>
+                                setSectionDialogIntent({
+                                  initialRoomId: room.id,
+                                  mode: "create",
+                                }),
+                              onMoveDown: () => shiftRow("down"),
+                              onMoveToSection: (targetSectionId) =>
+                                handleMoveToSection(room, targetSectionId),
+                              onMoveUp: () => shiftRow("up"),
+                            };
+                          const rowDragProps = {
+                            draggable: true,
+                            dragging: dragDrop.draggingRoomId === room.id,
+                            dropIndicator: rowDropIndicator,
+                            onDragEnd: dragDrop.handleDragEnd,
+                            onDragOver: (event: DragEvent<HTMLDivElement>) =>
+                              dragDrop.handleRowDragOver(
+                                event,
+                                section,
+                                room.id,
+                              ),
+                            onDragStart: (event: DragEvent<HTMLDivElement>) =>
+                              dragDrop.handleRowDragStart(event, room.id),
+                            onDrop: (event: DragEvent<HTMLDivElement>) =>
+                              dragDrop.handleRowDrop(event, section, room.id),
+                            roomId: room.id,
+                            showGripAlways,
+                          };
+
+                          if (room.kind === "room") {
+                            const muted = isRoomMentionMuted(
+                              mentionMute,
+                              room.id,
+                            );
+                            const snoozed = isRoomMentionSnoozed(
+                              mentionSnooze,
                               room.id,
                               now,
-                            )}
-                            snoozed={snoozed}
-                            tenantId={tenant.id}
-                          />
-                        </>
-                      }
-                      active={room.id === activeRoomId}
-                      fade="64px"
-                      key={room.id}
-                    >
-                      <Link
-                        aria-current={
-                          room.id === activeRoomId ? "page" : undefined
-                        }
-                        aria-label={room.name}
-                        className={roomNavClass()}
-                        onClick={(event) => completeNavigation(event, room.id)}
-                        to={`/t/${tenant.id}/rooms/${room.id}/chat`}
-                      >
-                        <RoomAvatar
-                          members={spokenRoomFace(
-                            room.member_preview ?? [],
-                            room.latest_message?.author,
-                          )}
-                        />
-                        <span className="min-w-0 flex-1 px-1">
-                          <RoomRowTitle
-                            draftName={
-                              draftRoomIds.has(room.id) ? room.name : undefined
-                            }
-                            muted={muted}
-                            pinned={Boolean(room.pinned_at)}
-                            snoozed={snoozed}
-                          >
-                            {room.name}
-                          </RoomRowTitle>
-                          {room.latest_message ? (
-                            <span className="mt-0.5 block truncate text-xs leading-4 text-muted-foreground">
-                              {markdownPlainText(
-                                room.latest_message.raw_message,
-                              )}
-                            </span>
-                          ) : null}
-                        </span>
-                        <RoomRowStatus
-                          duration={durationFor(room.id)}
-                          failed={failedRooms.has(room.id)}
-                          room={room}
-                          working={runningRooms.has(room.id)}
-                        />
-                      </Link>
-                    </NavRow>
-                  );
-                }
-                const name = room.direct_peer!.display_name;
-                return (
-                  <NavRow
-                    actions={
-                      <>
-                        <RoomPinButton
-                          name={name}
-                          onToggle={() => togglePin(room)}
-                          pinned={Boolean(room.pinned_at)}
-                        />
-                        <AgentRowMenu
-                          agentId={
-                            room.direct_peer_active === false
-                              ? undefined
-                              : room.direct_peer?.id
+                            );
+                            return (
+                              <NavRow
+                                {...rowDragProps}
+                                actions={
+                                  <>
+                                    <RoomPinButton
+                                      name={room.name}
+                                      onToggle={() => togglePin(room)}
+                                      pinned={Boolean(room.pinned_at)}
+                                    />
+                                    <RoomMentionMenu
+                                      accountId={accountId}
+                                      markReadThrough={roomMarkReadCursor(room)}
+                                      muted={muted}
+                                      name={room.name}
+                                      organization={organizationActions}
+                                      roomId={room.id}
+                                      roomSnoozed={isRoomSnoozed(
+                                        roomSnooze,
+                                        room.id,
+                                        now,
+                                      )}
+                                      snoozed={snoozed}
+                                      tenantId={tenant.id}
+                                    />
+                                  </>
+                                }
+                                active={room.id === activeRoomId}
+                                badge={
+                                  roomTasks.length > 0 ? (
+                                    <RoomRunningTasksBadge
+                                      now={workingClock.now}
+                                      roomName={room.name}
+                                      tasks={roomTasks}
+                                    />
+                                  ) : undefined
+                                }
+                                fade="64px"
+                                key={room.id}
+                              >
+                                <Link
+                                  aria-current={
+                                    room.id === activeRoomId
+                                      ? "page"
+                                      : undefined
+                                  }
+                                  aria-label={room.name}
+                                  className={roomNavClass()}
+                                  draggable={false}
+                                  onClick={(event) =>
+                                    completeNavigation(event, room.id)
+                                  }
+                                  to={`/t/${tenant.id}/rooms/${room.id}/chat`}
+                                >
+                                  <RoomAvatar
+                                    members={spokenRoomFace(
+                                      room.member_preview ?? [],
+                                      room.latest_message?.author,
+                                    )}
+                                  />
+                                  <span className="min-w-0 flex-1 px-1">
+                                    <RoomRowTitle
+                                      draftName={
+                                        draftRoomIds.has(room.id)
+                                          ? room.name
+                                          : undefined
+                                      }
+                                      muted={muted}
+                                      pinned={Boolean(room.pinned_at)}
+                                      snoozed={snoozed}
+                                    >
+                                      {room.name}
+                                    </RoomRowTitle>
+                                    {room.latest_message ? (
+                                      <span className="mt-0.5 block truncate text-xs leading-4 text-muted-foreground">
+                                        {markdownPlainText(
+                                          room.latest_message.raw_message,
+                                        )}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  <RoomRowStatus
+                                    duration={durationFor(room.id)}
+                                    failed={failedRooms.has(room.id)}
+                                    room={room}
+                                    working={runningRooms.has(room.id)}
+                                  />
+                                </Link>
+                              </NavRow>
+                            );
                           }
-                          markReadThrough={roomMarkReadCursor(room)}
-                          name={name}
-                          onTogglePin={() => togglePin(room)}
-                          pinned={Boolean(room.pinned_at)}
-                          roomId={room.id}
-                          tenantId={tenant.id}
-                        />
-                      </>
-                    }
-                    active={room.id === activeRoomId}
-                    fade="64px"
-                    key={room.id}
-                  >
-                    <DirectRoomLink
-                      active={room.id === activeRoomId}
-                      draftName={draftRoomIds.has(room.id) ? name : undefined}
-                      duration={durationFor(room.id)}
-                      onNavigate={(event) => completeNavigation(event, room.id)}
-                      room={room}
-                      failed={failedRooms.has(room.id)}
-                      working={runningRooms.has(room.id)}
-                      tenantId={tenant.id}
-                    />
-                  </NavRow>
+                          const name = room.direct_peer!.display_name;
+                          return (
+                            <NavRow
+                              {...rowDragProps}
+                              actions={
+                                <>
+                                  <RoomPinButton
+                                    name={name}
+                                    onToggle={() => togglePin(room)}
+                                    pinned={Boolean(room.pinned_at)}
+                                  />
+                                  <AgentRowMenu
+                                    agentId={
+                                      room.direct_peer_active === false
+                                        ? undefined
+                                        : room.direct_peer?.id
+                                    }
+                                    markReadThrough={roomMarkReadCursor(room)}
+                                    name={name}
+                                    onTogglePin={() => togglePin(room)}
+                                    organization={organizationActions}
+                                    pinned={Boolean(room.pinned_at)}
+                                    roomId={room.id}
+                                    tenantId={tenant.id}
+                                  />
+                                </>
+                              }
+                              active={room.id === activeRoomId}
+                              badge={
+                                roomTasks.length > 0 ? (
+                                  <RoomRunningTasksBadge
+                                    now={workingClock.now}
+                                    roomName={name}
+                                    tasks={roomTasks}
+                                  />
+                                ) : undefined
+                              }
+                              fade="64px"
+                              key={room.id}
+                            >
+                              <DirectRoomLink
+                                active={room.id === activeRoomId}
+                                draftName={
+                                  draftRoomIds.has(room.id) ? name : undefined
+                                }
+                                duration={durationFor(room.id)}
+                                onNavigate={(event) =>
+                                  completeNavigation(event, room.id)
+                                }
+                                room={room}
+                                failed={failedRooms.has(room.id)}
+                                working={runningRooms.has(room.id)}
+                                tenantId={tenant.id}
+                              />
+                            </NavRow>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
+              {filterMode === "all" &&
+              (shownChats.length > 0 ||
+                organization.customSections.length > 0) ? (
+                <button
+                  className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs text-app-muted transition-colors hover:bg-muted/60 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => setSectionDialogIntent({ mode: "create" })}
+                  type="button"
+                >
+                  <Icon icon={Add01Icon} size={13} />
+                  <span className="truncate">
+                    {t(roomListMessages.newSection)}
+                  </span>
+                </button>
+              ) : null}
               <SnoozedRoomsLine
                 onBringBack={(roomId) =>
                   clearRoomSnooze(accountId, roomId, new Date())
@@ -820,19 +1556,26 @@ const filterChoices = [
     mode: "mentions" as RoomFilterMode,
     title: roomListMessages.showMentionRooms,
   },
+  {
+    label: roomListMessages.filterRunning,
+    mode: "running" as RoomFilterMode,
+    title: roomListMessages.showRunningRooms,
+  },
 ];
 
 /**
- * The three choices read as pressed toggles rather than commands: each announces
+ * The four choices read as pressed toggles rather than commands: each announces
  * its state and its title names what pressing it does, and pressing the chosen
  * filter again returns to every Room.
  */
 function RoomFilterChoice({
   mode,
   onChange,
+  runningCount = 0,
 }: {
   mode: RoomFilterMode;
   onChange: (mode: RoomFilterMode) => void;
+  runningCount?: number;
 }) {
   const t = useT();
   return (
@@ -843,11 +1586,20 @@ function RoomFilterChoice({
     >
       {filterChoices.map((choice) => {
         const active = choice.mode === mode;
+        const showRunningCount = choice.mode === "running" && runningCount > 0;
+        const label = t(choice.label);
         return (
           <button
+            aria-label={
+              showRunningCount
+                ? t(roomListMessages.filterRunningWithCount, {
+                    count: runningCount,
+                  })
+                : undefined
+            }
             aria-pressed={active}
             className={cn(
-              "flex min-h-8 min-w-0 flex-1 items-center justify-center truncate rounded-md px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "flex min-h-8 min-w-0 flex-auto items-center justify-center gap-1 truncate rounded-md px-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               active
                 ? "bg-app-surface text-app-ink shadow-sm"
                 : "text-app-muted hover:text-app-ink",
@@ -859,7 +1611,15 @@ function RoomFilterChoice({
             title={active ? t(roomListMessages.showAllRooms) : t(choice.title)}
             type="button"
           >
-            {t(choice.label)}
+            <span className="truncate">{label}</span>
+            {showRunningCount ? (
+              <span
+                aria-hidden="true"
+                className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-(--app-status-success-surface) px-1 text-2xs leading-none font-medium text-(--app-status-success-text) tabular-nums"
+              >
+                {runningCount > 99 ? "99+" : runningCount}
+              </span>
+            ) : null}
           </button>
         );
       })}
@@ -881,7 +1641,9 @@ function FilterEmptyState({
         {t(
           mode === "unread"
             ? roomListMessages.noUnreadRooms
-            : roomListMessages.noUnreadMentions,
+            : mode === "mentions"
+              ? roomListMessages.noUnreadMentions
+              : roomListMessages.noRunningRooms,
         )}
       </p>
       <button
@@ -1030,25 +1792,105 @@ function roomNavClass() {
 function NavRow({
   actions,
   active,
+  badge,
   children,
+  draggable = false,
+  dragging = false,
+  dropIndicator = null,
   fade = "36px",
+  onDragEnd,
+  onDragOver,
+  onDragStart,
+  onDrop,
+  roomId,
+  showGripAlways = false,
 }: {
   actions?: ReactNode;
   active: boolean;
+  badge?: ReactNode;
   children: ReactNode;
+  draggable?: boolean;
+  dragging?: boolean;
+  dropIndicator?: "before" | "after" | null;
   fade?: string;
+  onDragEnd?: () => void;
+  onDragOver?: (event: DragEvent<HTMLDivElement>) => void;
+  onDragStart?: (event: DragEvent<HTMLDivElement>) => void;
+  onDrop?: (event: DragEvent<HTMLDivElement>) => void;
+  roomId?: string;
+  showGripAlways?: boolean;
 }) {
   return (
     <div
-      className={`group rounded-lg ${
-        active ? "bg-muted" : "transition-colors duration-300 hover:bg-muted/70"
-      }`}
-      style={{ "--row-reveal-fade": fade } as CSSProperties}
+      className={cn(
+        "group relative flex items-center rounded-lg",
+        active
+          ? "bg-muted"
+          : "transition-colors duration-300 hover:bg-muted/70",
+        dragging ? "opacity-45" : "",
+      )}
+      data-room-row={roomId}
+      draggable={draggable}
+      onContextMenu={(event) => {
+        if (window.getSelection()?.toString()) return;
+        const menuTrigger =
+          event.currentTarget.querySelector<HTMLButtonElement>(
+            '.row-reveal-action button[aria-haspopup="menu"]',
+          );
+        if (!menuTrigger) return;
+        event.preventDefault();
+        menuTrigger.click();
+      }}
+      onDragEnd={onDragEnd}
+      onDragOver={onDragOver}
+      onDragStart={onDragStart}
+      onDrop={onDrop}
+      style={{ "--row-reveal-fade": badge ? "80px" : fade } as CSSProperties}
     >
-      {children}
+      <div
+        className={cn(
+          "relative min-w-0 flex-1",
+          draggable && "[&>.workspace-nav-row]:pl-4",
+        )}
+      >
+        {draggable ? (
+          <span
+            aria-hidden="true"
+            className={cn(
+              "pointer-events-none absolute top-1/2 left-0.5 z-10 -translate-y-1/2 text-app-subtle transition-opacity duration-150",
+              showGripAlways
+                ? "opacity-40 group-hover:opacity-80 group-focus-within:opacity-80"
+                : "opacity-0 group-hover:opacity-70 group-focus-within:opacity-70",
+            )}
+            data-drag-grip=""
+          >
+            <Icon icon={DragDropVerticalIcon} size={11} />
+          </span>
+        ) : null}
+        {children}
+      </div>
+      {badge ? (
+        <div className="relative z-10 shrink-0 pr-1.5">{badge}</div>
+      ) : null}
       {actions ? (
-        <div className="row-reveal-action flex items-center gap-0.5">
+        <div
+          className="row-reveal-action flex items-center gap-0.5"
+          style={badge ? { right: "54px" } : undefined}
+        >
           {actions}
+        </div>
+      ) : null}
+      {dropIndicator ? (
+        <div
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute inset-x-2 z-20 flex items-center",
+            dropIndicator === "before" ? "-top-0.5" : "-bottom-0.5",
+          )}
+          data-drop-indicator={dropIndicator}
+        >
+          <span className="size-1.5 shrink-0 rounded-full bg-ring" />
+          <span className="h-0.5 flex-1 rounded-full bg-ring" />
         </div>
       ) : null}
     </div>
@@ -1154,6 +1996,7 @@ function DirectRoomLink({
           : displayName
       }
       className={roomNavClass()}
+      draggable={false}
       onClick={onNavigate}
       onPointerEnter={(event) => {
         if (event.pointerType === "mouse") setHovered(true);
@@ -1227,20 +2070,24 @@ function RoomAttentionBadge({ room }: { room: TeamHubRoomListItem }) {
 function AnotherMeCard({
   accountId,
   active,
+  clockNow,
   duration,
   failed,
   onNavigate,
   room,
+  runningTasks = EMPTY_RUNNING_TASKS,
   shadowLine,
   tenantId,
   working,
 }: {
   accountId?: string;
   active: boolean;
+  clockNow: number;
   duration?: WorkingDuration;
   failed: boolean;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
   room: TeamHubRoomListItem;
+  runningTasks?: readonly TenantRunningTask[];
   shadowLine?: string;
   tenantId: string;
   working: boolean;
@@ -1312,7 +2159,7 @@ function AnotherMeCard({
   }
   return (
     <div
-      className="another-me-card"
+      className="another-me-card flex flex-wrap items-center"
       data-active={active ? "true" : undefined}
       onPointerEnter={(event) => {
         if (event.pointerType === "mouse") setHovered(true);
@@ -1337,7 +2184,7 @@ function AnotherMeCard({
       <Link
         aria-current={active ? "page" : undefined}
         aria-label={t(roomListMessages.directChatLabel, { name })}
-        className="workspace-nav-row another-me-card-link flex text-app-ink"
+        className="workspace-nav-row another-me-card-link flex min-w-0 flex-1 text-app-ink"
         onClick={onNavigate}
         to={`/t/${tenantId}/rooms/${room.id}/chat`}
       >
@@ -1368,9 +2215,19 @@ function AnotherMeCard({
           working={working}
         />
       </Link>
+      {runningTasks.length > 0 ? (
+        <div className="relative z-10 shrink-0 pr-2">
+          <RoomRunningTasksBadge
+            now={clockNow}
+            onSurfaceAccent={active}
+            roomName={name}
+            tasks={runningTasks}
+          />
+        </div>
+      ) : null}
       {shadowLine ? (
         <Link
-          className="another-me-card-shadow-line block truncate px-2.5 pt-1 pb-2 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="another-me-card-shadow-line block w-full truncate px-2.5 pt-1 pb-2 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           to={`/t/${tenantId}/settings/my-rules`}
         >
           {shadowLine}
@@ -1438,6 +2295,18 @@ function RoomRowStatus({
         </span>
       ) : null}
     </span>
+  );
+}
+
+function sameCompletedTasks(
+  current: readonly RecentlyCompletedTask[],
+  next: readonly RecentlyCompletedTask[],
+) {
+  if (current.length !== next.length) return false;
+  return current.every(
+    (item, index) =>
+      item.taskId === next[index]?.taskId &&
+      item.completedAt === next[index]?.completedAt,
   );
 }
 

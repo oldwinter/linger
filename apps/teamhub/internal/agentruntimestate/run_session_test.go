@@ -9,7 +9,11 @@ import (
 
 // This invariant moved from the retired Agent SQLite store to TeamHub authority.
 func TestRuntimeSessionRejectsPersistedCredentials(t *testing.T) {
-	for _, secret := range []string{"mcp_ctx_" + strings.Repeat("A", 43), "cli_ctx_" + strings.Repeat("S", 43)} {
+	for _, secret := range []string{
+		"mcp_ctx_" + strings.Repeat("A", 43),
+		"cli_ctx_" + strings.Repeat("S", 43),
+		"th_" + "run_" + strings.Repeat("P", 24) + "." + strings.Repeat("S", 24),
+	} {
 		for _, session := range []map[string]any{
 			{"threadId": "thread-1", "opaque": secret},
 			{"threadId": "thread-1", "mcpServers": []any{map[string]any{"httpHeaders": map[string]any{"Authorization": "Bearer " + secret}}}},

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -62,9 +63,56 @@ func runFixture(name string, args []string) int {
 		return 0
 	case "claude-catalog":
 		return claudeCatalogFixture(args)
+	case "codex-model-session":
+		return codexModelSessionFixture()
 	}
 	fmt.Fprintf(os.Stderr, "unknown fixture %q\n", name)
 	return 2
+}
+
+func codexModelSessionFixture() int {
+	var child *exec.Cmd
+	if os.Getenv("FIXTURE_HOLD_STDOUT") == "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "os.Executable: %v\n", err)
+			return 1
+		}
+		child = exec.Command(exe)
+		child.Env = append(os.Environ(), fixtureEnvKey+"=block")
+		if pidFile := os.Getenv("FIXTURE_CHILD_PID_FILE"); pidFile != "" {
+			child.Env = append(child.Env, "FIXTURE_PID_FILE="+pidFile)
+		}
+		// Deliberately inherit stdout so the descendant keeps the pipe open
+		// after the leader exits.
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "start stdout holder child: %v\n", err)
+			return 1
+		}
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var message map[string]any
+		if json.Unmarshal(scanner.Bytes(), &message) != nil {
+			continue
+		}
+		method, _ := message["method"].(string)
+		if method == "initialize" {
+			if os.Getenv("FIXTURE_FAIL_INIT") == "1" {
+				fmt.Fprintln(os.Stderr, "simulated init failure")
+				return 1
+			}
+			line, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      message["id"],
+				"result":  map[string]any{},
+			})
+			_, _ = os.Stdout.Write(append(line, '\n'))
+		}
+	}
+	return 0
 }
 
 func claudeCatalogFixture(args []string) int {

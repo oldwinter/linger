@@ -6,14 +6,6 @@ import (
 	"strings"
 )
 
-// protectedPaths are workspace entries whose change alters tooling, history,
-// or the Agent's own configuration; a patch touching them is judged.
-var protectedPaths = map[string]bool{
-	".git": true, ".claude": true, ".codex": true, ".teamhub": true, ".vscode": true, ".husky": true,
-	".mcp.json": true, ".bashrc": true, ".bash_profile": true, ".bash_login": true, ".profile": true,
-	".zshrc": true, ".zshenv": true, ".zprofile": true, ".zlogin": true, ".envrc": true,
-}
-
 // CodexTaskLink is the Context's own shared Task link: its workspace-relative Path
 // and the real Task directory it must point at.
 type CodexTaskLink struct {
@@ -65,11 +57,11 @@ func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLin
 	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return false
 	}
+	if IsProtectedWorkspacePath(relative) {
+		return false
+	}
 	current := workspace
 	for _, part := range strings.Split(relative, string(filepath.Separator)) {
-		if protectedPaths[part] {
-			return false
-		}
 		current = filepath.Join(current, part)
 		info, err := os.Lstat(current)
 		if os.IsNotExist(err) {

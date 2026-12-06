@@ -103,7 +103,7 @@ export function WorkItemSubscriptionsSection({
   if (subscriptionsQuery.isError) {
     return (
       <section aria-label={t(vm.subscriptionsTitle)} className="pt-4">
-        <p className="text-xs text-destructive" role="alert">
+        <p className="text-xs text-(--app-status-danger-text)" role="alert">
           {t(vm.subscriptionsLoadFailed)}
         </p>
       </section>
@@ -125,7 +125,7 @@ export function WorkItemSubscriptionsSection({
         {t(vm.subscriptionsTitle)}
       </h3>
       {dropError ? (
-        <p className="text-xs text-destructive" role="alert">
+        <p className="text-xs text-(--app-status-danger-text)" role="alert">
           {dropError}
         </p>
       ) : null}

@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -53,17 +56,126 @@ type AutomationWindow struct {
 
 // AutomationNode mirrors one element returned by the automation `tree` method.
 type AutomationNode struct {
-	ID     string `json:"id"`
-	Role   string `json:"role"`
-	Key    string `json:"key"`
-	Label  string `json:"label"`
-	Value  string `json:"value"`
-	Bounds struct {
+	ID          string          `json:"id"`
+	Role        string          `json:"role"`
+	Key         json.RawMessage `json:"key,omitempty"`
+	Label       string          `json:"label"`
+	Value       string          `json:"value"`
+	Description string          `json:"description,omitempty"`
+	States      []string        `json:"states,omitempty"`
+	Actions     []string        `json:"actions,omitempty"`
+	Bounds      struct {
 		X float64 `json:"x"`
 		Y float64 `json:"y"`
 		W float64 `json:"width"`
 		H float64 `json:"height"`
 	} `json:"bounds"`
+}
+
+// AutomationNodesToUINodes converts on-screen MyGo automation tree nodes into
+// UINodes so the same strict NodeQuery text/bounds matchers apply across both
+// UIAutomator and in-process MyGo automation channels. Offscreen or zero-sized
+// nodes are excluded so hidden elements cannot produce false positives.
+func AutomationNodesToUINodes(nodes []AutomationNode, pkg string) []UINode {
+	out := make([]UINode, 0, len(nodes))
+	for _, n := range nodes {
+		if slices.Contains(n.States, "offscreen") {
+			continue
+		}
+		if n.Bounds.W <= 0 || n.Bounds.H <= 0 {
+			continue
+		}
+		left := int(math.Floor(n.Bounds.X))
+		top := int(math.Floor(n.Bounds.Y))
+		right := int(math.Ceil(n.Bounds.X + n.Bounds.W))
+		bottom := int(math.Ceil(n.Bounds.Y + n.Bounds.H))
+		if right <= left {
+			right = left + 1
+		}
+		if bottom <= top {
+			bottom = top + 1
+		}
+		text := strings.TrimSpace(n.Label)
+		desc := strings.TrimSpace(n.Description)
+		if text == "" {
+			text = strings.TrimSpace(n.Value)
+		} else if desc == "" && strings.TrimSpace(n.Value) != "" {
+			desc = strings.TrimSpace(n.Value)
+		}
+		clickable := slices.Contains(n.Actions, "press") ||
+			n.Role == "button" || n.Role == "tab" || n.Role == "link"
+		out = append(out, UINode{
+			Text:        text,
+			ContentDesc: desc,
+			Class:       n.Role,
+			Package:     pkg,
+			Clickable:   clickable,
+			Enabled:     !slices.Contains(n.States, "disabled"),
+			Selected:    slices.Contains(n.States, "selected"),
+			Checked:     slices.Contains(n.States, "checked"),
+			Bounds: Bounds{
+				Left:   left,
+				Top:    top,
+				Right:  right,
+				Bottom: bottom,
+			},
+		})
+	}
+	return out
+}
+
+// FindAutomationNode finds the highest-scoring on-screen AutomationNode matching
+// q so callers can invoke AutomationClient.Press(node.ID) without coordinate
+// conversion when UIAutomator returns empty trees.
+func FindAutomationNode(nodes []AutomationNode, pkg string, q NodeQuery) (AutomationNode, bool) {
+	bestScore := -1
+	var best AutomationNode
+	for _, n := range nodes {
+		converted := AutomationNodesToUINodes([]AutomationNode{n}, pkg)
+		if len(converted) == 0 {
+			continue
+		}
+		u := converted[0]
+		if !u.Bounds.IsValid() {
+			continue
+		}
+		if q.RequireClickable && !u.Clickable {
+			continue
+		}
+		if q.RequireEnabled && !u.Enabled {
+			continue
+		}
+		if q.MinTopY > 0 && u.Bounds.Top < q.MinTopY {
+			continue
+		}
+		if q.MaxBottomY > 0 && u.Bounds.Bottom > q.MaxBottomY {
+			continue
+		}
+		if matchesAnyClass(u.Class, q.ExcludeClasses) {
+			continue
+		}
+		if len(q.Classes) > 0 && !matchesAnyClass(u.Class, q.Classes) {
+			continue
+		}
+		if matchesAnyExcludedText(u, q.ExcludeTexts) {
+			continue
+		}
+		score := matchNodeScore(u, q)
+		if score < 0 {
+			continue
+		}
+		if q.PreferClickable && u.Clickable {
+			score += 20
+		}
+		if u.Enabled {
+			score += 5
+		}
+		if score > bestScore {
+			bestScore = score
+			best = n
+		}
+	}
+	return best, bestScore >= 0
 }
 
 // Call invokes a single automation RPC method.

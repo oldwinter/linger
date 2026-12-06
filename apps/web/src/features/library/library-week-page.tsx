@@ -9,7 +9,8 @@ import { documentDetailPath } from "@/features/rooms/files/document-detail-route
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { documentFileName } from "./document-display-name";
 import { libraryDocumentsQueryKey } from "./library-queries";
@@ -24,7 +25,8 @@ import {
 /** Files the library changed this Monday-through-Sunday, not one calendar day. */
 export function LibraryWeekPage() {
   const { client } = useTeamHubRuntime();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const today = dayKey(new Date());
   const days = useMemo(() => new Set(weekDates(today)), [today]);
@@ -56,8 +58,8 @@ export function LibraryWeekPage() {
       items.every((document) =>
         days.has(dayKey(new Date(document.updated_at))),
       );
-    return { ...describeLibraryWeek(files), more };
-  }, [days, documents.data]);
+    return { ...describeLibraryWeek(files, t, locale), more };
+  }, [days, documents.data, locale, t]);
   const span = weekDates(today);
 
   return (
@@ -73,8 +75,8 @@ export function LibraryWeekPage() {
         </Link>
       }
       subtitle={t(m.weekSubtitle, {
-        from: formatMeetingDay(span[0]!),
-        to: formatMeetingDay(span[6]!),
+        from: formatMeetingDay(span[0]!, locale),
+        to: formatMeetingDay(span[6]!, locale),
       })}
       title={t(m.weekTitle)}
     >
@@ -109,7 +111,7 @@ export function LibraryWeekPage() {
                         tenantId,
                       })}
                     >
-                      <span>{file.title}</span>
+                      <span className="min-w-0 truncate">{file.title}</span>
                       <span className="shrink-0 text-muted-foreground">
                         {file.owner}
                       </span>

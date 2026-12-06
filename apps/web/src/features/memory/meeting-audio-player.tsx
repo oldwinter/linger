@@ -533,7 +533,7 @@ export function MeetingAudioPlayer({
       ) : null}
       <button
         aria-label={t(playing ? m.pauseRecording : m.playRecording)}
-        className="flex size-9 shrink-0 items-center justify-center rounded-full bg-app-ink text-app-surface transition-[transform,opacity] duration-150 active:scale-95 disabled:opacity-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:ring-offset-2"
+        className="flex size-9 shrink-0 items-center justify-center rounded-full bg-app-ink text-app-surface transition-[transform,opacity] duration-150 active:scale-95 disabled:opacity-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:ring-offset-2 focus-visible:ring-offset-app-surface"
         disabled={!ready}
         onClick={toggle}
         type="button"
@@ -545,11 +545,19 @@ export function MeetingAudioPlayer({
         )}
       </button>
       <div className="min-w-0 flex-1">
-        <div className="flex items-baseline justify-between gap-3">
-          <span className="truncate text-[14px] font-medium text-app-ink">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+          <span className="min-w-0 truncate text-[14px] font-medium text-app-ink">
             {t(m.recording)}
           </span>
-          <span className="shrink-0 text-[12px] tabular-nums text-app-muted">
+          <span
+            className={`text-[12px] tabular-nums ${
+              failed
+                ? "min-w-0 break-words text-app-danger"
+                : status
+                  ? "min-w-0 break-words text-app-muted"
+                  : "shrink-0 text-app-muted"
+            }`}
+          >
             {failed
               ? t(m.cannotPlay)
               : (status ??

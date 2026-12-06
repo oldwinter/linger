@@ -10,7 +10,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 
 import { Button } from "@/components/ui/button";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -229,7 +229,7 @@ export function TaskSidebar({
   const activeTabIdRef = useRef(activeTabId);
   const sidebarWidth = clampPanelSidebarWidth(preferredWidth);
   const t = useT();
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = usePrefersReducedMotion();
   const exitAnimationEndRef = useRef(onExitAnimationEnd);
   useLayoutEffect(() => {
     exitAnimationEndRef.current = onExitAnimationEnd;

@@ -230,7 +230,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		if a.lookAround == nil {
 			return nil
 		}
-		_, err := a.lookAround.ProcessDueSweeps(ctx)
+		_, err := a.lookAround.EnqueueDueSweeps(ctx)
 		return err
 	})
 	addSweepWorker[quotaWatchdogSweepArgs](workers, func(ctx context.Context) error {

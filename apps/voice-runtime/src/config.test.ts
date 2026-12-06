@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { sanitizeLiveKitProxyEnv } from "@linger/service-kit/node";
 
-import { calculateWorkerLoad, loadConfig } from "./config.js";
+import {
+  calculateWorkerLoad,
+  loadBridgeConfig,
+  loadCompanionConfig,
+  loadConfig,
+} from "./config.js";
 
 const base = {
   TEAMHUB_BASE_URL: "http://127.0.0.1:8080",
@@ -167,5 +172,123 @@ describe("loadConfig", () => {
   it("reports proportional worker load", () => {
     expect(calculateWorkerLoad(8, 16)).toBe(0.5);
     expect(calculateWorkerLoad(16, 16)).toBe(1);
+  });
+
+  it("rejects default LiveKit development credentials on non-loopback endpoints", () => {
+    expect(() =>
+      loadConfig({
+        ...base,
+        LIVEKIT_URL: "wss://livekit.example.test",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    expect(() =>
+      loadConfig({
+        ...base,
+        LIVEKIT_URL: "wss://livekit.example.test",
+        LIVEKIT_API_KEY: "custom-key",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    expect(() =>
+      loadConfig({
+        ...base,
+        WEB_PUBLIC_ORIGIN: "https://team.example.test",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    expect(() =>
+      loadBridgeConfig({
+        VOICE_BRIDGE_TOKEN: "bridge-token-1",
+        LIVEKIT_URL: "wss://livekit.example.test",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    // Loopback origins still allow local development defaults.
+    for (const loopbackUrl of [
+      "ws://127.0.0.1:17880",
+      "ws://localhost:17880",
+      "ws://[::1]:17880",
+    ]) {
+      expect(
+        loadConfig({ ...base, LIVEKIT_URL: loopbackUrl }).livekitApiKey,
+      ).toBe("devkey");
+      expect(
+        loadBridgeConfig({
+          VOICE_BRIDGE_TOKEN: "bridge-token-1",
+          LIVEKIT_URL: loopbackUrl,
+        }).livekitApiKey,
+      ).toBe("devkey");
+    }
+
+    // Explicit non-default credentials succeed on non-loopback endpoints.
+    expect(
+      loadBridgeConfig({
+        VOICE_BRIDGE_TOKEN: "bridge-token-1",
+        LIVEKIT_URL: "wss://livekit.example.test",
+        LIVEKIT_API_KEY: "prod-key",
+        LIVEKIT_API_SECRET: "prod-secret-value-not-default",
+      }),
+    ).toMatchObject({
+      livekitUrl: "wss://livekit.example.test",
+      livekitApiKey: "prod-key",
+      livekitApiSecret: "prod-secret-value-not-default",
+    });
+  });
+
+  it("loads loopback companion config defaults and rejects remote companion URLs", () => {
+    const companionBase = {
+      VOICE_COMPANION_TOKEN: "comp-token-1",
+      VOICE_COMPANION_STORAGE_DIR: "/tmp/voice-companion-test",
+    };
+    expect(loadCompanionConfig(companionBase)).toMatchObject({
+      token: "comp-token-1",
+      storageDir: "/tmp/voice-companion-test",
+      asrEndpointUrl: "http://127.0.0.1:18771/v1/audio/transcriptions",
+      ttsEndpointUrl: "http://127.0.0.1:18772/v1/audio/speech",
+      llmModel: "default",
+    });
+    expect(loadCompanionConfig(companionBase).llmEndpointUrl).toBeUndefined();
+
+    expect(
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_TTS_URL: "http://127.0.0.1:19000/v1/audio/speech",
+        VOICE_LOCAL_LLM_URL: "http://localhost:11434",
+        VOICE_LOCAL_LLM_MODEL: "qwen2.5:7b",
+      }),
+    ).toMatchObject({
+      ttsEndpointUrl: "http://127.0.0.1:19000/v1/audio/speech",
+      llmEndpointUrl: "http://localhost:11434",
+      llmModel: "qwen2.5:7b",
+    });
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_TTS_URL: "https://tts.remote.example/v1/audio/speech",
+      }),
+    ).toThrow(/loopback/iu);
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_LLM_URL: "https://llm.remote.example",
+      }),
+    ).toThrow(/loopback/iu);
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_TTS_URL: "http://127.0.0.1:0/v1/audio/speech",
+      }),
+    ).toThrow("VOICE_LOCAL_TTS_URL is invalid");
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_COMPANION_STORAGE_DIR: "/tmp/bad\0dir",
+      }),
+    ).toThrow("VOICE_COMPANION_STORAGE_DIR is required");
   });
 });

@@ -1,7 +1,7 @@
 import { Search01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -19,9 +19,16 @@ import { useT } from "@/i18n/use-translation";
 import { buildJumpPlaces, filterJumpPlaces } from "./jump-places";
 import { jumpMessages as m } from "./jump.messages";
 
+function hasInAppHistory(locationKey: string): boolean {
+  const index = (window.history.state as { idx?: unknown } | null)?.idx;
+  if (typeof index === "number") return index > 0;
+  return locationKey !== "default";
+}
+
 /** One field that opens a room, a meeting, or a part of the library. */
 export function JumpPage() {
   const { client } = useTeamHubRuntime();
+  const location = useLocation();
   const navigate = useNavigate();
   const t = useT();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
@@ -60,10 +67,21 @@ export function JumpPage() {
     optionRefs.current[active]?.scrollIntoView?.({ block: "nearest" });
   }, [active]);
 
+  function leaveJump() {
+    if (hasInAppHistory(location.key)) {
+      void navigate(-1);
+      return;
+    }
+    void navigate(`/t/${encodeURIComponent(tenantId)}/rooms`, {
+      replace: true,
+    });
+  }
+
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      void navigate(-1);
+      leaveJump();
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
       scrollActiveRef.current = true;
@@ -88,11 +106,7 @@ export function JumpPage() {
             <h1 className="text-xl font-semibold tracking-tight text-foreground">
               {t(m.title)}
             </h1>
-            <Button
-              onClick={() => void navigate(-1)}
-              size="compact"
-              tone="ghost"
-            >
+            <Button onClick={leaveJump} size="compact" tone="ghost">
               {t(commonMessages.back)}
             </Button>
           </div>

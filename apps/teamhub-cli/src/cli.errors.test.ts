@@ -207,6 +207,80 @@ describe("command errors name what to fix", () => {
     expect(result.stderr).not.toContain("room_secret");
   });
 
+  it("renders structured reaction issues for message emoji without leaking remote prose", async () => {
+    const result = await run(
+      ["message", "emoji", "message_card_reply", "ok_hand"],
+      () =>
+        Response.json(
+          {
+            error: {
+              code: "invalid_request",
+              message:
+                "internal card_context_message_id prose room:room_secret",
+              request_id: "request_emoji_unsupported",
+              issues: [
+                {
+                  path: "message_id",
+                  code: "reaction_unsupported",
+                  message:
+                    "This Message does not support Reactions; only regular conversation Messages accept emoji Reactions (cards and card replies do not).",
+                },
+              ],
+            },
+          },
+          { status: 400 },
+        ),
+    );
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(
+      "teamhub: invalid_request: TeamHub rejected the request; see the issues, or check this command's --help and --schema.",
+    );
+    expect(result.stderr).toContain(
+      "Issue: message_id: reaction_unsupported: This Message does not support Reactions; only regular conversation Messages accept emoji Reactions (cards and card replies do not).",
+    );
+    expect(result.stderr).not.toContain("room_secret");
+    expect(result.stderr).not.toContain("card_context_message_id");
+  });
+
+  it("omits 'see the issues' for remote invalid_request without issues in text and JSON output", async () => {
+    const makeResponse = () =>
+      Response.json(
+        {
+          error: {
+            code: "invalid_request",
+            message: "internal remote prose room:room_secret",
+            request_id: "request_no_issues",
+          },
+        },
+        { status: 400 },
+      );
+
+    const text = await run(
+      ["message", "emoji", "message_one", "ok_hand"],
+      makeResponse,
+    );
+    expect(text.code).toBe(2);
+    expect(text.stderr).toContain(
+      "teamhub: invalid_request: TeamHub rejected the request; check this command's --help and --schema.",
+    );
+    expect(text.stderr).not.toContain("see the issues");
+    expect(text.stderr).not.toContain("room_secret");
+
+    const json = await run(
+      ["message", "emoji", "message_one", "ok_hand", "--json"],
+      makeResponse,
+    );
+    expect(json.code).toBe(2);
+    expect(JSON.parse(json.stderr).error).toMatchObject({
+      code: "invalid_request",
+      message:
+        "TeamHub rejected the request; check this command's --help and --schema.",
+      command: "message emoji",
+    });
+    expect(json.stderr).not.toContain("see the issues");
+    expect(json.stderr).not.toContain("room_secret");
+  });
+
   it("checks the input before the configuration", async () => {
     const result = await run(
       ["tracking-items", "add", "--item", '{"kind":"meeting","content":"x"}'],
@@ -441,5 +515,43 @@ describe("command errors name what to fix", () => {
         details: { reason: "UNSAFE_OWNER" },
       },
     });
+  });
+
+  it("exits 3 with actionable guidance when message send hits duplicate_message", async () => {
+    const duplicateResponse = () =>
+      Response.json(
+        {
+          error: {
+            code: "duplicate_message",
+            message: "server prose that should be replaced by CLI template",
+            request_id: "req_dup_1",
+            details: { existing_message_id: "message_prev_1" },
+          },
+        },
+        { status: 409 },
+      );
+    const jsonResult = await run(
+      ["message", "send", "--content", "Got it, starting now.", "--json"],
+      duplicateResponse,
+    );
+    expect(jsonResult.code).toBe(3);
+    expect(jsonResult.stdout).toBe("");
+    const parsed = JSON.parse(jsonResult.stderr);
+    expect(parsed.error.code).toBe("duplicate_message");
+    expect(parsed.error.message).toContain("Do not repeat acknowledgements");
+    expect(parsed.error.message).toContain("teamhub task create");
+    expect(parsed.error.message).not.toContain("server prose");
+    expect(parsed.error.details.http_status).toBe(409);
+    expect(parsed.error.details.request_id).toBe("req_dup_1");
+    expect(parsed.error.details.existing_message_id).toBe("message_prev_1");
+
+    const textResult = await run(
+      ["message", "send", "--content", "Got it, starting now."],
+      duplicateResponse,
+    );
+    expect(textResult.code).toBe(3);
+    expect(textResult.stderr).toContain("teamhub: duplicate_message:");
+    expect(textResult.stderr).toContain("Existing message: message_prev_1");
+    expect(textResult.stderr).not.toContain("Authorization card:");
   });
 });

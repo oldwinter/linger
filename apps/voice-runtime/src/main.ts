@@ -18,10 +18,12 @@ import {
   loadConfig,
   maxSessions,
 } from "./config.js";
+import { HttpLoopbackLlmClient } from "./local-companion/briefing-podcast.js";
 import {
   startCompanionHttpServer,
   VoiceCompanionService,
 } from "./local-companion/companion-service.js";
+import { HttpLoopbackTtsAdapter } from "./local-companion/voice-clone.js";
 
 export interface WorkerMainOptions {
   argv?: string[];
@@ -33,6 +35,12 @@ export interface WorkerMainOptions {
     options: Parameters<typeof startBridgeServer>[0],
   ) => Promise<
     Pick<Awaited<ReturnType<typeof startBridgeServer>>, "port" | "close">
+  >;
+  startCompanion?: (
+    service: VoiceCompanionService,
+    options: { readonly port?: number },
+  ) => Promise<
+    Pick<Awaited<ReturnType<typeof startCompanionHttpServer>>, "port" | "close">
   >;
 }
 
@@ -91,8 +99,16 @@ export async function runWorkerMain(options: WorkerMainOptions = {}) {
     });
     logger.log("info", "voice_bridge.listening", { port: server.port });
     if (registerProcessHandlers) {
+      let stopping = false;
       const stop = () => {
-        void server.close().finally(() => process.exit(0));
+        if (stopping) return;
+        stopping = true;
+        const forceExit = setTimeout(() => process.exit(1), 5_000);
+        forceExit.unref?.();
+        void server.close().finally(() => {
+          clearTimeout(forceExit);
+          process.exit(0);
+        });
       };
       process.once("SIGTERM", stop);
       process.once("SIGINT", stop);
@@ -104,19 +120,41 @@ export async function runWorkerMain(options: WorkerMainOptions = {}) {
     const companionConfig = loadCompanionConfig(env);
     const logger =
       options.logger ?? createJsonLogger({ service: "voice-companion" });
+    const ttsAdapter = new HttpLoopbackTtsAdapter({
+      endpointUrl: companionConfig.ttsEndpointUrl,
+      logger: logger.child({ module: "local-tts" }),
+    });
+    const llmClient = companionConfig.llmEndpointUrl
+      ? new HttpLoopbackLlmClient({
+          endpointUrl: companionConfig.llmEndpointUrl,
+          model: companionConfig.llmModel,
+          logger: logger.child({ module: "local-llm" }),
+        })
+      : undefined;
     const service = new VoiceCompanionService({
       storageDir: companionConfig.storageDir,
       asrEndpointUrl: companionConfig.asrEndpointUrl,
+      ttsAdapter,
+      ...(llmClient ? { llmClient } : {}),
       authToken: companionConfig.token,
       logger,
     });
-    const server = await startCompanionHttpServer(service, {
+    const startCompanion = options.startCompanion ?? startCompanionHttpServer;
+    const server = await startCompanion(service, {
       port: companionConfig.healthPort,
     });
     logger.log("info", "voice_companion.listening", { port: server.port });
     if (registerProcessHandlers) {
+      let stopping = false;
       const stop = () => {
-        void server.close().finally(() => process.exit(0));
+        if (stopping) return;
+        stopping = true;
+        const forceExit = setTimeout(() => process.exit(1), 5_000);
+        forceExit.unref?.();
+        void server.close().finally(() => {
+          clearTimeout(forceExit);
+          process.exit(0);
+        });
       };
       process.once("SIGTERM", stop);
       process.once("SIGINT", stop);

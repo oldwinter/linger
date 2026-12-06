@@ -1,4 +1,14 @@
-import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -627,4 +637,73 @@ fs.writeFileSync(${JSON.stringify(readyFile)}, "READY", "utf8");
       expect(await readFile(markerFile, "utf8")).toBe("ABORTED_SIGTERM");
     },
   );
+
+  it("validates DB URL protocol, strips dynamic loader/secret env vars, enforces backups confinement, and resists symlinks", async () => {
+    const home = await makeTempDir("linger-db-sec-");
+    await seedLocalInstance(home, { port: 54997 });
+    const { logger } = makeTestLog();
+
+    await expect(
+      resolveDatabaseConnection({
+        home,
+        env: { TEAMHUB_DATABASE_URL: "http://127.0.0.1:5432/db" },
+      }),
+    ).rejects.toThrow(/Unsupported TEAMHUB_DATABASE_URL protocol/);
+    await expect(
+      resolveDatabaseConnection({ home, instanceName: "../escape", env: {} }),
+    ).rejects.toThrow(/Invalid instance name/);
+
+    const seenEnvs: NodeJS.ProcessEnv[] = [];
+    const hooks = createV2DatabaseBackupHooks({
+      getHome: () => home,
+      log: logger,
+      env: {
+        LD_PRELOAD: "/tmp/evil.so",
+        DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+        NODE_OPTIONS: "--require=/tmp/evil.js",
+        LINGER_COMPUTER_TOKEN: "secret-daemon-tok",
+        TEAMHUB_LOCAL_IDENTITY_KEY: "secret-id-key",
+      },
+      exec: async (_file, args, opts) => {
+        seenEnvs.push(opts.env);
+        const idx = args.indexOf("--file");
+        if (idx >= 0 && args[idx + 1] && args[idx + 1] !== "-") {
+          await writeFile(args[idx + 1]!, "PGDMP", "utf8");
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    // Reject restoring paths outside instances/desktop/backups/.
+    await expect(
+      hooks.restoreDatabase("instances/desktop/services.env"),
+    ).rejects.toThrow(/instances\/desktop\/backups/);
+
+    if (process.platform !== "win32") {
+      // Pre-existing symlink at backup output path must be unlinked, never overwritten.
+      const externalFile = path.join(home, "outside-target.txt");
+      await writeFile(externalFile, "original-content", "utf8");
+      const backupsDir = path.join(home, "instances", "desktop", "backups");
+      await mkdir(backupsDir, { recursive: true, mode: 0o700 });
+      const targetDump = path.join(backupsDir, "pre-1.0.0.dump");
+      await symlink(externalFile, targetDump);
+
+      const rel = await hooks.backupDatabase("1.0.0");
+      expect(rel).toBe("instances/desktop/backups/pre-1.0.0.dump");
+      expect(await readFile(externalFile, "utf8")).toBe("original-content");
+      expect((await lstat(targetDump)).isSymbolicLink()).toBe(false);
+      expect(seenEnvs[0]?.LD_PRELOAD).toBeUndefined();
+      expect(seenEnvs[0]?.DYLD_INSERT_LIBRARIES).toBeUndefined();
+      expect(seenEnvs[0]?.NODE_OPTIONS).toBeUndefined();
+      expect(seenEnvs[0]?.LINGER_COMPUTER_TOKEN).toBeUndefined();
+      expect(seenEnvs[0]?.TEAMHUB_LOCAL_IDENTITY_KEY).toBeUndefined();
+
+      // Symlinked backup file must be rejected by restoreDatabase.
+      const linkDump = path.join(backupsDir, "pre-link.dump");
+      await symlink(externalFile, linkDump);
+      await expect(
+        hooks.restoreDatabase("instances/desktop/backups/pre-link.dump"),
+      ).rejects.toThrow(/symlink or not a regular file/i);
+    }
+  });
 });

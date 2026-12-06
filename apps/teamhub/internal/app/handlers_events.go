@@ -1,13 +1,13 @@
 package app
 
 import (
-	"encoding/json"
-	"fmt"
+	"context"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 func (a *App) listRoomEvents(c *gin.Context) {
@@ -23,12 +23,19 @@ func (a *App) listRoomEvents(c *gin.Context) {
 	c.JSON(http.StatusOK, page)
 }
 
-func (a *App) ensureStreamSession(c *gin.Context, flusher http.Flusher, digest []byte) bool {
+func (a *App) activeStreamSession(ctx context.Context, digest []byte) (store.GetActiveSessionRow, error) {
+	if a.streamSessionChecker != nil {
+		return a.streamSessionChecker(ctx, digest)
+	}
+	return a.sessions.Active(ctx, digest)
+}
+
+func (a *App) ensureStreamSession(c *gin.Context, writer *sseWriter, digest []byte) bool {
 	code, err := a.streamSessionInvalidationCode(c.Request.Context(), digest)
 	if err != nil {
-		// A client that hangs up during the lookup surfaces here too; that
-		// is a normal disconnect, not an operational failure worth a line.
-		if c.Request.Context().Err() == nil {
+		// A client that hangs up or shuts down during the lookup surfaces here
+		// too; that is a normal disconnect, not an operational failure worth a line.
+		if c.Request.Context().Err() == nil && (a.streamsDone == nil || a.streamsDone.Err() == nil) {
 			a.logger.Error("stream_session.lookup_failed", "error", err)
 		}
 		return false
@@ -36,32 +43,29 @@ func (a *App) ensureStreamSession(c *gin.Context, flusher http.Flusher, digest [
 	if code == "" {
 		return true
 	}
-	writeSessionInvalidated(c, flusher, code)
+	writeSessionInvalidated(writer, code)
 	return false
 }
 
 // A renewal can outlive the deadline captured when this connection opened.
-func (a *App) resetStreamSessionExpiry(c *gin.Context, flusher http.Flusher, digest []byte, timer *time.Timer) bool {
-	session, err := a.sessions.Active(c.Request.Context(), digest)
+func (a *App) resetStreamSessionExpiry(c *gin.Context, writer *sseWriter, digest []byte, timer *time.Timer) bool {
+	session, err := a.activeStreamSession(c.Request.Context(), digest)
 	if err != nil {
 		// Real lookup failures are logged once by ensureStreamSession's
 		// invalidation lookup; a normal expiry returns ErrNoRows here and
 		// must not surface as an operational error line.
-		a.ensureStreamSession(c, flusher, digest)
+		a.ensureStreamSession(c, writer, digest)
 		return false
 	}
 	timer.Reset(max(time.Millisecond, time.Until(session.ExpiresAt.Time)))
 	return true
 }
 
-func writeSessionInvalidated(c *gin.Context, flusher http.Flusher, code string) {
-	message := "session expired"
-	payload, err := json.Marshal(map[string]string{"code": code, "message": message})
-	if err != nil {
-		return
-	}
-	_, _ = fmt.Fprintf(c.Writer, "event: session.expired\ndata: %s\n\n", payload)
-	flusher.Flush()
+func writeSessionInvalidated(writer *sseWriter, code string) {
+	_ = writer.writeEvent("session.expired", "", map[string]string{
+		"code":    code,
+		"message": "session expired",
+	})
 }
 
 func parseAfter(c *gin.Context) (int64, bool) {

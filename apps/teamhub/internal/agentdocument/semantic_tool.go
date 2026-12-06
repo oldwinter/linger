@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"unicode/utf8"
 
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 )
 
@@ -57,9 +57,10 @@ func (s *SemanticTool) Apply(
 		return SemanticResult{}, ErrSemanticDependency
 	}
 	if input.DocumentID == "" ||
-		(input.DocumentID != "" && !validAuthorityID(input.DocumentID)) ||
+		!validAuthorityID(input.DocumentID) ||
 		!validInvocationID(input.InvocationID) || input.SchemaVersion != "blocknote-semantic-v1" ||
-		len(input.SemanticChange) == 0 || len(input.SemanticChange) > 262144 {
+		len(input.SemanticChange) == 0 || len(input.SemanticChange) > 262144 ||
+		!utf8.Valid(input.SemanticChange) || !json.Valid(input.SemanticChange) {
 		return SemanticResult{}, document.ErrInvalidInput
 	}
 	authorization, err := s.contexts.Authorize(
@@ -68,9 +69,13 @@ func (s *SemanticTool) Apply(
 	if err != nil {
 		return SemanticResult{}, err
 	}
+	if authorization.Principal == nil || authorization.AgentID == "" ||
+		authorization.AgentActorID == "" || authorization.TenantID == "" {
+		return SemanticResult{}, ErrSemanticForbidden
+	}
 
 	documentID := input.DocumentID
-	if authorization.Target.Kind == "document" {
+	if authorization.Target.Kind == "document" || authorization.DocumentID != "" {
 		if authorization.DocumentID == "" {
 			return SemanticResult{}, ErrSemanticForbidden
 		}
@@ -79,7 +84,17 @@ func (s *SemanticTool) Apply(
 		}
 		documentID = authorization.DocumentID
 	}
-	target := agentauth.TargetFromContext(ctx)
+	// Always trust the server-authorized target rather than untrusted request
+	// context headers (which Run Tokens explicitly override).
+	target := authorization.Target
+	if target.Kind == "document" {
+		target.ID = authorization.DocumentID
+	} else if target.Kind == "room" && authorization.RoomID != "" {
+		if target.ID != "" && target.ID != authorization.RoomID {
+			return SemanticResult{}, ErrSemanticForbidden
+		}
+		target.ID = authorization.RoomID
+	}
 	mutation, err := s.documents.ApplySemanticMutation(ctx, document.ApplySemanticMutationInput{
 		Principal: authorization.Principal, TargetKind: target.Kind, TargetID: target.ID,
 		DocumentID:         documentID,

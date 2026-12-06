@@ -37,7 +37,7 @@ func TestWarmupPiPrefix(t *testing.T) {
 		Anchor:      "<!-- LINGER_STATIC_PREFIX_END -->",
 	}
 
-	baseTools := piBaseToolsFor(runtime.GOOS)
+	baseTools := piBaseToolsFor(runtime.GOOS, false)
 	for _, tc := range []struct {
 		name      string
 		mcpConfig json.RawMessage
@@ -334,4 +334,81 @@ func TestWarmupPiOMLXPrefix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWarmupPiPrefixClearsCrossProtocolAmbientEnv(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extPath := filepath.Join(temp, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "meta.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static prefix"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("omlx_warmup_strips_inherited_strata_pin", func(t *testing.T) {
+		recordPath := filepath.Join(temp, "omlx-strip-record.json")
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:         "prefix-warmup-length",
+				piFakeRecordEnv:   recordPath,
+				piStrataPinEnvKey: `{"name":"stale-pin","prefill_only":true}`,
+			},
+		}
+		if err := WarmupPiOMLXPrefix(t.Context(), profile, temp, instructionsPath, "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e", nil, PiOMLXWarmupOptions{ContextWindow: 64 * 1024}); err != nil {
+			t.Fatalf("WarmupPiOMLXPrefix: %v", err)
+		}
+		raw, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			StrataPin  string `json:"strata_pin"`
+			OMLXWarmup string `json:"omlx_warmup"`
+		}
+		if err := json.Unmarshal(raw, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.StrataPin != "" || record.OMLXWarmup != "1" {
+			t.Fatalf("oMLX warmup leaked strata_pin: %+v", record)
+		}
+	})
+
+	t.Run("strata_warmup_strips_inherited_omlx_warmup", func(t *testing.T) {
+		recordPath := filepath.Join(temp, "strata-strip-record.json")
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:          "prefix-warmup",
+				piFakeRecordEnv:    recordPath,
+				piOMLXWarmupEnvKey: "1",
+			},
+		}
+		pin := StrataPinSpec{Name: "linger-meta", PrefillOnly: true, Resident: "ram"}
+		if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", pin, nil); err != nil {
+			t.Fatalf("WarmupPiPrefix: %v", err)
+		}
+		raw, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			StrataPin  string `json:"strata_pin"`
+			OMLXWarmup string `json:"omlx_warmup"`
+		}
+		if err := json.Unmarshal(raw, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.OMLXWarmup != "" || record.StrataPin == "" {
+			t.Fatalf("Strata warmup leaked omlx_warmup: %+v", record)
+		}
+	})
 }

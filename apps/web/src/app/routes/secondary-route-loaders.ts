@@ -28,7 +28,9 @@ export type SecondaryRouteKey =
   | "who-is-awake"
   | "surprise-room"
   | "agent-can-do"
-  | "connected-apps";
+  | "connected-apps"
+  | "briefing"
+  | "studio";
 
 export async function loadSecondaryRoute(
   key: SecondaryRouteKey,
@@ -137,6 +139,17 @@ export async function loadSecondaryRoute(
       return {
         Component: (await import("@/features/apps/connected-apps-page"))
           .ConnectedAppsPage,
+      };
+    case "briefing":
+      return {
+        Component: (
+          await import("@/features/voice-companion/voice-companion-page")
+        ).BriefingRoutePage,
+      };
+    case "studio":
+      return {
+        Component: (await import("@/features/live-studio/live-studio-page"))
+          .LiveStudioPage,
       };
   }
 }

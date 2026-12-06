@@ -23,6 +23,7 @@ export const myRulesMessages = defineMessages("myRules", {
   noClues: "No clues right now.",
   clueLeaningSeen: "{leaning} · seen {count}",
   actionNotify: "Tell now",
+  actionNotifyYou: "tell you now",
   actionTrack: "Follow up later",
   actionSilent: "Stay silent",
   mandateNone: "Only remind",
@@ -49,6 +50,7 @@ export const myRulesMessages = defineMessages("myRules", {
   mandateCreatedAndDelegated: "created and delegated",
   mandateCreated: "created",
   mandateForSource: "{action} for {source}",
+  mandateEntrySeparator: ": ",
   mandateRevoked: " · mandate revoked",
   divergencesLabel: "Where this rule would have decided differently",
   divergenceLine: "{matter}: would {shadow}, Another Me chose to {taken}",
@@ -77,12 +79,19 @@ export const myRulesMessages = defineMessages("myRules", {
     one: "{count} stays in shadow.",
     other: "{count} stay in shadow.",
   },
+  reviewLeftAllInShadow: {
+    one: "You left {count} rule in shadow.",
+    other: "You left {count} rules in shadow.",
+  },
+  reviewNoneStayInShadow: "None stay in shadow.",
   deletedCountSuffix: "{count} deleted.",
 
   // RuleNextPage
   ruleNextTitle: "What this changes next",
   ruleNextSubtitle:
     "A shadow rule only watches. Letting it decide means the next matching thing follows it.",
+  ruleNextChangeLine:
+    "On {matter}, Another Me chose to {taken}. From the next time this rule decides, it will {shadow}.",
   ruleNextLoading: "Loading this rule.",
   ruleNextLoadFailed: "This rule could not be loaded right now.",
   ruleNextNotInBook: "This rule is not in your book.",

@@ -59,6 +59,15 @@ const WARM_UP_TONE_AMPLITUDE = 1_000;
 // A partial that fails this many times in a row means the engine is broken,
 // not busy; the stream fails instead of waiting for the segment's final.
 const MAXIMUM_CONSECUTIVE_PARTIAL_FAILURES = 2;
+// Hard per-request timeout for relay and direct local ASR HTTP calls, just
+// above the Runner Gateway's 60 s transcribe timeout so healthy relays still
+// return structured 504 errors while half-open connections or hung sidecars
+// never stall the serial queue forever.
+const DEFAULT_TRANSCRIBE_TIMEOUT_MS = 65_000;
+// Bound queued closed-segment WAV buffers waiting on serial transcription so
+// slow CPU inference or a stalled backend cannot grow heap memory without bound.
+const DEFAULT_MAX_PENDING_FINALS = 16;
+const DEFAULT_MAX_PENDING_FINAL_BYTES = 16 * 1024 * 1024;
 // Every failure from the local speech path carries this code prefix, so the
 // worker and clients can tell a local model failure from a cloud one.
 export const LOCAL_ASR_FAILURE_PREFIX = "local_asr_";
@@ -134,6 +143,12 @@ export interface LocalASRProviderOptions {
   readonly maxSegmentMs?: number;
   readonly preRollMs?: number;
   readonly progressIntervalMs?: number;
+  /** Per-request hard timeout in milliseconds for each transcription call. */
+  readonly transcribeTimeoutMs?: number;
+  /** Maximum number of closed segments allowed to queue for final decoding. */
+  readonly maxPendingFinals?: number;
+  /** Maximum total WAV bytes allowed to queue for final decoding. */
+  readonly maxPendingFinalBytes?: number;
   /**
    * Transcribe half a second of a quiet tone when the first stream opens, so
    * the model loads before the first words arrive, engineLoading() reports the
@@ -233,17 +248,26 @@ export class LocalASRProvider implements ASRProvider {
   private warmupAttempt = 0;
 
   constructor(private readonly options: LocalASRProviderOptions) {
+    const transcribeTimeoutMs = normalizePositiveInt(
+      options.transcribeTimeoutMs,
+      DEFAULT_TRANSCRIBE_TIMEOUT_MS,
+    );
     if (options.transcribe) {
-      this.transcribeFn = options.transcribe;
+      this.transcribeFn = withTranscribeTimeout(
+        options.transcribe,
+        transcribeTimeoutMs,
+      );
     } else if (options.relay) {
       this.transcribeFn = createRelayTranscribe(
         options.relay,
         options.fetchImpl ?? fetch,
+        transcribeTimeoutMs,
       );
     } else if (options.directUrl) {
       this.transcribeFn = createDirectTranscribe(
         options.directUrl,
         options.fetchImpl ?? fetch,
+        transcribeTimeoutMs,
       );
     } else {
       throw new Error(
@@ -341,6 +365,8 @@ class LocalASRStream implements ASRStream {
   private readonly softCutPauseSamples: number;
   private readonly preRollSamples: number;
   private readonly progressIntervalMs: number;
+  private readonly maxPendingFinals: number;
+  private readonly maxPendingFinalBytes: number;
 
   private vadPendingChunks: Int16Array[] = [];
   private vadPendingLength = 0;
@@ -373,10 +399,13 @@ class LocalASRStream implements ASRStream {
   private partialInFlight?: Promise<void>;
   private partialController?: AbortController;
   private pendingFinals = 0;
+  private pendingFinalBytes = 0;
 
   private maxFinalEndMs = 0;
   private lastProgressMs = -1;
-  private serialOps: Promise<void> = Promise.resolve();
+  private readonly serialQueue: SerialQueueEntry[] = [];
+  private serialRunning = false;
+  private tailProgressSlot?: { committedMs: number };
   private finishing = false;
   private closed = false;
   private failure?: unknown;
@@ -438,6 +467,14 @@ class LocalASRStream implements ASRStream {
       50,
       options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS,
     );
+    this.maxPendingFinals = normalizePositiveInt(
+      options.maxPendingFinals,
+      DEFAULT_MAX_PENDING_FINALS,
+    );
+    this.maxPendingFinalBytes = normalizePositiveInt(
+      options.maxPendingFinalBytes,
+      DEFAULT_MAX_PENDING_FINAL_BYTES,
+    );
     this.onCallerAbort = () => {
       this.controller.abort(callerSignal.reason);
     };
@@ -458,6 +495,7 @@ class LocalASRStream implements ASRStream {
 
     const activities = await this.vad.pushPCM(copy);
     for (const activity of activities) {
+      if (this.closed || this.failure) break;
       const count = activity.throughSample - this.vadConsumedSamples;
       if (count <= 0) continue;
       const windowSamples = this.takeVadPending(count);
@@ -472,6 +510,7 @@ class LocalASRStream implements ASRStream {
         activity,
       );
     }
+    if (this.failure) throw asError(this.failure);
   }
 
   async finalize(): Promise<void> {
@@ -486,6 +525,7 @@ class LocalASRStream implements ASRStream {
         emitUtteranceEnd: false,
       });
     }
+    if (this.failure) throw asError(this.failure);
     // A manual commit ends the turn with finalization_ack, not utterance_end.
     this.turnOpen = false;
     const targetSample = this.processedSamples;
@@ -548,7 +588,14 @@ class LocalASRStream implements ASRStream {
     if (this.closed) return;
     this.closed = true;
     this.abortPartial();
+    this.clearPendingSerialQueue();
     this.pendingFinals = 0;
+    this.pendingFinalBytes = 0;
+    this.vadPendingChunks = [];
+    this.vadPendingLength = 0;
+    this.segmentChunks = [];
+    this.segmentSampleCount = 0;
+    this.clearPreRoll();
     this.callerSignal.removeEventListener("abort", this.onCallerAbort);
     this.controller.abort();
     this.vad.close();
@@ -628,19 +675,7 @@ class LocalASRStream implements ASRStream {
         windowEndSample - this.preRollSamples,
       );
       const committedMs = samplesToMs(this.committedThroughSample);
-      if (this.progressDue(committedMs)) {
-        // Behind any final still decoding, so coverage never moves back.
-        void this.enqueueSerial(async () => {
-          if (!this.progressDue(committedMs)) return;
-          this.lastProgressMs = committedMs;
-          this.queue.push({
-            kind: "progress",
-            startOffsetMs: 0,
-            endOffsetMs: committedMs,
-            committedThroughMs: committedMs,
-          });
-        }).catch(() => undefined);
-      }
+      this.scheduleSilenceProgress(committedMs);
       return;
     }
 
@@ -737,6 +772,35 @@ class LocalASRStream implements ASRStream {
     return this.lastProgressMs < 0
       ? committedMs >= this.progressIntervalMs
       : committedMs - this.lastProgressMs >= this.progressIntervalMs;
+  }
+
+  private scheduleSilenceProgress(committedMs: number): void {
+    if (this.closed || this.failure) return;
+    // Coalesce consecutive silence ticks behind a pending serial operation into
+    // a single tail slot instead of appending ~31 closures/sec to the queue.
+    if (this.tailProgressSlot) {
+      if (committedMs > this.tailProgressSlot.committedMs) {
+        this.tailProgressSlot.committedMs = committedMs;
+      }
+      return;
+    }
+    if (!this.progressDue(committedMs)) return;
+    const slot = { committedMs };
+    this.tailProgressSlot = slot;
+    void this.enqueueSerial(
+      async () => {
+        if (this.tailProgressSlot === slot) this.tailProgressSlot = undefined;
+        if (!this.progressDue(slot.committedMs)) return;
+        this.lastProgressMs = slot.committedMs;
+        this.queue.push({
+          kind: "progress",
+          startOffsetMs: 0,
+          endOffsetMs: slot.committedMs,
+          committedThroughMs: slot.committedMs,
+        });
+      },
+      { preserveTailProgress: true },
+    ).catch(() => undefined);
   }
 
   private endTurn(endSample: number): void {
@@ -949,95 +1013,186 @@ class LocalASRStream implements ASRStream {
       this.clearPreRoll();
     }
 
-    const wav = decode ? encodePcm16Wav(pcm) : undefined;
-    if (wav) this.pendingFinals += 1;
-    void this.enqueueSerial(async () => {
-      let result: LocalASRTranscribeOutput;
-      try {
-        result = wav
-          ? await this.transcribeFn({
-              wav,
-              modelId: this.options.modelId,
-              language: this.options.language,
-              useGpu: this.options.useGpu,
-              keepLoadedSeconds: this.options.keepLoadedSeconds,
-              partial: false,
-              signal: this.controller.signal,
-            })
-          : { text: "" };
-      } finally {
-        if (wav) this.pendingFinals = Math.max(0, this.pendingFinals - 1);
+    if (this.closed || this.failure) return;
+
+    let wav: Buffer | undefined;
+    let releasePendingFinal: (() => void) | undefined;
+    if (decode) {
+      const wavBytes = 44 + pcm.length * 2;
+      if (
+        this.pendingFinals + 1 > this.maxPendingFinals ||
+        this.pendingFinalBytes + wavBytes > this.maxPendingFinalBytes
+      ) {
+        this.failWith(
+          new VoiceFailure(
+            `${LOCAL_ASR_FAILURE_PREFIX}backlog`,
+            "Local ASR pending transcription backlog exceeded",
+            { recoverable: true },
+          ),
+        );
+        return;
       }
-      if (this.closed) return;
-      const text = result.text.trim();
-      const rawStartMs = samplesToMs(segStartSample);
-      const startMs = Math.max(rawStartMs, this.maxFinalEndMs);
-      const targetEndMs =
-        this.options.mode === "chat_dictation"
-          ? Math.max(endMs, partialForThisSegment ?? 0, startMs)
-          : Math.max(endMs, startMs);
+      wav = encodePcm16Wav(pcm);
+      this.pendingFinals += 1;
+      this.pendingFinalBytes += wavBytes;
+      let released = false;
+      releasePendingFinal = () => {
+        if (released) return;
+        released = true;
+        wav = undefined;
+        this.pendingFinals = Math.max(0, this.pendingFinals - 1);
+        this.pendingFinalBytes = Math.max(0, this.pendingFinalBytes - wavBytes);
+      };
+    }
 
-      const mustConfirmPartial =
-        this.options.mode === "chat_dictation" &&
-        partialForThisSegment !== undefined &&
-        partialForThisSegment > this.maxFinalEndMs;
+    void this.enqueueSerial(
+      async () => {
+        let result: LocalASRTranscribeOutput;
+        try {
+          const payload = wav;
+          wav = undefined;
+          result = payload
+            ? await this.transcribeFn({
+                wav: payload,
+                modelId: this.options.modelId,
+                language: this.options.language,
+                useGpu: this.options.useGpu,
+                keepLoadedSeconds: this.options.keepLoadedSeconds,
+                partial: false,
+                signal: this.controller.signal,
+              })
+            : { text: "" };
+        } finally {
+          releasePendingFinal?.();
+        }
+        if (this.closed) return;
+        const text = result.text.trim();
+        const rawStartMs = samplesToMs(segStartSample);
+        const startMs = Math.max(rawStartMs, this.maxFinalEndMs);
+        const targetEndMs =
+          this.options.mode === "chat_dictation"
+            ? Math.max(endMs, partialForThisSegment ?? 0, startMs)
+            : Math.max(endMs, startMs);
 
-      if (text.length > 0 || mustConfirmPartial) {
-        this.queue.push({
-          kind: "final",
-          startOffsetMs: startMs,
-          endOffsetMs: targetEndMs,
-          committedThroughMs: targetEndMs,
-          text,
-        });
-        this.maxFinalEndMs = Math.max(this.maxFinalEndMs, targetEndMs);
-        this.lastProgressMs = Math.max(this.lastProgressMs, targetEndMs);
-      } else if (targetEndMs > this.lastProgressMs) {
-        this.queue.push({
-          kind: "progress",
-          startOffsetMs: 0,
-          endOffsetMs: targetEndMs,
-          committedThroughMs: targetEndMs,
-        });
-        this.lastProgressMs = targetEndMs;
-      }
+        const mustConfirmPartial =
+          this.options.mode === "chat_dictation" &&
+          partialForThisSegment !== undefined &&
+          partialForThisSegment > this.maxFinalEndMs;
 
-      this.committedThroughSample = Math.max(
-        this.committedThroughSample,
-        endSample,
-      );
+        if (text.length > 0 || mustConfirmPartial) {
+          this.queue.push({
+            kind: "final",
+            startOffsetMs: startMs,
+            endOffsetMs: targetEndMs,
+            committedThroughMs: targetEndMs,
+            text,
+          });
+          this.maxFinalEndMs = Math.max(this.maxFinalEndMs, targetEndMs);
+          this.lastProgressMs = Math.max(this.lastProgressMs, targetEndMs);
+        } else if (targetEndMs > this.lastProgressMs) {
+          this.queue.push({
+            kind: "progress",
+            startOffsetMs: 0,
+            endOffsetMs: targetEndMs,
+            committedThroughMs: targetEndMs,
+          });
+          this.lastProgressMs = targetEndMs;
+        }
 
-      if (emitUtteranceEnd && this.options.mode === "chat_dictation") {
-        const utteranceEndMs = Math.max(endMs, this.maxFinalEndMs);
-        this.queue.push({
-          kind: "utterance_end",
-          startOffsetMs: utteranceEndMs,
-          endOffsetMs: utteranceEndMs,
-        });
-      }
-    }).catch(() => undefined);
+        this.committedThroughSample = Math.max(
+          this.committedThroughSample,
+          endSample,
+        );
+
+        if (emitUtteranceEnd && this.options.mode === "chat_dictation") {
+          const utteranceEndMs = Math.max(endMs, this.maxFinalEndMs);
+          this.queue.push({
+            kind: "utterance_end",
+            startOffsetMs: utteranceEndMs,
+            endOffsetMs: utteranceEndMs,
+          });
+        }
+      },
+      { onCancel: releasePendingFinal },
+    ).catch(() => undefined);
   }
 
   private failWith(error: unknown): void {
     if (this.closed || this.failure) return;
     this.failure = error;
+    this.abortPartial();
+    this.clearPendingSerialQueue();
+    this.controller.abort(error);
     this.queue.fail(error);
   }
 
-  private enqueueSerial(operation: () => Promise<void>): Promise<void> {
-    const task = this.serialOps
-      .then(async () => {
-        if (this.closed || this.failure) return;
-        await operation();
-      })
-      .catch((error: unknown) => {
-        if (this.closed) return;
-        this.failure ??= error;
-        this.queue.fail(this.failure);
-        throw this.failure;
+  private clearPendingSerialQueue(): void {
+    this.tailProgressSlot = undefined;
+    const dropped = this.serialQueue.splice(0);
+    for (const entry of dropped) {
+      entry.onCancel?.();
+      entry.resolve();
+    }
+  }
+
+  private enqueueSerial(
+    operation: () => Promise<void>,
+    options?: {
+      readonly onCancel?: () => void;
+      readonly preserveTailProgress?: boolean;
+    },
+  ): Promise<void> {
+    if (this.closed || this.failure) {
+      options?.onCancel?.();
+      return Promise.resolve();
+    }
+    if (!options?.preserveTailProgress) {
+      // Freeze any preceding coalesced silence progress slot so coverage never
+      // jumps ahead of a subsequent final, turn end, or finalization.
+      this.tailProgressSlot = undefined;
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.serialQueue.push({
+        run: operation,
+        resolve,
+        reject,
+        onCancel: options?.onCancel,
       });
-    this.serialOps = task.catch(() => undefined);
-    return task;
+      if (!this.serialRunning) {
+        this.serialRunning = true;
+        void Promise.resolve().then(() => this.drainSerialQueue());
+      }
+    });
+  }
+
+  private async drainSerialQueue(): Promise<void> {
+    try {
+      while (this.serialQueue.length > 0) {
+        const entry = this.serialQueue.shift()!;
+        if (this.closed || this.failure) {
+          entry.onCancel?.();
+          entry.resolve();
+          continue;
+        }
+        try {
+          await entry.run();
+          entry.resolve();
+        } catch (error: unknown) {
+          if (this.closed) {
+            entry.resolve();
+            continue;
+          }
+          this.failWith(error);
+          entry.reject(asError(this.failure));
+        }
+      }
+    } finally {
+      this.serialRunning = false;
+      if (this.serialQueue.length > 0 && !this.closed && !this.failure) {
+        this.serialRunning = true;
+        void Promise.resolve().then(() => this.drainSerialQueue());
+      }
+    }
   }
 
   private flushVadPendingIntoActiveSegment(): void {
@@ -1111,113 +1266,218 @@ class LocalASRStream implements ASRStream {
   }
 }
 
+interface SerialQueueEntry {
+  readonly run: () => Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+  readonly onCancel?: () => void;
+}
+
+function normalizePositiveInt(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) {
+    return fallback;
+  }
+  return Math.max(1, Math.floor(value));
+}
+
+async function awaitWithTranscribeTimeout<T>(
+  timeoutMs: number,
+  callerSignal: AbortSignal,
+  timeoutMessage: string,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  callerSignal.throwIfAborted();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.any([callerSignal, timeoutSignal]);
+  let onTimeout: (() => void) | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    onTimeout = () => {
+      reject(
+        new VoiceFailure(`${LOCAL_ASR_FAILURE_PREFIX}timeout`, timeoutMessage, {
+          cause: timeoutSignal.reason,
+          recoverable: true,
+        }),
+      );
+    };
+    timeoutSignal.addEventListener("abort", onTimeout, { once: true });
+  });
+  timeoutPromise.catch(() => undefined);
+  try {
+    const task = run(signal);
+    task.catch(() => undefined);
+    return await Promise.race([task, timeoutPromise]);
+  } catch (error) {
+    if (timeoutSignal.aborted && !callerSignal.aborted) {
+      if (error instanceof VoiceFailure) throw error;
+      throw new VoiceFailure(
+        `${LOCAL_ASR_FAILURE_PREFIX}timeout`,
+        timeoutMessage,
+        { cause: error, recoverable: true },
+      );
+    }
+    throw error;
+  } finally {
+    if (onTimeout) {
+      timeoutSignal.removeEventListener("abort", onTimeout);
+    }
+  }
+}
+
+function withTranscribeTimeout(
+  transcribeFn: LocalASRTranscribeFn,
+  transcribeTimeoutMs: number,
+): LocalASRTranscribeFn {
+  return (input) =>
+    awaitWithTranscribeTimeout(
+      transcribeTimeoutMs,
+      input.signal,
+      `Local ASR transcription timed out after ${transcribeTimeoutMs} ms`,
+      (signal) => transcribeFn({ ...input, signal }),
+    );
+}
+
 function createRelayTranscribe(
   relay: LocalASRRelayTarget,
   fetchImpl: typeof fetch,
+  transcribeTimeoutMs: number,
 ): LocalASRTranscribeFn {
   const endpoint = new URL(
     "/internal/v1/voice/local-asr/transcribe",
     relay.url,
   );
-  return async (input) => {
-    const response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${relay.token}`,
-        "content-type": "application/json",
+  return (input) =>
+    awaitWithTranscribeTimeout(
+      transcribeTimeoutMs,
+      input.signal,
+      `Local ASR relay request timed out after ${transcribeTimeoutMs} ms`,
+      async (signal) => {
+        const response = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${relay.token}`,
+            "content-type": "application/json",
+          },
+          redirect: "error",
+          body: JSON.stringify({
+            tenant_id: relay.tenantId,
+            owner_actor_id: relay.ownerActorId,
+            computer_id: relay.computerId,
+            ...(input.modelId ? { model_id: input.modelId } : {}),
+            ...(input.language ? { language: input.language } : {}),
+            ...(input.useGpu === undefined ? {} : { use_gpu: input.useGpu }),
+            ...(input.keepLoadedSeconds === undefined
+              ? {}
+              : { keep_loaded_seconds: input.keepLoadedSeconds }),
+            audio_wav_base64: input.wav.toString("base64"),
+          }),
+          signal,
+        });
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new VoiceFailure(
+            `${LOCAL_ASR_FAILURE_PREFIX}redirect_blocked`,
+            `Local ASR relay redirect blocked (${response.status})`,
+          );
+        }
+        if (!response.ok) {
+          const detail = await readErrorCode(response);
+          signal.throwIfAborted();
+          throw new VoiceFailure(
+            localCode(detail.code, response.status),
+            detail.message ??
+              `Local ASR relay request failed with HTTP ${response.status}`,
+            { recoverable: response.status >= 500 || response.status === 429 },
+          );
+        }
+        const payload = (await response.json()) as {
+          text?: unknown;
+          language?: unknown;
+        };
+        if (typeof payload.text !== "string") {
+          throw new VoiceFailure(
+            "local_asr_invalid_response",
+            "Local ASR relay returned an invalid response",
+          );
+        }
+        return {
+          text: payload.text,
+          ...(typeof payload.language === "string"
+            ? { language: payload.language }
+            : {}),
+        };
       },
-      body: JSON.stringify({
-        tenant_id: relay.tenantId,
-        owner_actor_id: relay.ownerActorId,
-        computer_id: relay.computerId,
-        ...(input.modelId ? { model_id: input.modelId } : {}),
-        ...(input.language ? { language: input.language } : {}),
-        ...(input.useGpu === undefined ? {} : { use_gpu: input.useGpu }),
-        ...(input.keepLoadedSeconds === undefined
-          ? {}
-          : { keep_loaded_seconds: input.keepLoadedSeconds }),
-        audio_wav_base64: input.wav.toString("base64"),
-      }),
-      signal: input.signal,
-    });
-    if (!response.ok) {
-      const detail = await readErrorCode(response);
-      throw new VoiceFailure(
-        localCode(detail.code, response.status),
-        detail.message ??
-          `Local ASR relay request failed with HTTP ${response.status}`,
-        { recoverable: response.status >= 500 || response.status === 429 },
-      );
-    }
-    const payload = (await response.json()) as {
-      text?: unknown;
-      language?: unknown;
-    };
-    if (typeof payload.text !== "string") {
-      throw new VoiceFailure(
-        "local_asr_invalid_response",
-        "Local ASR relay returned an invalid response",
-      );
-    }
-    return {
-      text: payload.text,
-      ...(typeof payload.language === "string"
-        ? { language: payload.language }
-        : {}),
-    };
-  };
+    );
 }
 
 function createDirectTranscribe(
   directUrl: string,
   fetchImpl: typeof fetch,
+  transcribeTimeoutMs: number,
 ): LocalASRTranscribeFn {
   const endpoint = new URL(
     `${directUrl.replace(/\/+$/, "")}/v1/audio/transcriptions`,
   );
-  return async (input) => {
-    const form = new FormData();
-    form.append(
-      "file",
-      new Blob([new Uint8Array(input.wav)], { type: "audio/wav" }),
-      "segment.wav",
+  return (input) =>
+    awaitWithTranscribeTimeout(
+      transcribeTimeoutMs,
+      input.signal,
+      `Local ASR sidecar request timed out after ${transcribeTimeoutMs} ms`,
+      async (signal) => {
+        const form = new FormData();
+        form.append(
+          "file",
+          new Blob([new Uint8Array(input.wav)], { type: "audio/wav" }),
+          "segment.wav",
+        );
+        form.append("model", input.modelId || "default");
+        if (input.language && input.language !== "auto") {
+          form.append("language", input.language);
+        }
+        form.append("response_format", "json");
+        const response = await fetchImpl(endpoint, {
+          method: "POST",
+          redirect: "error",
+          body: form,
+          signal,
+        });
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new VoiceFailure(
+            `${LOCAL_ASR_FAILURE_PREFIX}redirect_blocked`,
+            `Local ASR sidecar redirect blocked (${response.status})`,
+          );
+        }
+        if (!response.ok) {
+          const detail = await readErrorCode(response);
+          signal.throwIfAborted();
+          throw new VoiceFailure(
+            localCode(detail.code, response.status),
+            detail.message ??
+              `Local ASR sidecar request failed with HTTP ${response.status}`,
+            { recoverable: response.status >= 500 || response.status === 429 },
+          );
+        }
+        const payload = (await response.json()) as {
+          text?: unknown;
+          language?: unknown;
+        };
+        if (typeof payload.text !== "string") {
+          throw new VoiceFailure(
+            "local_asr_invalid_response",
+            "Local ASR sidecar returned an invalid response",
+          );
+        }
+        return {
+          text: payload.text,
+          ...(typeof payload.language === "string"
+            ? { language: payload.language }
+            : {}),
+        };
+      },
     );
-    form.append("model", input.modelId || "default");
-    if (input.language && input.language !== "auto") {
-      form.append("language", input.language);
-    }
-    form.append("response_format", "json");
-    const response = await fetchImpl(endpoint, {
-      method: "POST",
-      body: form,
-      signal: input.signal,
-    });
-    if (!response.ok) {
-      const detail = await readErrorCode(response);
-      throw new VoiceFailure(
-        localCode(detail.code, response.status),
-        detail.message ??
-          `Local ASR sidecar request failed with HTTP ${response.status}`,
-        { recoverable: response.status >= 500 || response.status === 429 },
-      );
-    }
-    const payload = (await response.json()) as {
-      text?: unknown;
-      language?: unknown;
-    };
-    if (typeof payload.text !== "string") {
-      throw new VoiceFailure(
-        "local_asr_invalid_response",
-        "Local ASR sidecar returned an invalid response",
-      );
-    }
-    return {
-      text: payload.text,
-      ...(typeof payload.language === "string"
-        ? { language: payload.language }
-        : {}),
-    };
-  };
 }
 
 async function readErrorCode(

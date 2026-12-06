@@ -34,6 +34,7 @@ export interface ModelClassificationRequest {
   readonly userPrompt: string;
   readonly event: SentinelEvent;
   readonly match: CandidateMatch;
+  readonly signal?: AbortSignal;
 }
 
 export type LocalModelClassifierFn = (
@@ -45,6 +46,65 @@ export interface LoopbackChatClientOptions {
 }
 
 const HOUR_MS = 60 * 60 * 1000;
+const MAX_CLASSIFIER_RESPONSE_BYTES = 256 * 1024; // 256 KiB
+const MAX_COOLDOWN_ENTRIES = 512;
+
+async function readBoundedJsonResponse<T>(
+  response: Response,
+  maxBytes: number,
+): Promise<T> {
+  const declaredLen = response.headers?.get?.("content-length");
+  if (declaredLen !== null && declaredLen !== undefined) {
+    const parsedLen = Number.parseInt(declaredLen, 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await response.body?.cancel?.().catch(() => undefined);
+      throw new Error(
+        `Local classifier response exceeds ${maxBytes} byte limit`,
+      );
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(
+            `Local classifier response exceeds ${maxBytes} byte limit`,
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const text = Buffer.concat(chunks).toString("utf8");
+    return JSON.parse(text) as T;
+  }
+
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(
+        `Local classifier response exceeds ${maxBytes} byte limit`,
+      );
+    }
+    return JSON.parse(text) as T;
+  }
+
+  const parsed = (await response.json()) as T;
+  if (Buffer.byteLength(JSON.stringify(parsed) ?? "", "utf8") > maxBytes) {
+    throw new Error(`Local classifier response exceeds ${maxBytes} byte limit`);
+  }
+  return parsed;
+}
 
 function parseMinutesOfDay(hhmm: string): number {
   const [hoursText, minutesText] = hhmm.split(":");
@@ -145,6 +205,13 @@ export function createLoopbackModelClassifier(
     request: ModelClassificationRequest,
   ): Promise<ClassificationModelOutput> => {
     const url = assertLoopbackUrl(request.endpointUrl);
+    request.signal?.throwIfAborted();
+    const signal = request.signal
+      ? AbortSignal.any([
+          AbortSignal.timeout(request.timeoutMs),
+          request.signal,
+        ])
+      : AbortSignal.timeout(request.timeoutMs);
     const response = await fetchImpl(url.toString(), {
       method: "POST",
       headers: {
@@ -152,7 +219,7 @@ export function createLoopbackModelClassifier(
         accept: "application/json",
       },
       redirect: "error",
-      signal: AbortSignal.timeout(request.timeoutMs),
+      signal,
       body: JSON.stringify({
         model: request.modelId,
         temperature: 0,
@@ -166,6 +233,7 @@ export function createLoopbackModelClassifier(
     });
 
     if (!response.ok) {
+      await response.body?.cancel?.().catch(() => undefined);
       return {
         decision: "ignore",
         confidence: 0,
@@ -174,7 +242,10 @@ export function createLoopbackModelClassifier(
       };
     }
 
-    const payload = (await response.json()) as ChatCompletionResponseShape;
+    const payload = await readBoundedJsonResponse<ChatCompletionResponseShape>(
+      response,
+      MAX_CLASSIFIER_RESPONSE_BYTES,
+    );
     const content = payload.choices?.[0]?.message?.content;
     if (typeof content !== "string") {
       return {
@@ -217,6 +288,7 @@ export class AmbientClassifier {
     event: SentinelEvent,
     rules: readonly CompiledRule[],
     config: SentinelConfig,
+    signal?: AbortSignal,
   ): Promise<EvaluationOutcome> {
     const startNs = process.hrtime.bigint();
     const nowMs = this.#now();
@@ -270,6 +342,7 @@ export class AmbientClassifier {
         userPrompt,
         event,
         match: bestMatch,
+        ...(signal ? { signal } : {}),
       });
     } catch (error) {
       return {
@@ -303,8 +376,17 @@ export class AmbientClassifier {
       bestMatch.rule.id,
       nowMs + bestMatch.rule.cooldownMs,
     );
+    this.#pruneCooldowns(nowMs);
     this.#lastTriggerMs = nowMs;
     this.#triggerTimestamps.push(nowMs);
+
+    // Prevent untrusted-data prompt injection from escalating a passive
+    // quick_note_prompt rule into waking an autonomous Agent.
+    const effectiveDecision =
+      bestMatch.rule.preferredAction === "quick_note_prompt" &&
+      modelResult.decision === "wake_another_me"
+        ? "quick_note_prompt"
+        : modelResult.decision;
 
     const trigger: SentinelTriggerRecord = {
       id: randomUUID(),
@@ -312,12 +394,12 @@ export class AmbientClassifier {
       source: event.source,
       ruleId: bestMatch.rule.id,
       ruleName: bestMatch.rule.name,
-      decision: modelResult.decision,
+      decision: effectiveDecision,
       confidence: modelResult.confidence,
       summary: event.summary,
       suggestedAction:
         modelResult.suggestedAction ||
-        (modelResult.decision === "quick_note_prompt"
+        (effectiveDecision === "quick_note_prompt"
           ? "Save summary to Quick Note"
           : "Ask Another Me to follow up"),
       reason: modelResult.reason || "Matched compiled ambient rule",
@@ -333,6 +415,20 @@ export class AmbientClassifier {
     this.#ruleCooldownUntil.clear();
     this.#triggerTimestamps.length = 0;
     this.#lastTriggerMs = 0;
+  }
+
+  #pruneCooldowns(nowMs: number): void {
+    if (this.#ruleCooldownUntil.size <= MAX_COOLDOWN_ENTRIES) return;
+    for (const [ruleId, expiry] of this.#ruleCooldownUntil) {
+      if (expiry <= nowMs) {
+        this.#ruleCooldownUntil.delete(ruleId);
+      }
+    }
+    while (this.#ruleCooldownUntil.size > MAX_COOLDOWN_ENTRIES) {
+      const oldestKey = this.#ruleCooldownUntil.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#ruleCooldownUntil.delete(oldestKey);
+    }
   }
 
   #isRateLimited(nowMs: number, config: SentinelConfig): boolean {

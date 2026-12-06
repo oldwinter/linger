@@ -78,11 +78,28 @@ runs:
       with:
         path: ${{ runner.tool_cache }}/go/${{ steps.versions.outputs.go }}
         key: toolcache-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.go }}
+    # Reuse CI's installed node_modules tree (saved by repository-gate on main)
+    # instead of maintaining a separate 534 MB pnpm store cache for releases.
+    # Paths and key must stay identical to .github/actions/setup/action.yml.
+    - id: node-modules
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          node_modules
+          apps/*/node_modules
+          packages/*/node_modules
+          contracts/generated/typescript/node_modules
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.node }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'patches/**', 'package.json', 'apps/*/package.json', 'packages/*/package.json', 'contracts/generated/typescript/package.json') }}
+    - uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.versions.outputs.pnpm-verified }}
+        key: pnpm-verified-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'package.json') }}
     - uses: pnpm/action-setup@v6
     - uses: actions/setup-node@v7
       with:
         node-version-file: .node-version
-        cache: pnpm
+        # The pnpm store is needed only when the node_modules entry missed.
+        cache: ${{ steps.node-modules.outputs.cache-hit != 'true' && 'pnpm' || '' }}
     # Reuse main's shared GOMODCACHE (populated by CI's check action) and roll
     # the per-target Go build cache forward per commit SHA (pruning stale
     # entries before save so the cache never freezes on an unchanged go.sum).
@@ -110,10 +127,6 @@ runs:
         if [ -d ~/.cache/go-build ]; then
           find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
         fi
-    - uses: actions/cache/restore@v6
-      with:
-        path: ${{ steps.versions.outputs.pnpm-verified }}
-        key: pnpm-verified-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'package.json') }}
     - shell: bash
       run: |
         echo "pnpm_config_enable_global_virtual_store=false" >>"$GITHUB_ENV"

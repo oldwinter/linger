@@ -38,6 +38,8 @@ export type ModelArenaForgeTab =
   | "lora_forge";
 
 export interface ModelArenaForgePageProps {
+  /** Optional TeamHub base URL override when using the default API client. */
+  readonly baseUrl?: string;
   /** Optional API client override for tests or embedded hosts. */
   readonly client?: ModelArenaForgeClient;
   /** Local model IDs available on the active Computer. */
@@ -89,6 +91,7 @@ export function ModelArenaForgePage(props: ModelArenaForgePageProps = {}) {
 
 function ModelArenaForgePageContent({
   availableModels: availableModelsProp,
+  baseUrl,
   client,
   inRouter,
   initialTab = "cyber_debate",
@@ -99,8 +102,8 @@ function ModelArenaForgePageContent({
   const runtime = useOptionalTeamHubRuntime();
   const [activeTab, setActiveTab] = useState<ModelArenaForgeTab>(initialTab);
   const resolvedClient = useMemo(
-    () => client ?? createModelArenaForgeClient(),
-    [client],
+    () => client ?? createModelArenaForgeClient({ baseUrl }),
+    [baseUrl, client],
   );
 
   const activeComputer = useActiveComputer({
@@ -213,15 +216,17 @@ function ModelArenaForgePageContent({
     !activeComputer.computerId;
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6">
+    <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-col space-y-5 pb-6">
       <header className="space-y-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h1 className="flex items-center gap-2 text-lg font-semibold text-app-ink">
-              <Icon icon={AiBrain01Icon} size={20} />
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <h1 className="flex items-center gap-2 text-2xl text-foreground">
+              <Icon className="shrink-0" icon={AiBrain01Icon} size={22} />
               <span>{t(m.pageTitle)}</span>
             </h1>
-            <p className="mt-1 text-xs text-app-muted">{t(m.pageSubtitle)}</p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(m.pageSubtitle)}
+            </p>
           </div>
 
           {availableModelsProp === undefined &&
@@ -236,6 +241,7 @@ function ModelArenaForgePageContent({
         </div>
 
         <SegmentedTabs
+          className="flex-wrap"
           items={tabs}
           label={t(m.tabsLabel)}
           onChange={setActiveTab}

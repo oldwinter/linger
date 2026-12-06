@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -25,6 +25,7 @@ import {
   evaluateShellCompatibility,
   isAllowedUpdateFeedUrl,
   isInRolloutBucket,
+  isRestrictedNetworkHost,
   resolveArtifactUrl,
   verifyAppManifestV3,
   type AppManifestV3,
@@ -73,6 +74,8 @@ export interface BundleUpdaterOptions {
   readonly retryDelayMs?: number;
   readonly manifestTimeoutMs?: number;
   readonly downloadIdleTimeoutMs?: number;
+  readonly progressEmitIntervalMs?: number;
+  readonly now?: () => number;
 }
 
 const CHECK_DELAY_MS = 60_000;
@@ -80,6 +83,7 @@ const CHECK_INTERVAL_MS = 60 * 60_000;
 const RETRY_DELAY_MS = 5 * 60_000;
 const MANIFEST_TIMEOUT_MS = 30_000;
 const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+const PROGRESS_EMIT_INTERVAL_MS = 250;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 10;
@@ -89,7 +93,11 @@ const MODULE_IDS: readonly BundleModuleId[] = ["web", "backend"];
 
 function shortNodeDepsId(hash: string): string {
   const hex = hash.replace(/^sha256:/, "");
-  return `nd-${hex.slice(0, 16)}`;
+  const slice = hex.slice(0, 16);
+  if (!slice || slice.includes("..") || !/^[A-Za-z0-9._-]+$/.test(slice)) {
+    throw new ManifestError(`Unsafe native deps hash: ${hash}`);
+  }
+  return `nd-${slice}`;
 }
 
 function isAllowedFeedUrl(url: URL): boolean {
@@ -186,6 +194,7 @@ export class BundleUpdaterModule implements Module {
     this.#timer = undefined;
     this.#abortController?.abort();
     this.#abortController = undefined;
+    this.#checking = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
   }
 
@@ -204,8 +213,8 @@ export class BundleUpdaterModule implements Module {
     if (this.#options.enabled === false) return Promise.resolve();
     if (this.#checking) return this.#checking;
     const generation = this.#generation;
-    this.#checking = this.#check().finally(() => {
-      this.#checking = undefined;
+    const pending = this.#check().finally(() => {
+      if (this.#checking === pending) this.#checking = undefined;
       if (this.#started && this.#generation === generation) {
         this.#schedule(
           generation,
@@ -215,7 +224,8 @@ export class BundleUpdaterModule implements Module {
         );
       }
     });
-    return this.#checking;
+    this.#checking = pending;
+    return pending;
   }
 
   async #check(): Promise<void> {
@@ -260,12 +270,21 @@ export class BundleUpdaterModule implements Module {
         publicKey,
         stopSignal,
       );
+      if (stopSignal.aborted || this.#generation !== generation) {
+        this.#setState({ kind: "idle" });
+        return;
+      }
       if (!manifest) {
         this.#consecutiveFailures = 0;
         this.#lastCheckSucceeded = true;
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
+      }
+      if (manifest.channel !== channel) {
+        throw new ManifestError(
+          `Update manifest channel mismatch: expected ${channel}, got ${manifest.channel}`,
+        );
       }
 
       const resolved = await this.#resolveCompatibleManifest(
@@ -286,6 +305,10 @@ export class BundleUpdaterModule implements Module {
 
       const currentPtr = await store.readCurrent();
       const currentDesc = await store.currentRelease();
+      if (stopSignal.aborted || this.#generation !== generation) {
+        this.#setState({ kind: "idle" });
+        return;
+      }
       if (
         currentPtr &&
         compareVersions(resolved.appVersion, currentPtr.appVersion) <= 0
@@ -297,7 +320,12 @@ export class BundleUpdaterModule implements Module {
         return;
       }
 
-      if (await store.isDenylisted(resolved.appVersion)) {
+      const denylisted = await store.isDenylisted(resolved.appVersion);
+      if (stopSignal.aborted || this.#generation !== generation) {
+        this.#setState({ kind: "idle" });
+        return;
+      }
+      if (denylisted) {
         ctx.log.warn("bundle_updater.version_denylisted", {
           appVersion: resolved.appVersion,
         });
@@ -432,6 +460,14 @@ export class BundleUpdaterModule implements Module {
       });
       return undefined;
     }
+    if (
+      fallback.appVersion !== compat.fallback.appVersion ||
+      fallback.channel !== manifest.channel
+    ) {
+      throw new ManifestError(
+        "Compatibility fallback manifest does not match compatIndex metadata",
+      );
+    }
     const recheck = evaluateShellCompatibility(
       fallback,
       this.#options.shellVersion,
@@ -463,8 +499,10 @@ export class BundleUpdaterModule implements Module {
 
     const nodeDepsHash = manifest.compat.minNativeDepsHash;
     const nodeDepsShortId = shortNodeDepsId(nodeDepsHash);
-    const nodeDepsArtifact =
-      manifest.bundles["node-native-deps"].targets[target];
+    const nodeDepsTargets = manifest.bundles["node-native-deps"].targets;
+    const nodeDepsArtifact = Object.hasOwn(nodeDepsTargets, target)
+      ? nodeDepsTargets[target]
+      : undefined;
     if (!nodeDepsArtifact) {
       throw new Error(`Manifest missing node-native-deps for ${target}`);
     }
@@ -480,7 +518,11 @@ export class BundleUpdaterModule implements Module {
     for (const modId of MODULE_IDS) {
       const entry = manifest.bundles[modId];
       const artifact =
-        entry.arch === "noarch" ? entry.artifact : entry.targets[target];
+        entry.arch === "noarch"
+          ? entry.artifact
+          : Object.hasOwn(entry.targets, target)
+            ? entry.targets[target]
+            : undefined;
       if (!artifact) {
         throw new Error(`Manifest missing module '${modId}' for ${target}`);
       }
@@ -532,15 +574,43 @@ export class BundleUpdaterModule implements Module {
     const changedModules = tasks.map((t) => t.id);
     const bytesTotal = tasks.reduce((sum, t) => sum + t.artifact.size, 0);
     let bytesDownloaded = 0;
+    const now = this.#options.now ?? (() => Date.now());
+    const progressEmitIntervalMs = Math.max(
+      0,
+      this.#options.progressEmitIntervalMs ?? PROGRESS_EMIT_INTERVAL_MS,
+    );
+    let lastProgressEmitAt = 0;
+    let lastProgressEmitBytes = -1;
 
-    if (tasks.length > 0) {
-      this.#setState({
+    const reportDownloadProgress = (force: boolean): void => {
+      const nextState: BundleUpdaterState = {
         kind: "downloading",
         version: manifest.appVersion,
         changedModules,
-        bytesDownloaded: 0,
+        bytesDownloaded,
         bytesTotal,
-      });
+      };
+      this.#state = nextState;
+      if (bytesDownloaded === lastProgressEmitBytes) {
+        return;
+      }
+      const currentMs = now();
+      const isTerminalProgress =
+        bytesTotal > 0 && bytesDownloaded >= bytesTotal;
+      if (
+        !force &&
+        !isTerminalProgress &&
+        currentMs - lastProgressEmitAt < progressEmitIntervalMs
+      ) {
+        return;
+      }
+      lastProgressEmitAt = currentMs;
+      lastProgressEmitBytes = bytesDownloaded;
+      this.#ctx?.bus.emit("bundle.update_changed", nextState.kind);
+    };
+
+    if (tasks.length > 0) {
+      reportDownloadProgress(true);
     }
 
     for (const task of tasks) {
@@ -558,13 +628,7 @@ export class BundleUpdaterModule implements Module {
         destFile,
         (attemptBytes) => {
           bytesDownloaded = baseDownloaded + attemptBytes;
-          this.#setState({
-            kind: "downloading",
-            version: manifest.appVersion,
-            changedModules,
-            bytesDownloaded,
-            bytesTotal,
-          });
+          reportDownloadProgress(false);
         },
         stopSignal,
       );
@@ -627,6 +691,7 @@ export class BundleUpdaterModule implements Module {
     const fetchImpl = this.#options.fetch ?? fetch;
     let current = initialUrl;
     let requireHttps = initialUrl.protocol === "https:";
+    const initialRestricted = isRestrictedNetworkHost(initialUrl.hostname);
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
       if (!isAllowedFeedUrl(current)) {
         throw new ManifestError(
@@ -636,6 +701,15 @@ export class BundleUpdaterModule implements Module {
       if (requireHttps && current.protocol !== "https:") {
         throw new ManifestError(
           `Refusing HTTPS downgrade redirect to ${current.protocol}`,
+        );
+      }
+      if (
+        hop > 0 &&
+        !initialRestricted &&
+        isRestrictedNetworkHost(current.hostname)
+      ) {
+        throw new ManifestError(
+          `Refusing update redirect to restricted host: ${current.hostname}`,
         );
       }
       if (signal.aborted) {
@@ -670,7 +744,10 @@ export class BundleUpdaterModule implements Module {
         }
         if (
           !isAllowedFeedUrl(finalUrl) ||
-          (requireHttps && finalUrl.protocol !== "https:")
+          (requireHttps && finalUrl.protocol !== "https:") ||
+          (!initialRestricted &&
+            finalUrl.hostname !== current.hostname &&
+            isRestrictedNetworkHost(finalUrl.hostname))
         ) {
           await response.body?.cancel().catch(() => undefined);
           throw new ManifestError(
@@ -799,7 +876,12 @@ export class BundleUpdaterModule implements Module {
     if (stopSignal.aborted) {
       throw stopSignal.reason ?? new Error("Aborted");
     }
-    await mkdir(path.dirname(destPath), { recursive: true, mode: 0o700 });
+    const downloadsDir = path.dirname(destPath);
+    await mkdir(downloadsDir, { recursive: true, mode: 0o700 });
+    const dirInfo = await lstat(downloadsDir);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+      throw new Error("Bundle downloads directory is not a regular directory");
+    }
     const idleTimeoutMs =
       this.#options.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
     const idleController = new AbortController();
@@ -818,6 +900,8 @@ export class BundleUpdaterModule implements Module {
     const signal = AbortSignal.any([stopSignal, idleController.signal]);
     const partPath = `${destPath}.${randomUUID()}.part`;
     let sink: ReturnType<typeof createWriteStream> | undefined;
+    let responseBody: ReadableStream | null = null;
+    let streamConsumed = false;
     armIdleTimer();
     try {
       const response = await this.#fetchFollowingAllowedRedirects(url, signal);
@@ -825,6 +909,15 @@ export class BundleUpdaterModule implements Module {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(
           `HTTP ${response.status} downloading ${artifact.artifactId}`,
+        );
+      }
+      responseBody = response.body;
+      const declared = Number(response.headers.get("content-length") ?? "");
+      if (Number.isFinite(declared) && declared > artifact.size) {
+        await responseBody.cancel().catch(() => undefined);
+        streamConsumed = true;
+        throw new Error(
+          `Artifact ${artifact.artifactId} exceeded announced size`,
         );
       }
       const hash = createHash("sha256");
@@ -844,7 +937,8 @@ export class BundleUpdaterModule implements Module {
         }
       }
       sink = createWriteStream(partPath, { flags: "wx", mode: 0o600 });
-      await pipeline(Readable.fromWeb(response.body as never), meter, sink, {
+      streamConsumed = true;
+      await pipeline(Readable.fromWeb(responseBody as never), meter, sink, {
         signal,
       });
       if (
@@ -855,6 +949,9 @@ export class BundleUpdaterModule implements Module {
       }
       await rename(partPath, destPath);
     } catch (error) {
+      if (!streamConsumed && responseBody) {
+        await responseBody.cancel().catch(() => undefined);
+      }
       if (sink) {
         if (!sink.destroyed) sink.destroy();
         if (!sink.closed) await once(sink, "close").catch(() => undefined);

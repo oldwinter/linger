@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import type { TeamHubProactiveRuleBook } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   newestShadowDivergence,
@@ -71,6 +73,9 @@ const book = {
 } as TeamHubProactiveRuleBook;
 
 describe("shadow rule review", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
   it("walks shadow rules in book order and keeps the newest difference", () => {
     expect(shadowRuleIds(book)).toEqual([
       "pr_0000000000000000000000000000000b",
@@ -97,5 +102,25 @@ describe("shadow rule review", () => {
       "You promoted 2 rules. None stay in shadow.",
     );
     expect(reviewResultCopy(0, 2)).toBe("You left 2 rules in shadow.");
+  });
+
+  it("localizes divergence lines and review summaries in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const newest = newestShadowDivergence(
+      book,
+      "pr_0000000000000000000000000000000b",
+    )!;
+    expect(shadowDivergenceLine(newest)).toBe(
+      zhCN.myRules.divergenceLine
+        .replace("{matter}", "AWS invoice")
+        .replace("{shadow}", zhCN.myRules.actionTrack)
+        .replace("{taken}", zhCN.myRules.actionNotify),
+    );
+    expect(reviewResultCopy(2, 0)).toBe(
+      `${zhCN.myRules.promotedSummary.other.replace("{count}", "2")} ${zhCN.myRules.reviewNoneStayInShadow}`,
+    );
+    expect(reviewResultCopy(0, 2)).toBe(
+      zhCN.myRules.reviewLeftAllInShadow.other.replace("{count}", "2"),
+    );
   });
 });

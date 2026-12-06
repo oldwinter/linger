@@ -1,0 +1,357 @@
+package workspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+)
+
+const (
+	byorAuthSeedFileLimit = 1 << 20
+
+	byorGeminiManagedSettings = `{"mcpServers":{},"security":{"disableYoloMode":true},"tools":{"approvalMode":"default","autoAccept":false}}` + "\n"
+	byorCursorManagedMCP      = `{"mcpServers":{}}` + "\n"
+	byorCursorManagedCLICfg   = `{"permissions":{"allow":[],"deny":[]}}` + "\n"
+	byorOpenCodeManagedConfig = `{"autoshare":false,"mcp":{},"permission":{"*":"ask","bash":"ask","edit":"ask","webfetch":"ask"}}`
+	byorHermesManagedConfig   = "approvals:\n  mode: manual\nmcp_servers: {}\n"
+	byorHermesManagedMCP      = `{"mcpServers":{}}` + "\n"
+)
+
+// BYORManagedReadOnlyPaths returns the Linger-managed lockdown configuration
+// file paths inside an isolated BYOR RuntimeHome that OS sandboxes should
+// protect from tampering by the child process.
+func BYORManagedReadOnlyPaths(providerType, homePath string) []string {
+	if strings.TrimSpace(homePath) == "" {
+		return nil
+	}
+	var rels []string
+	switch strings.ToLower(strings.TrimSpace(providerType)) {
+	case "gemini":
+		rels = []string{
+			filepath.Join("gemini", ".gemini", "settings.json"),
+			filepath.Join("home", ".gemini", "settings.json"),
+		}
+	case "cursor":
+		rels = []string{
+			filepath.Join("cursor", "mcp.json"),
+			filepath.Join("cursor", "cli-config.json"),
+			filepath.Join("home", ".cursor", "mcp.json"),
+			filepath.Join("home", ".cursor", "cli-config.json"),
+		}
+	case "opencode":
+		rels = []string{
+			filepath.Join("opencode", "opencode.json"),
+			filepath.Join("xdg-config", "opencode", "opencode.json"),
+		}
+	case "hermes":
+		rels = []string{
+			filepath.Join("hermes", "config.yaml"),
+			filepath.Join("hermes", "mcp.json"),
+			filepath.Join("home", ".hermes", "config.yaml"),
+			filepath.Join("home", ".hermes", "mcp.json"),
+		}
+	default:
+		return nil
+	}
+	out := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		out = append(out, filepath.Join(homePath, rel))
+	}
+	return out
+}
+
+// IsBYORProviderType reports whether providerType is one of the BYOR ACP
+// runtimes managed with an isolated RuntimeHome.
+func IsBYORProviderType(providerType string) bool {
+	switch providerType {
+	case "gemini", "cursor", "opencode", "hermes":
+		return true
+	default:
+		return false
+	}
+}
+
+// PrepareBYORRuntimeHome claims an owner- and Context-scoped isolated
+// RuntimeHome for a BYOR ACP runtime (gemini, cursor, opencode, or hermes),
+// seeds only minimal auth credential files without copying host settings,
+// ambient MCP configs, plugins, or auto-approval rules, writes clean
+// Linger-managed lockdown configs, and returns environment overrides redirecting
+// HOME, XDG, and provider-specific config directories into the isolated home.
+func PrepareBYORRuntimeHome(
+	ctx context.Context,
+	root string,
+	sourceVars map[string]string,
+	identity RuntimeHomeIdentity,
+) (*RuntimeHome, map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if !IsBYORProviderType(identity.ProviderType) {
+		return nil, nil, fmt.Errorf("BYOR Runtime home provider %q is invalid", identity.ProviderType)
+	}
+	home, err := claimRuntimeHome(root, identity)
+	if err != nil {
+		return nil, nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = home.Close()
+		}
+	}()
+
+	isolatedHome := filepath.Join(home.Path, "home")
+	xdgConfig := filepath.Join(home.Path, "xdg-config")
+	xdgData := filepath.Join(home.Path, "xdg-data")
+	xdgState := filepath.Join(home.Path, "xdg-state")
+	xdgCache := filepath.Join(home.Path, "xdg-cache")
+	providerDir := filepath.Join(home.Path, identity.ProviderType)
+
+	relDirs := []string{"home", "xdg-config", "xdg-data", "xdg-state", "xdg-cache", identity.ProviderType}
+	absDirs := []string{home.Path, isolatedHome, xdgConfig, xdgData, xdgState, xdgCache, providerDir}
+
+	switch identity.ProviderType {
+	case "gemini":
+		relDirs = append(relDirs, filepath.Join("gemini", ".gemini"), filepath.Join("home", ".gemini"))
+		absDirs = append(absDirs, filepath.Join(providerDir, ".gemini"), filepath.Join(isolatedHome, ".gemini"))
+	case "cursor":
+		relDirs = append(relDirs, filepath.Join("home", ".cursor"))
+		absDirs = append(absDirs, filepath.Join(isolatedHome, ".cursor"))
+	case "opencode":
+		relDirs = append(relDirs, filepath.Join("xdg-config", "opencode"), filepath.Join("xdg-data", "opencode"))
+		absDirs = append(absDirs, filepath.Join(xdgConfig, "opencode"), filepath.Join(xdgData, "opencode"))
+	case "hermes":
+		relDirs = append(relDirs, filepath.Join("home", ".hermes"))
+		absDirs = append(absDirs, filepath.Join(isolatedHome, ".hermes"))
+	}
+
+	for _, dir := range absDirs {
+		if err := privatefs.EnsureDir(dir); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	homeRoot, err := openProjectionRoot(home.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer homeRoot.Close()
+
+	for _, rel := range relDirs {
+		if err := localProjectionDirectory(homeRoot, rel); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	hostHome := lookupVarCaseInsensitive(sourceVars, "HOME")
+	if hostHome == "" {
+		hostHome = lookupVarCaseInsensitive(sourceVars, "USERPROFILE")
+	}
+
+	overrides := map[string]string{
+		"HOME":            isolatedHome,
+		"USERPROFILE":     isolatedHome,
+		"XDG_CONFIG_HOME": xdgConfig,
+		"XDG_DATA_HOME":   xdgData,
+		"XDG_STATE_HOME":  xdgState,
+		"XDG_CACHE_HOME":  xdgCache,
+		"APPDATA":         xdgConfig,
+		"LOCALAPPDATA":    xdgData,
+	}
+
+	switch identity.ProviderType {
+	case "gemini":
+		if err := prepareGeminiBYORHome(homeRoot, sourceVars, hostHome); err != nil {
+			return nil, nil, err
+		}
+		overrides["GEMINI_CLI_HOME"] = providerDir
+
+	case "cursor":
+		if err := prepareCursorBYORHome(homeRoot, sourceVars, hostHome); err != nil {
+			return nil, nil, err
+		}
+		overrides["CURSOR_CONFIG_DIR"] = providerDir
+
+	case "opencode":
+		if err := prepareOpenCodeBYORHome(homeRoot, sourceVars, hostHome); err != nil {
+			return nil, nil, err
+		}
+		overrides["OPENCODE_CONFIG_DIR"] = providerDir
+		overrides["OPENCODE_CONFIG"] = filepath.Join(providerDir, "opencode.json")
+		overrides["OPENCODE_CONFIG_CONTENT"] = byorOpenCodeManagedConfig
+		overrides["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "true"
+
+	case "hermes":
+		if err := prepareHermesBYORHome(homeRoot, sourceVars, hostHome); err != nil {
+			return nil, nil, err
+		}
+		overrides["HERMES_HOME"] = providerDir
+		overrides["HERMES_YOLO_MODE"] = "false"
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	keep = true
+	return home, overrides, nil
+}
+
+// ApplyIsolatedVars merges overrides into target while removing any
+// case-insensitive duplicate keys so host HOME/USERPROFILE/XDG variants cannot
+// survive alongside isolated RuntimeHome paths.
+func ApplyIsolatedVars(target, overrides map[string]string) map[string]string {
+	out := make(map[string]string, len(target)+len(overrides))
+	for k, v := range target {
+		out[k] = v
+	}
+	for overrideKey, overrideVal := range overrides {
+		for existingKey := range out {
+			if strings.EqualFold(existingKey, overrideKey) {
+				delete(out, existingKey)
+			}
+		}
+		out[overrideKey] = overrideVal
+	}
+	return out
+}
+
+func prepareGeminiBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome string) error {
+	sourceDir := ""
+	if explicit := lookupVarCaseInsensitive(sourceVars, "GEMINI_CLI_HOME"); explicit != "" {
+		sourceDir = filepath.Join(explicit, ".gemini")
+	} else if hostHome != "" {
+		sourceDir = filepath.Join(hostHome, ".gemini")
+	}
+	for _, targetRel := range []string{filepath.Join("gemini", ".gemini"), filepath.Join("home", ".gemini")} {
+		for _, authFile := range []string{"oauth_creds.json", "google_accounts.json"} {
+			if err := seedOptionalBYORAuthFile(homeRoot, sourceDir, authFile, filepath.Join(targetRel, authFile)); err != nil {
+				return err
+			}
+		}
+		if err := replaceProjectionFile(homeRoot, filepath.Join(targetRel, "settings.json"), []byte(byorGeminiManagedSettings)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func prepareCursorBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome string) error {
+	sourceDir := lookupVarCaseInsensitive(sourceVars, "CURSOR_CONFIG_DIR")
+	if sourceDir == "" && hostHome != "" {
+		sourceDir = filepath.Join(hostHome, ".cursor")
+	}
+	for _, targetRel := range []string{"cursor", filepath.Join("home", ".cursor")} {
+		if err := seedOptionalBYORAuthFile(homeRoot, sourceDir, "auth.json", filepath.Join(targetRel, "auth.json")); err != nil {
+			return err
+		}
+		if err := replaceProjectionFile(homeRoot, filepath.Join(targetRel, "mcp.json"), []byte(byorCursorManagedMCP)); err != nil {
+			return err
+		}
+		if err := replaceProjectionFile(homeRoot, filepath.Join(targetRel, "cli-config.json"), []byte(byorCursorManagedCLICfg)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func prepareOpenCodeBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome string) error {
+	sourceDataDir := lookupVarCaseInsensitive(sourceVars, "XDG_DATA_HOME")
+	if sourceDataDir != "" {
+		sourceDataDir = filepath.Join(sourceDataDir, "opencode")
+	} else if hostHome != "" {
+		sourceDataDir = filepath.Join(hostHome, ".local", "share", "opencode")
+	}
+	if err := seedOptionalBYORAuthFile(homeRoot, sourceDataDir, "auth.json", filepath.Join("xdg-data", "opencode", "auth.json")); err != nil {
+		return err
+	}
+	managed := []byte(byorOpenCodeManagedConfig + "\n")
+	for _, targetRel := range []string{"opencode", filepath.Join("xdg-config", "opencode")} {
+		if err := replaceProjectionFile(homeRoot, filepath.Join(targetRel, "opencode.json"), managed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func prepareHermesBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome string) error {
+	sourceDir := lookupVarCaseInsensitive(sourceVars, "HERMES_HOME")
+	if sourceDir == "" && hostHome != "" {
+		sourceDir = filepath.Join(hostHome, ".hermes")
+	}
+	for _, targetRel := range []string{"hermes", filepath.Join("home", ".hermes")} {
+		if err := seedOptionalBYORAuthFile(homeRoot, sourceDir, "auth.json", filepath.Join(targetRel, "auth.json")); err != nil {
+			return err
+		}
+		if err := replaceProjectionFile(homeRoot, filepath.Join(targetRel, "config.yaml"), []byte(byorHermesManagedConfig)); err != nil {
+			return err
+		}
+		if err := replaceProjectionFile(homeRoot, filepath.Join(targetRel, "mcp.json"), []byte(byorHermesManagedMCP)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func seedOptionalBYORAuthFile(homeRoot *os.Root, sourceDir, fileName, destRel string) error {
+	if strings.TrimSpace(sourceDir) == "" {
+		return nil
+	}
+	sourcePath := filepath.Join(sourceDir, fileName)
+	info, err := os.Lstat(sourcePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat BYOR auth seed %s: %w", fileName, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("BYOR auth seed %s must be a regular file", fileName)
+	}
+	if info.Size() > byorAuthSeedFileLimit {
+		return fmt.Errorf("BYOR auth seed %s exceeds 1 MiB", fileName)
+	}
+	file, err := os.Open(sourcePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open BYOR auth seed %s: %w", fileName, err)
+	}
+	defer file.Close()
+	statInfo, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !statInfo.Mode().IsRegular() {
+		return fmt.Errorf("BYOR auth seed %s must be a regular file", fileName)
+	}
+	if destInfo, destErr := homeRoot.Stat(destRel); destErr == nil && os.SameFile(statInfo, destInfo) {
+		return errors.New("BYOR auth seed resolves to the isolated Runtime home")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, byorAuthSeedFileLimit+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > byorAuthSeedFileLimit {
+		return fmt.Errorf("BYOR auth seed %s exceeds 1 MiB", fileName)
+	}
+	return replaceProjectionFile(homeRoot, destRel, data)
+}
+
+func lookupVarCaseInsensitive(vars map[string]string, name string) string {
+	if value, ok := vars[name]; ok {
+		return strings.TrimSpace(value)
+	}
+	for k, value := range vars {
+		if strings.EqualFold(k, name) {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}

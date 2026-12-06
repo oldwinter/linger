@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   shellUpdateView,
@@ -89,5 +90,84 @@ describe("update-state merging", () => {
     });
     expect(install).toHaveBeenCalledTimes(1);
     expect(openDownloadPage).not.toHaveBeenCalled();
+  });
+
+  it("forwards force install and cancelWait across shell updater and V2 orchestrator", async () => {
+    const install = vi.fn(async () => {});
+    const cancelShellWait = vi.fn();
+    const applyStaged = vi.fn(async () => true);
+    const cancelOrchWait = vi.fn();
+    const openDownloadPage = vi.fn(async () => {});
+
+    await installDesktopUpdate({
+      updater: {
+        state: () => ({ kind: "waiting", version: "0.3.4" }),
+        install,
+        openDownloadPage,
+      },
+      orchestrator: { state: () => ({ kind: "idle" }), applyStaged },
+      force: true,
+    });
+    expect(install).toHaveBeenCalledWith({ force: true });
+    expect(applyStaged).not.toHaveBeenCalled();
+
+    cancelWaitingDesktopUpdate({
+      updater: {
+        state: () => ({ kind: "waiting", version: "0.3.4" }),
+        cancelWait: cancelShellWait,
+      },
+      orchestrator: {
+        state: () => ({ kind: "idle" }),
+        cancelWait: cancelOrchWait,
+      },
+    });
+    expect(cancelShellWait).toHaveBeenCalledOnce();
+    expect(cancelOrchWait).not.toHaveBeenCalled();
+
+    await installDesktopUpdate({
+      updater: {
+        state: () => ({ kind: "idle" }),
+        install,
+        openDownloadPage,
+      },
+      orchestrator: {
+        state: () => ({
+          kind: "waiting",
+          version: "0.3.4",
+          diff: {
+            changedModules: ["backend"],
+            nodeDepsChanged: false,
+            scope: "backend",
+            action: "restart-services",
+            requiresDrain: true,
+          },
+        }),
+        applyStaged,
+      },
+      force: true,
+    });
+    expect(applyStaged).toHaveBeenCalledWith({ force: true });
+
+    cancelWaitingDesktopUpdate({
+      updater: {
+        state: () => ({ kind: "idle" }),
+        cancelWait: cancelShellWait,
+      },
+      orchestrator: {
+        state: () => ({
+          kind: "waiting",
+          version: "0.3.4",
+          diff: {
+            changedModules: ["backend"],
+            nodeDepsChanged: false,
+            scope: "backend",
+            action: "restart-services",
+            requiresDrain: true,
+          },
+        }),
+        cancelWait: cancelOrchWait,
+      },
+    });
+    expect(cancelOrchWait).toHaveBeenCalledOnce();
   });
 });

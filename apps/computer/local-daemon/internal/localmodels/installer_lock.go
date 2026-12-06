@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -34,16 +36,21 @@ const (
 // (localModelsLockFile in packages/local-installation), so the lock sits in
 // the state directory's parent.
 func installerLockPath(tool *Tool) string {
-	if tool == nil || tool.StateDirectory == "" {
+	if tool == nil {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(tool.StateDirectory), "operation.sqlite")
+	stateDir := strings.TrimSpace(tool.StateDirectory)
+	if stateDir == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(stateDir)), "operation.sqlite")
 }
 
 // StartSettling starts the one-time installer lock probe in the background
 // so it can complete before the first EnsureLoaded call.
 func (l *Library) StartSettling() {
-	if l == nil || l.tool == nil || !l.tool.installed() {
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() {
 		return
 	}
 	l.startSettle()
@@ -104,7 +111,7 @@ func (l *Library) settled() bool {
 // never blocks on a file it cannot trust. It reports whether the lock was
 // busy at least once.
 func (l *Library) awaitInstallerIdle(ctx context.Context) bool {
-	path := installerLockPath(l.tool)
+	path := installerLockPath(l.currentTool())
 	if path == "" {
 		return false
 	}
@@ -126,10 +133,61 @@ func (l *Library) awaitInstallerIdle(ctx context.Context) bool {
 			slog.Warn("local_models.installer_lock", "phase", "timeout", "ms", time.Since(started).Milliseconds())
 			return waiting
 		}
+		timer := time.NewTimer(l.installerLockRetry)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return waiting
-		case <-time.After(l.installerLockRetry):
+		case <-timer.C:
+		}
+	}
+}
+
+// WaitForExistingInstallerLock waits while a pre-existing operation.sqlite
+// beside stateDir is locked by an older installer. It never creates the file.
+// A missing or untrusted file returns immediately so a current release does
+// not recreate the legacy lock.
+func WaitForExistingInstallerLock(ctx context.Context, stateDir string) error {
+	return waitForExistingInstallerLock(ctx, stateDir, defaultInstallerLockWait, defaultInstallerLockRetry)
+}
+
+func waitForExistingInstallerLock(ctx context.Context, stateDir string, wait, retry time.Duration) error {
+	path := installerLockPath(&Tool{StateDirectory: strings.TrimSpace(stateDir)})
+	if path == "" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if wait <= 0 {
+		wait = defaultInstallerLockWait
+	}
+	if retry <= 0 {
+		retry = defaultInstallerLockRetry
+	}
+	started := time.Now()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !installerLockFileBusy(ctx, path) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return nil
+		}
+		if time.Since(started) >= wait {
+			return fmt.Errorf("timed out waiting for the legacy installer lock")
+		}
+		timer := time.NewTimer(retry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
 }
@@ -137,6 +195,31 @@ func (l *Library) awaitInstallerIdle(ctx context.Context) bool {
 // installerLockBusy takes the lock and releases it at once: holding it
 // while a model loads would make the installer's own resume fail.
 func (l *Library) installerLockBusy(ctx context.Context, path string) bool {
+	return installerLockFileBusy(ctx, path)
+}
+
+// installerLockFileBusy reports whether a pre-existing operation.sqlite is
+// locked. It never creates the file.
+func installerLockFileBusy(ctx context.Context, path string) bool {
+	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') || !filepath.IsAbs(path) {
+		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
+		return false
+	}
+	if strings.HasPrefix(filepath.ToSlash(path), "//") || strings.ContainsAny(path, "?#") {
+		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
+		return false
+	}
+	parentInfo, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "parent_stat", "error", err)
+		}
+		return false
+	}
+	if !parentInfo.IsDir() || !ownedByCurrentUser(parentInfo) || (runtime.GOOS != "windows" && parentInfo.Mode().Perm()&0o022 != 0) {
+		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_parent")
+		return false
+	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false
@@ -145,12 +228,8 @@ func (l *Library) installerLockBusy(ctx context.Context, path string) bool {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "stat", "error", err)
 		return false
 	}
-	if !info.Mode().IsRegular() || !ownedByCurrentUser(info) {
+	if !singleLinkRegularFile(info) || !ownedByCurrentUser(info) {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_file")
-		return false
-	}
-	if strings.ContainsAny(path, "?#") {
-		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
 		return false
 	}
 	// mode=rw never creates the file. Escape "%" so SQLite URI decoding preserves literal percent signs.
@@ -166,7 +245,7 @@ func (l *Library) installerLockBusy(ctx context.Context, path string) bool {
 		defer conn.Close()
 		_, err = conn.ExecContext(ctx, "BEGIN EXCLUSIVE")
 		if err == nil {
-			_, err = conn.ExecContext(ctx, "ROLLBACK")
+			_, err = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 			if err != nil {
 				slog.Warn("local_models.installer_lock", "phase", "rollback_failed", "error", err)
 			}

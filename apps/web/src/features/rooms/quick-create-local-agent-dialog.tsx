@@ -52,6 +52,7 @@ import {
   AgentTemplateGallery,
   tenantAgentTemplatesQueryOptions,
 } from "./agent-template-gallery";
+import { agentTemplateMessages } from "./agent-template-gallery.messages";
 import {
   QuickCreateGeneralAgent,
   type LocalAgentTarget,
@@ -293,6 +294,7 @@ export function QuickCreateLocalAgentDialog({
       >
         <div className="px-5 py-4">
           <QuickCreateGeneralAgent
+            embedded
             tenantId={tenantId}
             localTarget={target}
             onCreated={onClose}
@@ -360,7 +362,11 @@ export function QuickCreateLocalAgentDialog({
                   });
                 }}
               >
-                {t(createAgentMessages.create)}
+                {t(
+                  selectedTemplate
+                    ? agentTemplateMessages.deployFromTemplate
+                    : createAgentMessages.create,
+                )}
               </Button>
             ) : null}
           </>

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -80,6 +81,8 @@ type Service struct {
 	logger              *slog.Logger
 	writeMailWikiSource func(context.Context, MailWikiSource) error
 	mailImported        func(context.Context, pgx.Tx, MailImported) error
+	connectionChecksMu  sync.Mutex
+	connectionChecks    map[string]struct{}
 }
 
 type Connection struct {
@@ -206,6 +209,14 @@ func (s *Service) CreateConnection(ctx context.Context, accountID, appKey string
 			return Connection{}, err
 		}
 		importTenantID = tenantID
+	} else {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1)`, accountID).Scan(&exists); err != nil {
+			return Connection{}, err
+		}
+		if !exists {
+			return Connection{}, ErrNotFound
+		}
 	}
 	app, exists := s.catalogApp(appKey)
 	if !exists || app.Availability != AppAvailabilityAvailable {
@@ -215,8 +226,9 @@ func (s *Service) CreateConnection(ctx context.Context, accountID, appKey string
 		return Connection{}, err
 	}
 	toolkit := toolkitForApp(appKey)
-	// Resolve the shared Auth Config before pinning a connection transaction.
-	// The transaction then serializes retries without nested pool acquisition.
+	// Resolve the shared Auth Config and create the upstream Connect Link before
+	// opening a database transaction so external HTTP/RPC work never holds a
+	// connection from s.pool.
 	managedConfigID := ""
 	if !app.selfAuthorized {
 		var err error
@@ -224,19 +236,31 @@ func (s *Service) CreateConnection(ctx context.Context, accountID, appKey string
 			return Connection{}, classifyConnectionAuthError(err)
 		}
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Connection{}, err
-	}
-	defer tx.Rollback(ctx)
-	link, err := s.createLinkInTx(ctx, tx, accountID, appKey, managedConfigID)
+	link, err := s.createLink(ctx, accountID, appKey, managedConfigID)
 	if err != nil {
 		return Connection{}, classifyConnectionAuthError(mapConnectionAdapterError(err))
 	}
+	connection, err := s.commitNewConnection(ctx, accountID, appKey, toolkit, importTenantID, app.DisplayName, link)
+	if err != nil {
+		s.enqueueOrphanUpstreamCleanup(ctx, accountID, appKey, connection.ID, link)
+		return Connection{}, err
+	}
+	return connection, nil
+}
+
+func (s *Service) commitNewConnection(ctx context.Context, accountID, appKey, toolkit, importTenantID, displayName string, link composio.Link) (Connection, error) {
 	connection := Connection{
 		ID: idgen.New("external_connection"), AccountID: accountID, Provider: appKey,
 		UpstreamConnectionID: link.ConnectedAccountID, Status: "pending",
-		ConnectURL: link.RedirectURL, ConnectExpiresAt: &link.ExpiresAt, IdentityLabel: app.DisplayName + " account", Revision: 1,
+		ConnectURL: link.RedirectURL, ConnectExpiresAt: &link.ExpiresAt, IdentityLabel: displayName + " account", Revision: 1,
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return connection, err
+	}
+	defer tx.Rollback(ctx)
+	if err = s.recordUpstreamTx(ctx, tx, accountID, appKey, link); err != nil {
+		return connection, mapDatabaseError(err)
 	}
 	// The user is only now opening the Connect Link. Its first check is queued
 	// here and repeats quickly while the user authorizes; a returning OAuth
@@ -250,18 +274,18 @@ func (s *Service) CreateConnection(ctx context.Context, accountID, appKey string
 		link.ExpiresAt, connection.ConnectURL, connection.IdentityLabel, toolkit, link.AuthConfigID, durationInterval(connectingPoll),
 	).Scan(&connection.CreatedAt, &connection.UpdatedAt)
 	if err != nil {
-		return Connection{}, mapDatabaseError(err)
+		return connection, mapDatabaseError(err)
 	}
 	if err = jobs.InsertTx(ctx, tx, ConnectionReconcileArgs{ConnectionID: connection.ID}, &river.InsertOpts{ScheduledAt: time.Now().Add(connectingPoll)}); err != nil {
-		return Connection{}, err
+		return connection, err
 	}
 	if importTenantID != "" {
 		if err = jobs.InsertTx(ctx, tx, MailConnectionArgs{AccountID: accountID, TenantID: importTenantID, ConnectionID: connection.ID}, nil); err != nil {
-			return Connection{}, err
+			return connection, err
 		}
 	}
 	if err = s.commitAccountExternalConnectionsChange(ctx, tx, accountID); err != nil {
-		return Connection{}, err
+		return connection, err
 	}
 	return connection, nil
 }

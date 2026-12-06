@@ -231,16 +231,50 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
 ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC, id DESC;
 
--- name: ListTaskSubscriptionsForOwner :many
+-- name: ListActiveTaskSubscriptionsForOwner :many
 SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
        display_label, rule_id, status, created_by_actor_id, created_at,
        dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
 FROM task_subscriptions
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND (sqlc.arg(task_id)::text = '' OR task_id = sqlc.arg(task_id)::text)
-  AND (sqlc.arg(include_dropped)::boolean OR status = 'active')
-ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC, id DESC
+  AND status = 'active'
+ORDER BY created_at DESC, id DESC
+LIMIT 100;
+
+-- name: ListAllTaskSubscriptionsForOwner :many
+-- Relies on task_subscriptions_owner_status_created_idx ('active' < 'dropped')
+-- to return active subscriptions first without sorting.
+SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
+       display_label, rule_id, status, created_by_actor_id, created_at,
+       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
+FROM task_subscriptions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY status ASC, created_at DESC, id DESC
+LIMIT 100;
+
+-- name: ListActiveTaskSubscriptionsForOwnerTask :many
+SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
+       display_label, rule_id, status, created_by_actor_id, created_at,
+       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
+FROM task_subscriptions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND task_id = sqlc.arg(task_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND status = 'active'
+ORDER BY created_at DESC, id DESC
+LIMIT 100;
+
+-- name: ListAllTaskSubscriptionsForOwnerTask :many
+SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
+       display_label, rule_id, status, created_by_actor_id, created_at,
+       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
+FROM task_subscriptions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND task_id = sqlc.arg(task_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY status ASC, created_at DESC, id DESC
 LIMIT 100;
 
 -- name: DropTaskSubscription :one

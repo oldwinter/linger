@@ -12,13 +12,14 @@ import {
   Suspense,
   useState,
 } from "react";
-import { useSearchParams } from "react-router";
+import { useParams, useSearchParams } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubExternalApp,
@@ -59,7 +60,9 @@ import {
 import { ConnectAppStatus, useConnectAppFlow } from "./connect-app-flow";
 import { connectorMessages as m } from "./connectors.messages";
 import {
+  googleDirectOAuthQueryOptions,
   GoogleDirectOAuthSection,
+  isDirectGoogleOAuthConnected,
   matchesGoogleDirectQuery,
 } from "./google-direct-oauth-section";
 import { WebSearchSection } from "./web-search-connectors";
@@ -103,6 +106,7 @@ function matchesConnectorQuery(
 export function ConnectedAppsPage() {
   const { client } = useTeamHubRuntime();
   const t = useT();
+  const params = useParams<{ tenantId?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
   const requestedTab = searchParams.get("tab");
@@ -112,6 +116,18 @@ export function ConnectedAppsPage() {
   const apps = useQuery(externalAppsQueryOptions(client));
   const connections = useQuery(externalConnectionsQueryOptions(client));
   const webSearch = useQuery(webSearchBackendsQueryOptions(client));
+  const tenantsQuery = useQuery({
+    enabled: !params.tenantId,
+    queryFn: () => teamHubData(client.api.GET("/v0/tenants")),
+    queryKey: ["teamhub", "tenants", "direct-google-fallback"],
+    retry: false,
+    staleTime: 60_000,
+  });
+  const directGoogleTenantId =
+    params.tenantId ?? tenantsQuery.data?.items[0]?.id ?? "";
+  const directGoogleQuery = useQuery(
+    googleDirectOAuthQueryOptions(client, directGoogleTenantId),
+  );
   // TeamHub lists only Connections that are not revoked.
   const visibleConnections = connections.data?.connections ?? [];
   const allApps = apps.data?.apps ?? [];
@@ -191,12 +207,19 @@ export function ConnectedAppsPage() {
     !webhooksFilter &&
     (searchFilter ||
       (effectiveFilter === "all" && (!hasSearch || searchBackends.length > 0)));
+  const directGoogleConnected = isDirectGoogleOAuthConnected(
+    directGoogleQuery.data,
+  );
+  const directGoogleMatchesTab =
+    effectiveFilter === "all" ||
+    effectiveFilter === "mail-calendar" ||
+    effectiveFilter === "productivity";
   const showDirectGoogle =
     !webhooksFilter &&
     !searchFilter &&
-    !connectedOnly &&
-    (effectiveFilter === "all" || effectiveFilter === "mail-calendar") &&
-    (!hasSearch || matchesGoogleDirectQuery(normalizedQuery));
+    (!connectedOnly || directGoogleConnected) &&
+    directGoogleMatchesTab &&
+    (!hasSearch || matchesGoogleDirectQuery(normalizedQuery, t));
   const showWebhooksShortcut =
     !webhooksFilter &&
     effectiveFilter === "all" &&
@@ -211,10 +234,9 @@ export function ConnectedAppsPage() {
   const showApps =
     !webhooksFilter &&
     !searchFilter &&
-    (selectedGroupApps !== undefined ||
-      (!showSearch && !showWebhooksShortcut) ||
-      !filteredApps ||
-      filteredApps.length > 0);
+    (!filteredApps ||
+      filteredApps.length > 0 ||
+      (!showSearch && !showWebhooksShortcut && !showDirectGoogle));
   const emptyMessage = hasSearch
     ? effectiveFilter !== "all" || connectedOnly
       ? t(m.noConnectorsMatchInView, { query: trimmedQuery })
@@ -475,7 +497,10 @@ export function ConnectedAppsPage() {
               />
             ) : null}
             {showDirectGoogle ? (
-              <GoogleDirectOAuthSection className="mt-7" />
+              <GoogleDirectOAuthSection
+                className={showApps || showSearch ? "mt-7" : undefined}
+                tenantId={directGoogleTenantId || undefined}
+              />
             ) : null}
             {showWebhooksShortcut ? (
               <section

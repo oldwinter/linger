@@ -1,9 +1,12 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -14,6 +17,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import {
   buildWorktreeBranchName,
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
   HerdrCoreWorktreeService,
   validateWorktreeBranchName,
   validateWorktreeRefName,
@@ -275,6 +280,275 @@ describe("HerdrCoreWorktreeService", () => {
       expect(rmResp.status).toBe(200);
     } finally {
       await bridge.stop();
+    }
+  });
+
+  it("hardens Git prefix args and strips inherited GIT_* env vars (F-09 parity)", () => {
+    const posixArgs = hardenedGitPrefixArgs("darwin");
+    expect(posixArgs).toContain("core.hooksPath=/dev/null");
+    expect(posixArgs).toContain("protocol.ext.allow=never");
+    expect(posixArgs).toContain("core.fsmonitor=false");
+    expect(posixArgs).toContain("submodule.recurse=false");
+    expect(posixArgs).toContain("credential.helper=");
+
+    const winArgs = hardenedGitPrefixArgs("win32");
+    expect(winArgs).toContain("core.hooksPath=NUL");
+    expect(winArgs).toContain("protocol.ext.allow=never");
+
+    const env = hardenedGitEnv({
+      PATH: "/usr/bin",
+      HOME: "/tmp/home",
+      GIT_DIR: "/evil/.git",
+      GIT_WORK_TREE: "/evil",
+      GIT_COMMON_DIR: "/evil/common",
+      GIT_INDEX_FILE: "/evil/index",
+      GIT_SSH_COMMAND: "touch /tmp/pwn",
+      GIT_CONFIG_PARAMETERS: "'core.hooksPath=/evil/hooks'",
+      GIT_CONFIG_COUNT: "1",
+      git_external_diff: "/evil/diff",
+    });
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.HOME).toBe("/tmp/home");
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(env.GIT_LITERAL_PATHSPECS).toBe("1");
+    expect(env.GCM_INTERACTIVE).toBe("never");
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase().startsWith("GIT_")) {
+        expect(["GIT_TERMINAL_PROMPT", "GIT_LITERAL_PATHSPECS"]).toContain(key);
+      }
+    }
+  });
+
+  it("blocks repository git hooks during worktree creation and fails closed on dirty check errors", async () => {
+    const repo = createTempGitRepo();
+    const stateDir = path.join(path.dirname(repo), "wt-state");
+    const hookMarker = path.join(path.dirname(repo), "hook-ran.txt");
+    const customHooksDir = path.join(repo, ".evil-hooks");
+    mkdirSync(customHooksDir, { recursive: true });
+    const hookScript = path.join(customHooksDir, "post-checkout");
+    writeFileSync(
+      hookScript,
+      `#!/bin/sh\necho pwned > ${JSON.stringify(hookMarker)}\n`,
+      "utf8",
+    );
+    chmodSync(hookScript, 0o755);
+    execFileSync("git", ["config", "core.hooksPath", customHooksDir], {
+      cwd: repo,
+    });
+
+    const service = new HerdrCoreWorktreeService({
+      stateDir,
+      env: {
+        ...process.env,
+        GIT_SSH_COMMAND: "false",
+        GIT_CONFIG_PARAMETERS: "'core.fsmonitor=true'",
+      },
+      detectPr: async () => null,
+    });
+
+    const created = await service.createWorktree({
+      repo_path: repo,
+      task_id: "workitem_f09check",
+      slug: "no-hooks",
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(existsSync(hookMarker)).toBe(false);
+
+    // Corrupt the worktree's .git file so git status fails; non-force removal MUST fail closed.
+    writeFileSync(
+      path.join(created.data.path, ".git"),
+      "gitdir: /nonexistent/invalid/gitdir\n",
+      "utf8",
+    );
+    const failedCleanCheck = await service.removeWorktree({
+      repo_path: repo,
+      path: created.data.path,
+      force: false,
+    });
+    expect(failedCleanCheck.ok).toBe(false);
+    if (!failedCleanCheck.ok) {
+      expect(failedCleanCheck.code).toBe("GIT_FAILED");
+      expect(failedCleanCheck.status).toBe(500);
+    }
+    expect(existsSync(created.data.path)).toBe(true);
+  });
+
+  it("blocks symlinked worktree_root bypass before mkdirSync, Windows UNC paths, and broad openInApp roots", async () => {
+    const repo = createTempGitRepo();
+    const base = path.dirname(repo);
+    const stateDir = path.join(base, "wt-state");
+
+    // 1. Symlinked ancestor pointing to a sensitive `.ssh` directory with a nonexistent child
+    //    MUST be blocked BEFORE mkdirSync creates any directory inside `.ssh`.
+    if (process.platform !== "win32") {
+      const fakeSsh = path.join(base, ".ssh");
+      mkdirSync(fakeSsh, { recursive: true });
+      const symlinkDir = path.join(base, "innocent-link");
+      symlinkSync(fakeSsh, symlinkDir);
+      const nestedInsideSsh = path.join(fakeSsh, "escaped-wt");
+
+      const service = new HerdrCoreWorktreeService({
+        stateDir,
+        detectPr: async () => null,
+      });
+      const res = await service.createWorktree({
+        repo_path: repo,
+        worktree_root: path.join(symlinkDir, "escaped-wt"),
+        slug: "escape-attempt",
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.status).toBe(403);
+        expect(res.code).toBe("SENSITIVE_FILE_BLOCKED");
+      }
+      expect(existsSync(nestedInsideSsh)).toBe(false);
+    }
+
+    // 2. Windows UNC and device namespace paths MUST be rejected across all worktree APIs.
+    const winService = new HerdrCoreWorktreeService({
+      stateDir: "C:\\Users\\Alice\\AppData\\Roaming\\LingerX\\worktrees",
+      platform: "win32",
+      detectPr: async () => null,
+    });
+    for (const badWinPath of [
+      "\\\\attacker.example\\share\\repo",
+      "\\\\.\\PhysicalDrive0",
+      "\\\\?\\UNC\\attacker.example\\share",
+      "C:\\Users\\Alice\\repo\n--evil",
+    ]) {
+      const createRes = await winService.createWorktree({
+        repo_path: badWinPath,
+      });
+      expect(createRes.ok).toBe(false);
+      if (!createRes.ok) expect(createRes.code).toBe("INVALID_PATH");
+
+      const treeRes = await winService.inspectTree(badWinPath);
+      expect(treeRes.ok).toBe(false);
+      if (!treeRes.ok) expect(treeRes.code).toBe("INVALID_PATH");
+
+      const openRes = await winService.openInApp({
+        path: badWinPath,
+        app: "vscode",
+      });
+      expect(openRes.ok).toBe(false);
+      if (!openRes.ok) expect(openRes.code).toBe("INVALID_PATH");
+    }
+
+    // 3. Broad disallowed roots (e.g. a local terminal sitting in $HOME or os.tmpdir())
+    //    MUST NOT authorize openInApp for unrelated folders; macOS bundle extensions are blocked.
+    const unrelatedDir = mkdtempSync(path.join(os.tmpdir(), "linger-unauth-"));
+    tempDirs.push(unrelatedDir);
+    const openPath = vi.fn(async () => "");
+    const runAppCommand = vi.fn(async () => undefined);
+    const scopedService = new HerdrCoreWorktreeService({
+      stateDir,
+      platform: process.platform,
+      openPath,
+      runAppCommand,
+      getAllowedOpenRoots: async () => [os.homedir(), os.tmpdir(), "/", repo],
+    });
+    const escalated = await scopedService.openInApp({
+      path: unrelatedDir,
+      app: "finder",
+    });
+    expect(escalated).toMatchObject({ ok: false, code: "PATH_NOT_ALLOWED" });
+    expect(openPath).not.toHaveBeenCalled();
+
+    for (const bundleName of ["Evil.workflow", "Evil.pkg", "Evil.prefpane"]) {
+      const bundleDir = path.join(repo, bundleName);
+      mkdirSync(bundleDir, { recursive: true });
+      const bundleRes = await scopedService.openInApp({
+        path: bundleDir,
+        app: "finder",
+      });
+      expect(bundleRes).toMatchObject({ ok: false, code: "PATH_NOT_ALLOWED" });
+    }
+  });
+
+  it("hardens inspectFile against FIFOs, symlink escapes, UTF-8 truncation boundaries, and symlinked ledgers", async () => {
+    const repo = createTempGitRepo();
+    const base = path.dirname(repo);
+    const stateDir = path.join(base, "wt-state");
+    const service = new HerdrCoreWorktreeService({
+      stateDir,
+      detectPr: async () => null,
+    });
+
+    // 1. UTF-8 truncation at maxBytes boundary does not emit broken surrogate/replacement chars.
+    const emojiLine = "😀".repeat(600); // 2400 bytes of 4-byte UTF-8 chars
+    writeFileSync(path.join(repo, "emoji.txt"), emojiLine, "utf8");
+    const truncRes = service.inspectFile(repo, "emoji.txt", 1025);
+    expect(truncRes.ok).toBe(true);
+    if (truncRes.ok) {
+      expect(truncRes.data.truncated).toBe(true);
+      expect(truncRes.data.content).not.toContain("\uFFFD");
+      expect(
+        Buffer.byteLength(truncRes.data.content, "utf8"),
+      ).toBeLessThanOrEqual(1025);
+    }
+
+    // 2. Directory path returns NOT_A_FILE.
+    const dirRead = service.inspectFile(repo, "src");
+    expect(dirRead.ok).toBe(false);
+    if (!dirRead.ok) expect(dirRead.code).toBe("NOT_A_FILE");
+
+    if (process.platform !== "win32") {
+      // 3. Symlink escaping workspace root and symlink pointing to `.env` are rejected.
+      const outsideSecret = path.join(base, "outside-secret.txt");
+      writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE", "utf8");
+      symlinkSync(outsideSecret, path.join(repo, "escape.txt"));
+      const escapeRes = service.inspectFile(repo, "escape.txt");
+      expect(escapeRes.ok).toBe(false);
+      if (!escapeRes.ok) expect(escapeRes.code).toBe("PATH_OUTSIDE_WORKSPACE");
+
+      symlinkSync(path.join(repo, ".env"), path.join(repo, "env-alias.txt"));
+      const aliasRes = service.inspectFile(repo, "env-alias.txt");
+      expect(aliasRes.ok).toBe(false);
+      if (!aliasRes.ok) expect(aliasRes.code).toBe("SENSITIVE_FILE_BLOCKED");
+
+      // 4. Named pipe (FIFO) MUST return 400 NOT_A_FILE immediately without hanging.
+      const fifoPath = path.join(repo, "blocking.fifo");
+      execFileSync("mkfifo", [fifoPath]);
+      const fifoRes = service.inspectFile(repo, "blocking.fifo");
+      expect(fifoRes.ok).toBe(false);
+      if (!fifoRes.ok) {
+        expect(fifoRes.status).toBe(400);
+        expect(fifoRes.code).toBe("NOT_A_FILE");
+      }
+
+      // 5. Symlinked ledger file worktrees.json is never followed/overwritten.
+      mkdirSync(stateDir, { recursive: true });
+      const victimFile = path.join(base, "victim.json");
+      writeFileSync(victimFile, "ORIGINAL_CONTENT", "utf8");
+      symlinkSync(victimFile, path.join(stateDir, "worktrees.json"));
+      const wt = await service.createWorktree({
+        repo_path: repo,
+        slug: "ledger-safe",
+      });
+      expect(wt.ok).toBe(true);
+      expect(execFileSync("cat", [victimFile], { encoding: "utf8" })).toBe(
+        "ORIGINAL_CONTENT",
+      );
+    }
+
+    // 6. pruneWorktrees(subdir) removes deleted worktree entries matching the repo main root.
+    const pruneStateDir = path.join(base, "wt-prune-state");
+    const pruneService = new HerdrCoreWorktreeService({
+      stateDir: pruneStateDir,
+      detectPr: async () => null,
+    });
+    const created = await pruneService.createWorktree({
+      repo_path: repo,
+      slug: "to-prune",
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    rmSync(created.data.path, { recursive: true, force: true });
+    const pruned = await pruneService.pruneWorktrees(path.join(repo, "src"));
+    expect(pruned.ok).toBe(true);
+    if (pruned.ok) {
+      expect(pruned.data.removed_paths).toContain(created.data.path);
     }
   });
 });

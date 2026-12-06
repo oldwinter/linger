@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -236,6 +237,11 @@ func TestTheInstallerLockSitsBesideTheStateDirectory(t *testing.T) {
 	tool := &Tool{StateDirectory: filepath.Join("/home", "u", "runtime", "localmodels", "state")}
 	if got := installerLockPath(tool); got != filepath.Join("/home", "u", "runtime", "localmodels", "operation.sqlite") {
 		t.Fatalf("lock = %q", got)
+	}
+	// Trailing path separators must still resolve beside state, never inside it.
+	trailing := &Tool{StateDirectory: filepath.Join("/home", "u", "runtime", "localmodels", "state") + string(filepath.Separator)}
+	if got := installerLockPath(trailing); got != filepath.Join("/home", "u", "runtime", "localmodels", "operation.sqlite") {
+		t.Fatalf("trailing lock = %q", got)
 	}
 }
 
@@ -496,6 +502,123 @@ func TestActLoadWaitsForInstallerLockAndJoinsOrRefreshes(t *testing.T) {
 		}
 		if load := callsWithPrefix(fake, "load "); len(load) != 0 {
 			t.Fatalf("started duplicate load after busy lock settled: %v", load)
+		}
+	})
+}
+
+func TestWaitForExistingInstallerLockReleaseTimeoutCancelAndSafety(t *testing.T) {
+	t.Run("missing_never_creates_file", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitForExistingInstallerLock(context.Background(), stateDir, 200*time.Millisecond, 10*time.Millisecond); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		lockPath := filepath.Join(filepath.Dir(stateDir), "operation.sqlite")
+		if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("WaitForExistingInstallerLock created %s: %v", lockPath, err)
+		}
+	})
+
+	t.Run("waits_until_release_across_concurrent_waiters", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state") + string(filepath.Separator)
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		release := holdInstallerLock(t, filepath.Join(root, "operation.sqlite"))
+
+		const waiters = 4
+		errs := make(chan error, waiters)
+		var wg sync.WaitGroup
+		for range waiters {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- waitForExistingInstallerLock(context.Background(), stateDir, 5*time.Second, 15*time.Millisecond)
+			}()
+		}
+		time.Sleep(60 * time.Millisecond)
+		select {
+		case err := <-errs:
+			t.Fatalf("waiter returned while lock was held: %v", err)
+		default:
+		}
+		release()
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("waiter failed after release: %v", err)
+			}
+		}
+	})
+
+	t.Run("timeout_and_cancel_never_report_idle", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		holdInstallerLock(t, filepath.Join(root, "operation.sqlite"))
+
+		if err := waitForExistingInstallerLock(context.Background(), stateDir, 80*time.Millisecond, 15*time.Millisecond); err == nil {
+			t.Fatal("expected timeout error while lock remained held")
+		}
+
+		// Already-cancelled context must return context.Canceled, never nil.
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := waitForExistingInstallerLock(cancelled, stateDir, time.Second, 10*time.Millisecond); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled err = %v, want context.Canceled", err)
+		}
+
+		// Mid-wait cancellation must also return context.DeadlineExceeded, never nil.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer shortCancel()
+		if err := waitForExistingInstallerLock(shortCtx, stateDir, 5*time.Second, 10*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shortCtx err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("hard_linked_and_symlinked_lock_files_are_not_trusted", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX hardlink/symlink trust semantics")
+		}
+		root := t.TempDir()
+		stateDir := filepath.Join(root, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "elsewhere.sqlite")
+		holdInstallerLock(t, target)
+		lockPath := filepath.Join(root, "operation.sqlite")
+		if err := os.Link(target, lockPath); err != nil {
+			t.Skipf("hard link unsupported on temp filesystem: %v", err)
+		}
+		if installerLockFileBusy(context.Background(), lockPath) {
+			t.Fatal("hard-linked operation.sqlite should not be trusted")
+		}
+	})
+
+	t.Run("unsafe_paths_and_group_writable_parent_are_skipped", func(t *testing.T) {
+		for _, bad := range []string{"", "relative/operation.sqlite", "//server/share/operation.sqlite", "/tmp/bad\x00/operation.sqlite"} {
+			if installerLockFileBusy(context.Background(), bad) {
+				t.Fatalf("installerLockFileBusy(%q) = true, want false", bad)
+			}
+		}
+		if runtime.GOOS == "windows" {
+			return
+		}
+		root := t.TempDir()
+		if err := os.Chmod(root, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(root, "operation.sqlite")
+		holdInstallerLock(t, lockPath)
+		if installerLockFileBusy(context.Background(), lockPath) {
+			t.Fatal("lock file in world-writable parent directory must not be trusted")
 		}
 	})
 }

@@ -1,3 +1,5 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+
 import {
   BaseWindow,
   WebContentsView,
@@ -47,6 +49,7 @@ import {
   SHELL_ORIGIN,
   type WindowLoadReason,
   type WindowLoadState,
+  allowAppSchemeRequest,
   framableHeaders,
   isOfflineOrigin,
   isSafeSubframeUrl,
@@ -254,6 +257,29 @@ const chrome = (
 
 // The offline page's code for an address it shows its own message for.
 const INVALID_SERVER = "invalid-server";
+const OFFLINE_TOKEN_PLACEHOLDER = "__LINGER_OFFLINE_TOKEN__";
+const MAX_OFFLINE_ACTION_BODY_BYTES = 16_384;
+
+const timingSafeTokenMatch = (expected: string, actual: string): boolean => {
+  if (!expected || !actual) return false;
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const actualBuf = Buffer.from(actual, "utf8");
+  return (
+    expectedBuf.length === actualBuf.length &&
+    timingSafeEqual(expectedBuf, actualBuf)
+  );
+};
+
+const embedOfflineToken = (pageHtml: string, token: string): string => {
+  if (pageHtml.includes(OFFLINE_TOKEN_PLACEHOLDER)) {
+    return pageHtml.replaceAll(OFFLINE_TOKEN_PLACEHOLDER, token);
+  }
+  const metaTag = `<meta name="linger-offline-token" content="${token}" />`;
+  if (/<\/head>/iu.test(pageHtml)) {
+    return pageHtml.replace(/<\/head>/iu, `${metaTag}</head>`);
+  }
+  return `${metaTag}${pageHtml}`;
+};
 
 const html = (body: string): Response =>
   new Response(body, {
@@ -321,11 +347,13 @@ export class WindowManagerModule implements Module {
   #lastLoadReason: WindowLoadReason | undefined;
   #pendingShow = false;
   #pendingShowBeforeStart = false;
+  #pendingNavigatePath: string | undefined;
   #revealTimer: NodeJS.Timeout | undefined;
   #pendingNavigationTimer: NodeJS.Immediate | undefined;
   #cleanupWindow: (() => void) | undefined;
   #updatingProgress: UpdatingProgressState | undefined;
   #updatingPageLoaded = false;
+  #offlineActionToken: string | undefined;
   // Tracks the active floating voice window, when there is one.
   #voiceWindow:
     | {
@@ -383,9 +411,11 @@ export class WindowManagerModule implements Module {
       },
       onShellThemeChange((colors) => this.#applyThemeColors(colors)),
       // The title bar's button labels are filled in when it loads.
-      ctx.bus.on("language.changed", () =>
-        this.#titlebar?.webContents.reload(),
-      ),
+      ctx.bus.on("language.changed", () => {
+        if (this.#titlebar && !this.#titlebar.webContents.isDestroyed()) {
+          this.#titlebar.webContents.reload();
+        }
+      }),
     );
     const shouldShow =
       !this.#options.background || this.#pendingShowBeforeStart;
@@ -396,6 +426,8 @@ export class WindowManagerModule implements Module {
   async stop(): Promise<void> {
     this.#quitting = true;
     this.#pendingShowBeforeStart = false;
+    this.#pendingNavigatePath = undefined;
+    this.#offlineActionToken = undefined;
     this.#clearRevealTimer();
     if (this.#pendingNavigationTimer !== undefined) {
       clearImmediate(this.#pendingNavigationTimer);
@@ -405,8 +437,11 @@ export class WindowManagerModule implements Module {
     protocol.unhandle("app");
     const win = this.#window;
     const cleanup = this.#cleanupWindow;
-    win?.destroy();
+    // Run window cleanup before destroy() because Electron's BaseWindow.destroy()
+    // tears down the native object before synchronously emitting "closed", making
+    // getters like window.contentView throw "Object has been destroyed".
     cleanup?.();
+    if (win && !win.isDestroyed()) win.destroy();
     this.#window = undefined;
     this.#titlebar = undefined;
     this.#content = undefined;
@@ -428,6 +463,40 @@ export class WindowManagerModule implements Module {
 
   webContents(): WebContents | undefined {
     return this.#content?.webContents;
+  }
+
+  // Delivers an in-app navigation intent to the SPA, queueing it until the
+  // configured server document finishes loading during cold start or recovery.
+  navigate(targetPath: string): void {
+    if (this.#quitting) return;
+    const contents = this.#content?.webContents;
+    if (this.#canDeliverNavigation(contents)) {
+      this.#pendingNavigatePath = undefined;
+      contents.send(IPC.windowNavigate, targetPath);
+      return;
+    }
+    this.#pendingNavigatePath = targetPath;
+  }
+
+  #canDeliverNavigation(
+    contents: WebContents | undefined,
+  ): contents is WebContents {
+    if (!contents || contents.isDestroyed() || contents.isLoading()) {
+      return false;
+    }
+    const currentUrl = contents.getURL();
+    if (!currentUrl || isOfflineOrigin(currentUrl)) return false;
+    const serverUrl = this.#serverUrl();
+    return Boolean(serverUrl && sameOrigin(currentUrl, serverUrl));
+  }
+
+  #flushPendingNavigation(contents: WebContents, loadedUrl: string): void {
+    if (!this.#pendingNavigatePath || contents.isDestroyed()) return;
+    const serverUrl = this.#serverUrl();
+    if (!serverUrl || !sameOrigin(loadedUrl, serverUrl)) return;
+    const targetPath = this.#pendingNavigatePath;
+    this.#pendingNavigatePath = undefined;
+    contents.send(IPC.windowNavigate, targetPath);
   }
 
   // Programmatically resizes the frameless Voice Mode capsule without toggling
@@ -784,19 +853,15 @@ export class WindowManagerModule implements Module {
       }
       this.#handlingClose = true;
       void hideDecision
-        .then(
-          async (shouldHide) => {
-            if (this.#quitting || window.isDestroyed()) return;
-            if (shouldHide) {
-              window.hide();
-              return;
-            }
-            await this.#quitFromCloseInner(window);
-          },
-          () => {
-            if (!this.#quitting && !window.isDestroyed()) window.hide();
-          },
-        )
+        .catch(() => false)
+        .then(async (shouldHide) => {
+          if (this.#quitting || window.isDestroyed()) return;
+          if (shouldHide) {
+            window.hide();
+            return;
+          }
+          await this.#quitFromCloseInner(window);
+        })
         .finally(() => {
           this.#handlingClose = false;
         });
@@ -806,7 +871,9 @@ export class WindowManagerModule implements Module {
       if (cleanedUp) return;
       cleanedUp = true;
       clearLayoutTimers();
-      window.contentView.off?.("bounds-changed", layout);
+      if (!window.isDestroyed()) {
+        window.contentView.off?.("bounds-changed", layout);
+      }
       this.#voiceWindow?.close();
       this.#previews.closeAll();
       if (titlebar && !titlebar.webContents.isDestroyed())
@@ -820,8 +887,10 @@ export class WindowManagerModule implements Module {
         this.#cleanupWindow = undefined;
         this.#pendingTargetOrigin = undefined;
         this.#showingShellPage = "none";
+        this.#offlineActionToken = undefined;
         this.#loadFailed = false;
         this.#pendingShow = false;
+        this.#pendingNavigatePath = undefined;
         this.#handlingClose = false;
       }
     };
@@ -988,6 +1057,7 @@ export class WindowManagerModule implements Module {
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = new URL(decision.targetUrl).origin;
     this.#showingShellPage = "none";
+    this.#offlineActionToken = undefined;
     this.#updatingProgress = undefined;
     this.#updatingPageLoaded = false;
     this.#loadFailed = false;
@@ -1143,6 +1213,7 @@ export class WindowManagerModule implements Module {
   // The title bar is a fixed local page: it never navigates or opens windows.
   #guardTitlebar(contents: WebContents): void {
     contents.on("will-navigate", (event) => event.preventDefault());
+    contents.on("will-frame-navigate", (event) => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: "deny" }));
     contents.on("will-attach-webview", (event) => event.preventDefault());
     contents.on("did-finish-load", () => this.#pushState());
@@ -1154,10 +1225,11 @@ export class WindowManagerModule implements Module {
     );
     // Redirects inside frames, such as a site in the link preview panel, stay
     // in their frame only when targeting a safe web URL (never app:// or file://).
-    contents.on("will-redirect", (event) => {
+    contents.on("will-redirect", (event, url) => {
+      const targetUrl = event.url || url;
       if (event.isMainFrame) {
-        this.#guard(event, event.url, contents.getURL());
-      } else if (!isSafeSubframeUrl(event.url)) {
+        this.#guard(event, targetUrl, contents.getURL());
+      } else if (!isSafeSubframeUrl(targetUrl)) {
         event.preventDefault();
       }
     });
@@ -1312,6 +1384,7 @@ export class WindowManagerModule implements Module {
       if (!isOffline) {
         this.#pendingTargetOrigin = undefined;
         this.#showingShellPage = "none";
+        this.#offlineActionToken = undefined;
         this.#loadFailed = false;
         if (this.#lastLoadReason !== undefined) {
           const durationMs =
@@ -1327,6 +1400,7 @@ export class WindowManagerModule implements Module {
             target: sanitizeTargetUrl(loadedUrl),
           });
         }
+        this.#flushPendingNavigation(contents, loadedUrl);
       }
       if (this.#openFromSetupAt === undefined) return;
       const target = this.#serverUrl();
@@ -1467,6 +1541,33 @@ export class WindowManagerModule implements Module {
         return true;
       },
     );
+    // Block any non-app:// origin (including sandboxed srcdoc/opaque frames)
+    // from issuing navigation or subresource requests to privileged app:// URLs.
+    target.webRequest.onBeforeRequest(
+      { urls: ["app://*/*"] },
+      (details, done) => {
+        const allowed = allowAppSchemeRequest({
+          url: details.url,
+          resourceType: details.resourceType,
+          ...(details.initiatorOrigin !== undefined
+            ? { initiatorOrigin: details.initiatorOrigin }
+            : {}),
+          ...(details.referrer !== undefined
+            ? { referrer: details.referrer }
+            : {}),
+          ...(details.frame?.url ? { frameUrl: details.frame.url } : {}),
+        });
+        if (!allowed) {
+          this.#ctx?.log.warn("window.app_scheme_request_blocked", {
+            resourceType: details.resourceType,
+            target: sanitizeTargetUrl(details.url),
+          });
+          done({ cancel: true });
+          return;
+        }
+        done({});
+      },
+    );
     // Frames in the app's own page, such as the link preview panel.
     target.webRequest.onHeadersReceived((details, done) => {
       const contents = this.#content?.webContents;
@@ -1500,13 +1601,19 @@ export class WindowManagerModule implements Module {
     return () => {
       target.setPermissionRequestHandler(null);
       target.setPermissionCheckHandler(null);
+      target.webRequest.onBeforeRequest(null);
       target.webRequest.onHeadersReceived(null);
     };
   }
 
-  #isTrustedOfflineAction(request: Request): boolean {
-    if (request.method !== "GET") return false;
+  #isTrustedOfflineAction(
+    request: Request,
+    formParams: URLSearchParams,
+  ): boolean {
+    if (request.method !== "POST") return false;
     if (this.#showingShellPage === "none") return false;
+    const expectedToken = this.#offlineActionToken;
+    if (!expectedToken) return false;
     const contents = this.#content?.webContents;
     if (contents && !contents.isDestroyed?.()) {
       const currentUrl = contents.getURL();
@@ -1517,18 +1624,27 @@ export class WindowManagerModule implements Module {
     const fetchMode = request.headers.get("sec-fetch-mode");
     if (fetchMode && fetchMode !== "navigate") return false;
     const originHeader = request.headers.get("origin");
-    if (
-      originHeader &&
-      originHeader !== "null" &&
-      !isOfflineOrigin(originHeader)
-    )
-      return false;
+    if (originHeader && !isOfflineOrigin(originHeader)) return false;
     const referrer = request.headers.get("referer") || request.referrer;
     if (referrer && !isOfflineOrigin(referrer)) return false;
-    return true;
+    return timingSafeTokenMatch(expectedToken, formParams.get("token") ?? "");
   }
 
-  #serveApp(request: Request): Response {
+  async #parseOfflineActionForm(
+    request: Request,
+  ): Promise<URLSearchParams | undefined> {
+    try {
+      const body = await request.text();
+      if (Buffer.byteLength(body, "utf8") > MAX_OFFLINE_ACTION_BODY_BYTES) {
+        return undefined;
+      }
+      return new URLSearchParams(body);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #serveApp(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.host === "shell" && url.pathname === "/titlebar")
       return html(this.#localize(titlebarHtml, titlebarMessages));
@@ -1549,49 +1665,69 @@ export class WindowManagerModule implements Module {
       url.pathname === "/setup" ||
       url.pathname === "/reset" ||
       url.pathname === "/connect";
-    if (isOfflineAction && !this.#isTrustedOfflineAction(request)) {
-      this.#ctx?.log.warn("window.offline_action_rejected", {
-        pathname: url.pathname,
-      });
-      return new Response(null, { status: 403 });
+    if (isOfflineAction) {
+      const formParams =
+        request.method === "POST"
+          ? await this.#parseOfflineActionForm(request)
+          : undefined;
+      if (!formParams || !this.#isTrustedOfflineAction(request, formParams)) {
+        this.#ctx?.log.warn("window.offline_action_rejected", {
+          pathname: url.pathname,
+          method: request.method,
+        });
+        return new Response(null, { status: 403 });
+      }
+      // The start failure page's Show Logs and Save Diagnostics.
+      if (url.pathname === "/logs" || url.pathname === "/diagnostics") {
+        const diagnostics = this.#ctx!.get<DiagnosticsModule>("Diagnostics");
+        void (
+          url.pathname === "/logs" ? diagnostics.openLogs() : diagnostics.save()
+        ).catch((error: unknown) =>
+          this.#ctx?.log.warn("window.diagnostics_failed", {
+            error: String(error),
+          }),
+        );
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === "/send") {
+        void sendWithPrompts(
+          this.#ctx!.get<DiagnosticsModule>("Diagnostics").sender,
+          diagnosticsDialogs(() => this.#window, this.#language().t),
+        );
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === "/restart") {
+        this.#ctx!.bus.emit("local-server.retry");
+        return new Response(null, { status: 204 });
+      }
+      // Back to setup from the server address form, or, from the start failure
+      // page, setting this computer up again.
+      if (url.pathname === "/setup" || url.pathname === "/reset") {
+        this.#offlineActionToken = undefined;
+        this.hide();
+        if (url.pathname === "/reset")
+          this.#ctx!.bus.emit("local-server.reset");
+        else this.#ctx!.bus.emit("setup.open");
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === "/connect") {
+        const server = formParams.get("server") ?? "";
+        if (!this.setServer(server)) {
+          this.#loadOffline(INVALID_SERVER);
+        } else {
+          this.#offlineActionToken = undefined;
+        }
+        return new Response(null, { status: 204 });
+      }
     }
-    // The start failure page's Show Logs and Save Diagnostics.
-    if (url.pathname === "/logs" || url.pathname === "/diagnostics") {
-      const diagnostics = this.#ctx!.get<DiagnosticsModule>("Diagnostics");
-      void (
-        url.pathname === "/logs" ? diagnostics.openLogs() : diagnostics.save()
-      ).catch((error: unknown) =>
-        this.#ctx?.log.warn("window.diagnostics_failed", {
-          error: String(error),
-        }),
-      );
-      return new Response(null, { status: 204 });
+    if (request.method !== "GET" || url.pathname !== "/") {
+      return new Response(null, { status: 404 });
     }
-    if (url.pathname === "/send") {
-      void sendWithPrompts(
-        this.#ctx!.get<DiagnosticsModule>("Diagnostics").sender,
-        diagnosticsDialogs(() => this.#window, this.#language().t),
-      );
-      return new Response(null, { status: 204 });
-    }
-    if (url.pathname === "/restart") {
-      this.#ctx!.bus.emit("local-server.retry");
-      return new Response(null, { status: 204 });
-    }
-    // Back to setup from the server address form, or, from the start failure
-    // page, setting this computer up again.
-    if (url.pathname === "/setup" || url.pathname === "/reset") {
-      this.hide();
-      if (url.pathname === "/reset") this.#ctx!.bus.emit("local-server.reset");
-      else this.#ctx!.bus.emit("setup.open");
-      return new Response(null, { status: 204 });
-    }
-    if (url.pathname === "/connect") {
-      if (!this.setServer(url.searchParams.get("server") ?? ""))
-        this.#loadOffline(INVALID_SERVER);
-      return new Response(null, { status: 204 });
-    }
-    return html(this.#localize(offlineHtml, offlineMessages));
+    const token = randomBytes(32).toString("hex");
+    this.#offlineActionToken = token;
+    return html(
+      embedOfflineToken(this.#localize(offlineHtml, offlineMessages), token),
+    );
   }
 
   #language(): LanguageModule {

@@ -19,6 +19,8 @@ const (
 	// Tells the managed Pi extension to defer external MCP servers behind
 	// tool_search on constrained (<= 64K) local model context windows.
 	piDeferExternalMCPEnvKey = "LINGER_PI_DEFER_EXTERNAL_MCP"
+	// The resolved non-WSL Git Bash executable on Windows passed to Pi's bash tool.
+	piGitBashPathEnvKey = "LINGER_PI_GIT_BASH_PATH"
 )
 
 // piMCPWiring is the managed MCP set prepared for one Pi process. A zero

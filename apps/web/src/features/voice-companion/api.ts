@@ -1,9 +1,13 @@
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
 
 import type {
+  AudioTranscribeRequest,
+  AudioTranscribeResponse,
   BriefingSessionView,
   CoachCard,
   CoachCardCategory,
+  DjSpeakRequest,
+  DjSpeakResponse,
   GenerateBriefingRequest,
   MeetingCoachStateSnapshot,
   PlaybackCommandRequest,
@@ -70,6 +74,11 @@ export interface VoiceCompanionClient {
     briefingId: string,
     command: PlaybackCommandRequest,
   ): Promise<PlaybackCommandResponse>;
+  getChapterAudioUrl(briefingId: string, chapterIndex: number): string;
+  transcribeAudio(
+    input: AudioTranscribeRequest,
+  ): Promise<AudioTranscribeResponse>;
+  speakDjDrop(input: DjSpeakRequest): Promise<DjSpeakResponse>;
   getMeetingCoachState(
     category?: CoachCardCategory,
     signal?: AbortSignal,
@@ -187,9 +196,18 @@ export function createVoiceCompanionClient(
       });
     }
 
+    const contentType =
+      response.headers.get("content-type")?.toLowerCase() ?? "";
     const text = await response.text();
     if (!text.trim()) {
       return {} as T;
+    }
+    if (contentType.includes("text/html") || text.trimStart().startsWith("<")) {
+      throw new VoiceCompanionApiError({
+        status: 404,
+        code: "NOT_FOUND",
+        message: "Voice companion API route is not mounted on this host.",
+      });
     }
     return JSON.parse(text) as T;
   }
@@ -215,6 +233,18 @@ export function createVoiceCompanionClient(
       requestJson(`/briefings/${encodeURIComponent(briefingId)}/playback`, {
         method: "POST",
         body: command,
+      }),
+    getChapterAudioUrl: (briefingId, chapterIndex) =>
+      `${baseUrl}/briefings/${encodeURIComponent(briefingId)}/chapters/${chapterIndex}/audio`,
+    transcribeAudio: (input) =>
+      requestJson<AudioTranscribeResponse>("/audio/transcribe", {
+        method: "POST",
+        body: input,
+      }),
+    speakDjDrop: (input) =>
+      requestJson<DjSpeakResponse>("/dj/speak", {
+        method: "POST",
+        body: input,
       }),
     getMeetingCoachState: (category, signal) =>
       requestJson("/meeting-coach/state", {

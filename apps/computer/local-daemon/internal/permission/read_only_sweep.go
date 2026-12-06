@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -160,7 +161,7 @@ var readOnlySweepExplicitlyBlockedTools = map[string]string{
 // EvaluateReadOnlySweep enforces the deterministic code-level policy for a
 // single tool invocation under PolicyModeReadOnlySweep. It never delegates to
 // an LLM judge or human approval card: every call is strictly Allow or Deny.
-func EvaluateReadOnlySweep(request Request, _ string) Verdict {
+func EvaluateReadOnlySweep(request Request, workspace string) Verdict {
 	tool := strings.TrimSpace(request.Action.Tool)
 	if tool == "" {
 		return sweepDeny("missing tool name")
@@ -176,17 +177,104 @@ func EvaluateReadOnlySweep(request Request, _ string) Verdict {
 		return sweepDeny(reason)
 	}
 	if readOnlySweepFileTools[tool] {
+		if reason := checkReadOnlySweepProtectedPaths(tool, request.Action.Input, workspace); reason != "" {
+			return sweepDeny(reason)
+		}
 		return Verdict{Decision: Allow}
 	}
 	if readOnlySweepShellTools[tool] {
 		command := extractSweepCommand(request.Action)
-		if ok, reason := EvaluateReadOnlySweepCommand(command); ok {
+		ok, reason := EvaluateReadOnlySweepCommand(command)
+		if ok {
 			return Verdict{Decision: Allow}
-		} else {
-			return sweepDeny(reason)
 		}
+		return sweepDeny(reason)
 	}
 	return sweepDeny(fmt.Sprintf("tool %q is not in the read_only_sweep allowlist", tool))
+}
+
+var readOnlySweepPathKeys = map[string]bool{
+	"file_path":      true,
+	"filepath":       true,
+	"path":           true,
+	"target_file":    true,
+	"target_path":    true,
+	"directory":      true,
+	"dir":            true,
+	"directory_path": true,
+	"search_path":    true,
+	"search_dir":     true,
+	"absolute_path":  true,
+	"root":           true,
+	"cwd":            true,
+	"file":           true,
+	"files":          true,
+	"paths":          true,
+}
+
+func checkReadOnlySweepProtectedPaths(tool, inputJSON, workspace string) string {
+	trimmed := strings.TrimSpace(inputJSON)
+	if trimmed == "" {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return ""
+	}
+	isGlobTool := strings.EqualFold(tool, "glob") || strings.EqualFold(tool, "find_by_name")
+	var paths []string
+	collectSweepPaths(payload, isGlobTool, &paths)
+	for _, candidate := range paths {
+		if isSweepProtectedPath(candidate, workspace) {
+			return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
+		}
+	}
+	return ""
+}
+
+func collectSweepPaths(node any, includePattern bool, out *[]string) {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	for k, v := range m {
+		lowerKey := strings.ToLower(strings.TrimSpace(k))
+		isPathKey := readOnlySweepPathKeys[lowerKey] || (includePattern && (lowerKey == "pattern" || lowerKey == "glob"))
+		switch typed := v.(type) {
+		case string:
+			if isPathKey && strings.TrimSpace(typed) != "" {
+				*out = append(*out, typed)
+			}
+		case []any:
+			for _, elem := range typed {
+				if isPathKey {
+					if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
+						*out = append(*out, s)
+					}
+				}
+				collectSweepPaths(elem, includePattern, out)
+			}
+		case map[string]any:
+			collectSweepPaths(typed, includePattern, out)
+		}
+	}
+}
+
+func isSweepProtectedPath(candidate, workspace string) bool {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return false
+	}
+	if workspace != "" && filepath.IsAbs(workspace) && filepath.IsAbs(trimmed) {
+		if rel, err := filepath.Rel(workspace, filepath.Clean(trimmed)); err == nil &&
+			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return IsProtectedWorkspacePath(rel)
+		}
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return hasProtectedSegment(strings.ReplaceAll(trimmed, `\`, "/"), false)
+	}
+	return IsProtectedWorkspacePath(trimmed)
 }
 
 func sweepDeny(reason string) Verdict {

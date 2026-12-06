@@ -68,4 +68,33 @@ describe("SegmentedTabs", () => {
     fireEvent.keyDown(accounts, { key: "ArrowRight" });
     expect(accounts).toHaveAttribute("aria-selected", "true");
   });
+
+  it("applies horizontal overflow containment and non-shrinking single-line tab classes", () => {
+    render(
+      <SegmentedTabs
+        className="custom-track"
+        items={[
+          { id: "speed", label: "Pure Speed" },
+          { id: "agent", label: "Real Agent Probe" },
+        ]}
+        label="Benchmark ranking axis"
+        onChange={() => {}}
+        value="speed"
+      />,
+    );
+
+    const tablist = screen.getByRole("tablist", {
+      name: "Benchmark ranking axis",
+    });
+    expect(tablist).toHaveClass(
+      "max-w-full",
+      "shrink-0",
+      "overflow-x-auto",
+      "custom-track",
+    );
+
+    for (const tab of screen.getAllByRole("tab")) {
+      expect(tab).toHaveClass("shrink-0", "whitespace-nowrap");
+    }
+  });
 });

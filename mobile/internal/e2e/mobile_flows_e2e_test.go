@@ -525,19 +525,35 @@ func TestMobileE2EDelegatedSpecialistWorkItemAndExternalAccessApproval(t *testin
 		t.Fatalf("expected Open source thread CTA on valid Slack card, texts=%v", liveTexts)
 	}
 
-	// First Grant access fails (403) -> error banner + inline error + store.Notify() fire.
+	// First Grant access (2-step high-risk confirmation) fails (403) -> error banner + inline error + store.Notify() fire.
 	beforeErrNotify := notifyCount.Load()
 	if err := ttLive.Click("Grant access"); err != nil {
 		t.Fatalf("click Grant access (error): %v", err)
 	}
-	e2eWaitUntil(t, 4*time.Second, func() bool {
+	ttLive.Frame()
+	if !ttLive.HasText("Confirm Approval") {
+		t.Fatalf("expected 2-step Confirm Approval after 1st Grant access tap, texts=%v", ttLive.Texts())
+	}
+	if err := ttLive.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval (error): %v", err)
+	}
+	e2eWaitUntil(t, 5*time.Second, func() bool {
 		ttLive.Frame()
-		return store.Snapshot().TransientError != "" && notifyCount.Load() > beforeErrNotify+1 && ttLive.HasText("Grant access")
+		errTxt := store.Snapshot().TransientError
+		return strings.Contains(errTxt, "Sponsor confirmation required") &&
+			notifyCount.Load() > beforeErrNotify+1 &&
+			!ttLive.HasText(i18n.T("decision.granting_access")) &&
+			ttLive.HasText("Grant access") &&
+			ttLive.HasText(errTxt)
 	})
 
-	// Retry Grant access -> succeeds; Decline remaining card -> clears inbox.
+	// Retry Grant access (2-step high-risk confirmation) -> succeeds; Decline remaining card -> clears inbox.
 	if err := ttLive.Click("Grant access"); err != nil {
 		t.Fatalf("click Grant access (retry): %v", err)
+	}
+	ttLive.Frame()
+	if err := ttLive.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval (retry): %v", err)
 	}
 	e2eWaitUntil(t, 4*time.Second, func() bool {
 		ttLive.Frame()

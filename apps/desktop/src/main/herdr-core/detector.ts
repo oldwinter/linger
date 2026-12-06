@@ -31,6 +31,29 @@ export interface HerdrCoreDetectorDeps {
 const DEFAULT_SESSION = "default";
 const VERSION_TIMEOUT_MS = 3_000;
 const START_TIMEOUT_MS = 10_000;
+const MAX_PATH_LENGTH = 4096;
+const WINDOWS_DRIVE_ABSOLUTE = /^[A-Za-z]:[\\/]/u;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/u;
+
+function isSafeAbsolutePath(
+  candidate: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (
+    candidate.length === 0 ||
+    candidate.length > MAX_PATH_LENGTH ||
+    CONTROL_CHAR_PATTERN.test(candidate)
+  ) {
+    return false;
+  }
+  if (platform === "win32") {
+    // Require local drive-absolute paths; reject relative, root-relative (\foo),
+    // UNC network shares (\\host\share), and device namespace paths (\\.\ / \\?\).
+    return WINDOWS_DRIVE_ABSOLUTE.test(candidate);
+  }
+  return path.posix.isAbsolute(candidate) && !candidate.startsWith("//");
+}
 
 function defaultIsSocket(candidate: string): boolean {
   try {
@@ -56,6 +79,7 @@ function defaultIsExecutable(candidate: string): boolean {
     const info = statSync(candidate);
     if (!info.isFile()) return false;
     if (process.platform === "win32") return true;
+    if ((info.mode & 0o002) !== 0) return false;
     return (info.mode & 0o111) !== 0;
   } catch {
     return false;
@@ -125,16 +149,18 @@ export function resolveHerdrCoreSocketPath(options: {
 }): string | null {
   const { platform, env, homeDir } = options;
   const session = resolveHerdrCoreSession(env);
-  const pathApi = platform === "win32" ? path.win32 : path.posix;
 
   const override = env.HC_SOCKET?.trim();
-  if (override && pathApi.isAbsolute(override)) {
+  if (override && isSafeAbsolutePath(override, platform)) {
     return override;
   }
 
   if (platform === "win32") {
+    const rawLocalAppData = env.LOCALAPPDATA?.trim();
     const localAppData =
-      env.LOCALAPPDATA?.trim() || path.win32.join(homeDir, "AppData", "Local");
+      rawLocalAppData && isSafeAbsolutePath(rawLocalAppData, platform)
+        ? rawLocalAppData
+        : path.win32.join(homeDir, "AppData", "Local");
     return path.win32.join(
       localAppData,
       "herdr-core",
@@ -145,7 +171,7 @@ export function resolveHerdrCoreSocketPath(options: {
 
   const xdgState = env.XDG_STATE_HOME?.trim();
   const stateRoot =
-    xdgState && path.posix.isAbsolute(xdgState)
+    xdgState && isSafeAbsolutePath(xdgState, platform)
       ? xdgState
       : path.posix.join(homeDir, ".local", "state");
 
@@ -165,7 +191,7 @@ function candidateBinaryPaths(options: {
   const candidates: string[] = [];
 
   const installDir = env.HC_INSTALL_DIR?.trim();
-  if (installDir) {
+  if (installDir && isSafeAbsolutePath(installDir, platform)) {
     for (const name of binaryNames) {
       candidates.push(pathApi.join(installDir, name));
     }
@@ -174,15 +200,18 @@ function candidateBinaryPaths(options: {
   const pathEnv = env.PATH ?? env.Path ?? "";
   for (const dir of pathEnv.split(delimiter)) {
     const trimmed = dir.trim();
-    if (!trimmed) continue;
+    if (!trimmed || !isSafeAbsolutePath(trimmed, platform)) continue;
     for (const name of binaryNames) {
       candidates.push(pathApi.join(trimmed, name));
     }
   }
 
   if (isWindows) {
+    const rawLocalAppData = env.LOCALAPPDATA?.trim();
     const localAppData =
-      env.LOCALAPPDATA?.trim() || pathApi.join(homeDir, "AppData", "Local");
+      rawLocalAppData && isSafeAbsolutePath(rawLocalAppData, platform)
+        ? rawLocalAppData
+        : pathApi.join(homeDir, "AppData", "Local");
     candidates.push(
       pathApi.join(localAppData, "Programs", "herdr-core", "hc.exe"),
       pathApi.join(localAppData, "herdr-core", "hc.exe"),
@@ -266,6 +295,43 @@ export function hasExistingHerdrCoreState(options: {
       : []),
   ];
   return candidates.some((candidate) => exists(candidate));
+}
+
+/**
+ * Fast, zero-subprocess readiness probe for background activity polling.
+ * Inspects only the shared Unix socket / Windows pipe without spawning
+ * `hc --version` or `hc server status --json`.
+ */
+export function probeHerdrCoreFast(
+  deps: HerdrCoreDetectorDeps = {},
+  cachedDetection?: HerdrCoreDetection,
+): HerdrCoreDetection {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const homeDir = deps.homeDir ?? os.homedir();
+  const exists = deps.exists ?? existsSync;
+  const isSocket = deps.isSocket ?? defaultIsSocket;
+
+  const session = resolveHerdrCoreSession(env);
+  const socketPath = resolveHerdrCoreSocketPath({ platform, env, homeDir });
+  const running = Boolean(
+    socketPath &&
+    (platform === "win32" ? exists(socketPath) : isSocket(socketPath)),
+  );
+  const binaryPath = cachedDetection?.binaryPath ?? null;
+
+  return {
+    installed:
+      Boolean(binaryPath) || running || Boolean(cachedDetection?.installed),
+    running,
+    binaryPath,
+    socketPath,
+    session,
+    platform,
+    sharedCore: true,
+    version: cachedDetection?.version ?? null,
+    installHint: herdrCoreInstallHint(platform),
+  };
 }
 
 /**

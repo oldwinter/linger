@@ -291,6 +291,12 @@ func TestTriggerSkips(t *testing.T) {
 		{name: "non-HTTP web origin", target: target("2.0.0"), prepare: func(t *testing.T, root string, _ *Options) {
 			writeFile(t, filepath.Join(root, "web-origin"), "ftp://web.example.test\n", 0o600)
 		}},
+		{name: "non-loopback plain HTTP web origin", target: target("2.0.0"), prepare: func(t *testing.T, root string, _ *Options) {
+			writeFile(t, filepath.Join(root, "web-origin"), "http://10.0.0.5:31037\n", 0o600)
+		}},
+		{name: "remote domain plain HTTP web origin", target: target("2.0.0"), prepare: func(t *testing.T, root string, _ *Options) {
+			writeFile(t, filepath.Join(root, "web-origin"), "http://web.example.test\n", 0o600)
+		}},
 		{name: "missing web origin", target: target("2.0.0"), prepare: func(t *testing.T, root string, _ *Options) {
 			if err := os.Remove(filepath.Join(root, "web-origin")); err != nil {
 				t.Fatal(err)
@@ -338,8 +344,8 @@ func TestAnyOtherBuildIsATarget(t *testing.T) {
 	}
 	cases := map[string]func(t *testing.T, root string, options *Options){
 		"build of an older version": func(_ *testing.T, _ string, o *Options) { o.ReleaseVersion = "9.0.0" },
-		"plain HTTP origin": func(t *testing.T, root string, _ *Options) {
-			writeFile(t, filepath.Join(root, "web-origin"), "http://10.0.0.5:31037\n", 0o600)
+		"loopback plain HTTP origin": func(t *testing.T, root string, _ *Options) {
+			writeFile(t, filepath.Join(root, "web-origin"), "http://127.0.0.1:31037\n", 0o600)
 		},
 	}
 	for name, prepare := range cases {

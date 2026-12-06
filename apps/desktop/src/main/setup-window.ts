@@ -7,6 +7,8 @@ import {
   nativeImage,
   session,
   shell,
+  type Cookie,
+  type Event as ElectronEvent,
   type IpcMainInvokeEvent,
   type Session,
 } from "electron";
@@ -91,6 +93,46 @@ const HARNESS_ICONS: Readonly<Record<string, Uint8Array>> = {
 };
 // Its own session: the setup page never sees the server's cookies.
 const PARTITION = "linger-setup";
+const COOKIE_REFRESH_DEBOUNCE_MS = 150;
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1";
+}
+
+function cookieMatchesTargetOrigin(
+  cookie: Pick<Cookie, "domain" | "secure"> | undefined,
+  serverUrl: string | undefined,
+): boolean {
+  if (!cookie?.domain || !serverUrl) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(serverUrl);
+  } catch {
+    return false;
+  }
+  const targetHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  const rawDomain = cookie.domain
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "");
+  if (!targetHost || !rawDomain) return false;
+  if (
+    cookie.secure &&
+    parsed.protocol === "http:" &&
+    !isLoopbackHostname(targetHost)
+  ) {
+    return false;
+  }
+  if (rawDomain.startsWith(".")) {
+    const suffix = rawDomain.slice(1);
+    return (
+      suffix.length > 0 &&
+      (targetHost === suffix || targetHost.endsWith(`.${suffix}`))
+    );
+  }
+  return targetHost === rawDomain;
+}
 
 // The first-run window (setup, sign-in, connect, permissions). The main
 // window stays hidden until setup finishes or the user asks for it.
@@ -109,9 +151,14 @@ export class SetupWindowModule implements Module {
   #ctx: ModuleContext | undefined;
   #window: BrowserWindow | undefined;
   #windowShown = false;
+  #windowHidden = false;
   #started = false;
   #stopping = false;
   #signedIn = false;
+  #cookieListenerAttached = false;
+  #cookieRefreshTimer: NodeJS.Timeout | undefined;
+  #signedInRefresh: Promise<void> | undefined;
+  #signedInRefreshQueued = false;
   // The runtime's sign-in was waiting on the browser.
   #runtimeSigningIn = false;
   // Re-check local models when returning from NVIDIA App or a driver download.
@@ -173,8 +220,10 @@ export class SetupWindowModule implements Module {
       return this.#state();
     });
     const push = (): void => this.#push();
-    // Signing in happens in the main window; its cookies tell us when.
-    const onCookie = (): void => void this.#refreshSignedIn().then(push);
+    const onServerChange = (): void => {
+      if (!this.#isCookieWatchActive()) return;
+      void this.#refreshSignedIn().then(push);
+    };
     // The account file exists once the installation is ready.
     const onLocal = (): void => {
       // Back from signing in to the runtime in the browser: setup comes to
@@ -188,11 +237,10 @@ export class SetupWindowModule implements Module {
       if (local.status().phase === "ready")
         void this.#refreshAccount().then(push);
     };
-    session.defaultSession.cookies.on("changed", onCookie);
     this.#unsubscribe.push(
       () => ipcMain.removeHandler(SETUP_IPC.state),
       () => ipcMain.removeHandler(SETUP_IPC.run),
-      () => session.defaultSession.cookies.off("changed", onCookie),
+      () => this.#detachCookieListener(),
       () => pages.protocol.unhandle("app"),
       onShellThemeChange((colors) => {
         if (this.#window && !this.#window.isDestroyed())
@@ -209,8 +257,8 @@ export class SetupWindowModule implements Module {
       ctx.bus.on("power.changed", push),
       ctx.bus.on("grants.changed", push),
       ctx.bus.on("local-server.changed", onLocal),
-      ctx.bus.on("server.changed", onCookie),
-      ctx.bus.on("server.moved", onCookie),
+      ctx.bus.on("server.changed", onServerChange),
+      ctx.bus.on("server.moved", onServerChange),
       ctx.bus.on("setup.open", () => this.show()),
       ctx.bus.on("language.changed", () => {
         const win = this.#window;
@@ -233,11 +281,13 @@ export class SetupWindowModule implements Module {
   async stop(): Promise<void> {
     this.#stopping = true;
     this.#started = false;
+    this.#detachCookieListener();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#account?.dispose();
     this.#window?.destroy();
     this.#window = undefined;
     this.#windowShown = false;
+    this.#windowHidden = false;
   }
 
   isStarted(): boolean {
@@ -262,6 +312,8 @@ export class SetupWindowModule implements Module {
   show(): void {
     if (!this.#ctx || this.#stopping) return;
     if (this.#window && !this.#window.isDestroyed()) {
+      this.#windowHidden = false;
+      this.#attachCookieListener();
       if (process.env.LINGER_NO_FOCUS === "1") {
         this.#window.showInactive();
       } else {
@@ -300,10 +352,19 @@ export class SetupWindowModule implements Module {
     contents.setWindowOpenHandler(() => ({ action: "deny" }));
     contents.on("will-attach-webview", (event) => event.preventDefault());
     this.#windowShown = false;
+    this.#windowHidden = false;
     window.on("show", () => {
-      if (this.#window !== window || this.#windowShown) return;
+      if (this.#window !== window) return;
+      this.#windowHidden = false;
+      this.#attachCookieListener();
+      if (this.#windowShown) return;
       this.#windowShown = true;
       this.#push();
+    });
+    window.on("hide", () => {
+      if (this.#window !== window) return;
+      this.#windowHidden = true;
+      this.#detachCookieListener();
     });
     window.once("ready-to-show", () => {
       if (process.env.LINGER_NO_FOCUS === "1") {
@@ -324,6 +385,8 @@ export class SetupWindowModule implements Module {
         this.#window = undefined;
         this.#stateLoadedForWindow = false;
         this.#windowShown = false;
+        this.#windowHidden = false;
+        this.#detachCookieListener();
       }
       this.#account?.hide();
       // Idle background pre-staging stops when setup closes before Install is
@@ -338,6 +401,7 @@ export class SetupWindowModule implements Module {
     });
     this.#window = window;
     this.#stateLoadedForWindow = false;
+    this.#attachCookieListener();
     void window.loadURL(SETUP_URL).catch(() => undefined);
     // Whether this computer can serve a local model, found out while the
     // page is read; reopening Setup after a previous check triggers a fresh
@@ -705,12 +769,95 @@ export class SetupWindowModule implements Module {
     };
   }
 
+  #isCookieWatchActive(): boolean {
+    return (
+      this.#started && !this.#stopping && this.visible() && !this.#windowHidden
+    );
+  }
+
+  #onCookieChanged = (
+    _event: ElectronEvent,
+    cookie: Cookie,
+    cause: string,
+  ): void => {
+    if (!this.#isCookieWatchActive()) return;
+    // Electron emits an immediate "overwrite" removal right before the new cookie arrives.
+    if (cause === "overwrite") return;
+    if (!cookieMatchesTargetOrigin(cookie, this.#ctx?.config.get().serverUrl)) {
+      return;
+    }
+    this.#scheduleSignedInRefresh();
+  };
+
+  #attachCookieListener(): void {
+    if (this.#cookieListenerAttached || this.#stopping || !this.#started) {
+      return;
+    }
+    session.defaultSession.cookies.on("changed", this.#onCookieChanged);
+    this.#cookieListenerAttached = true;
+  }
+
+  #detachCookieListener(): void {
+    if (this.#cookieRefreshTimer) {
+      clearTimeout(this.#cookieRefreshTimer);
+      this.#cookieRefreshTimer = undefined;
+    }
+    this.#signedInRefreshQueued = false;
+    if (!this.#cookieListenerAttached) return;
+    session.defaultSession.cookies.off("changed", this.#onCookieChanged);
+    this.#cookieListenerAttached = false;
+  }
+
+  #scheduleSignedInRefresh(): void {
+    if (!this.#isCookieWatchActive()) return;
+    if (this.#cookieRefreshTimer) {
+      clearTimeout(this.#cookieRefreshTimer);
+    }
+    this.#cookieRefreshTimer = setTimeout(() => {
+      this.#cookieRefreshTimer = undefined;
+      if (!this.#isCookieWatchActive()) return;
+      void this.#refreshSignedIn().then(() => this.#push());
+    }, COOKIE_REFRESH_DEBOUNCE_MS);
+    this.#cookieRefreshTimer.unref?.();
+  }
+
   async #refreshSignedIn(): Promise<void> {
-    const enrollment = this.#ctx!.get<EnrollmentModule>("Enrollment");
-    const signedIn = await enrollment.signedIn();
-    // Signing in is the cue to bring setup back to the front.
-    if (signedIn && !this.#signedIn && this.visible()) this.show();
-    this.#signedIn = signedIn;
+    if (this.#signedInRefresh) {
+      this.#signedInRefreshQueued = true;
+      return this.#signedInRefresh;
+    }
+    const run = async (): Promise<void> => {
+      try {
+        do {
+          this.#signedInRefreshQueued = false;
+          if (this.#stopping || !this.#ctx) return;
+          const enrollment = this.#ctx.get<EnrollmentModule>("Enrollment");
+          const signedIn = await enrollment.signedIn();
+          if (this.#stopping) return;
+          // Signing in is the cue to bring setup back to the front.
+          if (
+            signedIn &&
+            !this.#signedIn &&
+            this.visible() &&
+            !this.#windowHidden
+          ) {
+            this.show();
+          }
+          this.#signedIn = signedIn;
+        } while (
+          this.#signedInRefreshQueued &&
+          !this.#stopping &&
+          this.#isCookieWatchActive()
+        );
+      } finally {
+        if (this.#signedInRefresh === pending) {
+          this.#signedInRefresh = undefined;
+        }
+      }
+    };
+    const pending = run();
+    this.#signedInRefresh = pending;
+    return pending;
   }
 
   async #refreshAccount(): Promise<void> {

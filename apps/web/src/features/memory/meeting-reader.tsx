@@ -630,7 +630,7 @@ export function MeetingReader({
       ) : null}
       <div
         aria-label={t(m.views)}
-        className="flex items-center gap-1"
+        className="flex items-center gap-1 border-b border-app-border"
         role="tablist"
       >
         {tabs.map((item) => (
@@ -930,9 +930,9 @@ function MeetingVersionReader({
   const partLines = useMemo(
     () =>
       transcriptText && partSpeaker
-        ? meetingSpeakerPart(transcriptText, partSpeaker)
+        ? meetingSpeakerPart(transcriptText, partSpeaker, t)
         : [],
-    [partSpeaker, transcriptText],
+    [partSpeaker, t, transcriptText],
   );
   useEffect(() => setPartSpeaker(undefined), [transcriptText]);
   const floor = useMemo(
@@ -1174,6 +1174,13 @@ function MeetingVersionReader({
             className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder disabled:opacity-60"
             disabled={!transcriptText}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229)
+                return;
+              if (event.key !== "Escape" || !query) return;
+              event.preventDefault();
+              setQuery("");
+            }}
             placeholder={t(m.searchTranscript)}
             role="searchbox"
             type="text"

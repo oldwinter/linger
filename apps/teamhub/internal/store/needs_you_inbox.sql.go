@@ -79,8 +79,13 @@ WHERE wi.tenant_id = $1::text
       OR EXISTS (
           SELECT 1
           FROM work_item_room_links origin_link
+          JOIN rooms origin_room
+            ON origin_room.id = origin_link.room_id
+          LEFT JOIN rooms parent_room
+            ON parent_room.id = origin_room.parent_room_id
+           AND parent_room.deleted_at IS NULL
           JOIN active_room_members membership
-            ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+            ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
            AND membership.actor_id = $3::text
           WHERE origin_link.work_item_id = wi.id
             AND origin_link.link_type = 'origin'
@@ -107,243 +112,146 @@ func (q *Queries) CheckInboxWorkItemAccess(ctx context.Context, arg CheckInboxWo
 }
 
 const countNeedsYouInboxForHuman = `-- name: CountNeedsYouInboxForHuman :one
+WITH decision_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_decisions,
+        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_decisions
+    FROM decisions decision
+    JOIN message_cards mc
+      ON mc.message_id = decision.message_id
+     AND mc.tenant_id = decision.tenant_id
+     AND mc.intent = 'decision_requested'
+    JOIN rooms room
+      ON room.id = decision.room_id
+     AND room.tenant_id = decision.tenant_id
+     AND room.deleted_at IS NULL
+     AND room.deletion_started_at IS NULL
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = room.parent_room_id
+     AND parent_room.deleted_at IS NULL
+    JOIN active_room_members membership
+      ON membership.room_id = COALESCE(parent_room.id, room.id)
+     AND membership.actor_id = $2::text
+    LEFT JOIN agent_registrations registration
+      ON registration.actor_id = decision.requested_by_actor_id
+     AND registration.tenant_id = decision.tenant_id
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = decision.tenant_id
+     AND snooze.actor_id = $2::text
+     AND snooze.item_kind = 'decision'
+     AND snooze.item_id = decision.id
+    WHERE decision.tenant_id = $3::text
+      AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
+      AND (decision.expires_at IS NULL OR decision.expires_at > $1::timestamptz)
+      AND decision.kind = ANY (ARRAY[
+          'connector_write'::text,
+          'agent_change'::text,
+          'question'::text,
+          'runtime_permission'::text,
+          'profile_setup_apps'::text,
+          'profile_setup_sources'::text,
+          'connection_auth'::text,
+          'provider_key'::text,
+          'browser_connection'::text,
+          'room_creation'::text,
+          'computer_permission'::text,
+          'search_key'::text,
+          'external_access_request'::text
+      ])
+      AND (
+          decision.decider_actor_id = $2::text
+          OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
+      )
+),
+work_item_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_work_items,
+        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_work_items
+    FROM work_items wi
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = wi.tenant_id
+     AND snooze.actor_id = $2::text
+     AND snooze.item_kind = 'work_item'
+     AND snooze.item_id = wi.id
+    WHERE wi.tenant_id = $3::text
+      AND wi.archived_at IS NULL
+      AND wi.state <> 'resolved'
+      AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
+      AND (
+          wi.created_by_actor_id = $2::text
+          OR EXISTS (
+              SELECT 1 FROM work_item_assignments assignment
+              WHERE assignment.work_item_id = wi.id
+                AND assignment.actor_id = $2::text
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM work_item_assignments sponsored_assignment
+              JOIN agent_registrations registration
+                ON registration.actor_id = sponsored_assignment.actor_id
+               AND registration.tenant_id = wi.tenant_id
+              WHERE sponsored_assignment.work_item_id = wi.id
+                AND registration.created_by_actor_id = $2::text
+          )
+          OR EXISTS (
+              SELECT 1 FROM message_cards card
+              WHERE card.work_item_id = wi.id
+                AND card.decision_owner_actor_id = $2::text
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM work_item_room_links origin_link
+              JOIN rooms origin_room
+                ON origin_room.id = origin_link.room_id
+              LEFT JOIN rooms parent_room
+                ON parent_room.id = origin_room.parent_room_id
+               AND parent_room.deleted_at IS NULL
+              JOIN active_room_members membership
+                ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
+               AND membership.actor_id = $2::text
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
+          OR NOT EXISTS (
+              SELECT 1 FROM work_item_room_links origin_link
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
+      )
+),
+terminal_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_terminals,
+        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_terminals
+    FROM herdr_core_terminal_alerts alert
+    JOIN local_computers computer
+      ON computer.computer_id = alert.computer_id
+     AND computer.removed_at IS NULL
+     AND computer.owner_tenant_id = alert.tenant_id
+     AND computer.owner_actor_id = alert.owner_actor_id
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = alert.tenant_id
+     AND snooze.actor_id = $2::text
+     AND snooze.item_kind = 'herdr_terminal'
+     AND snooze.computer_id = alert.computer_id
+     AND snooze.address = alert.address
+    WHERE alert.tenant_id = $3::text
+      AND alert.owner_actor_id = $2::text
+)
 SELECT
-    (
-        SELECT count(*)::bigint
-        FROM decisions decision
-        JOIN message_cards mc
-          ON mc.message_id = decision.message_id
-         AND mc.tenant_id = decision.tenant_id
-         AND mc.intent = 'decision_requested'
-        JOIN rooms room
-          ON room.id = decision.room_id
-         AND room.tenant_id = decision.tenant_id
-         AND room.deleted_at IS NULL
-         AND room.deletion_started_at IS NULL
-        JOIN active_room_members membership
-          ON membership.room_id = collaboration_membership_room_id(decision.room_id)
-         AND membership.actor_id = $1::text
-        LEFT JOIN agent_registrations registration
-          ON registration.actor_id = decision.requested_by_actor_id
-         AND registration.tenant_id = decision.tenant_id
-        LEFT JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = decision.tenant_id
-         AND snooze.actor_id = $1::text
-         AND snooze.item_kind = 'decision'
-         AND snooze.item_id = decision.id
-        WHERE decision.tenant_id = $2::text
-          AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-          AND (decision.expires_at IS NULL OR decision.expires_at > $3::timestamptz)
-          AND decision.kind = ANY (ARRAY[
-              'connector_write'::text,
-              'agent_change'::text,
-              'question'::text,
-              'runtime_permission'::text,
-              'profile_setup_apps'::text,
-              'profile_setup_sources'::text,
-              'connection_auth'::text,
-              'provider_key'::text,
-              'browser_connection'::text,
-              'room_creation'::text,
-              'computer_permission'::text,
-              'search_key'::text,
-              'external_access_request'::text
-          ])
-          AND (
-              decision.decider_actor_id = $1::text
-              OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
-          )
-          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)
-    ) AS active_decisions,
-    (
-        SELECT count(*)::bigint
-        FROM decisions decision
-        JOIN message_cards mc
-          ON mc.message_id = decision.message_id
-         AND mc.tenant_id = decision.tenant_id
-         AND mc.intent = 'decision_requested'
-        JOIN rooms room
-          ON room.id = decision.room_id
-         AND room.tenant_id = decision.tenant_id
-         AND room.deleted_at IS NULL
-         AND room.deletion_started_at IS NULL
-        JOIN active_room_members membership
-          ON membership.room_id = collaboration_membership_room_id(decision.room_id)
-         AND membership.actor_id = $1::text
-        LEFT JOIN agent_registrations registration
-          ON registration.actor_id = decision.requested_by_actor_id
-         AND registration.tenant_id = decision.tenant_id
-        JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = decision.tenant_id
-         AND snooze.actor_id = $1::text
-         AND snooze.item_kind = 'decision'
-         AND snooze.item_id = decision.id
-        WHERE decision.tenant_id = $2::text
-          AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-          AND (decision.expires_at IS NULL OR decision.expires_at > $3::timestamptz)
-          AND decision.kind = ANY (ARRAY[
-              'connector_write'::text,
-              'agent_change'::text,
-              'question'::text,
-              'runtime_permission'::text,
-              'profile_setup_apps'::text,
-              'profile_setup_sources'::text,
-              'connection_auth'::text,
-              'provider_key'::text,
-              'browser_connection'::text,
-              'room_creation'::text,
-              'computer_permission'::text,
-              'search_key'::text,
-              'external_access_request'::text
-          ])
-          AND (
-              decision.decider_actor_id = $1::text
-              OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
-          )
-          AND snooze.snoozed_until > $3::timestamptz
-    ) AS snoozed_decisions,
-    (
-        SELECT count(*)::bigint
-        FROM work_items wi
-        LEFT JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = wi.tenant_id
-         AND snooze.actor_id = $1::text
-         AND snooze.item_kind = 'work_item'
-         AND snooze.item_id = wi.id
-        WHERE wi.tenant_id = $2::text
-          AND wi.archived_at IS NULL
-          AND wi.state <> 'resolved'
-          AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
-          AND (
-              wi.created_by_actor_id = $1::text
-              OR EXISTS (
-                  SELECT 1 FROM work_item_assignments assignment
-                  WHERE assignment.work_item_id = wi.id
-                    AND assignment.actor_id = $1::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_assignments sponsored_assignment
-                  JOIN agent_registrations registration
-                    ON registration.actor_id = sponsored_assignment.actor_id
-                   AND registration.tenant_id = wi.tenant_id
-                  WHERE sponsored_assignment.work_item_id = wi.id
-                    AND registration.created_by_actor_id = $1::text
-              )
-              OR EXISTS (
-                  SELECT 1 FROM message_cards card
-                  WHERE card.work_item_id = wi.id
-                    AND card.decision_owner_actor_id = $1::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_room_links origin_link
-                  JOIN active_room_members membership
-                    ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
-                   AND membership.actor_id = $1::text
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-              OR NOT EXISTS (
-                  SELECT 1 FROM work_item_room_links origin_link
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-          )
-          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)
-    ) AS active_work_items,
-    (
-        SELECT count(*)::bigint
-        FROM work_items wi
-        JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = wi.tenant_id
-         AND snooze.actor_id = $1::text
-         AND snooze.item_kind = 'work_item'
-         AND snooze.item_id = wi.id
-        WHERE wi.tenant_id = $2::text
-          AND wi.archived_at IS NULL
-          AND wi.state <> 'resolved'
-          AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
-          AND (
-              wi.created_by_actor_id = $1::text
-              OR EXISTS (
-                  SELECT 1 FROM work_item_assignments assignment
-                  WHERE assignment.work_item_id = wi.id
-                    AND assignment.actor_id = $1::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_assignments sponsored_assignment
-                  JOIN agent_registrations registration
-                    ON registration.actor_id = sponsored_assignment.actor_id
-                   AND registration.tenant_id = wi.tenant_id
-                  WHERE sponsored_assignment.work_item_id = wi.id
-                    AND registration.created_by_actor_id = $1::text
-              )
-              OR EXISTS (
-                  SELECT 1 FROM message_cards card
-                  WHERE card.work_item_id = wi.id
-                    AND card.decision_owner_actor_id = $1::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_room_links origin_link
-                  JOIN active_room_members membership
-                    ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
-                   AND membership.actor_id = $1::text
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-              OR NOT EXISTS (
-                  SELECT 1 FROM work_item_room_links origin_link
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-          )
-          AND snooze.snoozed_until > $3::timestamptz
-    ) AS snoozed_work_items,
-    (
-        SELECT count(*)::bigint
-        FROM herdr_core_terminal_alerts alert
-        JOIN local_computers computer
-          ON computer.computer_id = alert.computer_id
-         AND computer.removed_at IS NULL
-         AND computer.owner_tenant_id = alert.tenant_id
-         AND computer.owner_actor_id = alert.owner_actor_id
-        LEFT JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = alert.tenant_id
-         AND snooze.actor_id = $1::text
-         AND snooze.item_kind = 'herdr_terminal'
-         AND snooze.computer_id = alert.computer_id
-         AND snooze.address = alert.address
-        WHERE alert.tenant_id = $2::text
-          AND alert.owner_actor_id = $1::text
-          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)
-    ) AS active_terminals,
-    (
-        SELECT count(*)::bigint
-        FROM herdr_core_terminal_alerts alert
-        JOIN local_computers computer
-          ON computer.computer_id = alert.computer_id
-         AND computer.removed_at IS NULL
-         AND computer.owner_tenant_id = alert.tenant_id
-         AND computer.owner_actor_id = alert.owner_actor_id
-        JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = alert.tenant_id
-         AND snooze.actor_id = $1::text
-         AND snooze.item_kind = 'herdr_terminal'
-         AND snooze.computer_id = alert.computer_id
-         AND snooze.address = alert.address
-        WHERE alert.tenant_id = $2::text
-          AND alert.owner_actor_id = $1::text
-          AND snooze.snoozed_until > $3::timestamptz
-    ) AS snoozed_terminals
+    decision_counts.active_decisions,
+    decision_counts.snoozed_decisions,
+    work_item_counts.active_work_items,
+    work_item_counts.snoozed_work_items,
+    terminal_counts.active_terminals,
+    terminal_counts.snoozed_terminals
+FROM decision_counts, work_item_counts, terminal_counts
 `
 
 type CountNeedsYouInboxForHumanParams struct {
+	Now           pgtype.Timestamptz `json:"now"`
 	CallerActorID string             `json:"caller_actor_id"`
 	TenantID      string             `json:"tenant_id"`
-	Now           pgtype.Timestamptz `json:"now"`
 }
 
 type CountNeedsYouInboxForHumanRow struct {
@@ -356,9 +264,10 @@ type CountNeedsYouInboxForHumanRow struct {
 }
 
 // Counts active and snoozed inbox items for one Human in one Tenant without
-// truncating counts at the SQL page limit.
+// truncating counts at the SQL page limit. Uses single-pass conditional
+// aggregation (FILTER) per category instead of duplicate active/snoozed scans.
 func (q *Queries) CountNeedsYouInboxForHuman(ctx context.Context, arg CountNeedsYouInboxForHumanParams) (CountNeedsYouInboxForHumanRow, error) {
-	row := q.db.QueryRow(ctx, countNeedsYouInboxForHuman, arg.CallerActorID, arg.TenantID, arg.Now)
+	row := q.db.QueryRow(ctx, countNeedsYouInboxForHuman, arg.Now, arg.CallerActorID, arg.TenantID)
 	var i CountNeedsYouInboxForHumanRow
 	err := row.Scan(
 		&i.ActiveDecisions,
@@ -428,8 +337,11 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+LEFT JOIN rooms parent_room
+  ON parent_room.id = room.parent_room_id
+ AND parent_room.deleted_at IS NULL
 JOIN active_room_members membership
-  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+  ON membership.room_id = COALESCE(parent_room.id, room.id)
  AND membership.actor_id = $1::text
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
@@ -653,8 +565,11 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+LEFT JOIN rooms parent_room
+  ON parent_room.id = room.parent_room_id
+ AND parent_room.deleted_at IS NULL
 JOIN active_room_members membership
-  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+  ON membership.room_id = COALESCE(parent_room.id, room.id)
  AND membership.actor_id = $1::text
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
@@ -662,7 +577,7 @@ LEFT JOIN agent_registrations registration
 WHERE decision.tenant_id = $2::text
   AND decision.alter_ego_task_id = ANY($3::text[])
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-  AND (decision.expires_at IS NULL OR decision.expires_at > clock_timestamp())
+  AND (decision.expires_at IS NULL OR decision.expires_at > $4::timestamptz)
   AND (
       decision.decider_actor_id = $1::text
       OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
@@ -671,9 +586,10 @@ ORDER BY decision.created_at DESC, decision.id DESC
 `
 
 type ListOpenDecisionIDsByAlterEgoTasksParams struct {
-	CallerActorID string   `json:"caller_actor_id"`
-	TenantID      string   `json:"tenant_id"`
-	TaskIds       []string `json:"task_ids"`
+	CallerActorID string             `json:"caller_actor_id"`
+	TenantID      string             `json:"tenant_id"`
+	TaskIds       []string           `json:"task_ids"`
+	Now           pgtype.Timestamptz `json:"now"`
 }
 
 type ListOpenDecisionIDsByAlterEgoTasksRow struct {
@@ -682,7 +598,12 @@ type ListOpenDecisionIDsByAlterEgoTasksRow struct {
 }
 
 func (q *Queries) ListOpenDecisionIDsByAlterEgoTasks(ctx context.Context, arg ListOpenDecisionIDsByAlterEgoTasksParams) ([]ListOpenDecisionIDsByAlterEgoTasksRow, error) {
-	rows, err := q.db.Query(ctx, listOpenDecisionIDsByAlterEgoTasks, arg.CallerActorID, arg.TenantID, arg.TaskIds)
+	rows, err := q.db.Query(ctx, listOpenDecisionIDsByAlterEgoTasks,
+		arg.CallerActorID,
+		arg.TenantID,
+		arg.TaskIds,
+		arg.Now,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -739,8 +660,11 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+LEFT JOIN rooms parent_room
+  ON parent_room.id = room.parent_room_id
+ AND parent_room.deleted_at IS NULL
 JOIN active_room_members membership
-  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+  ON membership.room_id = COALESCE(parent_room.id, room.id)
  AND membership.actor_id = $1::text
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
@@ -854,7 +778,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links
+       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links, wi.external_taint
 FROM work_items wi
 LEFT JOIN needs_you_inbox_snoozes snooze
   ON snooze.tenant_id = wi.tenant_id
@@ -889,8 +813,13 @@ WHERE wi.tenant_id = $2::text
       OR EXISTS (
           SELECT 1
           FROM work_item_room_links origin_link
+          JOIN rooms origin_room
+            ON origin_room.id = origin_link.room_id
+          LEFT JOIN rooms parent_room
+            ON parent_room.id = origin_room.parent_room_id
+           AND parent_room.deleted_at IS NULL
           JOIN active_room_members membership
-            ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+            ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
            AND membership.actor_id = $1::text
           WHERE origin_link.work_item_id = wi.id
             AND origin_link.link_type = 'origin'
@@ -959,6 +888,7 @@ type ListWaitingWorkItemsForHumanRow struct {
 	WakeSource                    pgtype.Text        `json:"wake_source"`
 	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks                 []byte             `json:"external_links"`
+	ExternalTaint                 []byte             `json:"external_taint"`
 }
 
 // Lists non-archived Work Items in waiting state or delegated Tasks waiting for
@@ -1020,6 +950,7 @@ func (q *Queries) ListWaitingWorkItemsForHuman(ctx context.Context, arg ListWait
 			&i.WakeSource,
 			&i.SnoozedUntil,
 			&i.ExternalLinks,
+			&i.ExternalTaint,
 		); err != nil {
 			return nil, err
 		}

@@ -25,6 +25,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
+import { formatArenaForgeError, formatIdleGateCheckDetail } from "./formatters";
 import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import {
   useActivateAdapterMutation,
@@ -101,6 +102,7 @@ export function LoraForgePanel({
   const [selectedSandboxAdapterId, setSelectedSandboxAdapterId] = useState("");
   const [sandboxPrompt, setSandboxPrompt] = useState("");
   const [sandboxRun, setSandboxRun] = useState<SandboxRunView | null>(null);
+  const [pendingAdapterId, setPendingAdapterId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const overview = overviewQuery.data;
@@ -141,7 +143,7 @@ export function LoraForgePanel({
       });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to build dataset.",
+        formatArenaForgeError(error, t(m.forgeBuildDatasetErrorFallback), t),
       );
     }
   }
@@ -157,7 +159,7 @@ export function LoraForgePanel({
       });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to start training.",
+        formatArenaForgeError(error, t(m.forgeStartTrainingErrorFallback), t),
       );
     }
   }
@@ -168,29 +170,39 @@ export function LoraForgePanel({
       await cancelTrainingMutation.mutateAsync(jobId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to cancel job.",
+        formatArenaForgeError(error, t(m.forgeCancelTrainingErrorFallback), t),
       );
     }
   }
 
   async function handleActivate(adapterId: string) {
     setErrorMessage(null);
+    setPendingAdapterId(adapterId);
     try {
       await activateAdapterMutation.mutateAsync(adapterId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to activate adapter.",
+        formatArenaForgeError(error, t(m.forgeActivateAdapterErrorFallback), t),
+      );
+    } finally {
+      setPendingAdapterId((current) =>
+        current === adapterId ? null : current,
       );
     }
   }
 
-  async function handleRollback(modelId: string) {
+  async function handleRollback(adapterId: string, modelId: string) {
     setErrorMessage(null);
+    setPendingAdapterId(adapterId);
     try {
       await rollbackAdapterMutation.mutateAsync(modelId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to roll back adapter.",
+        formatArenaForgeError(error, t(m.forgeRollbackAdapterErrorFallback), t),
+      );
+    } finally {
+      setPendingAdapterId((current) =>
+        current === adapterId ? null : current,
       );
     }
   }
@@ -206,9 +218,7 @@ export function LoraForgePanel({
       setSandboxRun(run);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Failed to run Base vs LoRA comparison.",
+        formatArenaForgeError(error, t(m.forgeSandboxErrorFallback), t),
       );
     }
   }
@@ -225,21 +235,27 @@ export function LoraForgePanel({
       setSandboxRun(updated);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to save rating.",
+        formatArenaForgeError(error, t(m.forgeRateSandboxErrorFallback), t),
       );
     }
   }
 
   const gatePermitted = idleGate?.permitted ?? false;
   const jobIsRunning = activeJob?.status === "running";
+  const hasSelectedDatasetSource =
+    sourceWiki || sourcePocket || sourceRules || sourceBattles;
 
   if (overviewQuery.isLoading) {
     return (
       <div
+        aria-busy="true"
+        aria-label={t(m.forgeLoading)}
         className="space-y-4"
         data-arena-panel="lora-forge"
         data-lora-forge-loading="true"
+        role="status"
       >
+        <span className="sr-only">{t(m.forgeLoading)}…</span>
         <Skeleton className="h-36 w-full rounded-xl" />
         <Skeleton className="h-36 w-full rounded-xl" />
         <Skeleton className="h-36 w-full rounded-xl" />
@@ -295,11 +311,14 @@ export function LoraForgePanel({
         </div>
 
         {idleGate ? (
-          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+          <div
+            className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5"
+            data-testid="idle-gate-checks-grid"
+          >
             {idleGate.checks.map((check) => (
               <div
                 className={cn(
-                  "rounded-lg border p-2.5",
+                  "min-w-0 rounded-lg border p-2.5",
                   check.passed
                     ? "border-border bg-card"
                     : "border-destructive/40 bg-app-surface-soft",
@@ -308,16 +327,20 @@ export function LoraForgePanel({
                 key={check.id}
               >
                 <div className="flex items-center justify-between gap-1.5">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-app-ink">
-                    <Icon icon={gateCheckIcon(check.id)} size={14} />
-                    <span>{gateCheckLabel(check.id)}</span>
+                  <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-app-ink">
+                    <Icon
+                      className="shrink-0"
+                      icon={gateCheckIcon(check.id)}
+                      size={14}
+                    />
+                    <span className="truncate">{gateCheckLabel(check.id)}</span>
                   </span>
                   <StatusPill tone={check.passed ? "success" : "danger"}>
-                    {check.passed ? "OK" : "Hold"}
+                    {check.passed ? t(m.forgeCheckPassed) : t(m.forgeCheckHold)}
                   </StatusPill>
                 </div>
-                <p className="mt-1.5 text-xs text-muted-foreground">
-                  {check.detail}
+                <p className="mt-1.5 break-words text-xs text-muted-foreground">
+                  {formatIdleGateCheckDetail(check, t)}
                 </p>
               </div>
             ))}
@@ -333,7 +356,7 @@ export function LoraForgePanel({
             <span>{t(m.forgeDatasetHeading)}</span>
           </h3>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <label
               className="text-xs font-medium text-app-muted"
               htmlFor={formatId}
@@ -341,7 +364,7 @@ export function LoraForgePanel({
               {t(m.forgeFormatLabel)}
             </label>
             <select
-              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground"
+              className="max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               id={formatId}
               onChange={(event) =>
                 setDatasetFormat(event.target.value as DatasetFormat)
@@ -352,6 +375,9 @@ export function LoraForgePanel({
               <option value="dpo">{t(m.forgeFormatDpo)}</option>
             </select>
             <Button
+              disabled={
+                !hasSelectedDatasetSource || buildDatasetMutation.isPending
+              }
               loading={buildDatasetMutation.isPending}
               onClick={() => void handleBuildDataset()}
               size="compact"
@@ -363,33 +389,37 @@ export function LoraForgePanel({
         </div>
 
         <div className="mt-3 flex flex-wrap gap-3 text-xs text-foreground">
-          <label className="inline-flex items-center gap-1.5">
+          <label className="inline-flex cursor-pointer items-center gap-1.5">
             <input
               checked={sourceWiki}
+              className="accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => setSourceWiki(event.target.checked)}
               type="checkbox"
             />
             <span>{t(m.forgeSourceWiki)}</span>
           </label>
-          <label className="inline-flex items-center gap-1.5">
+          <label className="inline-flex cursor-pointer items-center gap-1.5">
             <input
               checked={sourcePocket}
+              className="accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => setSourcePocket(event.target.checked)}
               type="checkbox"
             />
             <span>{t(m.forgeSourcePocket)}</span>
           </label>
-          <label className="inline-flex items-center gap-1.5">
+          <label className="inline-flex cursor-pointer items-center gap-1.5">
             <input
               checked={sourceRules}
+              className="accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => setSourceRules(event.target.checked)}
               type="checkbox"
             />
             <span>{t(m.forgeSourceRules)}</span>
           </label>
-          <label className="inline-flex items-center gap-1.5">
+          <label className="inline-flex cursor-pointer items-center gap-1.5">
             <input
               checked={sourceBattles}
+              className="accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => setSourceBattles(event.target.checked)}
               type="checkbox"
             />
@@ -445,12 +475,12 @@ export function LoraForgePanel({
             <span>{t(m.forgeTrainingHeading)}</span>
           </h3>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <label className="sr-only" htmlFor={backendId}>
               {t(m.forgeBackendLabel)}
             </label>
             <select
-              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground"
+              className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-auto"
               id={backendId}
               onChange={(event) =>
                 setBackend(event.target.value as LoraBackendKind)
@@ -465,7 +495,7 @@ export function LoraForgePanel({
               {t(m.forgeBaseModelLabel)}
             </label>
             <select
-              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
+              className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:w-auto sm:max-w-64"
               disabled={models.length === 0}
               id={baseModelSelectId}
               onChange={(event) => setBaseModelId(event.target.value)}
@@ -488,7 +518,9 @@ export function LoraForgePanel({
                 onClick={() => void handleCancelTraining(activeJob.jobId)}
                 tone="danger"
               >
-                <Icon icon={PauseIcon} size={14} />
+                {cancelTrainingMutation.isPending ? null : (
+                  <Icon icon={PauseIcon} size={14} />
+                )}
                 <span>{t(m.forgeCancelTraining)}</span>
               </Button>
             ) : (
@@ -502,7 +534,9 @@ export function LoraForgePanel({
                 onClick={() => void handleStartTraining()}
                 tone="primary"
               >
-                <Icon icon={PlayIcon} size={14} />
+                {startTrainingMutation.isPending ? null : (
+                  <Icon icon={PlayIcon} size={14} />
+                )}
                 <span>{t(m.forgeStartTraining)}</span>
               </Button>
             )}
@@ -530,6 +564,7 @@ export function LoraForgePanel({
               </span>
             </div>
             <div
+              aria-label={t(m.forgeTrainingHeading)}
               aria-valuemax={100}
               aria-valuemin={0}
               aria-valuenow={Math.round(activeJob.progressPercent)}
@@ -575,7 +610,7 @@ export function LoraForgePanel({
                         ? t(m.forgeAdapterActive)
                         : t(m.forgeAdapterStandby)}
                     </StatusPill>
-                    <span className="text-xs text-muted-foreground">
+                    <span className="break-all font-mono text-xs text-muted-foreground">
                       {adapter.baseModelId}
                     </span>
                   </div>
@@ -588,27 +623,35 @@ export function LoraForgePanel({
                     })}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex shrink-0 items-center gap-2">
                   {adapter.active ? (
                     <Button
                       data-voice-risk="never"
-                      loading={rollbackAdapterMutation.isPending}
-                      onClick={() => void handleRollback(adapter.baseModelId)}
+                      disabled={pendingAdapterId !== null}
+                      loading={pendingAdapterId === adapter.id}
+                      onClick={() =>
+                        void handleRollback(adapter.id, adapter.baseModelId)
+                      }
                       size="compact"
                       tone="secondary"
                     >
-                      <Icon icon={Undo02Icon} size={14} />
+                      {pendingAdapterId === adapter.id ? null : (
+                        <Icon icon={Undo02Icon} size={14} />
+                      )}
                       <span>{t(m.forgeAdapterRollback)}</span>
                     </Button>
                   ) : (
                     <Button
                       data-voice-risk="never"
-                      loading={activateAdapterMutation.isPending}
+                      disabled={pendingAdapterId !== null}
+                      loading={pendingAdapterId === adapter.id}
                       onClick={() => void handleActivate(adapter.id)}
                       size="compact"
                       tone="primary"
                     >
-                      <Icon icon={CheckmarkCircle02Icon} size={14} />
+                      {pendingAdapterId === adapter.id ? null : (
+                        <Icon icon={CheckmarkCircle02Icon} size={14} />
+                      )}
                       <span>{t(m.forgeAdapterActivate)}</span>
                     </Button>
                   )}
@@ -632,7 +675,7 @@ export function LoraForgePanel({
         </p>
 
         <div className="mt-3 grid gap-3 md:grid-cols-[240px_1fr]">
-          <div>
+          <div className="min-w-0">
             <label
               className="mb-1 block text-xs font-medium text-app-muted"
               htmlFor={sandboxAdapterId}
@@ -640,7 +683,7 @@ export function LoraForgePanel({
               {t(m.forgeSandboxAdapterLabel)}
             </label>
             <select
-              className="w-full rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground"
+              className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               disabled={adapters.length === 0}
               id={sandboxAdapterId}
               onChange={(event) =>
@@ -648,23 +691,27 @@ export function LoraForgePanel({
               }
               value={resolvedSandboxAdapterId}
             >
-              {adapters.map((adapter) => (
-                <option key={adapter.id} value={adapter.id}>
-                  {adapter.name} (v{String(adapter.version)})
-                </option>
-              ))}
+              {adapters.length === 0 ? (
+                <option value="">{t(m.forgeNoAdaptersOption)}</option>
+              ) : (
+                adapters.map((adapter) => (
+                  <option key={adapter.id} value={adapter.id}>
+                    {adapter.name} (v{String(adapter.version)})
+                  </option>
+                ))
+              )}
             </select>
           </div>
-          <div>
+          <div className="min-w-0">
             <label
               className="mb-1 block text-xs font-medium text-app-muted"
               htmlFor={sandboxPromptId}
             >
               {t(m.forgeSandboxPromptLabel)}
             </label>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <input
-                className="w-full rounded-md border border-border bg-card px-3 py-1.5 text-xs text-foreground placeholder:text-app-placeholder"
+                className="min-w-0 flex-1 rounded-md border border-border bg-card px-3 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 id={sandboxPromptId}
                 onChange={(event) => setSandboxPrompt(event.target.value)}
                 placeholder={t(m.forgeSandboxPromptPlaceholder)}
@@ -720,35 +767,37 @@ export function LoraForgePanel({
                   {item.prompt}
                 </div>
                 <div className="mt-2.5 grid gap-3 md:grid-cols-2">
-                  <div className="rounded-lg border border-border bg-app-surface-soft p-3">
-                    <div className="flex items-center justify-between text-xs">
+                  <div className="min-w-0 rounded-lg border border-border bg-app-surface-soft p-3">
+                    <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-app-ink">
                         {t(m.forgeSandboxBaseTitle)}
                       </span>
-                      <span className="tabular-nums text-muted-foreground">
-                        {item.baseLatencyMs} ms
+                      <span className="shrink-0 tabular-nums text-muted-foreground">
+                        {t(m.battleLatencyLabel, { ms: item.baseLatencyMs })}
                       </span>
                     </div>
-                    <p className="mt-2 whitespace-pre-wrap text-xs leading-5 text-foreground">
+                    <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-foreground">
                       {item.baseOutput}
                     </p>
                   </div>
-                  <div className="rounded-lg border border-app-accent-border bg-app-surface-soft p-3">
-                    <div className="flex items-center justify-between text-xs">
+                  <div className="min-w-0 rounded-lg border border-app-accent-border bg-app-surface-soft p-3">
+                    <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-app-accent-text">
                         {t(m.forgeSandboxLoraTitle)}
                       </span>
-                      <span className="tabular-nums text-muted-foreground">
-                        {item.loraLatencyMs} ms
+                      <span className="shrink-0 tabular-nums text-muted-foreground">
+                        {t(m.battleLatencyLabel, { ms: item.loraLatencyMs })}
                       </span>
                     </div>
-                    <p className="mt-2 whitespace-pre-wrap text-xs leading-5 text-foreground">
+                    <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-foreground">
                       {item.loraOutput}
                     </p>
                   </div>
                 </div>
                 <div className="mt-3 flex flex-wrap justify-end gap-2">
                   <Button
+                    aria-pressed={item.rating === "base_better"}
+                    disabled={rateSandboxMutation.isPending}
                     onClick={() =>
                       void handleRateSandbox(item.promptId, "base_better")
                     }
@@ -760,6 +809,8 @@ export function LoraForgePanel({
                     {t(m.forgeSandboxPreferBase)}
                   </Button>
                   <Button
+                    aria-pressed={item.rating === "tie"}
+                    disabled={rateSandboxMutation.isPending}
                     onClick={() => void handleRateSandbox(item.promptId, "tie")}
                     size="compact"
                     tone={item.rating === "tie" ? "primary" : "secondary"}
@@ -767,6 +818,8 @@ export function LoraForgePanel({
                     {t(m.forgeSandboxTie)}
                   </Button>
                   <Button
+                    aria-pressed={item.rating === "lora_better"}
+                    disabled={rateSandboxMutation.isPending}
                     onClick={() =>
                       void handleRateSandbox(item.promptId, "lora_better")
                     }

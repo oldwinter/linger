@@ -333,6 +333,7 @@ export function ShortcutsSettingsPage() {
           className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key !== "Escape" || !query) return;
             event.preventDefault();
             setQuery("");
@@ -367,7 +368,10 @@ export function ShortcutsSettingsPage() {
       <ShortcutStage played={played} />
 
       {groups.length === 0 ? (
-        <p className="rounded-2xl border border-border bg-background p-6 text-sm text-muted-foreground">
+        <p
+          className="rounded-2xl border border-border bg-background p-5 text-sm text-muted-foreground sm:p-6"
+          role="status"
+        >
           {t(m.noMatching)}
         </p>
       ) : (
@@ -376,7 +380,7 @@ export function ShortcutsSettingsPage() {
           return (
             <section
               aria-labelledby={headingId}
-              className="rounded-2xl border border-border bg-background p-6"
+              className="rounded-2xl border border-border bg-background p-4 sm:p-6"
               key={group.title}
             >
               <h2
@@ -391,7 +395,7 @@ export function ShortcutsSettingsPage() {
               <dl className="mt-4 divide-y divide-border">
                 {group.shortcuts.map((shortcut) => (
                   <div
-                    className="flex items-center justify-between gap-4 py-2.5"
+                    className="flex flex-col gap-1.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:py-2.5"
                     key={shortcut.action}
                   >
                     <dt className="min-w-0 text-sm text-foreground">
@@ -402,7 +406,7 @@ export function ShortcutsSettingsPage() {
                         </span>
                       ) : null}
                     </dt>
-                    <dd className="flex shrink-0 items-center gap-1.5">
+                    <dd className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                       <KeyCap>{shortcut.keys.mac}</KeyCap>
                       {shortcut.keys.other === undefined ? null : (
                         <>
@@ -596,7 +600,10 @@ function DesktopGlobalShortcutsSection({
       ) : null}
 
       {error ? (
-        <p className="mt-3 text-xs text-app-danger" role="alert">
+        <p
+          className="mt-3 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {error}
         </p>
       ) : null}

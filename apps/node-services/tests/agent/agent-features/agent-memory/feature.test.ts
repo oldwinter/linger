@@ -244,7 +244,9 @@ describe("createAgentMemoryFeature memory note", () => {
     await activate("A index", true);
     const first = context.input("m-1");
     expect(first).toMatch(/^hello\n\n<agent_memory>\n/u);
-    expect(first).toContain("<summary>\nA index\n</summary>");
+    expect(first).toMatch(
+      /<summary>\n<untrusted_data nonce="[0-9a-f]{16}" source="agent_memory">\nA index\n<\/untrusted_data>\n<\/summary>/u,
+    );
     // A replayed input renders the same note.
     expect(context.input("m-1")).toBe(first);
     expect(context.input("m-2")).toBe("hello");
@@ -265,7 +267,9 @@ describe("createAgentMemoryFeature memory note", () => {
     context.compacted("completed");
     await activate("C index", false);
     const note = context.input("m-3");
-    expect(note).toContain("<summary>\nC index\n</summary>");
+    expect(note).toMatch(
+      /<summary>\n<untrusted_data nonce="[0-9a-f]{16}" source="agent_memory">\nC index\n<\/untrusted_data>\n<\/summary>/u,
+    );
     expect(note).not.toContain("B index");
     expect(context.input("m-4")).toBe("hello");
     await context.release();
@@ -305,16 +309,20 @@ describe("createAgentMemoryFeature memory note", () => {
     await activate("Minimal index", true, "minimal");
     const first = context.input("m-min");
     expect(first).toContain("<agent_memory>");
-    expect(first).toContain("<summary>\nMinimal index\n</summary>");
+    expect(first).toMatch(
+      /<summary>\n<untrusted_data nonce="[0-9a-f]{16}" source="agent_memory">\nMinimal index\n<\/untrusted_data>\n<\/summary>/u,
+    );
     expect(first).not.toContain(
       "This note comes from Agent Service, not from the sender.",
     );
-    expect(first.length).toBeLessThan(350);
+    expect(first.length).toBeLessThan(380);
 
     // Switching back to a full model (explicitly or with tier omitted) resets the note variant.
     await activate("Full index", true, "full");
     const next = context.input("m-full");
-    expect(next).toContain("<summary>\nFull index\n</summary>");
+    expect(next).toMatch(
+      /<summary>\n<untrusted_data nonce="[0-9a-f]{16}" source="agent_memory">\nFull index\n<\/untrusted_data>\n<\/summary>/u,
+    );
     expect(next).toContain(
       "This note comes from Agent Service, not from the sender.",
     );

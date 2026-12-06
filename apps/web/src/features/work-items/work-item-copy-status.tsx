@@ -27,7 +27,9 @@ export function WorkItemCopyStatus({
     <span
       className={cn(
         "absolute right-0 top-full z-10 mt-1 whitespace-nowrap rounded-md bg-app-surface px-1.5 py-0.5 text-[12px] leading-4 shadow-outline",
-        state === "failed" ? "text-app-danger" : "text-app-body",
+        state === "failed"
+          ? "text-(--app-status-danger-text)"
+          : "text-app-body",
       )}
       role={state === "failed" ? "alert" : "status"}
     >

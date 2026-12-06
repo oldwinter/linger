@@ -29,8 +29,13 @@
     },
     "memory": {
       "owner": "docs",
-      "description": "Role selection and optional local oMLX embedding/reranker hybrid retrieval configuration for node-services; see apps/node-services/AGENTS.md. Defaults run as-is (local retrieval disabled unless enabled), and they are not listed in .env.example.",
+      "description": "Role selection and optional local oMLX embedding/reranker hybrid retrieval and /v1/systemone decision configuration for node-services; see apps/node-services/AGENTS.md. Defaults run as-is (local retrieval and decision disabled unless enabled), and they are not listed in .env.example.",
       "names": [
+        "MEMORY_LOCAL_DECISION_API_KEY",
+        "MEMORY_LOCAL_DECISION_BASE_URL",
+        "MEMORY_LOCAL_DECISION_ENABLED",
+        "MEMORY_LOCAL_DECISION_MODEL",
+        "MEMORY_LOCAL_DECISION_TIMEOUT_MS",
         "MEMORY_LOCAL_EMBEDDING_MODEL",
         "MEMORY_LOCAL_RERANK_MODEL",
         "MEMORY_LOCAL_RETRIEVAL_API_KEY",
@@ -74,7 +79,7 @@
     },
     "platform": {
       "owner": "out-of-env",
-      "description": "Variables injected by the runtime environment: image build info, the teamhub-cli runtime, Computer on user machines (including Antigravity's GEMINI_API_KEY and GOOGLE_API_KEY), deployment platforms, and the Room Document E2E harness. On Linux the Computer reads the desktop session's DISPLAY and WAYLAND_DISPLAY before it opens a browser window. The Computer and Desktop find the user's herdr socket through HERDR_SOCKET_PATH and herdr-core (hc) install/session/socket through HC_INSTALL_DIR, HC_SESSION, and HC_SOCKET. The Desktop WSL launcher and Windows Local Computer Daemon use WSLENV and WSL_DISTRO_NAME to forward TeamHub CLI configuration and resolve local attachment paths across the Windows/WSL boundary. Not part of .env.",
+      "description": "Variables injected by the runtime environment: image build info, the teamhub-cli runtime, Computer on user machines (including Antigravity's GEMINI_API_KEY and GOOGLE_API_KEY), deployment platforms, and the Room Document E2E harness. On Linux the Computer reads the desktop session's DISPLAY and WAYLAND_DISPLAY before it opens a browser window. The Desktop tray probe uses DBUS_SESSION_BUS_ADDRESS or the user bus socket in XDG_RUNTIME_DIR. The Computer and Desktop find the user's herdr socket through HERDR_SOCKET_PATH and herdr-core (hc) install/session/socket through HC_INSTALL_DIR, HC_SESSION, and HC_SOCKET. The Desktop WSL launcher and Windows Local Computer Daemon use WSLENV and WSL_DISTRO_NAME to forward TeamHub CLI configuration and resolve local attachment paths across the Windows/WSL boundary, and set MSYS_NO_PATHCONV and MSYS2_ARG_CONV_EXCL to prevent Git Bash MSYS2 path mangling. Not part of .env.",
       "names": [
         "APP_VERSION",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -111,10 +116,13 @@
         "LINGER_LOCALMODELS_IDLE_UNLOAD_TTL",
         "LINGER_LOCAL_MEDIA_GATEWAY_ADDR",
         "LINGER_LOCAL_MEDIA_MFLUX_BIN",
+        "LINGER_LOCAL_MEDIA_WAN_BIN",
         "LINGER_PI_PATH",
         "LINGER_PI_SESSION_ROOT",
         "LINGER_TOOLS_NODE_PATH",
         "LINGER_WEB_URL",
+        "MSYS2_ARG_CONV_EXCL",
+        "MSYS_NO_PATHCONV",
         "TEAMHUB_AGENT_ID",
         "TEAMHUB_CONFIG",
         "TEAMHUB_PROFILE",
@@ -127,7 +135,8 @@
         "TEAMHUB_URL",
         "WAYLAND_DISPLAY",
         "WSL_DISTRO_NAME",
-        "WSLENV"
+        "WSLENV",
+        "XDG_RUNTIME_DIR"
       ]
     },
     "desktop": {
@@ -165,7 +174,7 @@
     },
     "installer": {
       "owner": "out-of-env",
-      "description": "Read by the local installer and @linger/local-installation on user machines: the installer home, the local models tool and its optional pre-bundled kit archive, the app model gateway passed to natively started services, a package registry and Go module proxy the person configured for native source, the download region (SIMPLEX_REGION: cn, global or auto; the installer passes the resolved one to node-services and localmodels, see scripts/installs/README.md), the proxy and NO_PROXY rules the desktop resolved from the login shell or OS system proxy (LINGER_SYSTEM_HTTPS_PROXY, LINGER_SYSTEM_NO_PROXY), which the installer passes as HTTPS_PROXY and merged NO_PROXY to TeamHub and node-services only, the pre-reserved voice tools bin directory (TEAMHUB_VOICE_TOOLS_BIN) passed to TeamHub while voice tools extract asynchronously, V2 decoupled bundle runtime directories, and Python variables cleared before running it. Not part of .env.",
+      "description": "Read by the local installer, @linger/local-installation, and the Local Computer Daemon on user machines: the effective Linger app version (LINGER_APP_VERSION) used to verify active localmodels kit compatibility, the installer home, the local models tool and its optional pre-bundled kit archive, the app model gateway passed to natively started services, a package registry and Go module proxy the person configured for native source, the download region (SIMPLEX_REGION: cn, global or auto; the installer passes the resolved one to node-services and localmodels, see scripts/installs/README.md), the proxy and NO_PROXY rules the desktop resolved from the login shell or OS system proxy (LINGER_SYSTEM_HTTPS_PROXY, LINGER_SYSTEM_NO_PROXY), which the installer passes as HTTPS_PROXY and merged NO_PROXY to TeamHub and node-services only, the pre-reserved voice tools bin directory (TEAMHUB_VOICE_TOOLS_BIN) passed to TeamHub while voice tools extract asynchronously, V2 decoupled bundle runtime directories, and Python variables cleared before running it. Not part of .env.",
       "names": [
         "GOPROXY",
         "LOCAL_ENV_FILE",
@@ -174,6 +183,7 @@
         "PYTHONHOME",
         "PYTHONINSPECT",
         "PYTHONSTARTUP",
+        "LINGER_APP_VERSION",
         "LINGER_COMPUTER_BIN",
         "LINGER_FALLBACK_NODE_DEPS_DIR",
         "LINGER_HOME",
@@ -205,6 +215,9 @@
         "VOICE_BRIDGE_TOKEN",
         "VOICE_COMPANION_STORAGE_DIR",
         "VOICE_COMPANION_TOKEN",
+        "VOICE_LOCAL_LLM_MODEL",
+        "VOICE_LOCAL_LLM_URL",
+        "VOICE_LOCAL_TTS_URL",
         "VOICE_WORKER_PORT"
       ]
     },
@@ -224,6 +237,9 @@
       "names": [
         "RELAY_HTTP_ADDRESS",
         "RELAY_TRUSTED_PROXIES",
+        "RELAY_TLS_CERT_FILE",
+        "RELAY_TLS_KEY_FILE",
+        "RELAY_IDENTITY_KEY_FILE",
         "RELAY_PUSH_SEAL_KEY",
         "RELAY_PUSH_EXPO_ACCESS_TOKEN",
         "RELAY_PUSH_EXPO_URL",
@@ -246,7 +262,8 @@
       "names": [
         "TEAMHUB_CONNECTOR_RELAY_URL",
         "TEAMHUB_CONNECTOR_RELAY_SECRET",
-        "TEAMHUB_CONNECTOR_RELAY_HOST_ID"
+        "TEAMHUB_CONNECTOR_RELAY_HOST_ID",
+        "TEAMHUB_CONNECTOR_RELAY_SPKI_PINS"
       ]
     },
     "local-media": {

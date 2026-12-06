@@ -158,6 +158,23 @@ function profileArticleParts(
   );
 }
 
+function profileSectionLabel(section: string, t: Translate): string {
+  switch (section) {
+    case "Background":
+      return t(m.background);
+    case "Communication style":
+      return t(m.communicationStyle);
+    case "Working style":
+      return t(m.workingStyle);
+    case "Preferences":
+      return t(m.preferences);
+    case "Writing style":
+      return t(m.writingStyle);
+    default:
+      return section;
+  }
+}
+
 function sectionAnchor(
   parts: readonly ProfilePart[],
   index: number,
@@ -304,9 +321,12 @@ export function WikiProfilePage() {
     );
   if (profile.error || account.error)
     return (
-      <div role="alert">
-        <p>{profile.error?.message ?? account.error?.message}</p>
+      <div className="flex flex-col items-start gap-3" role="alert">
+        <p className="text-sm text-app-danger">
+          {profile.error?.message ?? account.error?.message}
+        </p>
         <Button
+          size="compact"
           tone="secondary"
           onClick={() => {
             void profile.refetch();
@@ -395,7 +415,9 @@ export function WikiProfilePage() {
               className="mb-6"
               text={
                 writingSection
-                  ? t(m.writingProfileSection, { section: writingSection })
+                  ? t(m.writingProfileSection, {
+                      section: profileSectionLabel(writingSection, t),
+                    })
                   : t(m.updatingProfile)
               }
             />

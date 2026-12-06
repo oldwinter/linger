@@ -2767,6 +2767,18 @@ a[href][aria-disabled="true"],
   background: var(--composer-send-hover);
 }
 
+/* Override the send fill tokens instead of setting background directly so the
+   coarse/narrow-viewport rule keeps its transparent hit box while ::before and
+   hover inherit the muted disabled surface without highlighting. */
+.message-composer-send:disabled {
+  --composer-send: var(--composer-action-surface);
+  --composer-send-hover: var(--composer-action-surface);
+  color: var(--app-muted);
+  opacity: 1;
+  box-shadow: none;
+  cursor: default;
+}
+
 .message-composer-editor {
   font-size: 15px;
   font-weight: 400;
@@ -3710,7 +3722,8 @@ input:focus-visible + .select-pill {
 .group:not(.workspace-file-row):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   > .row-reveal-action {
   opacity: 1;
@@ -3720,7 +3733,8 @@ input:focus-visible + .select-pill {
 .group:not(.workspace-file-row):has(> .row-reveal-action):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   > :first-child {
   mask-image: linear-gradient(
@@ -3733,7 +3747,8 @@ input:focus-visible + .select-pill {
 .group:not(.workspace-file-row):has(> .row-reveal-action):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   > :first-child
   .truncate {
@@ -3768,7 +3783,8 @@ input:focus-visible + .select-pill {
 .group:has(> .row-reveal-action):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   .row-reveal-hide {
   opacity: 0;
@@ -4352,6 +4368,86 @@ button.question-choice:focus-visible {
 
 .room-message-card[data-selected-context="true"] {
   box-shadow: inset 0 0 0 1px var(--app-border-strong);
+}
+
+/* Reclaim the side action gutter whenever the chat column itself is narrow
+   (for example at 1024px with expanded navigation or in a 3-column split with
+   the right panel open), placing row actions below the message instead of
+   squeezing cards or clipping actions. */
+@container (max-width: 560px) {
+  .room-message-card,
+  .room-message-card[data-has-read-aloud="true"] {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-card.has-wide-card > .room-message-content {
+    width: calc(100% - 44px);
+    max-width: calc(100% - 44px);
+  }
+
+  .room-message-bubble:has(> .message-row-actions) {
+    margin-bottom: 36px;
+  }
+
+  .room-message-bubble > .message-row-actions {
+    top: calc(100% + 2px);
+    right: auto;
+    left: 0;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-actions {
+    right: 0;
+    left: auto;
+    margin: 0;
+  }
+
+  .room-message-body-line:has(> .message-row-actions) {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line:has(> .message-row-actions) {
+    align-items: flex-end;
+  }
+
+  .room-message-card .room-message-body-line > .message-row-actions,
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line
+    > .message-row-actions,
+  .room-message-card.has-wide-card
+    .room-message-body-line
+    > .message-row-actions {
+    position: static;
+    top: auto;
+    right: auto;
+    left: auto;
+    margin: 2px 0 0;
+    padding: 0;
+    background: transparent;
+    transform: none;
+  }
+
+  .room-message-bubble[data-has-reactions="true"] {
+    padding-bottom: var(--chat-bubble-padding-y);
+  }
+
+  .room-message-bubble + .message-reactions {
+    margin-top: 4px;
+    padding-left: 0;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    + .message-reactions {
+    padding-right: 0;
+  }
 }
 
 @media (pointer: coarse), (max-width: 47.999rem) {

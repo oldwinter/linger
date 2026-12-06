@@ -44,6 +44,19 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 		_ = s.emitJSON(st.ctx, frameReset, st.id, resetPayload{Code: "BAD_REQUEST"})
 		return
 	}
+	rawPathPart := head.Path
+	rawQueryPart := ""
+	if qIdx := strings.IndexByte(head.Path, '?'); qIdx >= 0 {
+		rawPathPart = head.Path[:qIdx]
+		rawQueryPart = head.Path[qIdx+1:]
+	}
+	for i := 0; i < len(rawQueryPart); i++ {
+		ch := rawQueryPart[i]
+		if ch < 0x20 || ch == 0x7f || ch == '#' {
+			_ = s.emitJSON(st.ctx, frameReset, st.id, resetPayload{Code: "BAD_REQUEST"})
+			return
+		}
+	}
 	target, err := url.ParseRequestURI(head.Path)
 	if err != nil || target.Host != "" {
 		_ = s.emitJSON(st.ctx, frameReset, st.id, resetPayload{Code: "BAD_REQUEST"})
@@ -51,7 +64,7 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 	}
 	method := strings.ToUpper(head.Method)
 	writer := &responseWriter{session: s, stream: st, header: http.Header{}}
-	if !allowed(method, target.Path) {
+	if hasUnsafeGatewayPath(rawPathPart) || !allowed(method, target.Path) {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusNotFound)
 		_, _ = writer.Write([]byte(`{"error":{"code":"NOT_AVAILABLE_ON_MOBILE","message":"This operation is not available from a phone.","request_id":""}}`))
@@ -74,6 +87,12 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 	}
 	for _, name := range strippedRequestHeaders {
 		request.Header.Del(name)
+	}
+	for name := range request.Header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-linger-") || strings.HasPrefix(lower, "x-forwarded-") {
+			request.Header.Del(name)
+		}
 	}
 	request.RemoteAddr = "phone:" + phone.ID
 	if length := request.Header.Get("Content-Length"); length == "" {

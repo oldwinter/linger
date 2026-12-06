@@ -14,6 +14,10 @@ if (process.env.LINGER_PI_INHERITED_NODE_PATH !== undefined) {
 // before Pi runs it; the commands Pi starts do not inherit it.
 const shellTextHook = process.env.LINGER_PI_SHELL_TEXT_HOOK;
 delete process.env.LINGER_PI_SHELL_TEXT_HOOK;
+// The resolved non-WSL Git Bash executable on Windows; consumed at load so
+// child processes never inherit it and WSL System32\bash.exe cannot hijack Pi.
+const windowsGitBashPath = process.env.LINGER_PI_GIT_BASH_PATH;
+delete process.env.LINGER_PI_GIT_BASH_PATH;
 // One-shot prefix warm-up pin metadata consumed at extension load; cleared
 // immediately so child processes never observe it.
 const strataPinEnvRaw = process.env.LINGER_PI_STRATA_PIN;
@@ -33,6 +37,7 @@ const {
   SettingsManager,
   compact,
   convertToLlm,
+  createBashToolDefinition,
   createMcpExtension,
   createPowerShellToolDefinition,
   createToolSearchExtension,
@@ -79,18 +84,96 @@ export function registerWindowsPowerShellTool(
   return true;
 }
 
-export const DEFERRED_COMPUTER_SERVER_DESCRIPTION =
-  "Desktop window and live browser automation (ui_exec, ui_reset). Load via tool_search ONLY when automating a live webpage or desktop app; never for chat, ask-user, web search, shell commands, or generated HTML.";
+// Defaults applied to Windows Git Bash invocations so MSYS2 does not rewrite
+// native CLI flags such as "/plan" or "/api/v1" into Git install paths and
+// stdio stays UTF-8.
+export const WINDOWS_BASH_ENV = Object.freeze({
+  MSYS_NO_PATHCONV: "1",
+  MSYS2_ARG_CONV_EXCL: "*",
+  LANG: "C.UTF-8",
+  LC_ALL: "C.UTF-8",
+});
 
-// Defer the managed `computer` MCP server (ui_exec, ui_reset) behind Pi's
-// native tool_search so non-UI turns never declare ui_exec to the model.
-// On constrained local model windows (<= 64K), defer external MCP servers as
-// well so token-0 schemas remain lean while staying discoverable on demand.
+const WINDOWS_BASH_ENV_KEYS_LOWER = new Set(
+  Object.keys(WINDOWS_BASH_ENV).map((key) => key.toLowerCase()),
+);
+
+export function applyWindowsBashEnv(env) {
+  const cleaned = {};
+  for (const [key, value] of Object.entries(env ?? {})) {
+    if (!WINDOWS_BASH_ENV_KEYS_LOWER.has(key.toLowerCase())) {
+      cleaned[key] = value;
+    }
+  }
+  return {
+    ...cleaned,
+    ...WINDOWS_BASH_ENV,
+  };
+}
+
+// Git Bash resolves extensionless `teamhub` before `teamhub.exe`; when
+// MSYS_NO_PATHCONV=1 is active, older POSIX `teamhub` shims pass `/c/...`
+// script paths to native Windows Node/Electron and fail. Routing `teamhub`
+// directly to `teamhub.exe` keeps Git Bash invocations fast and immune to path
+// conversion issues across Desktop versions.
+export const WINDOWS_BASH_PREFIX =
+  'if command -v teamhub.exe >/dev/null 2>&1; then teamhub() { command teamhub.exe "$@"; }; export -f teamhub; fi';
+
+// Overrides Pi's built-in bash tool on Windows so Git Bash runs with MSYS2
+// path conversion disabled, UTF-8 locale defaults, explicit shellPath (preventing
+// WSL System32\bash.exe hijacking), and direct teamhub.exe dispatch. Pi activates
+// the tool only when --tools allows "bash".
+export function registerWindowsBashTool(
+  pi,
+  {
+    platform = process.platform,
+    cwd = process.cwd(),
+    createToolDefinition = createBashToolDefinition,
+    shellPath = windowsGitBashPath,
+    operations,
+  } = {},
+) {
+  if (
+    platform !== "win32" ||
+    typeof pi?.registerTool !== "function" ||
+    typeof createToolDefinition !== "function"
+  ) {
+    return false;
+  }
+  const resolvedShellPath =
+    typeof shellPath === "string" && shellPath.trim()
+      ? shellPath.trim()
+      : undefined;
+  pi.registerTool(
+    createToolDefinition(cwd, {
+      commandPrefix: WINDOWS_BASH_PREFIX,
+      ...(resolvedShellPath ? { shellPath: resolvedShellPath } : {}),
+      ...(operations ? { operations } : {}),
+      spawnHook: (context) => ({
+        ...context,
+        env: applyWindowsBashEnv(context.env),
+      }),
+    }),
+  );
+  return true;
+}
+
+// This explicit extension uses Pi's public MCP implementation. It does not
+// discover ambient configuration or create another Agent execution loop.
+// Managed loopback MCP servers (including `computer`) default to direct
+// exposure so tool declarations stay identical across prefix warm-up and every
+// turn of a Run, while honoring explicit `exposure: "deferred"` entries.
+// On constrained local model windows (<= 64K), non-core external MCP servers
+// defer behind `tool_search` so token-0 schemas remain lean while staying
+// discoverable on demand.
 export function managedServerExposure(
   name,
-  { deferExternal = deferExternalMcpDefault } = {},
+  { deferExternal = deferExternalMcpDefault, exposure } = {},
 ) {
-  if (name === "computer" || deferExternal) {
+  if (exposure === "deferred") {
+    return "deferred";
+  }
+  if (deferExternal && name !== "computer") {
     return "deferred";
   }
   return "direct";
@@ -137,13 +220,19 @@ export function loadManagedMcpConfig(
       ) {
         throw new Error("Managed Pi MCP requires a bound local proxy");
       }
-      const exposure = managedServerExposure(name, { deferExternal });
+      const exposure = managedServerExposure(name, {
+        deferExternal,
+        exposure: config.exposure,
+      });
+      const explicitDescription =
+        typeof config.description === "string" && config.description.trim()
+          ? config.description.trim()
+          : undefined;
       const description =
-        name === "computer"
-          ? DEFERRED_COMPUTER_SERVER_DESCRIPTION
-          : exposure === "deferred"
-            ? deferredExternalServerDescription(name, config)
-            : undefined;
+        explicitDescription ??
+        (exposure === "deferred" && deferExternal && name !== "computer"
+          ? deferredExternalServerDescription(name, config)
+          : undefined);
       return {
         name,
         config: {
@@ -196,6 +285,33 @@ export function sortActiveToolNames(toolNames) {
     : [...nonMcp, ...mcp];
 }
 
+/**
+ * Applies `next` as Pi's active tool list in exact index order. Pi's
+ * `AgentSession._applyToolLoadout` keeps already-active tools in their prior
+ * order (`[...kept, ...requested]`), so when membership or index order differs
+ * we clear the active loadout first and immediately apply `next`.
+ */
+export function applyOrderedActiveTools(pi, next) {
+  if (
+    typeof pi?.getActiveTools !== "function" ||
+    typeof pi?.setActiveTools !== "function" ||
+    !Array.isArray(next)
+  ) {
+    return false;
+  }
+  const current = pi.getActiveTools();
+  if (
+    Array.isArray(current) &&
+    current.length === next.length &&
+    current.every((name, idx) => name === next[idx])
+  ) {
+    return false;
+  }
+  pi.setActiveTools([]);
+  pi.setActiveTools(next);
+  return true;
+}
+
 const TEAMHUB_PROGRAM_PATTERN = /\bteamhub(?:\.(?:exe|cmd))?\b/iu;
 const TEAMHUB_SUBCOMMAND_PATTERN = /^[a-z][a-z0-9-]*$/u;
 
@@ -240,14 +356,16 @@ export async function refuseRewrittenShellText(
   }
   let payload;
   if (event.toolName === "bash") {
-    if (!command.includes("teamhub") || !/[$`]/u.test(command)) {
+    if (!TEAMHUB_PROGRAM_PATTERN.test(command) || !/[$`]/u.test(command)) {
       return undefined;
     }
     payload = { tool_name: "bash", tool_input: { command } };
   } else if (event.toolName === "powershell") {
+    const hasDollar = command.includes("$");
+    const hasHeredoc = command.includes("<<");
     if (
       !TEAMHUB_PROGRAM_PATTERN.test(command) ||
-      (!command.includes('"') && !command.includes("<<"))
+      (!command.includes('"') && !hasHeredoc && !hasDollar)
     ) {
       return undefined;
     }
@@ -255,7 +373,7 @@ export async function refuseRewrittenShellText(
       typeof isPowerShell51 === "function"
         ? Boolean(isPowerShell51())
         : isWindowsPowerShell51();
-    if (!ps51 && !command.includes("<<")) {
+    if (!ps51 && !hasHeredoc && !hasDollar) {
       return undefined;
     }
     payload = {
@@ -704,6 +822,13 @@ export async function reviewToolCall(event, ui, signal) {
   };
 }
 
+function hasConfiguredDeferredMcpServer(servers) {
+  return (
+    Array.isArray(servers) &&
+    servers.some((server) => server?.config?.exposure === "deferred")
+  );
+}
+
 function computeDeferredActiveTools(pi, servers, current) {
   const deferredPrefixes = servers
     .filter((server) => server?.config?.exposure === "deferred")
@@ -711,7 +836,7 @@ function computeDeferredActiveTools(pi, servers, current) {
   const hasDirect = servers.some(
     (server) => server?.config?.exposure === "direct",
   );
-  const hasDeferred = deferredPrefixes.length > 0;
+  const hasDeferred = hasConfiguredDeferredMcpServer(servers);
   let next = hasDeferred
     ? current.filter(
         (name) => !deferredPrefixes.some((prefix) => name.startsWith(prefix)),
@@ -752,7 +877,31 @@ export async function mountManagedMcp(
         ]),
       ),
     );
+  const reconcileRegisteredActiveTools = () => {
+    if (
+      typeof pi.getActiveTools !== "function" ||
+      typeof pi.setActiveTools !== "function"
+    ) {
+      return;
+    }
+    const servers =
+      typeof pi.getMcpServers === "function" ? pi.getMcpServers() : [];
+    const current = pi.getActiveTools();
+    const next = hasConfiguredDeferredMcpServer(servers)
+      ? current
+      : current.filter((name) => name !== "tool_search");
+    applyOrderedActiveTools(pi, sortActiveToolNames(next));
+  };
   const mcpPi = shadow(pi, {
+    ...(typeof pi.registerTool === "function"
+      ? {
+          registerTool: (tool) => {
+            const registered = pi.registerTool(tool);
+            reconcileRegisteredActiveTools();
+            return registered;
+          },
+        }
+      : {}),
     on: (event, handler) => {
       if (event !== "mcp_servers_change") return pi.on(event, handler);
       return pi.on(event, (ev, ctx) => {
@@ -843,12 +992,7 @@ export async function mountManagedMcp(
         config,
       }));
       const { next } = computeDeferredActiveTools(pi, servers, current);
-      if (
-        next.length !== current.length ||
-        next.some((name, idx) => name !== current[idx])
-      ) {
-        pi.setActiveTools(next);
-      }
+      applyOrderedActiveTools(pi, sortActiveToolNames(next));
     }
     return syncError ? { ok: false, error: syncError } : { ok: true };
   };
@@ -927,6 +1071,79 @@ export function parseStrataPinConfig(raw) {
 export const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
 export const OMLX_CACHE_STORE_OFF = "off";
 
+const OMLX_DEFAULT_PORT = "8000";
+
+function isLoopbackOmlxDefaultUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+    return (
+      (host === "127.0.0.1" || host === "localhost" || host === "::1") &&
+      parsed.port === OMLX_DEFAULT_PORT
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isOpenAiCompatibleApiName(api) {
+  if (typeof api !== "string" || !api.trim()) {
+    return true;
+  }
+  const normalized = api.trim().toLowerCase();
+  return (
+    normalized === "openai-completions" || normalized === "openai-responses"
+  );
+}
+
+function isExplicitNonOmlxProvider(provider) {
+  if (typeof provider !== "string" || !provider.trim()) {
+    return false;
+  }
+  const lower = provider.trim().toLowerCase();
+  return (
+    lower === "localmodels-byok" ||
+    lower.startsWith("localmodels-byok-") ||
+    lower === "llama.cpp" ||
+    lower === "llamacpp" ||
+    lower === "llama-cpp" ||
+    lower === "polystrata" ||
+    lower.startsWith("polystrata-") ||
+    lower === "strata" ||
+    lower.startsWith("strata-")
+  );
+}
+
+function matchesOmlxIdentifier(raw) {
+  if (typeof raw !== "string") return false;
+  const lower = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^localmodels-library\//u, "");
+  return (
+    lower === "omlx" ||
+    lower === "o-mlx" ||
+    lower === "omlx-server" ||
+    lower === "omlx-serve" ||
+    lower === "mlx" ||
+    lower === "mlx-lm" ||
+    lower.startsWith("omlx/") ||
+    lower.startsWith("omlx-") ||
+    lower.startsWith("o-mlx/") ||
+    lower.startsWith("o-mlx-") ||
+    lower.startsWith("mlx/") ||
+    lower.startsWith("mlx-") ||
+    lower.startsWith("localmodels-lib-omlx-") ||
+    lower.startsWith("localmodels-lib-mlx-")
+  );
+}
+
 /**
  * Reports whether a Pi model metadata object targets a local oMLX or MLX server
  * that supports X-oMLX-Cache-Store: off cache-pollution protection.
@@ -935,25 +1152,47 @@ export function isOMLXModel(model) {
   if (!model || typeof model !== "object") {
     return false;
   }
-  const candidates = [model.provider, model.id];
-  for (const raw of candidates) {
-    if (typeof raw !== "string") continue;
-    const lower = raw
-      .trim()
-      .toLowerCase()
-      .replace(/^localmodels-library\//u, "");
+  if (typeof model.engine === "string" && model.engine.trim()) {
+    const engine = model.engine.trim().toLowerCase();
     if (
-      lower === "omlx" ||
-      lower === "mlx" ||
-      lower.startsWith("omlx/") ||
-      lower.startsWith("mlx/") ||
-      lower.startsWith("localmodels-lib-omlx-") ||
-      lower.startsWith("localmodels-lib-mlx-")
+      engine === "omlx" ||
+      engine === "o-mlx" ||
+      engine === "omlx-server" ||
+      engine === "omlx-serve" ||
+      engine === "mlx" ||
+      engine === "mlx-lm"
     ) {
       return true;
     }
+    if (
+      engine === "llama.cpp" ||
+      engine === "llamacpp" ||
+      engine === "llama-cpp" ||
+      engine === "polystrata" ||
+      engine === "strata" ||
+      engine === "strata-poly"
+    ) {
+      return false;
+    }
   }
-  return false;
+  if (
+    matchesOmlxIdentifier(model.provider) ||
+    matchesOmlxIdentifier(model.id)
+  ) {
+    return true;
+  }
+  if (isExplicitNonOmlxProvider(model.provider)) {
+    return false;
+  }
+  const baseUrl =
+    typeof model.baseUrl === "string"
+      ? model.baseUrl
+      : typeof model.baseURL === "string"
+        ? model.baseURL
+        : "";
+  return (
+    isLoopbackOmlxDefaultUrl(baseUrl) && isOpenAiCompatibleApiName(model.api)
+  );
 }
 
 /**
@@ -1059,6 +1298,430 @@ export function registerProviderRequestTelemetry(pi) {
     ctx?.ui?.setStatus?.(PROVIDER_REQUEST_STATUS_KEY, JSON.stringify(meta));
     return undefined;
   });
+  return true;
+}
+
+export const KV_CACHE_STATUS_KEY = "linger.kv_cache";
+
+/**
+ * Reports whether any tool whose exposure is `deferred` or `codemode` is
+ * currently declared in Pi's active tool list (after `tool_search`).
+ */
+export function hasLoadedDeferredMcpTools(pi) {
+  if (
+    typeof pi?.getActiveTools !== "function" ||
+    typeof pi?.getAllTools !== "function"
+  ) {
+    return false;
+  }
+  const activeTools = pi.getActiveTools();
+  const allTools = pi.getAllTools();
+  if (!Array.isArray(activeTools) || !Array.isArray(allTools)) {
+    return false;
+  }
+  const activeNames = new Set(
+    activeTools.filter((name) => typeof name === "string" && name.length > 0),
+  );
+  if (activeNames.size === 0) {
+    return false;
+  }
+  for (const tool of allTools) {
+    const name =
+      typeof tool?.name === "string"
+        ? tool.name
+        : typeof tool?.definition?.name === "string"
+          ? tool.definition.name
+          : "";
+    if (!name || !activeNames.has(name)) {
+      continue;
+    }
+    const exposure = tool?.exposure ?? tool?.definition?.exposure;
+    if (exposure === "deferred" || exposure === "codemode") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function firstPositiveInt(candidates) {
+  for (const value of candidates) {
+    const n = Math.trunc(finiteNonNegative(value));
+    if (n > 0) {
+      return n;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Extracts raw OpenAI-compatible or Anthropic-style prompt/cache token counts
+ * from a provider usage object (for example SSE chunks from oMLX, mlx-lm,
+ * DeepSeek, or OpenAI proxies that report `prompt_tokens_details.cached_tokens`,
+ * `cache_read_input_tokens`, `cache_creation_input_tokens`, or
+ * `prompt_cache_hit_tokens`).
+ */
+export function extractRawKvUsage(rawUsage) {
+  if (!isPlainRecord(rawUsage)) {
+    return undefined;
+  }
+  const details = isPlainRecord(rawUsage.prompt_tokens_details)
+    ? rawUsage.prompt_tokens_details
+    : undefined;
+  const cacheReadTokens = firstPositiveInt([
+    details?.cached_tokens,
+    details?.cache_read_tokens,
+    rawUsage.cache_read_input_tokens,
+    rawUsage.prompt_cache_hit_tokens,
+    rawUsage.cached_tokens,
+    rawUsage.cached_prompt_tokens,
+    rawUsage.cache_read_tokens,
+    rawUsage.cacheReadTokens,
+  ]);
+  const cacheWriteTokens = firstPositiveInt([
+    details?.cache_write_tokens,
+    details?.cache_creation_tokens,
+    rawUsage.cache_creation_input_tokens,
+    rawUsage.prompt_cache_write_tokens,
+    rawUsage.cache_write_tokens,
+    rawUsage.cacheWriteTokens,
+  ]);
+  const promptCacheMissTokens = Math.trunc(
+    finiteNonNegative(rawUsage.prompt_cache_miss_tokens),
+  );
+  let promptTokens = firstPositiveInt([
+    rawUsage.prompt_tokens,
+    rawUsage.input_tokens,
+    rawUsage.promptTokens,
+  ]);
+  if (
+    promptTokens === 0 &&
+    (cacheReadTokens > 0 || cacheWriteTokens > 0 || promptCacheMissTokens > 0)
+  ) {
+    promptTokens = cacheReadTokens + cacheWriteTokens + promptCacheMissTokens;
+  }
+  const outputTokens = firstPositiveInt([
+    rawUsage.completion_tokens,
+    rawUsage.output_tokens,
+    rawUsage.outputTokens,
+  ]);
+  if (
+    promptTokens === 0 &&
+    cacheReadTokens === 0 &&
+    cacheWriteTokens === 0 &&
+    outputTokens === 0
+  ) {
+    return undefined;
+  }
+  return {
+    promptTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+  };
+}
+
+function extractStreamEventRawUsage(data) {
+  if (!isPlainRecord(data)) {
+    return undefined;
+  }
+  if (isPlainRecord(data.usage)) {
+    return extractRawKvUsage(data.usage);
+  }
+  if (Array.isArray(data.choices) && isPlainRecord(data.choices[0]?.usage)) {
+    return extractRawKvUsage(data.choices[0].usage);
+  }
+  if (isPlainRecord(data.response?.usage)) {
+    return extractRawKvUsage(data.response.usage);
+  }
+  return undefined;
+}
+
+/**
+ * Summarizes normalized Pi `usage` (`input` excludes `cacheRead` and
+ * `cacheWrite`) into prompt token totals and `cacheRead / promptTokens` hit
+ * ratio, falling back to raw OpenAI-compatible SSE usage fields (such as
+ * `prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`,
+ * `cache_creation_input_tokens`, and `prompt_cache_hit_tokens`) and `llama.cpp`
+ * SSE `timings.cache_n` / `timings.prompt_n` when Pi's parser omitted cache
+ * counters. Returns `undefined` when `promptTokens <= 0` so pre-response errors
+ * and aborted turns with zeroed `AssistantMessage.usage` never emit bogus 0% KV
+ * telemetry.
+ */
+export function summarizeTurnKvUsage(usage, streamTimings, rawStreamUsage) {
+  const hasNormalizedUsage = isPlainRecord(usage);
+  const rawFallback =
+    extractRawKvUsage(rawStreamUsage) ??
+    (hasNormalizedUsage ? extractRawKvUsage(usage) : undefined);
+  if (!hasNormalizedUsage && !rawFallback) {
+    return undefined;
+  }
+  let inputTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.input))
+    : 0;
+  let cacheReadTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.cacheRead))
+    : 0;
+  let cacheWriteTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.cacheWrite))
+    : 0;
+  let outputTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.output))
+    : 0;
+  let promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+
+  if (rawFallback) {
+    let adoptedRawCache = false;
+    if (cacheReadTokens === 0 && rawFallback.cacheReadTokens > 0) {
+      cacheReadTokens = rawFallback.cacheReadTokens;
+      adoptedRawCache = true;
+    }
+    if (cacheWriteTokens === 0 && rawFallback.cacheWriteTokens > 0) {
+      cacheWriteTokens = rawFallback.cacheWriteTokens;
+      adoptedRawCache = true;
+    }
+    if (
+      adoptedRawCache ||
+      (promptTokens === 0 && rawFallback.promptTokens > 0)
+    ) {
+      const effectivePrompt = Math.max(
+        promptTokens,
+        rawFallback.promptTokens,
+        cacheReadTokens + cacheWriteTokens,
+      );
+      inputTokens = Math.max(
+        0,
+        effectivePrompt - cacheReadTokens - cacheWriteTokens,
+      );
+      promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+    }
+    if (outputTokens === 0 && rawFallback.outputTokens > 0) {
+      outputTokens = rawFallback.outputTokens;
+    }
+  }
+
+  if (
+    cacheReadTokens === 0 &&
+    cacheWriteTokens === 0 &&
+    isPlainRecord(streamTimings)
+  ) {
+    const timingsCacheN = Math.trunc(finiteNonNegative(streamTimings.cache_n));
+    if (timingsCacheN > 0) {
+      const timingsPromptN = Math.trunc(
+        finiteNonNegative(streamTimings.prompt_n),
+      );
+      cacheReadTokens = timingsCacheN;
+      promptTokens = Math.max(inputTokens, cacheReadTokens + timingsPromptN);
+      inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+    }
+  }
+  if (promptTokens <= 0) {
+    return undefined;
+  }
+  const kvHitRatio = Math.min(
+    1,
+    Math.max(0, Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6),
+  );
+  return {
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    promptTokens,
+    outputTokens,
+    kvHitRatio,
+  };
+}
+
+function splitQualifiedModel(rawProvider, rawModel) {
+  let provider = typeof rawProvider === "string" ? rawProvider.trim() : "";
+  let model = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (!provider && model) {
+    const slash = model.indexOf("/");
+    if (slash > 0 && slash < model.length - 1) {
+      provider = model.slice(0, slash);
+      model = model.slice(slash + 1);
+    }
+  } else if (provider && model.startsWith(`${provider}/`)) {
+    model = model.slice(provider.length + 1);
+  }
+  return { provider, model };
+}
+
+/**
+ * Emits fire-and-forget per-turn KV prefix telemetry via ctx.ui.setStatus
+ * without mutating prompts, tools, payloads, or messages.
+ */
+export function registerKvCacheTelemetry(pi, options = {}) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const configuredStrataPin = Boolean(options?.strataPinActive);
+  let turnIndex = 0;
+  let sawTurnStart = false;
+  let assistantStreaming = false;
+  let pendingRequest;
+  let pendingStreamTimings;
+  let pendingStreamUsage;
+
+  pi.on("agent_start", () => {
+    turnIndex = 0;
+    sawTurnStart = false;
+    assistantStreaming = false;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
+    return undefined;
+  });
+
+  pi.on("agent_end", () => {
+    assistantStreaming = false;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
+    return undefined;
+  });
+
+  pi.on("turn_start", (event) => {
+    assistantStreaming = false;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
+    if (Number.isInteger(event?.turnIndex) && event.turnIndex >= 0) {
+      sawTurnStart = true;
+      turnIndex = event.turnIndex;
+    }
+    return undefined;
+  });
+
+  pi.on("before_provider_request", (event, ctx) => {
+    // Ignore mid-stream background requests (such as CacheWarmer refreshes) so
+    // they cannot overwrite the active assistant turn's snapshot.
+    if (assistantStreaming) {
+      return undefined;
+    }
+    pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
+    pendingRequest = {
+      deferredToolsLoaded: hasLoadedDeferredMcpTools(pi),
+      strataPinActive:
+        configuredStrataPin || isPlainRecord(event?.payload?.strata_pin),
+      provider:
+        typeof ctx?.model?.provider === "string"
+          ? ctx.model.provider
+          : undefined,
+      model: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
+    };
+    return undefined;
+  });
+
+  pi.on("message_start", (event) => {
+    if (event?.message?.role === "assistant") {
+      assistantStreaming = true;
+    }
+    return undefined;
+  });
+
+  pi.on("provider_stream_event", (event) => {
+    if (!assistantStreaming && pendingRequest === undefined) {
+      return undefined;
+    }
+    if (
+      pendingRequest?.provider &&
+      typeof event?.provider === "string" &&
+      event.provider.trim() &&
+      event.provider.trim() !== pendingRequest.provider
+    ) {
+      return undefined;
+    }
+    if (
+      pendingRequest?.model &&
+      typeof event?.model === "string" &&
+      event.model.trim() &&
+      event.model.trim() !== pendingRequest.model
+    ) {
+      return undefined;
+    }
+    const timings = isPlainRecord(event?.data?.timings)
+      ? event.data.timings
+      : undefined;
+    if (timings) {
+      pendingStreamTimings = {
+        cache_n: timings.cache_n,
+        prompt_n: timings.prompt_n,
+      };
+    }
+    const rawUsage = extractStreamEventRawUsage(event?.data);
+    if (rawUsage) {
+      pendingStreamUsage = {
+        prompt_tokens: Math.max(
+          pendingStreamUsage?.prompt_tokens ?? 0,
+          rawUsage.promptTokens,
+        ),
+        cache_read_input_tokens: Math.max(
+          pendingStreamUsage?.cache_read_input_tokens ?? 0,
+          rawUsage.cacheReadTokens,
+        ),
+        cache_creation_input_tokens: Math.max(
+          pendingStreamUsage?.cache_creation_input_tokens ?? 0,
+          rawUsage.cacheWriteTokens,
+        ),
+        completion_tokens: Math.max(
+          pendingStreamUsage?.completion_tokens ?? 0,
+          rawUsage.outputTokens,
+        ),
+      };
+    }
+    return undefined;
+  });
+
+  pi.on("message_end", (event, ctx) => {
+    const message = event?.message;
+    if (message?.role !== "assistant") {
+      return undefined;
+    }
+    assistantStreaming = false;
+    const requestSnapshot = pendingRequest;
+    const streamTimings = pendingStreamTimings;
+    const streamUsage = pendingStreamUsage;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
+    const currentTurnIndex = turnIndex;
+    if (!sawTurnStart) {
+      turnIndex += 1;
+    }
+    const summary = summarizeTurnKvUsage(
+      message.usage,
+      streamTimings,
+      streamUsage,
+    );
+    if (!summary) {
+      return undefined;
+    }
+    const { provider, model } = splitQualifiedModel(
+      message.provider ?? requestSnapshot?.provider ?? ctx?.model?.provider,
+      message.model ?? requestSnapshot?.model ?? ctx?.model?.id,
+    );
+    const strataPinActive =
+      configuredStrataPin || Boolean(requestSnapshot?.strataPinActive);
+    ctx?.ui?.setStatus?.(
+      KV_CACHE_STATUS_KEY,
+      JSON.stringify({
+        turnIndex: currentTurnIndex,
+        provider,
+        model,
+        strataPinActive,
+        inputTokens: summary.inputTokens,
+        cacheReadTokens: summary.cacheReadTokens,
+        cacheWriteTokens: summary.cacheWriteTokens,
+        promptTokens: summary.promptTokens,
+        outputTokens: summary.outputTokens,
+        kvHitRatio: summary.kvHitRatio,
+        deferredToolsLoaded: Boolean(requestSnapshot?.deferredToolsLoaded),
+      }),
+    );
+    return undefined;
+  });
+
   return true;
 }
 
@@ -3046,10 +3709,12 @@ export function repairAndValidateToolCallInput(event, pi) {
 // neither run nor rewritten.
 export default async function managedExtension(pi) {
   registerWindowsPowerShellTool(pi);
-  registerProviderRequestTelemetry(pi);
-  registerCompactionGuard(pi);
+  registerWindowsBashTool(pi);
   const strataPinConfig = parseStrataPinConfig(strataPinEnvRaw);
   const isPrefixWarmup = Boolean(strataPinConfig) || omlxWarmupEnabled;
+  registerProviderRequestTelemetry(pi);
+  registerKvCacheTelemetry(pi, { strataPinActive: Boolean(strataPinConfig) });
+  registerCompactionGuard(pi);
   if (strataPinConfig) {
     registerStrataPinHooks(pi, strataPinConfig);
   } else if (omlxWarmupEnabled) {
@@ -3130,14 +3795,7 @@ export default async function managedExtension(pi) {
         }
       }
     }
-    const sorted = sortActiveToolNames(current);
-    const activeBefore = pi.getActiveTools();
-    if (
-      sorted.length !== activeBefore.length ||
-      sorted.some((name, index) => name !== activeBefore[index])
-    ) {
-      pi.setActiveTools(sorted);
-    }
+    applyOrderedActiveTools(pi, sortActiveToolNames(current));
     return undefined;
   });
 }

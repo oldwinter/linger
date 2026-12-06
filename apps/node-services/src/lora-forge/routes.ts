@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { errorMessage, isRecord } from "@linger/service-kit";
+import { isRecord } from "@linger/service-kit";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
@@ -12,12 +12,23 @@ import {
 } from "./dataset-builder.js";
 import type { IdleGateMonitor } from "./idle-gate.js";
 import type { BaseVsLoraSandbox, SandboxComparisonVote } from "./sandbox.js";
-import type {
-  LoraTrainer,
-  LoraTrainingJobConfig,
-  TrainingJobStatus,
+import {
+  LoraTrainerBusyError,
+  type LoraTrainer,
+  type LoraTrainingJobConfig,
+  type TrainingJobStatus,
 } from "./trainer.js";
-import type { DatasetFormat, LoraBackendKind } from "./types.js";
+import {
+  MAX_FORGE_HTTP_BODY_BYTES,
+  PayloadTooLargeError,
+  readBoundedJsonRequest,
+  sanitizeForgeErrorMessage,
+  toSafeForgeDirSlug,
+  validateForgeIdentifier,
+  validateLocalForgePath,
+  type DatasetFormat,
+  type LoraBackendKind,
+} from "./types.js";
 
 export interface LoraForgeRouteServices {
   readonly idleGateMonitor: IdleGateMonitor;
@@ -26,6 +37,7 @@ export interface LoraForgeRouteServices {
   readonly sandbox: BaseVsLoraSandbox;
   readonly forgeRootDir: string;
   readonly loadPersonalSources?: () => Promise<PersonalDatasetSources>;
+  readonly shutdownSignal?: AbortSignal;
 }
 
 function jsonError(
@@ -33,7 +45,10 @@ function jsonError(
   code: string,
   message: string,
 ): Response {
-  return Response.json({ error: { code, message } }, { status });
+  return Response.json(
+    { error: { code, message: sanitizeForgeErrorMessage(message) } },
+    { status },
+  );
 }
 
 function isDatasetFormat(value: unknown): value is DatasetFormat {
@@ -46,6 +61,47 @@ function isBackendKind(value: unknown): value is LoraBackendKind {
 
 function isSandboxVote(value: unknown): value is SandboxComparisonVote {
   return value === "lora_better" || value === "base_better" || value === "tie";
+}
+
+async function parseJsonBody(
+  request: Request,
+): Promise<
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly response: Response }
+> {
+  try {
+    const data = await readBoundedJsonRequest(
+      request,
+      MAX_FORGE_HTTP_BODY_BYTES,
+    );
+    return { ok: true, data };
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      return {
+        ok: false,
+        response: jsonError(413, "payload_too_large", error.message),
+      };
+    }
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_json",
+        "Request body must be valid JSON",
+      ),
+    };
+  }
+}
+
+function readOptionalNonNegativeInt(
+  value: unknown,
+  fallback: number,
+): number | null {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.trunc(value);
 }
 
 /**
@@ -71,6 +127,10 @@ export function createLoraForgeApp(
   }
 
   const prefix = basePrefix.replace(/\/+$/u, "");
+  const resolvedForgeRoot = validateLocalForgePath(
+    services.forgeRootDir,
+    "forgeRootDir",
+  );
   const app = new Hono();
   let latestDataset: DatasetManifest | null = null;
   let activeJob: ActiveJobOverview | null = null;
@@ -100,7 +160,11 @@ export function createLoraForgeApp(
         adapters,
       });
     } catch (error) {
-      return jsonError(500, "lora_forge_overview_failed", errorMessage(error));
+      return jsonError(
+        500,
+        "lora_forge_overview_failed",
+        sanitizeForgeErrorMessage(error),
+      );
     }
   });
 
@@ -109,31 +173,66 @@ export function createLoraForgeApp(
       const evaluation = await services.idleGateMonitor.checkNow();
       return context.json(evaluation);
     } catch (error) {
-      return jsonError(500, "idle_gate_failed", errorMessage(error));
+      return jsonError(
+        500,
+        "idle_gate_failed",
+        sanitizeForgeErrorMessage(error),
+      );
     }
   });
 
   app.post(`${prefix}/datasets/build`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
-    }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (!isRecord(body) || !isDatasetFormat(body.format)) {
       return jsonError(400, "invalid_request", "format must be sft or dpo");
     }
+    if (body.evalRatio !== undefined) {
+      if (
+        typeof body.evalRatio !== "number" ||
+        !Number.isFinite(body.evalRatio) ||
+        body.evalRatio < 0 ||
+        body.evalRatio > 0.5
+      ) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "evalRatio must be a finite number between 0 and 0.5",
+        );
+      }
+    }
+    if (body.outputDir !== undefined && typeof body.outputDir !== "string") {
+      return jsonError(
+        400,
+        "invalid_request",
+        "outputDir must be a string path",
+      );
+    }
+
     const outputDir =
       typeof body.outputDir === "string" && body.outputDir.trim()
         ? body.outputDir
-        : path.join(services.forgeRootDir, "datasets", `ds-${Date.now()}`);
+        : path.join(resolvedForgeRoot, "datasets", `ds-${String(Date.now())}`);
     try {
+      const validatedOutput = validateLocalForgePath(
+        outputDir,
+        "outputDir",
+        resolvedForgeRoot,
+      );
+      if (validatedOutput === resolvedForgeRoot) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "outputDir must be a subdirectory inside forgeRootDir",
+        );
+      }
       const sources = services.loadPersonalSources
         ? await services.loadPersonalSources()
         : {};
       const built = await buildPersonalDataset({
-        outputDir,
-        allowedRootDir: services.forgeRootDir,
+        outputDir: validatedOutput,
+        allowedRootDir: resolvedForgeRoot,
         format: body.format,
         sources,
         evalRatio:
@@ -149,17 +248,25 @@ export function createLoraForgeApp(
         201,
       );
     } catch (error) {
-      return jsonError(400, "dataset_build_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "dataset_build_failed",
+        sanitizeForgeErrorMessage(error),
+      );
     }
   });
 
   app.post(`${prefix}/jobs`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local LoRA Forge is shutting down",
+      );
     }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (
       !isRecord(body) ||
       !isBackendKind(body.backend) ||
@@ -173,62 +280,155 @@ export function createLoraForgeApp(
       );
     }
 
-    const adapterName =
-      typeof body.adapterName === "string" && body.adapterName.trim()
-        ? body.adapterName
-        : `${body.baseModelId}-personal-${Date.now()}`;
-    const baseModelPath =
-      typeof body.baseModelPath === "string" && body.baseModelPath.trim()
-        ? body.baseModelPath
-        : path.join(services.forgeRootDir, "models", body.baseModelId);
-    const datasetDir =
-      typeof body.datasetDir === "string" && body.datasetDir.trim()
-        ? body.datasetDir
-        : latestDataset
-          ? path.dirname(latestDataset.trainPath)
-          : path.join(services.forgeRootDir, "datasets", "latest");
-    const outputAdapterDir =
-      typeof body.outputAdapterDir === "string" && body.outputAdapterDir.trim()
-        ? body.outputAdapterDir
-        : path.join(services.forgeRootDir, "adapters", adapterName);
+    if (activeJobController !== null) {
+      return jsonError(
+        409,
+        "training_job_already_running",
+        "A local LoRA training job is already in progress",
+      );
+    }
+
+    let baseModelId: string;
+    let adapterName: string;
+    let baseModelPath: string;
+    let datasetDir: string;
+    let outputAdapterDir: string;
+    try {
+      baseModelId = validateForgeIdentifier(body.baseModelId, "baseModelId", {
+        maxLength: 200,
+        allowColon: true,
+        allowSlash: true,
+      });
+      if (
+        body.adapterName !== undefined &&
+        typeof body.adapterName !== "string"
+      ) {
+        throw new Error("adapterName must be a string");
+      }
+      adapterName =
+        typeof body.adapterName === "string" && body.adapterName.trim()
+          ? validateForgeIdentifier(body.adapterName, "adapterName", {
+              maxLength: 120,
+              allowSpaces: true,
+              allowColon: true,
+            })
+          : `${toSafeForgeDirSlug(baseModelId, "model")}-personal-${String(Date.now())}`;
+
+      if (
+        body.baseModelPath !== undefined &&
+        typeof body.baseModelPath !== "string"
+      ) {
+        throw new Error("baseModelPath must be a string");
+      }
+      if (
+        body.datasetDir !== undefined &&
+        typeof body.datasetDir !== "string"
+      ) {
+        throw new Error("datasetDir must be a string");
+      }
+      if (
+        body.outputAdapterDir !== undefined &&
+        typeof body.outputAdapterDir !== "string"
+      ) {
+        throw new Error("outputAdapterDir must be a string");
+      }
+
+      baseModelPath = validateLocalForgePath(
+        typeof body.baseModelPath === "string" && body.baseModelPath.trim()
+          ? body.baseModelPath
+          : path.join(
+              resolvedForgeRoot,
+              "models",
+              toSafeForgeDirSlug(baseModelId, "model"),
+            ),
+        "baseModelPath",
+        resolvedForgeRoot,
+      );
+      datasetDir = validateLocalForgePath(
+        typeof body.datasetDir === "string" && body.datasetDir.trim()
+          ? body.datasetDir
+          : latestDataset
+            ? path.dirname(latestDataset.trainPath)
+            : path.join(resolvedForgeRoot, "datasets", "latest"),
+        "datasetDir",
+        resolvedForgeRoot,
+      );
+      outputAdapterDir = validateLocalForgePath(
+        typeof body.outputAdapterDir === "string" &&
+          body.outputAdapterDir.trim()
+          ? body.outputAdapterDir
+          : path.join(
+              resolvedForgeRoot,
+              "adapters",
+              toSafeForgeDirSlug(adapterName, "adapter"),
+            ),
+        "outputAdapterDir",
+        resolvedForgeRoot,
+      );
+      if (outputAdapterDir === resolvedForgeRoot) {
+        throw new Error(
+          "outputAdapterDir must be a subdirectory inside forgeRootDir",
+        );
+      }
+    } catch (error) {
+      return jsonError(
+        400,
+        "invalid_request",
+        sanitizeForgeErrorMessage(error),
+      );
+    }
+
     const prov = isRecord(body.datasetProvenance) ? body.datasetProvenance : {};
+    const trainCount = readOptionalNonNegativeInt(
+      prov.trainCount,
+      latestDataset?.trainCount ?? 0,
+    );
+    const evalCount = readOptionalNonNegativeInt(
+      prov.evalCount,
+      latestDataset?.evalCount ?? 0,
+    );
+    const totalRedactions = readOptionalNonNegativeInt(
+      prov.totalRedactions,
+      latestDataset?.scrubSummary.totalRedactions ?? 0,
+    );
+    if (trainCount === null || evalCount === null || totalRedactions === null) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "datasetProvenance counts must be non-negative finite numbers",
+      );
+    }
+
+    const backendKind = body.backend;
+    const jobId = `job-${String(Date.now())}`;
     const config: LoraTrainingJobConfig = {
+      jobId,
       adapterName,
-      backend: body.backend,
-      baseModelId: body.baseModelId,
+      backend: backendKind,
+      baseModelId,
       baseModelPath,
       datasetDir,
       outputAdapterDir,
-      allowedRootDir: services.forgeRootDir,
+      allowedRootDir: resolvedForgeRoot,
       datasetFormat: body.datasetFormat,
       datasetProvenance: {
         datasetId:
           typeof prov.datasetId === "string"
-            ? prov.datasetId
+            ? prov.datasetId.slice(0, 128)
             : (latestDataset?.datasetId ?? "unknown"),
         format: body.datasetFormat,
-        trainCount:
-          typeof prov.trainCount === "number"
-            ? prov.trainCount
-            : (latestDataset?.trainCount ?? 0),
-        evalCount:
-          typeof prov.evalCount === "number"
-            ? prov.evalCount
-            : (latestDataset?.evalCount ?? 0),
-        totalRedactions:
-          typeof prov.totalRedactions === "number"
-            ? prov.totalRedactions
-            : (latestDataset?.scrubSummary.totalRedactions ?? 0),
+        trainCount,
+        evalCount,
+        totalRedactions,
         manifestSha256:
           typeof prov.manifestSha256 === "string"
-            ? prov.manifestSha256
+            ? prov.manifestSha256.slice(0, 128)
             : (latestDataset?.manifestSha256 ?? ""),
       },
     };
 
-    const backendKind = body.backend;
-    const baseModelId = body.baseModelId;
-    const jobId = `job-${Date.now()}`;
+    const jobController = new AbortController();
+    activeJobController = jobController;
     activeJob = {
       jobId,
       status: "running",
@@ -239,15 +439,35 @@ export function createLoraForgeApp(
       progressPercent: 0,
       loss: 0,
     };
-    activeJobController = new AbortController();
-    const signal = AbortSignal.any([
-      context.req.raw.signal,
-      activeJobController.signal,
-    ]);
+    const onShutdownAbort = (): void => {
+      if (!jobController.signal.aborted) {
+        jobController.abort(
+          services.shutdownSignal?.reason ??
+            new Error("Local LoRA Forge is shutting down"),
+        );
+      }
+    };
+    if (services.shutdownSignal) {
+      if (services.shutdownSignal.aborted) {
+        onShutdownAbort();
+      } else {
+        services.shutdownSignal.addEventListener("abort", onShutdownAbort, {
+          once: true,
+        });
+      }
+    }
+    const signal = services.shutdownSignal
+      ? AbortSignal.any([
+          context.req.raw.signal,
+          jobController.signal,
+          services.shutdownSignal,
+        ])
+      : AbortSignal.any([context.req.raw.signal, jobController.signal]);
     try {
       const result = await services.trainer.runTrainingJob(config, {
         signal,
         onProgress: (snapshot) => {
+          if (activeJobController !== jobController) return;
           activeJob = {
             jobId,
             status: "running",
@@ -279,87 +499,148 @@ export function createLoraForgeApp(
       };
       return context.json(result, 200);
     } catch (error) {
-      return jsonError(400, "training_job_failed", errorMessage(error));
+      const safeMsg = sanitizeForgeErrorMessage(error);
+      if (error instanceof LoraTrainerBusyError) {
+        return jsonError(409, "training_job_already_running", safeMsg);
+      }
+      activeJob = {
+        jobId,
+        status: "failed",
+        backend: backendKind,
+        baseModelId,
+        step: activeJob?.step ?? 0,
+        totalSteps: activeJob?.totalSteps ?? 0,
+        progressPercent: activeJob?.progressPercent ?? 0,
+        loss: activeJob?.loss ?? 0,
+        errorMessage: safeMsg,
+      };
+      return jsonError(400, "training_job_failed", safeMsg);
     } finally {
-      activeJobController = null;
+      services.shutdownSignal?.removeEventListener("abort", onShutdownAbort);
+      if (activeJobController === jobController) {
+        activeJobController = null;
+      }
     }
   });
 
   app.post(`${prefix}/jobs/:jobId/cancel`, (context) => {
-    const jobId = context.req.param("jobId");
+    let jobId: string;
+    try {
+      jobId = validateForgeIdentifier(context.req.param("jobId"), "jobId", {
+        maxLength: 128,
+      });
+    } catch (error) {
+      return jsonError(
+        400,
+        "invalid_request",
+        sanitizeForgeErrorMessage(error),
+      );
+    }
+    if (!activeJob || activeJob.jobId !== jobId) {
+      return jsonError(
+        404,
+        "job_not_found",
+        "No active training job matches the requested jobId",
+      );
+    }
     if (activeJobController) {
-      activeJobController.abort();
+      activeJobController.abort(new Error("Training job cancelled by user"));
     }
-    if (activeJob && activeJob.jobId === jobId) {
-      activeJob = {
-        ...activeJob,
-        status: "cancelled",
-      };
-      return context.json(activeJob, 200);
-    }
-    return context.json(
-      {
-        jobId,
-        status: "cancelled",
-        backend: "mlx",
-        baseModelId: "unknown",
-        step: 0,
-        totalSteps: 0,
-        progressPercent: 0,
-        loss: 0,
-      },
-      200,
-    );
+    activeJob = {
+      ...activeJob,
+      status: "cancelled",
+    };
+    return context.json(activeJob, 200);
   });
 
   app.get(`${prefix}/adapters`, async (context) => {
-    const baseModelId = context.req.query("baseModelId");
-    const includeArchived = context.req.query("includeArchived") === "true";
-    const adapters = await services.adapterRegistry.listAdapters({
-      ...(baseModelId ? { baseModelId } : {}),
-      includeArchived,
-    });
-    return context.json({ adapters });
+    try {
+      const rawBaseModelId = context.req.query("baseModelId");
+      let baseModelId: string | undefined;
+      if (rawBaseModelId !== undefined && rawBaseModelId.trim().length > 0) {
+        try {
+          baseModelId = validateForgeIdentifier(rawBaseModelId, "baseModelId", {
+            maxLength: 200,
+            allowColon: true,
+            allowSlash: true,
+          });
+        } catch (error) {
+          return jsonError(
+            400,
+            "invalid_request",
+            sanitizeForgeErrorMessage(error),
+          );
+        }
+      }
+      const includeArchived = context.req.query("includeArchived") === "true";
+      const adapters = await services.adapterRegistry.listAdapters({
+        ...(baseModelId ? { baseModelId } : {}),
+        includeArchived,
+      });
+      return context.json({ adapters });
+    } catch (error) {
+      return jsonError(
+        500,
+        "adapter_list_failed",
+        sanitizeForgeErrorMessage(error),
+      );
+    }
   });
 
   app.post(`${prefix}/adapters/:adapterId/activate`, async (context) => {
     try {
-      const adapter = await services.adapterRegistry.activateAdapter(
+      const adapterId = validateForgeIdentifier(
         context.req.param("adapterId"),
+        "adapterId",
+        { maxLength: 128 },
       );
+      const adapter = await services.adapterRegistry.activateAdapter(adapterId);
       return context.json(adapter);
     } catch (error) {
-      return jsonError(400, "adapter_activate_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "adapter_activate_failed",
+        sanitizeForgeErrorMessage(error),
+      );
     }
   });
 
   app.post(`${prefix}/adapters/rollback`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
-    }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (!isRecord(body) || typeof body.baseModelId !== "string") {
       return jsonError(400, "invalid_request", "baseModelId is required");
     }
     try {
-      const result = await services.adapterRegistry.rollbackAdapter(
+      const baseModelId = validateForgeIdentifier(
         body.baseModelId,
+        "baseModelId",
+        { maxLength: 200, allowColon: true, allowSlash: true },
       );
+      const result =
+        await services.adapterRegistry.rollbackAdapter(baseModelId);
       return context.json(result);
     } catch (error) {
-      return jsonError(400, "adapter_rollback_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "adapter_rollback_failed",
+        sanitizeForgeErrorMessage(error),
+      );
     }
   });
 
   app.post(`${prefix}/sandbox/run`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local LoRA Forge is shutting down",
+      );
     }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (
       !isRecord(body) ||
       typeof body.adapterId !== "string" ||
@@ -371,28 +652,52 @@ export function createLoraForgeApp(
         "adapterId and prompts[] are required",
       );
     }
-    const prompts = body.prompts.filter(
-      (item): item is string => typeof item === "string",
-    );
+    if (
+      !body.prompts.every((item): item is string => typeof item === "string")
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "prompts[] must contain only strings",
+      );
+    }
+    if (
+      body.maxTokens !== undefined &&
+      (typeof body.maxTokens !== "number" ||
+        !Number.isFinite(body.maxTokens) ||
+        body.maxTokens < 1)
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "maxTokens must be a positive finite number",
+      );
+    }
     try {
       const run = await services.sandbox.runComparison({
         adapterId: body.adapterId,
-        prompts,
-        signal: context.req.raw.signal,
+        prompts: body.prompts,
+        ...(typeof body.maxTokens === "number"
+          ? { maxTokens: body.maxTokens }
+          : {}),
+        signal: services.shutdownSignal
+          ? AbortSignal.any([context.req.raw.signal, services.shutdownSignal])
+          : context.req.raw.signal,
       });
       return context.json(run, 200);
     } catch (error) {
-      return jsonError(400, "sandbox_run_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "sandbox_run_failed",
+        sanitizeForgeErrorMessage(error),
+      );
     }
   });
 
   app.post(`${prefix}/sandbox/:runId/rate`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
-    }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (
       !isRecord(body) ||
       typeof body.promptId !== "string" ||
@@ -405,14 +710,22 @@ export function createLoraForgeApp(
       );
     }
     try {
-      const updated = services.sandbox.ratePrompt(
+      const runId = validateForgeIdentifier(
         context.req.param("runId"),
-        body.promptId,
-        body.rating,
+        "runId",
+        { maxLength: 128 },
       );
+      const promptId = validateForgeIdentifier(body.promptId, "promptId", {
+        maxLength: 128,
+      });
+      const updated = services.sandbox.ratePrompt(runId, promptId, body.rating);
       return context.json(updated, 200);
     } catch (error) {
-      return jsonError(400, "sandbox_rate_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "sandbox_rate_failed",
+        sanitizeForgeErrorMessage(error),
+      );
     }
   });
 

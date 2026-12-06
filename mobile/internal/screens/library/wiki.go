@@ -226,7 +226,7 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 			DoubleTap: 2.0,
 		}, func() {
 			canvas := ui.Box(c).FillWidth().Height(canvasH).Background(t.Surface).
-				Radius(20).
+				Radius(16).
 				Role(ui.RoleImage).Label(i18n.T("library.wiki.graph_a11y"))
 			canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 				if r.W <= 1 || r.H <= 1 {
@@ -247,7 +247,7 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 				}
 			}
 		})
-		zoomBox.FillWidth().Height(canvasH).Radius(20)
+		zoomBox.FillWidth().Height(canvasH).Radius(16)
 		components.ApplyCardElevation(zoomBox, t)
 	}
 
@@ -544,18 +544,20 @@ func paintKnowledgeGraph(p *ui.Painter, r ui.Rect, t *ui.Theme, positions []grap
 			p.StrokePath(&edgePath, width, c)
 		}
 
-		// Pass 2: Sculpted haloed node circles above edges.
-		for _, np := range positions {
+		// Pass 2: Crisp architectural ringed nodes with Architectural Cobalt highlight on focus/hub.
+		for i, np := range positions {
 			col := wikiCategoryColor(np.Node.Category)
 			cx, cy := r.X+np.X, r.Y+np.Y
-			haloR := np.R + 5.5
-			p.Fill(ui.Rect{X: cx - haloR, Y: cy - haloR, W: haloR * 2, H: haloR * 2}, col.Alpha(0.15), haloR)
-			if selected != nil && selected.ID == np.Node.ID {
-				selR := np.R + 3.5
-				p.Stroke(ui.Rect{X: cx - selR, Y: cy - selR, W: selR * 2, H: selR * 2}, t.Accent, selR, 2)
+			isFocus := (selected != nil && selected.ID == np.Node.ID) || (selected == nil && i == 0)
+			if isFocus {
+				haloR := np.R + 7
+				p.Fill(ui.Rect{X: cx - haloR, Y: cy - haloR, W: haloR * 2, H: haloR * 2}, ex.Brand.Alpha(0.18), haloR)
+				p.Fill(ui.Rect{X: cx - np.R, Y: cy - np.R, W: np.R * 2, H: np.R * 2}, ex.Brand, np.R)
+				p.Stroke(ui.Rect{X: cx - np.R, Y: cy - np.R, W: np.R * 2, H: np.R * 2}, t.Surface, np.R, 2)
+			} else {
+				p.Fill(ui.Rect{X: cx - np.R, Y: cy - np.R, W: np.R * 2, H: np.R * 2}, t.Surface, np.R)
+				p.Stroke(ui.Rect{X: cx - np.R, Y: cy - np.R, W: np.R * 2, H: np.R * 2}, col, np.R, 2.2)
 			}
-			p.Fill(ui.Rect{X: cx - np.R, Y: cy - np.R, W: np.R * 2, H: np.R * 2}, col, np.R)
-			p.Stroke(ui.Rect{X: cx - np.R, Y: cy - np.R, W: np.R * 2, H: np.R * 2}, t.Surface, np.R, 2)
 		}
 
 		// Pass 3: Pill-backed labels painted last so neither edges nor neighbor nodes strike through text.

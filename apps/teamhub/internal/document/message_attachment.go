@@ -63,11 +63,12 @@ func (s *Service) CreateAgentMessageAttachmentTx(
 	input.MediaType = strings.TrimSpace(input.MediaType)
 	if s == nil || tx == nil || input.TenantID == "" || input.RoomID == "" ||
 		input.AgentActorID == "" ||
-		input.AttachmentKey == "" || len(input.AttachmentKey) > 255 ||
-		input.SourceInvocationID == "" || len(input.SourceInvocationID) > 255 ||
-		input.Filename == "" || len(input.Filename) > 255 ||
-		input.RepresentationFormat == "" || len(input.RepresentationFormat) > 120 ||
-		input.MediaType == "" || len(input.MediaType) > 255 || input.ObjectKey == "" ||
+		!validDocumentMetadataField(input.AttachmentKey, 255) ||
+		!validDocumentMetadataField(input.SourceInvocationID, 255) ||
+		!validDocumentMetadataField(input.Filename, 255) ||
+		!validDocumentMetadataField(input.RepresentationFormat, 120) ||
+		!validDocumentMetadataField(input.MediaType, 255) ||
+		!validDocumentMetadataField(input.ObjectKey, 1024) ||
 		input.SizeBytes < 0 || !validMessageAttachmentSHA256(input.SHA256) {
 		return MessageAttachmentDocument{}, ErrInvalidInput
 	}
@@ -194,10 +195,12 @@ func (s *Service) CreateMessageAttachmentTx(
 	input.RepresentationFormat = strings.TrimSpace(input.RepresentationFormat)
 	input.MediaType = strings.TrimSpace(input.MediaType)
 	if tx == nil || input.TenantID == "" || input.RoomID == "" || input.ActorID == "" ||
-		input.UploadID == "" || input.Filename == "" || len(input.Filename) > 255 ||
-		input.RepresentationFormat == "" || len(input.RepresentationFormat) > 120 ||
-		input.MediaType == "" || len(input.MediaType) > 255 || input.ObjectKey == "" ||
-		input.SizeBytes < 0 || len(input.SHA256) != 64 {
+		!validDocumentMetadataField(input.UploadID, 255) ||
+		!validDocumentMetadataField(input.Filename, 255) ||
+		!validDocumentMetadataField(input.RepresentationFormat, 120) ||
+		!validDocumentMetadataField(input.MediaType, 255) ||
+		!validDocumentMetadataField(input.ObjectKey, 1024) ||
+		input.SizeBytes < 0 || !validMessageAttachmentSHA256(input.SHA256) {
 		return MessageAttachmentDocument{}, ErrInvalidInput
 	}
 	var authorizedActorID string
@@ -206,6 +209,7 @@ func (s *Service) CreateMessageAttachmentTx(
 		JOIN active_room_members member
 		  ON member.actor_id=actor.id AND member.tenant_id=actor.tenant_id
 		JOIN rooms room ON room.id=member.room_id AND room.tenant_id=member.tenant_id
+		  AND room.deletion_started_at IS NULL
 		WHERE actor.id=$1 AND actor.tenant_id=$2 AND actor.kind='human'
 		  AND member.room_id=$3`, input.ActorID, input.TenantID, input.RoomID).Scan(&authorizedActorID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

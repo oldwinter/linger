@@ -37,6 +37,7 @@ import {
   createHerdrCoreClient,
   getDesktopHerdrCoreApi,
   HerdrCoreApiError,
+  isHerdrCoreNotInstalledError,
   type HerdrCoreClient,
 } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -242,11 +243,31 @@ export function HerdrCoreWorkbench({
     setNarrowPane(initialAddress ? "detail" : "list");
   }, [computerId, initialAddress]);
 
+  const desktopReportsNotInstalled =
+    isDesktopLocalComputer && desktopBridge?.detection.installed === false;
+
   const statusQuery = useQuery({
     queryKey: ["herdr-core", "status", computerId, client.transportMode],
     queryFn: ({ signal }) => client.getStatus(signal),
     retry: false,
-    refetchInterval: 10_000,
+    refetchOnWindowFocus: (query) =>
+      !desktopReportsNotInstalled &&
+      !isHerdrCoreNotInstalledError(query.state.error),
+    refetchInterval: (query) => {
+      if (
+        desktopReportsNotInstalled ||
+        isHerdrCoreNotInstalledError(query.state.error)
+      ) {
+        return false;
+      }
+      if (
+        query.state.error instanceof HerdrCoreApiError &&
+        query.state.error.kind === "not_implemented"
+      ) {
+        return false;
+      }
+      return 10_000;
+    },
   });
 
   const isAvailable = Boolean(statusQuery.data?.available);
@@ -472,6 +493,8 @@ export function HerdrCoreWorkbench({
 
   const statusError =
     statusQuery.error instanceof HerdrCoreApiError ? statusQuery.error : null;
+  const isNotInstalled =
+    desktopReportsNotInstalled || isHerdrCoreNotInstalledError(statusError);
 
   const selectedCwd = selectedTerminal
     ? terminalCurrentCwd(selectedTerminal)
@@ -646,7 +669,7 @@ export function HerdrCoreWorkbench({
           </div>
         </div>
       ) : !isAvailable ? (
-        /* Unavailable / offline / not-implemented degradation states */
+        /* Unavailable / not-installed / offline / not-implemented degradation states */
         <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-10 text-center">
           <span
             aria-hidden="true"
@@ -660,19 +683,33 @@ export function HerdrCoreWorkbench({
                 ? t(m.notImplementedTitle)
                 : statusError?.kind === "offline"
                   ? t(m.offlineTitle)
-                  : t(m.unavailableTitle)}
+                  : isNotInstalled
+                    ? t(m.notInstalledTitle)
+                    : t(m.unavailableTitle)}
             </h3>
             <p className="mt-1 text-xs text-muted-foreground">
               {statusError?.kind === "not_implemented"
                 ? t(m.notImplementedBody)
                 : statusError?.kind === "offline"
                   ? t(m.offlineBody)
-                  : desktopBridge?.detection.installHint ||
-                    t(m.unavailableBody)}
+                  : isNotInstalled
+                    ? desktopBridge?.detection.installHint ||
+                      t(m.notInstalledBody)
+                    : desktopBridge?.detection.installHint ||
+                      t(m.unavailableBody)}
             </p>
           </div>
-          {statusError?.kind !== "not_implemented" &&
-          statusError?.kind !== "offline" ? (
+          {isNotInstalled ? (
+            <Button
+              loading={statusQuery.isFetching}
+              onClick={refreshAll}
+              tone="secondary"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              <span>{t(m.checkAgain)}</span>
+            </Button>
+          ) : statusError?.kind !== "not_implemented" &&
+            statusError?.kind !== "offline" ? (
             <div className="flex flex-col items-center gap-2">
               {isDesktopLocalComputer && desktopApi ? (
                 <Button

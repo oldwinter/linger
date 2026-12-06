@@ -79,8 +79,12 @@ func (s *Screen) viewPreferencesSection(c *ui.Context) {
 							ui.Text(c, i18n.T("settings.prefs.biometric_label")).FontSize(14).FontWeight(600).TextColor(t.Text)
 							ui.Text(c, bioSub).FontSize(12).TextColor(t.TextMuted)
 						})
-						sw := mobile.Switch(c, &bioOn).Label(i18n.T("settings.prefs.biometric_a11y")).Disabled(bioChecked && !bioSupported)
+						canEnableBio := bioChecked && bioSupported
+						sw := mobile.Switch(c, &bioOn).Label(i18n.T("settings.prefs.biometric_a11y")).Disabled(!canEnableBio && !bioOn)
 						if sw.Changed() {
+							if bioOn && !canEnableBio {
+								return
+							}
 							if s.deps.Store != nil {
 								_ = s.deps.Store.SetBiometricPreference(bioOn)
 							}

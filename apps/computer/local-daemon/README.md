@@ -137,7 +137,7 @@ authentication probe for Desktop setup and the local installer. It shares
 `LINGER_*`, `TEAMHUB_*`, `RUNNER_GATEWAY_*`, `MIRROR_*`, and `SERVICE_TOKEN`
 via `computerconfig.RuntimeEnvironment`) and `provider.Discover` (with
 `SkipModelCatalog: true`) with `linger-computer` and the resident Daemon.
-It accepts repeatable `--runtime <codex|claude|pi|antigravity>` (defaulting to
+It accepts repeatable `--runtime <codex|claude|pi|antigravity|gemini|cursor|opencode|hermes>` (defaulting to
 `codex`, `claude`, and `pi`), optional `--include-bundled` (off by default so
 setup inspection reports only host-installed runtimes; enabled for runtime
 reconciliation so bundled Pi is discovered when absent from `PATH`), and
@@ -468,7 +468,18 @@ before a Run, the downloaded model that Run's Agent names.
   names `local_models_catalog_v2` (and stripped otherwise). The per-tier pick
   `best_for_tier` on `LocalModel` is sent only when `service_features` names
   `local_models_best_for_tier`: an Agent Service built before the field
-  otherwise closes the connection on the unknown model property. When
+  otherwise closes the connection on the unknown model property. Extended
+  `LocalModel.engine` values (`mlx`) and catalogs above 256 rows (up to 1024)
+  travel only when `service_features` names `local_models_forward_compat`
+  (otherwise `mlx` is cleared while keeping `engine_label`/`engine_display_name`
+  and rows are capped to 256 with installed and recommended rows kept first);
+  non-legacy Speech engines and empty degraded `quality_rating` values travel
+  only when `service_features` names `local_speech_forward_compat`. Per-row
+  decoding in `mapStatusWithSpecs` and `mapSpeechStatus` isolates incompatible
+  rows and unknown pools with structured warnings, honors optional
+  `compat_state` fallbacks (also in direct sidecar HTTP responses), preserves
+  structured refusal metadata on unknown `error.code` values, and reads
+  optional `tool.json` `capabilities` before probing private Python filenames. When
   `state` is `"loaded"` with a positive `effective_posture.context_tokens`,
   `PiCatalog.Merge()`, `loadedKey` change detection, PolyStrata prefix warm-up,
   concurrency probe fingerprinting, and resident Pi `piShape` recycling (`context_window`)
@@ -532,6 +543,23 @@ before a Run, the downloaded model that Run's Agent names.
   `"reasoning_effort": "none"`) and records each loaded model's resolved
   default effort in `settings.json` (`defaultThinkingLevel` and per-model
   `modelThinkingLevels`), clamping equal-distance effort ties downward.
+
+## Zero-Python engine telemetry and Hub search
+
+`internal/localmodels/engine_telemetry.go` (`Library.ScrapeEngineTelemetry`)
+reads loaded engine `/slots` and `/metrics` endpoints from
+`$LOCALMODELS_STATE/runtime-index.json`. It reads `library/models/*.json` only
+when that index is absent or invalid, and derives `/slots` and `/metrics` for
+`llama.cpp` when an older kit omits them. Scrapes stay on loopback, disable proxies, bound each request,
+and send a bearer token only when the configured key file is readable. Prompt and completion text from `/slots` is dropped. Engines that
+do not expose the routes return a partial snapshot.
+
+`internal/localmodels/hub_search.go` (`SearchCustomHub`) searches Hugging Face
+and ModelScope in process. `hub=all` queries both with a short per-hub timeout
+and returns the successful side plus `Warnings` when the other is unreachable.
+China-region searches try `hf-mirror.com` before `huggingface.co`. Hub tokens
+stay in memory, are removed on cross-origin redirects, and are scrubbed from
+errors. Repo probe, custom download, and smoke-test stay on the Python CLI.
 
 ## Model source
 
@@ -608,8 +636,13 @@ modifies `codex` or `claude` catalogs. Before a Pi Run or model call,
 `EnsureGateway` (`source_gateway.go`) verifies that any saved BYOK provider is
 materialized in Pi's unified profile (and ensures the in-process custom-path
 proxy is listening if that endpoint requires one), translating failures to
-`network_error`, `authentication_required`, or
-`model_gateway_unavailable` (`execution_failed` for older services).
+`network_error`, `byok_authentication_failed` (`authentication_required` for
+older services), or `model_gateway_unavailable` (`execution_failed` for older
+services). Pi Runs targeting a BYOK model (`localmodels-byok/*`, legacy
+`localmodels/localmodels-byok`, or default model while BYOK is active) likewise
+report upstream authentication failures (`authentication_required` / HTTP 401
+or 403) as `byok_authentication_failed` (downgraded on the wire to
+`authentication_required` for older Agent Services).
 
 ## Codex models cache
 
@@ -697,16 +730,24 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   `pipefail`, a producer killed by `SIGPIPE` when a downstream reader closes
   early (such as `| head`, exit `141`) or a non-zero upstream stage (such as
   `grep` with no matches piped to `wc -l`) fails the pipeline; a command that
-  wants to ignore upstream failures can run `set +o pipefail`. On Windows, Pi
-  uses the built-in `powershell` tool instead of `bash`, so it skips `pipefail`
-  and the managed extension overrides `powershell` to set UTF-8
-  `$OutputEncoding` and console encodings. Windows Pi also passes
+  wants to ignore upstream failures can run `set +o pipefail`. On Windows, when
+  a non-WSL Git Bash runtime (bundled PortableGit or installed Git for Windows)
+  is available and the connected Agent Service advertises `windows_git_bash` in
+  `runner.welcome.service_features`, Pi exposes both `bash` (with `pipefail`,
+  explicit `shellPath` via `LINGER_PI_GIT_BASH_PATH`, `MSYS_NO_PATHCONV=1`,
+  `MSYS2_ARG_CONV_EXCL=*`, UTF-8 locale defaults, and `teamhub` → `teamhub.exe`
+  dispatch) and `powershell` (overridden to set UTF-8 `$OutputEncoding` and
+  console encodings); on bash-less hosts or older Agent Services, Windows Pi
+  falls back to `powershell` only (skipping `pipefail`). Windows Pi also passes
   `LINGER_PI_SHELL_TEXT_HOOK` so the extension invokes
-  `linger-computer-daemon shell-text-hook` with `tool_name: "powershell"` and
-  `powershell_51` for `teamhub` commands containing `"` or `<<`, refusing POSIX
-  heredocs (`<<'EOF'`) on all PowerShell versions and embedded double quotes in
-  native `teamhub` arguments (outside PowerShell here-strings) on Windows
-  PowerShell 5.1 (`powershell.exe`). Across `bash`, `powershell`, and
+  `linger-computer-daemon shell-text-hook` for both `bash` and `powershell`
+  calls (`powershell` passes `tool_name: "powershell"` and `powershell_51` for
+  `teamhub` commands containing `"`, `<<`, or `$`), refusing
+  POSIX heredocs (`<<'EOF'`), unescaped numeric dollar amounts (`$6` in
+  `"$6.4M"`), and bash-escaped `\$` in double quotes, double-quoted
+  here-strings (`@"..."@`), or bare words on all PowerShell versions, plus
+  embedded double quotes in native `teamhub` arguments (outside PowerShell
+  here-strings) on Windows PowerShell 5.1 (`powershell.exe`). Across `bash`, `powershell`, and
   `mcp__computer__ui_exec`, `pi-mcp.mjs` also runs a per-Run consecutive-failure
   loop guard (reset on `before_agent_start`, exempting `--help`/`-h`/`--schema`
   on shell tools and pure `ui.help(...)` on `ui_exec`, and never cleared by
@@ -738,7 +779,13 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   Pre-run and mid-run transient compaction failures and post-run `threshold` or
   clean-reply `overflow` checks cancel cleanly without emitting a failure status
   or aborting, whereas post-run `overflow` failures after an error/`length`
-  reply emit `linger.compaction_failure` with `abortRequested: false`. Outside
+  reply emit `linger.compaction_failure` with `abortRequested: false`. Across
+  all Pi runs, `pi-mcp.mjs` (`registerKvCacheTelemetry`) also emits non-mutating
+  per-turn KV prefix telemetry via `ctx.ui.setStatus("linger.kv_cache", ...)`
+  (guarded against mid-stream `CacheWarmer` requests and falling back to SSE
+  `timings.cache_n`/`timings.prompt_n` when `cached_tokens` is absent) so the
+  Daemon logs structured `pi.turn.kv_cache` records distinguishing `polystrata`,
+  `mlx`, `llama.cpp`, and BYOK/cloud providers. Outside
   prefix warm-up (`strataPinConfig`), `pi-mcp.mjs` also runs an
   incomplete-response guard (`registerIncompleteResponseGuard`) that tracks
   per-turn `before_provider_request` token limits (ignoring mid-stream
@@ -1014,22 +1061,28 @@ through the standard-input protocol.
 
 Each Operation with installed drivers exposes two Model Context Protocol (MCP)
 tools, `computer.ui_exec` and `computer.ui_reset`. The Daemon keeps the native
-desktop service and the Playwright browser service private. On Pi, the
-`computer` MCP server registers with `exposure: "deferred"` behind Pi's native
-`tool_search` tool (and is unloaded automatically at the start of each Run so
-non-UI chats never see `ui_exec` in Turn-0 tool schemas unless loaded on demand).
-Each nested action keeps its original permission check, arguments, evidence
-collector, operation lease and receipt.
+desktop service and the Playwright browser service private. On Pi, `computer`
+registers with `exposure: "direct"` alongside any other managed loopback MCP
+servers and sorts lexicographically at the tail of `tools[]`, keeping tool
+declarations identical across `WarmupPiPrefix` and every turn of a Run while
+`ui_exec` carries a compact OS-scoped negative-routing stub and injects the full
+`ui_guide` playbook lazily on the first call. Each nested action keeps its
+original permission check, arguments, evidence collector, operation lease and
+receipt.
 
 `ui_exec` runs an async JavaScript function body. The bundled Node child hosts
 QuickJS compiled to WebAssembly. A separate engine compiles the script. The
 execution engine has no filesystem, network, process or module loader, and it
 rejects dynamic code evaluation. The Daemon limits memory, runtime, call count
 and output. Only the explicit `state` object is intended to persist between
-calls within one Operation. An uncaught script error resets `state` by
-disposing and recreating the QuickJS guest VM in-process (reusing the compiled
-WASM module and bumping `generation`); timeouts, cancellations, fatal errors,
-and RSS breaches terminate and replace the Node child. `ui_reset` discards
+calls within one Operation. Settled script errors (including `SyntaxError`s and
+ordinary runtime throws with no unawaited calls or resource-limit breaches)
+preserve the QuickJS guest VM, `state`, and window caches without bumping
+`generation`; unsettled script errors (unawaited calls or call, sleep, output,
+protocol-frame, or heap limits) reset `state` in-process by disposing and
+recreating the guest VM (reusing the compiled WASM module and bumping
+`generation`), while timeouts, cancellations, fatal errors, and RSS breaches
+terminate and replace the Node child. `ui_reset` discards
 `state` and image handles without clearing unknown action records, the
 `UI_LOOP_GUARD` identical-failure streak (which warns on a second identical
 failing script+error and blocks a third identical retry before dispatch), or the
@@ -1063,9 +1116,11 @@ alongside driver/ScreenCaptureKit helpers, and filtered `list_windows({pid|app})
 calls also include visible named layer-3 floating utility panels such as
 `Adjust Color` while `ui.app()` keeps preferring ordinary layer-0 windows).
 `await ui.page(url)` (and alias `await ui.page.open(url)`) navigates and returns
-the observation itself (supporting `text`, `url`, `title`, `observe()`, `snapshot()`,
-`waitFor(targetOrPredicate, opts?)`, `click`, `type`, `select`, `fill`, and
-`screenshot()`), fast-failing immediately on
+the observation itself directly from `browser_navigate`'s trailing `### Snapshot`
+block without a second full-page `browser_snapshot` round trip (supporting
+`text`, `url`, `title`, `observe()`, `snapshot()`,
+`waitFor(targetOrPredicate, opts?)`, `click`, `type`, `select` accepting scalar
+values or `string[]`, `fill`, and `screenshot()`), fast-failing immediately on
 `[disabled]` targets or strictly non-editable `type` roles (`separator`/`img`/
 `progressbar`) before calling Playwright, and performing a single event-aware
 `<=200ms` settle wait after `combobox` actions when popup options or `[expanded]`
@@ -1376,9 +1431,16 @@ transparent, tiny, or untitled child windows without an AX window during
 foreground pointer clicks) do not hijack `focusedWindow` or block input to the
 application's main window, while unfiltered `list_windows({})` merges visible
 named layer-3 floating panels in one CoreGraphics pass and `focusedWindow`
-surfaces newly opened named layer-3 panels that appeared after input. Each query takes about 150 ms: a read or a
-background input makes one, and a foreground input or key that names a window
-makes two.
+surfaces newly opened named layer-3 panels that appeared after input. On macOS,
+CoreGraphics window metadata (`lookupWindowDisplayInfo`), floating and modal
+panel enumeration (`modalPanels`, `allFloatingPanels`), bundle display-name
+resolution (`appPathByName`), and background focus-restore PID activation
+(`activateAppPID`) run over a lazy persistent JSON-line child process
+(`LingerWindowShare.app/Contents/MacOS/linger-window-share --query-daemon` in
+packaged builds, or an embedded Swift helper compiled once into
+`~/Library/Caches/linger/mac-cg-query-<sha256>` on developer Macs with Command
+Line Tools installed), auto-restarting if the helper exits and falling back to
+`/usr/bin/osascript` whenever the native helper is unavailable.
 
 The Daemon remembers the application it raised last. When the user brings
 another application forward, key input returns `COMPUTER_USER_TOOK_OVER` and the
@@ -1902,11 +1964,11 @@ startup, so the extension then restores the value Pi inherited, and the
 commands Pi starts never resolve a package from the bundle.
 
 The same extension carries Pi's bash `pipefail` wrapper, permission review,
-dynamic MCP attachment, per-Run deferred-tool unloading (via both
-`/linger-sync-mcp` and `before_agent_start`), and the Windows PowerShell UTF-8
+dynamic MCP attachment (via `/linger-sync-mcp` and `before_agent_start`),
+lexicographic MCP tool-tail sorting, and the Windows PowerShell UTF-8
 override, so every Pi Run loads it with `NODE_PATH` pointing at the tools'
-`node_modules` (and `mcp__*` plus `tool_search` in `--tools` when MCP is wired
-or syncable; Windows Pi passes `powershell` in `--tools` instead of `bash`). On Room-presence
+`node_modules` (and `tool_search,mcp__*` in `--tools` when MCP is wired or syncable, stripping `tool_search` from active tools whenever no deferred MCP server is configured;
+Windows Pi passes `powershell` in `--tools` instead of `bash`). On Room-presence
 `provider.prepare`, Pi starts with a 40-second timeout, verifies `get_state`
 and applies any clamped thinking level, then parks without submitting a prompt.
 When a Run adopts a parked Pi process whose MCP server set changed, the Daemon

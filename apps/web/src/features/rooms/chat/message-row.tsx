@@ -20,9 +20,18 @@ import {
   Undo03Icon,
   VolumeHighIcon,
 } from "@hugeicons/core-free-icons";
-import { AnimatePresence, motion } from "motion/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  lazy,
+  memo,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -62,7 +71,7 @@ import {
 import { cn } from "@/lib/cn";
 import { artifactFileTypeLabel } from "../files/artifact-file-kind";
 import { MessageFileAttachment } from "../files/message-file-attachment";
-import { MessageMailCanvas } from "./message-mail-canvas";
+import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 import { selectArtifactRenderer } from "../files/artifact-renderer-policy";
 import { chatImageSize, useDecodedImage } from "../files/local-message-images";
 import {
@@ -116,7 +125,12 @@ import {
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 
 const SENDING_NOTICE_DELAY_MS = 1000;
+const SETTLED_CARD_TRANSITION_MS = 180;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
+
+const MessageMailCanvas = lazy(async () => ({
+  default: (await import("./message-mail-canvas")).MessageMailCanvas,
+}));
 
 export interface PendingRoomMessage {
   attachments: Array<{
@@ -216,32 +230,118 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const card = knownRoomMessageCard(message.card);
   const notice = card ? settledCardNotice(card, props.currentActorId) : null;
   if (card) {
-    return (
-      <AnimatePresence initial={false} mode="wait">
-        {notice ? (
-          <motion.div
-            animate={{ opacity: 1 }}
-            initial={{ opacity: 0 }}
-            key="notice"
-            transition={{ duration: 0.18, ease: "easeOut" }}
-          >
-            <CardNotice notice={notice} props={props} />
-          </motion.div>
-        ) : (
-          <motion.div
-            exit={{ opacity: 0, scale: 0.98 }}
-            key="card"
-            transition={{ duration: 0.18, ease: [0.4, 0, 0.2, 1] }}
-          >
-            <ConversationMessageRow {...props} />
-          </motion.div>
-        )}
-      </AnimatePresence>
-    );
+    return <CardSettlementTransition notice={notice} props={props} />;
   }
 
   return <ConversationMessageRow {...props} />;
 });
+
+type CardTransitionPhase = "card" | "exiting" | "notice-entering" | "notice";
+
+interface CardTransitionState {
+  exitingProps: MessageRowProps | null;
+  phase: CardTransitionPhase;
+}
+
+function CardSettlementTransition({
+  notice,
+  props,
+}: {
+  notice: ReturnType<typeof settledCardNotice>;
+  props: MessageRowProps;
+}) {
+  const reduceMotion = usePrefersReducedMotion();
+  const [transition, setTransition] = useState<CardTransitionState>(() => ({
+    exitingProps: null,
+    phase: notice ? "notice" : "card",
+  }));
+  const lastUnsettledPropsRef = useRef<MessageRowProps>(props);
+
+  useLayoutEffect(() => {
+    if (!notice) {
+      lastUnsettledPropsRef.current = props;
+      setTransition((current) =>
+        current.phase === "card" && current.exitingProps === null
+          ? current
+          : { exitingProps: null, phase: "card" },
+      );
+      return;
+    }
+    if (reduceMotion) {
+      setTransition((current) =>
+        current.phase === "notice" && current.exitingProps === null
+          ? current
+          : { exitingProps: null, phase: "notice" },
+      );
+      return;
+    }
+    setTransition((current) =>
+      current.phase === "card"
+        ? { exitingProps: lastUnsettledPropsRef.current, phase: "exiting" }
+        : current,
+    );
+  }, [notice, props, reduceMotion]);
+
+  useEffect(() => {
+    if (transition.phase !== "exiting") return;
+    const timer = window.setTimeout(() => {
+      setTransition({ exitingProps: null, phase: "notice-entering" });
+    }, SETTLED_CARD_TRANSITION_MS);
+    return () => window.clearTimeout(timer);
+  }, [transition.phase]);
+
+  useEffect(() => {
+    if (transition.phase !== "notice-entering") return;
+    const frame = window.requestAnimationFrame(() => {
+      setTransition({ exitingProps: null, phase: "notice" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [transition.phase]);
+
+  if (transition.phase === "card") {
+    return (
+      <div
+        className="transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.4,0,0.2,1)] motion-reduce:transition-none"
+        key="card"
+      >
+        <ConversationMessageRow {...props} />
+      </div>
+    );
+  }
+
+  if (transition.phase === "exiting") {
+    return (
+      <div
+        aria-hidden="true"
+        className="pointer-events-none scale-[0.98] opacity-0 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.4,0,0.2,1)] motion-reduce:transition-none"
+        key="card"
+        onTransitionEnd={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.propertyName !== "opacity") return;
+          setTransition({ exitingProps: null, phase: "notice-entering" });
+        }}
+      >
+        <ConversationMessageRow {...(transition.exitingProps ?? props)} />
+      </div>
+    );
+  }
+
+  if (!notice) {
+    return <ConversationMessageRow {...props} />;
+  }
+
+  return (
+    <div
+      className={cn(
+        "transition-opacity duration-[180ms] ease-out motion-reduce:transition-none",
+        transition.phase === "notice-entering" ? "opacity-0" : "opacity-100",
+      )}
+      key="notice"
+    >
+      <CardNotice notice={notice} props={props} />
+    </div>
+  );
+}
 
 /** A settled card's system line. */
 function CardNotice({
@@ -587,13 +687,14 @@ function ConversationMessageRow({
       );
       // A gmail canvas shows as the email itself; other canvases as files.
       return block.segment.presentation === "canvas" ? (
-        <MessageMailCanvas
-          documentId={block.segment.document_id}
-          fallback={file}
-          key={block.segment.document_id}
-          onOpen={() => onOpenMessageFile(block.segment)}
-          tenantId={tenantId}
-        />
+        <Suspense fallback={file} key={block.segment.document_id}>
+          <MessageMailCanvas
+            documentId={block.segment.document_id}
+            fallback={file}
+            onOpen={() => onOpenMessageFile(block.segment)}
+            tenantId={tenantId}
+          />
+        </Suspense>
       ) : (
         file
       );

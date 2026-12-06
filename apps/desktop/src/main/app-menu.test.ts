@@ -7,6 +7,7 @@ import { AppMenuModule, buildMacAppMenuTemplate } from "./app-menu.js";
 import { LanguageModule } from "./language.js";
 import { EventBus } from "./modules.js";
 import { stubModule, testHost } from "./test-support.js";
+import { ACTION_CENTER_NAVIGATE_PATH } from "./tray-menu.js";
 import type { UpdateState } from "./updater.js";
 
 function submenuOf(
@@ -23,6 +24,7 @@ describe("buildMacAppMenuTemplate", () => {
       checkForUpdates: vi.fn(),
       installUpdate: vi.fn(),
       openSettings: vi.fn(),
+      openActionCenter: vi.fn(),
       showMainWindow: vi.fn(),
       newNote: vi.fn(),
       mobileCompanion: vi.fn(),
@@ -71,6 +73,17 @@ describe("buildMacAppMenuTemplate", () => {
     expect(actions.quit).toHaveBeenCalledOnce();
 
     const viewSubmenu = submenuOf(template, 2);
+    const actionCenterItem = viewSubmenu.find(
+      (item) => item.label === "Action Center",
+    );
+    expect(actionCenterItem).toBeDefined();
+    expect(actionCenterItem?.accelerator).toBeUndefined();
+    actionCenterItem?.click?.(
+      undefined as never,
+      undefined,
+      undefined as never,
+    );
+    expect(actions.openActionCenter).toHaveBeenCalledOnce();
     expect(viewSubmenu.map((item) => item.role)).toContain("reload");
     expect(viewSubmenu.map((item) => item.role)).toContain("resetZoom");
     expect(viewSubmenu.map((item) => item.role)).toContain("zoomIn");
@@ -124,6 +137,11 @@ describe("buildMacAppMenuTemplate", () => {
     expect(restartItem).toBeDefined();
     restartItem?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.installUpdate).toHaveBeenCalledOnce();
+
+    const viewSubmenu = submenuOf(template, 2);
+    expect(
+      viewSubmenu.find((item) => item.label === zhCN.appMenu.actionCenter),
+    ).toBeDefined();
   });
 });
 
@@ -440,6 +458,182 @@ describe("AppMenuModule", () => {
       (item) => item.label === "New Note",
     );
     expect(disabledQuickNote?.accelerator).toBeUndefined();
+
+    await host.stop("quit");
+  });
+
+  it("shows the main window and routes Settings and Action Center through WindowManager.navigate", async () => {
+    const applied: MenuItemConstructorOptions[][] = [];
+    const show = vi.fn();
+    const navigate = vi.fn();
+    const focusApp = vi.fn();
+    const host = testHost([
+      stubModule("Config"),
+      new LanguageModule({ systemLanguages: () => ["en-US"] }),
+      {
+        ...stubModule("Updater"),
+        state: () => ({ kind: "idle" }),
+        check: vi.fn(),
+        install: vi.fn(),
+      } as never,
+      { ...stubModule("QuickNote"), show: vi.fn() } as never,
+      { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+      {
+        ...stubModule("Diagnostics"),
+        uploadUrl: () => undefined,
+        openLogs: vi.fn(),
+        save: vi.fn(),
+      } as never,
+      {
+        ...stubModule("WindowManager"),
+        show,
+        navigate,
+      } as never,
+      new AppMenuModule({
+        platform: "darwin",
+        setMenu: (template) => applied.push(template),
+        focusApp,
+        quit: vi.fn(),
+      }),
+    ]);
+
+    await host.start();
+    const settingsItem = submenuOf(applied[0]!, 0).find(
+      (item) => item.label === "Settings…",
+    );
+    settingsItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(focusApp).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenLastCalledWith("/settings");
+
+    const actionCenterItem = submenuOf(applied[0]!, 2).find(
+      (item) => item.label === "Action Center",
+    );
+    actionCenterItem?.click?.(
+      undefined as never,
+      undefined,
+      undefined as never,
+    );
+    expect(show).toHaveBeenCalledTimes(2);
+    expect(focusApp).toHaveBeenCalledTimes(2);
+    expect(navigate).toHaveBeenLastCalledWith(ACTION_CENTER_NAVIGATE_PATH);
+
+    await host.stop("quit");
+  });
+
+  it("exposes Stop Tasks & Update Now and Cancel Waiting while waiting for tasks", () => {
+    const installUpdateNow = vi.fn();
+    const cancelUpdateWait = vi.fn();
+    const template = buildMacAppMenuTemplate({
+      update: { kind: "waiting", version: "0.3.4" },
+      actions: {
+        checkForUpdates: vi.fn(),
+        installUpdate: vi.fn(),
+        installUpdateNow,
+        cancelUpdateWait,
+        newNote: vi.fn(),
+        mobileCompanion: vi.fn(),
+        showLogs: vi.fn(),
+        saveDiagnostics: vi.fn(),
+        quit: vi.fn(),
+      },
+      t: translator("en"),
+    });
+    const appSubmenu = submenuOf(template, 0);
+    const waitingItem = appSubmenu.find(
+      (item) => item.label === "Updating to 0.3.4 When Tasks Finish",
+    );
+    expect(waitingItem?.enabled).toBe(false);
+
+    const forceItem = appSubmenu.find(
+      (item) => item.label === "Stop Tasks & Update Now (0.3.4)",
+    );
+    expect(forceItem).toBeDefined();
+    forceItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(installUpdateNow).toHaveBeenCalledOnce();
+
+    const cancelItem = appSubmenu.find(
+      (item) => item.label === "Cancel Waiting",
+    );
+    expect(cancelItem).toBeDefined();
+    cancelItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(cancelUpdateWait).toHaveBeenCalledOnce();
+  });
+
+  it("skips rebuilding macOS application menu across repeated bundle downloading progress events", async () => {
+    const setMenu = vi.fn();
+    let bundleState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "downloading";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+          readonly bytesDownloaded: number;
+          readonly bytesTotal: number;
+        }
+      | {
+          readonly kind: "staged";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+        } = { kind: "idle" };
+    const bus = new EventBus();
+    const menuModule = new AppMenuModule({
+      platform: "darwin",
+      setMenu,
+      quit: vi.fn(),
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+          check: vi.fn(),
+          install: vi.fn(),
+        } as never,
+        {
+          ...stubModule("BundleUpdater"),
+          state: () => bundleState,
+          lastCheckSucceeded: () => true,
+        } as never,
+        { ...stubModule("QuickNote"), show: vi.fn() } as never,
+        { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          openLogs: vi.fn(),
+          save: vi.fn(),
+        } as never,
+        menuModule,
+      ],
+      {},
+      bus,
+    );
+
+    await host.start();
+    setMenu.mockClear();
+
+    for (let i = 0; i < 500; i += 1) {
+      bundleState = {
+        kind: "downloading",
+        version: "0.2.40",
+        changedModules: ["web"],
+        bytesDownloaded: (i + 1) * 16_384,
+        bytesTotal: 500 * 16_384,
+      };
+      bus.emit("bundle.update_changed", "downloading");
+    }
+    expect(setMenu).toHaveBeenCalledTimes(1);
+
+    // Changing kind/label triggers a rebuild again.
+    bundleState = {
+      kind: "staged",
+      version: "0.2.40",
+      changedModules: ["web"],
+    };
+    bus.emit("bundle.update_changed", "staged");
+    expect(setMenu).toHaveBeenCalledTimes(2);
 
     await host.stop("quit");
   });

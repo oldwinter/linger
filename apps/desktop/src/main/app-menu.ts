@@ -14,22 +14,30 @@ import type { Module, ModuleContext } from "./modules.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
-import type { TrayUpdateState } from "./tray-menu.js";
+import {
+  ACTION_CENTER_NAVIGATE_PATH,
+  type TrayUpdateState,
+} from "./tray-menu.js";
 import { trayMessages as tm } from "./tray.messages.js";
 import {
+  cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   shellUpdateView,
   toTrayUpdateState,
+  trayUpdateSignature,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 
 export interface AppMenuActions {
   readonly openSettings?: () => void;
+  readonly openActionCenter?: () => void;
   readonly showMainWindow?: () => void;
   readonly checkForUpdates: () => void;
   readonly installUpdate: () => void;
+  readonly installUpdateNow?: () => void;
+  readonly cancelUpdateWait?: () => void;
   readonly newNote: () => void;
   readonly reconnect?: () => void;
   readonly togglePreventSleep?: () => void;
@@ -50,61 +58,95 @@ export interface MacAppMenuOptions {
   readonly quickNoteAccelerator?: string | null;
 }
 
-function updateMenuItem(
+function updateMenuItems(
   update: TrayUpdateState,
   actions: AppMenuActions,
   t: Translate,
-): MenuItemConstructorOptions {
+): MenuItemConstructorOptions[] {
   const isServiceUpdate = update.scope === "web" || update.scope === "backend";
   switch (update.kind) {
     case "ready":
-      return {
-        label: isServiceUpdate
-          ? t(tm.updateServices)
-          : t(tm.restartToUpdate, { version: update.version }),
-        click: () => actions.installUpdate(),
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.updateServices)
+            : t(tm.restartToUpdate, { version: update.version }),
+          click: () => actions.installUpdate(),
+        },
+      ];
     case "available":
-      return {
-        label: t(tm.download, { version: update.version }),
-        click: () => actions.installUpdate(),
-      };
+      return [
+        {
+          label: t(tm.download, { version: update.version }),
+          click: () => actions.installUpdate(),
+        },
+      ];
     case "downloading":
-      return {
-        label: isServiceUpdate
-          ? t(tm.serviceDownloading)
-          : t(tm.downloading, { version: update.version }),
-        enabled: false,
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.serviceDownloading)
+            : t(tm.downloading, { version: update.version }),
+          enabled: false,
+        },
+      ];
     case "waiting":
-      return {
-        label: isServiceUpdate
-          ? t(tm.serviceWaiting)
-          : t(tm.waiting, { version: update.version }),
-        enabled: false,
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.serviceWaiting)
+            : t(tm.waiting, { version: update.version }),
+          enabled: false,
+        },
+        ...(actions.installUpdateNow
+          ? [
+              {
+                label: isServiceUpdate
+                  ? t(tm.stopTasksAndUpdateServicesNow)
+                  : t(tm.stopTasksAndUpdateNow, { version: update.version }),
+                click: () => actions.installUpdateNow?.(),
+              },
+            ]
+          : []),
+        ...(actions.cancelUpdateWait
+          ? [
+              {
+                label: t(tm.cancelUpdateWait),
+                click: () => actions.cancelUpdateWait?.(),
+              },
+            ]
+          : []),
+      ];
     case "checking":
-      return {
-        label: t(tm.checkingForUpdates),
-        enabled: false,
-      };
+      return [
+        {
+          label: t(tm.checkingForUpdates),
+          enabled: false,
+        },
+      ];
     case "installing":
-      return {
-        label: isServiceUpdate
-          ? t(tm.serviceInstalling)
-          : t(tm.restartToUpdate, { version: update.version }),
-        enabled: false,
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.serviceInstalling)
+            : t(tm.restartToUpdate, { version: update.version }),
+          enabled: false,
+        },
+      ];
     case "failed":
-      return {
-        label: t(tm.tryUpdatingAgain),
-        click: () => actions.checkForUpdates(),
-      };
+      return [
+        {
+          label: t(tm.tryUpdatingAgain),
+          click: () => actions.checkForUpdates(),
+        },
+      ];
     case "idle":
-      return {
-        label: t(tm.checkForUpdates),
-        click: () => actions.checkForUpdates(),
-      };
+      return [
+        {
+          label: t(tm.checkForUpdates),
+          click: () => actions.checkForUpdates(),
+        },
+      ];
   }
 }
 
@@ -149,7 +191,7 @@ export function buildMacAppMenuTemplate({
           accelerator: "CommandOrControl+,",
           click: () => actions.openSettings?.(),
         },
-        updateMenuItem(update, actions, t),
+        ...updateMenuItems(update, actions, t),
         { type: "separator" },
         {
           label: t(tm.newNote),
@@ -211,6 +253,13 @@ export function buildMacAppMenuTemplate({
     {
       label: t(am.view),
       submenu: [
+        // Cmd/Ctrl+. stays owned by the web renderer's Action Center shortcut
+        // so NSMenu does not steal it from editable fields or shortcut rehearsal.
+        {
+          label: t(am.actionCenter),
+          click: () => actions.openActionCenter?.(),
+        },
+        { type: "separator" },
         { role: "reload", label: t(am.reload) },
         { type: "separator" },
         { role: "resetZoom", label: t(am.actualSize) },
@@ -264,6 +313,7 @@ export class AppMenuModule implements Module {
   ];
   readonly #options: AppMenuOptions;
   #ctx: ModuleContext | undefined;
+  #lastUpdateSignature: string | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: AppMenuOptions) {
@@ -272,12 +322,18 @@ export class AppMenuModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#lastUpdateSignature = undefined;
     const platform = this.#options.platform ?? process.platform;
     if (platform !== "darwin" || this.#options.headless?.()) return;
+    const onBundleUpdateChanged = (): void => {
+      const update = this.#mergedUpdateState();
+      if (trayUpdateSignature(update) === this.#lastUpdateSignature) return;
+      this.#refresh(update);
+    };
     this.#unsubscribe.push(
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
-      ctx.bus.on("bundle.update_changed", () => this.#refresh()),
+      ctx.bus.on("bundle.update_changed", onBundleUpdateChanged),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("computer.changed", () => this.#refresh()),
@@ -286,6 +342,7 @@ export class AppMenuModule implements Module {
   }
 
   async stop(): Promise<void> {
+    this.#lastUpdateSignature = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
   }
 
@@ -321,18 +378,32 @@ export class AppMenuModule implements Module {
     this.#options.focusApp?.();
   }
 
-  #openSettings(): void {
+  #navigate(targetPath: string): void {
     this.#showMainWindow();
-    const contents =
-      this.#optional<WindowManagerModule>("WindowManager")?.webContents();
+    const windows = this.#optional<WindowManagerModule>("WindowManager");
+    if (typeof windows?.navigate === "function") {
+      windows.navigate(targetPath);
+      return;
+    }
+    const contents = windows?.webContents?.();
     if (contents && !contents.isDestroyed?.()) {
-      contents.send(IPC.windowNavigate, "/settings");
+      contents.send(IPC.windowNavigate, targetPath);
     }
   }
 
-  #refresh(): void {
+  #openSettings(): void {
+    this.#navigate("/settings");
+  }
+
+  #openActionCenter(): void {
+    this.#navigate(ACTION_CENTER_NAVIGATE_PATH);
+  }
+
+  #refresh(precomputedUpdate?: TrayUpdateState): void {
     const ctx = this.#ctx;
     if (!ctx) return;
+    const update = precomputedUpdate ?? this.#mergedUpdateState();
+    this.#lastUpdateSignature = trayUpdateSignature(update);
     const t = ctx.get<LanguageModule>("Language").t;
     const updater = ctx.get<UpdaterModule>("Updater");
     const diagnostics = ctx.get<DiagnosticsModule>("Diagnostics");
@@ -344,7 +415,7 @@ export class AppMenuModule implements Module {
       diagnostics.uploadUrl() && this.#options.sendDiagnostics,
     );
     const template = buildMacAppMenuTemplate({
-      update: this.#mergedUpdateState(),
+      update,
       t,
       enrolled: Boolean(ctx.config.get().computerId),
       preventSleep: power?.alwaysOn() ?? false,
@@ -355,6 +426,7 @@ export class AppMenuModule implements Module {
         : DEFAULT_QUICK_NOTE_ACCELERATOR,
       actions: {
         openSettings: () => this.#openSettings(),
+        openActionCenter: () => this.#openActionCenter(),
         showMainWindow: () => this.#showMainWindow(),
         checkForUpdates: () => {
           void updater.check();
@@ -367,6 +439,24 @@ export class AppMenuModule implements Module {
               "ReleaseOrchestrator",
             ),
             bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
+          });
+        },
+        installUpdateNow: () => {
+          void installDesktopUpdate({
+            updater,
+            orchestrator: this.#optional<ReleaseOrchestratorModule>(
+              "ReleaseOrchestrator",
+            ),
+            bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
+            force: true,
+          });
+        },
+        cancelUpdateWait: () => {
+          cancelWaitingDesktopUpdate({
+            updater,
+            orchestrator: this.#optional<ReleaseOrchestratorModule>(
+              "ReleaseOrchestrator",
+            ),
           });
         },
         newNote: () => ctx.get<QuickNoteModule>("QuickNote").show(),

@@ -33,7 +33,7 @@ func (s *Service) ReplaceAgentDocumentBody(ctx context.Context, input ReplaceAge
 	if err != nil {
 		return ReplaceAgentDocumentBodyResult{}, err
 	}
-	if len(content) == 0 || len(content) > 1<<20 || !utf8.Valid(content) {
+	if len(content) == 0 || len(content) > 1<<20 || !utf8.Valid(content) || bytes.IndexByte(content, 0) >= 0 {
 		return ReplaceAgentDocumentBodyResult{}, ErrInvalidInput
 	}
 	var operation any

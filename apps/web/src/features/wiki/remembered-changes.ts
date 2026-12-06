@@ -4,6 +4,10 @@ import type {
   TeamHubPersonalProfileRevision,
   TeamHubPersonalProfileTimelineEntry,
 } from "@/features/teamhub/teamhub-types";
+import { type Translate, translate } from "@/i18n/language";
+
+import { wikiSubpagesMessages as sub } from "./wiki-subpages.messages";
+import { wikiMessages as m } from "./wiki.messages";
 
 type ProfilePoint = TeamHubPersonalProfileModule["points"][number];
 
@@ -16,11 +20,11 @@ export interface MemoryChange {
 }
 
 const modules = [
-  ["background", "Background"],
-  ["communication_style", "Communication style"],
-  ["working_style", "Working style"],
-  ["preferences", "Preferences"],
-  ["writing_style", "Writing style"],
+  ["background", m.background],
+  ["communication_style", m.communicationStyle],
+  ["working_style", m.workingStyle],
+  ["preferences", m.preferences],
+  ["writing_style", m.writingStyle],
 ] as const;
 
 /**
@@ -43,23 +47,30 @@ export function rememberedPath(tenantId: string) {
 export function memoryChanges(
   current: TeamHubPersonalProfileDocument,
   previous?: TeamHubPersonalProfileDocument,
+  t: Translate = translate,
 ): MemoryChange[] {
   const changes: MemoryChange[] = [];
+  const nameLabel = t(sub.profileFieldName);
+  const overviewLabel = t(sub.profileFieldOverview);
   if (!previous || previous.name !== current.name) {
-    changes.push(textChange("Name", "Name", previous?.name, current.name));
+    changes.push(
+      textChange(nameLabel, nameLabel, previous?.name, current.name),
+    );
   }
-  for (const [key, section] of modules) {
+  for (const [key, sectionMessage] of modules) {
+    const section = t(sectionMessage);
     const next = current[key];
     const prior = previous?.[key];
     if ((prior?.overview ?? "") !== next.overview) {
       changes.push(
-        textChange(section, "Overview", prior?.overview, next.overview),
+        textChange(section, overviewLabel, prior?.overview, next.overview),
       );
     }
     changes.push(...pointChanges(section, prior?.points ?? [], next.points));
     if (key === "background") {
       changes.push(
         ...timelineChanges(
+          section,
           previous?.background.timeline ?? [],
           current.background.timeline,
         ),
@@ -95,11 +106,12 @@ function pointChanges(
 }
 
 function timelineChanges(
+  section: string,
   before: readonly TeamHubPersonalProfileTimelineEntry[],
   after: readonly TeamHubPersonalProfileTimelineEntry[],
 ) {
   return keyedChanges(
-    "Background",
+    section,
     before.map((entry) => [timelineKey(entry), timelineText(entry)] as const),
     after.map((entry) => [timelineKey(entry), timelineText(entry)] as const),
   );

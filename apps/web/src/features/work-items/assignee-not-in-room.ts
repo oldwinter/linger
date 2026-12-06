@@ -1,3 +1,7 @@
+import { translate, type Translate } from "@/i18n/language";
+
+import { workItemsMessages as m } from "./work-items.messages";
+
 export interface NamedActor {
   id: string;
   name: string;
@@ -18,14 +22,23 @@ export function assigneesMissingFromRoom(
   return missing;
 }
 
-export function assigneesMissingFromRoomText(names: readonly string[]) {
+export function assigneesMissingFromRoomText(
+  names: readonly string[],
+  t: Translate = translate,
+) {
   if (names.length === 0) return;
   if (names.length === 1) {
-    return `${names[0]} is assigned and is not in the room doing this work.`;
+    return t(m.assigneeMissingFromRoomSingle, { name: names[0] ?? "" });
   }
   const listed =
     names.length === 2
-      ? `${names[0]} and ${names[1]}`
-      : `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`;
-  return `${listed} are assigned and are not in the room doing this work.`;
+      ? t(m.assigneeListTwo, {
+          first: names[0] ?? "",
+          second: names[1] ?? "",
+        })
+      : t(m.assigneeListMany, {
+          initial: names.slice(0, -1).join(t(m.assigneeListSeparator)),
+          last: names.at(-1) ?? "",
+        });
+  return t(m.assigneeMissingFromRoomMultiple, { names: listed });
 }

@@ -35,6 +35,39 @@ func validateCrossAgentContext(auth agentauth.Authorization, targetAgentActorID 
 	return targetAgentActorID, nil
 }
 
+func validateCrossAgentWriteContext(auth agentauth.Authorization, targetAgentActorID string) (string, error) {
+	targetAgentActorID, err := validateCrossAgentContext(auth, targetAgentActorID)
+	if err != nil {
+		return "", err
+	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		return "", fmt.Errorf("%w: cross-Agent Routine writes are forbidden in an external non-Owner context", ErrForbidden)
+	}
+	return targetAgentActorID, nil
+}
+
+func rejectCrossAgentExternalNonOwnerInTx(ctx context.Context, queries *store.Queries, auth agentauth.Authorization) error {
+	if auth.ExternalAttribution.ExternalNonOwner {
+		return fmt.Errorf("%w: cross-Agent Routine writes are forbidden in an external non-Owner context", ErrForbidden)
+	}
+	if auth.RoomID == "" && auth.ParticipantTaskID == "" {
+		return nil
+	}
+	_, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TaskID:       auth.ParticipantTaskID,
+		RoomID:       auth.RoomID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: cross-Agent Routine writes are forbidden in an external non-Owner context", ErrForbidden)
+}
+
 // resolveSponsorSpecialistInTx enforces the strict cross-Agent Sponsor boundary:
 //  1. Caller is still an active Agent member of auth.RoomID in auth.TenantID.
 //  2. Caller's Sponsor is an active Human member (with Account) of auth.RoomID.
@@ -114,7 +147,7 @@ func (s *Service) CreateForTargetAgent(
 	requestHash []byte,
 	input CreateInput,
 ) (Result, error) {
-	targetAgentActorID, err := validateCrossAgentContext(auth, targetAgentActorID)
+	targetAgentActorID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -148,6 +181,9 @@ func (s *Service) CreateForTargetAgent(
 		if errors.Is(err, agentcredential.ErrInvalid) {
 			return Result{}, ErrNotFound
 		}
+		return Result{}, err
+	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
 		return Result{}, err
 	}
 
@@ -314,7 +350,7 @@ func (s *Service) UpdateForTargetAgent(
 	requestHash []byte,
 	input UpdateInput,
 ) (Result, error) {
-	targetAgentActorID, err := validateCrossAgentContext(auth, targetAgentActorID)
+	targetAgentActorID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -346,7 +382,7 @@ func (s *Service) DeleteForTargetAgent(
 	requestHash []byte,
 	expectedRevision int64,
 ) (Result, error) {
-	targetAgentActorID, err := validateCrossAgentContext(auth, targetAgentActorID)
+	targetAgentActorID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -368,7 +404,7 @@ func (s *Service) RunNowForTargetAgent(
 	targetAgentActorID, routineID, key string,
 	requestHash []byte,
 ) (Result, error) {
-	targetAgentActorID, err := validateCrossAgentContext(auth, targetAgentActorID)
+	targetAgentActorID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -403,6 +439,9 @@ func (s *Service) writeForTargetAgentRoutine(
 		if errors.Is(err, agentcredential.ErrInvalid) {
 			return Result{}, ErrNotFound
 		}
+		return Result{}, err
+	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
 		return Result{}, err
 	}
 

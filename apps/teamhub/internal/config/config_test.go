@@ -18,6 +18,7 @@ var teamhubEnvironment = []string{
 	"TEAMHUB_CONNECTOR_RELAY_URL",
 	"TEAMHUB_CONNECTOR_RELAY_SECRET",
 	"TEAMHUB_CONNECTOR_RELAY_HOST_ID",
+	"TEAMHUB_CONNECTOR_RELAY_SPKI_PINS",
 	"TEAMHUB_TRUSTED_PROXIES",
 	"TEAMHUB_HTTP_ADDRESS",
 	"TEAMHUB_DATABASE_URL",
@@ -110,6 +111,8 @@ func TestLoadDerivesCookieSecureAndCORSFromPublicURL(t *testing.T) {
 	clearTeamHubEnvironment(t)
 	t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
 	t.Setenv("WEB_PUBLIC_ORIGIN", "https://App.Example.test/")
+	t.Setenv("LIVEKIT_API_KEY", "prod-livekit-key")
+	t.Setenv("LIVEKIT_API_SECRET", "prod-livekit-secret-not-default")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -337,6 +340,8 @@ func TestLoadAllExistingEnvironmentOverrides(t *testing.T) {
 		"TEAMHUB_NODE_SERVICES_URL":              "https://node-services.environment.test/",
 		"LINGER_SECRET_SEED":                     testSecretSeed,
 		"WEB_PUBLIC_ORIGIN":                      "https://teamhub.environment.test",
+		"LIVEKIT_API_KEY":                        "env-livekit-key",
+		"LIVEKIT_API_SECRET":                     "env-livekit-secret-not-default",
 		"TEAMHUB_ARTIFACT_STORAGE_ROOT":          "environment-artifacts",
 		"TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN": "https://preview.environment.test",
 		"COMPOSIO_API_KEY":                       "test-composio-key",
@@ -586,4 +591,76 @@ func TestLocalInstallationSessionLifetimes(t *testing.T) {
 	if customLocal.EffectiveSessionTTL() != 15*time.Minute {
 		t.Fatalf("custom local EffectiveSessionTTL() = %s, want 15m", customLocal.EffectiveSessionTTL())
 	}
+}
+
+func TestLoadRejectsDefaultLiveKitCredentialsOnNonLoopback(t *testing.T) {
+	t.Run("loopback allows default credentials", func(t *testing.T) {
+		for _, webOrigin := range []string{"http://localhost:3000", "http://127.0.0.1:3000", "http://[::1]:3000"} {
+			clearTeamHubEnvironment(t)
+			t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+			t.Setenv("WEB_PUBLIC_ORIGIN", webOrigin)
+			if _, err := Load(); err != nil {
+				t.Fatalf("loopback WEB_PUBLIC_ORIGIN=%q rejected default LiveKit credentials: %v", webOrigin, err)
+			}
+		}
+	})
+
+	t.Run("non-loopback WEB_PUBLIC_ORIGIN rejects default key or secret", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			key    string
+			secret string
+		}{
+			{"both default", "", ""},
+			{"default key only", "", "custom-livekit-secret-value-12345"},
+			{"default secret only", "custom-livekit-key", ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearTeamHubEnvironment(t)
+				t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+				t.Setenv("WEB_PUBLIC_ORIGIN", "https://team.example.test")
+				if tc.key != "" {
+					t.Setenv("LIVEKIT_API_KEY", tc.key)
+				}
+				if tc.secret != "" {
+					t.Setenv("LIVEKIT_API_SECRET", tc.secret)
+				}
+				if _, err := Load(); err == nil || !strings.Contains(err.Error(), "LIVEKIT_API_KEY") {
+					t.Fatalf("Load() error = %v, want LiveKit default credentials error", err)
+				}
+			})
+		}
+	})
+
+	t.Run("non-loopback LIVEKIT_URL rejects default key or secret", func(t *testing.T) {
+		for _, livekitURL := range []string{"wss://livekit.example.test", "ws://10.0.0.9:7880"} {
+			clearTeamHubEnvironment(t)
+			t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+			t.Setenv("LIVEKIT_URL", livekitURL)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "LIVEKIT_API_KEY") {
+				t.Fatalf("LIVEKIT_URL=%q error = %v, want LiveKit default credentials error", livekitURL, err)
+			}
+		}
+	})
+
+	t.Run("voice media off or custom credentials succeed on non-loopback", func(t *testing.T) {
+		clearTeamHubEnvironment(t)
+		t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+		t.Setenv("WEB_PUBLIC_ORIGIN", "https://team.example.test")
+		t.Setenv("TEAMHUB_VOICE_MEDIA", "off")
+		if _, err := Load(); err != nil {
+			t.Fatalf("TEAMHUB_VOICE_MEDIA=off failed on public origin: %v", err)
+		}
+
+		clearTeamHubEnvironment(t)
+		t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+		t.Setenv("WEB_PUBLIC_ORIGIN", "https://team.example.test")
+		t.Setenv("LIVEKIT_URL", "wss://livekit.example.test")
+		t.Setenv("LIVEKIT_API_KEY", "custom-livekit-key")
+		t.Setenv("LIVEKIT_API_SECRET", "custom-livekit-secret-value-12345")
+		if _, err := Load(); err != nil {
+			t.Fatalf("custom LiveKit credentials failed on public origin: %v", err)
+		}
+	})
 }

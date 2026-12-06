@@ -6,6 +6,9 @@ import { isNodeError, isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import {
+  assertSafeLocalForgePath,
+  isDangerousKey,
+  validateForgeIdentifier,
   validateLocalForgePath,
   type DatasetFormat,
   type LoraBackendKind,
@@ -54,6 +57,8 @@ export interface RegisterAdapterInput {
 export interface AdapterRegistryOptions {
   readonly registryPath?: string;
   readonly allowedRootDir?: string;
+  /** Maximum adapters retained in the registry (default 500). */
+  readonly maxAdapters?: number;
   readonly logger?: JsonLogger;
   readonly now?: () => Date;
   readonly createId?: () => string;
@@ -64,6 +69,9 @@ interface PersistedRegistryDocument {
   readonly adapters: readonly LoraAdapterVersion[];
   readonly previousActiveByBaseModel: Readonly<Record<string, string | null>>;
 }
+
+const DEFAULT_MAX_ADAPTERS = 500;
+const MAX_REGISTRY_FILE_BYTES = 8 * 1024 * 1024;
 
 function isBackendKind(value: unknown): value is LoraBackendKind {
   return value === "mlx" || value === "unsloth_peft";
@@ -77,55 +85,97 @@ function isAdapterStatus(value: unknown): value is AdapterVersionStatus {
   return value === "ready" || value === "archived";
 }
 
-function parseAdapterVersion(raw: unknown): LoraAdapterVersion | null {
+function parseAdapterVersion(
+  raw: unknown,
+  allowedRootDir: string | undefined,
+): LoraAdapterVersion | null {
   if (!isRecord(raw) || !isRecord(raw.datasetProvenance)) return null;
   const prov = raw.datasetProvenance;
   if (
     typeof raw.id !== "string" ||
     typeof raw.version !== "number" ||
+    !Number.isInteger(raw.version) ||
+    raw.version < 1 ||
     typeof raw.name !== "string" ||
     !isBackendKind(raw.backend) ||
     typeof raw.baseModelId !== "string" ||
     typeof raw.weightsPath !== "string" ||
     typeof raw.finalTrainLoss !== "number" ||
+    !Number.isFinite(raw.finalTrainLoss) ||
     typeof raw.totalSteps !== "number" ||
+    !Number.isFinite(raw.totalSteps) ||
+    raw.totalSteps < 1 ||
     typeof raw.createdAt !== "string" ||
     !isAdapterStatus(raw.status) ||
     typeof raw.active !== "boolean" ||
     typeof prov.datasetId !== "string" ||
     !isDatasetFormat(prov.format) ||
     typeof prov.trainCount !== "number" ||
+    !Number.isFinite(prov.trainCount) ||
+    prov.trainCount < 0 ||
     typeof prov.evalCount !== "number" ||
+    !Number.isFinite(prov.evalCount) ||
+    prov.evalCount < 0 ||
     typeof prov.totalRedactions !== "number" ||
+    !Number.isFinite(prov.totalRedactions) ||
+    prov.totalRedactions < 0 ||
     typeof prov.manifestSha256 !== "string"
   ) {
     return null;
   }
 
-  return {
-    id: raw.id,
-    version: raw.version,
-    name: raw.name,
-    backend: raw.backend,
-    baseModelId: raw.baseModelId,
-    weightsPath: raw.weightsPath,
-    datasetProvenance: {
-      datasetId: prov.datasetId,
-      format: prov.format,
-      trainCount: prov.trainCount,
-      evalCount: prov.evalCount,
-      totalRedactions: prov.totalRedactions,
-      manifestSha256: prov.manifestSha256,
-    },
-    finalTrainLoss: raw.finalTrainLoss,
-    ...(typeof raw.finalEvalLoss === "number"
-      ? { finalEvalLoss: raw.finalEvalLoss }
-      : {}),
-    totalSteps: raw.totalSteps,
-    createdAt: raw.createdAt,
-    status: raw.status,
-    active: raw.active,
-  };
+  try {
+    const id = validateForgeIdentifier(raw.id, "adapterId", { maxLength: 128 });
+    const name = validateForgeIdentifier(raw.name, "adapterName", {
+      maxLength: 120,
+      allowSpaces: true,
+      allowColon: true,
+    });
+    const baseModelId = validateForgeIdentifier(
+      raw.baseModelId,
+      "baseModelId",
+      {
+        maxLength: 200,
+        allowColon: true,
+        allowSlash: true,
+      },
+    );
+    const weightsPath = validateLocalForgePath(
+      raw.weightsPath,
+      "weightsPath",
+      allowedRootDir,
+    );
+    const finalEvalLoss =
+      typeof raw.finalEvalLoss === "number" &&
+      Number.isFinite(raw.finalEvalLoss)
+        ? raw.finalEvalLoss
+        : undefined;
+
+    return {
+      id,
+      version: raw.version,
+      name,
+      backend: raw.backend,
+      baseModelId,
+      weightsPath,
+      datasetProvenance: {
+        datasetId: prov.datasetId.slice(0, 128),
+        format: prov.format,
+        trainCount: Math.trunc(prov.trainCount),
+        evalCount: Math.trunc(prov.evalCount),
+        totalRedactions: Math.trunc(prov.totalRedactions),
+        manifestSha256: prov.manifestSha256.slice(0, 128),
+      },
+      finalTrainLoss: raw.finalTrainLoss,
+      ...(finalEvalLoss !== undefined ? { finalEvalLoss } : {}),
+      totalSteps: Math.max(1, Math.trunc(raw.totalSteps)),
+      createdAt: raw.createdAt,
+      status: raw.status,
+      active: raw.active,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -135,16 +185,31 @@ function parseAdapterVersion(raw: unknown): LoraAdapterVersion | null {
 export class LoraAdapterRegistry {
   readonly #registryPath: string | undefined;
   readonly #allowedRootDir: string | undefined;
+  readonly #maxAdapters: number;
   readonly #logger: JsonLogger;
   readonly #now: () => Date;
   readonly #createId: () => string;
   readonly #adapters: LoraAdapterVersion[] = [];
   readonly #previousActiveByBaseModel = new Map<string, string | null>();
   #loaded = false;
+  #loadPromise: Promise<void> | undefined;
+  #persistQueue: Promise<void> = Promise.resolve();
 
   constructor(options: AdapterRegistryOptions = {}) {
-    this.#registryPath = options.registryPath;
-    this.#allowedRootDir = options.allowedRootDir;
+    this.#allowedRootDir = options.allowedRootDir
+      ? validateLocalForgePath(options.allowedRootDir, "allowedRootDir")
+      : undefined;
+    this.#registryPath = options.registryPath
+      ? validateLocalForgePath(
+          options.registryPath,
+          "registryPath",
+          this.#allowedRootDir,
+        )
+      : undefined;
+    this.#maxAdapters =
+      options.maxAdapters !== undefined && Number.isFinite(options.maxAdapters)
+        ? Math.min(5_000, Math.max(1, Math.trunc(options.maxAdapters)))
+        : DEFAULT_MAX_ADAPTERS;
     this.#logger =
       options.logger ??
       createJsonLogger({ service: "node-services" }).child({
@@ -157,57 +222,123 @@ export class LoraAdapterRegistry {
 
   async load(): Promise<void> {
     if (this.#loaded) return;
-    this.#loaded = true;
+    if (this.#loadPromise) {
+      await this.#loadPromise;
+      return;
+    }
+    this.#loadPromise = this.#performLoad();
+    try {
+      await this.#loadPromise;
+      this.#loaded = true;
+    } finally {
+      this.#loadPromise = undefined;
+    }
+  }
+
+  async #performLoad(): Promise<void> {
     if (!this.#registryPath) return;
 
-    let raw: string;
+    await assertSafeLocalForgePath(
+      this.#registryPath,
+      "registryPath",
+      this.#allowedRootDir,
+    );
+
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
     try {
-      raw = await fs.readFile(this.#registryPath, "utf8");
+      stat = await fs.lstat(this.#registryPath);
     } catch (error) {
       if (isNodeError(error, "ENOENT")) return;
       throw error;
     }
+    if (stat.isSymbolicLink()) {
+      throw new Error(
+        `Adapter registry path "${this.#registryPath}" must not be a symbolic link`,
+      );
+    }
+    if (stat.size > MAX_REGISTRY_FILE_BYTES) {
+      throw new Error(
+        `Adapter registry exceeds maximum allowed file size of ${String(MAX_REGISTRY_FILE_BYTES)} bytes`,
+      );
+    }
 
+    const raw = await fs.readFile(this.#registryPath, "utf8");
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || !Array.isArray(parsed.adapters)) {
       throw new Error(`Malformed adapter registry at ${this.#registryPath}`);
     }
     this.#adapters.length = 0;
+    const seenIds = new Set<string>();
     for (const item of parsed.adapters) {
-      const adapter = parseAdapterVersion(item);
-      if (adapter) this.#adapters.push(adapter);
+      if (this.#adapters.length >= this.#maxAdapters) break;
+      const adapter = parseAdapterVersion(item, this.#allowedRootDir);
+      if (adapter && !seenIds.has(adapter.id)) {
+        seenIds.add(adapter.id);
+        this.#adapters.push(adapter);
+      }
     }
     this.#previousActiveByBaseModel.clear();
     if (isRecord(parsed.previousActiveByBaseModel)) {
       for (const [baseModelId, previousId] of Object.entries(
         parsed.previousActiveByBaseModel,
       )) {
-        if (typeof previousId === "string" || previousId === null) {
+        if (isDangerousKey(baseModelId)) continue;
+        if (
+          previousId === null ||
+          (typeof previousId === "string" && !isDangerousKey(previousId))
+        ) {
           this.#previousActiveByBaseModel.set(baseModelId, previousId);
         }
       }
     }
   }
 
-  async #persist(): Promise<void> {
-    if (!this.#registryPath) return;
-    await fs.mkdir(path.dirname(this.#registryPath), { recursive: true });
-    const previousRecord: Record<string, string | null> = {};
-    for (const [key, value] of this.#previousActiveByBaseModel.entries()) {
-      previousRecord[key] = value;
-    }
-    const payload: PersistedRegistryDocument = {
-      version: 1,
-      adapters: this.#adapters,
-      previousActiveByBaseModel: previousRecord,
-    };
-    const tempPath = `${this.#registryPath}.${this.#createId()}.tmp`;
-    await fs.writeFile(
-      tempPath,
-      `${JSON.stringify(payload, null, 2)}\n`,
-      "utf8",
-    );
-    await fs.rename(tempPath, this.#registryPath);
+  #persist(): Promise<void> {
+    if (!this.#registryPath) return Promise.resolve();
+    const registryPath = this.#registryPath;
+    const next = this.#persistQueue.then(async () => {
+      await assertSafeLocalForgePath(
+        registryPath,
+        "registryPath",
+        this.#allowedRootDir,
+      );
+      await fs.mkdir(path.dirname(registryPath), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const previousRecord = Object.create(null) as Record<
+        string,
+        string | null
+      >;
+      for (const [key, value] of this.#previousActiveByBaseModel.entries()) {
+        if (isDangerousKey(key)) continue;
+        previousRecord[key] = value;
+      }
+      const payload: PersistedRegistryDocument = {
+        version: 1,
+        adapters: [...this.#adapters],
+        previousActiveByBaseModel: previousRecord,
+      };
+      const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+      if (Buffer.byteLength(serialized, "utf8") > MAX_REGISTRY_FILE_BYTES) {
+        throw new Error(
+          `Serialized adapter registry exceeds limit of ${String(MAX_REGISTRY_FILE_BYTES)} bytes`,
+        );
+      }
+      const tempPath = `${registryPath}.${this.#createId()}.tmp`;
+      try {
+        await fs.writeFile(tempPath, serialized, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        await fs.rename(tempPath, registryPath);
+      } catch (error) {
+        await fs.unlink(tempPath).catch(() => undefined);
+        throw error;
+      }
+    });
+    this.#persistQueue = next.catch(() => undefined);
+    return next;
   }
 
   /**
@@ -218,26 +349,61 @@ export class LoraAdapterRegistry {
     input: RegisterAdapterInput,
   ): Promise<LoraAdapterVersion> {
     await this.load();
-    const baseModelId = input.baseModelId.trim();
-    const name = input.name.trim();
-    if (baseModelId.length === 0) {
-      throw new Error("Adapter registration requires a non-empty baseModelId");
+    if (!isBackendKind(input.backend)) {
+      throw new Error(`Unsupported adapter backend "${String(input.backend)}"`);
     }
-    if (name.length === 0) {
-      throw new Error("Adapter registration requires a non-empty name");
+    if (!isDatasetFormat(input.datasetProvenance.format)) {
+      throw new Error(
+        `Unsupported dataset format "${String(input.datasetProvenance.format)}"`,
+      );
     }
-    const weightsPath = validateLocalForgePath(
+    const baseModelId = validateForgeIdentifier(
+      input.baseModelId,
+      "baseModelId",
+      { maxLength: 200, allowColon: true, allowSlash: true },
+    );
+    const name = validateForgeIdentifier(input.name, "name", {
+      maxLength: 120,
+      allowSpaces: true,
+      allowColon: true,
+    });
+    const weightsPath = await assertSafeLocalForgePath(
       input.weightsPath,
       "weightsPath",
       this.#allowedRootDir,
     );
+    if (!Number.isFinite(input.finalTrainLoss)) {
+      throw new Error("Adapter registration requires a finite finalTrainLoss");
+    }
+    if (
+      input.finalEvalLoss !== undefined &&
+      !Number.isFinite(input.finalEvalLoss)
+    ) {
+      throw new Error("Adapter registration requires a finite finalEvalLoss");
+    }
+    if (!Number.isFinite(input.totalSteps) || input.totalSteps < 1) {
+      throw new Error("Adapter registration requires totalSteps >= 1");
+    }
+    if (this.#adapters.length >= this.#maxAdapters) {
+      throw new Error(
+        `Adapter registry capacity reached (${String(this.#maxAdapters)})`,
+      );
+    }
+
+    const adapterId =
+      input.id !== undefined && input.id.trim().length > 0
+        ? validateForgeIdentifier(input.id, "adapterId", { maxLength: 128 })
+        : `lora_${this.#createId().slice(0, 12)}`;
+    if (this.#adapters.some((item) => item.id === adapterId)) {
+      throw new Error(`LoRA adapter "${adapterId}" already exists`);
+    }
 
     const maxExistingVersion = this.#adapters
       .filter((item) => item.baseModelId === baseModelId)
       .reduce((max, item) => Math.max(max, item.version), 0);
 
     const adapter: LoraAdapterVersion = {
-      id: input.id?.trim() || `lora_${this.#createId().slice(0, 12)}`,
+      id: adapterId,
       version: maxExistingVersion + 1,
       name,
       backend: input.backend,
@@ -294,6 +460,9 @@ export class LoraAdapterRegistry {
 
   async getAdapter(adapterId: string): Promise<LoraAdapterVersion | null> {
     await this.load();
+    if (typeof adapterId !== "string" || isDangerousKey(adapterId)) {
+      return null;
+    }
     return this.#adapters.find((item) => item.id === adapterId) ?? null;
   }
 
@@ -301,6 +470,9 @@ export class LoraAdapterRegistry {
     baseModelId: string,
   ): Promise<LoraAdapterVersion | null> {
     await this.load();
+    if (typeof baseModelId !== "string" || isDangerousKey(baseModelId)) {
+      return null;
+    }
     return (
       this.#adapters.find(
         (item) => item.baseModelId === baseModelId && item.active,
@@ -314,15 +486,20 @@ export class LoraAdapterRegistry {
    */
   async activateAdapter(adapterId: string): Promise<LoraAdapterVersion> {
     await this.load();
+    const safeAdapterId = validateForgeIdentifier(adapterId, "adapterId", {
+      maxLength: 128,
+    });
     const targetIndex = this.#adapters.findIndex(
-      (item) => item.id === adapterId,
+      (item) => item.id === safeAdapterId,
     );
     const target = targetIndex >= 0 ? this.#adapters[targetIndex] : undefined;
     if (!target) {
-      throw new Error(`LoRA adapter "${adapterId}" was not found`);
+      throw new Error(`LoRA adapter "${safeAdapterId}" was not found`);
     }
     if (target.status === "archived") {
-      throw new Error(`Cannot activate archived LoRA adapter "${adapterId}"`);
+      throw new Error(
+        `Cannot activate archived LoRA adapter "${safeAdapterId}"`,
+      );
     }
     if (target.active) {
       return target;
@@ -341,7 +518,7 @@ export class LoraAdapterRegistry {
       if (!current || current.baseModelId !== target.baseModelId) continue;
       this.#adapters[index] = {
         ...current,
-        active: current.id === adapterId,
+        active: current.id === safeAdapterId,
       };
     }
 
@@ -358,10 +535,13 @@ export class LoraAdapterRegistry {
   /** Deactivates an adapter so inference falls back to the unadapted base model. */
   async deactivateAdapter(adapterId: string): Promise<LoraAdapterVersion> {
     await this.load();
-    const index = this.#adapters.findIndex((item) => item.id === adapterId);
+    const safeAdapterId = validateForgeIdentifier(adapterId, "adapterId", {
+      maxLength: 128,
+    });
+    const index = this.#adapters.findIndex((item) => item.id === safeAdapterId);
     const existing = index >= 0 ? this.#adapters[index] : undefined;
     if (!existing) {
-      throw new Error(`LoRA adapter "${adapterId}" was not found`);
+      throw new Error(`LoRA adapter "${safeAdapterId}" was not found`);
     }
     if (existing.active) {
       this.#previousActiveByBaseModel.set(existing.baseModelId, existing.id);
@@ -382,14 +562,20 @@ export class LoraAdapterRegistry {
     readonly rolledBackFromId: string | null;
   }> {
     await this.load();
-    const currentActive = this.#adapters.find(
-      (item) => item.baseModelId === baseModelId && item.active,
+    const safeBaseModelId = validateForgeIdentifier(
+      baseModelId,
+      "baseModelId",
+      { maxLength: 200, allowColon: true, allowSlash: true },
     );
-    const previousId = this.#previousActiveByBaseModel.get(baseModelId) ?? null;
+    const currentActive = this.#adapters.find(
+      (item) => item.baseModelId === safeBaseModelId && item.active,
+    );
+    const previousId =
+      this.#previousActiveByBaseModel.get(safeBaseModelId) ?? null;
 
     for (let index = 0; index < this.#adapters.length; index += 1) {
       const item = this.#adapters[index];
-      if (!item || item.baseModelId !== baseModelId) continue;
+      if (!item || item.baseModelId !== safeBaseModelId) continue;
       const shouldActivate =
         previousId !== null &&
         item.id === previousId &&
@@ -399,19 +585,22 @@ export class LoraAdapterRegistry {
 
     const nextActive =
       this.#adapters.find(
-        (item) => item.baseModelId === baseModelId && item.active,
+        (item) => item.baseModelId === safeBaseModelId && item.active,
       ) ?? null;
-    this.#previousActiveByBaseModel.set(baseModelId, currentActive?.id ?? null);
+    this.#previousActiveByBaseModel.set(
+      safeBaseModelId,
+      currentActive?.id ?? null,
+    );
     await this.#persist();
 
     this.#logger.log("info", "lora_forge.adapter_rolled_back", {
-      base_model_id: baseModelId,
+      base_model_id: safeBaseModelId,
       rolled_back_from: currentActive?.id ?? null,
       active_adapter_id: nextActive?.id ?? null,
     });
 
     return {
-      baseModelId,
+      baseModelId: safeBaseModelId,
       activeAdapter: nextActive,
       rolledBackFromId: currentActive?.id ?? null,
     };
@@ -419,10 +608,13 @@ export class LoraAdapterRegistry {
 
   async archiveAdapter(adapterId: string): Promise<LoraAdapterVersion> {
     await this.load();
-    const index = this.#adapters.findIndex((item) => item.id === adapterId);
+    const safeAdapterId = validateForgeIdentifier(adapterId, "adapterId", {
+      maxLength: 128,
+    });
+    const index = this.#adapters.findIndex((item) => item.id === safeAdapterId);
     const existing = index >= 0 ? this.#adapters[index] : undefined;
     if (!existing) {
-      throw new Error(`LoRA adapter "${adapterId}" was not found`);
+      throw new Error(`LoRA adapter "${safeAdapterId}" was not found`);
     }
     const updated: LoraAdapterVersion = {
       ...existing,

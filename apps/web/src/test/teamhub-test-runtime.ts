@@ -739,7 +739,40 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
   >();
   let nextExternalSeq = 1;
 
+  const sidebarOrgByTenant = new Map<
+    string,
+    import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["RoomSidebarOrganizationState"]
+  >();
+
   server
+    .on("GET", "/v0/tenants/{tenantId}/sidebar-organization", ({ params }) => {
+      const existing = sidebarOrgByTenant.get(params.tenantId!);
+      if (existing) return existing;
+      return {
+        organization: {
+          collapsed_sections: {},
+          custom_sections: [],
+          manual_order: [],
+          pinned_order: [],
+          sort_mode: "default" as const,
+        },
+      };
+    })
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/sidebar-organization",
+      ({ body, params }) => {
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["UpdateRoomSidebarOrganizationRequest"];
+        const saved: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["RoomSidebarOrganizationState"] =
+          {
+            organization: input.organization,
+            updated_at: new Date().toISOString(),
+          };
+        sidebarOrgByTenant.set(params.tenantId!, saved);
+        return saved;
+      },
+    )
     .on(
       "GET",
       "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
@@ -1542,6 +1575,52 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/work-items", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
+    .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>
+      teamHubErrorResponse(
+        501,
+        "NOT_IMPLEMENTED",
+        "Briefing context endpoint is not implemented yet",
+      ),
+    )
+    .on("POST", "/v0/tenants/{tenantId}/voice-companion/barge-in", () =>
+      teamHubErrorResponse(
+        501,
+        "NOT_IMPLEMENTED",
+        "Voice companion barge-in endpoint is not implemented yet",
+      ),
+    )
+    .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+      agents: seed.tenantAgents.map((agent) => ({
+        actor_id: agent.actor.id,
+        avatar_key: agent.avatar_key ?? "",
+        compacting: false,
+        display_name: agent.actor.display_name,
+        error_streak: 0,
+        role: agent.description || undefined,
+        state: "idle" as const,
+        updated_at: agent.updated_at,
+      })),
+      generated_at: new Date().toISOString(),
+      handoff_edges: [],
+      studio_lighting: "day" as const,
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", ({ query }) => {
+      const now = new Date();
+      const windowStart = new Date(now.getTime() - 8 * 60 * 60 * 1000);
+      return {
+        events: [],
+        redacted: query.get("redact") !== "false",
+        summary: {
+          active_duration_sec: 0,
+          completed_work_items: 0,
+          look_around_sweeps: 0,
+          merged_prs: 0,
+          quota_waits: 0,
+        },
+        window_end: now.toISOString(),
+        window_start: windowStart.toISOString(),
+      };
+    })
     .on("GET", "/v0/rooms/{roomId}/pins", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/messages/{messageId}/activities", () => ({
       has_native_turn: false,

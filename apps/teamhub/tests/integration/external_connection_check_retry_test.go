@@ -209,7 +209,23 @@ func TestExternalConnectionCheckCrashReservationAndRecovery(t *testing.T) {
 	fake := newFakeComposio(t)
 	fake.seedAccount(t, pool, "upstream_crash", "account_alice", "gmail", composio.ConnectionActive)
 	started, release := make(chan struct{}, 4), make(chan struct{})
-	blockStatusRequests(fake, started, release)
+	var firstAttempt atomic.Bool
+	firstAttempt.Store(true)
+	fake.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v3.1/connected_accounts/") && firstAttempt.CompareAndSwap(true, false) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
 	provider := &countedConnectionGmail{fakeGmailProvider: &fakeGmailProvider{}}
 	stop := startConnectionScheduler(t, pool, fake, provider)
 	select {
@@ -217,19 +233,30 @@ func TestExternalConnectionCheckCrashReservationAndRecovery(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("status never started")
 	}
-	var terminated int
-	if err = pool.QueryRow(t.Context(), `SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND classid=((hashtextextended('external-connection-check:upstream_crash',0)>>32)&4294967295)::oid AND objid=(hashtextextended('external-connection-check:upstream_crash',0)&4294967295)::oid) stopped`).Scan(&terminated); err != nil {
+	// Connection checks must not pin a PostgreSQL session advisory lock while
+	// waiting on external HTTP I/O.
+	var heldLocks int
+	if err = pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND classid=((hashtextextended('external-connection-check:upstream_crash',0)>>32)&4294967295)::oid AND objid=(hashtextextended('external-connection-check:upstream_crash',0)&4294967295)::oid`).Scan(&heldLocks); err != nil {
 		t.Fatal(err)
 	}
-	if terminated != 1 {
-		t.Fatalf("terminated %d check sessions", terminated)
+	if heldLocks != 0 {
+		t.Fatalf("connection check held %d advisory locks during external HTTP I/O", heldLocks)
 	}
-	// Release before stopping, or Stop waits its whole budget for the blocked
-	// call; the released attempt still settles on a fresh connection.
 	close(release)
+	if !waitForExternalSource(func() bool {
+		var code string
+		_ = pool.QueryRow(t.Context(), `SELECT coalesce(status_error_code,'') FROM external_connections WHERE id='gmail_crash'`).Scan(&code)
+		return code != ""
+	}) {
+		t.Fatal("first interrupted attempt did not record retryable failure")
+	}
 	stop()
-	// The interrupted attempt left its job retryable or running. A restarted worker
-	// makes that job due and reruns the check from the durable Connection row.
+	// Make the connection and its job due again, then verify a restarted worker
+	// recovers the check cleanly from the durable Connection row.
+	if _, err = pool.Exec(t.Context(), `UPDATE external_connections SET next_status_check_at=now() WHERE id='gmail_crash'`); err != nil {
+		t.Fatal(err)
+	}
+	makeExternalJobDue(t, pool, "external.connection_reconcile", "connection_id", "gmail_crash")
 	stop = startConnectionScheduler(t, pool, fake, provider)
 	if !waitForExternalSource(func() bool {
 		var active bool

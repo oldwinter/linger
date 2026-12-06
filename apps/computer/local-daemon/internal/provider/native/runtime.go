@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 )
 
 // ErrSessionNotFound reports that a retained native session cannot be resumed
@@ -81,7 +82,12 @@ type Profile struct {
 	ContextKey          string
 	AgentID             string
 	ManagedMCPExtension string
-	CodexConfigArgs     []string
+	// WindowsGitBashPath holds the resolved non-WSL Git Bash executable on
+	// Windows when available. Non-empty enables dual bash+powershell tools on
+	// Windows Pi and passes shellPath explicitly to the managed Pi extension;
+	// empty keeps Windows Pi in PowerShell-only mode.
+	WindowsGitBashPath string
+	CodexConfigArgs    []string
 	// ResidentSkillDigest identifies the Skills the Daemon delivered to this
 	// Operation. A parked process serves only the same digest.
 	ResidentSkillDigest string
@@ -91,12 +97,25 @@ type Profile struct {
 	// PiConfigDigest identifies the user's Pi settings.json and models.json as
 	// the Daemon read them while preparing this Operation.
 	PiConfigDigest string
+	// LocalEngine names the structured local serving engine ("polystrata" or
+	// "llama.cpp") resolved from the local model catalog; empty leaves engine
+	// classification to strata_pin and provider/endpoint metadata.
+	LocalEngine string
 	// RetainProcessTemp is called once per provider process before spawn. The
 	// returned release runs only after the process tree is confirmed gone.
 	RetainProcessTemp func() (release func() error, err error)
 	// TempBase holds private temporary directories inside the Daemon's state
 	// directory; empty falls back to the OS temporary directory.
 	TempBase string
+	// SandboxPolicy configures optional OS-level confinement applied when
+	// spawning child Runtime processes.
+	SandboxPolicy *sandbox.Policy
+	// SandboxApplyOptions carries Linux helper executable and telemetry options
+	// for SandboxPolicy.
+	SandboxApplyOptions sandbox.ApplyOptions
+	// OnSandboxCleanup registers host-side cleanup callbacks (such as unlocking
+	// Windows read-only DACL seals) once the Operation finishes.
+	OnSandboxCleanup func(func())
 }
 
 type RunSpec struct {

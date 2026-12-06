@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
@@ -53,7 +52,7 @@ func admitPrincipalSemanticAuthority(ctx context.Context, tx pgx.Tx, input Apply
 		} else if err != nil {
 			return a, err
 		}
-		if image && mediaType != "" && !strings.HasPrefix(mediaType, "image/") {
+		if image && mediaType != "" && !rasterImageAssetMediaTypes[mediaType] {
 			return a, ErrInvalidInput
 		}
 		if !slices.Contains(bodyAssetIDs, assetID) {

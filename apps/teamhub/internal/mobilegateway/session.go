@@ -29,6 +29,8 @@ const (
 	idleTimeout = 90 * time.Second
 )
 
+var errControlQueueFull = errors.New("control send queue full")
+
 // Close codes a session ends with; docs/mobile.md lists them.
 const (
 	closeNormal   = 1000
@@ -77,9 +79,10 @@ type session struct {
 	urgent      chan []byte
 	asyncResets chan struct{}
 
-	mu      sync.Mutex
-	streams map[uint32]*stream
-	closing bool
+	mu       sync.Mutex
+	streams  map[uint32]*stream
+	closing  bool
+	streamWG sync.WaitGroup
 }
 
 // serve runs the handshake on a fresh socket and then the session until the
@@ -222,6 +225,7 @@ func (s *session) run() {
 	s.shutdown(err)
 	<-done
 	s.wire.Close(closeNormal, "")
+	s.streamWG.Wait()
 }
 
 func (s *session) shutdown(cause error) {
@@ -367,13 +371,22 @@ func (s *session) emitResetAsync(streamID uint32, value any) {
 	if s.asyncResets == nil {
 		return
 	}
+	s.mu.Lock()
+	if s.closing || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
 	select {
 	case s.asyncResets <- struct{}{}:
+		s.streamWG.Add(1)
+		s.mu.Unlock()
 		go func() {
+			defer s.streamWG.Done()
 			defer func() { <-s.asyncResets }()
 			_ = s.emit(s.ctx, frameReset, streamID, encoded)
 		}()
 	default:
+		s.mu.Unlock()
 	}
 }
 
@@ -432,14 +445,6 @@ func (s *session) handle(f frame) error {
 	}
 }
 
-func (s *session) emitControl(message controlMessage) error {
-	encoded, err := json.Marshal(message)
-	if err != nil {
-		return err
-	}
-	return s.emitUrgent(s.ctx, frameControl, controlStream, encoded)
-}
-
 func (s *session) pending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -453,18 +458,32 @@ func (s *session) currentPhone() Phone {
 	return s.phone
 }
 
-// approve turns a pending session into a working one.
+// approve turns a pending session into a working one. Enqueuing is
+// non-blocking so a stalled pending session with a full urgent queue cannot
+// block desktop approval; that session is closed instead and reconnects as
+// already approved.
 func (s *session) approve(digest []byte) {
+	encoded, err := json.Marshal(controlMessage{Type: "approved"})
+	if err != nil {
+		return
+	}
 	s.mu.Lock()
 	if !s.phone.Pending || s.closing {
 		s.mu.Unlock()
+		return
+	}
+	if !s.tryEnqueue(s.urgent, frameControl, controlStream, encoded) {
+		s.mu.Unlock()
+		if s.logger != nil {
+			s.logger.Warn("mobile.approve_queue_full")
+		}
+		s.shutdown(errControlQueueFull)
 		return
 	}
 	s.phone.Pending = false
 	s.phone.ConfirmationCode = ""
 	s.phone.SessionDigest = append([]byte(nil), digest...)
 	s.mu.Unlock()
-	_ = s.emitControl(controlMessage{Type: "approved"})
 }
 
 func (s *session) lookup(id uint32) *stream {
@@ -497,11 +516,18 @@ func (s *session) open(f frame) error {
 	}
 	st := newStream(s, f.stream)
 	s.streams[f.stream] = st
+	s.streamWG.Add(1)
 	s.mu.Unlock()
 	if f.kind == frameRequest {
-		go s.dispatchRequest(st, f.payload)
+		go func() {
+			defer s.streamWG.Done()
+			s.dispatchRequest(st, f.payload)
+		}()
 	} else {
-		go s.dispatchSocket(st, f.payload)
+		go func() {
+			defer s.streamWG.Done()
+			s.dispatchSocket(st, f.payload)
+		}()
 	}
 	return nil
 }

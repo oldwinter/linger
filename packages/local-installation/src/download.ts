@@ -4,6 +4,7 @@ import { lstat, open, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { renameRetrying } from "./fs-retry.js";
+import { validatePublicHttpsUrlReason } from "./published-source.js";
 
 export interface DownloadTiming {
   /**
@@ -73,18 +74,12 @@ interface AttemptOutcome {
 }
 
 function publicUrl(value: string) {
-  const url = new URL(value);
-  if (
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
-  )
+  const reason = validatePublicHttpsUrlReason(value);
+  if (reason)
     throw new Error(
       "Download requires a public HTTPS URL without credentials or query parameters.",
     );
-  return url;
+  return new URL(value);
 }
 
 /**

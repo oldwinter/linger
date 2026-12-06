@@ -10,6 +10,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 )
 
@@ -105,5 +106,26 @@ func TestMaintenanceJobsSchedulesQuotaWatchdogSweep(t *testing.T) {
 	}
 	if !foundInterval {
 		t.Fatalf("expected periodic job with interval %s", taskexecution.DefaultQuotaWatchdogInterval)
+	}
+}
+
+func TestLookAroundJobsRegisterDedicatedQueueWorkerAndStartupResume(t *testing.T) {
+	a := &App{
+		cfg:        config.Default(),
+		lookAround: lookaround.New(nil, nil, nil, nil),
+	}
+	features := newFeatureSet()
+	a.addLookAroundJobs(features)
+
+	kinds := registeredKinds(features.workers)
+	if !slices.Contains(kinds, lookaround.RunArgs{}.Kind()) {
+		t.Fatalf("lookaround worker kind %q not registered: %v", lookaround.RunArgs{}.Kind(), kinds)
+	}
+	queueCfg, ok := features.queues[lookaround.Queue]
+	if !ok || queueCfg.MaxWorkers != lookaround.QueueMaxWorkers {
+		t.Fatalf("lookaround queue config = (%+v, %v), want MaxWorkers=%d", queueCfg, ok, lookaround.QueueMaxWorkers)
+	}
+	if len(features.resume) != 1 {
+		t.Fatalf("lookaround startup resume hooks = %d, want 1", len(features.resume))
 	}
 }

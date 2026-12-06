@@ -506,7 +506,7 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 				}
 
 				ex := theme.Extra(t)
-				hostCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(16, 16).Gap(12)
+				hostCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(16, 16).Gap(12)
 				components.ApplyCardElevation(hostCard, t)
 				hostCard.Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {

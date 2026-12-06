@@ -78,7 +78,7 @@ export function AmbientRecallPage({
   const handleDefaultQuickAction = useCallback(
     async (trigger: SentinelTriggerRecord, action: SentinelDecisionAction) => {
       if (!runtime || !tenantId) {
-        throw new Error("Workspace connection is unavailable.");
+        throw new Error(t(m.triggerActionUnavailable));
       }
 
       if (action === "quick_note_prompt") {
@@ -112,7 +112,7 @@ export function AmbientRecallPage({
         }),
       );
       if (!anotherMe.room_id) {
-        throw new Error("Another Me room is unavailable in this workspace.");
+        throw new Error(t(m.triggerAnotherMeUnavailable));
       }
       const content = createTeamHubMessageContent({
         files: [],
@@ -129,7 +129,7 @@ export function AmbientRecallPage({
         }),
       );
     },
-    [queryClient, runtime, tenantId],
+    [queryClient, runtime, t, tenantId],
   );
 
   const resolvedQuickAction =
@@ -166,16 +166,19 @@ export function AmbientRecallPage({
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-col space-y-5 pb-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <header className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+        <div className="min-w-0 flex-1">
           <h1 className="text-2xl text-foreground">{t(m.pageTitle)}</h1>
-          <p className="text-sm text-muted-foreground">{t(m.pageSubtitle)}</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(m.pageSubtitle)}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {available ? (
             <>
               <SegmentedTabs
+                className="flex-wrap"
                 items={tabs}
                 label={t(m.tabsLabel)}
                 onChange={setActiveTab}
@@ -212,34 +215,38 @@ export function AmbientRecallPage({
             {t(m.desktopOnlyBody)}
           </p>
         </section>
-      ) : activeTab === "sentinel" ? (
-        sentinelQuery.isError ? (
-          <LoadErrorCard
-            body={t(m.loadErrorBody)}
-            onRetry={handleRefresh}
-            retryLabel={t(m.retry)}
-            title={t(m.loadErrorTitle)}
-          />
-        ) : sentinelQuery.data ? (
-          <AmbientSentinelPanel
-            api={api}
-            onQuickAction={resolvedQuickAction}
-            snapshot={sentinelQuery.data}
-          />
-        ) : (
-          <LoadingSkeleton label={t(m.loading)} />
-        )
-      ) : recallQuery.isError ? (
-        <LoadErrorCard
-          body={t(m.loadErrorBody)}
-          onRetry={handleRefresh}
-          retryLabel={t(m.retry)}
-          title={t(m.loadErrorTitle)}
-        />
-      ) : recallQuery.data ? (
-        <ScreenRecallPanel api={api} snapshot={recallQuery.data} />
       ) : (
-        <LoadingSkeleton label={t(m.loading)} />
+        <div role="tabpanel">
+          {activeTab === "sentinel" ? (
+            sentinelQuery.isError ? (
+              <LoadErrorCard
+                body={t(m.loadErrorBody)}
+                onRetry={handleRefresh}
+                retryLabel={t(m.retry)}
+                title={t(m.loadErrorTitle)}
+              />
+            ) : sentinelQuery.data ? (
+              <AmbientSentinelPanel
+                api={api}
+                onQuickAction={resolvedQuickAction}
+                snapshot={sentinelQuery.data}
+              />
+            ) : (
+              <LoadingSkeleton label={t(m.loading)} />
+            )
+          ) : recallQuery.isError ? (
+            <LoadErrorCard
+              body={t(m.loadErrorBody)}
+              onRetry={handleRefresh}
+              retryLabel={t(m.retry)}
+              title={t(m.loadErrorTitle)}
+            />
+          ) : recallQuery.data ? (
+            <ScreenRecallPanel api={api} snapshot={recallQuery.data} />
+          ) : (
+            <LoadingSkeleton label={t(m.loading)} />
+          )}
+        </div>
       )}
     </div>
   );

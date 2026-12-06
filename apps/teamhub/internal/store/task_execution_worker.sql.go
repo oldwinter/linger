@@ -177,6 +177,7 @@ WITH candidate AS (
           WHERE effect.task_id=work_items.id
             AND effect.generation=work_items.task_execution_generation
             AND effect.operation='cleanup_runtime'
+            AND effect.status IN ('pending','dispatching')
             AND (
               effect.status='pending'
               OR (effect.status='dispatching' AND effect.lease_expires_at<=clock_timestamp())
@@ -496,7 +497,7 @@ func (q *Queries) GetTaskExecutionWorkerLease(ctx context.Context, arg GetTaskEx
 }
 
 const lockTaskExecutionWorkerLease = `-- name: LockTaskExecutionWorkerLease :one
-SELECT id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links
+SELECT id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint
 FROM work_items
 WHERE id=$1::text
   AND task_worker_id=$2::text
@@ -562,6 +563,7 @@ func (q *Queries) LockTaskExecutionWorkerLease(ctx context.Context, arg LockTask
 		&i.WakeSource,
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
+		&i.ExternalTaint,
 	)
 	return i, err
 }
@@ -590,20 +592,26 @@ SELECT ceil(GREATEST(0, EXTRACT(EPOCH FROM (min(ready.ready_at)-clock_timestamp(
 FROM (
   SELECT GREATEST(
            item.task_next_reconcile_at,
-           COALESCE(item.task_lease_expires_at,'-infinity'::timestamptz),
-           CASE WHEN item.task_execution_status='running' THEN '-infinity'::timestamptz ELSE cleanup.ready_at END
+           COALESCE(item.task_lease_expires_at,'-infinity'::timestamptz)
          ) AS ready_at
   FROM work_items item
-  LEFT JOIN LATERAL (
-    SELECT min(CASE WHEN effect.status='pending' THEN '-infinity'::timestamptz ELSE effect.lease_expires_at END) AS ready_at
-    FROM task_effects effect
-    WHERE effect.task_id=item.id
-      AND effect.generation=item.task_execution_generation
-      AND effect.operation='cleanup_runtime'
-      AND (effect.status='pending' OR (effect.status='dispatching' AND effect.lease_expires_at IS NOT NULL))
-  ) cleanup ON true
   WHERE item.task_execution_generation IS NOT NULL
-    AND (item.task_execution_status='running' OR cleanup.ready_at IS NOT NULL)
+    AND item.task_execution_status='running'
+  UNION ALL
+  SELECT GREATEST(
+           item.task_next_reconcile_at,
+           COALESCE(item.task_lease_expires_at,'-infinity'::timestamptz),
+           CASE WHEN effect.status='pending' THEN '-infinity'::timestamptz ELSE effect.lease_expires_at END
+         ) AS ready_at
+  FROM task_effects effect
+  JOIN work_items item
+    ON item.id=effect.task_id
+   AND item.task_execution_generation=effect.generation
+  WHERE effect.operation='cleanup_runtime'
+    AND effect.status IN ('pending','dispatching')
+    AND (effect.status='pending' OR effect.lease_expires_at IS NOT NULL)
+    AND item.task_execution_generation IS NOT NULL
+    AND item.task_execution_status<>'running'
 ) ready
 HAVING min(ready.ready_at) IS NOT NULL
 `
@@ -726,7 +734,7 @@ WHERE id=$2::text
   AND task_lease_generation=$8::bigint
   AND task_lease_token_hash=$9::bytea
   AND task_lease_expires_at>clock_timestamp()
-RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint
 `
 
 type ScheduleTaskExecutionReconcileParams struct {
@@ -801,6 +809,7 @@ func (q *Queries) ScheduleTaskExecutionReconcile(ctx context.Context, arg Schedu
 		&i.WakeSource,
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
+		&i.ExternalTaint,
 	)
 	return i, err
 }

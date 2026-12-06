@@ -36,9 +36,10 @@ type HelloPayload struct {
 // RelayEndpoint describes one Relay node advertised by the computer in a
 // pairing URI or WelcomePayload.
 type RelayEndpoint struct {
-	ID    string `json:"id"`
-	URL   string `json:"url"`
-	Label string `json:"label"`
+	ID       string   `json:"id"`
+	URL      string   `json:"url"`
+	Label    string   `json:"label"`
+	SPKIPins []string `json:"spki_pins,omitempty"`
 }
 
 // WelcomePayload is the computer's first encrypted transport message (nonce 0).
@@ -142,6 +143,11 @@ type DialConfig struct {
 	Hello HelloPayload
 	// Dialer overrides the default WebSocket dialer when Wire is nil.
 	Dialer *websocket.Dialer
+	// SPKIPins optionally pins one or more leaf certificate DER
+	// SubjectPublicKeyInfo SHA-256 digests (primary + backup for rotation).
+	// When non-empty, Dial refuses plaintext ws:// endpoints and verifies the
+	// leaf SPKI in constant time over TLS >= 1.2.
+	SPKIPins []string
 	// Wire injects a pre-opened transport for deterministic testing.
 	Wire Wire
 	// HandshakeTimeout bounds the 3-step handshake + welcome exchange.
@@ -216,7 +222,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	w := cfg.Wire
 	if w == nil {
 		hostID := HostIDOf(cfg.HostPublicKey)
-		w, err = DialWS(hsCtx, cfg.EndpointURL, hostID, cfg.Dialer)
+		w, err = DialWSWithPins(hsCtx, cfg.EndpointURL, hostID, cfg.Dialer, cfg.SPKIPins)
 		if err != nil {
 			return nil, err
 		}
@@ -314,7 +320,15 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 func (s *Session) Welcome() WelcomePayload {
 	out := s.welcome
 	out.LAN = append([]string(nil), s.welcome.LAN...)
-	out.Relays = append([]RelayEndpoint(nil), s.welcome.Relays...)
+	if len(s.welcome.Relays) > 0 {
+		out.Relays = make([]RelayEndpoint, len(s.welcome.Relays))
+		for i, r := range s.welcome.Relays {
+			out.Relays[i] = r
+			if len(r.SPKIPins) > 0 {
+				out.Relays[i].SPKIPins = append([]string(nil), r.SPKIPins...)
+			}
+		}
+	}
 	return out
 }
 

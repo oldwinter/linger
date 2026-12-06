@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -176,10 +177,45 @@ func (c OMLXConfig) Validate() error {
 	if c.MaxConcurrentRequests < 0 {
 		return errors.New("omlx max_concurrent_requests must be non-negative")
 	}
+	if bin := strings.TrimSpace(c.BinaryPath); bin != "" {
+		if strings.ContainsAny(bin, "\x00\r\n;|&$`<>") {
+			return errors.New("omlx binary_path contains forbidden control or shell characters")
+		}
+		if !filepath.IsAbs(bin) && strings.HasPrefix(bin, "-") {
+			return errors.New("omlx binary_path must not start with '-'")
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(bin), "/") {
+			if seg == ".." {
+				return errors.New("omlx binary_path must not contain path traversal segments")
+			}
+		}
+	}
 	for _, extra := range c.ExtraArgs {
 		trimmed := strings.TrimSpace(extra)
-		if trimmed == "--mcp-config" || strings.HasPrefix(trimmed, "--mcp-config=") {
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
+			return errors.New("omlx extra_args contains forbidden control or shell characters")
+		}
+		lower := strings.ToLower(trimmed)
+		if lower == "--mcp-config" || strings.HasPrefix(lower, "--mcp-config=") {
 			return errors.New("omlx server-side --mcp-config is forbidden; MCP tools are managed solely by Pi Harness")
+		}
+		for _, blocked := range []string{
+			"--host", "--bind", "--listen", "--port",
+			"--model-dir", "--memory-guard", "--memory-guard-gb",
+			"--max-concurrent-requests", "--hot-cache-max-size",
+			"--paged-ssd-cache-max-size",
+		} {
+			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
+				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
+			}
+		}
+		for _, blocked := range []string{"-H", "-p"} {
+			if trimmed == blocked || strings.HasPrefix(trimmed, blocked+"=") {
+				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
+			}
 		}
 	}
 	return nil
@@ -361,10 +397,7 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 	if timeout <= 0 {
 		timeout = defaultOMLXProbeTimeout
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = newDirectLoopbackHTTPClient(timeout)
-	}
+	httpClient := wrapDirectLoopbackHTTPClient(cfg.HTTPClient, timeout)
 	nowFunc := cfg.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -440,7 +473,7 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		b.mu.Unlock()
 		return ctx.Err()
 	}
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		b.mu.Unlock()
 		return fmt.Errorf("start headless omlx: %w", err)
 	}
@@ -452,6 +485,9 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 
 	go func() {
 		_ = cmd.Wait()
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, 2*time.Second)
+		process.Release(cmd)
 		b.mu.Lock()
 		if b.cmd == cmd {
 			b.running = false
@@ -487,18 +523,18 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	if !running || cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	_ = signalOMLXGracefulStop(cmd.Process)
+	_ = signalOMLXGracefulStop(cmd)
 	timer := time.NewTimer(b.cfg.EffectiveGracefulShutdownTimeout())
 	defer timer.Stop()
 	select {
 	case <-exited:
 		return nil
 	case <-timer.C:
-		_ = cmd.Process.Kill()
+		_ = killOMLXGroup(cmd)
 		<-exited
 		return nil
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
+		_ = killOMLXGroup(cmd)
 		<-exited
 		return ctx.Err()
 	}
@@ -536,15 +572,21 @@ func (b *OMLXBackend) AssessHealth(ctx context.Context) OMLXHealthAssessment {
 // SupportsNativeJSONSchema reports whether an oMLX- or MLX-backed model
 // supports OpenAI-compatible structured json_schema output.
 func (b *OMLXBackend) SupportsNativeJSONSchema(model wire.LocalModel) bool {
-	return model.Engine == EngineOMLX || model.Engine == EngineMLX
+	if model.Engine == EngineOMLX || model.Engine == EngineMLX {
+		return true
+	}
+	return model.Engine == "" && b.HandlesModel(model)
 }
 
 // HandlesModel reports whether model is served by this oMLX backend instance.
+// An empty Engine is accepted when endpoint or served-model tracking matches so
+// forward-compatibility engine downgrades never hide active oMLX models from
+// MemoryArbiter or idle unloading.
 func (b *OMLXBackend) HandlesModel(model wire.LocalModel) bool {
 	if b == nil {
 		return false
 	}
-	if model.Engine != EngineOMLX && model.Engine != EngineMLX {
+	if model.Engine != "" && model.Engine != EngineOMLX && model.Engine != EngineMLX {
 		return false
 	}
 	if model.Endpoint != nil && normalizeEndpointURL(model.Endpoint.BaseURL) == normalizeEndpointURL(b.baseURL+"/v1") {
@@ -788,7 +830,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	guard := b.cfg.EffectiveMemoryGuard()
-	concurrency := uint64(guard.MaxConcurrentRequests)
+	baseConcurrency := uint64(guard.MaxConcurrentRequests)
+	memBudget := ComputeUnifiedMemoryBudget(b.cfg.TotalMemoryBytes, 0)
+	safeRedline := computeUnifiedMemorySafeRedlineBytes(b.cfg.TotalMemoryBytes, 0)
 	v1URL := b.baseURL + "/v1"
 
 	models := make([]wire.LocalModel, 0, len(entries))
@@ -861,6 +905,34 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 
 		memBytes := entry.MemoryBytes
 		usedPoolBytes += memBytes
+		rowConcurrency := memBudget.MaxSafeConcurrency(memBytes, baseConcurrency)
+		if rowConcurrency == 0 {
+			rowConcurrency = 1
+		}
+		var fitsNow *bool
+		var pressureWarning *wire.LocalModelPressureWarning
+		if b.cfg.TotalMemoryBytes > 0 && b.cfg.TotalMemoryBytes <= UnifiedMemory24GiBThresholdBytes && safeRedline > 0 && memBytes > 0 {
+			redlineCopy := min(safeRedline, maxWireInteger)
+			if memBytes > safeRedline {
+				fits := false
+				fitsNow = &fits
+				pressureWarning = &wire.LocalModelPressureWarning{
+					Level:       "high",
+					Pool:        poolID,
+					BudgetBytes: &redlineCopy,
+				}
+			} else {
+				fits := true
+				fitsNow = &fits
+				if memBytes+UnifiedMemoryConcurrencyReserveBytes > safeRedline {
+					pressureWarning = &wire.LocalModelPressureWarning{
+						Level:       "soft",
+						Pool:        poolID,
+						BudgetBytes: &redlineCopy,
+					}
+				}
+			}
+		}
 		quant := clip(strings.TrimSpace(entry.Quantization), 64)
 		if quant == "" {
 			quant = "MLX"
@@ -880,6 +952,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			Pool:                  poolID,
 			OffloadMode:           offload,
 			State:                 "loaded",
+			FitsNow:               fitsNow,
+			MemoryPressureWarning: pressureWarning,
 			Availability:          wire.LocalModelAvailability{Downloadable: true},
 			Endpoint:              &wire.LocalModelEndpoint{BaseURL: v1URL},
 			PiModel:               piModel,
@@ -889,7 +963,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			Engine:                EngineOMLX,
 			EngineDisplayName:     "oMLX",
 			EngineLabel:           omlxEngineLabel(),
-			Concurrency:           &concurrency,
+			Concurrency:           &rowConcurrency,
 			TokensPerSecond:       genTPS,
 			PromptTokensPerSecond: promptTPS,
 		}
@@ -955,6 +1029,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	host := omlxHostInfo(b.cfg.ModelDir)
+	if b.cfg.TotalMemoryBytes > 0 {
+		host.RamTotalBytes = min(b.cfg.TotalMemoryBytes, maxWireInteger)
+	}
 	snapshot := wire.LocalModelsSnapshot{
 		Available:   true,
 		ObservedAt:  now.UTC().Format(time.RFC3339Nano),
@@ -987,9 +1064,12 @@ func (b *OMLXBackend) listModels(ctx context.Context) ([]omlxModelListEntry, err
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("omlx models endpoint returned HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes+1))
 	if err != nil {
 		return nil, errors.New("read omlx models response")
+	}
+	if len(body) > maxOMLXModelsBodyBytes {
+		return nil, errors.New("omlx models response exceeded size cap")
 	}
 	var doc struct {
 		Data []omlxModelListEntry `json:"data"`
@@ -1071,20 +1151,38 @@ func omlxHostInfo(modelDir string) wire.LocalModelHost {
 	return host
 }
 
-func signalOMLXGracefulStop(proc *os.Process) error {
-	if proc == nil {
+func signalOMLXGracefulStop(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
 	if runtime.GOOS == "windows" {
-		return proc.Kill()
+		if err := process.Signal(cmd, syscall.SIGTERM); err == nil {
+			return nil
+		}
+		return cmd.Process.Kill()
 	}
-	return proc.Signal(os.Interrupt)
+	if err := process.Signal(cmd, syscall.SIGINT); err == nil {
+		return nil
+	}
+	return cmd.Process.Signal(os.Interrupt)
+}
+
+func killOMLXGroup(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	if err := process.Signal(cmd, syscall.SIGKILL); err != nil {
+		return cmd.Process.Kill()
+	}
+	return nil
 }
 
 // mergeBackendSnapshots combines pluggable backend snapshots with the legacy
 // Tool snapshot. When the legacy Tool is unavailable or not installed, any
 // healthy pluggable backend still produces an Available=true snapshot so
-// LingerX operates cleanly without the closed-source kit.
+// LingerX operates cleanly without the closed-source kit. Duplicate pool IDs
+// (such as "unified") merge their holders and used bytes instead of dropping
+// backend accounting, and model/pool counts stay within wire contract caps.
 func mergeBackendSnapshots(
 	base wire.LocalModelsSnapshot,
 	baseSpecs []DirectPiModelSpec,
@@ -1094,15 +1192,15 @@ func mergeBackendSnapshots(
 	if len(backendSnapshots) == 0 {
 		return base, baseSpecs
 	}
-	merged := base
+	merged := cloneSnapshot(base)
 	specs := slices.Clone(baseSpecs)
 	seenModels := make(map[string]struct{}, len(merged.Models))
 	for _, m := range merged.Models {
 		seenModels[m.ID] = struct{}{}
 	}
-	seenPools := make(map[string]struct{}, len(merged.Pools))
-	for _, p := range merged.Pools {
-		seenPools[p.ID] = struct{}{}
+	poolIndexByID := make(map[string]int, len(merged.Pools))
+	for i, p := range merged.Pools {
+		poolIndexByID[p.ID] = i
 	}
 	seenSpecs := make(map[string]struct{}, len(specs))
 	for _, s := range specs {
@@ -1120,9 +1218,9 @@ func mergeBackendSnapshots(
 			for _, m := range merged.Models {
 				seenModels[m.ID] = struct{}{}
 			}
-			seenPools = make(map[string]struct{}, len(merged.Pools))
-			for _, p := range merged.Pools {
-				seenPools[p.ID] = struct{}{}
+			poolIndexByID = make(map[string]int, len(merged.Pools))
+			for i, p := range merged.Pools {
+				poolIndexByID[p.ID] = i
 			}
 			if idx < len(backendSpecs) {
 				for _, s := range backendSpecs[idx] {
@@ -1136,15 +1234,29 @@ func mergeBackendSnapshots(
 			continue
 		}
 		for _, pool := range bs.Pools {
-			if _, dup := seenPools[pool.ID]; !dup {
-				seenPools[pool.ID] = struct{}{}
-				merged.Pools = append(merged.Pools, pool)
+			if existingIdx, dup := poolIndexByID[pool.ID]; dup {
+				mergePoolEntry(&merged.Pools[existingIdx], pool)
+				continue
 			}
+			if len(merged.Pools) >= maxLocalModelsPools {
+				continue
+			}
+			poolIndexByID[pool.ID] = len(merged.Pools)
+			merged.Pools = append(merged.Pools, clonePool(pool))
 		}
 		for _, m := range bs.Models {
-			if _, dup := seenModels[m.ID]; !dup {
+			if _, dup := seenModels[m.ID]; dup {
+				continue
+			}
+			if len(merged.Models) < maxLocalModelsSnapshotModels {
 				seenModels[m.ID] = struct{}{}
 				merged.Models = append(merged.Models, m)
+				continue
+			}
+			if evictIdx := findEvictableAbsentModelIndex(merged.Models); evictIdx >= 0 {
+				delete(seenModels, merged.Models[evictIdx].ID)
+				merged.Models[evictIdx] = m
+				seenModels[m.ID] = struct{}{}
 			}
 		}
 		if idx < len(backendSpecs) {
@@ -1158,4 +1270,70 @@ func mergeBackendSnapshots(
 		}
 	}
 	return merged, specs
+}
+
+func clonePool(pool wire.LocalModelPool) wire.LocalModelPool {
+	copied := pool
+	if pool.GpuIndex != nil {
+		v := *pool.GpuIndex
+		copied.GpuIndex = &v
+	}
+	if pool.Holders != nil {
+		copied.Holders = slices.Clone(pool.Holders)
+	}
+	if pool.ExternalHolders != nil {
+		copied.ExternalHolders = slices.Clone(pool.ExternalHolders)
+	}
+	return copied
+}
+
+func mergePoolEntry(dst *wire.LocalModelPool, incoming wire.LocalModelPool) {
+	if dst == nil {
+		return
+	}
+	if incoming.TotalBytes > dst.TotalBytes {
+		dst.TotalBytes = min(incoming.TotalBytes, maxWireInteger)
+	}
+	seenHolders := make(map[string]struct{}, len(dst.Holders))
+	for _, holder := range dst.Holders {
+		seenHolders[holder.Kind+"\x00"+holder.ID] = struct{}{}
+	}
+	var addedBytes uint64
+	for _, holder := range incoming.Holders {
+		key := holder.Kind + "\x00" + holder.ID
+		if _, dup := seenHolders[key]; dup {
+			continue
+		}
+		seenHolders[key] = struct{}{}
+		dst.Holders = append(dst.Holders, holder)
+		if holder.Bytes > 0 {
+			addedBytes = saturatingAddWireBytes(addedBytes, holder.Bytes)
+		}
+	}
+	if addedBytes > 0 {
+		dst.UsedBytes = saturatingAddWireBytes(dst.UsedBytes, addedBytes)
+	} else if len(incoming.Holders) == 0 && incoming.UsedBytes > dst.UsedBytes {
+		dst.UsedBytes = min(incoming.UsedBytes, maxWireInteger)
+	}
+}
+
+func saturatingAddWireBytes(a, b uint64) uint64 {
+	if a >= maxWireInteger || b >= maxWireInteger-a {
+		return maxWireInteger
+	}
+	return a + b
+}
+
+func findEvictableAbsentModelIndex(models []wire.LocalModel) int {
+	for i := len(models) - 1; i >= 0; i-- {
+		if models[i].State == "absent" && !models[i].Recommended {
+			return i
+		}
+	}
+	for i := len(models) - 1; i >= 0; i-- {
+		if models[i].State == "absent" {
+			return i
+		}
+	}
+	return -1
 }

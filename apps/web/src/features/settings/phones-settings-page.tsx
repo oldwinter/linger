@@ -193,10 +193,14 @@ function RelayPhonesSettingsPage() {
       {pairedName ? (
         <div className="pointer-events-none fixed inset-x-0 bottom-6 z-50 flex justify-center px-4">
           <p
-            className="town-toast-enter flex items-center gap-2 rounded-xl bg-popover px-4 py-2.5 text-sm text-foreground shadow-lg"
+            className="town-toast-enter flex items-center gap-2 rounded-xl bg-popover px-4 py-2.5 text-sm text-foreground shadow-lg [overflow-wrap:anywhere]"
             role="status"
           >
-            <Icon className="text-app-success" icon={Tick02Icon} size={16} />
+            <Icon
+              className="shrink-0 text-app-success"
+              icon={Tick02Icon}
+              size={16}
+            />
             {t(m.paired, { name: pairedName })}
           </p>
         </div>
@@ -215,51 +219,59 @@ function PhoneRow({
   const translation = useTranslation();
   const { t } = translation;
   return (
-    <li className="flex items-center gap-3 px-6 py-4">
-      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-        <Icon icon={SmartPhone01Icon} size={16} />
-      </span>
-      <div className="min-w-0 flex-1">
-        <p className="flex items-center gap-2 text-sm text-foreground">
-          <span className="truncate">{phone.name}</span>
-          <span className="shrink-0 text-xs text-muted-foreground">
-            {t(phone.platform === "ios" ? m.iphone : m.android)}
-          </span>
-        </p>
-        {phone.status === "pending" ? (
-          <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
-            <StatusDot tone="neutral" />
-            {t(m.waitingApproval)}
-            <span aria-hidden>·</span>
-            <span className="font-mono tabular-nums">
-              {phone.confirmation_code}
+    <li className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:px-6 sm:py-4">
+      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+          <Icon icon={SmartPhone01Icon} size={16} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm text-foreground">
+            <span className="min-w-0 truncate">{phone.name}</span>
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {t(phone.platform === "ios" ? m.iphone : m.android)}
             </span>
           </p>
-        ) : (
-          <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
-            <StatusDot tone={phone.connected ? "success" : "neutral"} />
-            {phone.connected
-              ? t(m.connectedNow)
-              : t(m.lastSeen, {
-                  time: relativeTime(phone.last_seen_at, translation),
-                })}
-            <span aria-hidden>·</span>
-            <span className="text-xs">
-              {t(phone.push_enabled ? m.pushOn : m.pushOff)}
-            </span>
-          </p>
-        )}
+          {phone.status === "pending" ? (
+            <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground">
+              <StatusDot tone="neutral" />
+              <span className="shrink-0">{t(m.waitingApproval)}</span>
+              <span aria-hidden>·</span>
+              <span className="font-mono tabular-nums">
+                {phone.confirmation_code}
+              </span>
+            </p>
+          ) : (
+            <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground">
+              <StatusDot tone={phone.connected ? "success" : "neutral"} />
+              <span>
+                {phone.connected
+                  ? t(m.connectedNow)
+                  : t(m.lastSeen, {
+                      time: relativeTime(phone.last_seen_at, translation),
+                    })}
+              </span>
+              <span aria-hidden>·</span>
+              <span className="shrink-0 text-xs">
+                {t(phone.push_enabled ? m.pushOn : m.pushOff)}
+              </span>
+            </p>
+          )}
+        </div>
       </div>
-      {phone.status === "pending" ? <ApprovePhoneButton phone={phone} /> : null}
-      <Button
-        aria-label={t(m.removePhone, { name: phone.name })}
-        data-voice-risk="never"
-        onClick={onRemove}
-        size="compact"
-        tone="danger"
-      >
-        {t(commonMessages.remove)}
-      </Button>
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+        {phone.status === "pending" ? (
+          <ApprovePhoneButton phone={phone} />
+        ) : null}
+        <Button
+          aria-label={t(m.removePhone, { name: phone.name })}
+          data-voice-risk="never"
+          onClick={onRemove}
+          size="compact"
+          tone="danger"
+        >
+          {t(commonMessages.remove)}
+        </Button>
+      </div>
     </li>
   );
 }

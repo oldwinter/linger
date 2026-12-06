@@ -3,10 +3,13 @@ package agentconnectedapps
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 )
@@ -109,5 +112,133 @@ func TestExternalNonOwnerForcesSponsorConfirmationAndWatermark(t *testing.T) {
 	}
 	if res.Confirmation.Card.Message == nil || !strings.Contains(res.Confirmation.Card.Message.Body, "asked by Alice via CodeBot") {
 		t.Fatalf("expected watermarked body visible on Sponsor confirmation card, got %+v", res.Confirmation.Card.Message)
+	}
+}
+
+type trackingAttributionResolver struct {
+	stubAttributionResolver
+	called bool
+}
+
+func (r *trackingAttributionResolver) ResolveExternalAttribution(context.Context, string, string, string, string) (ExternalAttribution, error) {
+	r.called = true
+	// Simulate a muted external thread where live DB lookup no longer sees taint.
+	return ExternalAttribution{ExternalNonOwner: false}, nil
+}
+
+func TestImmutableRunTokenExternalTaintPersistsAfterThreadMute(t *testing.T) {
+	resolver := &trackingAttributionResolver{}
+	svc := &Service{
+		externalAttribution: resolver,
+	}
+	auth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_acme",
+			AgentActorID:   "actor_bot",
+			AgentID:        "agent_bot",
+			AgentType:      "general",
+			SponsorActorID: "actor_owner",
+		},
+		RoomID: "room_ext_1",
+		ExternalAttribution: agentauth.ExternalAttribution{
+			ExternalNonOwner: true,
+			AskerDisplayName: "External Charlie",
+			AgentDisplayName: "CodeBot",
+		},
+	}
+
+	attr, err := svc.resolveExecutionAttribution(t.Context(), auth)
+	if err != nil {
+		t.Fatalf("resolveExecutionAttribution() error = %v", err)
+	}
+	if !attr.ExternalNonOwner || attr.AskerDisplayName != "External Charlie" || attr.AgentDisplayName != "CodeBot" {
+		t.Fatalf("resolved attribution = %+v, want immutable Run Token taint", attr)
+	}
+	if resolver.called {
+		t.Fatal("immutable Run Token taint must not be downgraded by mutable DB lookup")
+	}
+
+	// Direct mail draft saves must remain blocked under immutable Run Token taint
+	// even on an always_allow connection.
+	conn := externalsource.AgentToolConnection{
+		ID:          "conn_gmail_1",
+		AppKey:      "gmail",
+		ToolkitSlug: "gmail",
+		WritePolicy: externalsource.WritePolicyAlwaysAllow,
+	}
+	if err := canDirectlySaveMailDraft(conn, attr); !errors.Is(err, agentauth.ErrForbidden) {
+		t.Fatalf("canDirectlySaveMailDraft under immutable external taint = %v, want ErrForbidden", err)
+	}
+}
+
+func TestExternalNonOwnerAndAlwaysAskHoldMailDraftToolsAndInjectWatermark(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		appKey   string
+		toolkit  string
+		toolSlug string
+	}{
+		{"gmail draft", "gmail", "gmail", "GMAIL_CREATE_EMAIL_DRAFT"},
+		{"outlook draft", "outlook", "outlook", "OUTLOOK_CREATE_DRAFT"},
+		{"feishu draft", "feishu_mail", "feishu_mail", "FEISHU_MAIL_CREATE_DRAFT"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/always_ask", func(t *testing.T) {
+			tool := composio.Tool{Slug: tc.toolSlug, Version: "20260401_01"}
+			tool.Toolkit.Slug = tc.toolkit
+			provider := &stubWriteProvider{tool: tool}
+			svc := &Service{provider: provider, externalAttribution: stubAttributionResolver{}}
+			conn := externalsource.AgentToolConnection{
+				ID: "conn_" + tc.appKey, AppKey: tc.appKey, ToolkitSlug: tc.toolkit,
+				UpstreamConnectionID: "up_1", UserID: "usr_owner",
+				WritePolicy: externalsource.WritePolicyAlwaysAsk,
+			}
+			res, err := svc.executeWithAttribution(t.Context(), ExecuteInput{
+				ConnectionID: conn.ID, ToolSlug: tc.toolSlug, ToolVersion: "20260401_01",
+				Arguments: map[string]any{"to": "bob@example.test", "subject": "Hi", "body": "Draft body"},
+			}, &ExternalAttribution{}, func(context.Context) (externalsource.AgentToolConnection, error) {
+				return conn, nil
+			})
+			if err != nil {
+				t.Fatalf("execute error: %v", err)
+			}
+			if provider.executed || res.Confirmation == nil {
+				t.Fatalf("%s must hold under WritePolicyAlwaysAsk", tc.toolSlug)
+			}
+		})
+
+		t.Run(tc.name+"/external_non_owner", func(t *testing.T) {
+			tool := composio.Tool{Slug: tc.toolSlug, Version: "20260401_01"}
+			tool.Toolkit.Slug = tc.toolkit
+			provider := &stubWriteProvider{tool: tool}
+			svc := &Service{provider: provider, externalAttribution: stubAttributionResolver{}}
+			conn := externalsource.AgentToolConnection{
+				ID: "conn_" + tc.appKey, AppKey: tc.appKey, ToolkitSlug: tc.toolkit,
+				UpstreamConnectionID: "up_1", UserID: "usr_owner",
+				WritePolicy: externalsource.WritePolicyAlwaysAllow,
+			}
+			attr := ExternalAttribution{ExternalNonOwner: true, AskerDisplayName: "Mallory", AgentDisplayName: "MailBot"}
+			res, err := svc.executeWithAttribution(t.Context(), ExecuteInput{
+				ConnectionID: conn.ID, ToolSlug: tc.toolSlug, ToolVersion: "20260401_01",
+				Arguments: map[string]any{"to": "bob@example.test", "subject": "Hi", "body": "Draft body"},
+			}, &attr, func(context.Context) (externalsource.AgentToolConnection, error) {
+				return conn, nil
+			})
+			if err != nil {
+				t.Fatalf("execute error: %v", err)
+			}
+			if provider.executed || res.Confirmation == nil || res.Confirmation.Card.CanRemember {
+				t.Fatalf("%s must hold strictly with CanRemember=false for external non-owner", tc.toolSlug)
+			}
+			var stored confirmationAction
+			if err := json.Unmarshal(res.Confirmation.Action, &stored); err != nil {
+				t.Fatal(err)
+			}
+			body, _ := stored.Arguments["body"].(string)
+			if !strings.HasSuffix(body, "\n\nasked by Mallory via MailBot") {
+				t.Fatalf("%s missing attribution watermark in stored draft: %q", tc.toolSlug, body)
+			}
+		})
 	}
 }

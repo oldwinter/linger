@@ -164,7 +164,7 @@ func (s *CommentService) reply(
 	resolve replyAuthorityResolver,
 ) (CommentResult, error) {
 	body, referenceActorIDs, err := validateContent(input.Segments)
-	if err != nil || input.PrincipalID == "" || input.ThreadID == "" {
+	if err != nil || input.PrincipalID == "" || input.ThreadID == "" || !validCurrentContextInput(input.CurrentContext) {
 		return CommentResult{}, ErrCommentInvalidInput
 	}
 	hash := replyRequestHash(input)
@@ -204,6 +204,10 @@ func (s *CommentService) reply(
 	if err != nil {
 		return CommentResult{}, err
 	}
+	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
+	if err != nil {
+		return CommentResult{}, err
+	}
 	commentCount, err := queries.CountRoomDocumentCommentsForThread(ctx, input.ThreadID)
 	if err != nil {
 		return CommentResult{}, err
@@ -230,7 +234,7 @@ func (s *CommentService) reply(
 	}
 	err = recordCommentChange(ctx, tx, queries, commentChange{
 		Kind: "comment_replied", TenantID: authority.TenantID,
-		RoomID:     mentionRoomID(input.CurrentContext, referenceActorIDs),
+		RoomID:     roomID,
 		DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
 		CommentID: result.Comment.ID, VersionNumber: result.Comment.VersionNumber,
 		AnchorID: authority.CurrentAnchorID, DurableHead: input.DurableHead,

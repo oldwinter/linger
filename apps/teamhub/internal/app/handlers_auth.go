@@ -127,10 +127,12 @@ func (a *App) setSessionCookie(c *gin.Context, token []byte, expiresAt time.Time
 func (a *App) logout(c *gin.Context) {
 	if value, err := c.Cookie(a.cfg.CookieName); err == nil {
 		if token, decodeErr := hex.DecodeString(value); decodeErr == nil && len(token) == 32 {
-			if err := a.sessions.Revoke(c.Request.Context(), tokenDigest(token)); err != nil {
+			digest := tokenDigest(token)
+			if err := a.sessions.Revoke(c.Request.Context(), digest); err != nil {
 				a.internalError(c, "revoke session", err)
 				return
 			}
+			a.notifySessionTokenRevoked(digest)
 		}
 	}
 	http.SetCookie(c.Writer, &http.Cookie{

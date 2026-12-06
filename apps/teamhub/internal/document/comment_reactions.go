@@ -27,7 +27,7 @@ func (s *CommentService) DeleteReaction(ctx context.Context, input ReactionInput
 
 func (s *CommentService) mutateReaction(ctx context.Context, input ReactionInput, put bool) error {
 	if input.AccountID == "" || input.CommentID == "" || input.Emoji == "" ||
-		utf8.RuneCountInString(input.Emoji) > 64 || strings.ContainsRune(input.Emoji, '\x00') {
+		!utf8.ValidString(input.Emoji) || utf8.RuneCountInString(input.Emoji) > 64 || strings.ContainsRune(input.Emoji, '\x00') {
 		return ErrCommentInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})

@@ -1278,6 +1278,8 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       IPC.settingsSet,
       IPC.diagnosticsSave,
       IPC.updateInstall,
+      IPC.updateInstallNow,
+      IPC.updateCancelWait,
       IPC.localAccountSignIn,
       IPC.driverUpdateStartInstall,
       IPC.languageSet,
@@ -1389,5 +1391,179 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     ).toThrow("Not allowed");
 
     await f.host.stop("quit");
+  });
+
+  it("blocks main-URL/frame origin mismatches, suppresses push events off-origin, enforces strict schemas, and redacts sensitive IPC errors", async () => {
+    const ambientSentinel = {
+      getSnapshot: vi.fn(() => ({})),
+      updateConfig: vi.fn(async (patch: unknown) => patch),
+      addRule: vi.fn((rule: unknown) => rule),
+      toggleRule: vi.fn(),
+      removeRule: vi.fn(() => true),
+      pause: vi.fn(async () => undefined),
+      resume: vi.fn(async () => undefined),
+      updateTriggerStatus: vi.fn(),
+    };
+    const screenRecall = {
+      getSnapshot: vi.fn(() => ({})),
+      updateConfig: vi.fn((patch: unknown) => patch),
+      search: vi.fn(() => ({
+        items: [],
+        total: 0,
+        availableApps: [],
+        availableTags: [],
+        availableColors: [],
+      })),
+      addBlockedApp: vi.fn(),
+      removeBlockedApp: vi.fn(),
+      addBlockedTitlePattern: vi.fn(),
+      removeBlockedTitlePattern: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      deleteLastHour: vi.fn(() => ({ deletedRecords: 0, deletedFiles: 0 })),
+      deleteRecord: vi.fn(() => true),
+    };
+    const mobileCompanion = {
+      state: vi.fn(() => ({ running: false })),
+      runCommand: vi.fn(async () => ({ running: false })),
+      show: vi.fn(),
+    };
+
+    const bus = new EventBus();
+    const send = vi.fn();
+    let currentUrl = `${SERVER}/rooms/main`;
+    const mainFrame = { origin: SERVER };
+    const webContents = {
+      send,
+      mainFrame,
+      getURL: () => currentUrl,
+      isDestroyed: () => false,
+    };
+    const diagnostics = {
+      ...stubModule("Diagnostics"),
+      save: vi.fn(async () => "/tmp/diag.zip"),
+    };
+    const local = {
+      ...stubModule("LocalServer"),
+      ownsWindow: vi.fn(async () => true),
+      servesWindow: vi.fn(async () => true),
+      signInWithAccount: vi.fn(async () => {
+        throw new Error(
+          "Auth failed with Authorization: Bearer top_secret_tok",
+        );
+      }),
+      syncAccountEmail: vi.fn(async () => {}),
+      syncAccountPassword: vi.fn(async () => {}),
+    };
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        stubModule("Enrollment"),
+        Object.assign(stubModule("PowerGuard"), {
+          alwaysOn: () => false,
+          active: () => false,
+          setAlwaysOn: vi.fn(),
+        }),
+        Object.assign(stubModule("ComputerDaemon"), {
+          connection: () => "online",
+          state: () => "ready",
+          running: () => 0,
+        }),
+        diagnostics,
+        Object.assign(stubModule("WindowManager"), {
+          webContents: () => webContents,
+          show: vi.fn(),
+        }),
+        stubModule("WorkspaceGrants"),
+        stubModule("Tray"),
+        Object.assign(stubModule("Updater"), {
+          state: () => ({ kind: "idle" }),
+          install: vi.fn(),
+          check: vi.fn(),
+        }),
+        local,
+        new DesktopIpcModule({
+          defaultDisplayName: "Desk",
+          ambientSentinel: ambientSentinel as never,
+          screenRecall: screenRecall as never,
+          mobileCompanion: mobileCompanion as never,
+        }),
+      ],
+      { serverUrl: SERVER },
+      bus,
+    );
+    await host.start();
+    const invoke = (channel: string, ...args: unknown[]) =>
+      handlers.get(channel)!(
+        { sender: webContents, senderFrame: mainFrame },
+        ...args,
+      );
+
+    // 1. Strict schema validation rejects unknown keys, wrong types, oversized search,
+    //    control characters, and prototype-polluting keys.
+    expect(() =>
+      invoke(IPC.ambientSentinelUpdateConfig, { unknownFlag: true }),
+    ).toThrow();
+    expect(() =>
+      invoke(IPC.ambientSentinelUpdateConfig, { sources: null }),
+    ).toThrow();
+    expect(() =>
+      invoke(IPC.screenRecallSearch, { query: "x".repeat(600) }),
+    ).toThrow();
+    expect(() =>
+      invoke(IPC.screenRecallSearch, { limit: Number.NaN }),
+    ).toThrow();
+    expect(() =>
+      invoke(IPC.screenRecallUpdateConfig, {
+        exclusions: {
+          blockedApps: Array.from({ length: 205 }, (_, i) => `a${i}`),
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      invoke(
+        IPC.mobileCompanionRun,
+        JSON.parse('{"op":"pairing.open","__proto__":{"polluted":true}}'),
+      ),
+    ).toThrow();
+    expect(() =>
+      invoke(IPC.settingsSet, { displayName: "bad\nname" }),
+    ).toThrow();
+    expect(ambientSentinel.updateConfig).not.toHaveBeenCalled();
+    expect(screenRecall.search).not.toHaveBeenCalled();
+    expect(mobileCompanion.runCommand).not.toHaveBeenCalled();
+
+    // Valid structured payloads still pass cleanly.
+    await invoke(IPC.screenRecallSearch, { query: "invoice", limit: 25 });
+    expect(screenRecall.search).toHaveBeenCalledWith({
+      query: "invoice",
+      limit: 25,
+    });
+
+    // 2. Errors returned to renderer redact secrets.
+    diagnostics.save.mockRejectedValueOnce(
+      new Error("Failed writing token=secret_diag_leak_999"),
+    );
+    await expect(invoke(IPC.diagnosticsSave)).rejects.toThrow(
+      /token=\[REDACTED\]/,
+    );
+    const signInRes = (await invoke(IPC.localAccountSignIn)) as {
+      ok: boolean;
+      message?: string;
+    };
+    expect(signInRes.ok).toBe(false);
+    expect(signInRes.message).not.toContain("top_secret_tok");
+
+    // 3. When webContents.getURL() navigates off-origin, both invoke() and push events are blocked.
+    currentUrl = "https://evil.example.com/phish";
+    expect(() => invoke(IPC.settingsGet)).toThrow("Not allowed");
+    send.mockClear();
+    bus.emit("computer.renamed");
+    bus.emit("mobile-companion.changed");
+    bus.emit("pocket-note.updated", { tenantId: "t1", date: "2026-12-06" });
+    expect(send).not.toHaveBeenCalled();
+
+    await host.stop("quit");
   });
 });

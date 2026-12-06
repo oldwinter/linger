@@ -818,7 +818,7 @@ func ClassifyEventActor(event Event) EventActorKind {
 		if isGitHubCIEventKind(event.Kind) || (event.GitHub != nil && isGitHubCIEventKind(event.GitHub.EventType)) {
 			return EventActorCI
 		}
-		if event.Actor != nil && isGitHubBotHandle(event.Actor.Handle) {
+		if event.Actor != nil && (isGitHubBotHandle(event.Actor.Handle) || isGitHubBotHandle(event.Actor.DisplayName)) {
 			return EventActorBot
 		}
 	case SubscriptionSourceLinear:

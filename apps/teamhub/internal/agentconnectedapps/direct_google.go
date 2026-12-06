@@ -659,7 +659,7 @@ func virtualDirectGoogleConnection(desc directGoogleAppDescriptor, agentActorID,
 		IdentityLabel:        identity,
 		ToolkitSlug:          desc.toolkitSlug,
 		UpstreamConnectionID: desc.virtualConnID,
-		WritePolicy:          externalsource.WritePolicyAuto,
+		WritePolicy:          externalsource.WritePolicyAlwaysAsk,
 		Revision:             1,
 	}
 }
@@ -771,12 +771,16 @@ func (t *directGoogleToolkit) ExecuteTool(ctx context.Context, upstreamID, slug,
 	if bridge == nil {
 		return composio.ToolExecution{}, directgoogle.ErrBridgeUnavailable
 	}
+	writePolicy := routeWritePolicy(ctx)
+	if writePolicy == "" {
+		writePolicy = externalsource.WritePolicyAlwaysAsk
+	}
 	res, err := bridge.ExecuteTool(ctx, directgoogle.ExecuteToolRequest{
 		TenantID:     t.tenantID,
 		AccountID:    t.accountID,
 		ConnectionID: upstreamID,
 		ToolSlug:     slug,
-		WritePolicy:  externalsource.WritePolicyAuto,
+		WritePolicy:  writePolicy,
 		Arguments:    arguments,
 	})
 	if err != nil {

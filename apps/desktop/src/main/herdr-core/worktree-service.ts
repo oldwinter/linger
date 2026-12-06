@@ -1,9 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -22,8 +27,12 @@ import {
   hasSensitiveDirectorySegment,
   inspectWorkspaceGit,
   isDisallowedAutoWorkspaceRoot,
+  isSensitiveFilePath,
   listWorkspaceTree,
-  readWorkspaceFile,
+  MAX_FILE_READ_BYTES,
+  MIN_FILE_READ_BYTES,
+  normalizeWorkspaceRelPath,
+  resolveConfinedTarget,
   type ResolvedWorkspaceRoot,
 } from "../companion/workspace-inspector.js";
 import {
@@ -69,6 +78,66 @@ const GIT_MAX_BUFFER = 1024 * 1024;
 const PR_TIMEOUT_MS = 3_000;
 const LAUNCH_TIMEOUT_MS = 8_000;
 const LEDGER_FILE_NAME = "worktrees.json";
+const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
+const MAX_METADATA_ENTRIES = 32;
+const MAX_METADATA_KEY_LEN = 64;
+const MAX_METADATA_VALUE_LEN = 512;
+const BINARY_SNIFF_BYTES = 8 * 1024;
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/u;
+
+const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+const BLOCKED_BUNDLE_EXTENSIONS = [
+  ".app",
+  ".pkg",
+  ".mpkg",
+  ".workflow",
+  ".action",
+  ".scptd",
+  ".prefpane",
+] as const;
+
+const LANGUAGE_BY_EXT: Readonly<Record<string, string>> = {
+  ".ts": "typescript",
+  ".tsx": "typescript",
+  ".mts": "typescript",
+  ".cts": "typescript",
+  ".js": "javascript",
+  ".jsx": "javascript",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
+  ".go": "go",
+  ".rs": "rust",
+  ".py": "python",
+  ".json": "json",
+  ".yaml": "yaml",
+  ".yml": "yaml",
+  ".toml": "toml",
+  ".md": "markdown",
+  ".mdx": "markdown",
+  ".sh": "shell",
+  ".bash": "shell",
+  ".zsh": "shell",
+  ".sql": "sql",
+  ".css": "css",
+  ".scss": "css",
+  ".html": "html",
+  ".xml": "xml",
+  ".swift": "swift",
+  ".kt": "kotlin",
+  ".java": "java",
+  ".c": "c",
+  ".h": "c",
+  ".cpp": "cpp",
+  ".hpp": "cpp",
+  ".dockerfile": "dockerfile",
+};
 
 const ALLOWED_OPEN_APPS: ReadonlySet<string> = new Set<DesktopWorktreeOpenApp>([
   "vscode",
@@ -76,22 +145,146 @@ const ALLOWED_OPEN_APPS: ReadonlySet<string> = new Set<DesktopWorktreeOpenApp>([
   "finder",
 ]);
 
-const HARDENED_GIT_PREFIX_ARGS = [
-  "--no-pager",
-  "--literal-pathspecs",
-  "-c",
-  "core.quotepath=false",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "status.relativePaths=true",
-  "-c",
-  "diff.external=",
-  "-c",
-  "diff.mnemonicPrefix=false",
-  "-c",
-  "diff.noprefix=false",
-] as const;
+function isNetworkOrDevicePath(rawPath: string): boolean {
+  return rawPath.startsWith("\\\\") || rawPath.startsWith("//");
+}
+
+function isSafeLocalAbsolutePath(
+  rawPath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (!rawPath || CONTROL_CHAR_PATTERN.test(rawPath)) {
+    return false;
+  }
+  if (isNetworkOrDevicePath(rawPath)) {
+    return false;
+  }
+  return isAbsolutePlatformPath(rawPath, platform);
+}
+
+function hasBlockedBundleExtension(targetPath: string): boolean {
+  const lower = targetPath.replace(/[\\/]+$/u, "").toLowerCase();
+  return BLOCKED_BUNDLE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+function inferLanguage(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower === "dockerfile") return "dockerfile";
+  if (lower === "makefile") return "makefile";
+  const ext = path.extname(lower);
+  return LANGUAGE_BY_EXT[ext] ?? "text";
+}
+
+function sanitizeMetadata(
+  raw: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= MAX_METADATA_ENTRIES) break;
+    const key = k.trim();
+    if (
+      !key ||
+      key.length > MAX_METADATA_KEY_LEN ||
+      FORBIDDEN_OBJECT_KEYS.has(key) ||
+      CONTROL_CHAR_PATTERN.test(key) ||
+      typeof v !== "string"
+    ) {
+      continue;
+    }
+    out[key] = v.slice(0, MAX_METADATA_VALUE_LEN);
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
+/**
+ * Resolves the canonical path for a directory that may not yet exist by
+ * walking up to its nearest existing ancestor, resolving symlinks on that
+ * ancestor via `realpathSync`, and re-attaching the remaining segments.
+ * Prevents symlink + nonexistent-child escapes before `mkdirSync`.
+ */
+function resolveProjectedCanonicalPath(
+  candidatePath: string,
+  platform: NodeJS.Platform,
+): string | null {
+  const resolved = path.resolve(candidatePath);
+  const trailingSegments: string[] = [];
+  let cursor = resolved;
+
+  for (let depth = 0; depth < 128; depth += 1) {
+    try {
+      const ancestorReal = normalizePlatformPath(
+        realpathSync(cursor),
+        platform,
+      );
+      if (trailingSegments.length === 0) {
+        return ancestorReal;
+      }
+      const pathApi = platform === "win32" ? path.win32 : path.posix;
+      return normalizePlatformPath(
+        pathApi.join(ancestorReal, ...trailingSegments.reverse()),
+        platform,
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return null;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return null;
+      }
+      trailingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+  return null;
+}
+
+function isSafeHttpUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string" || CONTROL_CHAR_PATTERN.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function gitDevNullPath(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "NUL" : "/dev/null";
+}
+
+export function hardenedGitPrefixArgs(
+  platform: NodeJS.Platform = process.platform,
+): readonly string[] {
+  return [
+    "--no-pager",
+    "--literal-pathspecs",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    `core.hooksPath=${gitDevNullPath(platform)}`,
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "status.relativePaths=true",
+    "-c",
+    "diff.external=",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+  ];
+}
 
 interface PorcelainWorktree {
   readonly path: string;
@@ -121,14 +314,31 @@ export interface HerdrCoreWorktreeServiceOptions {
   readonly now?: () => Date;
 }
 
-function hardenedGitEnv(
+export function hardenedGitEnv(
   env?: Readonly<Record<string, string | undefined>>,
 ): NodeJS.ProcessEnv {
-  return {
-    ...(env ?? process.env),
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_LITERAL_PATHSPECS: "1",
-  };
+  const source = env ?? process.env;
+  const cleaned: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key.toUpperCase().startsWith("GIT_")) {
+      continue;
+    }
+    cleaned[key] = value;
+  }
+  cleaned.GIT_TERMINAL_PROMPT = "0";
+  cleaned.GIT_LITERAL_PATHSPECS = "1";
+  cleaned.GCM_INTERACTIVE = "never";
+  return cleaned;
+}
+
+function countPorcelainV2DirtyEntries(stdout: string): number {
+  let count = 0;
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.replace(/\r$/u, "");
+    if (!line || line.startsWith("# ")) continue;
+    count += 1;
+  }
+  return count;
 }
 
 function sameCanonicalPath(
@@ -356,6 +566,7 @@ function parseWorktreeListPorcelain(stdout: string): PorcelainWorktree[] {
 async function defaultDetectPr(
   dirReal: string,
   env?: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<WorktreePRInfo | null> {
   try {
     const { stdout } = await execFileAsync(
@@ -371,10 +582,18 @@ async function defaultDetectPr(
         timeout: PR_TIMEOUT_MS,
         maxBuffer: 64 * 1024,
         encoding: "utf8",
+        windowsHide: true,
         env: {
-          ...(env ?? process.env),
+          ...hardenedGitEnv(env),
           GH_PROMPT_DISABLED: "1",
           NO_COLOR: "1",
+          GIT_CONFIG_COUNT: "3",
+          GIT_CONFIG_KEY_0: "core.fsmonitor",
+          GIT_CONFIG_VALUE_0: "false",
+          GIT_CONFIG_KEY_1: "core.hooksPath",
+          GIT_CONFIG_VALUE_1: gitDevNullPath(platform),
+          GIT_CONFIG_KEY_2: "protocol.ext.allow",
+          GIT_CONFIG_VALUE_2: "never",
         },
       },
     );
@@ -390,8 +609,7 @@ async function defaultDetectPr(
     if (
       typeof parsed.number !== "number" ||
       parsed.number <= 0 ||
-      typeof parsed.url !== "string" ||
-      !parsed.url
+      !isSafeHttpUrl(parsed.url)
     ) {
       return null;
     }
@@ -464,7 +682,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       options.runAppCommand ??
       ((command, args) => defaultRunAppCommand(command, args, this.#env));
     this.#detectPr =
-      options.detectPr ?? ((dirReal) => defaultDetectPr(dirReal, this.#env));
+      options.detectPr ??
+      ((dirReal) => defaultDetectPr(dirReal, this.#env, this.#platform));
     this.#getAllowedOpenRoots = options.getAllowedOpenRoots;
     this.#now = options.now ?? (() => new Date());
   }
@@ -479,12 +698,13 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     try {
       const { stdout } = await execFileAsync(
         "git",
-        [...HARDENED_GIT_PREFIX_ARGS, ...args],
+        [...hardenedGitPrefixArgs(this.#platform), ...args],
         {
           cwd,
           timeout: GIT_TIMEOUT_MS,
           maxBuffer: GIT_MAX_BUFFER,
           encoding: "utf8",
+          windowsHide: true,
           env: hardenedGitEnv(this.#env),
         },
       );
@@ -502,12 +722,12 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     rawPath: string | undefined,
   ): { readonly ok: true; readonly rootReal: string } | WorktreeServiceError {
     const trimmed = (rawPath ?? "").trim();
-    if (!trimmed || !isAbsolutePlatformPath(trimmed, this.#platform)) {
+    if (!isSafeLocalAbsolutePath(trimmed, this.#platform)) {
       return {
         ok: false,
         status: 400,
         code: "INVALID_PATH",
-        message: "Worktree path must be an absolute path.",
+        message: "Worktree path must be a local absolute path.",
       };
     }
     if (isDisallowedAutoWorkspaceRoot(trimmed)) {
@@ -520,7 +740,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
     let realPath: string;
     try {
-      realPath = realpathSync(trimmed);
+      realPath = normalizePlatformPath(realpathSync(trimmed), this.#platform);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
@@ -538,7 +758,10 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Unable to resolve worktree path.",
       };
     }
-    if (isDisallowedAutoWorkspaceRoot(realPath)) {
+    if (
+      isNetworkOrDevicePath(realPath) ||
+      isDisallowedAutoWorkspaceRoot(realPath)
+    ) {
       return {
         ok: false,
         status: 403,
@@ -585,8 +808,14 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Directory is not inside a Git repository.",
       };
     }
-    const topReal = tryRealpath(topRes.stdout.trim());
-    if (isDisallowedAutoWorkspaceRoot(topReal)) {
+    const topReal = normalizePlatformPath(
+      tryRealpath(topRes.stdout.trim()),
+      this.#platform,
+    );
+    if (
+      isNetworkOrDevicePath(topReal) ||
+      isDisallowedAutoWorkspaceRoot(topReal)
+    ) {
       return {
         ok: false,
         status: 403,
@@ -596,10 +825,22 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
     const wtList = await this.#listGitWorktrees(topReal);
     if (wtList.ok && wtList.entries.length > 0 && !wtList.entries[0]!.bare) {
-      const mainPath = wtList.entries[0]!.path;
-      if (!isDisallowedAutoWorkspaceRoot(mainPath)) {
-        return { ok: true, repoReal: mainPath };
+      const mainPath = normalizePlatformPath(
+        wtList.entries[0]!.path,
+        this.#platform,
+      );
+      if (
+        isNetworkOrDevicePath(mainPath) ||
+        isDisallowedAutoWorkspaceRoot(mainPath)
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          code: "SENSITIVE_FILE_BLOCKED",
+          message: "Main Git repository root is not permitted.",
+        };
       }
+      return { ok: true, repoReal: mainPath };
     }
     return { ok: true, repoReal: topReal };
   }
@@ -636,12 +877,34 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const filePath = this.#ledgerPath();
     if (!filePath) return { version: 1, entries: {} };
     try {
+      const st = lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_LEDGER_BYTES) {
+        return { version: 1, entries: {} };
+      }
       const parsed = JSON.parse(readFileSync(filePath, "utf8")) as {
         readonly version?: number;
         readonly entries?: Record<string, WorktreeInfo>;
       };
-      if (parsed && parsed.entries && typeof parsed.entries === "object") {
-        return { version: 1, entries: { ...parsed.entries } };
+      if (
+        parsed &&
+        parsed.entries &&
+        typeof parsed.entries === "object" &&
+        !Array.isArray(parsed.entries)
+      ) {
+        const cleanEntries: Record<string, WorktreeInfo> = {};
+        for (const [id, entry] of Object.entries(parsed.entries)) {
+          if (
+            FORBIDDEN_OBJECT_KEYS.has(id) ||
+            !entry ||
+            typeof entry !== "object" ||
+            typeof entry.id !== "string" ||
+            typeof entry.path !== "string"
+          ) {
+            continue;
+          }
+          cleanEntries[id] = entry;
+        }
+        return { version: 1, entries: cleanEntries };
       }
     } catch {
       // Missing or invalid ledger starts fresh.
@@ -653,17 +916,37 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const filePath = this.#ledgerPath();
     if (!filePath) return;
     mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o750 });
+    try {
+      const existing = lstatSync(filePath);
+      if (existing.isSymbolicLink()) {
+        return;
+      }
+    } catch {
+      // Destination file does not exist yet.
+    }
     const tmpPath = `${filePath}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    writeFileSync(tmpPath, JSON.stringify(state, null, 2), {
+      mode: 0o600,
+      flag: "wx",
+    });
     try {
       renameSync(tmpPath, filePath);
     } catch {
       try {
-        unlinkSync(filePath);
-      } catch {
-        // Ignore missing destination.
+        try {
+          unlinkSync(filePath);
+        } catch {
+          // Ignore missing destination.
+        }
+        renameSync(tmpPath, filePath);
+      } catch (err) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore failed temp cleanup.
+        }
+        throw err;
       }
-      renameSync(tmpPath, filePath);
     }
   }
 
@@ -768,15 +1051,19 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     let managedRoot: string;
     if (input.worktree_root?.trim()) {
       const override = input.worktree_root.trim();
-      if (!isAbsolutePlatformPath(override, this.#platform)) {
+      if (!isSafeLocalAbsolutePath(override, this.#platform)) {
         return {
           ok: false,
           status: 400,
           code: "INVALID_PATH",
-          message: "worktree_root must be an absolute path.",
+          message: "worktree_root must be a local absolute path.",
         };
       }
-      if (isDisallowedAutoWorkspaceRoot(override)) {
+      if (
+        isDisallowedAutoWorkspaceRoot(override) ||
+        hasSensitiveDirectorySegment(override) ||
+        hasBlockedBundleExtension(override)
+      ) {
         return {
           ok: false,
           status: 403,
@@ -784,7 +1071,25 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
           message: "worktree_root is not permitted.",
         };
       }
-      managedRoot = path.resolve(override);
+      // Resolve symlink ancestors before mkdirSync so a symlinked parent
+      // with a nonexistent child cannot create directories inside sensitive
+      // or disallowed system/credential trees.
+      const projected = resolveProjectedCanonicalPath(override, this.#platform);
+      if (
+        !projected ||
+        isNetworkOrDevicePath(projected) ||
+        isDisallowedAutoWorkspaceRoot(projected) ||
+        hasSensitiveDirectorySegment(projected) ||
+        hasBlockedBundleExtension(projected)
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          code: "SENSITIVE_FILE_BLOCKED",
+          message: "Resolved worktree_root is not permitted.",
+        };
+      }
+      managedRoot = projected;
     } else if (this.#stateDir) {
       const repoSlug =
         sanitizeWorktreeSlug(path.basename(repo.repoReal)) || "repo";
@@ -803,7 +1108,41 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
 
     mkdirSync(managedRoot, { recursive: true, mode: 0o750 });
-    const managedRootReal = tryRealpath(managedRoot);
+    let managedRootReal: string;
+    try {
+      managedRootReal = normalizePlatformPath(
+        realpathSync(managedRoot),
+        this.#platform,
+      );
+      if (!statSync(managedRootReal).isDirectory()) {
+        return {
+          ok: false,
+          status: 400,
+          code: "NOT_A_DIRECTORY",
+          message: "Resolved worktree_root is not a directory.",
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PATH",
+        message: "Unable to resolve managed worktree root.",
+      };
+    }
+    if (
+      isNetworkOrDevicePath(managedRootReal) ||
+      isDisallowedAutoWorkspaceRoot(managedRootReal) ||
+      hasSensitiveDirectorySegment(managedRootReal) ||
+      hasBlockedBundleExtension(managedRootReal)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: "SENSITIVE_FILE_BLOCKED",
+        message: "Resolved worktree_root is not permitted.",
+      };
+    }
     const dirBase =
       sanitizeWorktreeSlug(branch.replace(/^linger\//u, "")) || "worktree";
 
@@ -865,6 +1204,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const revRes = await this.#runGit(destReal, ["rev-parse", "HEAD"]);
     const headSha = revRes.ok ? revRes.stdout.trim().slice(0, 8) : "";
 
+    const cleanMetadata = sanitizeMetadata(input.metadata);
     const info: WorktreeInfo = {
       id: worktreeIdForPath(destReal, this.#platform),
       repo_path: repo.repoReal,
@@ -881,9 +1221,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       is_main: false,
       managed: true,
       created_at: this.#now().toISOString(),
-      ...(input.metadata && Object.keys(input.metadata).length > 0
-        ? { metadata: { ...input.metadata } }
-        : {}),
+      ...(cleanMetadata ? { metadata: cleanMetadata } : {}),
     };
     this.#upsertLedger(info);
     return { ok: true, data: info };
@@ -948,12 +1286,12 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     WorktreeServiceResult<{ readonly removed: true; readonly path: string }>
   > {
     const rawPath = input.path.trim();
-    if (!rawPath || !isAbsolutePlatformPath(rawPath, this.#platform)) {
+    if (!isSafeLocalAbsolutePath(rawPath, this.#platform)) {
       return {
         ok: false,
         status: 400,
         code: "INVALID_PATH",
-        message: "Worktree path must be an absolute path.",
+        message: "Worktree path must be a local absolute path.",
       };
     }
     if (isDisallowedAutoWorkspaceRoot(rawPath)) {
@@ -965,7 +1303,21 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
 
-    const targetReal = tryRealpath(rawPath);
+    const targetReal = normalizePlatformPath(
+      tryRealpath(rawPath),
+      this.#platform,
+    );
+    if (
+      isNetworkOrDevicePath(targetReal) ||
+      isDisallowedAutoWorkspaceRoot(targetReal)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: "SENSITIVE_FILE_BLOCKED",
+        message: "Resolved worktree path is not permitted.",
+      };
+    }
     const ledger = this.#readLedger();
     const saved = this.#lookupLedgerByPath(ledger, targetReal);
     const repoHint = input.repo_path?.trim() || saved?.repo_path || targetReal;
@@ -993,16 +1345,42 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Main repository working tree cannot be removed.",
       };
     }
+    if (
+      isNetworkOrDevicePath(matched.path) ||
+      isDisallowedAutoWorkspaceRoot(matched.path)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: "SENSITIVE_FILE_BLOCKED",
+        message: "Resolved worktree path is not permitted.",
+      };
+    }
 
     if (!input.force) {
-      const wsRoot = this.#toWorkspaceRoot(matched.path);
-      const gitCheck = await inspectWorkspaceGit(wsRoot, {});
-      if (gitCheck.ok && gitCheck.data.dirty_count > 0) {
+      const statusRes = await this.#runGit(matched.path, [
+        "status",
+        "--porcelain=v2",
+        "--",
+        ".",
+      ]);
+      if (!statusRes.ok) {
+        return {
+          ok: false,
+          status: 500,
+          code: "GIT_FAILED",
+          message: statusRes.stderr
+            ? `Unable to verify worktree cleanliness before removal: ${statusRes.stderr}`
+            : "Unable to verify worktree cleanliness before removal.",
+        };
+      }
+      const dirtyCount = countPorcelainV2DirtyEntries(statusRes.stdout);
+      if (dirtyCount > 0) {
         return {
           ok: false,
           status: 409,
           code: "WORKTREE_DIRTY",
-          message: `Worktree has ${gitCheck.data.dirty_count} uncommitted change(s); confirm force removal to proceed.`,
+          message: `Worktree has ${dirtyCount} uncommitted change(s); confirm force removal to proceed.`,
         };
       }
     }
@@ -1043,13 +1421,22 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
   ): Promise<WorktreeServiceResult<WorktreePruneResult>> {
     const ledger = this.#readLedger();
     const repoPaths = new Set<string>();
+    let filterReal = "";
     if (repoPath?.trim()) {
       const repo = await this.#resolveRepoMainRoot(repoPath);
       if (!repo.ok) return repo;
       repoPaths.add(repo.repoReal);
+      filterReal = repo.repoReal;
     } else {
       for (const entry of Object.values(ledger.entries)) {
-        if (entry.repo_path) repoPaths.add(entry.repo_path);
+        const candidate = entry.repo_path?.trim();
+        if (
+          candidate &&
+          isSafeLocalAbsolutePath(candidate, this.#platform) &&
+          !isDisallowedAutoWorkspaceRoot(candidate)
+        ) {
+          repoPaths.add(candidate);
+        }
       }
     }
 
@@ -1065,7 +1452,6 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
     prunedRepos.sort();
 
-    const filterReal = repoPath?.trim() ? tryRealpath(repoPath.trim()) : "";
     const removedPaths: string[] = [];
     let changed = false;
     for (const [id, entry] of Object.entries(ledger.entries)) {
@@ -1154,16 +1540,16 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     };
   }
 
-  inspectTree(
+  async inspectTree(
     targetPath: string,
     relPath?: string | null,
     queryFilter?: string | null,
-  ): WorktreeServiceResult<WorktreeTreeResponse> {
+  ): Promise<WorktreeServiceResult<WorktreeTreeResponse>> {
     const validated = this.#validateInspectableRoot(targetPath);
     if (!validated.ok) return validated;
 
     const wsRoot = this.#toWorkspaceRoot(validated.rootReal);
-    const res = listWorkspaceTree(wsRoot, relPath, queryFilter);
+    const res = await listWorkspaceTree(wsRoot, relPath, queryFilter);
     if (!res.ok) {
       return {
         ok: false,
@@ -1188,33 +1574,207 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
   inspectFile(
     targetPath: string,
     relPath: string | null | undefined,
-    maxBytes?: number,
+    requestedMaxBytes?: number,
   ): WorktreeServiceResult<WorktreeFileResponse> {
     const validated = this.#validateInspectableRoot(targetPath);
     if (!validated.ok) return validated;
 
-    const wsRoot = this.#toWorkspaceRoot(validated.rootReal);
-    const res = readWorkspaceFile(wsRoot, relPath, maxBytes);
-    if (!res.ok) {
+    const norm = normalizeWorkspaceRelPath(relPath);
+    if (!norm.ok) return norm;
+    if (!norm.relPath) {
       return {
         ok: false,
-        status: res.status,
-        code: res.code,
-        message: res.message,
+        status: 400,
+        code: "INVALID_PATH",
+        message: "File path is required.",
       };
     }
+    if (
+      hasSensitiveDirectorySegment(validated.rootReal) ||
+      isSensitiveFilePath(norm.relPath)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: "SENSITIVE_FILE_BLOCKED",
+        message: "Sensitive credential files cannot be read.",
+      };
+    }
+
+    const resolved = resolveConfinedTarget(validated.rootReal, norm.relPath);
+    if (!resolved.ok) return resolved;
+
+    const relFromRoot = path
+      .relative(validated.rootReal, resolved.realPath)
+      .split(path.sep)
+      .join("/");
+    if (isSensitiveFilePath(relFromRoot)) {
+      return {
+        ok: false,
+        status: 403,
+        code: "SENSITIVE_FILE_BLOCKED",
+        message: "Sensitive credential files cannot be read.",
+      };
+    }
+
+    const maxBytes =
+      requestedMaxBytes !== undefined && Number.isFinite(requestedMaxBytes)
+        ? Math.max(
+            MIN_FILE_READ_BYTES,
+            Math.min(MAX_FILE_READ_BYTES, Math.floor(requestedMaxBytes)),
+          )
+        : MAX_FILE_READ_BYTES;
+
+    // Open with O_NOFOLLOW | O_NONBLOCK (where supported on POSIX) and verify
+    // the opened file descriptor via fstatSync so last-moment symlink swaps or
+    // FIFOs / special device files cannot bypass checks or block the main thread.
+    const openFlags =
+      fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0);
+
+    let fd: number | undefined;
+    let fileSize: number;
+    let bytesRead = 0;
+    let buf: Buffer;
+    try {
+      fd = openSync(resolved.realPath, openFlags);
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        return {
+          ok: false,
+          status: 400,
+          code: "NOT_A_FILE",
+          message: "Target path is not a regular file.",
+        };
+      }
+      fileSize = st.size;
+      const toRead = Math.min(fileSize, maxBytes);
+      buf = Buffer.alloc(toRead);
+      while (bytesRead < toRead) {
+        const n = readSync(fd, buf, bytesRead, toRead - bytesRead, bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return {
+          ok: false,
+          status: 404,
+          code: "NOT_FOUND",
+          message: "File not found.",
+        };
+      }
+      if (code === "EISDIR") {
+        return {
+          ok: false,
+          status: 400,
+          code: "NOT_A_FILE",
+          message: "Target path is not a regular file.",
+        };
+      }
+      if (code === "EPERM" && this.#platform === "win32") {
+        try {
+          if (statSync(resolved.realPath).isDirectory()) {
+            return {
+              ok: false,
+              status: 400,
+              code: "NOT_A_FILE",
+              message: "Target path is not a regular file.",
+            };
+          }
+        } catch {
+          // Fall through to READ_FAILED.
+        }
+      }
+      if (code === "ELOOP") {
+        return {
+          ok: false,
+          status: 403,
+          code: "PATH_OUTSIDE_WORKSPACE",
+          message: "Unexpected symlink swap while opening workspace file.",
+        };
+      }
+      return {
+        ok: false,
+        status: 403,
+        code: "READ_FAILED",
+        message: "Unable to read workspace file.",
+      };
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+
+    const rawSlice = buf.subarray(0, bytesRead);
+    const sniffLen = Math.min(rawSlice.byteLength, BINARY_SNIFF_BYTES);
+    let isBinary = false;
+    for (let i = 0; i < sniffLen; i += 1) {
+      if (rawSlice[i] === 0) {
+        isBinary = true;
+        break;
+      }
+    }
+
+    const name = path.basename(resolved.relPath);
+    if (isBinary) {
+      return {
+        ok: true,
+        data: {
+          worktree_path: validated.rootReal,
+          path: resolved.relPath,
+          name,
+          size_bytes: fileSize,
+          line_count: 0,
+          language: "binary",
+          is_binary: true,
+          truncated: false,
+          content: "",
+        },
+      };
+    }
+
+    const truncated = fileSize > bytesRead;
+    let slice = rawSlice;
+    if (truncated && slice.byteLength > 0) {
+      // Avoid splitting a trailing multi-byte UTF-8 sequence when truncated.
+      let end = slice.byteLength;
+      while (end > 0 && (slice[end - 1]! & 0xc0) === 0x80) {
+        end -= 1;
+      }
+      if (end > 0 && (slice[end - 1]! & 0x80) !== 0) {
+        const lead = slice[end - 1]!;
+        let expectedLen = 1;
+        if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+        else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+        else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+        if (slice.byteLength - (end - 1) < expectedLen) {
+          slice = slice.subarray(0, end - 1);
+        }
+      }
+    }
+    const content = slice.toString("utf8");
+    const lineCount =
+      content.length === 0 ? 0 : content.replace(/\n$/u, "").split("\n").length;
+
     return {
       ok: true,
       data: {
         worktree_path: validated.rootReal,
-        path: res.data.path,
-        name: res.data.name,
-        size_bytes: res.data.size_bytes,
-        line_count: res.data.line_count,
-        language: res.data.language,
-        is_binary: res.data.is_binary,
-        truncated: res.data.truncated,
-        content: res.data.content,
+        path: resolved.relPath,
+        name,
+        size_bytes: fileSize,
+        line_count: lineCount,
+        language: inferLanguage(name),
+        is_binary: false,
+        truncated,
+        content,
       },
     };
   }
@@ -1240,11 +1800,11 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
     const rawPath = typeof request.path === "string" ? request.path.trim() : "";
-    if (!rawPath || !isAbsolutePlatformPath(rawPath, this.#platform)) {
+    if (!isSafeLocalAbsolutePath(rawPath, this.#platform)) {
       return {
         ok: false,
         code: "INVALID_PATH",
-        message: "Target path must be an absolute directory path.",
+        message: "Target path must be a local absolute directory path.",
       };
     }
     if (
@@ -1260,7 +1820,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
 
     let realPath: string;
     try {
-      realPath = realpathSync(rawPath);
+      realPath = normalizePlatformPath(realpathSync(rawPath), this.#platform);
     } catch {
       return {
         ok: false,
@@ -1269,6 +1829,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
     if (
+      isNetworkOrDevicePath(realPath) ||
       isDisallowedAutoWorkspaceRoot(realPath) ||
       hasSensitiveDirectorySegment(realPath)
     ) {
@@ -1293,8 +1854,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Worktree directory was not found.",
       };
     }
-    // Never pass a macOS application bundle directory to shell open commands.
-    if (realPath.toLowerCase().endsWith(".app")) {
+    // Never pass macOS application or executable bundle directories to shell open commands.
+    if (hasBlockedBundleExtension(realPath)) {
       return {
         ok: false,
         code: "PATH_NOT_ALLOWED",
@@ -1318,20 +1879,39 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
 
   async #isPathAuthorizedForOpen(targetReal: string): Promise<boolean> {
     const roots = new Set<string>();
+    const addCandidateRoot = (raw: string | undefined): void => {
+      const trimmed = raw?.trim();
+      if (!trimmed || !isSafeLocalAbsolutePath(trimmed, this.#platform)) {
+        return;
+      }
+      const resolved = normalizePlatformPath(
+        tryRealpath(trimmed),
+        this.#platform,
+      );
+      // Never allow broad system/home/tmp/credential roots (such as a terminal
+      // sitting in $HOME or /) to authorize opening arbitrary subdirectories.
+      if (
+        isNetworkOrDevicePath(resolved) ||
+        isDisallowedAutoWorkspaceRoot(resolved) ||
+        hasSensitiveDirectorySegment(resolved)
+      ) {
+        return;
+      }
+      roots.add(resolved);
+    };
+
     const ledger = this.#readLedger();
     for (const entry of Object.values(ledger.entries)) {
-      if (entry.path) roots.add(tryRealpath(entry.path));
-      if (entry.repo_path) roots.add(tryRealpath(entry.repo_path));
+      addCandidateRoot(entry.path);
+      addCandidateRoot(entry.repo_path);
     }
     if (this.#stateDir) {
-      roots.add(tryRealpath(this.#stateDir));
+      addCandidateRoot(this.#stateDir);
     }
     if (this.#getAllowedOpenRoots) {
       try {
         for (const root of await this.#getAllowedOpenRoots()) {
-          if (root?.trim()) {
-            roots.add(tryRealpath(root.trim()));
-          }
+          addCandidateRoot(root);
         }
       } catch {
         // Ignore root discovery errors and continue with remaining roots.

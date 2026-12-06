@@ -169,6 +169,19 @@ still up, so its graceful shutdown requeues in-flight Agent Runs.
 
 `inspectSetup` keeps tool downloads and state in `home`; `targetHome`, when
 provided, selects the installation paths to inspect independently of that cache.
+Setup inspection, model pricing, and pre-enrollment download/load go through
+the stateless Go CLI `linger-computer-daemon localmodels setup-inspect`,
+`setup-check`, and `prepare` (`daemon-setup.ts`). `setup-inspect` runs one
+`localmodels setup inspect --include-models` Python fork on kits that support
+it and falls back to `setup inspect` plus `library status` plus `stack hardware`
+on older kits. When no current daemon can run `setup-inspect` (none installed, or an older
+binary that does not know the command), `inspectSetup` reports local models
+unavailable and still returns the other runtime choices, so a standalone
+installer page can open before the Computer release is built.
+Those commands never create `operation.sqlite`. `prepare`
+acquires Go's offline lifecycle lock and fences when a live Daemon owns the
+state directory. Kit staging (`ensureLocalmodelsTool`) and OS folder reveal
+stay in TypeScript.
 During setup (`inspectSetup`), runtime preparation (`installNativeRuntime`,
 `prepareRuntime`), and runtime sign-in checks (`inspectRuntime`), CLI Runtime
 discovery, minimum-version verification, and authentication status are owned by
@@ -349,14 +362,22 @@ from the saved choice keeps the saved source (`local`, `subscription`, or
 `subscription`. The installer reads `model-source.json` (`readByokEnvironment`)
 and delegates all writes (including `--<runtime>-path` and `--bundled-pi-path`
 filtering) solely to the Go Daemon CLI (`linger-computer-daemon model-source
-apply`), with zero TypeScript post-write. `prepareLocalModels`
-(`local-models.ts`) plans directly from `localmodels library status` on explicit
+apply`), with zero TypeScript post-write. Across `checkByokEndpoint`,
+`listByokModels`, `prepareByokRuntime`, `applyNativeSource`, and
+`mountSavedByokSource`, structured JSON errors on stdout take precedence over
+`stderr`; when stdout carries no structured error, `byok-source.ts` delegates
+to the shared bounded, control-stripped, secret-redacted stderr parser in
+`localmodels-failure.ts` and normalizes runtime-state ownership refusals to
+`LOCALMODELS_STATE_OWNER_UNSAFE` with recovery guidance. `prepareLocalModels`
+(`local-models.ts`) plans from the library document returned by
+`linger-computer-daemon localmodels setup-inspect` on explicit
 setup/approval/replan (not cold resume), honoring an explicit setup
 `localModel` selection when given, saving `linger.local-model-plan/v1` in
 `<home>/runtime/localmodels/plan.json`, and requiring approval via
-`LOCAL_MODELS_APPROVAL_REQUIRED`, then downloads (`library download --jsonl`) or
-loads (`library load --jsonl`) the approved model directly without `stack` or
-`setup binding`; structured failures carry their `causeCode` in
+`LOCAL_MODELS_APPROVAL_REQUIRED`, then downloads and loads the approved model
+through `linger-computer-daemon localmodels prepare --jsonl` without acquiring
+`operation.sqlite`. A standalone checkout defers that prepare until the Computer
+release has installed the daemon. Structured failures carry their `causeCode` in
 `details.causeCode` (a `stack-error/v1` without one gives its `code`, and its
 own `message` follows the known explanation of its cause instead of being
 replaced by it). A `LOAD_NO_ROOM` or `MEMORY_INSUFFICIENT` library refusal on a
@@ -413,9 +434,9 @@ upgrades keep working. A plan whose model names a quantization carries
 the background when the person leaves the local model's installation for another
 source. `inspectSetup` also lists every model the kit's catalog offers there
 (`listSetupModels`, `setup-models.ts`) as `models` with `totalMemoryBytes`, for
-the setup page's model picker: `library status --json` gives each model, its
-download, memory and whether it fits (or needs more memory, or can never fit),
-and `stack hardware --json` (which takes no GPU-sharing flag; its estimates are
+the setup page's model picker. The list comes from the same `setup-inspect`
+document: library status gives each model, its download, memory and whether it
+fits (or needs more memory, or can never fit), and stack hardware (estimates
 for the model alone) gives the kit's quality score, the estimated decode speed
 and its `smartest`/`fastest` picks. A score of 0 means unscored and is left out.
 When the catalog marks one build as the first to present for this card's tier
@@ -424,19 +445,16 @@ carries it as `bestForTier` and the setup page lists it first among the builds
 that fit, while `recommended` stays the model the page offers to install.
 A failing library report leaves the list empty (the page keeps the planned model
 alone) and a failing hardware report leaves it without estimates; neither fails
-the inspection. `checkSetupModel` prices one picked model for this computer with
-`stack plan --llm <id> --decision none --defer-services --offline` (omitting
-`--quant` first so Strata/PolyStrata recipes and single-variant llama.cpp
-entries succeed without hitting the llama.cpp-only `--quant` guard, retrying
-with `--quant <q>` only when a multi-variant entry defaults to another quant or
-refuses with `MEMORY_INSUFFICIENT` / `DISK_INSUFFICIENT`, and keeping the first
-refusal if that retry returns `STACK_PLAN_FAILED` or no structured code), into a
-temporary file: whether it fits, else the kit's refusal code (such as
-`MEMORY_INSUFFICIENT` or `DISK_INSUFFICIENT`), `PLAN_FAILED` when it names none,
-or `MODEL_SUBSTITUTED` when the plan picked another model; and its memory,
-download and disk needs. Local model setup downloads, foundation controller
-setup, and legacy BYOK migration share one lock per home
-(`withLocalModelsLock`); `restoreByokSource` waits up to 180 s for it before
+the inspection. `checkSetupModel` prices one picked model by calling
+`linger-computer-daemon localmodels setup-check`, which validates the id with
+Go `ValidModelID` and runs the same offline `stack plan` quant retry: whether
+it fits, else the kit's refusal code (such as `MEMORY_INSUFFICIENT` or
+`DISK_INSUFFICIENT`), `PLAN_FAILED` when it names none, `MODEL_UNKNOWN` for an
+invalid id, or `MODEL_SUBSTITUTED` when the plan picked another model; and its
+memory, download and disk needs. Setup downloads call
+`linger-computer-daemon localmodels prepare --download-only` and do not acquire
+`operation.sqlite`. Legacy BYOK migration still uses `withLocalModelsLock`;
+`restoreByokSource` waits up to 180 s for it before
 reporting `LOCAL_MODELS_BUSY`. `restoreByokSource` (`local-models.ts`) returns
 immediately with zero subprocesses for direct-Pi BYOK state (`gateway_url: null,
 runtime: "pi"`). Only legacy Bifrost or non-Pi BYOK state acquires the lock for
@@ -652,6 +670,15 @@ new files for a moment, and a plain rename then fails with EPERM.
 Cancellation is checked before every rename attempt, including after a
 retry wait, so a cancelled installation cannot publish the waiting file.
 
+On Linux, bundled and downloaded kits are owner-writable: `0700` for
+folders and executables, `0600` for other files. Setup and quit reopen sealed
+kit versions under the publication lock without removing older interpreters.
+An inaccessible retained kit does not block setup or quit; if setup holds the
+lock, quit verifies the pinned kit without changing its permissions or stamps.
+Keep source mtimes in sync with shipped CPython
+timestamp caches: isolated Python children ignore `PYTHONDONTWRITEBYTECODE`
+and would otherwise replace verified bytecode. macOS kits remain read-only.
+
 Verified Windows kit files carry the read-only attribute before publication or
 reuse so Python children cannot replace their checked bytecode. The separate
 model data and tool state remain writable. Setup can replace a damaged kit
@@ -720,11 +747,20 @@ stages. Setup's `applySource` (`prepareByokRuntime`, `applyNativeSource`) uses
 clock, while legacy BYOK migration keeps its 90 s wall clock.
 `prepareByokRuntime` logs elapsed time every 10 s while configuring the BYOK
 profile and logs separate `runtime` and `profile` elapsed seconds when done.
-`prepareLocalmodelsTool` checks for an optional sibling
-`bundled-localmodels-kit.tgz` beside `distribution.json` (via
-`bundledToolArchivePath` / `LINGER_LOCALMODELS_TOOL_ARCHIVE`) before
-downloading; if present, it fails closed on symlinks, non-regular files, byte
-size mismatch, or SHA-256 mismatch and unpacks and verifies it through the same
+`localmodels-active.ts` verifies signed `localmodels` Schema v2 manifests
+against the pinned Ed25519 `keyId` registry and resolves
+`<home>/tools/localmodels/active.json` (`linger.localmodels-active/v1`)
+fail-closed against the Shell's bundled `LocalmodelsToolSource` (activating
+verified kits newer than bundled, retiring overtaken or incompatible records
+when `retireStale` is enabled, and enforcing channel gating and
+`LINGER_APP_VERSION` compatibility). `ensureLocalmodelsTool`,
+`installedPinnedTool`, `localmodelsComputerTool`, and `managed-runtimes.ts`
+reconcile through `resolveEffectiveToolSource`. `prepareLocalmodelsTool` checks
+for an optional sibling `bundled-localmodels-kit.tgz` beside `distribution.json`
+(via `bundledToolArchivePath` / `LINGER_LOCALMODELS_TOOL_ARCHIVE`) only when
+preparing `origin === "bundled"` (never for independently upgraded `active`
+kits); if present, it fails closed on symlinks, non-regular files, byte size
+mismatch, or SHA-256 mismatch and unpacks and verifies it through the same
 `tool.json` manifest path without deleting the bundled archive. It waits for
 and reuses an in-progress cross-process kit
 download when the publication lock reports `INSTANCE_BUSY` (bounded by

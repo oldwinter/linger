@@ -35,6 +35,14 @@ func (a *App) registerLookAround(cfg config.Config, deps Deps) {
 	a.lookAround = lookaround.New(a.pool, a.workItems, runner, a.logger)
 }
 
+func (a *App) addLookAroundJobs(features *featureSet) {
+	if a.lookAround == nil {
+		return
+	}
+	lookaround.AddJobWorkers(features.workers, features.queues, a.lookAround)
+	features.resume = append(features.resume, a.lookAround.ResumeInterruptedRuns)
+}
+
 func (a *App) getAgentLookAroundConfig(c *gin.Context) {
 	cfg, err := a.lookAround.GetConfig(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"))
 	if a.writeLookAroundError(c, "get Agent Look Around config", err) {
@@ -161,6 +169,10 @@ func (a *App) updateAgentCliLookAroundConfig(c *gin.Context) {
 	if a.writeAgentAuthError(c, "authorize update Look Around config", err) {
 		return
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Updating Look Around configuration is forbidden in an external non-Owner context")
+		return
+	}
 	var request api.AgentLookAroundConfigUpdateRequest
 	if decodeJSON(c, &request) != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Look Around configuration update is invalid")
@@ -181,6 +193,10 @@ func (a *App) triggerAgentCliLookAroundRun(c *gin.Context) {
 	}
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, triggerLookAroundRunAction)
 	if a.writeAgentAuthError(c, "authorize trigger Look Around sweep", err) {
+		return
+	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Triggering Look Around sweeps is forbidden in an external non-Owner context")
 		return
 	}
 	receipt, err := a.lookAround.TriggerRunForAgent(c.Request.Context(), auth, c.Query("agent_id"))
@@ -215,6 +231,10 @@ func (a *App) createAgentCliLookAroundSuggestion(c *gin.Context) {
 	}
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, createLookAroundSuggestionAction)
 	if a.writeAgentAuthError(c, "authorize create Look Around suggestion", err) {
+		return
+	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Creating Look Around suggestions is forbidden in an external non-Owner context")
 		return
 	}
 	var request api.AgentLookAroundSuggestionCreateRequest

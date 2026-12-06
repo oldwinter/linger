@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
@@ -50,9 +51,21 @@ func (s *Service) UpsertMailWikiSource(
 	input.SourceKey = strings.TrimSpace(input.SourceKey)
 	input.Filename = strings.TrimSpace(input.Filename)
 	if s == nil || s.pool == nil || s.objects == nil || input.TenantID == "" || input.OwnerActorID == "" ||
-		input.SourceKey == "" || len(input.SourceKey) > 255 || input.Filename == "" || len(input.Filename) > 255 ||
-		len(input.Content) == 0 || len(input.Content) > 16<<20 || strings.ContainsAny(input.Filename, "/\\\x00") {
+		!validDocumentMetadataField(input.SourceKey, 255) ||
+		!validDocumentMetadataField(input.Filename, 255) ||
+		input.Filename == "." || input.Filename == ".." ||
+		len(input.Content) == 0 || len(input.Content) > 16<<20 ||
+		!utf8.Valid(input.Content) || bytes.IndexByte(input.Content, 0) >= 0 ||
+		strings.ContainsAny(input.Filename, "/\\\x00") {
 		return UpsertWikiSourceResult{}, ErrInvalidInput
+	}
+	var human bool
+	if preflightErr := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM actors
+		WHERE id=$2 AND tenant_id=$1 AND kind='human')`, input.TenantID, input.OwnerActorID).Scan(&human); preflightErr != nil {
+		return UpsertWikiSourceResult{}, preflightErr
+	}
+	if !human {
+		return UpsertWikiSourceResult{}, ErrNotFound
 	}
 	object, putErr := s.objects.Put(ctx, bytes.NewReader(input.Content))
 	if putErr != nil {

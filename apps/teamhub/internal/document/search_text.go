@@ -26,8 +26,8 @@ var (
 // alt text and code contents, and leaves single underscores alone so
 // identifiers such as room_id stay searchable.
 func MarkdownToSearchText(markdown string) string {
-	// PostgreSQL text rejects NUL; preserve the surrounding words as separate tokens.
-	markdown = strings.ReplaceAll(markdown, "\x00", " ")
+	// PostgreSQL text rejects invalid UTF-8 and NUL; preserve surrounding words as separate tokens.
+	markdown = strings.ReplaceAll(strings.ToValidUTF8(markdown, " "), "\x00", " ")
 	markdown, escapes := protectSearchEscapes(markdown)
 	text := fenceLine.ReplaceAllString(markdown, "")
 	text = image.ReplaceAllString(text, " $1 ")

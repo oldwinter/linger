@@ -1,7 +1,17 @@
-import { mkdir, open, readFile, rm, rmdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rm,
+  rmdir,
+  stat,
+} from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { inflateRaw } from "node:zlib";
+import { isWindowsReservedName } from "@linger/service-kit";
 
 const inflate = promisify(inflateRaw);
 
@@ -66,7 +76,12 @@ function resolveZipTarget(
   if (
     parts.some(
       (part) =>
-        part === "" || part === "." || part === ".." || part.includes(":"),
+        part === "" ||
+        part === "." ||
+        part === ".." ||
+        part.includes(":") ||
+        /[. ]$/.test(part) ||
+        isWindowsReservedName(part),
     )
   )
     throw new Error("Unsafe zip entry.");
@@ -159,6 +174,10 @@ async function ensurePrivateDirectoryChain(
       createdDirs.push(current);
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      const existing = await lstat(current);
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error("Unsafe zip entry.", { cause: error });
+      }
     }
   }
 }
@@ -197,6 +216,11 @@ export async function extractZip(
     "compression ratio limit",
   );
   const resolvedRoot = path.resolve(directory);
+  const archiveInfo = await stat(file);
+  const maxArchiveBytes =
+    maxBytes + Math.min(maxEntries * 512, 64 * 1024 * 1024) + 65_557;
+  if (!archiveInfo.isFile() || archiveInfo.size > maxArchiveBytes)
+    throw new Error("Zip archive exceeds extraction limit.");
   const data = await readFile(file, { signal });
   const { count, cdSize, cdOffset } = locateEocd(data);
   if (count > maxEntries)
@@ -204,6 +228,8 @@ export async function extractZip(
   const cdEnd = cdOffset + cdSize;
   const planned: PlannedZipEntry[] = [];
   const seenFiles = new Set<string>();
+  const caseInsensitive =
+    process.platform === "win32" || process.platform === "darwin";
   let totalBytes = 0;
   let offset = cdOffset;
   for (let index = 0; index < count; index++) {
@@ -274,8 +300,9 @@ export async function extractZip(
       (compressed === 0 || size / compressed > maxCompressionRatio)
     )
       throw new Error("Zip archive exceeds extraction limit.");
-    if (seenFiles.has(target)) throw new Error("Unsafe zip entry.");
-    seenFiles.add(target);
+    const seenKey = caseInsensitive ? target.toLowerCase() : target;
+    if (seenFiles.has(seenKey)) throw new Error("Unsafe zip entry.");
+    seenFiles.add(seenKey);
     totalBytes += size;
     planned.push({
       target,
@@ -329,7 +356,14 @@ export async function extractZip(
         resolvedRoot,
         createdDirs,
       );
-      const handle = await open(entry.target, "wx", 0o700);
+      const openFlags =
+        process.platform === "win32"
+          ? "wx"
+          : constants.O_WRONLY |
+            constants.O_CREAT |
+            constants.O_EXCL |
+            constants.O_NOFOLLOW;
+      const handle = await open(entry.target, openFlags, 0o700);
       createdFiles.push(entry.target);
       try {
         await handle.writeFile(contents);

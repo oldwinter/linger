@@ -1,8 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { dayKey } from "@/lib/date-format";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
@@ -12,9 +14,13 @@ import {
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 
+import { workItemActivityText } from "./work-item-story";
 import { WorkItemStoryPage } from "./work-item-story-page";
 
 describe("WorkItemStoryPage", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
   it("shows the description, the story, and the room doing the work", async () => {
     const runtime = createTestTeamHubRuntime();
     const human = runtime.seed.identity.actors[0]!;
@@ -508,6 +514,29 @@ describe("WorkItemStoryPage", () => {
     expect(backLink).toHaveAttribute(
       "href",
       "/t/tenant-northstar/dashboard/workitem-return?view=list&priority=high&q=bug",
+    );
+  });
+
+  it("localizes timeline activity lines in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    expect(
+      workItemActivityText({
+        actor: { display_name: "Codex" },
+        kind: "created",
+      }),
+    ).toBe(zhCN.workItems.storyCreated.replace("{name}", "Codex"));
+    expect(
+      workItemActivityText({
+        actor: { display_name: "Codex" },
+        from_state: "open",
+        kind: "state_transitioned",
+        to_state: "in_progress",
+      }),
+    ).toBe(
+      zhCN.workItems.storyStateTransitioned
+        .replace("{name}", "Codex")
+        .replace("{from}", zhCN.workItems.storyStateOpen)
+        .replace("{to}", zhCN.workItems.storyStateInProgress),
     );
   });
 });

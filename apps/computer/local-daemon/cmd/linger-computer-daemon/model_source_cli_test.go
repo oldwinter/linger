@@ -98,6 +98,27 @@ func TestModelSourceCLICheckModelsApplyAndStatus(t *testing.T) {
 	if !strings.Contains(out.String(), `"mode":"subscription"`) {
 		t.Fatalf("unexpected subscription output: %s", out.String())
 	}
+
+	// 6. apply --mode subscription with BYOR runtime + status persistence
+	out.Reset()
+	code = runModelSourceCLI(t.Context(), []string{"apply", "--state-dir", stateDir, "--mode", "subscription", "--runtime", "gemini", "--json"}, nil, nil, &out)
+	if code != 0 {
+		t.Fatalf("BYOR subscription apply exited %d: %s", code, out.String())
+	}
+	var byorSubDoc map[string]any
+	if err := json.Unmarshal(out.Bytes(), &byorSubDoc); err != nil || byorSubDoc["mode"] != "subscription" || byorSubDoc["runtime"] != "gemini" {
+		t.Fatalf("unexpected BYOR subscription apply output: %s", out.String())
+	}
+
+	out.Reset()
+	code = runModelSourceCLI(t.Context(), []string{"status", "--state-dir", stateDir, "--json"}, nil, nil, &out)
+	if code != 0 {
+		t.Fatalf("BYOR subscription status exited %d: %s", code, out.String())
+	}
+	var byorStatusDoc map[string]any
+	if err := json.Unmarshal(out.Bytes(), &byorStatusDoc); err != nil || byorStatusDoc["mode"] != "subscription" || byorStatusDoc["runtime"] != "gemini" {
+		t.Fatalf("unexpected BYOR subscription status output: %s", out.String())
+	}
 }
 
 func TestModelSourceCLIApplyRuntimePathFlags(t *testing.T) {

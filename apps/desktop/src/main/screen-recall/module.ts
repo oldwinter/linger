@@ -22,6 +22,8 @@ import {
 
 const PURGE_SWEEP_INTERVAL_MS = 10 * 60_000;
 const HOUR_MS = 60 * 60_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_EXCLUSION_ENTRIES = 200;
 
 export interface ScreenRecallModuleOptions {
   readonly dataDir: string;
@@ -44,6 +46,7 @@ const noopCapturer: ScreenCapturer = {
 export class ScreenRecallModule implements Module {
   readonly name = "ScreenRecall";
   readonly dependsOn = ["Config"] as const;
+  readonly startAfter = ["WindowManager"] as const;
 
   readonly #store: RecallStore;
   readonly #pipeline: CapturePipeline;
@@ -59,6 +62,7 @@ export class ScreenRecallModule implements Module {
     this.#store = new RecallStore({
       dataDir: options.dataDir,
       now: this.#now,
+      deferLoad: true,
     });
     this.#pipeline = new CapturePipeline({
       capturer: options.capturer ?? noopCapturer,
@@ -69,16 +73,25 @@ export class ScreenRecallModule implements Module {
   }
 
   async start(ctx: ModuleContext): Promise<void> {
+    if (ctx.signal?.aborted) return;
     this.#ctx = ctx;
     this.#started = true;
-    this.purgeExpiredFrames();
+    this.#pipeline.resumePipeline();
+    await this.#store.loadMetaAsync();
+    if (!this.#started || ctx.signal?.aborted) return;
+    const config = this.#store.config();
+    if (config.enabled) {
+      await this.#store.loadRecordsAsync();
+      if (!this.#started || ctx.signal?.aborted) return;
+      this.purgeExpiredFrames();
+    }
     this.#scheduleAutoResume();
     this.#reconcileTimers();
     ctx.log.info("screen_recall.started", {
-      enabled: this.#store.config().enabled,
+      enabled: config.enabled,
       paused: this.#store.isPaused(),
-      retention_hours: this.#store.config().rawFrameRetentionHours,
-      records_indexed: this.#store.records().length,
+      retention_hours: config.rawFrameRetentionHours,
+      records_indexed: this.#store.stats().recordsIndexed,
     });
   }
 
@@ -87,6 +100,8 @@ export class ScreenRecallModule implements Module {
     this.#clearPollTimer();
     this.#clearPurgeTimer();
     this.#clearResumeTimer();
+    this.#pipeline.stop();
+    await this.#pipeline.waitForIdle();
     this.#ctx?.log.info("screen_recall.stopped", { reason });
   }
 
@@ -118,6 +133,9 @@ export class ScreenRecallModule implements Module {
       assertLoopbackOnlyUrl(patch.localOcrUrl);
     }
     const updated = this.#store.updateConfig(patch);
+    if (!updated.enabled) {
+      this.#pipeline.invalidateInFlight();
+    }
     if (patch.rawFrameRetentionHours !== undefined) {
       this.purgeExpiredFrames();
     }
@@ -139,6 +157,11 @@ export class ScreenRecallModule implements Module {
     if (existing.some((item) => item.toLowerCase() === trimmed.toLowerCase())) {
       return this.#store.config();
     }
+    if (existing.length >= MAX_EXCLUSION_ENTRIES) {
+      throw new Error(
+        `At most ${MAX_EXCLUSION_ENTRIES} blocked apps may be configured`,
+      );
+    }
     return this.updateConfig({
       exclusions: { blockedApps: [...existing, trimmed] },
     });
@@ -159,6 +182,11 @@ export class ScreenRecallModule implements Module {
     if (existing.includes(trimmed)) {
       return this.#store.config();
     }
+    if (existing.length >= MAX_EXCLUSION_ENTRIES) {
+      throw new Error(
+        `At most ${MAX_EXCLUSION_ENTRIES} blocked title patterns may be configured`,
+      );
+    }
     return this.updateConfig({
       exclusions: { blockedTitlePatterns: [...existing, trimmed] },
     });
@@ -174,6 +202,7 @@ export class ScreenRecallModule implements Module {
   pause(durationMs?: number): void {
     this.#store.pause(durationMs);
     this.#clearPollTimer();
+    this.#pipeline.invalidateInFlight();
     this.#scheduleAutoResume();
     this.#ctx?.log.info("screen_recall.paused", {
       duration_ms: durationMs ?? null,
@@ -193,6 +222,7 @@ export class ScreenRecallModule implements Module {
     readonly deletedRecords: number;
     readonly deletedFiles: number;
   } {
+    this.#pipeline.invalidateInFlight();
     const cutoffMs = this.#now() - HOUR_MS;
     const result = this.#store.deleteSince(cutoffMs);
     this.#pipeline.resetTracking();
@@ -221,6 +251,12 @@ export class ScreenRecallModule implements Module {
 
   async captureOnce(manual = false): Promise<CaptureTickOutcome> {
     try {
+      if (!this.#store.isMetaLoaded()) {
+        await this.#store.loadMetaAsync();
+      }
+      if (this.#store.config().enabled && !this.#store.isRecordsLoaded()) {
+        await this.#store.loadRecordsAsync();
+      }
       return await this.#pipeline.evaluateOnce(manual);
     } catch (error) {
       this.#ctx?.log.warn("screen_recall.capture_failed", {
@@ -256,12 +292,14 @@ export class ScreenRecallModule implements Module {
     this.#clearPurgeTimer();
     if (!this.#started) return;
 
-    this.#purgeTimer = setInterval(() => {
-      this.purgeExpiredFrames();
-    }, PURGE_SWEEP_INTERVAL_MS);
-    this.#purgeTimer.unref?.();
-
     const config = this.#store.config();
+    if (config.enabled || this.#store.stats().framesCaptured > 0) {
+      this.#purgeTimer = setInterval(() => {
+        this.purgeExpiredFrames();
+      }, PURGE_SWEEP_INTERVAL_MS);
+      this.#purgeTimer.unref?.();
+    }
+
     if (!config.enabled || this.#store.isPaused()) return;
 
     this.#pollTimer = setInterval(() => {
@@ -274,9 +312,17 @@ export class ScreenRecallModule implements Module {
     this.#clearResumeTimer();
     const untilIso = this.#store.pausedUntilIso();
     if (!untilIso || !this.#started) return;
-    const delayMs = Math.max(0, Date.parse(untilIso) - this.#now());
+    const untilMs = Date.parse(untilIso);
+    if (Number.isNaN(untilMs)) return;
+    const remainingMs = Math.max(0, untilMs - this.#now());
+    const delayMs = Math.min(remainingMs, MAX_TIMEOUT_MS);
     this.#resumeTimer = setTimeout(() => {
       this.#resumeTimer = undefined;
+      if (!this.#started) return;
+      if (this.#now() < untilMs) {
+        this.#scheduleAutoResume();
+        return;
+      }
       this.resume();
     }, delayMs);
     this.#resumeTimer.unref?.();

@@ -10,6 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
 type messageReactionResponse struct {
@@ -165,8 +166,17 @@ func TestAgentSendEmojiReactsOnceInItsRoom(t *testing.T) {
 	if after := countRows(t, env, `SELECT count(*) FROM room_events WHERE room_id=$1 AND event_type='message.reactions.changed'`, roomID); after != events {
 		t.Fatalf("repeat emoji appended events %d->%d", events, after)
 	}
-	if status, body := send("not_an_emoji", "invalid"); status != http.StatusBadRequest {
+	status, body := send("not_an_emoji", "invalid")
+	if status != http.StatusBadRequest {
 		t.Fatalf("invalid emoji status=%d body=%s", status, body)
+	}
+	var invalidErr teamhubagentapi.AgentApiErrorEnvelope
+	decode(t, body, &invalidErr)
+	if invalidErr.Error.Code != teamhubagentapi.AgentApiErrorCodeInvalidRequest ||
+		invalidErr.Error.Issues == nil || len(*invalidErr.Error.Issues) != 1 ||
+		(*invalidErr.Error.Issues)[0].Path != "emoji" ||
+		(*invalidErr.Error.Issues)[0].Code != "invalid_reaction" {
+		t.Fatalf("invalid emoji error envelope=%+v body=%s", invalidErr, body)
 	}
 	assertMemberRemovalSucceeds(t, env, alice, roomID, "actor_acme_official")
 	if status, body := send("heart", "removed"); status != http.StatusForbidden {

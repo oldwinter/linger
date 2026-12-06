@@ -1,9 +1,7 @@
 package app
 
 import (
-	"net"
 	"net/http"
-	"net/url"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -11,8 +9,14 @@ import (
 
 func (a *App) cors() gin.HandlerFunc {
 	allowed := make(map[string]struct{}, len(a.cfg.CORSAllowedOrigins))
-	for _, origin := range a.cfg.CORSAllowedOrigins {
-		allowed[origin] = struct{}{}
+	for _, rawOrigin := range a.cfg.CORSAllowedOrigins {
+		canonical, err := config.ParseCORSAllowedOrigins(rawOrigin)
+		if err != nil {
+			continue
+		}
+		for _, origin := range canonical {
+			allowed[origin] = struct{}{}
+		}
 	}
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
@@ -25,13 +29,13 @@ func (a *App) cors() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		_, explicitlyAllowed := allowed[canonicalOrigins[0]]
-		if !explicitlyAllowed && !isPrivateNetworkOrigin(canonicalOrigins[0]) {
+		if _, explicitlyAllowed := allowed[canonicalOrigins[0]]; !explicitlyAllowed {
 			c.Next()
 			return
 		}
-		// CORS with credentials cannot use a wildcard; only the verified exact Origin is reflected, and Vary
-		// stops shared caches from reusing one Origin's allowed response for another Origin.
+		// CORS with credentials cannot use a wildcard; only an explicitly configured
+		// exact Origin (scheme + host + port) is reflected, and Vary stops shared
+		// caches from reusing one Origin's allowed response for another Origin.
 		c.Header("Access-Control-Allow-Origin", origin)
 		c.Header("Access-Control-Allow-Credentials", "true")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
@@ -49,17 +53,4 @@ func (a *App) cors() gin.HandlerFunc {
 		}
 		c.Next()
 	}
-}
-
-func isPrivateNetworkOrigin(origin string) bool {
-	parsed, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	hostname := parsed.Hostname()
-	if hostname == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(hostname)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }

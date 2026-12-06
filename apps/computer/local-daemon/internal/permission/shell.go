@@ -2,6 +2,7 @@ package permission
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -32,50 +33,151 @@ const (
 // commands, and local steps, alone or chained by &&, ||, ;, | and newlines.
 // It reads only a small shell subset: plain words, single quotes, double
 // quotes without expansion, quoted heredocs, line continuations, and
-// redirections to files. Anything else goes to the review, and so do local
-// writes without a TeamHub step: they prepare a TeamHub command, and on
-// their own may write a script or hook the next command runs. cwd is the
-// directory the command runs in, or empty when the Runtime does not report
-// it; relative paths then go to the review too. The returned name is the
-// confirmed TeamHub command for ShellRunAlone.
+// redirections to files. Anything else goes to the review, and so do writes to
+// protected workspace paths or any local file/directory write that is not
+// explicitly consumed by a subsequent TeamHub CLI step (or written directly by
+// a pipeline fed by a TeamHub CLI step). cwd is the directory the command runs
+// in, or empty when the Runtime does not report it; relative paths then go to
+// the review too. The returned name is the confirmed TeamHub command for
+// ShellRunAlone.
 func Shell(command, cwd, workspace string, commands []TeamHubCommand) (ShellDecision, string) {
 	steps, ok := parseShell(command)
 	if !ok {
 		return ShellReview, ""
 	}
 	paths := shellPaths{workspace: workspace, places: []string{cwd}}
-	teamhub, writes, review, confirm := false, false, false, ""
+	review, confirm := false, ""
+	pipeFromTeamHub, pipeHeredocPending := false, false
+	writtenFiles := map[string]bool{}
+	createdDirs := map[string]struct{}{}
+	var teamhubUsedPaths []string
+
 	for _, step := range steps {
-		switch {
-		case step.words[0] == "teamhub":
-			teamhub = true
-			allowed := teamhubCommand(step.words, commands)
-			switch {
-			case allowed == nil || !paths.redirects(step):
+		if !step.pipeIn {
+			pipeFromTeamHub = false
+			if pipeHeredocPending {
 				review = true
-			case allowed.Confirm && confirm == "":
+				pipeHeredocPending = false
+			}
+		}
+		switch {
+		case isBareShellTeamHub(step.words[0]):
+			pipeHeredocPending = false
+			allowed := teamhubCommand(step.words, commands)
+			if allowed == nil {
+				review = true
+				pipeFromTeamHub = false
+				continue
+			}
+			inputs, outputs, okPaths := paths.teamhubStepPaths(step, allowed)
+			if !okPaths {
+				review = true
+				pipeFromTeamHub = false
+				continue
+			}
+			if allowed.Confirm && confirm == "" {
 				confirm = "teamhub " + strings.Join(allowed.Path, " ")
 			}
+			for _, ref := range inputs {
+				if _, written := writtenFiles[ref]; written {
+					writtenFiles[ref] = true
+				}
+				teamhubUsedPaths = append(teamhubUsedPaths, ref)
+			}
+			teamhubUsedPaths = append(teamhubUsedPaths, outputs...)
+			pipeFromTeamHub = step.pipeOut
 		case paths.cd(step):
+			if pipeHeredocPending {
+				review = true
+				pipeHeredocPending = false
+			}
+			pipeFromTeamHub = false
 		case readOnlyStep(step):
 			if step.words[0] == "cd" {
 				// It left the workspace or the known directory, so relative
 				// paths after it are reviewed.
 				paths.places = append(paths.places, "")
 			}
-		case paths.write(step):
-			writes = true
+			if !step.pipeOut {
+				if pipeHeredocPending {
+					review = true
+					pipeHeredocPending = false
+				}
+				pipeFromTeamHub = false
+			}
 		default:
+			dirs, files, okWrite := paths.write(step)
+			if !okWrite {
+				review = true
+				pipeFromTeamHub = false
+				pipeHeredocPending = false
+				continue
+			}
+			if step.heredoc && len(dirs) == 0 && len(files) == 0 {
+				if !step.pipeOut {
+					review = true
+				} else {
+					pipeHeredocPending = true
+				}
+				pipeFromTeamHub = false
+				continue
+			}
+			if step.pipeIn && pipeFromTeamHub && len(dirs) == 0 {
+				// Direct output of a TeamHub pipeline saved to non-protected workspace file(s).
+				teamhubUsedPaths = append(teamhubUsedPaths, files...)
+				pipeFromTeamHub = step.pipeOut
+				continue
+			}
+			for _, dir := range dirs {
+				createdDirs[dir] = struct{}{}
+			}
+			for _, file := range files {
+				writtenFiles[file] = false
+			}
+			pipeFromTeamHub = false
+			if !step.pipeOut {
+				pipeHeredocPending = false
+			}
+		}
+	}
+	if pipeHeredocPending {
+		review = true
+	}
+	for _, consumed := range writtenFiles {
+		if !consumed {
 			review = true
+			break
+		}
+	}
+	if !review && len(createdDirs) > 0 {
+		for dir := range createdDirs {
+			used := false
+			for _, target := range teamhubUsedPaths {
+				if target == dir || strings.HasPrefix(target, dir+"/") {
+					used = true
+					break
+				}
+			}
+			if !used {
+				review = true
+				break
+			}
 		}
 	}
 	switch {
 	case review && confirm != "":
 		return ShellRunAlone, confirm
-	case review, writes && !teamhub:
+	case review:
 		return ShellReview, ""
 	}
 	return ShellAllow, ""
+}
+
+// isBareShellTeamHub reports whether word names the native TeamHub CLI in a
+// POSIX or Git Bash command. Unlike ShellPowerShell, Shell does not reject
+// cmd.exe metacharacters, so teamhub.cmd must always go to review.
+func isBareShellTeamHub(word string) bool {
+	return word == "teamhub" || strings.EqualFold(word, "teamhub.exe")
 }
 
 // tccutil resets privacy grants; an AppleScript aimed at System Settings can
@@ -116,12 +218,18 @@ func RunAloneMessage(confirm string) string {
 // teamhubCommand returns the longest allowed command path the words start
 // with, or nil.
 func teamhubCommand(words []string, commands []TeamHubCommand) *TeamHubCommand {
+	if len(words) > 1 && isMutatingTeamHubHerdrCorePath(words[1:]) {
+		return nil
+	}
 	var match *TeamHubCommand
 	for index, command := range commands {
 		if len(words) > len(command.Path) && slices.Equal(words[1:1+len(command.Path)], command.Path) &&
 			(match == nil || len(command.Path) > len(match.Path)) {
 			match = &commands[index]
 		}
+	}
+	if match != nil && isMutatingTeamHubHerdrCorePath(match.Path) {
+		return nil
 	}
 	return match
 }
@@ -344,39 +452,194 @@ type shellPaths struct {
 	places    []string
 }
 
-func (p *shellPaths) inside(path string) bool {
-	if path == "" || slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
-		return false
+// normalizeMSYSDrivePath converts a Git Bash / MSYS drive path such as
+// "/c/Users/alice/work" into "C:\Users\alice\work" when workspace is a
+// Windows drive path, leaving POSIX paths and non-drive paths untouched.
+func normalizeMSYSDrivePath(path, workspace string) string {
+	if len(workspace) < 3 || workspace[1] != ':' || (workspace[2] != '\\' && workspace[2] != '/') {
+		return path
 	}
-	// A leading slash or backslash is rooted in POSIX/Git Bash shells and
-	// drive-relative on Windows, never a path relative to the workspace.
-	if (strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\`)) && !filepath.IsAbs(path) {
-		return false
+	if len(path) < 3 || path[0] != '/' || path[2] != '/' {
+		return path
 	}
-	for _, place := range p.places {
-		resolved := path
-		if !filepath.IsAbs(path) {
-			if place == "" {
-				return false
-			}
-			resolved = filepath.Join(place, path)
-		}
-		if !withinWorkspace(p.workspace, filepath.Clean(resolved)) {
-			return false
-		}
+	drive := path[1]
+	if !((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')) {
+		return path
 	}
-	return true
+	return strings.ToUpper(string(drive)) + ":" + strings.ReplaceAll(path[2:], "/", `\`)
 }
 
-// redirects reports whether every redirection reads or writes a workspace
-// file or /dev/null.
-func (p *shellPaths) redirects(step shellStep) bool {
+func (p *shellPaths) resolveWorkspaceRelative(raw string, checkProtected bool) (string, bool) {
+	if raw == "" || slices.Contains(strings.Split(filepath.ToSlash(raw), "/"), "..") {
+		return "", false
+	}
+	raw = normalizeMSYSDrivePath(raw, p.workspace)
+	// A leading slash or backslash is rooted in POSIX/Git Bash shells and
+	// drive-relative on Windows, never a path relative to the workspace.
+	if (strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`)) && !filepath.IsAbs(raw) {
+		return "", false
+	}
+	if p.workspace == "" || !filepath.IsAbs(p.workspace) {
+		return "", false
+	}
+	root, err := finalpath.Resolve(p.workspace)
+	if err != nil {
+		return "", false
+	}
+	primary := ""
+	for _, place := range p.places {
+		rel, ok := resolveSinglePlace(p.workspace, root, place, raw, checkProtected)
+		if !ok {
+			return "", false
+		}
+		primary = rel
+	}
+	return primary, len(p.places) > 0
+}
+
+func (p *shellPaths) resolveCurrentWorkspaceRelative(raw string) (string, bool) {
+	if len(p.places) == 0 || raw == "" || slices.Contains(strings.Split(filepath.ToSlash(raw), "/"), "..") {
+		return "", false
+	}
+	raw = normalizeMSYSDrivePath(raw, p.workspace)
+	if (strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`)) && !filepath.IsAbs(raw) {
+		return "", false
+	}
+	if p.workspace == "" || !filepath.IsAbs(p.workspace) {
+		return "", false
+	}
+	root, err := finalpath.Resolve(p.workspace)
+	if err != nil {
+		return "", false
+	}
+	return resolveSinglePlace(p.workspace, root, p.places[len(p.places)-1], raw, true)
+}
+
+func resolveSinglePlace(workspace, resolvedRoot, place, raw string, checkProtected bool) (string, bool) {
+	resolved := raw
+	if !filepath.IsAbs(raw) {
+		if place == "" {
+			return "", false
+		}
+		resolved = filepath.Join(place, raw)
+	}
+	cleaned := filepath.Clean(resolved)
+	lexRel, err := filepath.Rel(workspace, cleaned)
+	if err != nil || lexRel == ".." || strings.HasPrefix(lexRel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	if checkProtected && (lexRel == "." || IsProtectedWorkspacePath(lexRel)) {
+		return "", false
+	}
+	realPath, ok := resolveWorkspacePath(cleaned)
+	if !ok {
+		return "", false
+	}
+	realRel, err := filepath.Rel(resolvedRoot, realPath)
+	if err != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	if checkProtected && (realRel == "." || IsProtectedWorkspacePath(realRel)) {
+		return "", false
+	}
+	return path.Clean(filepath.ToSlash(realRel)), true
+}
+
+func (p *shellPaths) inside(target string) bool {
+	_, ok := p.resolveWorkspaceRelative(target, false)
+	return ok
+}
+
+func (p *shellPaths) writableInside(target string) (string, bool) {
+	return p.resolveWorkspaceRelative(target, true)
+}
+
+// redirects reports whether every redirection stays inside non-protected
+// workspace paths (or /dev/null for outputs) and returns resolved output paths.
+func (p *shellPaths) redirects(step shellStep) ([]string, bool) {
+	var outputs []string
 	for _, redirect := range step.redirects {
-		if redirect.op != "2>&1" && !(redirect.target == "/dev/null" && redirect.op != "<") && !p.inside(redirect.target) {
-			return false
+		if redirect.op == "2>&1" || (redirect.target == "/dev/null" && redirect.op != "<") {
+			continue
+		}
+		rel, ok := p.writableInside(redirect.target)
+		if !ok {
+			return nil, false
+		}
+		if redirect.op != "<" {
+			outputs = append(outputs, rel)
 		}
 	}
-	return true
+	return outputs, true
+}
+
+// teamhubStepPaths validates redirects and output flags of a TeamHub CLI step
+// against non-protected workspace paths, and returns workspace-relative input
+// and output file paths explicitly referenced by the step.
+func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (inputs []string, outputs []string, ok bool) {
+	redirOuts, ok := p.redirects(step)
+	if !ok {
+		return nil, nil, false
+	}
+	outputs = append(outputs, redirOuts...)
+	for _, redirect := range step.redirects {
+		if redirect.op == "<" {
+			if rel, valid := p.resolveCurrentWorkspaceRelative(redirect.target); valid {
+				inputs = append(inputs, rel)
+			}
+		}
+	}
+	args := step.words[1+len(allowed.Path):]
+	afterDoubleDash := false
+	isPositionalInputCmd := slices.Equal(allowed.Path, []string{"docs", "image", "put"}) ||
+		slices.Equal(allowed.Path, []string{"docs", "file", "put"}) ||
+		slices.Equal(allowed.Path, []string{"gdrive", "upload"})
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			flag, eqVal, hasEq := strings.Cut(arg, "=")
+			switch {
+			case flag == "-o" || flag == "--output" || flag == "--output-file" || strings.HasSuffix(flag, "-output"):
+				val := eqVal
+				if !hasEq {
+					if i+1 >= len(args) {
+						return nil, nil, false
+					}
+					i++
+					val = args[i]
+				}
+				if val != "/dev/null" {
+					rel, valid := p.writableInside(val)
+					if !valid {
+						return nil, nil, false
+					}
+					outputs = append(outputs, rel)
+				}
+			case flag == "-f" || flag == "--file" || flag == "--attach" || strings.HasSuffix(flag, "-file"):
+				val := eqVal
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i]
+				}
+				if val != "" && val != "-" {
+					if rel, valid := p.resolveCurrentWorkspaceRelative(val); valid {
+						inputs = append(inputs, rel)
+					}
+				}
+			}
+			continue
+		}
+		if isPositionalInputCmd {
+			if rel, valid := p.resolveCurrentWorkspaceRelative(arg); valid {
+				inputs = append(inputs, rel)
+			}
+		}
+	}
+	return inputs, outputs, true
 }
 
 // cd follows a cd into the workspace.
@@ -385,53 +648,71 @@ func (p *shellPaths) cd(step shellStep) bool {
 	if words[0] != "cd" || len(words) != 2 || step.pipeIn || step.pipeOut || step.heredoc || len(step.redirects) > 0 || !p.inside(words[1]) {
 		return false
 	}
+	target := normalizeMSYSDrivePath(words[1], p.workspace)
 	for _, place := range p.places {
-		if filepath.IsAbs(words[1]) {
-			p.places = append(p.places, filepath.Clean(words[1]))
+		if filepath.IsAbs(target) {
+			p.places = append(p.places, filepath.Clean(target))
 			break
 		}
-		p.places = append(p.places, filepath.Join(place, words[1]))
+		p.places = append(p.places, filepath.Join(place, target))
 	}
 	return true
 }
 
-// write reports whether a step writes only workspace files: mkdir -p, a
-// heredoc written with cat or tee, or a read-only command's output.
-func (p *shellPaths) write(step shellStep) bool {
+// write reports whether a step writes only non-protected workspace files:
+// mkdir -p, a heredoc written with cat or tee, or a read-only command's output.
+func (p *shellPaths) write(step shellStep) (dirs []string, files []string, ok bool) {
 	name, args := step.words[0], step.words[1:]
-	if name == "cd" || !p.redirects(step) {
-		return false
+	if name == "cd" {
+		return nil, nil, false
+	}
+	redirOuts, ok := p.redirects(step)
+	if !ok {
+		return nil, nil, false
 	}
 	switch name {
 	case "mkdir":
-		paths := 0
 		for _, arg := range args {
 			switch {
 			case arg == "-p":
-			case strings.HasPrefix(arg, "-") || !p.inside(arg):
-				return false
+			case strings.HasPrefix(arg, "-"):
+				return nil, nil, false
 			default:
-				paths++
+				rel, valid := p.writableInside(arg)
+				if !valid {
+					return nil, nil, false
+				}
+				dirs = append(dirs, rel)
 			}
 		}
-		return paths > 0 && !step.heredoc && !step.pipeIn
+		return dirs, redirOuts, len(dirs) > 0 && !step.heredoc && !step.pipeIn
 	case "tee":
-		paths := 0
 		for _, arg := range args {
 			switch {
 			case arg == "-a":
-			case strings.HasPrefix(arg, "-") || !p.inside(arg):
-				return false
+			case strings.HasPrefix(arg, "-"):
+				return nil, nil, false
 			default:
-				paths++
+				rel, valid := p.writableInside(arg)
+				if !valid {
+					return nil, nil, false
+				}
+				files = append(files, rel)
 			}
 		}
-		return paths > 0 && step.heredoc != step.pipeIn
+		files = append(files, redirOuts...)
+		return nil, files, len(files) > 0 && step.heredoc != step.pipeIn
 	}
 	if step.heredoc {
-		return name == "cat" && len(args) == 0 && !step.pipeIn
+		if name == "cat" && len(args) == 0 && !step.pipeIn {
+			return nil, redirOuts, true
+		}
+		return nil, nil, false
 	}
-	return readOnlyCommand(step.words)
+	if len(redirOuts) > 0 && readOnlyCommand(step.words) {
+		return nil, redirOuts, true
+	}
+	return nil, nil, false
 }
 
 // readOnlyStep reports whether a step only reads: a read-only command whose
@@ -518,36 +799,27 @@ func readOnlyCommand(words []string) bool {
 	return false
 }
 
-// withinWorkspace reports whether an absolute path stays in the workspace,
-// following the links of the part of it that already exists.
-func withinWorkspace(workspace, path string) bool {
-	if workspace == "" || !filepath.IsAbs(workspace) || !filepath.IsAbs(path) {
-		return false
+// resolveWorkspacePath resolves symlinks on the longest existing prefix of an
+// absolute path and rejoins any non-existent suffix segments.
+func resolveWorkspacePath(target string) (string, bool) {
+	if !filepath.IsAbs(target) {
+		return "", false
 	}
-	root, err := finalpath.Resolve(workspace)
-	if err != nil {
-		return false
-	}
-	existing, rest := path, ""
+	existing, rest := target, ""
 	for {
 		if _, err := os.Lstat(existing); err == nil {
 			break
 		}
 		parent := filepath.Dir(existing)
 		if parent == existing {
-			return false
+			return "", false
 		}
 		rest = filepath.Join(filepath.Base(existing), rest)
 		existing = parent
 	}
 	resolved, err := finalpath.Resolve(existing)
 	if err != nil {
-		return false
+		return "", false
 	}
-	return lexicallyWithin(root, filepath.Join(resolved, rest))
-}
-
-func lexicallyWithin(root, path string) bool {
-	relative, err := filepath.Rel(root, path)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+	return filepath.Join(resolved, rest), true
 }

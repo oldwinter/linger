@@ -154,11 +154,11 @@ export function PdfPreviewAdapter({
       .then((nextDocument) => {
         if (!nextDocument) return;
         if (!active) {
-          void task?.destroy();
+          void Promise.resolve(task?.destroy()).catch(() => undefined);
           return;
         }
         if (nextDocument.numPages > maxPdfPages) {
-          void task?.destroy();
+          void Promise.resolve(task?.destroy()).catch(() => undefined);
           throw new Error(translate(m.pdfTooManyPages, { max: maxPdfPages }));
         }
         setDocument(nextDocument);
@@ -182,7 +182,7 @@ export function PdfPreviewAdapter({
       });
     return () => {
       active = false;
-      void task?.destroy();
+      void Promise.resolve(task?.destroy()).catch(() => undefined);
     };
   }, [blob, readingPosition]);
 

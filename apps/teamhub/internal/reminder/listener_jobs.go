@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,9 +33,18 @@ const (
 	listenerMaxAttempts   = 4
 	listenerErrorBackoff  = 60 // seconds added to the interval after a failed poll
 	listenerPollGridGuard = 30 * time.Second
+	// maxRateLimitBackoff bounds upstream Retry-After headers so a malformed or
+	// extreme provider header cannot silence a listener for days or years.
+	maxRateLimitBackoff = time.Hour
+	// maxListenerPollEnqueuePerSweep bounds one sweep transaction so a large
+	// downtime backlog drains across sweeps without holding a single long tx.
+	maxListenerPollEnqueuePerSweep = 500
 	// maxEventsPerPoll caps the events one poll routes; the rest wait in the
 	// cursor for the next poll.
 	maxEventsPerPoll = 25
+	// maxPendingEventsPerCursor bounds queued events persisted inside poll_cursor
+	// so a pathological provider burst cannot bloat the cursor row unboundedly.
+	maxPendingEventsPerCursor = 1000
 )
 
 type pollCursor struct {
@@ -96,6 +106,9 @@ func (SweepArgs) InsertOpts() river.InsertOpts {
 // While configured reports false, the sweep enqueues no poll and a poll returns
 // without calling Composio.
 func AddListenerJobWorkers(workers *river.Workers, service *Service, provider *composio.Client, router EventRouter, logger *slog.Logger, configured func() bool) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	jobs.AddWorkerWhen[PollArgs](workers, configured, &pollWorker{service: service, provider: provider, router: router, logger: logger})
 	jobs.AddWorkerWhen[SweepArgs](workers, configured, &sweepWorker{service: service})
 }
@@ -123,13 +136,18 @@ func (w *sweepWorker) Work(ctx context.Context, job *river.Job[SweepArgs]) error
 	if err != nil {
 		return err
 	}
+	enqueued := 0
 	for _, row := range rows {
 		if !row.RoutineEnabled {
 			continue
 		}
+		if enqueued >= maxListenerPollEnqueuePerSweep {
+			break
+		}
 		if err := jobs.InsertTx(ctx, tx, PollArgs{BindingID: row.ID}, nil); err != nil {
 			return err
 		}
+		enqueued++
 	}
 	return tx.Commit(ctx)
 }
@@ -142,6 +160,13 @@ type pollWorker struct {
 	logger   *slog.Logger
 }
 
+func (w *pollWorker) log() *slog.Logger {
+	if w.logger != nil {
+		return w.logger
+	}
+	return slog.Default()
+}
+
 // Timeout bounds provider paging and body hydration on the shared external queue.
 func (*pollWorker) Timeout(*river.Job[PollArgs]) time.Duration { return 5 * time.Minute }
 
@@ -150,7 +175,7 @@ func (w *pollWorker) Work(ctx context.Context, job *river.Job[PollArgs]) error {
 	var failed *listenerPollFailed
 	if errors.As(err, &failed) {
 		// The binding already waits out its backoff; a sweep polls it again.
-		w.logger.Warn("routine listener poll failed", "binding_id", job.Args.BindingID, "error", failed.cause)
+		w.log().Warn("routine listener poll failed", "binding_id", job.Args.BindingID, "error", failed.cause)
 		return nil
 	}
 	return err
@@ -207,7 +232,7 @@ func (s *Service) pollBinding(ctx context.Context, provider *composio.Client, ro
 	if !read.cursor.bootstrapped() {
 		read.cursor = cursor // defensive: fetchers must bootstrap, never lose the old cursor
 	}
-	matched := read.cursor.Pending
+	matched := slices.Clone(read.cursor.Pending)
 	for _, event := range read.events {
 		if MatchEvent(target.spec, event) {
 			matched = append(matched, event)
@@ -217,8 +242,12 @@ func (s *Service) pollBinding(ctx context.Context, provider *composio.Client, ro
 	shown := matched
 	fastPoll := read.nextPoll
 	if len(shown) > maxEventsPerPoll {
-		shown = shown[:maxEventsPerPoll]
-		read.cursor.Pending = matched[maxEventsPerPoll:]
+		overflow := matched[maxEventsPerPoll:]
+		if len(overflow) > maxPendingEventsPerCursor {
+			overflow = overflow[:maxPendingEventsPerCursor]
+		}
+		shown = slices.Clone(matched[:maxEventsPerPoll])
+		read.cursor.Pending = slices.Clone(overflow)
 		fastPoll = time.Minute
 	}
 	for i := range shown {
@@ -329,11 +358,17 @@ func (s *Service) commitPoll(ctx context.Context, binding store.RoomRoutineListe
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	if _, err := queries.GetRoomRoutineListener(ctx, binding.ID); err != nil {
+	lockedBinding, err := queries.GetRoomRoutineListener(ctx, binding.ID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		return err
+	}
+	// Guard against a concurrent or rescued poll that already advanced this
+	// binding's cursor while our provider read was in flight.
+	if lockedBinding.PollCursor != binding.PollCursor {
+		return nil
 	}
 	if err := cursor.Grant.Check(ctx, queries); errors.Is(err, ErrGrantRevoked) {
 		return nil
@@ -355,7 +390,7 @@ func (s *Service) commitPoll(ctx context.Context, binding store.RoomRoutineListe
 			continue
 		}
 		_, derr := queries.GetRoutineEventDelivery(ctx, store.GetRoutineEventDeliveryParams{
-			RoutineID: record.ID, Source: event.Source, UpstreamEventID: event.EventID,
+			RoutineID: current.ID, Source: event.Source, UpstreamEventID: event.EventID,
 		})
 		if errors.Is(derr, pgx.ErrNoRows) {
 			pending = append(pending, event)
@@ -366,7 +401,7 @@ func (s *Service) commitPoll(ctx context.Context, binding store.RoomRoutineListe
 		}
 	}
 	if len(pending) > 0 {
-		if err := routeListenerEventsTx(ctx, tx, queries, record, pending, router); err != nil {
+		if err := routeListenerEventsTx(ctx, tx, queries, current, pending, router); err != nil {
 			return err
 		}
 	}
@@ -426,8 +461,14 @@ func fetchSlack(ctx context.Context, provider *composio.Client, ca string, spec 
 	if err != nil {
 		return pollRead{}, err
 	}
-	if cursor.Channels == nil {
-		cursor.Channels = map[string]string{}
+	channelsMap := maps.Clone(cursor.Channels)
+	if channelsMap == nil {
+		channelsMap = map[string]string{}
+	}
+	cursor.Channels = channelsMap
+	if cursor.Slack != nil {
+		copied := *cursor.Slack
+		cursor.Slack = &copied
 	}
 	if len(channels) == 0 {
 		return pollRead{cursor: cursor}, nil
@@ -550,9 +591,11 @@ func fetchGmail(ctx context.Context, provider *composio.Client, ca string, spec 
 // sync to the deltaLink without emitting events; incremental polls report
 // messages created after the listener was created.
 func fetchOutlook(ctx context.Context, provider *composio.Client, ca string, spec ListenerSpec, cursor pollCursor) (pollRead, error) {
-	if cursor.Channels == nil {
-		cursor.Channels = map[string]string{}
+	channels := maps.Clone(cursor.Channels)
+	if channels == nil {
+		channels = map[string]string{}
 	}
+	cursor.Channels = channels
 	if cursor.Channels["since"] == "" {
 		cursor.Channels["since"] = time.Now().UTC().Format(time.RFC3339Nano)
 		// Commit the boundary before any remote request can fail.
@@ -831,10 +874,11 @@ func (s *Service) fetchListenerPoll(ctx context.Context, provider *composio.Clie
 		return pollRead{cursor: cursor, nextPoll: time.Minute}, nil
 	}
 	if spec.Type == ListenerFeishuMail {
-		if s.feishuMail == nil {
+		feishuFeed := s.getFeishuMail()
+		if feishuFeed == nil {
 			return pollRead{}, errors.New("Feishu Mail listeners are not configured")
 		}
-		return fetchFeishuMail(ctx, s.feishuMail, ca, cursor)
+		return fetchFeishuMail(ctx, feishuFeed, ca, cursor)
 	}
 	fetch := pollFetchers[spec.Type]
 	if fetch == nil {
@@ -846,7 +890,7 @@ func (s *Service) fetchListenerPoll(ctx context.Context, provider *composio.Clie
 func pollFailureDelay(interval time.Duration, cause error) time.Duration {
 	var limited *composio.RateLimitError
 	if errors.As(cause, &limited) {
-		return max(time.Minute, limited.RetryAfter)
+		return min(maxRateLimitBackoff, max(time.Minute, limited.RetryAfter))
 	}
 	return interval + listenerErrorBackoff*time.Second
 }
@@ -868,7 +912,14 @@ type FeishuMailFeed interface {
 }
 
 // SetFeishuMailFeed lets Feishu Mail listeners read their inboxes.
-func (s *Service) SetFeishuMailFeed(feed FeishuMailFeed) { s.feishuMail = feed }
+func (s *Service) SetFeishuMailFeed(feed FeishuMailFeed) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.feishuMail = feed
+	s.mu.Unlock()
+}
 
 // Feishu Mail: the inbox has no delta API, so each poll reads the newest
 // inbox mail since a received-time watermark. The first poll only records the
@@ -878,9 +929,11 @@ func (s *Service) SetFeishuMailFeed(feed FeishuMailFeed) { s.feishuMail = feed }
 // polls, and the watermark moves to the backlog's newest mail only once all
 // of it is read, so no mail newer than the old watermark is skipped.
 func fetchFeishuMail(ctx context.Context, feed FeishuMailFeed, ca string, cursor pollCursor) (pollRead, error) {
-	if cursor.Channels == nil {
-		cursor.Channels = map[string]string{}
+	channels := maps.Clone(cursor.Channels)
+	if channels == nil {
+		channels = map[string]string{}
 	}
+	cursor.Channels = channels
 	if cursor.Channels["since"] == "" {
 		cursor.Channels["since"] = time.Now().UTC().Format(time.RFC3339Nano)
 		return pollRead{cursor: cursor, nextPoll: time.Minute}, nil

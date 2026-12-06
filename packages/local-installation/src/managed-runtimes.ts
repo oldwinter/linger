@@ -1,17 +1,19 @@
-import {
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  realpath,
-  stat,
-} from "node:fs/promises";
+import { mkdtemp, readdir, rm, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { readLinkedRuntimes, readSetupChoice } from "./setup-selection.js";
-import { privateDirectory, readPrivate } from "./instance.js";
+import { privateDirectory } from "./instance.js";
 import {
+  readBoundedOwnedRegularFile,
+  readPrivateFile,
+} from "./private-files.js";
+import {
+  effectiveLingerAppVersion,
+  resolveEffectiveToolSource,
+} from "./localmodels-active.js";
+import {
+  configuredDevTool,
   localmodelsStateDirectory,
   localmodelsToolsDirectory,
   pinnedToolSource,
@@ -275,6 +277,17 @@ function isWithinRoot(baseDir: string, executable: string | null): boolean {
   );
 }
 
+function isSameOrWithinRoot(baseDir: string, target: string): boolean {
+  if (!target || !path.isAbsolute(target)) return false;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(target);
+  const same =
+    process.platform === "win32"
+      ? resolvedBase.toLowerCase() === resolvedTarget.toLowerCase()
+      : resolvedBase === resolvedTarget;
+  return same || isWithinRoot(resolvedBase, resolvedTarget);
+}
+
 function isManagedExecutable(home: string, executable: string | null): boolean {
   return isWithinRoot(root(home), executable);
 }
@@ -318,8 +331,12 @@ export async function readModelSourceRuntimeHints(
   home: string,
 ): Promise<ModelSourceRuntimeHints> {
   try {
-    const raw = await readPrivate(
+    const raw = await readPrivateFile(
       path.join(localmodelsStateDirectory(home), "model-source.json"),
+      {
+        maxBytes: 64 * 1024,
+        invalidMessage: "model-source.json must be a private owned file",
+      },
     );
     if (!raw) return { environment: {}, runtimePaths: {} };
     const parsed = JSON.parse(raw) as {
@@ -327,7 +344,12 @@ export async function readModelSourceRuntimeHints(
       environment?: unknown;
       runtime_paths?: unknown;
     };
-    if (parsed.schema !== "localmodels.model-source/v1") {
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      parsed.schema !== "localmodels.model-source/v1"
+    ) {
       return { environment: {}, runtimePaths: {} };
     }
     const stateDir = localmodelsStateDirectory(home);
@@ -349,17 +371,24 @@ export async function readModelSourceRuntimeHints(
       path.join(sharedLocalmodels, "state", "gateway-home"),
     ];
     const environment: Record<string, string> = {};
-    if (parsed.environment && typeof parsed.environment === "object") {
+    if (
+      parsed.environment &&
+      typeof parsed.environment === "object" &&
+      !Array.isArray(parsed.environment)
+    ) {
       for (const key of [
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
         "PI_CODING_AGENT_DIR",
       ]) {
+        if (!Object.prototype.hasOwnProperty.call(parsed.environment, key)) {
+          continue;
+        }
         const val = (parsed.environment as Record<string, unknown>)[key];
         if (typeof val !== "string" || !path.isAbsolute(val)) continue;
         if (
           key !== "PI_CODING_AGENT_DIR" &&
-          legacyBifrostHomes.some((legacy) => isWithinRoot(legacy, val))
+          legacyBifrostHomes.some((legacy) => isSameOrWithinRoot(legacy, val))
         ) {
           continue;
         }
@@ -367,8 +396,17 @@ export async function readModelSourceRuntimeHints(
       }
     }
     const runtimePaths: Partial<Record<NativeRuntime, string>> = {};
-    if (parsed.runtime_paths && typeof parsed.runtime_paths === "object") {
+    if (
+      parsed.runtime_paths &&
+      typeof parsed.runtime_paths === "object" &&
+      !Array.isArray(parsed.runtime_paths)
+    ) {
       for (const runtime of ["codex", "claude", "pi"] as const) {
+        if (
+          !Object.prototype.hasOwnProperty.call(parsed.runtime_paths, runtime)
+        ) {
+          continue;
+        }
         const val = (parsed.runtime_paths as Record<string, unknown>)[runtime];
         if (typeof val === "string" && path.isAbsolute(val)) {
           runtimePaths[runtime] = val;
@@ -889,7 +927,11 @@ export async function installNativeRuntime(
         result: planned,
         onEvent: options.onEvent,
       });
-    const plan = JSON.parse(await readFile(file, "utf8")) as {
+    const planRaw = await readBoundedOwnedRegularFile(file, {
+      maxBytes: 1024 * 1024,
+      invalidMessage: "Harness plan file is invalid or oversized.",
+    });
+    const plan = JSON.parse(planRaw.toString("utf8")) as {
       schema: string;
       id: string;
       runtime: string;
@@ -1161,9 +1203,23 @@ export async function prepareRuntime(
         signal: options.signal,
       });
       const obs = observations?.find((item) => item.type === runtime);
+      const lingerVersion = effectiveLingerAppVersion(
+        options.env ?? process.env,
+      );
       const baseline =
         dependencies.runtimeBaselines?.[runtime] ??
-        pinnedToolSource()?.runtimeBaselines?.[runtime];
+        (configuredDevTool()
+          ? undefined
+          : (
+              await resolveEffectiveToolSource(
+                options.home,
+                pinnedToolSource(),
+                {
+                  retireStale: false,
+                  ...(lingerVersion ? { lingerVersion } : {}),
+                },
+              )
+            ).source?.runtimeBaselines?.[runtime]);
       const compatibleVersion =
         !baseline || semverAtLeast(obs?.version, baseline);
       const compatibleStatus =

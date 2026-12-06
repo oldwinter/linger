@@ -6,7 +6,6 @@ import {
   ArrowRight01Icon,
   Award01Icon,
   EyeIcon,
-  HeadphonesIcon,
   Idea01Icon,
   KeyboardIcon,
   LanguageSkillIcon,
@@ -17,11 +16,19 @@ import {
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { Suspense, type ReactNode } from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import {
   isLocalAiLabPath,
@@ -31,6 +38,27 @@ import {
 import { SaveDiagnosticsButton } from "./save-diagnostics-button";
 import { settingsMessages } from "./settings.messages";
 
+type NavScrollFade = "none" | "left" | "right" | "both";
+
+const NAV_SCROLL_FADE_CLASS: Record<NavScrollFade, string> = {
+  none: "",
+  left: "max-md:[mask-image:linear-gradient(to_right,transparent_0,black_24px,black_100%)]",
+  right:
+    "max-md:[mask-image:linear-gradient(to_right,black_0,black_calc(100%-24px),transparent_100%)]",
+  both: "max-md:[mask-image:linear-gradient(to_right,transparent_0,black_24px,black_calc(100%-24px),transparent_100%)]",
+};
+
+function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
+  const maxScrollLeft = nav.scrollWidth - nav.clientWidth;
+  if (maxScrollLeft <= 1) return "none";
+  const canScrollLeft = nav.scrollLeft > 1;
+  const canScrollRight = nav.scrollLeft < maxScrollLeft - 1;
+  if (canScrollLeft && canScrollRight) return "both";
+  if (canScrollLeft) return "left";
+  if (canScrollRight) return "right";
+  return "none";
+}
+
 /** Settings is a page in the Space shell: its own sections beside the rail. */
 export function SettingsLayout() {
   const { pathname } = useLocation();
@@ -38,21 +66,67 @@ export function SettingsLayout() {
   const labOptedIn = useLocalAiLabEnabled();
   const onLabRoute = isLocalAiLabPath(pathname);
   const showLocalAiLab = labOptedIn || onLabRoute;
+  const navRef = useRef<HTMLElement>(null);
+  const [navScrollFade, setNavScrollFade] = useState<NavScrollFade>("none");
+
+  const syncNavScrollFade = useCallback(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const next = computeNavScrollFade(nav);
+    setNavScrollFade((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useEffect(() => {
+    const activeLink = navRef.current?.querySelector<HTMLElement>(
+      '[aria-current="page"]',
+    );
+    if (activeLink && typeof activeLink.scrollIntoView === "function") {
+      activeLink.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    if (typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(syncNavScrollFade);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [pathname, showLocalAiLab, syncNavScrollFade]);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(syncNavScrollFade);
+    const observer =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(syncNavScrollFade)
+        : null;
+    observer?.observe(nav);
+    window.addEventListener("resize", syncNavScrollFade);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener("resize", syncNavScrollFade);
+    };
+  }, [syncNavScrollFade]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <aside
         aria-label={t(settingsMessages.navigation)}
-        className="flex shrink-0 flex-col border-b border-border px-3 py-2.5 md:w-[228px] md:border-r md:border-b-0 md:py-4"
+        className="flex shrink-0 flex-row items-center gap-2 border-b border-border px-3 py-2 md:w-[228px] md:flex-col md:items-stretch md:gap-0 md:border-r md:border-b-0 md:py-4"
       >
-        <div className="flex items-center pt-0.5 pb-2 md:pb-3.5">
-          <p className="text-base font-medium text-foreground md:text-lg">
+        <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:pt-0.5 md:pr-0 md:pb-3.5">
+          <p className="whitespace-nowrap text-sm font-medium text-foreground md:text-lg">
             {t(settingsMessages.title)}
           </p>
         </div>
         <nav
           aria-label={t(settingsMessages.sections)}
-          className="workspace-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto pb-1 [scrollbar-width:thin] md:min-h-0 md:flex-1 md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:pb-0"
+          className={cn(
+            "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:pb-0",
+            NAV_SCROLL_FADE_CLASS[navScrollFade],
+          )}
+          data-scroll-fade={navScrollFade}
+          onScroll={syncNavScrollFade}
+          ref={navRef}
         >
           <SettingsLink
             icon={<Icon icon={UserIcon} size={14} />}
@@ -142,11 +216,6 @@ export function SettingsLayout() {
                 to="ambient-recall"
               />
               <SettingsLink
-                icon={<Icon icon={HeadphonesIcon} size={14} />}
-                label={t(settingsMessages.voiceCompanion)}
-                to="voice-companion"
-              />
-              <SettingsLink
                 icon={<Icon icon={AiBrain01Icon} size={14} />}
                 label={t(settingsMessages.modelArena)}
                 to="model-arena"
@@ -154,7 +223,7 @@ export function SettingsLayout() {
             </div>
           ) : null}
         </nav>
-        <SaveDiagnosticsButton className="mt-2 md:mt-3" />
+        <SaveDiagnosticsButton className="shrink-0 md:mt-3" />
       </aside>
       <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense

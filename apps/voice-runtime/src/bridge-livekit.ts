@@ -17,11 +17,14 @@ import {
   type BridgeMedia,
   type ConnectBridgeMedia,
 } from "./bridge.js";
+import { parseSafeJson } from "./local-companion/loopback.js";
 
 /** The Live worker publishes its reply under this track name. */
 const liveReplyTrackName = "linger-live-reply";
 /** Reply audio reaches the phone in 20 ms messages. */
 const replyFrameMs = 20;
+/** Hard cap on incoming LiveKit data packets decoded into JSON. */
+const maxLiveDataPayloadBytes = 64 * 1024;
 
 /**
  * Joins the VoiceSession's Room with the phone's grant and publishes the
@@ -34,37 +37,76 @@ export async function connectLiveKitMedia(
   const publisher = `publisher-${input.voiceSessionId}`;
   const live = input.purpose === "chat_live";
   const room = new Room();
-  const readers = new Set<AudioStream>();
+  const readers = new Set<{
+    readonly reader: ReadableStreamDefaultReader<AudioFrame>;
+    readonly track: RemoteAudioTrack;
+  }>();
   let closed = false;
+  const closeReaders = async () => {
+    const active = [...readers];
+    readers.clear();
+    for (const { reader, track } of active) {
+      await reader.cancel().catch(() => {});
+      try {
+        track.closeAudioStreams();
+      } catch {
+        // Best-effort teardown of native audio stream handles.
+      }
+    }
+  };
   const fromRuntime = (participant: RemoteParticipant | undefined) =>
     participant !== undefined && participant.identity !== publisher;
   const subscribe = (
     publication: RemoteTrackPublication,
     participant: RemoteParticipant,
   ) => {
-    if (publication.name === liveReplyTrackName && fromRuntime(participant))
+    if (
+      !closed &&
+      publication.name === liveReplyTrackName &&
+      fromRuntime(participant)
+    )
       publication.setSubscribed(true);
   };
   const readReply = async (track: RemoteAudioTrack) => {
+    if (closed) return;
     const stream = new AudioStream(track, {
       sampleRate: bridgeSampleRate,
       numChannels: 1,
       frameSizeMs: replyFrameMs,
     });
-    readers.add(stream);
+    const reader = stream.getReader();
+    const entry = { reader, track };
+    if (closed) {
+      await reader.cancel().catch(() => {});
+      try {
+        track.closeAudioStreams();
+      } catch {
+        // Best-effort teardown if closed concurrently.
+      }
+      return;
+    }
+    readers.add(entry);
     try {
-      for await (const frame of stream) {
-        if (closed) break;
-        input.handlers.replyAudio(frame.data);
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done || closed) break;
+        input.handlers.replyAudio(value.data);
       }
     } finally {
-      readers.delete(stream);
+      readers.delete(entry);
+      await reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader lock may already be released.
+      }
     }
   };
   if (live) {
     room.on(RoomEvent.TrackPublished, subscribe);
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (
+        !closed &&
         track instanceof RemoteAudioTrack &&
         publication.name === liveReplyTrackName &&
         fromRuntime(participant)
@@ -72,10 +114,15 @@ export async function connectLiveKitMedia(
         void readReply(track).catch(() => undefined);
     });
     room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
-      if (topic !== liveTopic || !fromRuntime(participant)) return;
+      if (
+        topic !== liveTopic ||
+        !fromRuntime(participant) ||
+        payload.byteLength > maxLiveDataPayloadBytes
+      )
+        return;
       let event: unknown;
       try {
-        event = JSON.parse(new TextDecoder().decode(payload));
+        event = parseSafeJson(new TextDecoder().decode(payload));
       } catch {
         return;
       }
@@ -125,19 +172,23 @@ export async function connectLiveKitMedia(
       async close() {
         if (closed) return;
         closed = true;
-        for (const reader of readers) await reader.cancel().catch(() => {});
+        room.removeAllListeners();
+        await closeReaders();
         if (publication.sid)
           await local.unpublishTrack(publication.sid).catch(() => {});
         await track.close().catch(() => {});
         await source.close().catch(() => {});
-        await room.disconnect();
+        await room.disconnect().catch(() => {});
       },
     };
     return media;
   } catch (error) {
     closed = true;
-    await room.disconnect().catch(() => {});
+    room.removeAllListeners();
+    await closeReaders();
+    await track.close().catch(() => {});
     await source.close().catch(() => {});
+    await room.disconnect().catch(() => {});
     throw error;
   }
 }

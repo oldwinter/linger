@@ -87,7 +87,10 @@ type Snapshot struct {
 	Tenants             []api.Tenant
 	TenantID            string
 	Rooms               []api.RoomListItem
+	RoomOrganization    config.RoomSidebarOrganization
 	ActiveRuns          []api.RoomRunStatus
+	RunningTasks        []api.TenantRunningTask
+	RunningTasksByRoom  map[string][]api.TenantRunningTask
 	WorkItems           []api.WorkItem
 	Routines            []api.Routine
 	PocketNotes         []api.PocketNote
@@ -97,6 +100,9 @@ type Snapshot struct {
 	CacheStats          cache.CacheStats
 	StreamCursors       map[string]int64
 	PendingPairURI      string
+	PendingDeepLink     string
+	LiveHandoff         *pushbridge.LiveHandoffState
+	PendingQuickAsks    int
 	ComposerReturnSends bool
 	OfflineViewingCache bool
 	Actors              []api.Actor
@@ -116,15 +122,17 @@ type Snapshot struct {
 
 // Options configures AppStore construction.
 type Options struct {
-	ConfigStore      *config.Store
-	DataDir          string
-	OnNotify         func() // invokes Window.Update / redraw on state mutation
-	ThemeOverride    *config.ThemePreference
-	LanguageOverride *config.LanguagePreference
-	Updater          *updater.Manager
-	PushProvider     pushbridge.Provider
-	PushHTTPClient   *http.Client
-	PushExchanger    pushbridge.TokenExchanger
+	ConfigStore             *config.Store
+	DataDir                 string
+	OnNotify                func() // invokes Window.Update / redraw on state mutation
+	ThemeOverride           *config.ThemePreference
+	LanguageOverride        *config.LanguagePreference
+	Updater                 *updater.Manager
+	PushProvider            pushbridge.Provider
+	PushHTTPClient          *http.Client
+	PushExchanger           pushbridge.TokenExchanger
+	AndroidProgressNotifier pushbridge.AndroidProgressNotifier
+	RoomOrgSyncDebounce     time.Duration
 }
 
 // AppStore owns all runtime services and thread-safe application state.
@@ -138,42 +146,50 @@ type AppStore struct {
 	// UI routers (one independent navigation stack per tab, read/mutated on UI thread).
 	Routers [5]*ui.Router
 
-	mu                sync.RWMutex
-	sessionTheme      *config.ThemePreference
-	sessionLang       *config.LanguagePreference
-	connGen           uint64
-	connectCancel     context.CancelFunc
-	connSessionCtx    context.Context
-	connSessionCancel context.CancelFunc
-	refreshRunning    bool
-	refreshPending    bool
-	uiPending         []func()
-	activeTab         int
-	phase             ConnectionPhase
-	sseState          realtime.StreamState
-	online            bool
-	suspended         bool
-	biometricLocked   bool
-	rttMs             int
-	rttPinned         bool
-	activeVia         string
-	activeRouteTier   string
-	activeEndpoint    string
-	relayEncrypted    bool
-	relayPendingCode  string
-	pushStatus        pushbridge.Status
-	needsYouAvailable bool
-	needsYouCounts    api.NeedsYouInboxCounts
-	blockedTerminals  []api.NeedsYouInboxHerdrTerminalItem
-	waitingWorkItems  []api.NeedsYouInboxWorkItemEntry
-	needsYouDecisions []PendingDecisionItem
-	snoozedDecisions  []PendingDecisionItem
-	snoozedWorkItems  []api.NeedsYouInboxWorkItemEntry
-	snoozedTerminals  []api.NeedsYouInboxHerdrTerminalItem
-	lastHB            time.Time
-	statusMessage     string
-	transientError    string
-	pendingPairURI    string
+	mu                 sync.RWMutex
+	sessionTheme       *config.ThemePreference
+	sessionLang        *config.LanguagePreference
+	connGen            uint64
+	connectCancel      context.CancelFunc
+	connSessionCtx     context.Context
+	connSessionCancel  context.CancelFunc
+	refreshRunning     bool
+	refreshPending     bool
+	uiPending          []func()
+	activeTab          int
+	phase              ConnectionPhase
+	sseState           realtime.StreamState
+	online             bool
+	suspended          bool
+	biometricLocked    bool
+	rttMs              int
+	rttPinned          bool
+	activeVia          string
+	activeRouteTier    string
+	activeEndpoint     string
+	relayEncrypted     bool
+	relayPendingCode   string
+	pushStatus         pushbridge.Status
+	needsYouAvailable  bool
+	needsYouCounts     api.NeedsYouInboxCounts
+	blockedTerminals   []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems   []api.NeedsYouInboxWorkItemEntry
+	needsYouDecisions  []PendingDecisionItem
+	snoozedDecisions   []PendingDecisionItem
+	snoozedWorkItems   []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals   []api.NeedsYouInboxHerdrTerminalItem
+	lastHB             time.Time
+	statusMessage      string
+	transientError     string
+	pendingPairURI     string
+	pendingDeepLink    string
+	liveHandoff        *pushbridge.LiveHandoffState
+	pendingQuickAsks   int
+	memQuickAsks       []quickAskMemJob
+	onQuickAskFlushed  func(count int)
+	messageDrainMu     sync.Mutex
+	edgeHandoffDrainMu sync.Mutex
+	quickAskDrainMu    sync.Mutex
 
 	client              *api.Client
 	stream              *realtime.StreamManager
@@ -185,10 +201,13 @@ type AppStore struct {
 	discovered          []discovery.DiscoveredHost
 	companionStatus     *api.CompanionStatus
 	identity            *api.CurrentIdentity
+	identityHostID      string
 	tenants             []api.Tenant
 	tenantID            string
 	rooms               []api.RoomListItem
 	activeRuns          []api.RoomRunStatus
+	runningTasks        []api.TenantRunningTask
+	runningTasksByRoom  map[string][]api.TenantRunningTask
 	workItems           []api.WorkItem
 	routines            []api.Routine
 	pocketNotes         []api.PocketNote
@@ -218,6 +237,20 @@ type AppStore struct {
 	memHandoffs         []edgeHandoffJob
 	updaterMgr          *updater.Manager
 	pushMgr             *pushbridge.Manager
+
+	orgSyncDebounce      time.Duration
+	orgSyncGen           uint64
+	orgRevision          uint64
+	orgLastAppliedPutRev uint64
+	orgCloudDisabled     bool
+	orgSyncTenantID      string
+	orgPendingPush       bool
+	orgPutInFlight       bool
+	orgPutRerun          bool
+	orgPutTimer          *time.Timer
+	orgPutCancel         context.CancelFunc
+	orgGetCancel         context.CancelFunc
+	orgSyncWG            sync.WaitGroup
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -243,12 +276,17 @@ func NewAppStore(opts Options) *AppStore {
 		i18n.SetPreference(prefs.Language)
 	}
 	components.SetHapticsEnabled(prefs.HapticsEnabled())
+	orgDebounce := opts.RoomOrgSyncDebounce
+	if orgDebounce <= 0 {
+		orgDebounce = DefaultRoomOrgSyncDebounce
+	}
 	s := &AppStore{
 		cfg:               cfgStore,
 		dataDir:           opts.DataDir,
 		onNotify:          opts.OnNotify,
 		sessionTheme:      sessTheme,
 		sessionLang:       sessLang,
+		orgSyncDebounce:   orgDebounce,
 		phase:             PhaseDisconnected,
 		sseState:          realtime.StateDisconnected,
 		online:            true,
@@ -264,10 +302,11 @@ func NewAppStore(opts Options) *AppStore {
 		hostProbes:        map[string]HostProbeResult{},
 		edgeModel:         edgemodel.New(prefs.EdgeAI),
 		pushMgr: pushbridge.NewManager(pushbridge.Options{
-			ConfigStore: cfgStore,
-			Provider:    opts.PushProvider,
-			HTTPClient:  opts.PushHTTPClient,
-			Exchanger:   opts.PushExchanger,
+			ConfigStore:             cfgStore,
+			Provider:                opts.PushProvider,
+			HTTPClient:              opts.PushHTTPClient,
+			Exchanger:               opts.PushExchanger,
+			AndroidProgressNotifier: opts.AndroidProgressNotifier,
 		}),
 		Routers: [5]*ui.Router{
 			ui.NewRouter("/rooms"),
@@ -448,6 +487,14 @@ func (s *AppStore) Snapshot() Snapshot {
 	for k, v := range s.workingRoomIDs {
 		workingCopy[k] = v
 	}
+	runningTasksCopy := append([]api.TenantRunningTask(nil), s.runningTasks...)
+	var runningTasksByRoomCopy map[string][]api.TenantRunningTask
+	if len(s.runningTasksByRoom) > 0 {
+		runningTasksByRoomCopy = make(map[string][]api.TenantRunningTask, len(s.runningTasksByRoom))
+		for k, v := range s.runningTasksByRoom {
+			runningTasksByRoomCopy[k] = append([]api.TenantRunningTask(nil), v...)
+		}
+	}
 	probesCopy := make(map[string]HostProbeResult, len(s.hostProbes))
 	for k, v := range s.hostProbes {
 		probesCopy[k] = v
@@ -456,6 +503,12 @@ func (s *AppStore) Snapshot() Snapshot {
 	if s.companionHealth != nil {
 		hc := *s.companionHealth
 		healthCopy = &hc
+	}
+
+	var liveHandoffCopy *pushbridge.LiveHandoffState
+	if s.liveHandoff != nil {
+		lh := *s.liveHandoff
+		liveHandoffCopy = &lh
 	}
 
 	return Snapshot{
@@ -491,7 +544,10 @@ func (s *AppStore) Snapshot() Snapshot {
 		Tenants:             append([]api.Tenant(nil), s.tenants...),
 		TenantID:            s.tenantID,
 		Rooms:               append([]api.RoomListItem(nil), s.rooms...),
+		RoomOrganization:    s.loadRoomOrganizationLocked(),
 		ActiveRuns:          append([]api.RoomRunStatus(nil), s.activeRuns...),
+		RunningTasks:        runningTasksCopy,
+		RunningTasksByRoom:  runningTasksByRoomCopy,
 		WorkItems:           append([]api.WorkItem(nil), s.workItems...),
 		Routines:            append([]api.Routine(nil), s.routines...),
 		PocketNotes:         append([]api.PocketNote(nil), s.pocketNotes...),
@@ -501,6 +557,9 @@ func (s *AppStore) Snapshot() Snapshot {
 		CacheStats:          s.cacheStats,
 		StreamCursors:       cursors,
 		PendingPairURI:      s.pendingPairURI,
+		PendingDeepLink:     s.pendingDeepLink,
+		LiveHandoff:         liveHandoffCopy,
+		PendingQuickAsks:    s.pendingQuickAsks + len(s.memQuickAsks),
 		ComposerReturnSends: prefs.ComposerReturnSends,
 		OfflineViewingCache: s.offlineViewingCache,
 		Actors:              append([]api.Actor(nil), s.actors...),
@@ -766,6 +825,7 @@ func (s *AppStore) SetOnline(online bool) {
 	s.online = online
 	stream := s.stream
 	client := s.client
+	sessCtx := s.connSessionCtx
 	if online {
 		s.transientError = ""
 	}
@@ -774,11 +834,16 @@ func (s *AppStore) SetOnline(online bool) {
 		stream.SetOnline(online)
 	}
 	if online && client != nil {
-		go func() {
-			s.TryLANUpgrade(context.Background())
-			_, _ = s.DrainMessageOutbox(context.Background())
-			_, _ = s.DrainEdgeHandoffOutbox(context.Background())
-		}()
+		if sessCtx == nil {
+			sessCtx = context.Background()
+		}
+		s.onRoomOrgOnlineRecovered()
+		go func(ctx context.Context) {
+			s.TryLANUpgrade(ctx)
+			_, _ = s.DrainMessageOutbox(ctx)
+			_, _ = s.DrainEdgeHandoffOutbox(ctx)
+			_, _ = s.DrainQuickAskOutbox(ctx)
+		}(sessCtx)
 	}
 	s.notify()
 }
@@ -789,6 +854,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	s.suspended = suspended
 	stream := s.stream
 	client := s.client
+	sessCtx := s.connSessionCtx
 	if suspended && s.cfg.Preferences().BiometricLock {
 		s.biometricLocked = true
 	}
@@ -797,7 +863,11 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		stream.SetSuspended(suspended)
 	}
 	if !suspended && client != nil {
-		go s.TryLANUpgrade(context.Background())
+		if sessCtx == nil {
+			sessCtx = context.Background()
+		}
+		s.onRoomOrgOnlineRecovered()
+		go s.TryLANUpgrade(sessCtx)
 	}
 	s.notify()
 }
@@ -1143,6 +1213,8 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.mu.Lock()
 	s.connGen++
 	myGen := s.connGen
+	orgCancels := s.resetRoomOrgSyncLocked()
+	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
 	prevSessionCancel := s.connSessionCancel
@@ -1163,6 +1235,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.companionDevices = nil
 	s.mu.Unlock()
 
+	invokeCancelFuncs(orgCancels)
 	if prevConnectCancel != nil {
 		prevConnectCancel()
 	}
@@ -1215,6 +1288,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 		FallbackURL:     profile.TailscaleURL,
 		RelayURL:        profile.RelayURL,
 		RelayURLs:       profile.RelayURLs,
+		RelaySPKIPins:   profile.RelaySPKIPins,
 		LANNoiseURLs:    profile.LANNoiseURLs,
 		HostPublicKey:   profile.HostPublicKey,
 		PhonePrivateKey: noisePriv,
@@ -1318,38 +1392,48 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 		return context.Canceled
 	}
 
-	// Start single /v0/events SSE engine and drain any queued offline messages & edge handoffs.
-	s.startRealtime(client, myGen)
-	go func() {
-		_, _ = s.DrainMessageOutbox(context.Background())
-		_, _ = s.DrainEdgeHandoffOutbox(context.Background())
-		if profile.PushEnabled {
-			_, _ = s.SyncPushGrant(sessCtx)
-		}
-	}()
-
 	profile.LastConnectedAt = time.Now().UTC()
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	if tid := s.Snapshot().TenantID; tid != "" {
-		profile.TenantID = tid
+	snapAfter := s.Snapshot()
+	if snapAfter.TenantID != "" {
+		profile.TenantID = snapAfter.TenantID
+	}
+	if snapAfter.Identity != nil && strings.TrimSpace(snapAfter.Identity.Account.ID) != "" {
+		profile.AccountID = strings.TrimSpace(snapAfter.Identity.Account.ID)
 	}
 	_ = s.cfg.UpsertHost(profile)
 
 	s.mu.Lock()
-	if s.connGen == myGen {
-		s.phase = PhaseConnected
-		s.offlineViewingCache = false
-		if !s.rttPinned {
-			s.rttMs = profile.LastRTTMs
-		}
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
-		s.transientError = ""
+	if s.connGen != myGen {
+		s.mu.Unlock()
+		connCancel()
+		return context.Canceled
 	}
+	s.phase = PhaseConnected
+	s.offlineViewingCache = false
+	if !s.rttPinned {
+		s.rttMs = profile.LastRTTMs
+	}
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
+	s.transientError = ""
 	s.mu.Unlock()
 	s.notify()
+
+	// Start single /v0/events SSE engine after PhaseConnected is recorded so an
+	// immediate StateConnected callback does not trigger a redundant full refresh,
+	// then drain any queued offline messages & edge handoffs.
+	s.startRealtime(client, myGen)
+	go func(ctx context.Context) {
+		_, _ = s.DrainMessageOutbox(ctx)
+		_, _ = s.DrainEdgeHandoffOutbox(ctx)
+		_, _ = s.DrainQuickAskOutbox(ctx)
+		if profile.PushEnabled {
+			_, _ = s.SyncPushGrant(ctx)
+		}
+	}(sessCtx)
 	return nil
 }
 
@@ -1357,6 +1441,8 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 func (s *AppStore) Disconnect() {
 	s.mu.Lock()
 	s.connGen++
+	orgCancels := s.resetRoomOrgSyncLocked()
+	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
 	sessionCancel := s.connSessionCancel
@@ -1384,8 +1470,11 @@ func (s *AppStore) Disconnect() {
 	s.snoozedDecisions = nil
 	s.snoozedWorkItems = nil
 	s.snoozedTerminals = nil
+	s.runningTasks = nil
+	s.runningTasksByRoom = nil
 	s.mu.Unlock()
 
+	invokeCancelFuncs(orgCancels)
 	if connectCancel != nil {
 		connectCancel()
 	}
@@ -1407,7 +1496,7 @@ func (s *AppStore) Disconnect() {
 // RefreshActiveHost fetches identity, companion status, rooms, work items,
 // routines, pocket notes, documents, computers, and updates SQLite cache.
 func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
-	client := s.Client()
+	client, connGen := s.activeClientAndGen()
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
@@ -1434,6 +1523,7 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 
 	var rooms []api.RoomListItem
 	var activeRuns []api.RoomRunStatus
+	var runningTasks []api.TenantRunningTask
 	runningRoomSet := map[string]bool{}
 	var workItems []api.WorkItem
 	var routines []api.Routine
@@ -1467,6 +1557,7 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 			rooms = rp.Items
 		}
 		if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
+			runningTasks = NormalizeRunningTasks(act.RunningTasks)
 			for _, rid := range act.RunningRoomIDs {
 				if rid == "" {
 					continue
@@ -1530,6 +1621,13 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.identity = &me
+	if s.connGen == connGen && s.client == client {
+		if ah, ok := s.cfg.ActiveHost(); ok {
+			s.identityHostID = strings.TrimSpace(ah.ID)
+		} else {
+			s.identityHostID = ""
+		}
+	}
 	s.tenants = tenants
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
@@ -1537,6 +1635,8 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	// updates on the local slices cannot race with concurrent in-place store mutations.
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	s.activeRuns = activeRuns
+	s.runningTasks = runningTasks
+	s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
 	s.actors = actors
 	s.agents = agents
 	s.agentAvailability = make(map[string]api.TenantAgentAvailabilitySnapshot, len(avail))
@@ -1585,6 +1685,16 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	cs := s.cacheStore
 	stream := s.stream
 	s.mu.Unlock()
+
+	if strings.TrimSpace(me.Account.ID) != "" {
+		if ah, ok := s.cfg.ActiveHost(); ok && ah.AccountID != strings.TrimSpace(me.Account.ID) {
+			_, _ = s.cfg.UpdateHostAccountID(ah.ID, me.Account.ID)
+		}
+	}
+
+	if tenantID != "" {
+		s.triggerRoomOrgCloudSync(client, connGen, tenantID)
+	}
 
 	if stream != nil {
 		for _, r := range rooms {
@@ -1780,39 +1890,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	})
 	mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
 		OnState: func(st realtime.StreamState, err error) {
-			s.mu.Lock()
-			if s.connGen != gen {
-				s.mu.Unlock()
-				return
-			}
-			s.sseState = st
-			needHydrate := false
-			switch st {
-			case realtime.StateConnected:
-				needHydrate = s.identity == nil || s.phase != PhaseConnected
-				s.phase = PhaseConnected
-				s.offlineViewingCache = false
-				s.transientError = ""
-			case realtime.StateReconnecting:
-				s.phase = PhaseReconnecting
-				if err != nil {
-					s.transientError = i18n.Tf("state.toast.reconnecting_stream", map[string]any{"err": api.PresentError(err)})
-				}
-			case realtime.StateExpired:
-				s.phase = PhaseExpired
-				s.transientError = i18n.T("state.toast.session_expired")
-			}
-			s.mu.Unlock()
-			if st == realtime.StateConnected {
-				if needHydrate {
-					s.scheduleCoalescedRefresh(ctx, gen)
-				}
-				go func() {
-					_, _ = s.DrainMessageOutbox(ctx)
-					_, _ = s.DrainEdgeHandoffOutbox(ctx)
-				}()
-			}
-			s.notify()
+			s.applyRealtimeState(ctx, gen, st, err)
 		},
 		OnRoomEvent: func(ev api.RoomEventEnvelope) {
 			s.handleLiveRoomEvent(ctx, ev)
@@ -1873,6 +1951,57 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	}()
 }
 
+// applyRealtimeState updates connection state from an SSE lifecycle transition
+// and emits a UI notify only when visible state actually changed, avoiding
+// redundant full-screen repaints on repeated reconnect backoff ticks.
+func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realtime.StreamState, err error) bool {
+	s.mu.Lock()
+	if s.connGen != gen {
+		s.mu.Unlock()
+		return false
+	}
+	prevSSE := s.sseState
+	prevPhase := s.phase
+	prevOffline := s.offlineViewingCache
+	prevErr := s.transientError
+	s.sseState = st
+	needHydrate := false
+	switch st {
+	case realtime.StateConnected:
+		needHydrate = s.identity == nil || s.phase != PhaseConnected
+		s.phase = PhaseConnected
+		s.offlineViewingCache = false
+		s.transientError = ""
+	case realtime.StateReconnecting:
+		s.phase = PhaseReconnecting
+		if err != nil {
+			s.transientError = i18n.Tf("state.toast.reconnecting_stream", map[string]any{"err": api.PresentError(err)})
+		}
+	case realtime.StateExpired:
+		s.phase = PhaseExpired
+		s.transientError = i18n.T("state.toast.session_expired")
+	}
+	changed := s.sseState != prevSSE ||
+		s.phase != prevPhase ||
+		s.offlineViewingCache != prevOffline ||
+		s.transientError != prevErr
+	s.mu.Unlock()
+	if st == realtime.StateConnected {
+		if needHydrate {
+			s.scheduleCoalescedRefresh(ctx, gen)
+		}
+		go func() {
+			_, _ = s.DrainMessageOutbox(ctx)
+			_, _ = s.DrainEdgeHandoffOutbox(ctx)
+			_, _ = s.DrainQuickAskOutbox(ctx)
+		}()
+	}
+	if changed {
+		s.notify()
+	}
+	return changed
+}
+
 func (s *AppStore) openHostCache(ctx context.Context, hostID string) (*cache.Store, error) {
 	s.mu.RLock()
 	dataDir := s.dataDir
@@ -1904,6 +2033,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	stats, _ := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
+	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
 
 	s.mu.Lock()
 	if len(rooms) > 0 && len(s.rooms) == 0 {
@@ -1923,6 +2053,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	s.cacheStats = stats
 	s.pendingHandoffs = len(handoffs)
+	s.pendingQuickAsks = len(quickAsks)
 	s.mu.Unlock()
 	s.notify()
 }

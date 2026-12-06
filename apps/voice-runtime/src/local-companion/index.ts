@@ -1,19 +1,44 @@
 export {
   assertLoopbackEndpoint,
   createVoiceCompanionLogger,
+  fetchLoopbackWithLimit,
+  hasAsciiControlChars,
   isLoopbackEndpoint,
+  isLoopbackHostHeader,
   isLoopbackHostname,
+  isLoopbackOriginHeader,
+  parseSafeJson,
+  readResponseBufferWithLimit,
+  sanitizeErrorForLog,
   VoiceCompanionError,
+  type LoopbackFetchBufferResult,
+  type LoopbackFetchOptions,
   type LoopbackValidationOptions,
   type VoiceCompanionErrorCode,
   type VoiceCompanionErrorOptions,
 } from "./loopback.js";
 
 export {
+  BOT_FM_DJ_MAX_CHINESE_CHARS,
+  BOT_FM_DJ_MAX_ENGLISH_WORDS,
+  composeBotFmDjDropText,
+  detectTextLocale,
+  NEGATIVE_PERSONA_PROMPT_RULES,
+  sanitizeNegativePersonaText,
+  type BotFmDjEventKind,
+  type ComposeBotFmDjDropInput,
+  type NegativePersonaLocale,
+  type SanitizeNegativePersonaOptions,
+} from "./negative-persona.js";
+
+export {
   analyzeReferenceVoiceClip,
   assertSafeProfileId,
   atomicWriteFile,
+  DEFAULT_LOCAL_TTS_ENDPOINT_URL,
+  DEFAULT_LOCAL_TTS_MODEL,
   encodeMonoWav16,
+  HttpLoopbackTtsAdapter,
   HttpLoopbackVoiceCloneAdapter,
   IDEAL_REFERENCE_DURATION_SEC,
   MAX_CLIPPING_RATIO,
@@ -28,6 +53,7 @@ export {
   resolveConfinedPath,
   VOICE_PROFILE_ROLES,
   VoiceCloneRegistry,
+  type HttpLoopbackTtsAdapterOptions,
   type HttpLoopbackVoiceCloneAdapterOptions,
   type LocalTtsSynthesizeInput,
   type LocalTtsSynthesizeResult,
@@ -90,6 +116,9 @@ export {
 
 export {
   createCompanionHttpHandler,
+  DEFAULT_BOT_FM_DJ_COOLDOWN_MS,
+  MAX_TRANSCRIBE_AUDIO_BYTES,
+  MAX_TRANSCRIBE_AUDIO_DURATION_SEC,
   startCompanionHttpServer,
   VOICE_COMPANION_BASE_PATH,
   VoiceCompanionService,

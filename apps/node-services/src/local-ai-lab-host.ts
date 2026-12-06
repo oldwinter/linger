@@ -23,11 +23,13 @@ import {
 } from "./local-arena/index.js";
 import {
   BaseVsLoraSandbox,
+  createHostMemoryProbe,
   createLoraForgeApp,
   createNodeProcessRunner,
   IdleGateMonitor,
   LoraAdapterRegistry,
   LoraTrainer,
+  type LocalProcessRunner,
 } from "./lora-forge/index.js";
 import { mirrorHome } from "./paths.js";
 
@@ -36,6 +38,7 @@ export const LORA_FORGE_PREFIX = "/internal/v1/lora-forge";
 export const HYBRID_ROUTER_PREFIX = "/internal/v1/hybrid-router";
 
 const DEFAULT_LOOPBACK_LLM_URL = "http://127.0.0.1:8080/v1/chat/completions";
+const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 
 export interface MountLocalAiLabOptions {
   readonly http: HttpHost;
@@ -43,6 +46,12 @@ export interface MountLocalAiLabOptions {
   readonly environment?: NodeJS.ProcessEnv;
   readonly storageRoot?: string;
   readonly loopbackLlmUrl?: string;
+  /** Optional parent shutdown signal (e.g. ProcessControl.signal). */
+  readonly signal?: AbortSignal;
+  /** Optional process runner override for deterministic testing. */
+  readonly processRunner?: LocalProcessRunner;
+  /** Bounded wait for active LoRA jobs and requests to drain on stop(). */
+  readonly stopTimeoutMs?: number;
 }
 
 export interface LocalAiLabHandle {
@@ -97,14 +106,15 @@ export async function mountLocalAiLabRoutes(
     logger: options.logger.child({ role: "local-arena" }),
   });
 
+  const hostMemoryProbe = createHostMemoryProbe();
   const idleGateMonitor = new IdleGateMonitor({
-    telemetryProvider: () => ({
+    telemetryProvider: async () => ({
       powerSource: "ac",
       activeInferenceSlots: 0,
       activeUserSessions: 0,
       userIdleSeconds: 600,
       thermalState: "nominal",
-      freeMemoryBytes: os.freemem(),
+      freeMemoryBytes: await hostMemoryProbe.readAvailableMemoryBytes(),
       totalMemoryBytes: os.totalmem(),
       observedAt: new Date().toISOString(),
     }),
@@ -114,10 +124,26 @@ export async function mountLocalAiLabRoutes(
     registryPath: path.join(forgeDir, "adapters-registry.json"),
     logger: options.logger.child({ role: "lora-forge" }),
   });
+  const shutdownController = new AbortController();
+  const onParentAbort = (): void => {
+    if (!shutdownController.signal.aborted) {
+      shutdownController.abort(
+        options.signal?.reason ?? new Error("Local AI Lab is shutting down"),
+      );
+    }
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      onParentAbort();
+    } else {
+      options.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
   const trainer = new LoraTrainer({
     idleGateMonitor,
     adapterRegistry,
-    processRunner: createNodeProcessRunner(),
+    processRunner: options.processRunner ?? createNodeProcessRunner(),
     logger: options.logger.child({ role: "lora-forge" }),
   });
   const sandbox = new BaseVsLoraSandbox({
@@ -151,7 +177,12 @@ export async function mountLocalAiLabRoutes(
   });
 
   const arenaApp = createLocalArenaApp(
-    { debateOrchestrator, blindBattle, selfRefine },
+    {
+      debateOrchestrator,
+      blindBattle,
+      selfRefine,
+      shutdownSignal: shutdownController.signal,
+    },
     LOCAL_ARENA_PREFIX,
   );
   const forgeApp = createLoraForgeApp(
@@ -161,6 +192,7 @@ export async function mountLocalAiLabRoutes(
       trainer,
       sandbox,
       forgeRootDir: forgeDir,
+      shutdownSignal: shutdownController.signal,
       loadPersonalSources: async () => {
         const pairs = await blindBattle.exportPreferencePairs();
         return { battlePairs: pairs };
@@ -186,37 +218,77 @@ export async function mountLocalAiLabRoutes(
     return undefined;
   };
 
+  const inFlightRequests = new Set<Promise<Response>>();
+
+  const dispatch = (request: Request): Response | Promise<Response> => {
+    const denied = authorize(request);
+    if (denied) return denied;
+    const pathname = new URL(request.url).pathname;
+    if (
+      pathname === LOCAL_ARENA_PREFIX ||
+      pathname.startsWith(`${LOCAL_ARENA_PREFIX}/`)
+    ) {
+      return arenaApp.fetch(request);
+    }
+    if (
+      pathname === LORA_FORGE_PREFIX ||
+      pathname.startsWith(`${LORA_FORGE_PREFIX}/`)
+    ) {
+      return forgeApp.fetch(request);
+    }
+    if (
+      pathname === HYBRID_ROUTER_PREFIX ||
+      pathname.startsWith(`${HYBRID_ROUTER_PREFIX}/`)
+    ) {
+      return routerApp.fetch(request);
+    }
+    return new Response(null, { status: 404 });
+  };
+
   const unmount = options.http.mount({
     prefixes: [LOCAL_ARENA_PREFIX, LORA_FORGE_PREFIX, HYBRID_ROUTER_PREFIX],
     fetch: (request) => {
-      const denied = authorize(request);
-      if (denied) return denied;
-      const pathname = new URL(request.url).pathname;
-      if (
-        pathname === LOCAL_ARENA_PREFIX ||
-        pathname.startsWith(`${LOCAL_ARENA_PREFIX}/`)
-      ) {
-        return arenaApp.fetch(request);
-      }
-      if (
-        pathname === LORA_FORGE_PREFIX ||
-        pathname.startsWith(`${LORA_FORGE_PREFIX}/`)
-      ) {
-        return forgeApp.fetch(request);
-      }
-      if (
-        pathname === HYBRID_ROUTER_PREFIX ||
-        pathname.startsWith(`${HYBRID_ROUTER_PREFIX}/`)
-      ) {
-        return routerApp.fetch(request);
-      }
-      return new Response(null, { status: 404 });
+      const responsePromise = Promise.resolve().then(() => dispatch(request));
+      inFlightRequests.add(responsePromise);
+      void responsePromise.finally(() => {
+        inFlightRequests.delete(responsePromise);
+      });
+      return responsePromise;
     },
   });
 
+  const stopTimeoutMs = Math.max(
+    0,
+    Math.trunc(options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS),
+  );
+  let stopPromise: Promise<void> | undefined;
+
   return {
-    async stop() {
-      unmount();
+    stop() {
+      if (stopPromise) return stopPromise;
+      stopPromise = (async () => {
+        options.signal?.removeEventListener("abort", onParentAbort);
+        unmount();
+        if (!shutdownController.signal.aborted) {
+          shutdownController.abort(new Error("Local AI Lab is shutting down"));
+        }
+        const drain = Promise.allSettled([
+          trainer.stop(stopTimeoutMs),
+          ...[...inFlightRequests],
+        ]).then(() => undefined);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            drain,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, stopTimeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      })();
+      return stopPromise;
     },
   };
 }

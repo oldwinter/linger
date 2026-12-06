@@ -569,7 +569,7 @@ func decodeGmailDraftArgs(raw json.RawMessage) (googleoauth.GmailDraftInput, err
 		return googleoauth.GmailDraftInput{}, err
 	}
 	bodyText := args.BodyText
-	if bodyText == "" {
+	if strings.TrimSpace(bodyText) == "" {
 		bodyText = args.Body
 	}
 	return googleoauth.GmailDraftInput{

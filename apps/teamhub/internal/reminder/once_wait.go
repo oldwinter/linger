@@ -3,23 +3,18 @@ package reminder
 import (
 	"context"
 	"errors"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/fence"
 )
 
 // DefaultOnceWaitTTL is the default deadline horizon when a once_wait Routine
 // omits an explicit run_at deadline.
 const DefaultOnceWaitTTL = 30 * 24 * time.Hour
-
-// eventFenceTagPattern matches any case-insensitive opening or closing
-// <event> or <untrusted_webhook_payload> tag fragment so untrusted external
-// payloads cannot break out of the delimited untrusted block.
-var eventFenceTagPattern = regexp.MustCompile(`(?i)<\s*(/?)\s*(event|untrusted_webhook_payload)(?:\b|[\s/>]|$)`)
 
 // OnceWaitEvent describes an incoming external event that may satisfy one or
 // more active once_wait Routines before their deadlines arrive.
@@ -71,19 +66,25 @@ func (s *Service) TriggerOnceWait(ctx context.Context, event OnceWaitEvent) ([]O
 		return nil, nil
 	}
 	results := make([]OnceWaitTriggerResult, 0, len(candidates))
+	var errs []error
 	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		if !matchesWaitEventKind(candidate.WaitEventKinds, eventKind) {
 			continue
 		}
 		triggered, ok, err := s.fireOnceWaitByEvent(ctx, candidate.ID, event)
 		if err != nil {
-			return results, err
+			errs = append(errs, err)
+			continue
 		}
 		if ok {
 			results = append(results, triggered)
 		}
 	}
-	return results, nil
+	return results, errors.Join(errs...)
 }
 
 func matchesWaitEventKind(allowed []string, eventKind string) bool {
@@ -268,16 +269,9 @@ RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_acto
 	return i, err
 }
 
-func neutralizeEventFenceTags(raw string) string {
-	cleaned := strings.ReplaceAll(raw, "\x00", "")
-	return eventFenceTagPattern.ReplaceAllStringFunc(cleaned, func(match string) string {
-		return "&lt;" + match[1:]
-	})
-}
-
 func sanitizeOnceWaitHeaderField(raw string) string {
 	cleaned := strings.NewReplacer("\x00", "", "\r", " ", "\n", " ", "\t", " ").Replace(raw)
-	return neutralizeEventFenceTags(strings.TrimSpace(cleaned))
+	return fence.NeutralizeTags(strings.TrimSpace(cleaned))
 }
 
 func formatOnceWaitEventContext(event OnceWaitEvent, receivedAt time.Time) string {
@@ -292,7 +286,7 @@ func formatOnceWaitEventContext(event OnceWaitEvent, receivedAt time.Time) strin
 	lines = append(lines,
 		"Received: "+receivedAt.UTC().Format(time.RFC3339),
 		"<event>",
-		neutralizeEventFenceTags(strings.TrimSpace(event.Summary)),
+		fence.NeutralizeTags(strings.TrimSpace(event.Summary)),
 		"</event>",
 		Prompt(EventData, nil),
 	)

@@ -57,6 +57,7 @@ func (a *App) changePassword(c *gin.Context) {
 		// Database errors may contain row values. Do not log raw errors or credentials.
 		a.writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "an unexpected error occurred")
 	default:
+		a.notifyAccountSessionsRevoked(principal.Session.AccountID)
 		c.Status(http.StatusNoContent)
 	}
 	a.logger.Info("account password change", "account_id", principal.Session.AccountID, "session_id", principal.Session.ID, "outcome", outcome)

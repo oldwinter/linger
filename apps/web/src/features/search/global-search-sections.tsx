@@ -75,7 +75,7 @@ export function GlobalSearchField({
     : t(m.placeholderAll);
   return (
     <>
-      <div className="flex h-12 shrink-0 items-center gap-2 pl-4 pr-3">
+      <div className="flex h-12 shrink-0 items-center gap-1.5 pl-3 pr-2.5 sm:gap-2 sm:pl-4 sm:pr-3">
         <span
           aria-hidden
           className="global-search-lead relative size-4 shrink-0 text-app-subtle"
@@ -89,9 +89,12 @@ export function GlobalSearchField({
           <Spinner className="global-search-lead-busy" size={14} />
         </span>
         {roomScope ? (
-          <span className="ml-1 inline-flex min-h-9 shrink-0 items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline">
+          <span className="ml-1 inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline sm:gap-2">
             <Icon className="text-app-subtle" icon={HashtagIcon} size={16} />
-            <span className="max-w-40 truncate" title={roomScope.name}>
+            <span
+              className="max-w-28 truncate sm:max-w-40"
+              title={roomScope.name}
+            >
               {roomScope.label ?? t(m.thisRoom)}
             </span>
             <button
@@ -153,7 +156,7 @@ export function GlobalSearchField({
         ) : null}
         <button
           aria-label={t(m.closeSearch)}
-          className="inline-flex h-8 shrink-0 items-center rounded-full border border-app-border px-2.5 text-xs font-medium text-app-subtle transition-colors duration-150 hover:border-app-border-strong hover:bg-app-hover hover:text-app-ink"
+          className="inline-flex h-8 shrink-0 items-center rounded-full border border-app-border px-2.5 text-xs font-medium text-app-subtle transition-colors duration-150 hover:border-app-border-strong hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-voice-close
           onClick={onClose}
           type="button"
@@ -185,7 +188,7 @@ export function GlobalSearchKindFilter({
   return (
     <div
       aria-label={t(m.filterByKind)}
-      className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-app-border/60 px-3 py-1.5"
+      className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-app-border/60 py-1.5 pl-3 pr-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       role="group"
     >
       {options.map((option) => {
@@ -204,7 +207,7 @@ export function GlobalSearchKindFilter({
               pressed
                 ? "bg-(--app-field-surface) text-foreground shadow-outline"
                 : "text-app-subtle hover:bg-app-hover hover:text-app-ink",
-              !pressed && empty && "opacity-45 disabled:pointer-events-none",
+              !pressed && empty && "opacity-60 disabled:pointer-events-none",
             )}
             disabled={!pressed && empty}
             key={option.tab}
@@ -420,7 +423,7 @@ function SectionHeader({
       {section.label}
       {section.seeAll ? (
         <button
-          className="-mr-1.5 ml-auto inline-flex h-8 items-center gap-0.5 rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink"
+          className="-mr-1.5 ml-auto inline-flex h-8 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           onClick={() => enterScope(section.seeAll!)}
           type="button"
         >
@@ -430,7 +433,7 @@ function SectionHeader({
       ) : section.action ? (
         <button
           aria-label={section.action.ariaLabel}
-          className="-mr-1.5 ml-auto inline-flex h-8 items-center rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink"
+          className="-mr-1.5 ml-auto inline-flex h-8 shrink-0 items-center rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           onClick={() => {
             section.action!.onSelect();
             inputRef.current?.focus();
@@ -457,7 +460,10 @@ export function GlobalSearchFooter({
   return (
     <>
       {openError ? (
-        <p className="px-5 py-2 text-xs text-app-danger" role="alert">
+        <p
+          className="px-5 py-2 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {openError}
         </p>
       ) : null}

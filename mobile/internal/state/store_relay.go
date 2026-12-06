@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/pushbridge"
@@ -53,6 +54,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		Mode:           config.HostModeRelay,
 		RelayURL:       primaryRelay,
 		RelayURLs:      relays,
+		RelaySPKIPins:  payload.RelaySPKIPins(),
 		LANNoiseURLs:   payload.LAN,
 		HostPublicKey:  payload.HostKey,
 		RelayHostID:    hostID,
@@ -66,6 +68,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.mu.Lock()
 	s.connGen++
 	myGen := s.connGen
+	orgCancels := s.resetRoomOrgSyncLocked()
+	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
 	prevSessionCancel := s.connSessionCancel
@@ -85,6 +89,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.relayPendingCode = ""
 	s.mu.Unlock()
 
+	invokeCancelFuncs(orgCancels)
 	if prevConnectCancel != nil {
 		prevConnectCancel()
 	}
@@ -105,6 +110,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	client, err := api.NewClient(api.ClientConfig{
 		RelayURL:        profile.RelayURL,
 		RelayURLs:       profile.RelayURLs,
+		RelaySPKIPins:   profile.RelaySPKIPins,
 		LANNoiseURLs:    profile.LANNoiseURLs,
 		HostPublicKey:   profile.HostPublicKey,
 		PhonePrivateKey: phoneKey.Private,
@@ -154,6 +160,14 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		for _, r := range welcome.Relays {
 			if strings.TrimSpace(r.URL) != "" {
 				urls = append(urls, r.URL)
+				if len(r.SPKIPins) > 0 {
+					if key := relaytransport.NormalizeRelayEndpointKey(r.URL); key != "" {
+						if profile.RelaySPKIPins == nil {
+							profile.RelaySPKIPins = map[string][]string{}
+						}
+						profile.RelaySPKIPins[key] = append([]string(nil), r.SPKIPins...)
+					}
+				}
 			}
 		}
 		if len(urls) > 0 {
@@ -315,15 +329,27 @@ func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 
 func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayload) {
 	var relayURLs []string
+	var relayPins map[string][]string
 	for _, r := range w.Relays {
 		if strings.TrimSpace(r.URL) != "" {
 			relayURLs = append(relayURLs, r.URL)
+			if len(r.SPKIPins) > 0 {
+				if key := relaytransport.NormalizeRelayEndpointKey(r.URL); key != "" {
+					if relayPins == nil {
+						relayPins = map[string][]string{}
+					}
+					relayPins[key] = append([]string(nil), r.SPKIPins...)
+				}
+			}
 		}
 	}
 	if strings.TrimSpace(w.Relay) != "" {
 		relayURLs = append(relayURLs, w.Relay)
 	}
 	_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, relayURLs, w.PhoneID, "")
+	if len(relayPins) > 0 {
+		_, _ = s.cfg.UpdateHostRelaySPKIPins(hostID, relayPins)
+	}
 }
 
 // UpdateSavedHostRelay updates a saved host's E2EE Relay URL, pinned computer
@@ -446,6 +472,14 @@ func (s *AppStore) StartPushBridge() {
 	if s.pushMgr == nil {
 		return
 	}
+	s.pushMgr.SetLiveActivityCallbacks(
+		func(st *pushbridge.LiveHandoffState) {
+			s.setLiveHandoffState(st)
+		},
+		func(rawURI string) {
+			s.SetPendingDeepLink(rawURI)
+		},
+	)
 	s.pushMgr.Start(
 		func(_ string) {
 			go func() {
@@ -482,9 +516,15 @@ func (s *AppStore) StopPushBridge() {
 	}
 }
 
-// HandlePushOpened routes the app to the Room or Needs You view named by a
-// tapped content-free push notification handle.
+// HandlePushOpened routes the app to the Room, Approval Focus, or Needs You view
+// named by a tapped content-free push notification handle.
 func (s *AppStore) HandlePushOpened(h pushbridge.PushHandle) {
+	if h.Kind == "decision" && strings.TrimSpace(h.DecisionID) != "" {
+		if uri := deeplink.BuildApprovalURI(h.DecisionID, h.RoomID, h.HostID, h.EventID); uri != "" {
+			s.SetPendingDeepLink(uri)
+			return
+		}
+	}
 	if h.HostID != "" {
 		for _, host := range s.cfg.Hosts() {
 			if pushbridge.ResolveHostID(host) == h.HostID {

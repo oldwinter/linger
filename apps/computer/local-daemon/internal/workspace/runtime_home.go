@@ -54,6 +54,12 @@ type RuntimeHome struct {
 // empty falls back to the parent of sharedHome. The home's models cache is
 // seeded from the other Context homes, the source home and modelsCacheHomes.
 func PrepareCodexRuntimeHome(ctx context.Context, root, sharedHome string, identity RuntimeHomeIdentity, codexVersion string, logger *slog.Logger, userHome string, modelsCacheHomes ...string) (*RuntimeHome, error) {
+	return PrepareCodexRuntimeHomeForMode(ctx, root, sharedHome, identity, codexVersion, false, logger, userHome, modelsCacheHomes...)
+}
+
+// PrepareCodexRuntimeHomeForMode prepares a Codex Runtime home with the
+// appropriate sandbox mode for readOnlySweep or standard workspace-write runs.
+func PrepareCodexRuntimeHomeForMode(ctx context.Context, root, sharedHome string, identity RuntimeHomeIdentity, codexVersion string, readOnlySweep bool, logger *slog.Logger, userHome string, modelsCacheHomes ...string) (*RuntimeHome, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -66,7 +72,8 @@ func PrepareCodexRuntimeHome(ctx context.Context, root, sharedHome string, ident
 	}
 	projection, err := PrepareCodexHome(home.Path, CodexHomeOptions{
 		SharedHome: sharedHome, UserHome: userHome, CodexVersion: codexVersion,
-		ModelsCache: &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes},
+		ReadOnlySweep: readOnlySweep,
+		ModelsCache:   &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes},
 	}, logger)
 	if err != nil {
 		_ = home.Close()

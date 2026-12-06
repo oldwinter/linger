@@ -444,4 +444,52 @@ func TestLocalStoreRejectsDirectoryAtObjectPathAndHonorsCanceledHead(t *testing.
 	if _, err := store.Head(canceled, obj.Key); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Head(canceled) err=%v, want context.Canceled", err)
 	}
+	if err := store.Delete(t.Context(), dirKey); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("Delete(dir) err=%v, want ErrInvalidObjectKey", err)
+	}
+}
+
+func TestLocalStoreDeleteHandlesGlobMetacharactersInRootWithoutTouchingSiblings(t *testing.T) {
+	base := t.TempDir()
+	// "store[1]" as a glob pattern would match sibling directory "store1".
+	siblingDir := filepath.Join(base, "store1")
+	metacharDir := filepath.Join(base, "store[1]")
+	if err := os.MkdirAll(siblingDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewLocalStore(metacharDir, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "object_0123456789abcdef0123456789abcdef"
+	siblingFile := filepath.Join(siblingDir, ".stable-upload-"+key+"-keep")
+	targetStaging := filepath.Join(metacharDir, ".stable-upload-"+key+"-clean")
+	if err := os.WriteFile(siblingFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetStaging, []byte("clean"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(t.Context(), key); err != nil {
+		t.Fatalf("Delete with glob metacharacters in root failed: %v", err)
+	}
+	if _, err := os.Stat(targetStaging); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging file inside store root was not removed: %v", err)
+	}
+	if _, err := os.Stat(siblingFile); err != nil {
+		t.Fatalf("sibling directory file was unexpectedly touched: %v", err)
+	}
+
+	// Pre-canceled Put / PutIfAbsent must fail immediately without touching disk.
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := store.Put(canceled, bytes.NewReader([]byte("x"))); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Put(canceled) err=%v, want context.Canceled", err)
+	}
+	if _, _, err := store.PutIfAbsent(canceled, key, bytes.NewReader([]byte("x")), 1, sha256.Sum256([]byte("x"))); !errors.Is(err, context.Canceled) {
+		t.Fatalf("PutIfAbsent(canceled) err=%v, want context.Canceled", err)
+	}
+	if err := DeleteDetachedWithTimeout(t.Context(), nil, key, 0); err == nil {
+		t.Fatal("DeleteDetachedWithTimeout accepted nil store")
+	}
 }

@@ -1,6 +1,13 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import path from "node:path";
 
 import { extractArchiveFallback } from "@linger/local-installation/archive";
@@ -24,7 +31,7 @@ import {
 } from "@linger/local-installation/release-descriptor";
 
 import type { Module, ModuleContext } from "./modules.js";
-import { compareVersions } from "./update-manifest.js";
+import { compareVersions, isValidVersion } from "./update-manifest.js";
 
 export interface BundleStoreOptions {
   readonly home: string | (() => string);
@@ -97,8 +104,73 @@ export type SeedManifest = ArchiveSeedManifest | ShellBaselineSeedManifest;
 
 const VERIFIED_MARKER = "verified.json";
 const DEFAULT_GC_MIN_AGE_MS = 24 * 60 * 60_000;
+const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const MAX_SEED_MANIFEST_BYTES = 1 * 1024 * 1024;
+const MAX_VERIFIED_MARKER_BYTES = 64 * 1024;
+const MAX_DENYLIST_ENTRIES = 200;
+
+function assertSafePathSegment(value: string, label: string): string {
+  if (
+    !value ||
+    value === "." ||
+    value === ".." ||
+    value.includes("..") ||
+    !SAFE_PATH_SEGMENT_RE.test(value)
+  ) {
+    throw new Error(`Unsafe ${label}: ${value}`);
+  }
+  return value;
+}
+
+function resolveContainedFile(
+  baseDir: string,
+  relativePath: string,
+  label: string,
+): string {
+  if (
+    !relativePath ||
+    relativePath.includes("\0") ||
+    path.isAbsolute(relativePath)
+  ) {
+    throw new Error(`Unsafe ${label} path: ${relativePath}`);
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, relativePath);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  if (
+    !rel ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    throw new Error(`${label} escapes base directory: ${relativePath}`);
+  }
+  return resolvedTarget;
+}
+
+async function readBoundedRegularText(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
+  const info = await lstat(filePath);
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new Error(`${label} is not a regular file`);
+  }
+  if (info.size > maxBytes) {
+    throw new Error(`${label} exceeds maximum allowed size`);
+  }
+  return readFile(filePath, "utf8");
+}
 
 async function sha256File(filePath: string): Promise<string> {
+  const info = await lstat(filePath);
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new Error(
+      `Archive is not a regular file: ${path.basename(filePath)}`,
+    );
+  }
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(filePath)) {
     hash.update(chunk as Buffer);
@@ -246,8 +318,18 @@ export class BundleStoreModule implements Module {
     if (!existsSync(seedManifestPath)) return false;
 
     const seed = JSON.parse(
-      await readFile(seedManifestPath, "utf8"),
+      await readBoundedRegularText(
+        seedManifestPath,
+        MAX_SEED_MANIFEST_BYTES,
+        "seed-manifest.json",
+      ),
     ) as SeedManifest;
+    if (
+      typeof seed?.appVersion !== "string" ||
+      !isValidVersion(seed.appVersion)
+    ) {
+      throw new Error("Invalid seed-manifest.json appVersion");
+    }
     const current = await this.readCurrent();
     if (current && compareVersions(seed.appVersion, current.appVersion) <= 0) {
       return false;
@@ -282,19 +364,23 @@ export class BundleStoreModule implements Module {
   }
 
   moduleDir(moduleId: BundleModuleId, artifactId: string): string {
-    return path.join(this.storeDir, moduleId, artifactId);
+    const safeId = assertSafePathSegment(artifactId, "artifactId");
+    return resolveSafeHomePath(this.home, `store/${moduleId}/${safeId}`);
   }
 
   moduleRelativePath(moduleId: BundleModuleId, artifactId: string): string {
-    return `store/${moduleId}/${artifactId}`;
+    const safeId = assertSafePathSegment(artifactId, "artifactId");
+    return `store/${moduleId}/${safeId}`;
   }
 
   nodeDepsDir(shortId: string): string {
-    return path.join(this.infraDir, "node-deps", shortId);
+    const safeId = assertSafePathSegment(shortId, "nodeDeps shortId");
+    return resolveSafeHomePath(this.home, `infra/node-deps/${safeId}`);
   }
 
   nodeDepsRelativePath(shortId: string): string {
-    return `infra/node-deps/${shortId}`;
+    const safeId = assertSafePathSegment(shortId, "nodeDeps shortId");
+    return `infra/node-deps/${safeId}`;
   }
 
   async hasVerifiedModule(
@@ -302,12 +388,18 @@ export class BundleStoreModule implements Module {
     artifactId: string,
     expectedSha256: string,
   ): Promise<boolean> {
-    const markerPath = path.join(
-      this.moduleDir(moduleId, artifactId),
-      VERIFIED_MARKER,
-    );
     try {
-      const raw = JSON.parse(await readFile(markerPath, "utf8")) as {
+      const dir = this.moduleDir(moduleId, artifactId);
+      const dirInfo = await lstat(dir);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return false;
+      const markerPath = path.join(dir, VERIFIED_MARKER);
+      const raw = JSON.parse(
+        await readBoundedRegularText(
+          markerPath,
+          MAX_VERIFIED_MARKER_BYTES,
+          VERIFIED_MARKER,
+        ),
+      ) as {
         artifactId?: string;
         sha256?: string;
       };
@@ -321,9 +413,18 @@ export class BundleStoreModule implements Module {
     shortId: string,
     expectedSha256?: string,
   ): Promise<boolean> {
-    const markerPath = path.join(this.nodeDepsDir(shortId), VERIFIED_MARKER);
     try {
-      const raw = JSON.parse(await readFile(markerPath, "utf8")) as {
+      const dir = this.nodeDepsDir(shortId);
+      const dirInfo = await lstat(dir);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return false;
+      const markerPath = path.join(dir, VERIFIED_MARKER);
+      const raw = JSON.parse(
+        await readBoundedRegularText(
+          markerPath,
+          MAX_VERIFIED_MARKER_BYTES,
+          VERIFIED_MARKER,
+        ),
+      ) as {
         shortId?: string;
         sha256?: string;
       };
@@ -340,23 +441,24 @@ export class BundleStoreModule implements Module {
     archivePath: string,
     expectedSha256: string,
   ): Promise<string> {
-    if (await this.hasVerifiedModule(moduleId, artifactId, expectedSha256)) {
-      return this.moduleDir(moduleId, artifactId);
+    const safeId = assertSafePathSegment(artifactId, "artifactId");
+    if (await this.hasVerifiedModule(moduleId, safeId, expectedSha256)) {
+      return this.moduleDir(moduleId, safeId);
     }
     const actualSha = await sha256File(archivePath);
     if (actualSha !== expectedSha256) {
       throw new Error(
-        `Archive digest mismatch for ${moduleId}/${artifactId}: expected ${expectedSha256}, got ${actualSha}`,
+        `Archive digest mismatch for ${moduleId}/${safeId}: expected ${expectedSha256}, got ${actualSha}`,
       );
     }
-    const finalDir = this.moduleDir(moduleId, artifactId);
-    const stagingDir = `${finalDir}.staging-${process.pid}-${Date.now()}`;
+    const finalDir = this.moduleDir(moduleId, safeId);
+    const stagingDir = `${finalDir}.staging-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
     await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
     await rm(stagingDir, { recursive: true, force: true });
     try {
       await extractTarZstArchive(archivePath, stagingDir);
       await writeJsonAtomic(path.join(stagingDir, VERIFIED_MARKER), {
-        artifactId,
+        artifactId: safeId,
         sha256: expectedSha256,
         verifiedAt: new Date().toISOString(),
       });
@@ -374,23 +476,24 @@ export class BundleStoreModule implements Module {
     archivePath: string,
     expectedSha256: string,
   ): Promise<string> {
-    if (await this.hasVerifiedNodeDeps(shortId, expectedSha256)) {
-      return this.nodeDepsDir(shortId);
+    const safeId = assertSafePathSegment(shortId, "nodeDeps shortId");
+    if (await this.hasVerifiedNodeDeps(safeId, expectedSha256)) {
+      return this.nodeDepsDir(safeId);
     }
     const actualSha = await sha256File(archivePath);
     if (actualSha !== expectedSha256) {
       throw new Error(
-        `node-native-deps digest mismatch for ${shortId}: expected ${expectedSha256}, got ${actualSha}`,
+        `node-native-deps digest mismatch for ${safeId}: expected ${expectedSha256}, got ${actualSha}`,
       );
     }
-    const finalDir = this.nodeDepsDir(shortId);
-    const stagingDir = `${finalDir}.staging-${process.pid}-${Date.now()}`;
+    const finalDir = this.nodeDepsDir(safeId);
+    const stagingDir = `${finalDir}.staging-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
     await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
     await removeRetrying(stagingDir);
     try {
       await extractTarZstArchive(archivePath, stagingDir);
       await writeJsonAtomic(path.join(stagingDir, VERIFIED_MARKER), {
-        shortId,
+        shortId: safeId,
         sha256: expectedSha256,
         verifiedAt: new Date().toISOString(),
       });
@@ -414,8 +517,18 @@ export class BundleStoreModule implements Module {
   async importSeed(seedDir: string): Promise<LocalReleaseDescriptor> {
     const manifestPath = path.join(seedDir, "seed-manifest.json");
     const seed = JSON.parse(
-      await readFile(manifestPath, "utf8"),
+      await readBoundedRegularText(
+        manifestPath,
+        MAX_SEED_MANIFEST_BYTES,
+        "seed-manifest.json",
+      ),
     ) as SeedManifest;
+    if (
+      typeof seed?.appVersion !== "string" ||
+      !isValidVersion(seed.appVersion)
+    ) {
+      throw new Error("Invalid seed-manifest.json appVersion");
+    }
     const moduleIds: readonly BundleModuleId[] = ["web", "backend"];
 
     const modules = {} as Record<
@@ -433,11 +546,15 @@ export class BundleStoreModule implements Module {
       };
       for (const mod of moduleIds) {
         const entry = seed.bundles[mod];
+        const safeArtifactId = assertSafePathSegment(
+          entry.artifactId,
+          `seed ${mod} artifactId`,
+        );
         const sentinelSha = createHash("sha256")
           .update(`shell-baseline:${mod}:${entry.inputHash}`)
           .digest("hex");
         modules[mod] = {
-          artifactId: entry.artifactId,
+          artifactId: safeArtifactId,
           originAppVersion: seed.appVersion,
           sha256: sentinelSha,
           path: `shell/${mod}`,
@@ -447,26 +564,49 @@ export class BundleStoreModule implements Module {
       }
     } else {
       const nodeDepsEntry = seed.bundles["node-native-deps"];
-      const nodeDepsShortId = path.basename(seed.infra.nodeDeps);
+      if (!SHA256_RE.test(nodeDepsEntry.sha256)) {
+        throw new Error("Invalid seed node-native-deps sha256");
+      }
+      const nodeDepsShortId = assertSafePathSegment(
+        path.basename(seed.infra.nodeDeps),
+        "seed nodeDeps shortId",
+      );
+      const nodeDepsArchive = resolveContainedFile(
+        seedDir,
+        nodeDepsEntry.file,
+        "seed node-native-deps archive",
+      );
       await this.stageNodeDepsArchive(
         nodeDepsShortId,
-        path.join(seedDir, nodeDepsEntry.file),
+        nodeDepsArchive,
         nodeDepsEntry.sha256,
       );
       infra = seed.infra;
       for (const mod of moduleIds) {
         const entry = seed.bundles[mod];
+        if (!SHA256_RE.test(entry.sha256)) {
+          throw new Error(`Invalid seed ${mod} sha256`);
+        }
+        const safeArtifactId = assertSafePathSegment(
+          entry.artifactId,
+          `seed ${mod} artifactId`,
+        );
+        const modArchive = resolveContainedFile(
+          seedDir,
+          entry.file,
+          `seed ${mod} archive`,
+        );
         await this.stageModuleArchive(
           mod,
-          entry.artifactId,
-          path.join(seedDir, entry.file),
+          safeArtifactId,
+          modArchive,
           entry.sha256,
         );
         modules[mod] = {
-          artifactId: entry.artifactId,
+          artifactId: safeArtifactId,
           originAppVersion: seed.appVersion,
           sha256: entry.sha256,
-          path: this.moduleRelativePath(mod, entry.artifactId),
+          path: this.moduleRelativePath(mod, safeArtifactId),
           ...(entry.inputHash ? { inputHash: entry.inputHash } : {}),
           source: "store",
         };
@@ -511,7 +651,11 @@ export class BundleStoreModule implements Module {
   async readRelease(
     appVersion: string,
   ): Promise<LocalReleaseDescriptor | undefined> {
-    const file = path.join(this.releasesDir, appVersion, "release.json");
+    const safeVersion = assertSafePathSegment(appVersion, "appVersion");
+    const file = resolveSafeHomePath(
+      this.home,
+      `releases/${safeVersion}/release.json`,
+    );
     return readJsonIfExists(file, parseLocalReleaseDescriptor);
   }
 
@@ -558,7 +702,24 @@ export class BundleStoreModule implements Module {
         release.modules.backend.path,
       );
       const candidate = path.join(backendDir, "computer-daemon", binaryName);
-      return existsSync(candidate) ? candidate : undefined;
+      const info = await lstat(candidate).catch(() => undefined);
+      if (!info || info.isSymbolicLink() || !info.isFile()) {
+        return undefined;
+      }
+      const [realHome, realCandidate] = await Promise.all([
+        realpath(this.home),
+        realpath(candidate),
+      ]);
+      const rel = path.relative(realHome, realCandidate);
+      if (
+        !rel ||
+        rel === ".." ||
+        rel.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(rel)
+      ) {
+        return undefined;
+      }
+      return candidate;
     } catch {
       return undefined;
     }
@@ -660,13 +821,14 @@ export class BundleStoreModule implements Module {
     );
     await writeJsonAtomic(this.#denylistPath(), {
       schema: DENYLIST_SCHEMA,
-      entries: [...filtered, entry],
+      entries: [...filtered, entry].slice(-MAX_DENYLIST_ENTRIES),
     } satisfies DenylistState);
   }
 
   /**
    * Reference-counted garbage collection: protects `current`, `previous`, and
    * `pending` release descriptors plus their referenced store/infra directories.
+   * Never follows symlinks when traversing or removing entries.
    */
   async gc(options: GcOptions = {}): Promise<GcResult> {
     const nowMs = options.nowMs ?? Date.now();
@@ -696,45 +858,78 @@ export class BundleStoreModule implements Module {
       }
     }
 
-    const isOldEnough = async (dirPath: string): Promise<boolean> => {
+    const isRealDirectory = async (dirPath: string): Promise<boolean> => {
       try {
-        const info = await stat(dirPath);
+        const info = await lstat(dirPath);
+        return !info.isSymbolicLink() && info.isDirectory();
+      } catch {
+        return false;
+      }
+    };
+
+    const isOldEnough = async (entryPath: string): Promise<boolean> => {
+      try {
+        const info = await lstat(entryPath);
         return nowMs - info.mtimeMs >= minAgeMs;
       } catch {
         return false;
       }
     };
 
+    const safeRemoveEntry = async (entryPath: string): Promise<boolean> => {
+      try {
+        const info = await lstat(entryPath);
+        if (info.isSymbolicLink()) {
+          await rm(entryPath, { force: true });
+        } else {
+          await rm(entryPath, { recursive: true, force: true });
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     const removedReleases: string[] = [];
-    for (const version of await readdir(this.releasesDir).catch(() => [])) {
-      if (pinnedReleases.has(version)) continue;
-      const full = path.join(this.releasesDir, version);
-      if (!(await isOldEnough(full))) continue;
-      await rm(full, { recursive: true, force: true }).catch(() => undefined);
-      removedReleases.push(version);
+    if (await isRealDirectory(this.releasesDir)) {
+      for (const version of await readdir(this.releasesDir).catch(() => [])) {
+        if (pinnedReleases.has(version)) continue;
+        const full = path.join(this.releasesDir, version);
+        if (!(await isOldEnough(full))) continue;
+        if (await safeRemoveEntry(full)) {
+          removedReleases.push(version);
+        }
+      }
     }
 
     const removedModules: string[] = [];
-    for (const modId of await readdir(this.storeDir).catch(() => [])) {
-      const modRoot = path.join(this.storeDir, modId);
-      for (const artifactId of await readdir(modRoot).catch(() => [])) {
-        const key = `${modId}/${artifactId}`;
-        if (pinnedModules.has(key)) continue;
-        const full = path.join(modRoot, artifactId);
-        if (!(await isOldEnough(full))) continue;
-        await rm(full, { recursive: true, force: true }).catch(() => undefined);
-        removedModules.push(key);
+    if (await isRealDirectory(this.storeDir)) {
+      for (const modId of await readdir(this.storeDir).catch(() => [])) {
+        const modRoot = path.join(this.storeDir, modId);
+        if (!(await isRealDirectory(modRoot))) continue;
+        for (const artifactId of await readdir(modRoot).catch(() => [])) {
+          const key = `${modId}/${artifactId}`;
+          if (pinnedModules.has(key)) continue;
+          const full = path.join(modRoot, artifactId);
+          if (!(await isOldEnough(full))) continue;
+          if (await safeRemoveEntry(full)) {
+            removedModules.push(key);
+          }
+        }
       }
     }
 
     const removedNodeDeps: string[] = [];
     const nodeDepsRoot = path.join(this.infraDir, "node-deps");
-    for (const shortId of await readdir(nodeDepsRoot).catch(() => [])) {
-      if (pinnedNodeDeps.has(shortId)) continue;
-      const full = path.join(nodeDepsRoot, shortId);
-      if (!(await isOldEnough(full))) continue;
-      await rm(full, { recursive: true, force: true }).catch(() => undefined);
-      removedNodeDeps.push(shortId);
+    if (await isRealDirectory(nodeDepsRoot)) {
+      for (const shortId of await readdir(nodeDepsRoot).catch(() => [])) {
+        if (pinnedNodeDeps.has(shortId)) continue;
+        const full = path.join(nodeDepsRoot, shortId);
+        if (!(await isOldEnough(full))) continue;
+        if (await safeRemoveEntry(full)) {
+          removedNodeDeps.push(shortId);
+        }
+      }
     }
 
     return { removedReleases, removedModules, removedNodeDeps };

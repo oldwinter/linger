@@ -57,6 +57,7 @@ export function AudioPreviewPlayer({
       typeof AudioContext === "undefined"
     )
       return;
+    let active = true;
     const controller = new AbortController();
     let context: AudioContext | undefined;
     void (async () => {
@@ -65,17 +66,12 @@ export function AudioPreviewPlayer({
           credentials: "include",
           signal: controller.signal,
         });
-        if (!response.ok) return;
+        if (!active || !response.ok) return;
         const bytes = await response.arrayBuffer();
-        if (bytes.byteLength > MAX_WAVEFORM_BYTES || controller.signal.aborted)
-          return;
+        if (!active || bytes.byteLength > MAX_WAVEFORM_BYTES) return;
         context = new AudioContext();
         const decoded = await context.decodeAudioData(bytes);
-        if (
-          decoded.duration > MAX_WAVEFORM_SECONDS ||
-          controller.signal.aborted
-        )
-          return;
+        if (!active || decoded.duration > MAX_WAVEFORM_SECONDS) return;
         const channels = Array.from(
           { length: decoded.numberOfChannels },
           (_, index) => decoded.getChannelData(index),
@@ -95,14 +91,21 @@ export function AudioPreviewPlayer({
           return peak;
         });
         const max = Math.max(...peaks, 0.001);
-        setWaveform(peaks.map((peak) => Math.max(0.08, peak / max)));
+        if (active) {
+          setWaveform(peaks.map((peak) => Math.max(0.08, peak / max)));
+        }
       } catch {
         // Playback remains available when waveform decoding is unsupported.
       } finally {
-        if (context) void context.close();
+        if (context) {
+          void Promise.resolve(context.close()).catch(() => undefined);
+        }
       }
     })();
-    return () => controller.abort();
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [duration, objectUrl, sourceSizeBytes]);
 
   const seek = (value: number) => {

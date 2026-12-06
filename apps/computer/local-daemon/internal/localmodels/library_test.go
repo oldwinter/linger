@@ -203,6 +203,19 @@ func TestRefreshDerivesModelsDirFallbackPreservesSymlinkBaseDir(t *testing.T) {
 
 func TestRefreshRejectsStatusOutsideTheContract(t *testing.T) {
 	fake := newFakeTool(t)
+	badSchema := status(model(testModel, "idle"))
+	badSchema["schema"] = "localmodels.library-status/v99-warming"
+	badHost := status(model(testModel, "idle"))
+	badHost["host"] = map[string]any{"platform": "solaris-warming", "arch": "sparc64"}
+	for _, doc := range []map[string]any{badSchema, badHost} {
+		fake.write("status.json", doc)
+		snapshot := newLibrary(t, fake, &recorder{}, time.Second).Refresh(context.Background())
+		if snapshot.Available || snapshot.Reason == nil || snapshot.Reason.Code != CodeToolFailed || strings.Contains(snapshot.Reason.Detail, "warming") {
+			t.Fatalf("top-level invalid snapshot = %+v", snapshot)
+		}
+	}
+
+	healthy := model("healthy-keep:Q4_K_M", "idle")
 	broken := model(testModel, "warming")
 	// An Agent stores pi_model whole, so one longer than the contract is not cut.
 	long := model("other:Q4_K_M", "idle")
@@ -212,10 +225,13 @@ func TestRefreshRejectsStatusOutsideTheContract(t *testing.T) {
 	badPromptSpeed := model("bad-speed:Q4_K_M", "loaded")
 	badPromptSpeed["prompt_tokens_per_second"] = -5.0
 	for _, entry := range []map[string]any{broken, long, badURL, badPromptSpeed} {
-		fake.write("status.json", status(entry))
+		fake.write("status.json", status(healthy, entry))
 		snapshot := newLibrary(t, fake, &recorder{}, time.Second).Refresh(context.Background())
-		if snapshot.Available || snapshot.Reason.Code != CodeToolFailed || strings.Contains(snapshot.Reason.Detail, "warming") {
-			t.Fatalf("snapshot = %+v", snapshot)
+		if !snapshot.Available {
+			t.Fatalf("expected healthy sibling to survive incompatible row, got %+v", snapshot)
+		}
+		if len(snapshot.Models) != 1 || snapshot.Models[0].ID != "healthy-keep:Q4_K_M" {
+			t.Fatalf("expected only healthy sibling row to survive, got %+v", snapshot.Models)
 		}
 	}
 }
@@ -1121,8 +1137,9 @@ func TestLoadPhaseStartedPublishesImmediatelyDespiteProgressThrottle(t *testing.
 	// publish would be delayed until after the fast failure below finishes.
 	library.publishMu.Lock()
 	library.mu.Lock()
-	library.publishProgressLocked()
+	seeded := library.prepareProgressPublishLocked()
 	library.mu.Unlock()
+	library.publish(seeded)
 	library.publishMu.Unlock()
 
 	failed := model(testModel, "failed")
@@ -1245,4 +1262,468 @@ func TestSupportsNativeJSONSchemaChecksLlamaCppEngine(t *testing.T) {
 	if library.SupportsNativeJSONSchema("") || library.SupportsNativeJSONSchema("localmodels-byok/vendor/model") {
 		t.Fatal("empty or BYOK model must not report SupportsNativeJSONSchema")
 	}
+
+	if got := library.EngineForModel(testPiModel); got != "llama.cpp" {
+		t.Fatalf("EngineForModel(%q) = %q, want llama.cpp", testPiModel, got)
+	}
+	if got := library.EngineForModel("localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M"); got != "polystrata" {
+		t.Fatalf("EngineForModel(gemma polystrata) = %q, want polystrata", got)
+	}
+	if got := library.EngineForModel("localmodels-lib-legacy-model-q4-k-m/Legacy-Q4_K_M"); got != "" {
+		t.Fatalf("EngineForModel(untyped) = %q, want empty", got)
+	}
+	if got := library.EngineForModel("localmodels-byok/vendor/model"); got != "" {
+		t.Fatalf("EngineForModel(byok) = %q, want empty", got)
+	}
+
+	strata := model("swift-1.5:IQ3_S", "loaded")
+	strata["pi_model"] = "localmodels-lib-swift-1-5-iq3-s/Swift-1.5-IQ3_S"
+	strata["engine"] = "strata"
+	mlxRow := model("qwen3-8b-mlx:4bit", "loaded")
+	mlxRow["pi_model"] = "localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit"
+	mlxRow["engine"] = "mlx"
+	omlxRow := model("qwen3.5-9b-oq4e", "loaded")
+	omlxRow["pi_model"] = "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e"
+	omlxRow["engine"] = EngineOMLX
+	fake.write("status.json", status(strata, mlxRow, omlxRow))
+	library.Refresh(t.Context())
+	if got := library.EngineForModel("localmodels-lib-swift-1-5-iq3-s/Swift-1.5-IQ3_S"); got != "polystrata" {
+		t.Fatalf("EngineForModel(strata) = %q, want polystrata", got)
+	}
+	if library.SupportsNativeJSONSchema("localmodels-lib-swift-1-5-iq3-s/Swift-1.5-IQ3_S") {
+		t.Fatal("strata model must not report SupportsNativeJSONSchema")
+	}
+	if got := library.EngineForModel("localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit"); got != "mlx" {
+		t.Fatalf("EngineForModel(mlx) = %q, want mlx", got)
+	}
+	if !library.SupportsNativeJSONSchema("localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit") {
+		t.Fatal("mlx model must report SupportsNativeJSONSchema")
+	}
+	if got := library.EngineForModel("localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e"); got != EngineOMLX {
+		t.Fatalf("EngineForModel(omlx) = %q, want %q", got, EngineOMLX)
+	}
+	if !library.SupportsNativeJSONSchema("localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e") {
+		t.Fatal("omlx model must report SupportsNativeJSONSchema")
+	}
+}
+
+func TestEngineForModelColdStartDiskFastPath(t *testing.T) {
+	engine := startHealthServer(t)
+	fake := newFakeTool(t)
+	keyFile := filepath.Join(t.TempDir(), "api-key")
+	if err := os.WriteFile(keyFile, []byte("cold-start-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		gemmaID      = "gemma-4-26b:Q4_K_M"
+		gemmaPiModel = "localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M"
+		mlxID        = "qwen3-8b-mlx:4bit"
+		mlxPiModel   = "localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit"
+		strataID     = "swift-1.5:IQ3_S"
+		strataModel  = "localmodels-lib-swift-1-5-iq3-s/Swift-1.5-IQ3_S"
+	)
+
+	writeRuntimeIndex(t, fake.state, map[string]any{
+		"schema":       runtimeIndexSchemaV1,
+		"updated_at":   "2026-12-05T10:00:00Z",
+		"tool_version": "0.1.0.dev105",
+		"models": []any{
+			map[string]any{
+				"id":           gemmaID,
+				"state":        "loaded",
+				"pool":         "gpu:0",
+				"engine":       "polystrata",
+				"pi_model":     gemmaPiModel,
+				"base_url":     engine.URL + "/v1",
+				"health_url":   engine.URL + "/health",
+				"api_key_file": keyFile,
+				"pi_spec": map[string]any{
+					"provider":       "localmodels-lib-gemma-4-26b-q4-k-m",
+					"model":          "Gemma-4-26B-Q4_K_M",
+					"pi_model":       gemmaPiModel,
+					"name":           "Gemma 4 26B (Q4_K_M)",
+					"api":            "openai-completions",
+					"base_url":       engine.URL + "/v1",
+					"context_tokens": 32768,
+					"api_key_file":   keyFile,
+				},
+			},
+			map[string]any{
+				"id":           mlxID,
+				"state":        "loaded",
+				"pool":         "gpu:0",
+				"engine":       "mlx",
+				"pi_model":     mlxPiModel,
+				"base_url":     engine.URL + "/v1",
+				"health_url":   engine.URL + "/health",
+				"api_key_file": keyFile,
+				"pi_spec": map[string]any{
+					"provider":       "localmodels-lib-qwen3-8b-mlx-4bit",
+					"model":          "Qwen3-8B-MLX-4bit",
+					"pi_model":       mlxPiModel,
+					"name":           "Qwen3 8B MLX (4bit)",
+					"api":            "openai-completions",
+					"base_url":       engine.URL + "/v1",
+					"context_tokens": 32768,
+					"api_key_file":   keyFile,
+				},
+			},
+			map[string]any{
+				"id":           strataID,
+				"state":        "loaded",
+				"pool":         "gpu:0",
+				"engine":       "strata",
+				"pi_model":     strataModel,
+				"base_url":     engine.URL + "/v1",
+				"health_url":   engine.URL + "/health",
+				"api_key_file": keyFile,
+				"pi_spec": map[string]any{
+					"provider":       "localmodels-lib-swift-1-5-iq3-s",
+					"model":          "Swift-1.5-IQ3_S",
+					"pi_model":       strataModel,
+					"name":           "Swift 1.5 (IQ3_S)",
+					"api":            "openai-completions",
+					"base_url":       engine.URL + "/v1",
+					"context_tokens": 32768,
+					"api_key_file":   keyFile,
+				},
+			},
+		},
+	})
+
+	library := newEnsureLibrary(t, fake, 0)
+	library.healthCheck = gatewayAnswers
+	library.backgroundRefresh = func() {}
+
+	// Before EnsureLoaded or Refresh, l.current == nil and diskEngines is empty.
+	if got := library.EngineForModel(gemmaPiModel); got != "" {
+		t.Fatalf("pre-sync EngineForModel(%q) = %q, want empty", gemmaPiModel, got)
+	}
+
+	if err := library.EnsureLoaded(t.Context(), gemmaPiModel); err != nil {
+		t.Fatalf("EnsureLoaded(%q) failed: %v", gemmaPiModel, err)
+	}
+	if calls := recordedCalls(fake); len(calls) != 0 {
+		t.Fatalf("expected 0 Python executions on cold-start disk fast path, got %v", calls)
+	}
+
+	// l.current is still nil, yet EngineForModel resolves cached disk engines lock-only.
+	if got := library.EngineForModel(gemmaPiModel); got != "polystrata" {
+		t.Fatalf("cold-start EngineForModel(gemma) = %q, want polystrata", got)
+	}
+	if got := library.EngineForModel(mlxPiModel); got != "mlx" {
+		t.Fatalf("cold-start EngineForModel(mlx) = %q, want mlx", got)
+	}
+	if got := library.EngineForModel(strataModel); got != "polystrata" {
+		t.Fatalf("cold-start EngineForModel(strata) = %q, want polystrata", got)
+	}
+}
+
+// Regression test for DN-06: progress publish paths must release l.mu (and
+// l.refreshMu in phaseStarted) before invoking the potentially blocking Publish
+// callback so concurrent Snapshot() and Close() never deadlock or freeze.
+func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
+	assertCompletes := func(t *testing.T, what string, fn func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s blocked while Publish callback was in flight", what)
+		}
+	}
+
+	t.Run("applyProgressEvent", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "absent")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Second,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		progressDone := make(chan struct{})
+		go func() {
+			defer close(progressDone)
+			lib.applyProgressEvent(libraryEvent{
+				Event: "progress",
+				Phase: "download",
+				Model: json.RawMessage(`"` + testModel + `"`),
+				Done:  512,
+				Total: 1024,
+			}, true)
+		}()
+
+		select {
+		case <-publishCalled:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for applyProgressEvent to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during applyProgressEvent", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		assertCompletes(t, "Close during applyProgressEvent", func() {
+			lib.Close()
+		})
+
+		close(release)
+		select {
+		case <-progressDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("applyProgressEvent did not return after Publish unblocked")
+		}
+	})
+
+	t.Run("phaseStarted", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "absent")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Second,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		phaseDone := make(chan struct{})
+		go func() {
+			defer close(phaseDone)
+			lib.phaseStarted(libraryEvent{
+				Event: "phase",
+				Phase: "load",
+				Model: json.RawMessage(`"` + testModel + `"`),
+			})
+		}()
+
+		select {
+		case <-publishCalled:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for phaseStarted to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during phaseStarted", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		// Verify refreshMu was released before Publish by checking Refresh
+		// does not block waiting on phaseStarted's Publish (using a canceled ctx
+		// which acquires and immediately releases refreshMu).
+		assertCompletes(t, "Refresh lock acquisition during phaseStarted", func() {
+			lib.refreshMu.Lock()
+			lib.refreshMu.Unlock()
+		})
+		assertCompletes(t, "Close during phaseStarted", func() {
+			lib.Close()
+		})
+
+		close(release)
+		select {
+		case <-phaseDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("phaseStarted did not return after Publish unblocked")
+		}
+	})
+
+	t.Run("applyDiskAdoptedJobs", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "downloading")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Second,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		adoptDone := make(chan struct{})
+		go func() {
+			defer close(adoptDone)
+			lib.applyDiskAdoptedJobs([]diskLibraryJob{{
+				Model: testModel,
+				Kind:  "load",
+				Phase: "load",
+			}})
+		}()
+
+		select {
+		case <-publishCalled:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for applyDiskAdoptedJobs to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during applyDiskAdoptedJobs", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		assertCompletes(t, "Close during applyDiskAdoptedJobs", func() {
+			lib.Close()
+		})
+
+		close(release)
+		select {
+		case <-adoptDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("applyDiskAdoptedJobs did not return after Publish unblocked")
+		}
+	})
+
+	t.Run("flushProgress", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "absent")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: 20 * time.Millisecond,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+		// Seed lastProgress so the next throttled progress schedules flushProgress.
+		lib.publishMu.Lock()
+		lib.mu.Lock()
+		seeded := lib.prepareProgressPublishLocked()
+		lib.mu.Unlock()
+		lib.publish(seeded)
+		lib.publishMu.Unlock()
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		lib.applyProgressEvent(libraryEvent{
+			Event: "progress",
+			Phase: "download",
+			Model: json.RawMessage(`"` + testModel + `"`),
+			Done:  256,
+			Total: 1024,
+		}, false)
+
+		select {
+		case <-publishCalled:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for flushProgress timer to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during flushProgress", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		assertCompletes(t, "Close during flushProgress", func() {
+			lib.Close()
+		})
+
+		close(release)
+	})
 }

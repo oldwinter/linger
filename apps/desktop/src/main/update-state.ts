@@ -113,20 +113,23 @@ export async function installDesktopUpdate({
   updater,
   orchestrator,
   bundleUpdater,
+  force = false,
 }: {
   readonly updater: {
     state(): UpdateState;
-    install(): Promise<void>;
+    install(options?: { readonly force?: boolean }): Promise<void>;
     openDownloadPage(minShellVersion: string): Promise<void>;
   };
   readonly orchestrator?: {
     state(): OrchestratorState;
-    applyStaged(): Promise<boolean>;
+    applyStaged(options?: { readonly force?: boolean }): Promise<boolean>;
   };
   readonly bundleUpdater?: {
     state(): BundleUpdaterState;
   };
+  readonly force?: boolean;
 }): Promise<void> {
+  const opts = force ? { force: true } : undefined;
   const shellKind = updater.state().kind;
   const shellOwnsInstall =
     shellKind === "available" ||
@@ -134,12 +137,14 @@ export async function installDesktopUpdate({
     shellKind === "waiting" ||
     shellKind === "installing";
   if (shellOwnsInstall) {
-    await updater.install();
+    await (opts ? updater.install(opts) : updater.install());
     return;
   }
   const orchState = orchestrator?.state();
   if (orchState?.kind === "ready" || orchState?.kind === "waiting") {
-    await orchestrator!.applyStaged();
+    await (opts
+      ? orchestrator!.applyStaged(opts)
+      : orchestrator!.applyStaged());
     return;
   }
   const bundleState = bundleUpdater?.state();
@@ -147,7 +152,30 @@ export async function installDesktopUpdate({
     await updater.openDownloadPage(bundleState.minShellVersion);
     return;
   }
-  await updater.install();
+  await (opts ? updater.install(opts) : updater.install());
+}
+
+/** Cancels a deferred "waiting for tasks" update across shell updater or V2 orchestrator. */
+export function cancelWaitingDesktopUpdate({
+  updater,
+  orchestrator,
+}: {
+  readonly updater: {
+    state(): UpdateState;
+    cancelWait?(): void;
+  };
+  readonly orchestrator?: {
+    state(): OrchestratorState;
+    cancelWait?(): void;
+  };
+}): void {
+  if (updater.state().kind === "waiting") {
+    updater.cancelWait?.();
+    return;
+  }
+  if (orchestrator?.state().kind === "waiting") {
+    orchestrator.cancelWait?.();
+  }
 }
 
 /** Projects a merged `DesktopUpdateState` to the tray menu's view model. */
@@ -178,5 +206,26 @@ export function toTrayUpdateState(
       return { kind: "checking" };
     case "idle":
       return { kind: "idle" };
+  }
+}
+
+/**
+ * Stable signature covering every field of `TrayUpdateState` that affects the
+ * rendered tray or macOS application menu text/actions (excludes byte progress).
+ */
+export function trayUpdateSignature(state: TrayUpdateState): string {
+  switch (state.kind) {
+    case "available":
+      return `available:${state.version}:${state.scope ?? ""}:${state.url}`;
+    case "downloading":
+    case "ready":
+    case "waiting":
+    case "installing":
+      return `${state.kind}:${state.version}:${state.scope ?? ""}`;
+    case "failed":
+      return `failed:${state.error}`;
+    case "checking":
+    case "idle":
+      return state.kind;
   }
 }

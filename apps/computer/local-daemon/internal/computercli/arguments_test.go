@@ -92,6 +92,10 @@ Options:
   --claude-path <path>         Use this Claude Code executable
   --pi-path <path>             Use this Pi executable
   --antigravity-path <path>    Use this Antigravity (agy) executable
+  --gemini-path <path>         Use this Gemini CLI executable
+  --cursor-path <path>         Use this Cursor CLI executable
+  --opencode-path <path>       Use this OpenCode executable
+  --hermes-path <path>         Use this Hermes executable
   --config <path>              Use another Computer config file
 `
 	if commandHelp["login"] != want {
@@ -170,4 +174,77 @@ func TestParsedCommandShapes(t *testing.T) {
 	if _, err := parseArguments([]string{"daemon", "runners", "inspect", " "}, options); err == nil || err.Error() != "Agent id must not be empty" {
 		t.Fatalf("empty agent id err=%v", err)
 	}
+}
+
+func TestBYORRuntimeHelpAndValidationMessagesListAllEightRuntimes(t *testing.T) {
+	wantPipeList := "codex|claude|pi|antigravity|gemini|cursor|opencode|hermes"
+	contains(t, commandHelp["runtime"], "runtime check ["+wantPipeList+"]")
+	contains(t, commandHelp["runtime"], "runtime login <"+wantPipeList+">")
+	contains(t, commandHelp["runtime check"], "runtime check ["+wantPipeList+"]")
+	contains(t, commandHelp["runtime login"], "runtime login <"+wantPipeList+">")
+	for _, flag := range []string{"--gemini-path", "--cursor-path", "--opencode-path", "--hermes-path"} {
+		contains(t, commandHelp["runtime check"], flag)
+		contains(t, commandHelp["doctor"], flag)
+	}
+	for _, label := range []string{"Gemini CLI", "Cursor CLI", "OpenCode", "Hermes"} {
+		contains(t, generalHelp, label)
+		contains(t, commandHelp["runtime"], label)
+	}
+
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	options := parseOptions{goos: "darwin", environment: map[string]string{}, homeDirectory: filepath.Join(root, "home"), hostName: "Host", workingDirectory: work, commandName: "linger-computer"}
+
+	parsed, err := parseArguments([]string{
+		"login",
+		"--enabled-runtime", "gemini",
+		"--enabled-runtime", "cursor",
+		"--enabled-runtime", "opencode",
+		"--enabled-runtime", "hermes",
+		"--gemini-path", "bin/gemini",
+		"--cursor-path", "bin/cursor-agent",
+		"--opencode-path", "bin/opencode",
+		"--hermes-path", "bin/hermes",
+	}, options)
+	if err != nil {
+		t.Fatalf("parse BYOR login args: %v", err)
+	}
+	if !reflect.DeepEqual(parsed.enabledRuntimes, []string{"gemini", "cursor", "opencode", "hermes"}) {
+		t.Fatalf("enabledRuntimes = %v", parsed.enabledRuntimes)
+	}
+	for runtimeType, rel := range map[string]string{
+		"gemini":   "bin/gemini",
+		"cursor":   "bin/cursor-agent",
+		"opencode": "bin/opencode",
+		"hermes":   "bin/hermes",
+	} {
+		if parsed.runtimePaths[runtimeType] != filepath.Join(work, rel) {
+			t.Fatalf("runtimePaths[%q] = %q, want %q", runtimeType, parsed.runtimePaths[runtimeType], filepath.Join(work, rel))
+		}
+	}
+
+	if _, err := parseArguments([]string{"login", "--enabled-runtime", "invalid"}, options); err == nil {
+		t.Fatal("invalid --enabled-runtime was accepted")
+	} else {
+		contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes")
+	}
+
+	if types, err := readEnabledRuntimes([]any{"gemini", "cursor", "opencode", "hermes"}); err != nil || !reflect.DeepEqual(types, []string{"gemini", "cursor", "opencode", "hermes"}) {
+		t.Fatalf("readEnabledRuntimes BYOR = %v, err=%v", types, err)
+	}
+	if _, err := readEnabledRuntimes([]any{"invalid"}); err == nil {
+		t.Fatal("readEnabledRuntimes accepted invalid runtime")
+	} else {
+		contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, hermes")
+	}
+
+	_, err = resolveUsableRuntimePaths(
+		[]runtimeDiagnostic{{Type: "codex", Status: "incompatible", ExecutablePath: "/usr/bin/codex"}},
+		nil,
+		[]string{"codex"},
+	)
+	if err == nil {
+		t.Fatal("resolveUsableRuntimePaths accepted incompatible runtime")
+	}
+	contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, hermes")
 }

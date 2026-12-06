@@ -4,8 +4,8 @@ import {
   lstat,
   mkdir,
   open,
-  readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -17,7 +17,6 @@ import { pipeline } from "node:stream/promises";
 import {
   parseDenylistState,
   parseReleasePointer,
-  readJsonIfExists,
 } from "@linger/local-installation/release-descriptor";
 import { ZipFile } from "yazl";
 
@@ -29,6 +28,7 @@ import {
   uploadDiagnostics,
   type PreparedDiagnostics,
 } from "./diagnostics-upload.js";
+import { isPathWithinRoot } from "./local-models-storage.js";
 import { LOCAL_INSTANCE, type Module, type ModuleContext } from "./modules.js";
 import { savedSecretValues } from "./provider-keys.js";
 import type { StatusModule } from "./status.js";
@@ -155,14 +155,76 @@ export const MAX_LOCALMODELS_FILES = 5;
 export const MAX_LOCALMODELS_BYTES = 256 * 1024;
 export const MAX_V2_ROLLBACK_HISTORY_BYTES = 256 * 1024;
 
+const MAX_STATE_JSON_BYTES = 256 * 1024;
+
 const readOnlyNoFollowFlags = (): number =>
   fsConstants.O_RDONLY |
   (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+
+// Verifies that `root` is a non-symlink directory, every path segment from
+// `root` down to `targetPath` is a non-symlink, and `realpath(targetPath)`
+// remains contained within `realpath(root)`.
+const hasNoSymlinkBelow = async (
+  root: string,
+  targetPath: string,
+): Promise<boolean> => {
+  const resolvedRoot = path.resolve(root);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  const rootInfo = await lstat(resolvedRoot).catch(() => undefined);
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    return false;
+  }
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cursor = resolvedRoot;
+  for (const segment of segments) {
+    cursor = path.join(cursor, segment);
+    const info = await lstat(cursor).catch(() => undefined);
+    if (!info || info.isSymbolicLink()) return false;
+  }
+  const [rootReal, targetReal] = await Promise.all([
+    realpath(resolvedRoot).catch(() => undefined),
+    realpath(resolvedTarget).catch(() => undefined),
+  ]);
+  if (!rootReal || !targetReal) return false;
+  return isPathWithinRoot(rootReal, targetReal, process.platform);
+};
+
+// Reads a bounded regular file using O_NOFOLLOW + fstat to prevent symlink
+// TOCTOU escapes and unbounded memory reads.
+const readBoundedRegularFile = async (
+  file: string,
+  maxBytes: number,
+): Promise<string | undefined> => {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(file, readOnlyNoFollowFlags());
+  } catch {
+    return undefined;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size === 0 || info.size > maxBytes) {
+      return undefined;
+    }
+    const buffer = Buffer.alloc(info.size);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+};
 
 const readTail = async (
   file: string,
   maxBytes: number = MAX_FILE_BYTES,
 ): Promise<string> => {
+  const limit = Number.isFinite(maxBytes)
+    ? Math.max(0, Math.floor(maxBytes))
+    : MAX_FILE_BYTES;
   const handle = await open(file, readOnlyNoFollowFlags());
   try {
     const info = await handle.stat();
@@ -170,7 +232,7 @@ const readTail = async (
       throw new Error("Diagnostics entry is not a regular file");
     }
     const { size } = info;
-    const start = Math.max(0, size - maxBytes);
+    const start = Math.max(0, size - limit);
     const buffer = Buffer.alloc(size - start);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
     const text = buffer.subarray(0, bytesRead).toString("utf8");
@@ -182,11 +244,13 @@ const readTail = async (
   }
 };
 
-const isFile = async (file: string): Promise<boolean> =>
-  lstat(file).then(
+const isFileBelow = async (root: string, file: string): Promise<boolean> => {
+  if (!(await hasNoSymlinkBelow(root, file))) return false;
+  return lstat(file).then(
     (info) => !info.isSymbolicLink() && info.isFile(),
     () => false,
   );
+};
 
 const newestRegularFiles = async (
   candidates: readonly string[],
@@ -215,23 +279,17 @@ const MAX_BYOK_STATE_BYTES = 64 * 1024;
 // the zip as files, and their values are also scrubbed from every bundled text
 // in case an engine, daemon log, or step record echoes them verbatim.
 const localmodelsSecretValues = async (home: string): Promise<string[]> => {
-  const keyFiles = await listFiles(
+  const keyFiles = await listFilesBelow(
+    home,
     path.join(home, "runtime", "localmodels", "models", "deployments"),
     1,
     (file) => path.basename(file) === "api-key",
   );
   const secrets = await Promise.all(
     keyFiles.map(async (file) => {
-      const info = await lstat(file).catch(() => undefined);
-      if (
-        !info ||
-        info.isSymbolicLink() ||
-        !info.isFile() ||
-        info.size === 0 ||
-        info.size > MAX_SECRET_FILE_BYTES
-      )
-        return undefined;
-      const value = (await readFile(file, "utf8").catch(() => "")).trim();
+      if (!(await hasNoSymlinkBelow(home, file))) return undefined;
+      const raw = await readBoundedRegularFile(file, MAX_SECRET_FILE_BYTES);
+      const value = raw?.trim() ?? "";
       return value.length >= 4 ? value : undefined;
     }),
   );
@@ -242,23 +300,22 @@ const localmodelsSecretValues = async (home: string): Promise<string[]> => {
     "state",
     "byok.json",
   );
-  const byokInfo = await lstat(byokFile).catch(() => undefined);
-  if (
-    byokInfo &&
-    !byokInfo.isSymbolicLink() &&
-    byokInfo.isFile() &&
-    byokInfo.size > 0 &&
-    byokInfo.size <= MAX_BYOK_STATE_BYTES
-  ) {
-    try {
-      const parsed = JSON.parse(await readFile(byokFile, "utf8")) as {
-        api_key?: unknown;
-      };
-      const apiKey =
-        typeof parsed?.api_key === "string" ? parsed.api_key.trim() : "";
-      if (apiKey.length >= 4) secrets.push(apiKey);
-    } catch {
-      /* Ignore unreadable or malformed byok.json during diagnostics collection. */
+  if (await hasNoSymlinkBelow(home, byokFile)) {
+    const rawByok = await readBoundedRegularFile(
+      byokFile,
+      MAX_BYOK_STATE_BYTES,
+    );
+    if (rawByok) {
+      try {
+        const parsed = JSON.parse(rawByok) as {
+          api_key?: unknown;
+        };
+        const apiKey =
+          typeof parsed?.api_key === "string" ? parsed.api_key.trim() : "";
+        if (apiKey.length >= 4) secrets.push(apiKey);
+      } catch {
+        /* Ignore unreadable or malformed byok.json during diagnostics collection. */
+      }
     }
   }
   return secrets.filter((value): value is string => Boolean(value));
@@ -269,34 +326,40 @@ const localmodelsFiles = async (
   prefix: string,
 ): Promise<DiagnosticsFile[]> => {
   const root = path.join(home, "runtime", "localmodels");
+  if (!(await hasNoSymlinkBelow(home, root))) return [];
   const modelSource = path.join(root, "state", "model-source.json");
-  const libraryModels = await listFiles(
+  const libraryModels = await listFilesBelow(
+    home,
     path.join(root, "state", "library", "models"),
     0,
     (file) => /\.json$/.test(file),
   );
-  const stackRuns = await listFiles(
+  const stackRuns = await listFilesBelow(
+    home,
     path.join(root, "state", "stacks"),
     0,
     (file) => /\.(?:run\.json|progress)$/.test(file),
   );
-  const deployments = await listFiles(
+  const deployments = await listFilesBelow(
+    home,
     path.join(root, "state", "deployments", "local"),
     0,
     (file) => /\.json$/.test(file),
   );
-  const serverLogs = await listFiles(
+  const serverLogs = await listFilesBelow(
+    home,
     path.join(root, "models", "deployments"),
     1,
     (file) => path.basename(file) === "server.log",
   );
-  const engineLogs = await listFiles(
+  const engineLogs = await listFilesBelow(
+    home,
     path.join(root, "models", "deployments"),
     1,
     (file) => path.basename(file) === "engine.log",
   );
   const selected = [
-    ...(await newestRegularFiles([modelSource], 1)),
+    ...((await isFileBelow(home, modelSource)) ? [modelSource] : []),
     ...(await newestRegularFiles(libraryModels, MAX_LOCALMODELS_FILES)),
     ...(await newestRegularFiles(stackRuns, MAX_LOCALMODELS_FILES)),
     ...(await newestRegularFiles(deployments, MAX_LOCALMODELS_FILES)),
@@ -335,6 +398,17 @@ const listFiles = async (
   return files.sort();
 };
 
+const listFilesBelow = async (
+  root: string,
+  directory: string,
+  depth: number,
+  keep: (file: string) => boolean,
+  skip: ReadonlySet<string> = new Set(),
+): Promise<string[]> => {
+  if (!(await hasNoSymlinkBelow(root, directory))) return [];
+  return listFiles(directory, depth, keep, skip);
+};
+
 // What an installation home holds that explains a failure: the installer's
 // job logs, the instance settings and the service logs. Data folders are
 // never walked.
@@ -342,6 +416,10 @@ export const installationFiles = async (
   home: string,
   prefix: string,
 ): Promise<DiagnosticsFile[]> => {
+  const homeInfo = await lstat(home).catch(() => undefined);
+  if (!homeInfo || homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) {
+    return [];
+  }
   const files: DiagnosticsFile[] = [];
   const add = (file: string) =>
     files.push({ file, entry: diagnosticsEntry(prefix, home, file) });
@@ -349,9 +427,12 @@ export const installationFiles = async (
     path.join(home, "desktop", "local-server.json"),
     path.join(home, "runtime", "model-services", "controller.log"),
   ])
-    if (await isFile(file)) add(file);
-  for (const file of await listFiles(path.join(home, "installer"), 1, (file) =>
-    /\.(json|log)$/.test(file),
+    if (await isFileBelow(home, file)) add(file);
+  for (const file of await listFilesBelow(
+    home,
+    path.join(home, "installer"),
+    1,
+    (file) => /\.(json|log)$/.test(file),
   ))
     add(file);
   // V2 incremental update state and release descriptors (never walk store/,
@@ -363,21 +444,22 @@ export const installationFiles = async (
     "denylist.json",
   ]) {
     const file = path.join(home, "state", name);
-    if (await isFile(file)) add(file);
+    if (await isFileBelow(home, file)) add(file);
   }
   const rollbackHistoryFile = path.join(
     home,
     "state",
     ROLLBACK_HISTORY_FILENAME,
   );
-  if (await isFile(rollbackHistoryFile)) {
+  if (await isFileBelow(home, rollbackHistoryFile)) {
     files.push({
       file: rollbackHistoryFile,
       entry: diagnosticsEntry(prefix, home, rollbackHistoryFile),
       maxBytes: MAX_V2_ROLLBACK_HISTORY_BYTES,
     });
   }
-  for (const file of await listFiles(
+  for (const file of await listFilesBelow(
+    home,
     path.join(home, "releases"),
     1,
     (file) => path.basename(file) === "release.json",
@@ -385,29 +467,31 @@ export const installationFiles = async (
     add(file);
   files.push(...(await localmodelsFiles(home, prefix)));
   const instances = path.join(home, "instances");
-  const instancesInfo = await lstat(instances).catch(() => undefined);
-  if (
-    instancesInfo &&
-    !instancesInfo.isSymbolicLink() &&
-    instancesInfo.isDirectory()
-  ) {
-    for (const entry of await readdir(instances, {
-      withFileTypes: true,
-    }).catch(() => [])) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      for (const file of await listFiles(
-        path.join(instances, entry.name),
-        3,
-        (file) => /\.(json|log)$/.test(file),
-        new Set([
-          "backups",
-          "data",
-          "postgres-data",
-          "node_modules",
-          "processes",
-        ]),
-      ))
-        add(file);
+  if (await hasNoSymlinkBelow(home, instances)) {
+    const instancesInfo = await lstat(instances).catch(() => undefined);
+    if (
+      instancesInfo &&
+      !instancesInfo.isSymbolicLink() &&
+      instancesInfo.isDirectory()
+    ) {
+      for (const entry of await readdir(instances, {
+        withFileTypes: true,
+      }).catch(() => [])) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        for (const file of await listFiles(
+          path.join(instances, entry.name),
+          3,
+          (file) => /\.(json|log)$/.test(file),
+          new Set([
+            "backups",
+            "data",
+            "postgres-data",
+            "node_modules",
+            "processes",
+          ]),
+        ))
+          add(file);
+      }
     }
   }
   return files.filter((item) => !excludedFromDiagnostics(item.file));
@@ -418,14 +502,20 @@ export const installationFiles = async (
 export const desktopFiles = async (
   userData: string,
 ): Promise<DiagnosticsFile[]> => {
+  const rootInfo = await lstat(userData).catch(() => undefined);
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    return [];
+  }
   const files: DiagnosticsFile[] = [];
-  for (const file of await listFiles(
+  for (const file of await listFilesBelow(
+    userData,
     path.join(userData, "logs"),
     0,
     () => true,
   ))
     files.push({ file, entry: diagnosticsEntry("desktop", userData, file) });
-  for (const file of await listFiles(
+  for (const file of await listFilesBelow(
+    userData,
     path.join(userData, "computer", "state", "service-logs"),
     1,
     () => true,
@@ -435,7 +525,7 @@ export const desktopFiles = async (
     path.join(userData, "config.json"),
     path.join(userData, "computer", "config.json"),
   ])
-    if (await isFile(file))
+    if (await isFileBelow(userData, file))
       files.push({ file, entry: diagnosticsEntry("desktop", userData, file) });
   return files.filter((item) => !excludedFromDiagnostics(item.file));
 };
@@ -499,12 +589,21 @@ export const collectDiagnostics = async (
     const prefix = index === 0 ? "linger-home" : `linger-home-${index + 1}`;
     files.push(...(await installationFiles(home, prefix)));
     if (!v2UpdateSummary) {
+      const readBoundedJsonBelow = async <T>(
+        file: string,
+        parse: (value: unknown) => T,
+      ): Promise<T | undefined> => {
+        if (!(await hasNoSymlinkBelow(home, file))) return undefined;
+        const raw = await readBoundedRegularFile(file, MAX_STATE_JSON_BYTES);
+        if (!raw) return undefined;
+        return parse(JSON.parse(raw));
+      };
       const [current, denylist, rollbacks] = await Promise.all([
-        readJsonIfExists(
+        readBoundedJsonBelow(
           path.join(home, "state", "current.json"),
           parseReleasePointer,
         ).catch(() => undefined),
-        readJsonIfExists(
+        readBoundedJsonBelow(
           path.join(home, "state", "denylist.json"),
           parseDenylistState,
         ).catch(() => undefined),
@@ -625,6 +724,17 @@ export class DiagnosticsModule implements Module {
       endpoint: () => this.uploadUrl(),
       prepare: async () => {
         await this.#outboxCleanup;
+        const existingOutbox = await lstat(options.outbox).catch(
+          () => undefined,
+        );
+        if (
+          existingOutbox &&
+          (existingOutbox.isSymbolicLink() || !existingOutbox.isDirectory())
+        ) {
+          throw new Error(
+            "Diagnostics outbox path must be a regular directory",
+          );
+        }
         await mkdir(options.outbox, { recursive: true, mode: 0o700 });
         return this.#collect(options.outbox);
       },
@@ -681,6 +791,7 @@ export class DiagnosticsModule implements Module {
 
   async stop(): Promise<void> {
     await this.#outboxCleanup;
+    await this.sender.cancel().catch(() => undefined);
   }
 
   // Opens the log folder in Explorer, Finder or the file manager.

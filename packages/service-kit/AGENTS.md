@@ -40,6 +40,16 @@ installation core.
   `{name}` placeholders and `<tag>` spans), exported as
   `@linger/service-kit/messages` for the Web client and the desktop shell.
   It holds no catalog and no language choice.
+- `src/netaddr.ts`: isomorphic SSRF IPv4/IPv6 classifier and host syntax
+  validator (`isPublicIpAddress`, `isPrivateIpAddress`,
+  `isDisallowedMetadataOrSpecialIp`, `validateHostSyntax`,
+  `validatePublicHostSyntax`), kept in parity with `packages/secguard-go/netaddr`
+  via shared cross-language test vectors and exported as
+  `@linger/service-kit/netaddr`.
+- `src/prompt-fence.ts`: isomorphic randomized 64-bit hex nonce untrusted-data
+  fencing (`generateFenceNonce`, `neutralizeFenceTags`, `wrapUntrustedData`),
+  aligned with `packages/secguard-go/fence` and exported as
+  `@linger/service-kit/prompt-fence`.
 - `src/node.ts`: Node-only entry (`sha256Hex`, `createJsonLogger`,
   `serviceCredential`, `isLoopbackLiveKitUrl`, `sanitizeLiveKitProxyEnv`,
   `applyLiveKitProxyEnv`). `serviceCredential` takes the environment from its

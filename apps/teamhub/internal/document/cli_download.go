@@ -82,7 +82,7 @@ func (s *Service) DownloadAgentFileAs(ctx context.Context, tenantID, agentID, do
 
 // DownloadHumanFileAs exports the latest native content under current Human access.
 func (s *Service) DownloadHumanFileAs(ctx context.Context, accountID, documentID, format string) (AgentFileDownload, error) {
-	if format != "markdown" && format != "blocks" {
+	if s == nil || s.pool == nil || accountID == "" || documentID == "" || (format != "markdown" && format != "blocks") {
 		return AgentFileDownload{}, ErrInvalidInput
 	}
 	return s.readLatestAgentDownload(ctx, func() (AgentFileDownload, error) {
@@ -103,7 +103,7 @@ func (s *Service) DownloadHumanFileAs(ctx context.Context, accountID, documentID
 }
 
 func (s *Service) DownloadAgentFileConditional(ctx context.Context, tenantID, agentID, documentID, format, ifNoneMatch string) (AgentFileDownload, error) {
-	if format != "markdown" && format != "html" && format != "blocks" {
+	if s == nil || s.pool == nil || tenantID == "" || agentID == "" || documentID == "" || (format != "markdown" && format != "html" && format != "blocks") {
 		return AgentFileDownload{}, ErrInvalidInput
 	}
 	return s.readLatestAgentDownload(ctx, func() (AgentFileDownload, error) {

@@ -12,6 +12,7 @@ import mark16 from "../../resources/tray/mark-16.png";
 import mark32 from "../../resources/tray/mark-32.png";
 import tile16 from "../../resources/tray/tile-16.png";
 import tile32 from "../../resources/tray/tile-32.png";
+import { IPC } from "../shared/api.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
 import type {
   ComputerDaemonModule,
@@ -23,6 +24,7 @@ import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
 import { EnrollmentError, type EnrollmentModule } from "./enrollment.js";
 import { headlessDisplay } from "./headless.js";
+import type { HudIslandModule } from "./hud-island.js";
 import type { LanguageModule } from "./language.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -37,6 +39,7 @@ import {
   type TrayArtwork,
 } from "./tray-icon.js";
 import {
+  ACTION_CENTER_NAVIGATE_PATH,
   trayMenu,
   type TrayAction,
   type TrayMenuItem,
@@ -45,10 +48,12 @@ import {
 import { probeLinuxStatusNotifierHost } from "./linux-tray-probe.js";
 import { trayMessages } from "./tray.messages.js";
 import {
+  cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   shellUpdateView,
   toTrayUpdateState,
+  trayUpdateSignature,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -58,7 +63,7 @@ export interface TrayOptions {
   readonly quit: () => void;
   // Linux-only probe for a registered StatusNotifierHost; defaults to
   // probing org.kde.StatusNotifierWatcher over the session D-Bus.
-  readonly probeLinuxTray?: () => Promise<boolean | undefined>;
+  readonly probeLinuxTray?: typeof probeLinuxStatusNotifierHost;
 }
 
 // The unread count the SPA already sends for the badge, named in the tooltip.
@@ -128,12 +133,15 @@ export class TrayModule implements Module, DesktopTrayHost {
     "WindowManager",
     "SetupWindow",
     "MobileCompanion",
+    "HudIsland",
     "LocalServer",
   ];
   readonly #options: TrayOptions;
   #ctx: ModuleContext | undefined;
   #tray: Tray | undefined;
   #unreadCount = 0;
+  #lastTitle: string | undefined;
+  #lastUpdateSignature: string | undefined;
   #started = false;
   #frame = 0;
   #animation: NodeJS.Timeout | undefined;
@@ -148,6 +156,8 @@ export class TrayModule implements Module, DesktopTrayHost {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#started = false;
+    this.#lastTitle = undefined;
+    this.#lastUpdateSignature = undefined;
     try {
       if (headlessDisplay()) throw new Error("No display");
       this.#tray = new Tray(this.#icon());
@@ -163,12 +173,18 @@ export class TrayModule implements Module, DesktopTrayHost {
       if (this.#computerUseApps().length > 0) this.#refresh();
     };
     nativeTheme.on("updated", onThemeUpdated);
+    const onBundleUpdateChanged = (): void => {
+      const update = this.#mergedUpdateState();
+      if (trayUpdateSignature(update) === this.#lastUpdateSignature) return;
+      this.#refresh(update);
+    };
     this.#unsubscribe.push(
       ctx.bus.on("status.changed", () => this.#refresh()),
       ctx.bus.on("computer_use.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
-      ctx.bus.on("bundle.update_changed", () => this.#refresh()),
+      ctx.bus.on("bundle.update_changed", onBundleUpdateChanged),
+      ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
       () => {
         if (typeof nativeTheme.off === "function") {
@@ -189,6 +205,8 @@ export class TrayModule implements Module, DesktopTrayHost {
       this.#animation = undefined;
     }
     this.#frame = 0;
+    this.#lastTitle = undefined;
+    this.#lastUpdateSignature = undefined;
     this.#tray?.destroy();
     this.#tray = undefined;
     this.#icons.clear();
@@ -210,22 +228,37 @@ export class TrayModule implements Module, DesktopTrayHost {
     try {
       const probe =
         this.#options.probeLinuxTray ?? probeLinuxStatusNotifierHost;
-      const available = await probe();
-      if (available === false) {
-        this.#ctx?.log.warn("tray.linux_host_unavailable");
-        return false;
-      }
-      return true;
-    } catch (error) {
-      this.#ctx?.log.warn("tray.linux_host_probe_failed", {
-        error: String(error),
+      const status = await probe();
+      if (status === "registered") return true;
+      this.#ctx?.log.warn("tray.linux_host_unavailable", { reason: status });
+    } catch {
+      this.#ctx?.log.warn("tray.linux_host_unavailable", {
+        reason: "probe_failed",
       });
-      return true;
     }
+    return false;
   }
 
   #status() {
     return this.#ctx!.get<StatusModule>("Status").current();
+  }
+
+  // Shows the active running task count beside the macOS menu bar icon.
+  #applyTitle(): void {
+    if (!this.#tray || process.platform !== "darwin") return;
+    if (typeof this.#tray.setTitle !== "function") return;
+    const status = this.#status();
+    const title =
+      status.tone === "busy" && status.running > 0
+        ? String(status.running)
+        : "";
+    if (title === this.#lastTitle) return;
+    this.#lastTitle = title;
+    if (title) {
+      this.#tray.setTitle(title, { fontType: "monospacedDigit" });
+    } else {
+      this.#tray.setTitle("");
+    }
   }
 
   // The status stays in the tooltip; the count is appended while there is one.
@@ -252,7 +285,9 @@ export class TrayModule implements Module, DesktopTrayHost {
     return this.#computerUseBadge;
   }
 
-  #refresh(): void {
+  #refresh(precomputedUpdate?: TrayUpdateState): void {
+    const update = precomputedUpdate ?? this.#mergedUpdateState();
+    this.#lastUpdateSignature = trayUpdateSignature(update);
     const tone = this.#status().tone;
     const computerUseActive = this.#computerUseApps().length > 0;
     const animate =
@@ -270,8 +305,9 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
     if (!this.#tray) return;
     this.#tray.setImage(this.#icon());
+    this.#applyTitle();
     this.#applyToolTip();
-    this.#tray.setContextMenu(this.#menu());
+    this.#tray.setContextMenu(this.#menu(update));
   }
 
   get #t() {
@@ -322,10 +358,11 @@ export class TrayModule implements Module, DesktopTrayHost {
     );
   }
 
-  #menu(): Menu {
+  #menu(precomputedUpdate?: TrayUpdateState): Menu {
     const power = this.#ctx!.get<PowerGuardModule>("PowerGuard");
+    const hudIsland = this.#optional<HudIslandModule>("HudIsland");
     const status = this.#status();
-    const update = this.#mergedUpdateState();
+    const update = precomputedUpdate ?? this.#mergedUpdateState();
     const items = trayMenu(
       {
         status,
@@ -335,6 +372,8 @@ export class TrayModule implements Module, DesktopTrayHost {
         update,
         canSendDiagnostics:
           !!this.#ctx!.get<DiagnosticsModule>("Diagnostics").uploadUrl(),
+        hudIslandVisible: hudIsland?.isEnabled() ?? false,
+        hudIslandCustomPosition: hudIsland?.hasCustomPosition() ?? false,
       },
       this.#t,
     );
@@ -384,6 +423,19 @@ export class TrayModule implements Module, DesktopTrayHost {
     windows?.show();
   }
 
+  #openActionCenter(): void {
+    this.#openApp();
+    const windows = this.#optional<WindowManagerModule>("WindowManager");
+    if (typeof windows?.navigate === "function") {
+      windows.navigate(ACTION_CENTER_NAVIGATE_PATH);
+      return;
+    }
+    const contents = windows?.webContents?.();
+    if (contents && !contents.isDestroyed?.()) {
+      contents.send(IPC.windowNavigate, ACTION_CENTER_NAVIGATE_PATH);
+    }
+  }
+
   #run(action: TrayAction, app?: ComputerUseApp): void {
     const ctx = this.#ctx!;
     switch (action) {
@@ -395,11 +447,20 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "open":
         this.#openApp();
         break;
+      case "open-action-center":
+        this.#openActionCenter();
+        break;
       case "quick-note":
         ctx.get<QuickNoteModule>("QuickNote").show();
         break;
       case "mobile-companion":
         this.#optional<MobileCompanionModule>("MobileCompanion")?.show();
+        break;
+      case "toggle-hud-island":
+        this.#optional<HudIslandModule>("HudIsland")?.toggle();
+        break;
+      case "reset-hud-island-position":
+        this.#optional<HudIslandModule>("HudIsland")?.resetPosition();
         break;
       case "toggle-prevent-sleep": {
         const power = ctx.get<PowerGuardModule>("PowerGuard");
@@ -423,6 +484,29 @@ export class TrayModule implements Module, DesktopTrayHost {
         const bundleUpdater =
           this.#optional<BundleUpdaterModule>("BundleUpdater");
         void installDesktopUpdate({ updater, orchestrator, bundleUpdater });
+        break;
+      }
+      case "install-update-now": {
+        const updater = ctx.get<UpdaterModule>("Updater");
+        const orchestrator = this.#optional<ReleaseOrchestratorModule>(
+          "ReleaseOrchestrator",
+        );
+        const bundleUpdater =
+          this.#optional<BundleUpdaterModule>("BundleUpdater");
+        void installDesktopUpdate({
+          updater,
+          orchestrator,
+          bundleUpdater,
+          force: true,
+        });
+        break;
+      }
+      case "cancel-update-wait": {
+        const updater = ctx.get<UpdaterModule>("Updater");
+        const orchestrator = this.#optional<ReleaseOrchestratorModule>(
+          "ReleaseOrchestrator",
+        );
+        cancelWaitingDesktopUpdate({ updater, orchestrator });
         break;
       }
       case "check-update":

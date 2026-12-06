@@ -128,13 +128,25 @@ export function useAnchoredSelectPopup({
   useLayoutEffect(() => {
     const popup = popupRef.current;
     // Keep the DOM inside the modal for focus, but escape its clipping in the top layer.
-    if (supportsPopover) popup?.showPopover();
+    if (supportsPopover && popup?.isConnected) {
+      try {
+        popup.showPopover();
+      } catch {
+        // Ignore InvalidStateError if the popover is already open or detached.
+      }
+    }
 
     const handleViewportChange = () => place();
     window.addEventListener("resize", handleViewportChange);
     window.addEventListener("scroll", handleViewportChange, true);
     return () => {
-      if (supportsPopover) popup?.hidePopover();
+      if (supportsPopover && popup) {
+        try {
+          popup.hidePopover();
+        } catch {
+          // Ignore InvalidStateError if the popover is already closed or detached.
+        }
+      }
       window.removeEventListener("resize", handleViewportChange);
       window.removeEventListener("scroll", handleViewportChange, true);
     };
@@ -228,6 +240,17 @@ export function SelectPopup({
     });
 
   useEffect(() => {
+    optionRefs.current.length = options.length;
+    const popup = popupRef.current;
+    const active = document.activeElement;
+    if (
+      popup &&
+      active instanceof HTMLElement &&
+      popup.contains(active) &&
+      !active.hasAttribute("disabled")
+    ) {
+      return;
+    }
     const selected = options.findIndex(
       (option) => option.value === value && !option.disabled,
     );
@@ -235,11 +258,10 @@ export function SelectPopup({
       selected >= 0
         ? selected
         : options.findIndex((option) => !option.disabled);
-    const frameId = requestAnimationFrame(() =>
-      optionRefs.current[initial]?.focus({ preventScroll: true }),
-    );
-    return () => cancelAnimationFrame(frameId);
-  }, [options, value]);
+    if (initial >= 0) {
+      optionRefs.current[initial]?.focus({ preventScroll: true });
+    }
+  }, [options, popupRef, value]);
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key === "Tab") {

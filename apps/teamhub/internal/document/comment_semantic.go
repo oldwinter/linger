@@ -22,7 +22,7 @@ const MaxCommentReplacementCharacters = 50000
 // ValidCommentReplacement reports whether a replacement is one to 50000
 // characters of valid UTF-8.
 func ValidCommentReplacement(value string) bool {
-	if !utf8.ValidString(value) {
+	if !utf8.ValidString(value) || strings.ContainsRune(value, '\x00') {
 		return false
 	}
 	count := utf8.RuneCountInString(value)

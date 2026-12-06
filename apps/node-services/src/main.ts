@@ -214,9 +214,18 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
     const stopRoles = async (): Promise<void> => {
       const failures: unknown[] = [];
       if (localAiLab) {
-        await localAiLab.stop().catch((error) => {
+        control.progress("role:local-ai-lab", "started");
+        try {
+          await localAiLab.stop();
+          control.progress("role:local-ai-lab", "completed");
+        } catch (error) {
+          control.progress("role:local-ai-lab", "failed");
+          logger.log("error", "host.role_stop_failed", {
+            error,
+            role: "local-ai-lab",
+          });
           failures.push(error);
-        });
+        }
         localAiLab = undefined;
       }
       const stopping = running.splice(0).reverse();
@@ -337,6 +346,7 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
         localAiLab = await mountLocalAiLabRoutes({
           http,
           logger,
+          signal: control.signal,
         });
       }
       http?.finishStartup();

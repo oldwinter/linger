@@ -37,9 +37,19 @@ import {
   composeProject,
   privateDirectory,
 } from "@linger/local-installation/instance";
+import { writeStopCompletion } from "@linger/local-installation/stop-completion";
 
 import { CredentialStore } from "./computer-credential.js";
+import {
+  ComputerDaemonModule,
+  DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+  type DaemonChild,
+} from "./computer-daemon.js";
 import { EnrollmentModule } from "./enrollment.js";
+import {
+  DEFAULT_QUIT_SHUTDOWN_BUDGETS,
+  createQuitGuard,
+} from "./quit-guard.js";
 import {
   FAST_POLL_MS,
   FAST_POLL_WINDOW_MS,
@@ -67,6 +77,7 @@ import {
   PasswordChangeError,
   proveLocalServer,
   runChild,
+  sanitizeChildEnv,
   RUNTIME_LOOKUP_HINT_MS,
   RUNTIME_LOOKUP_LIMIT_MS,
   SignInRejectedError,
@@ -197,6 +208,35 @@ if (args.includes("--check-byok")) {
     process.stdout.write(JSON.stringify({ ok: false, code: "BYOK_UNREACHABLE", message: "Could not reach https://byok.example/v1/responses (URLError)." }) + "\n");
     process.exit(1);
   }
+  if (byok.modelId === "stderr-owner-crash") {
+    process.stderr.write("error: Runtime state has a foreign or unreadable owner\n");
+    process.exit(1);
+  }
+  if (byok.modelId === "stderr-secret-crash") {
+    process.stderr.write("error: failed for https://u:p@api.example/v1?api_key=xyz Bearer sk-secret123 " + (byok.apiKey || "") + "\n");
+    process.exit(1);
+  }
+  if (byok.modelId === "stderr-bisected-secret") {
+    // Place a secret past the 16 KiB head window and straddling the exact 32_768-char tail cut boundary.
+    const secret = "sk-bisect0123456789abcdefghijklmnop";
+    const afterSuffix = ": error: denied\n" + "starting step\n".repeat(2337) + "pad1234\n";
+    // "0123456789abcdefghijklmnop".length (26) + afterSuffix.length (16 + 32718 + 8 = 32742) = 32_768 -> cut lands inside suffix.
+    process.stderr.write("x".repeat(20_000) + "\nBearer " + secret + afterSuffix);
+    process.exit(1);
+  }
+  if (byok.modelId === "stderr-surrogate-cut") {
+    // Odd-length prefix + 4-byte emoji stream + 19-char tail (>64 KiB UTF-8) so naive slice(-32768) lands on a low surrogate.
+    const filler = "a" + "\uD83D\uDE80".repeat(16_384);
+    process.stderr.end(filler + "  error: bad state\n", () => process.exit(1));
+    return;
+  }
+  if (byok.modelId === "stderr-head-owner-crash") {
+    process.stderr.write(
+      "error: Runtime state has a foreign or unreadable owner\n" +
+        "starting step\n".repeat(3_500),
+    );
+    process.exit(1);
+  }
   fs.mkdirSync(path.join(home, "installer"), { recursive: true });
   fs.writeFileSync(
     path.join(home, "installer", "byok-env.json"),
@@ -206,6 +246,7 @@ if (args.includes("--check-byok")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
@@ -213,6 +254,15 @@ if (args.includes("--check-byok")) {
   process.exit(0);
 }
 if (args.includes("--list-byok-models")) {
+  const byok = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+  if (byok.baseUrl === "https://owner-fail.example") {
+    process.stdout.write(JSON.stringify({ ok: false, code: "LOCALMODELS_STATE_OWNER_UNSAFE", message: "Runtime state has a foreign or unreadable owner. Reset ownership." }) + "\n");
+    process.exit(1);
+  }
+  if (byok.baseUrl === "https://stderr-crash.example") {
+    process.stderr.write("error: Runtime state has a foreign or unreadable owner\n");
+    process.exit(1);
+  }
   process.stdout.write(JSON.stringify({ url: "https://byok.example/v1/models", models: [{ id: "m" }] }) + "\n");
   process.exit(0);
 }
@@ -262,6 +312,7 @@ if (args.includes("--prefetch-bifrost")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
@@ -385,6 +436,7 @@ if (args.includes("--resume")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
@@ -5632,6 +5684,219 @@ describe("LocalServerModule after a restart", () => {
     await f.host.stop("quit");
   });
 
+  it("forwards effectiveAppVersion as LINGER_APP_VERSION in stopLocalModelsOnQuit and inspect without mutating active.json", async () => {
+    const calls: Array<{ home: string; options: Record<string, unknown> }> = [];
+    const stopLocalModels = vi.fn(
+      async (home: string, opts: Record<string, unknown>) => {
+        calls.push({ home, options: opts });
+        return { ok: true, errors: [] };
+      },
+    );
+    const bundledTool = {
+      url: "https://cdn.example/kits/0.1.0.dev112/kit.tgz",
+      sha256: "b".repeat(64),
+      bytes: 1024,
+      version: "0.1.0.dev112",
+      sourceCommit: "a".repeat(40),
+      manifestSha256: "c".repeat(64),
+    };
+    let currentV2Version = "0.17.0";
+    const f = fixture(
+      {
+        version: "0.16.20",
+        effectiveAppVersion: async () => currentV2Version,
+        platform: process.platform,
+        arch: process.arch,
+        daemonDirectory: "/tmp/linger-daemon",
+        daemonExecutable: "/bin/linger-computer-daemon",
+        stopLocalModels: stopLocalModels as never,
+      },
+      enrolled,
+      (home) => {
+        record(home);
+        const activeFile = path.join(
+          home,
+          "tools",
+          "localmodels",
+          "active.json",
+        );
+        mkdirSync(path.dirname(activeFile), { recursive: true });
+        writeFileSync(
+          activeFile,
+          JSON.stringify({
+            schema: "linger.localmodels-active/v1",
+            manifestRaw: '{"tampered":true}',
+            signature: "invalid",
+            target: `${process.platform}-${process.arch}`,
+            kitDir: path.join(home, "tools", "localmodels", "d".repeat(64)),
+            updatedAt: "2026-12-06T00:00:00Z",
+          }),
+          { mode: 0o600 },
+        );
+      },
+    );
+    writeFileSync(
+      path.join(f.root, "installer", "distribution.json"),
+      JSON.stringify({
+        platform: process.platform,
+        arch: process.arch,
+        localmodelsTool: bundledTool,
+      }),
+    );
+    await f.host.start();
+    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
+    await f.module.stopLocalModelsOnQuit("/tmp/linger-daemon/state");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      home: path.resolve(f.home),
+      options: {
+        toolSource: bundledTool,
+        platform: process.platform,
+        arch: process.arch,
+        env: expect.objectContaining({ LINGER_APP_VERSION: "0.17.0" }),
+      },
+    });
+    // Quit runs read-only and never deletes active.json.
+    expect(
+      existsSync(path.join(f.home, "tools", "localmodels", "active.json")),
+    ).toBe(true);
+    await f.host.stop("quit");
+
+    // Setup inspect also forwards effectiveAppVersion in #inspectEnv().
+    currentV2Version = "0.18.1";
+    const inspectFixture = fixture({
+      checkout: "/src",
+      version: "0.16.20",
+      effectiveAppVersion: async () => currentV2Version,
+      platform: process.platform,
+      arch: process.arch,
+      daemonExecutable: "/bin/linger-computer-daemon",
+    });
+    await inspectFixture.host.start();
+    inspectFixture.module.inspect();
+    await waitForInstaller(() =>
+      expect(inspectFixture.module.status().localModels).toMatchObject({
+        state: "checked",
+        eligible: true,
+      }),
+    );
+    const seenInspect = JSON.parse(
+      readFileSync(
+        path.join(inspectFixture.home, "runtime", "inspect-env.json"),
+        "utf8",
+      ),
+    ) as { LINGER_APP_VERSION?: string };
+    expect(seenInspect.LINGER_APP_VERSION).toBe("0.18.1");
+    await inspectFixture.host.stop("quit");
+  });
+
+  it("omits --skip-localmodels in stopLocalServicesOnQuit when stopLocalModelsOnQuit fails for any home", async () => {
+    const stopped = (home: string) => path.join(home, "stop-services.json");
+
+    // 1. Rejection on default home falls back to letting `--stop` stop local models.
+    const failedStop = vi.fn(async () => {
+      throw new Error("context deadline exceeded");
+    });
+    const failed = fixture(
+      {
+        daemonDirectory: "/tmp/linger-daemon",
+        daemonExecutable: "/bin/linger-computer-daemon",
+        stopLocalModels: failedStop,
+      },
+      enrolled,
+      record,
+    );
+    await failed.host.start();
+    await waitForInstaller(() =>
+      expect(failed.module.status().phase).toBe("ready"),
+    );
+    await failed.module.stopLocalModelsOnQuit("/tmp/linger-daemon/state");
+    await failed.host.stop("quit");
+    await failed.module.stopLocalServicesOnQuit();
+    expect(JSON.parse(readFileSync(stopped(failed.home), "utf8"))).toEqual({
+      args: ["--home", failed.home, "--stop", "--instance", LOCAL_INSTANCE],
+      runAsNode: "1",
+    });
+
+    // 2. Custom home returning ok=false also omits `--skip-localmodels`.
+    const customStop = vi.fn(async (targetHome: string) =>
+      path.resolve(targetHome) === path.resolve(custom.home)
+        ? undefined
+        : {
+            ok: false,
+            delegated: false,
+            usedFullShutdown: false,
+            resumableModels: [],
+            unloadedModels: [],
+            stoppedSidecars: [],
+            errors: ["lock busy"],
+          },
+    );
+    const custom = fixture(
+      (home) => ({
+        ...withCheckout(home),
+        daemonDirectory: "/tmp/linger-daemon",
+        daemonExecutable: "/bin/linger-computer-daemon",
+        stopLocalModels: customStop,
+        signIn: async () => {
+          throw new Error("sign-in failed after services started");
+        },
+      }),
+      {},
+      checkout,
+    );
+    const otherHome = path.join(custom.root, "custom-failed-models-home");
+    await custom.host.start();
+    await custom.module.chooseLocation(otherHome);
+    const chosenHome = path.resolve(custom.module.status().location.path);
+    await custom.module.begin().catch(() => undefined);
+    await custom.module.stopLocalModelsOnQuit("/tmp/linger-daemon/state");
+    await custom.host.stop("quit");
+    await custom.module.stopLocalServicesOnQuit();
+    expect(JSON.parse(readFileSync(stopped(custom.home), "utf8"))).toEqual({
+      args: [
+        "--home",
+        custom.home,
+        "--extra-home",
+        chosenHome,
+        "--stop",
+        "--instance",
+        LOCAL_INSTANCE,
+      ],
+      runAsNode: "1",
+    });
+
+    // 3. When stopLocalModelsOnQuit succeeds for all homes, `--skip-localmodels` is preserved.
+    const okStop = vi.fn(async () => undefined);
+    const ok = fixture(
+      {
+        daemonDirectory: "/tmp/linger-daemon",
+        daemonExecutable: "/bin/linger-computer-daemon",
+        stopLocalModels: okStop,
+      },
+      enrolled,
+      record,
+    );
+    await ok.host.start();
+    await waitForInstaller(() =>
+      expect(ok.module.status().phase).toBe("ready"),
+    );
+    await ok.module.stopLocalModelsOnQuit("/tmp/linger-daemon/state");
+    await ok.host.stop("quit");
+    await ok.module.stopLocalServicesOnQuit();
+    expect(JSON.parse(readFileSync(stopped(ok.home), "utf8"))).toEqual({
+      args: [
+        "--home",
+        ok.home,
+        "--stop",
+        "--skip-localmodels",
+        "--instance",
+        LOCAL_INSTANCE,
+      ],
+      runAsNode: "1",
+    });
+  });
+
   it("allows stopLocalServicesOnQuit waits longer than ModuleHost's 5 s stop timeout", async () => {
     const restoreClock = fakeClock();
     try {
@@ -5653,6 +5918,225 @@ describe("LocalServerModule after a restart", () => {
       expect(
         readFileSync(path.join(f.home, "installer", "quit-stop.log"), "utf8"),
       ).toBe('{"failed":[]}\n');
+    } finally {
+      restoreClock();
+    }
+  });
+
+  it("stops local models across multiple homes in parallel under one shared timeout budget and falls back to omitting --skip-localmodels when the budget expires", async () => {
+    const restoreClock = fakeClock();
+    try {
+      const stopped = (home: string) => path.join(home, "stop-services.json");
+      const startedHomes: string[] = [];
+      const signals: AbortSignal[] = [];
+      const slowStopModels = vi.fn(
+        async (targetHome: string, opts: { readonly signal: AbortSignal }) => {
+          startedHomes.push(path.resolve(targetHome));
+          signals.push(opts.signal);
+          // Simulate a slow 15 s local-model unload that exceeds the 8 s cap.
+          await new Promise<void>((resolve) => setTimeout(resolve, 15_000));
+          return undefined;
+        },
+      );
+      const f = fixture(
+        (home) => ({
+          ...withCheckout(home),
+          daemonDirectory: "/tmp/linger-daemon",
+          daemonExecutable: "/bin/linger-computer-daemon",
+          stopLocalModels: slowStopModels,
+          signIn: async () => {
+            throw new Error("sign-in interrupted");
+          },
+        }),
+        {},
+        checkout,
+      );
+      const customHome = path.join(f.root, "custom-parallel-models-home");
+      await f.host.start();
+      await f.module.chooseLocation(customHome);
+      const chosenHome = path.resolve(f.module.status().location.path);
+      await f.module.begin().catch(() => undefined);
+
+      const startedAt = Date.now();
+      let resolvedElapsedMs: number | undefined;
+      const stopModelsPromise = f.module
+        .stopLocalModelsOnQuit("/tmp/linger-daemon/state", { timeoutMs: 8_000 })
+        .then(() => {
+          resolvedElapsedMs = Date.now() - startedAt;
+        });
+
+      // Wait for async home discovery + env resolution before advancing timers.
+      await vi.waitFor(() => expect(startedHomes).toHaveLength(2));
+      // Both homes started in parallel at t = 0 rather than serially.
+      expect(startedHomes.sort()).toEqual(
+        [path.resolve(f.home), chosenHome].sort(),
+      );
+
+      // Advance exactly 8 s (not 2 * 20 s = 40 s): shared budget cuts off both.
+      await vi.advanceTimersByTimeAsync(8_000);
+      await stopModelsPromise;
+      expect(resolvedElapsedMs).toBe(8_000);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+
+      await f.host.stop("quit");
+      // Because local-model unload timed out, `--skip-localmodels` is omitted
+      // so the `--stop` helper still cleans up local models and services.
+      await f.module.stopLocalServicesOnQuit({ timeoutMs: 20_000 });
+      expect(JSON.parse(readFileSync(stopped(f.home), "utf8"))).toEqual({
+        args: [
+          "--home",
+          f.home,
+          "--extra-home",
+          chosenHome,
+          "--stop",
+          "--instance",
+          LOCAL_INSTANCE,
+        ],
+        runAsNode: "1",
+      });
+    } finally {
+      restoreClock();
+    }
+  });
+
+  it("coordinates busy quit with slow prepareShutdown (12s) + slow stopLocalModels (15s) so stopLocalModels runs before Daemon termination and stopLocalServices always completes", async () => {
+    const restoreClock = fakeClock();
+    try {
+      const stopped = (home: string) => path.join(home, "stop-services.json");
+      const order: string[] = [];
+      let daemonChildStopped = false;
+      const writtenToDaemon: unknown[] = [];
+      const daemonExits: Array<(code: number | null, reason?: string) => void> =
+        [];
+      const fakeDaemonChild: DaemonChild = {
+        onExit: (listener) => {
+          daemonExits.push(listener);
+        },
+        onLine: () => {},
+        write: (line) => {
+          writtenToDaemon.push(JSON.parse(line));
+        },
+        stop: () => {
+          daemonChildStopped = true;
+          order.push("daemon:terminated");
+          for (const listener of daemonExits.splice(0)) listener(0);
+        },
+        kill: () => {
+          daemonChildStopped = true;
+          for (const listener of daemonExits.splice(0)) listener(null);
+        },
+      };
+
+      const daemonDir = path.join(tempDirectory(), "computer");
+      const credentials = new CredentialStore(
+        path.join(daemonDir, "credential.json"),
+      );
+      credentials.write({
+        computerId: enrolled.computerId,
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: "sr1.test-credential-0123456789abcdefghij",
+      });
+      const daemon = new ComputerDaemonModule({
+        spawn: () => fakeDaemonChild,
+        credentials,
+        directory: daemonDir,
+        env: {},
+      });
+
+      let stopModelsSawLiveDaemon = false;
+      const slowStopModels = vi.fn(async () => {
+        stopModelsSawLiveDaemon = !daemonChildStopped;
+        order.push("stopLocalModelsOnQuit:start");
+        await new Promise<void>((resolve) => setTimeout(resolve, 15_000));
+        return undefined;
+      });
+
+      const f = fixture(
+        {
+          daemonDirectory: daemonDir,
+          daemonExecutable: "/bin/linger-computer-daemon",
+          stopLocalModels: slowStopModels,
+        },
+        { ...enrolled, tenantId: "tenant-1" },
+        record,
+      );
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      await daemon.start(f.host.ctx);
+
+      const exitApp = vi.fn(() => order.push("exitApp"));
+      const guard = createQuitGuard({
+        isBusy: () => true,
+        isAutomaticQuit: () => false,
+        confirmBusyQuit: async () => true,
+        prepareQuit: () => "quit",
+        stopTasksBeforeQuit: async () => {
+          order.push("stopTasksBeforeQuit");
+          daemon.prepareStopTasksOnQuit();
+        },
+        prepareShutdown: async (budgetMs) => {
+          order.push("prepareShutdown:start");
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, Math.min(12_000, budgetMs + 4_000)),
+          );
+        },
+        stopLocalModels: async (budgetMs) => {
+          await f.module.stopLocalModelsOnQuit(daemon.stateDirectory(), {
+            timeoutMs: budgetMs,
+          });
+        },
+        stopHost: async (reason, budgetMs) => {
+          order.push(`stopHost:start:${reason}`);
+          await daemon.stop();
+          await f.host.stop(
+            reason,
+            budgetMs !== undefined ? { timeoutMs: budgetMs } : undefined,
+          );
+        },
+        stopLocalServices: async (budgetMs) => {
+          order.push(`stopLocalServices:start:${String(budgetMs)}`);
+          await f.module.stopLocalServicesOnQuit({ timeoutMs: budgetMs });
+          order.push("stopLocalServices:end");
+        },
+        requestAppQuit: () => {
+          guard.handleBeforeQuit({ preventDefault: vi.fn() });
+        },
+        relaunchIfNeeded: vi.fn(),
+        exitApp,
+      });
+
+      await guard.requestQuit();
+
+      // Wait until stopLocalModelsOnQuit reaches slowStopModels while Daemon is
+      // still alive and armed with desktop_quit_stop_tasks.
+      await vi.waitFor(() => expect(slowStopModels).toHaveBeenCalledOnce());
+      expect(stopModelsSawLiveDaemon).toBe(true);
+      expect(daemonChildStopped).toBe(false);
+      expect(writtenToDaemon).toContainEqual({
+        type: "shutdown",
+        reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+      });
+
+      // Advance past the 8 s pre-host cap so stopHost terminates the Daemon
+      // and stopLocalServicesOnQuit spawns and completes `--stop`.
+      await vi.advanceTimersByTimeAsync(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs,
+      );
+      await vi.waitFor(() => expect(exitApp).toHaveBeenCalledOnce());
+
+      expect(daemonChildStopped).toBe(true);
+      expect(order.indexOf("stopLocalModelsOnQuit:start")).toBeLessThan(
+        order.indexOf("daemon:terminated"),
+      );
+      expect(order.indexOf("daemon:terminated")).toBeLessThan(
+        order.indexOf("stopLocalServices:end"),
+      );
+      expect(JSON.parse(readFileSync(stopped(f.home), "utf8"))).toEqual({
+        args: ["--home", f.home, "--stop", "--instance", LOCAL_INSTANCE],
+        runAsNode: "1",
+      });
     } finally {
       restoreClock();
     }
@@ -5810,6 +6294,145 @@ describe("LocalServerModule after a restart", () => {
         path.resolve(chosenHome),
         "--stop",
         "--skip-localmodels",
+        "--instance",
+        LOCAL_INSTANCE,
+      ],
+      runAsNode: "1",
+    });
+  });
+
+  it("forwards --requested-at and skips spawning --stop when a concurrent stop already completed cleanly", async () => {
+    const requestedAt = Date.now() - 500;
+    const stale = fixture({}, enrolled, record);
+    await stale.host.start();
+    await waitForInstaller(() =>
+      expect(stale.module.status().phase).toBe("ready"),
+    );
+    await writeStopCompletion(path.join(stale.home, "installer"), {
+      instanceName: LOCAL_INSTANCE,
+      homes: [stale.home],
+      completedAt: requestedAt - 10,
+    });
+    await stale.host.stop("quit");
+    await stale.module.stopLocalServicesOnQuit({ requestedAt });
+    expect(
+      JSON.parse(
+        readFileSync(path.join(stale.home, "stop-services.json"), "utf8"),
+      ),
+    ).toEqual({
+      args: [
+        "--home",
+        stale.home,
+        "--requested-at",
+        String(requestedAt),
+        "--stop",
+        "--skip-localmodels",
+        "--instance",
+        LOCAL_INSTANCE,
+      ],
+      runAsNode: "1",
+    });
+
+    const alreadyStopped = fixture({}, enrolled, record);
+    await alreadyStopped.host.start();
+    await waitForInstaller(() =>
+      expect(alreadyStopped.module.status().phase).toBe("ready"),
+    );
+    await writeStopCompletion(path.join(alreadyStopped.home, "installer"), {
+      instanceName: LOCAL_INSTANCE,
+      homes: [alreadyStopped.home],
+      completedAt: Date.now(),
+      includesLocalModels: true,
+    });
+    const stopModels = vi.fn(async () => undefined);
+    const coveredModels = fixture(
+      { stopLocalModels: stopModels },
+      enrolled,
+      record,
+    );
+    await coveredModels.host.start();
+    await waitForInstaller(() =>
+      expect(coveredModels.module.status().phase).toBe("ready"),
+    );
+    await writeStopCompletion(path.join(coveredModels.home, "installer"), {
+      instanceName: LOCAL_INSTANCE,
+      homes: [coveredModels.home],
+      completedAt: Date.now(),
+      includesLocalModels: true,
+    });
+    await coveredModels.module.stopLocalModelsOnQuit(
+      "/tmp/linger-daemon/state",
+      { requestedAt },
+    );
+    expect(stopModels).not.toHaveBeenCalled();
+
+    // Services-only completion must NOT skip stopLocalModelsOnQuit.
+    await writeStopCompletion(path.join(coveredModels.home, "installer"), {
+      instanceName: LOCAL_INSTANCE,
+      homes: [coveredModels.home],
+      completedAt: Date.now(),
+      includesLocalModels: false,
+    });
+    await coveredModels.module.stopLocalModelsOnQuit(
+      "/tmp/linger-daemon/state",
+      { requestedAt },
+    );
+    expect(stopModels).toHaveBeenCalledTimes(1);
+    await coveredModels.host.stop("quit");
+
+    await alreadyStopped.host.stop("quit");
+    await alreadyStopped.module.stopLocalServicesOnQuit({ requestedAt });
+    expect(
+      existsSync(path.join(alreadyStopped.home, "stop-services.json")),
+    ).toBe(false);
+    expect(
+      existsSync(path.join(alreadyStopped.home, "installer", "quit-stop.log")),
+    ).toBe(false);
+
+    // When stopLocalModelsOnQuit fails, a services-only completion record must
+    // NOT skip stopLocalServicesOnQuit because `--stop` still needs to stop
+    // local models.
+    const failedModelsStop = vi.fn(async () => {
+      throw new Error("daemon busy");
+    });
+    const servicesOnlyCompleted = fixture(
+      { stopLocalModels: failedModelsStop },
+      enrolled,
+      record,
+    );
+    await servicesOnlyCompleted.host.start();
+    await waitForInstaller(() =>
+      expect(servicesOnlyCompleted.module.status().phase).toBe("ready"),
+    );
+    await writeStopCompletion(
+      path.join(servicesOnlyCompleted.home, "installer"),
+      {
+        instanceName: LOCAL_INSTANCE,
+        homes: [servicesOnlyCompleted.home],
+        completedAt: Date.now(),
+        includesLocalModels: false,
+      },
+    );
+    await servicesOnlyCompleted.module.stopLocalModelsOnQuit(
+      "/tmp/linger-daemon/state",
+      { requestedAt },
+    );
+    await servicesOnlyCompleted.host.stop("quit");
+    await servicesOnlyCompleted.module.stopLocalServicesOnQuit({ requestedAt });
+    expect(
+      JSON.parse(
+        readFileSync(
+          path.join(servicesOnlyCompleted.home, "stop-services.json"),
+          "utf8",
+        ),
+      ),
+    ).toEqual({
+      args: [
+        "--home",
+        servicesOnlyCompleted.home,
+        "--requested-at",
+        String(requestedAt),
+        "--stop",
         "--instance",
         LOCAL_INSTANCE,
       ],
@@ -7437,6 +8060,78 @@ describe("LocalServerModule after a restart", () => {
     } finally {
       info.mockRestore();
     }
+  });
+
+  it("stages incoming Shell bundled kit during prepareUpdateTool without mutating running active.json", async () => {
+    const root = tempDirectory();
+    const tool = buildLocalmodelsArchive(root);
+    const { staged, installerDir } = buildStagedUpdateBundle(root, {
+      toolBytes: tool.bytes,
+      toolSha256: tool.sha256,
+      toolManifestSha256: tool.manifestSha256,
+    });
+    writeFileSync(
+      path.join(installerDir, "bundled-localmodels-kit.tgz"),
+      tool.bytes,
+    );
+
+    let kitFetchCalls = 0;
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith("https://cdn.example/")) {
+        kitFetchCalls += 1;
+      }
+      return new Response(null, { status: 500 });
+    }) as typeof fetch;
+
+    const customHome = path.join(tempDirectory(), "custom-home");
+    const toolsRoot = path.join(customHome, "tools", "localmodels");
+    mkdirSync(toolsRoot, { recursive: true });
+    const activeFile = path.join(toolsRoot, "active.json");
+    const activeContent = JSON.stringify({
+      schema: "linger.localmodels-active/v1",
+      manifestRaw: "{}",
+      signature: "placeholder",
+      target: `${process.platform}-${process.arch}`,
+      kitDir: path.join(toolsRoot, "e".repeat(64)),
+      updatedAt: "2026-12-06T00:00:00Z",
+    });
+    writeFileSync(activeFile, activeContent, { mode: 0o600 });
+    writeFileSync(
+      path.join(customHome, "region.json"),
+      JSON.stringify({
+        schema: 1,
+        region: "global",
+        resolved_at: new Date().toISOString(),
+        method: "probe",
+      }),
+    );
+
+    const f = fixture(
+      { platform: process.platform, arch: process.arch, fetch: fetcher },
+      enrolled,
+      (home) => {
+        mkdirSync(path.join(home, "desktop"), { recursive: true });
+        writeFileSync(
+          path.join(home, "desktop", "local-server.json"),
+          JSON.stringify({
+            home: customHome,
+            repo: "/source",
+            origin: "http://localhost:3000",
+          }),
+        );
+      },
+    );
+    await f.host.start();
+    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
+    await f.module.prepareUpdateTool(staged, new AbortController().signal);
+    expect(kitFetchCalls).toBe(0);
+    expect(existsSync(path.join(toolsRoot, tool.sha256, "tool.json"))).toBe(
+      true,
+    );
+    // Running Shell's active.json stays intact until the incoming Shell actually launches.
+    expect(readFileSync(activeFile, "utf8")).toBe(activeContent);
+    await f.host.stop("quit");
   });
 
   const deferred = <T = void>() => {
@@ -9161,6 +9856,123 @@ describe("followHttps", () => {
         }),
     );
     await expect(fetcher("https://example.com/a")).rejects.toThrow(/HTTPS/);
+  });
+
+  it("rejects initial non-HTTPS URLs, embedded credentials, and SSRF redirects to restricted hosts, and strips auth headers cross-origin", async () => {
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    const fetcher = followHttps(async (input, init) => {
+      const u =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      calls.push({ url: u, headers: new Headers(init?.headers) });
+      if (u === "https://origin-a.example/start") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://origin-b.example/asset" },
+        });
+      }
+      if (u === "https://origin-a.example/ssrf") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://169.254.169.254/latest/meta-data/" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    });
+
+    await expect(fetcher("http://example.com/a")).rejects.toThrow(/HTTPS/);
+    await expect(fetcher("https://user:pass@example.com/a")).rejects.toThrow(
+      /credentials/,
+    );
+    await expect(fetcher("https://origin-a.example/ssrf")).rejects.toThrow(
+      /restricted host/,
+    );
+
+    const ok = await fetcher("https://origin-a.example/start", {
+      headers: {
+        authorization: "Bearer secret",
+        cookie: "sid=secret",
+        accept: "*/*",
+      },
+    });
+    expect(ok.status).toBe(200);
+    expect(calls.at(-1)?.url).toBe("https://origin-b.example/asset");
+    expect(calls.at(-1)?.headers.get("authorization")).toBeNull();
+    expect(calls.at(-1)?.headers.get("cookie")).toBeNull();
+    expect(calls.at(-1)?.headers.get("accept")).toBe("*/*");
+  });
+});
+
+describe("sanitizeChildEnv", () => {
+  it("strips dynamic loader injection variables and unrelated secrets without mutating source env", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/Users/test",
+      LD_PRELOAD: "/tmp/hook.so",
+      LD_AUDIT: "/tmp/audit.so",
+      DYLD_INSERT_LIBRARIES: "/tmp/hook.dylib",
+      DYLD_FORCE_FLAT_NAMESPACE: "1",
+      NODE_OPTIONS: "--require=/tmp/inject.js",
+      NODE_PATH: "/tmp/modules",
+      ELECTRON_RUN_AS_NODE: "1",
+      LINGER_COMPUTER_TOKEN: "secret-computer-token",
+      TEAMHUB_LOCAL_IDENTITY_KEY: "secret-identity-key",
+    };
+    const sanitized = sanitizeChildEnv(source);
+    expect(sanitized.PATH).toBe("/usr/bin:/bin");
+    expect(sanitized.HOME).toBe("/Users/test");
+    expect(sanitized.LD_PRELOAD).toBeUndefined();
+    expect(sanitized.LD_AUDIT).toBeUndefined();
+    expect(sanitized.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(sanitized.DYLD_FORCE_FLAT_NAMESPACE).toBeUndefined();
+    expect(sanitized.NODE_OPTIONS).toBeUndefined();
+    expect(sanitized.NODE_PATH).toBeUndefined();
+    expect(sanitized.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(sanitized.LINGER_COMPUTER_TOKEN).toBeUndefined();
+    expect(sanitized.TEAMHUB_LOCAL_IDENTITY_KEY).toBeUndefined();
+    expect(source.LD_PRELOAD).toBe("/tmp/hook.so");
+  });
+});
+
+describe("InstallerApi response body cleanup", () => {
+  it("cancels /api/session response body on both success and failure to avoid undici leaks", async () => {
+    let okCancelled = false;
+    const okStream = new ReadableStream({
+      cancel() {
+        okCancelled = true;
+      },
+    });
+    const api = await InstallerApi.open(
+      "http://127.0.0.1:41234/#token=abc",
+      async () =>
+        new Response(okStream, {
+          status: 200,
+          headers: {
+            "set-cookie": "linger_installer_session=tok123; HttpOnly; Path=/",
+          },
+        }),
+      10,
+    );
+    expect(api).toBeInstanceOf(InstallerApi);
+    expect(okCancelled).toBe(true);
+
+    let errCancelled = false;
+    const errStream = new ReadableStream({
+      cancel() {
+        errCancelled = true;
+      },
+    });
+    await expect(
+      InstallerApi.open(
+        "http://127.0.0.1:41234/#token=bad",
+        async () => new Response(errStream, { status: 401 }),
+        10,
+      ),
+    ).rejects.toThrow(/refused the session/);
+    expect(errCancelled).toBe(true);
   });
 });
 
@@ -11179,6 +11991,130 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
     }
   });
 
+  it("preserves listByokModels error code and surfaces redacted stderr diagnostics when a headless BYOK command crashes without stdout JSON", async () => {
+    const f = fixture(withCheckout, {}, checkout);
+    await f.host.start();
+    try {
+      await f.module.listByokModels({
+        baseUrl: "https://owner-fail.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+      });
+      expect(f.module.status().byokModels).toEqual({
+        state: "failed",
+        code: "LOCALMODELS_STATE_OWNER_UNSAFE",
+        message:
+          "Runtime state has a foreign or unreadable owner. Reset ownership.",
+      });
+
+      await f.module.listByokModels({
+        baseUrl: "https://stderr-crash.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+      });
+      expect(f.module.status().byokModels).toMatchObject({
+        state: "failed",
+        code: "LOCALMODELS_STATE_OWNER_UNSAFE",
+        message: expect.stringContaining(
+          "Runtime state has a foreign or unreadable owner",
+        ),
+      });
+
+      await f.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        apiKey: "opaque-desktop-secret-555",
+        modelId: "stderr-owner-crash",
+        protocol: "openai-chat",
+      });
+      expect(f.module.status().byokCheck).toMatchObject({
+        state: "failed",
+        code: "LOCALMODELS_STATE_OWNER_UNSAFE",
+        message: expect.stringContaining(
+          "Runtime state has a foreign or unreadable owner",
+        ),
+      });
+
+      await f.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        apiKey: "opaque-desktop-secret-555",
+        modelId: "stderr-secret-crash",
+        protocol: "openai-chat",
+      });
+      const secretCheck = f.module.status().byokCheck;
+      expect(secretCheck?.state).toBe("failed");
+      if (secretCheck?.state === "failed") {
+        expect(secretCheck.message).not.toContain("opaque-desktop-secret-555");
+        expect(secretCheck.message).not.toContain("sk-secret123");
+        expect(secretCheck.message).not.toContain("u:p");
+        expect(secretCheck.message).not.toContain("xyz");
+        expect(secretCheck.message).toContain("[REDACTED]");
+      }
+
+      // Secret straddling the 32 KiB tail boundary never leaks its suffix.
+      await f.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        modelId: "stderr-bisected-secret",
+        protocol: "openai-chat",
+      });
+      const bisectedCheck = f.module.status().byokCheck;
+      expect(bisectedCheck?.state).toBe("failed");
+      if (bisectedCheck?.state === "failed") {
+        expect(bisectedCheck.message).not.toContain(
+          "123456789abcdefghijklmnop",
+        );
+        expect(bisectedCheck.message).not.toContain("sk-bisect");
+      }
+
+      // Surrogate pair straddling the 32 KiB boundary never yields lone surrogates.
+      await f.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        modelId: "stderr-surrogate-cut",
+        protocol: "openai-chat",
+      });
+      const surrogateCheck = f.module.status().byokCheck;
+      expect(surrogateCheck?.state).toBe("failed");
+      if (surrogateCheck?.state === "failed") {
+        expect(surrogateCheck.message).toBe("bad state");
+        expect(surrogateCheck.message).not.toMatch(
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+        );
+      }
+
+      // Head-anchored owner refusal followed by >32 KiB noise still surfaces guidance.
+      await f.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        modelId: "stderr-head-owner-crash",
+        protocol: "openai-chat",
+      });
+      expect(f.module.status().byokCheck).toMatchObject({
+        state: "failed",
+        code: "LOCALMODELS_STATE_OWNER_UNSAFE",
+        message: expect.stringContaining(
+          "Runtime state has a foreign or unreadable owner",
+        ),
+      });
+    } finally {
+      await f.host.stop("quit");
+    }
+  });
+
   it("triggers early prewarmAssets once when services succeed without preloading authenticated window before enroll, and overlaps installer_runtime with sign_in_as", async () => {
     const info = vi.spyOn(silentLog, "info");
     let releaseRuntime!: () => void;
@@ -12054,6 +12990,191 @@ describe("LocalServerModule setup sources", () => {
       total: 10,
     });
     await f.host.stop("quit");
+  });
+
+  it("cancels an active Setup local-model install before stopLocalModelsOnQuit invokes stopModels", async () => {
+    const events: string[] = [];
+    const baseApi = installerApi(
+      [
+        {
+          id: "job",
+          instance: LOCAL_INSTANCE,
+          setupChoice: "local-models",
+          state: "running",
+          stage: "runtime",
+          createdAt: "2026-11-03T00:00:00Z",
+          stages: [],
+        },
+      ],
+      DONE,
+      undefined,
+      Array.from({ length: 10_000 }, () => ({
+        state: "running",
+        stage: "runtime",
+      })),
+    );
+    const api = {
+      ...baseApi,
+      handle: async (url: URL, init?: RequestInit) => {
+        if (
+          url.pathname === "/api/jobs/job/cancel" &&
+          init?.method === "POST"
+        ) {
+          events.push("cancel-job");
+        }
+        return baseApi.handle(url, init);
+      },
+    };
+    const stopLocalModels = vi.fn(async () => {
+      events.push("stop-models");
+      return undefined;
+    });
+    const f = fixture(
+      (home) => ({
+        ...withCheckout(home),
+        daemonDirectory: "/tmp/linger-daemon",
+        daemonExecutable: "/bin/linger-computer-daemon",
+        stopLocalModels: stopLocalModels,
+      }),
+      {},
+      (home) => {
+        checkout(home);
+        writeFileSync(path.join(home, "library-model"), "qwen3-8b:Q4_K_M");
+      },
+      api,
+    );
+    await f.host.start();
+    f.module.inspect();
+    await waitForInstaller(() =>
+      expect(f.module.status().localModels).toMatchObject({ state: "checked" }),
+    );
+    const install = f.module.beginSetup({ runtime: "local" });
+    await waitForInstaller(() =>
+      expect(f.module.status()).toMatchObject({
+        phase: "installing",
+        step: "services",
+        source: "local",
+      }),
+    );
+
+    await f.module.stopLocalModelsOnQuit("/tmp/linger-daemon/state");
+    await install;
+    await f.host.stop("quit");
+    await f.module.stopLocalServicesOnQuit();
+
+    expect(baseApi.canceled).toEqual(["job"]);
+    expect(events).toEqual(["cancel-job", "stop-models"]);
+    expect(
+      JSON.parse(readFileSync(path.join(f.home, "stop-services.json"), "utf8")),
+    ).toEqual({
+      args: [
+        "--home",
+        f.home,
+        "--stop",
+        "--skip-localmodels",
+        "--instance",
+        LOCAL_INSTANCE,
+      ],
+      runAsNode: "1",
+    });
+  });
+
+  it("stops an active background local-model download before stopLocalModelsOnQuit invokes stopModels", async () => {
+    const events: string[] = [];
+    const run: SetupCommandRunner = async (args, options) => {
+      if (args[0] === "--download-local-model") {
+        options.onLine({
+          event: "progress",
+          phase: "download",
+          completed: 4,
+          total: 10,
+        });
+        let resolveDone!: (code: number) => void;
+        const done = new Promise<number>((resolve) => {
+          resolveDone = resolve;
+        });
+        return {
+          write: () => undefined,
+          stop: () => {
+            events.push("bg-stop-requested");
+            setTimeout(() => {
+              events.push("bg-exited");
+              resolveDone(143);
+            }, 20);
+          },
+          done,
+        };
+      }
+      return {
+        write: () => undefined,
+        stop: () => undefined,
+        done: Promise.resolve(0),
+      };
+    };
+    const api = installerApi(
+      [
+        {
+          id: "job",
+          instance: LOCAL_INSTANCE,
+          setupChoice: "local-models",
+          state: "running",
+          stage: "runtime",
+          createdAt: "2026-11-03T00:00:00Z",
+          stages: [],
+        },
+      ],
+      DONE,
+      undefined,
+      Array.from({ length: 10_000 }, () => ({
+        state: "running",
+        stage: "runtime",
+      })),
+    );
+    const stopLocalModels = vi.fn(async () => {
+      events.push("stop-models");
+      return undefined;
+    });
+    const f = fixture(
+      (home) => ({
+        ...withCheckout(home),
+        setupCommand: run,
+        daemonDirectory: "/tmp/linger-daemon",
+        daemonExecutable: "/bin/linger-computer-daemon",
+        stopLocalModels: stopLocalModels,
+      }),
+      {},
+      (home) => {
+        checkout(home);
+        writeFileSync(path.join(home, "library-model"), "qwen3-8b:Q4_K_M");
+      },
+      api,
+    );
+    await f.host.start();
+    f.module.inspect();
+    await waitForInstaller(() =>
+      expect(f.module.status().localModels).toMatchObject({ state: "checked" }),
+    );
+    const install = f.module.beginSetup({ runtime: "local" });
+    await waitForInstaller(() =>
+      expect(f.module.status()).toMatchObject({
+        phase: "installing",
+        step: "services",
+        source: "local",
+      }),
+    );
+    await f.module.leaveLocalModel();
+    await install;
+    await waitForInstaller(() =>
+      expect(f.module.status().backgroundModel).toMatchObject({
+        model: "qwen3-8b:Q4_K_M",
+        state: "downloading",
+      }),
+    );
+
+    await f.module.stopLocalModelsOnQuit("/tmp/linger-daemon/state");
+    await f.host.stop("quit");
+
+    expect(events).toEqual(["bg-stop-requested", "bg-exited", "stop-models"]);
   });
 
   it("stops in-flight runtime commands and rechecks runtimes when chooseLocation changes the home", async () => {

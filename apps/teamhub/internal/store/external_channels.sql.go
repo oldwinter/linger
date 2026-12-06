@@ -30,6 +30,11 @@ WHERE registration.actor_id = $1::text
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = $3::text
   AND caller.kind = 'human'
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+  )
 `
 
 type AuthorizeExternalChannelReadParams struct {
@@ -112,6 +117,30 @@ func (q *Queries) AuthorizeExternalChannelWrite(ctx context.Context, arg Authori
 	return i, err
 }
 
+const claimExternalChannelInboundDedupe = `-- name: ClaimExternalChannelInboundDedupe :execrows
+INSERT INTO external_channel_inbound_dedupes (binding_id, dedupe_key, received_at)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::timestamptz
+)
+ON CONFLICT (binding_id, dedupe_key) DO NOTHING
+`
+
+type ClaimExternalChannelInboundDedupeParams struct {
+	BindingID  string             `json:"binding_id"`
+	DedupeKey  string             `json:"dedupe_key"`
+	ReceivedAt pgtype.Timestamptz `json:"received_at"`
+}
+
+func (q *Queries) ClaimExternalChannelInboundDedupe(ctx context.Context, arg ClaimExternalChannelInboundDedupeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimExternalChannelInboundDedupe, arg.BindingID, arg.DedupeKey, arg.ReceivedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countActiveExternalAskersForAgent = `-- name: CountActiveExternalAskersForAgent :one
 SELECT count(*)::bigint
 FROM agent_external_askers
@@ -165,7 +194,6 @@ JOIN actors agent
 WHERE link.tenant_id = $1::text
   AND link.agent_actor_id = $2::text
   AND link.triggered_by_owner = false
-  AND link.muted_at IS NULL
   AND (
       ($3::text <> '' AND link.task_id = $3::text)
       OR ($4::text <> '' AND link.room_id = $4::text)
@@ -527,6 +555,25 @@ func (q *Queries) GetExternalConversationLinkByThread(ctx context.Context, arg G
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getWorkItemExternalTaint = `-- name: GetWorkItemExternalTaint :one
+SELECT external_taint
+FROM work_items
+WHERE id = $1::text
+  AND tenant_id = $2::text
+`
+
+type GetWorkItemExternalTaintParams struct {
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) GetWorkItemExternalTaint(ctx context.Context, arg GetWorkItemExternalTaintParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getWorkItemExternalTaint, arg.ID, arg.TenantID)
+	var external_taint []byte
+	err := row.Scan(&external_taint)
+	return external_taint, err
 }
 
 const insertExternalChannelBinding = `-- name: InsertExternalChannelBinding :one
@@ -950,6 +997,16 @@ func (q *Queries) MuteExternalConversationLink(ctx context.Context, arg MuteExte
 	return i, err
 }
 
+const pruneExternalChannelInboundDedupes = `-- name: PruneExternalChannelInboundDedupes :exec
+DELETE FROM external_channel_inbound_dedupes
+WHERE received_at < $1::timestamptz
+`
+
+func (q *Queries) PruneExternalChannelInboundDedupes(ctx context.Context, cutoff pgtype.Timestamptz) error {
+	_, err := q.db.Exec(ctx, pruneExternalChannelInboundDedupes, cutoff)
+	return err
+}
+
 const revokeExternalAskerByID = `-- name: RevokeExternalAskerByID :one
 UPDATE agent_external_askers
 SET status = 'revoked',
@@ -1036,6 +1093,24 @@ func (q *Queries) RevokeExternalAskerByIdentity(ctx context.Context, arg RevokeE
 		&i.RevokedAt,
 	)
 	return i, err
+}
+
+const setWorkItemExternalTaint = `-- name: SetWorkItemExternalTaint :exec
+UPDATE work_items
+SET external_taint = $1::jsonb
+WHERE id = $2::text
+  AND tenant_id = $3::text
+`
+
+type SetWorkItemExternalTaintParams struct {
+	ExternalTaint []byte `json:"external_taint"`
+	ID            string `json:"id"`
+	TenantID      string `json:"tenant_id"`
+}
+
+func (q *Queries) SetWorkItemExternalTaint(ctx context.Context, arg SetWorkItemExternalTaintParams) error {
+	_, err := q.db.Exec(ctx, setWorkItemExternalTaint, arg.ExternalTaint, arg.ID, arg.TenantID)
+	return err
 }
 
 const touchExternalConversationLinkOutbound = `-- name: TouchExternalConversationLinkOutbound :exec
@@ -1232,6 +1307,9 @@ DO UPDATE SET
     binding_id = COALESCE(EXCLUDED.binding_id, external_conversation_links.binding_id),
     thread_root_message_id = COALESCE(external_conversation_links.thread_root_message_id, EXCLUDED.thread_root_message_id),
     task_id = COALESCE(EXCLUDED.task_id, external_conversation_links.task_id),
+    trigger_external_user_id = EXCLUDED.trigger_external_user_id,
+    trigger_display_name = EXCLUDED.trigger_display_name,
+    triggered_by_owner = EXCLUDED.triggered_by_owner,
     external_url = CASE
         WHEN EXCLUDED.external_url <> '' THEN EXCLUDED.external_url
         ELSE external_conversation_links.external_url

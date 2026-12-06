@@ -28,7 +28,7 @@ type DeleteInput struct {
 // Update edits one Comment.
 func (s *CommentService) Update(ctx context.Context, input UpdateInput) (CommentResult, error) {
 	body, referenceActorIDs, err := validateContent(input.Segments)
-	if err != nil || input.AccountID == "" || input.CommentID == "" || input.ExpectedVersion < 1 {
+	if err != nil || input.AccountID == "" || input.CommentID == "" || input.ExpectedVersion < 1 || !validCurrentContextInput(input.CurrentContext) {
 		return CommentResult{}, ErrCommentInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -60,6 +60,10 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 	if authority.DeletedAt.Valid || authority.VersionNumber != input.ExpectedVersion {
 		return CommentResult{}, ErrCommentConflict
 	}
+	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.CallerActorID, input.CurrentContext)
+	if err != nil {
+		return CommentResult{}, err
+	}
 	segments, err := json.Marshal(input.Segments)
 	if err != nil {
 		return CommentResult{}, err
@@ -73,7 +77,7 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 	comment := commentFromMutation(authority, updated.VersionNumber, body, input.Segments, updated.UpdatedAt.Time, nil)
 	err = recordCommentChange(ctx, tx, queries, commentChange{
 		Kind: "comment_updated", TenantID: authority.TenantID,
-		RoomID:     mentionRoomID(input.CurrentContext, referenceActorIDs),
+		RoomID:     roomID,
 		DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
 		CommentID: authority.ID, VersionNumber: updated.VersionNumber,
 		AnchorID: authority.CurrentAnchorID, DurableHead: input.DurableHead,

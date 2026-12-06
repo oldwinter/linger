@@ -1269,4 +1269,31 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       "lg:grid-cols-5",
     );
   });
+
+  it("exposes accessible pressed and progressbar states for live controls, memory segments, and silicon meters", async () => {
+    const sse = createFakeEventSourceHarness();
+    const runtime = setupRuntime({
+      "comp-mac": makeView("comp-mac", "Mac mini M6"),
+    });
+
+    renderSystemMonitor({ eventSourceFactory: sse.factory, runtime });
+    await screen.findByText("Unified Memory Pool");
+
+    const pauseBtn = screen.getByRole("button", { name: "Pause" });
+    expect(pauseBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(pauseBtn);
+    expect(screen.getByRole("button", { name: "Resume" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const kvLegend = screen.getAllByRole("button", { name: /KV Cache/i })[1]!;
+    expect(kvLegend).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(kvLegend);
+    expect(kvLegend).toHaveAttribute("aria-pressed", "true");
+
+    expect(
+      screen.getByRole("progressbar", { name: /GPU Load/i }),
+    ).toHaveAttribute("aria-valuenow", "64");
+  });
 });

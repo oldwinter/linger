@@ -1,6 +1,8 @@
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { type Translate, translate } from "@/i18n/language";
 
 import { reportDate } from "./wiki-period-reports";
+import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
 
 const DAY = /^(\d{4})-(\d{2})-(\d{2})$/u;
 
@@ -30,10 +32,12 @@ export function localCalendarDay(now = new Date()): string {
   return `${now.getFullYear()}-${month}-${day}`;
 }
 
-export function memoryRecallLabel(recall: MemoryRecall): string {
-  if (recall.yearsAgo === undefined) return "A week ago";
-  if (recall.yearsAgo === 1) return "A year ago";
-  return `${recall.yearsAgo} years ago`;
+export function memoryRecallLabel(
+  recall: MemoryRecall,
+  t: Translate = translate,
+): string {
+  if (recall.yearsAgo === undefined) return t(m.recallWeekAgo);
+  return t(m.recallYearsAgo, { count: recall.yearsAgo });
 }
 
 function parsedDay(

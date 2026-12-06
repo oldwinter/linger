@@ -45,6 +45,11 @@ interface ScopedDownloadState {
   state: FileDownloadState;
 }
 
+interface ActiveTransfer {
+  controller: AbortController;
+  key: string | undefined;
+}
+
 /**
  * Manages a bounded file download with streaming progress, cancellation,
  * completion feedback, and error recovery.
@@ -68,7 +73,8 @@ export function useFileDownload({
     key: resetKey,
     state: IDLE_FILE_DOWNLOAD_STATE,
   });
-  const controllerRef = useRef<AbortController | null>(null);
+  const activeTransferRef = useRef<ActiveTransfer | null>(null);
+  const timerKeyRef = useRef<string | undefined>(resetKey);
   const completionTimerRef = useRef<number | null>(null);
   const throttleTimerRef = useRef<number | null>(null);
   const pendingProgressRef = useRef<FileDownloadState | null>(null);
@@ -88,32 +94,76 @@ export function useFileDownload({
     pendingProgressRef.current = null;
   }, []);
 
+  // Abort only when downloading is disabled (never when transitioning
+  // false -> true, where a click may start a transfer before passive effects
+  // from the prior disabled render flush).
+  useEffect(() => {
+    if (enabled) return;
+    const active = activeTransferRef.current;
+    activeTransferRef.current = null;
+    clearTimers();
+    active?.controller.abort();
+    setScoped((current) =>
+      current.state === IDLE_FILE_DOWNLOAD_STATE
+        ? current
+        : { key: undefined, state: IDLE_FILE_DOWNLOAD_STATE },
+    );
+  }, [clearTimers, enabled]);
+
+  // Abort any in-flight transfer or pending timers that belong to a previous
+  // resource key, without disturbing a transfer already started for `resetKey`.
+  useEffect(() => {
+    const active = activeTransferRef.current;
+    if (active && active.key !== resetKey) {
+      activeTransferRef.current = null;
+      clearTimers();
+      active.controller.abort();
+      setScoped((current) =>
+        current.key === resetKey
+          ? current
+          : { key: resetKey, state: IDLE_FILE_DOWNLOAD_STATE },
+      );
+    } else if (timerKeyRef.current !== resetKey) {
+      clearTimers();
+    }
+    timerKeyRef.current = resetKey;
+  }, [clearTimers, resetKey]);
+
+  // Abort any active transfer and clear timers on unmount only.
   useEffect(() => {
     return () => {
-      controllerRef.current?.abort();
-      controllerRef.current = null;
+      const active = activeTransferRef.current;
+      activeTransferRef.current = null;
       clearTimers();
-      if (enabled) {
-        setScoped({ key: undefined, state: IDLE_FILE_DOWNLOAD_STATE });
-      }
+      active?.controller.abort();
     };
-  }, [clearTimers, enabled, resetKey]);
+  }, [clearTimers]);
 
   const cancel = useCallback(() => {
-    const controller = controllerRef.current;
-    controllerRef.current = null;
+    const active = activeTransferRef.current;
+    activeTransferRef.current = null;
     clearTimers();
-    controller?.abort();
+    active?.controller.abort();
     setScoped({ key: resetKey, state: IDLE_FILE_DOWNLOAD_STATE });
   }, [clearTimers, resetKey]);
 
   const start = useCallback(() => {
-    if (!download || controllerRef.current) return;
+    if (!download) return;
+    const existing = activeTransferRef.current;
+    if (existing) {
+      if (existing.key === resetKey) return;
+      // A transfer from a prior resetKey whose passive cleanup has not flushed yet.
+      activeTransferRef.current = null;
+      clearTimers();
+      existing.controller.abort();
+    }
 
     clearTimers();
     const controller = new AbortController();
-    controllerRef.current = controller;
     const capturedKey = resetKey;
+    const transfer: ActiveTransfer = { controller, key: capturedKey };
+    activeTransferRef.current = transfer;
+    timerKeyRef.current = capturedKey;
     const capturedFilename = filename;
     const knownTotal =
       sizeBytes !== undefined && sizeBytes > 0 ? sizeBytes : undefined;
@@ -132,7 +182,7 @@ export function useFileDownload({
     });
 
     const isCurrent = () =>
-      controllerRef.current === controller && !controller.signal.aborted;
+      activeTransferRef.current === transfer && !controller.signal.aborted;
 
     const commitProgress = (nextState: FileDownloadState, now: number) => {
       if (!isCurrent()) return;
@@ -173,6 +223,7 @@ export function useFileDownload({
       if (
         phaseChanged ||
         percentChanged ||
+        elapsed < 0 ||
         elapsed >= PROGRESS_UPDATE_INTERVAL_MS
       ) {
         commitProgress(nextState, now);
@@ -200,7 +251,7 @@ export function useFileDownload({
         clearTimers();
         triggerArtifactDownload(blob, safeDownloadFilename(capturedFilename));
         if (!isCurrent()) return;
-        controllerRef.current = null;
+        activeTransferRef.current = null;
         setScoped({
           key: capturedKey,
           state: {
@@ -225,7 +276,7 @@ export function useFileDownload({
       } catch (error: unknown) {
         if (!isCurrent()) return;
         clearTimers();
-        controllerRef.current = null;
+        activeTransferRef.current = null;
         setScoped({
           key: capturedKey,
           state: {

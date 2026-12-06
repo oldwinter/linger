@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomattention"
@@ -121,11 +123,48 @@ func prepareHumanAgentMentionReferences(
 	return referenceActors, nil
 }
 
-func mentionRoomID(currentContext *CurrentContextSelector, _ []string) string {
-	if currentContext == nil || currentContext.BindingKind != "room" {
-		return ""
+func validCurrentContextInput(currentContext *CurrentContextSelector) bool {
+	if currentContext == nil {
+		return true
 	}
-	return currentContext.ContextID
+	return currentContext.BindingKind == "room" &&
+		currentContext.ContextID != "" &&
+		len(currentContext.ContextID) <= 255 &&
+		utf8.ValidString(currentContext.ContextID) &&
+		!strings.ContainsRune(currentContext.ContextID, '\x00')
+}
+
+func resolveMentionRoomID(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, documentID, actorID string,
+	currentContext *CurrentContextSelector,
+) (string, error) {
+	if currentContext == nil {
+		return "", nil
+	}
+	if !validCurrentContextInput(currentContext) {
+		return "", ErrCommentInvalidInput
+	}
+	var allowed bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1
+		FROM document_context_bindings binding
+		JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
+		  AND room.deletion_started_at IS NULL
+		JOIN active_room_members member ON member.room_id=binding.room_id
+		  AND member.tenant_id=binding.tenant_id AND member.actor_id=$4
+		WHERE binding.document_id=$1 AND binding.tenant_id=$2
+		  AND binding.binding_kind='room' AND binding.status='active'
+		  AND binding.room_id=$3
+	)`, documentID, tenantID, currentContext.ContextID, actorID).Scan(&allowed)
+	if err != nil {
+		return "", err
+	}
+	if !allowed {
+		return "", ErrCommentInvalidInput
+	}
+	return currentContext.ContextID, nil
 }
 
 func recordCommentChange(

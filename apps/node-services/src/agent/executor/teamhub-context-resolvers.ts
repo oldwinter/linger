@@ -351,12 +351,15 @@ const decodeCanonicalBase64 = (
   value: string,
   expectedSize: number,
 ): Uint8Array => {
+  // Buffer.from(..., "base64") ignores non-alphabet characters, so only
+  // canonical standard Base64 re-encodes to the exact same string. Avoid a
+  // grouped regex like (?:[A-Za-z0-9+/]{4})* which recurses per 4-char group
+  // in V8 Irregexp and throws RangeError on multi-MiB documents.
+  const expectedEncodedLength = Math.ceil(expectedSize / 3) * 4;
   if (
     value.length > 44_739_244 ||
     value.length % 4 !== 0 ||
-    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(
-      value,
-    )
+    value.length !== expectedEncodedLength
   ) {
     failInvalidResponse();
   }

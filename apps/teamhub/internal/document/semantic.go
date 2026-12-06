@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
@@ -74,8 +76,24 @@ func (s *Service) ApplySemanticMutation(
 	if err := idempotency.Lock(ctx, tx, key); err != nil {
 		return SemanticMutationResult{}, err
 	}
+	if agentcredential.RevalidateInTx(ctx, tx, *input.Principal) != nil {
+		return SemanticMutationResult{}, ErrNotFound
+	}
 	if replay, found, err := semanticMutationReplay(ctx, tx, key, requestHash[:]); err != nil || found {
-		return replay, err
+		if err != nil {
+			return replay, err
+		}
+		writable, writeErr := principalSemanticStillWritable(
+			ctx, tx, input.Principal.CredentialID, input.Principal.TenantID,
+			input.Principal.AgentActorID, input.DocumentID,
+		)
+		if writeErr != nil {
+			return SemanticMutationResult{}, writeErr
+		}
+		if !writable {
+			return SemanticMutationResult{}, ErrNotFound
+		}
+		return replay, nil
 	}
 	admission, err := admitPrincipalSemanticAuthority(ctx, tx, input)
 	if err != nil {
@@ -234,7 +252,9 @@ func validateSemanticOperation(value json.RawMessage) error {
 			Kind string `json:"kind"`
 			HTML string `json:"html"`
 		}
-		if err := decodeStrictSemanticOperation(value, &operation); err != nil || len(operation.HTML) == 0 || len(operation.HTML) > 1<<20 {
+		if err := decodeStrictSemanticOperation(value, &operation); err != nil ||
+			len(operation.HTML) == 0 || len(operation.HTML) > 1<<20 ||
+			!utf8.ValidString(operation.HTML) || strings.ContainsRune(operation.HTML, '\x00') {
 			return ErrInvalidInput
 		}
 	case "set_title":
@@ -341,23 +361,41 @@ func validSemanticReferenceIDs(values []string) bool {
 	return true
 }
 
+const (
+	maxSemanticBlocks     = 2048
+	maxSemanticBlockDepth = 64
+)
+
 func validSemanticBlocks(blocks []map[string]any, requireNonempty bool) bool {
-	if blocks == nil || len(blocks) > 2048 || (requireNonempty && len(blocks) == 0) {
+	if blocks == nil || len(blocks) > maxSemanticBlocks || (requireNonempty && len(blocks) == 0) {
 		return false
 	}
-	pending := append([]map[string]any{}, blocks...)
-	seen := make(map[string]bool)
+	type blockNode struct {
+		block map[string]any
+		depth int
+	}
+	pending := make([]blockNode, 0, len(blocks))
+	for _, block := range blocks {
+		pending = append(pending, blockNode{block: block, depth: 1})
+	}
+	seen := make(map[string]bool, len(blocks))
 	for len(pending) > 0 {
-		block := pending[len(pending)-1]
+		current := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		id, ok := block["id"].(string)
+		if current.depth > maxSemanticBlockDepth || current.block == nil {
+			return false
+		}
+		id, ok := current.block["id"].(string)
 		if !ok || !semanticBlockIDPattern.MatchString(id) || seen[id] {
 			return false
 		}
 		seen[id] = true
-		if children, exists := block["children"]; exists {
+		if len(seen) > maxSemanticBlocks {
+			return false
+		}
+		if children, exists := current.block["children"]; exists {
 			items, ok := children.([]any)
-			if !ok {
+			if !ok || len(items) > maxSemanticBlocks-len(seen) {
 				return false
 			}
 			for _, item := range items {
@@ -365,7 +403,7 @@ func validSemanticBlocks(blocks []map[string]any, requireNonempty bool) bool {
 				if !ok {
 					return false
 				}
-				pending = append(pending, child)
+				pending = append(pending, blockNode{block: child, depth: current.depth + 1})
 			}
 		}
 	}

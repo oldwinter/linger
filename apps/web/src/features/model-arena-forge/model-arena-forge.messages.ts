@@ -54,6 +54,16 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
   debateNextStepsHeading: "Recommended Next Steps",
   debateNoItems: "None identified.",
   debateTokensMeta: "{tokens} tok · {ms} ms",
+  debateErrorFallback: "Failed to run cyber debate.",
+  debateCancelled: "Debate cancelled by user.",
+  personaSharpPmName: "Sharp PM",
+  personaSharpPmRole: "Product Manager",
+  personaParanoidSecurityName: "Paranoid Security",
+  personaParanoidSecurityRole: "Security Engineer",
+  personaPragmaticArchitectName: "Pragmatic Architect",
+  personaPragmaticArchitectRole: "Systems Architect",
+  personaCostControllerName: "Cost Controller",
+  personaCostControllerRole: "Resource Analyst",
 
   // Blind Battle
   battleHeading: "Blind Local Model Battle",
@@ -89,6 +99,12 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
     "No voted battles in this category yet. Complete a blind battle to seed your personal rankings.",
   battleMinModelsHint:
     "Install at least two local models to run a blind battle.",
+  battleSameModelsHint:
+    "Choose two different local models to compare side-by-side.",
+  battleSlotA: "Model A",
+  battleSlotB: "Model B",
+  battleStartErrorFallback: "Failed to start blind battle.",
+  battleVoteErrorFallback: "Failed to record vote.",
   battleScoreboardLoadError: "Unable to load personal Elo scoreboard.",
   battleColRank: "Rank",
   battleColModel: "Local Model",
@@ -108,7 +124,11 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
     "Manual approval required: proposals never auto-overwrite your Wiki pages or draft notes.",
   refineEmpty:
     "No pending self-refine proposals. Run an idle review pass or check back after the nightly scan.",
+  refineLoading: "Loading self-refine proposals",
   refineLoadError: "Unable to load self-refine proposals.",
+  refineRunPassErrorFallback: "Failed to run self-refine pass.",
+  refineAcceptErrorFallback: "Failed to accept rewrite.",
+  refineDismissErrorFallback: "Failed to dismiss proposal.",
   refineNoModelHint:
     "Install a local model before running an idle review pass.",
   refinePendingCount: "{count} pending",
@@ -132,7 +152,18 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
   forgeIdleGateHeading: "Idle-Gate Hardware Readiness",
   forgeGateReady: "Ready to Train",
   forgeGateBlocked: "Gate Blocked",
+  forgeCheckPassed: "OK",
+  forgeCheckHold: "Hold",
+  forgeLoading: "Loading LoRA Forge status",
   forgeLoadError: "Unable to load LoRA Forge status from the local service.",
+  forgeBuildDatasetErrorFallback: "Failed to build dataset.",
+  forgeStartTrainingErrorFallback: "Failed to start training.",
+  forgeCancelTrainingErrorFallback: "Failed to cancel training job.",
+  forgeActivateAdapterErrorFallback: "Failed to activate adapter.",
+  forgeRollbackAdapterErrorFallback: "Failed to roll back adapter.",
+  forgeSandboxErrorFallback: "Failed to run Base vs LoRA comparison.",
+  forgeRateSandboxErrorFallback: "Failed to save rating.",
+  forgeNoAdaptersOption: "No adapters trained yet",
   forgeCheckPower: "AC Power",
   forgeCheckIdleSlots: "Inference Slots",
   forgeCheckUserIdle: "Host Idle",
@@ -192,4 +223,27 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
     "Sandbox verdict: Base model scored higher ({wins} Base wins). Keep Base active.",
   forgeSandboxRecMoreSamples:
     "Rate side-by-side outputs below to compute an activation recommendation.",
+  localInferenceUnavailable:
+    "Unable to reach the local model inference service. Start a local model in Settings › Models and try again.",
+  forgeThermalNominal: "nominal",
+  forgeThermalFair: "fair",
+  forgeThermalSerious: "serious",
+  forgeThermalCritical: "critical",
+  forgeDetailPowerAc: "Plugged into AC power",
+  forgeDetailPowerBattery: "Running on battery",
+  forgeDetailPowerBatteryPercent: "Running on battery ({percent}%)",
+  forgeDetailPowerUnknown: "Power source unknown; AC power required",
+  forgeDetailSlotsIdle: "All local inference slots are idle",
+  forgeDetailSlotsActive:
+    "{count} interactive inference slot(s) currently active",
+  forgeDetailUserIdle: "Host idle for {seconds}s",
+  forgeDetailUserActive: "User active (idle {idle}s < required {required}s)",
+  forgeDetailThermalWithTemp: "Thermal {state} ({temp} C)",
+  forgeDetailThermalState: "Thermal state {state}",
+  forgeDetailThermalExceeded:
+    'Thermal state "{state}" exceeds threshold "{threshold}"',
+  forgeDetailThermalGpuExceeded:
+    "GPU temperature {temp} C exceeds ceiling {ceiling} C",
+  forgeDetailMemoryOk: "{free} GiB free memory headroom",
+  forgeDetailMemoryLow: "Free memory {free} GiB below required {required} GiB",
 });

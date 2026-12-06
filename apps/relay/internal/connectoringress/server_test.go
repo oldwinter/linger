@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -238,7 +239,7 @@ func TestOfflineQueue24HourRetentionAndBodyCaps(t *testing.T) {
 	}
 
 	sendGH := func(deliveryID string) int {
-		payload := []byte(`{"action":"created","comment":{"body":"@bot help"}}`)
+		payload := []byte(fmt.Sprintf(`{"action":"created","comment":{"id":%q,"body":"@bot help"}}`, deliveryID))
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/connectors/ingress/github/"+routeID, bytes.NewReader(payload))
 		req.Header = signGitHub(ghSecret, payload)
 		req.Header.Set("X-GitHub-Event", "issue_comment")
@@ -367,4 +368,99 @@ func TestOutboundWebSocketDeliveryAndHostIsolation(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("expected hostA queue to drain after WS ack, remaining=%d", svc.QueueStats(hostA).Count)
+}
+
+func TestSignedPayloadDeduplicationBlocksUnsignedDeliveryHeaderSpoofing(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
+	svc, ts, key := newTestServer(t, Options{
+		Now:              clock.Now,
+		MaxQueuedPerHost: 2,
+		IngressPerMinute: 1000,
+	})
+
+	hostID := "host_dedupe_01"
+	ghRoute := "ecrt_github_dedupe01"
+	linRoute := "ecrt_linear_dedupe01"
+	ghSecret := "gh_dedupe_sec_0123456789"
+	linSecret := "lin_dedupe_sec_0123456789"
+	token := DeriveHostToken(key, hostID)
+
+	resp := registerRouteHTTP(t, ts.URL, hostID, token, []RouteRegistration{
+		{RouteID: ghRoute, Provider: ProviderGitHub, SigningSecret: ghSecret},
+		{RouteID: linRoute, Provider: ProviderLinear, SigningSecret: linSecret},
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 registering routes, got %d", resp.StatusCode)
+	}
+
+	// Replaying the same signed GitHub payload with forged/omitted X-GitHub-Delivery
+	// must hit the same dedupe key and never exhaust the offline queue.
+	ghPayload := []byte(`{"action":"created","comment":{"id":9001,"body":"@bot triage"}}`)
+	for i, deliveryID := range []string{"gh-del-1", "gh-del-forged-2", "gh-del-forged-3", "", "gh-del-forged-5"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/connectors/ingress/github/"+ghRoute, bytes.NewReader(ghPayload))
+		req.Header = signGitHub(ghSecret, ghPayload)
+		req.Header.Set("X-GitHub-Event", "issue_comment")
+		if deliveryID != "" {
+			req.Header.Set("X-GitHub-Delivery", deliveryID)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("github request %d: %v", i, err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusAccepted {
+			t.Fatalf("github request %d status=%d, want 202 (body=%+v)", i, r.StatusCode, out)
+		}
+		wantDup := i > 0
+		if out["duplicate"] != wantDup {
+			t.Fatalf("github request %d duplicate=%v, want %v", i, out["duplicate"], wantDup)
+		}
+	}
+	if stats := svc.QueueStats(hostID); stats.Count != 1 {
+		t.Fatalf("expected 1 queued envelope after GitHub header-spoofed replays, got %d", stats.Count)
+	}
+
+	// Replaying the same signed Linear payload with forged/omitted Linear-Delivery
+	// must also hit the same dedupe key and never exhaust the offline queue.
+	linPayload := []byte(fmt.Sprintf(`{"type":"Comment","action":"create","webhookTimestamp":%d,"data":{"id":"c-1"}}`, clock.Now().UnixMilli()))
+	for i, deliveryID := range []string{"lin-del-1", "lin-del-forged-2", "", "lin-del-forged-4"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/connectors/ingress/linear/"+linRoute, bytes.NewReader(linPayload))
+		req.Header = signLinear(linSecret, linPayload)
+		if deliveryID != "" {
+			req.Header.Set("Linear-Delivery", deliveryID)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("linear request %d: %v", i, err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusAccepted {
+			t.Fatalf("linear request %d status=%d, want 202 (body=%+v)", i, r.StatusCode, out)
+		}
+		wantDup := i > 0
+		if out["duplicate"] != wantDup {
+			t.Fatalf("linear request %d duplicate=%v, want %v", i, out["duplicate"], wantDup)
+		}
+	}
+	if stats := svc.QueueStats(hostID); stats.Count != 2 {
+		t.Fatalf("expected 2 queued envelopes (1 GH + 1 Linear), got %d", stats.Count)
+	}
+
+	// Malformed Linear webhookTimestamp fails closed with 401 at HTTP ingress.
+	badLinear := []byte(`{"type":"Comment","action":"create","webhookTimestamp":null}`)
+	badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/connectors/ingress/linear/"+linRoute, bytes.NewReader(badLinear))
+	badReq.Header = signLinear(linSecret, badLinear)
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for null Linear webhookTimestamp, got %d", badResp.StatusCode)
+	}
 }

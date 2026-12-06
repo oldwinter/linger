@@ -74,6 +74,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   actionWakeAnotherMe: "Wake Another Me",
   ruleAddButton: "Compile & Add Rule",
   ruleRemove: "Remove",
+  ruleRemoveConfirmTitle: "Delete sentinel rule?",
+  ruleRemoveConfirmDescription:
+    "This permanently deletes the rule “{name}”, including its natural-language condition and compiled local matchers. This action cannot be undone.",
+  ruleRemoveConfirmAction: "Delete rule",
   ruleToggleLabel: "Toggle rule {name}",
   ruleCooldownLabel: "Cooldown {minutes}m",
   ruleFrequencyBadge: "{count}x / {minutes}m",
@@ -92,7 +96,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   triggerPending: "Pending",
   triggerActionUnavailable:
     "Quick action is unavailable outside a connected workspace session.",
+  triggerAnotherMeUnavailable:
+    "Another Me room is unavailable in this workspace.",
   triggerActionFailed: "Could not complete the quick action.",
+  actionFailed: "Could not save this change. Try again.",
 
   // Screen Recall section
   recallTitle: "100% Local Screen Recall",
@@ -104,6 +111,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   recallPause30m: "Pause 30m",
   recallResume: "Resume",
   recallDeleteLastHour: "Delete Last Hour",
+  recallDeleteLastHourConfirmTitle: "Delete last hour of screen recall?",
+  recallDeleteLastHourConfirmDescription:
+    "This permanently removes all indexed visual memories and local raw frames captured in the last hour. This action cannot be undone.",
+  recallDeleteLastHourConfirmAction: "Delete last hour",
   recallDeletedFeedback:
     "Deleted {records} recall records and {files} local raw frames from the last hour.",
   recallRetentionLabel: "Raw-frame retention TTL",
@@ -138,13 +149,23 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   recallRawPurged: "Raw frame purged",
   recallRawRetained: "Local frame retained",
   recallDeleteItem: "Delete memory",
-  recallResultCount: "{count} moments",
+  recallDeleteItemConfirmTitle: "Delete this visual memory?",
+  recallDeleteItemConfirmDescription:
+    "This permanently removes the visual memory for {target} along with any retained local raw frame. This action cannot be undone.",
+  recallDeleteItemConfirmAction: "Delete memory",
+  recallResultCount: {
+    one: "{count} moment",
+    other: "{count} moments",
+  },
 
   // Privacy exclusions
   privacyHeading: "Privacy Exclusions",
   privacySubtitle:
     "Excluded apps and sensitive windows are skipped before a single pixel is captured.",
   privacyBuiltinLabel: "Always Protected (Built-In)",
+  builtinPasswordManagers: "Password Managers & Keychains",
+  builtinPrivateBrowsing: "Private & Incognito Browser Windows",
+  builtinBankingAndAuth: "Banking, Payment & Authentication Prompts",
   privacyBlockedAppsLabel: "Blocked Apps",
   privacyBlockedAppsPlaceholder: "Add app name (e.g. Signal)",
   privacyBlockedPatternsLabel: "Blocked Window Title Patterns",

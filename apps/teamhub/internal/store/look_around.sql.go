@@ -22,6 +22,12 @@ WHERE registration.actor_id = $1::text
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = $3::text
   AND caller.kind = 'human'
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR registration.user_artifact_owner_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+  )
 `
 
 type AuthorizeAgentLookAroundReadParams struct {
@@ -394,7 +400,6 @@ SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, prior
 FROM agent_suggestions
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
-  AND ($3::text = '' OR status = $3::text)
 ORDER BY
     CASE status
         WHEN 'open' THEN 0
@@ -410,21 +415,84 @@ ORDER BY
     END,
     created_at DESC,
     id DESC
-LIMIT $4::integer
+LIMIT $3::integer
 `
 
 type ListAgentSuggestionsParams struct {
 	TenantID     string `json:"tenant_id"`
 	AgentActorID string `json:"agent_actor_id"`
-	StatusFilter string `json:"status_filter"`
 	MaxRows      int32  `json:"max_rows"`
 }
 
 func (q *Queries) ListAgentSuggestions(ctx context.Context, arg ListAgentSuggestionsParams) ([]AgentSuggestion, error) {
-	rows, err := q.db.Query(ctx, listAgentSuggestions,
+	rows, err := q.db.Query(ctx, listAgentSuggestions, arg.TenantID, arg.AgentActorID, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentSuggestion{}
+	for rows.Next() {
+		var i AgentSuggestion
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.AgentActorID,
+			&i.Title,
+			&i.Summary,
+			&i.Rationale,
+			&i.Category,
+			&i.Priority,
+			&i.DedupeKey,
+			&i.SourceUrl,
+			&i.Status,
+			&i.SnoozedUntil,
+			&i.PromotedWorkItemID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentSuggestionsByStatus = `-- name: ListAgentSuggestionsByStatus :many
+SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+       created_at, updated_at
+FROM agent_suggestions
+WHERE tenant_id = $1::text
+  AND agent_actor_id = $2::text
+  AND status = $3::text
+ORDER BY
+    CASE priority
+        WHEN 'urgent' THEN 0
+        WHEN 'high' THEN 1
+        WHEN 'medium' THEN 2
+        ELSE 3
+    END,
+    created_at DESC,
+    id DESC
+LIMIT $4::integer
+`
+
+type ListAgentSuggestionsByStatusParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+	Status       string `json:"status"`
+	MaxRows      int32  `json:"max_rows"`
+}
+
+// Uses idx_agent_suggestions_agent_status directly under generic cached plans.
+func (q *Queries) ListAgentSuggestionsByStatus(ctx context.Context, arg ListAgentSuggestionsByStatusParams) ([]AgentSuggestion, error) {
+	rows, err := q.db.Query(ctx, listAgentSuggestionsByStatus,
 		arg.TenantID,
 		arg.AgentActorID,
-		arg.StatusFilter,
+		arg.Status,
 		arg.MaxRows,
 	)
 	if err != nil {
@@ -454,6 +522,43 @@ func (q *Queries) ListAgentSuggestions(ctx context.Context, arg ListAgentSuggest
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDismissedAgentSuggestionDedupeKeys = `-- name: ListDismissedAgentSuggestionDedupeKeys :many
+SELECT dedupe_key
+FROM agent_suggestions
+WHERE tenant_id = $1::text
+  AND agent_actor_id = $2::text
+  AND status = 'dismissed'
+ORDER BY created_at DESC, id DESC
+LIMIT $3::integer
+`
+
+type ListDismissedAgentSuggestionDedupeKeysParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+	MaxRows      int32  `json:"max_rows"`
+}
+
+// Lightweight index-backed lookup for Look Around sweep prompt deduplication.
+func (q *Queries) ListDismissedAgentSuggestionDedupeKeys(ctx context.Context, arg ListDismissedAgentSuggestionDedupeKeysParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDismissedAgentSuggestionDedupeKeys, arg.TenantID, arg.AgentActorID, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var dedupe_key string
+		if err := rows.Scan(&dedupe_key); err != nil {
+			return nil, err
+		}
+		items = append(items, dedupe_key)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -655,6 +760,45 @@ func (q *Queries) MarkAgentSuggestionSnoozed(ctx context.Context, arg MarkAgentS
 	return i, err
 }
 
+const reclaimExpiredRunningAgentLookAroundConfigs = `-- name: ReclaimExpiredRunningAgentLookAroundConfigs :execrows
+UPDATE agent_look_around_configs
+SET last_status = 'idle',
+    updated_at = clock_timestamp()
+WHERE last_status = 'running'
+  AND (
+      last_run_at IS NULL
+      OR last_run_at + make_interval(secs => max_duration_sec + $1::integer) <= $2::timestamptz
+  )
+`
+
+type ReclaimExpiredRunningAgentLookAroundConfigsParams struct {
+	GraceSeconds int32              `json:"grace_seconds"`
+	Now          pgtype.Timestamptz `json:"now"`
+}
+
+func (q *Queries) ReclaimExpiredRunningAgentLookAroundConfigs(ctx context.Context, arg ReclaimExpiredRunningAgentLookAroundConfigsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimExpiredRunningAgentLookAroundConfigs, arg.GraceSeconds, arg.Now)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recoverInterruptedAgentLookAroundRuns = `-- name: RecoverInterruptedAgentLookAroundRuns :execrows
+UPDATE agent_look_around_configs
+SET last_status = 'idle',
+    updated_at = clock_timestamp()
+WHERE last_status = 'running'
+`
+
+func (q *Queries) RecoverInterruptedAgentLookAroundRuns(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, recoverInterruptedAgentLookAroundRuns)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const refreshAgentSuggestion = `-- name: RefreshAgentSuggestion :one
 UPDATE agent_suggestions
 SET title = $1::text,
@@ -712,6 +856,28 @@ func (q *Queries) RefreshAgentSuggestion(ctx context.Context, arg RefreshAgentSu
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const resumeInterruptedLookAroundJobs = `-- name: ResumeInterruptedLookAroundJobs :execrows
+UPDATE river_job
+SET state = 'available',
+    attempt = GREATEST(attempt - 1, 0)::smallint
+WHERE queue = $1::text
+  AND kind = $2::text
+  AND state = 'running'
+`
+
+type ResumeInterruptedLookAroundJobsParams struct {
+	Queue string `json:"queue"`
+	Kind  string `json:"kind"`
+}
+
+func (q *Queries) ResumeInterruptedLookAroundJobs(ctx context.Context, arg ResumeInterruptedLookAroundJobsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resumeInterruptedLookAroundJobs, arg.Queue, arg.Kind)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertAgentLookAroundConfig = `-- name: UpsertAgentLookAroundConfig :one

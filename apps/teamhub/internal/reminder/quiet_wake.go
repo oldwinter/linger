@@ -183,6 +183,9 @@ func (deliverArgs) InsertOpts() river.InsertOpts {
 
 // AddWorker registers delivery after Window of quiet.
 func AddWorker(workers *river.Workers, pool *pgxpool.Pool, logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	river.AddWorker(workers, &worker{pool: pool, logger: logger, now: time.Now})
 }
 
@@ -194,7 +197,11 @@ type worker struct {
 }
 
 func (w *worker) Work(ctx context.Context, job *river.Job[deliverArgs]) error {
-	wait, err := Deliver(ctx, w.pool, job.Args.WakeID, w.now(), Window)
+	nowFn := w.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	wait, err := Deliver(ctx, w.pool, job.Args.WakeID, nowFn(), Window)
 	if err != nil {
 		return err
 	}
@@ -271,6 +278,10 @@ func isWakeDue(item store.ProactivePendingWake, now time.Time) bool {
 }
 
 func deliverWait(pending []store.ProactivePendingWake, now time.Time, quietWait time.Duration) time.Duration {
+	quietWait = max(0, quietWait)
+	if len(pending) == 0 {
+		return 0
+	}
 	var earliestDeferred time.Time
 	for _, item := range pending {
 		if isWakeDue(item, now) {

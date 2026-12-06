@@ -13,23 +13,23 @@ import (
 )
 
 const (
-	piDefaultModel     = "pi-default"
-	piBaseTools        = "read,bash,edit,write,grep,find,ls"
-	piWindowsBaseTools = "read,powershell,edit,write,grep,find,ls"
-	piChildPipeDrain   = time.Second
+	piDefaultModel               = "pi-default"
+	piBaseTools                  = "read,bash,edit,write,grep,find,ls"
+	piWindowsPowerShellBaseTools = "read,powershell,edit,write,grep,find,ls"
+	piWindowsBaseTools           = "read,bash,powershell,edit,write,grep,find,ls"
+	piChildPipeDrain             = time.Second
 )
 
 // piAuthCheckTimeout bounds the pre-flight `pi auth check`. A var so tests can
 // shorten it without waiting the production budget.
 var piAuthCheckTimeout = 15 * time.Second
 
-func piUsesPowerShell(goos string) bool {
-	return goos == "windows"
-}
-
-func piBaseToolsFor(goos string) string {
-	if piUsesPowerShell(goos) {
-		return piWindowsBaseTools
+func piBaseToolsFor(goos string, hasWindowsGitBash bool) string {
+	if goos == "windows" {
+		if hasWindowsGitBash {
+			return piWindowsBaseTools
+		}
+		return piWindowsPowerShellBaseTools
 	}
 	return piBaseTools
 }
@@ -225,6 +225,9 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 		return nil, false, err
 	}
 	turn := newPiTurn(runCtx, cancel, proc, true, plan.fence, p.profile.Logger)
+	turn.operationID = p.profile.TaskID
+	turn.strataPinActive = proc.strataPinActive
+	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
 	turn.contextWindow = liveWindow
 	if turn.contextWindow <= 0 {
 		turn.contextWindow = plan.spec.ContextWindow
@@ -308,6 +311,9 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	}
 	if p.profile.ManagedMCPExtension != "" {
 		piExtensionNodePath(env, p.profile.ManagedMCPExtension)
+		if p.goos() == "windows" && strings.TrimSpace(p.profile.WindowsGitBashPath) != "" {
+			env[piGitBashPathEnvKey] = strings.TrimSpace(p.profile.WindowsGitBashPath)
+		}
 	}
 	if p.guardsShellText(spec) {
 		env[piShellTextHookEnvKey] = spec.ShellTextHook
@@ -318,7 +324,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 		}
 	}
 	procCtx, procCancel := context.WithCancel(context.Background())
-	cmd := ownedCommand(procCtx, profileInvocation(plan.program, nil, env), args...)
+	cmd := ownedCommand(procCtx, profileInvocation(plan.program, nil, env).WithSandbox(p.profile.SandboxPolicy, p.profile.SandboxApplyOptions, p.profile.OnSandboxCleanup), args...)
 	cmd.Dir = spec.Dir
 	cmd.WaitDelay = piChildPipeDrain
 	proc, err := piLaunch(p.profile, cmd)
@@ -333,6 +339,9 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	proc.agentDir = agentDir
 	proc.compactionSettings = piLoadCompactionSettings(agentDir)
 	proc.modelsDigest, _ = piFileFingerprint(filepath.Join(agentDir, "models.json"))
+	proc.providerEndpoints = piLoadProviderEndpoints(agentDir)
+	proc.strataPinActive = strings.TrimSpace(env[piStrataPinEnvKey]) != ""
+
 	proc.shape, proc.lock, proc.mcp, proc.front, proc.releaseTemp = plan.shape, lock, mcp, front, releaseTemp
 	proc.canSyncMCP = plan.canSyncMCP
 	proc.setModel(plan.spec.Model)
@@ -350,6 +359,9 @@ func (p *piRuntime) spawn(ctx context.Context, plan piLaunchPlan, lock *os.File)
 	spec := plan.spec
 	runCtx, cancel := budgetContext(ctx, spec.Budget)
 	turn := newPiTurn(runCtx, cancel, proc, false, plan.fence, p.profile.Logger)
+	turn.operationID = p.profile.TaskID
+	turn.strataPinActive = proc.strataPinActive
+	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
 	turn.contextWindow = spec.ContextWindow
 	turn.requestedThinking = plan.thinking
 	turn.readiness = plan.spec.Readiness
@@ -395,7 +407,7 @@ func (p *piRuntime) args(plan piLaunchPlan, instructions string, wired bool) []s
 	// guard, permission review, and the Windows PowerShell UTF-8 override. Its
 	// tool_call hook asks the Daemon over RPC for each bash, powershell, and
 	// MCP call, which the Daemon allows when permission review is off.
-	tools := piBaseToolsFor(p.goos())
+	tools := piBaseToolsFor(p.goos(), strings.TrimSpace(p.profile.WindowsGitBashPath) != "")
 	if p.profile.ManagedMCPExtension != "" {
 		args = append(args, "--extension", p.profile.ManagedMCPExtension)
 	}

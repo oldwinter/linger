@@ -45,7 +45,8 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 		return fmt.Errorf("encode Pi strata_pin payload: %w", err)
 	}
 	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, map[string]string{
-		piStrataPinEnvKey: string(pinJSON),
+		piStrataPinEnvKey:  string(pinJSON),
+		piOMLXWarmupEnvKey: "",
 	}, pin.PrefillOnly)
 }
 
@@ -56,9 +57,13 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 func WarmupPiOMLXPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...PiOMLXWarmupOptions) error {
 	extraEnv := map[string]string{
 		piOMLXWarmupEnvKey: "1",
+		piStrataPinEnvKey:  "",
 	}
 	if len(opts) > 0 && opts[0].ContextWindow > 0 && opts[0].ContextWindow <= piMinimalSkillsMaxContextWindow {
 		extraEnv[piDeferExternalMCPEnvKey] = "1"
+	}
+	if strings.TrimSpace(profile.LocalEngine) == "" {
+		profile.LocalEngine = "omlx"
 	}
 	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, extraEnv, true)
 }
@@ -104,10 +109,18 @@ func warmupPiPrefixCore(
 		env[key] = value
 	}
 	for key, value := range extraEnv {
+		if value == "" {
+			delete(env, key)
+			continue
+		}
 		env[key] = value
 	}
 	piExtensionNodePath(env, profile.ManagedMCPExtension)
-	tools := piBaseToolsFor(runtime.GOOS)
+	hasWindowsGitBash := runtime.GOOS == "windows" && strings.TrimSpace(profile.WindowsGitBashPath) != ""
+	if hasWindowsGitBash {
+		env[piGitBashPathEnvKey] = strings.TrimSpace(profile.WindowsGitBashPath)
+	}
+	tools := piBaseToolsFor(runtime.GOOS, hasWindowsGitBash)
 	if mcp.wired() {
 		env[piMCPConfigEnvKey] = mcp.configPath
 		tools += ",tool_search,mcp__*"
@@ -124,7 +137,10 @@ func warmupPiPrefixCore(
 	if err != nil {
 		return err
 	}
+	strataPinActive := strings.TrimSpace(env[piStrataPinEnvKey]) != ""
 	proc.sessionDir, proc.cancel = dir, stop
+	proc.strataPinActive = strataPinActive
+	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
 	proc.res.bind(dir, profile)
 	proc.run()
 	defer func() {
@@ -145,7 +161,10 @@ func warmupPiPrefixCore(
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	turn := newPiTurn(runCtx, cancel, proc, false, releaseFence{}, profile.Logger)
+	turn.operationID = profile.TaskID
 	turn.oneShot = true
+	turn.strataPinActive = strataPinActive
+	turn.localEngine = normalizePiLocalEngine(profile.LocalEngine)
 	// Prefill-only warm-up stops generation right after prefilling the static
 	// prefix, so backends may legitimately emit stopReason="length".
 	turn.prefillOnly = prefillOnly

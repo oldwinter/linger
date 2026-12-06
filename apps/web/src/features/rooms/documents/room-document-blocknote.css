@@ -685,6 +685,7 @@
 
 .room-document-comment-composer .message-composer-send:disabled {
   background: var(--app-subtle);
+  color: var(--app-action-foreground);
 }
 
 .room-document-comment-composer .message-composer-send svg,

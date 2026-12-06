@@ -1,4 +1,7 @@
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
+import { type Translate, translate } from "@/i18n/language";
+
+import { meetingsMessages as m } from "./meetings.messages";
 
 /**
  * The transcript Version is Markdown with one blank-line-separated paragraph
@@ -109,13 +112,14 @@ export function meetingSpeakers(markdown: string): string[] {
 export function meetingSpeakerPart(
   markdown: string,
   speaker: string,
+  t: Translate = translate,
 ): SpeakerPartLine[] {
   const lines: SpeakerPartLine[] = [];
   let previousEnd: number | undefined;
   for (const turn of spokenTurns(markdown)) {
     if (turn.speaker !== speaker) continue;
     if (previousEnd !== undefined && turn.start !== undefined) {
-      const passed = passedWords(turn.start - previousEnd);
+      const passed = passedWords(turn.start - previousEnd, t);
       if (passed) lines.push({ kind: "passed", text: passed });
     }
     lines.push({ kind: "said", text: turn.text });
@@ -168,14 +172,14 @@ function turnText(block: string): string | null {
   return turn.speaker ? `${turn.speaker}: ${turn.text}` : turn.text;
 }
 
-function passedWords(gapSeconds: number): string | undefined {
+function passedWords(gapSeconds: number, t: Translate): string | undefined {
   if (!Number.isFinite(gapSeconds) || gapSeconds < PASS_SECONDS) return;
   const minutes = Math.round(gapSeconds / 60);
   if (minutes < 120) {
-    return minutes === 1 ? "1 minute passed" : `${minutes} minutes passed`;
+    return t(m.minutesPassed, { count: minutes });
   }
   const hours = Math.round(minutes / 60);
-  return hours === 1 ? "1 hour passed" : `${hours} hours passed`;
+  return t(m.hoursPassed, { count: hours });
 }
 
 function clockSeconds(clock: string): number | undefined {

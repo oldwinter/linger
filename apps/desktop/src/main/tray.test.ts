@@ -11,6 +11,7 @@ const state = await vi.hoisted(async () => {
     readonly setToolTip = vi.fn((value: string) => {
       toolTips.push(value);
     });
+    readonly setTitle = vi.fn();
     readonly setImage = vi.fn();
     readonly setContextMenu = vi.fn();
     readonly destroy = vi.fn();
@@ -66,18 +67,37 @@ vi.mock("./tray-icon.js", () => ({
   renderComputerUseBadgeIcon: () => Buffer.alloc(16),
 }));
 
+import type { MenuItemConstructorOptions } from "electron";
+
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { LanguageModule } from "./language.js";
+import type { LinuxTrayHostStatus } from "./linux-tray-probe.js";
 import { EventBus } from "./modules.js";
-import { stubModule, testHost } from "./test-support.js";
+import type { StatusTone } from "./status.js";
+import { silentLog, stubModule, testHost } from "./test-support.js";
 import { TrayModule } from "./tray.js";
+import { ACTION_CENTER_NAVIGATE_PATH } from "./tray-menu.js";
 
-const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
-  const status = { label: "Online · Idle", tone: "online" as const };
+const startTooltipTray = async (
+  systemLanguages: string[] = ["en-US"],
+  options?: {
+    enrolled?: boolean;
+    navigate?: ReturnType<typeof vi.fn>;
+    showApp?: ReturnType<typeof vi.fn>;
+  },
+) => {
+  const status: { label: string; tone: StatusTone; running: number } = {
+    label: "Online · Idle",
+    tone: "online",
+    running: 0,
+  };
   const bus = new EventBus();
   const language = new LanguageModule({
     systemLanguages: () => systemLanguages,
   });
+  const navigate = options?.navigate ?? vi.fn();
+  const showApp = options?.showApp ?? vi.fn();
+  const showWindow = vi.fn();
   const tray = new TrayModule({ quit: () => {} });
   const host = testHost(
     [
@@ -91,9 +111,13 @@ const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
       } as never,
       { ...stubModule("Status"), current: () => ({ ...status }) } as never,
       { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
-      stubModule("WindowManager"),
+      {
+        ...stubModule("WindowManager"),
+        show: showWindow,
+        navigate,
+      } as never,
       stubModule("Enrollment"),
-      { ...stubModule("SetupWindow"), showApp: () => {} } as never,
+      { ...stubModule("SetupWindow"), showApp } as never,
       stubModule("QuickNote"),
       { ...stubModule("MobileCompanion"), show: () => {} } as never,
       {
@@ -103,7 +127,7 @@ const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
       { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
       tray,
     ],
-    {},
+    options?.enrolled ? { computerId: "cmp_1" } : {},
     bus,
   );
   await host.start();
@@ -111,13 +135,16 @@ const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
     bus,
     host,
     language,
+    navigate,
+    showApp,
+    showWindow,
     status,
     tray,
     toolTip: () => state.toolTips.at(-1),
   };
 };
 
-function createTrayHost(probeLinuxTray?: () => Promise<boolean | undefined>) {
+function createTrayHost(probeLinuxTray?: () => Promise<LinuxTrayHostStatus>) {
   const tray = new TrayModule({
     quit: vi.fn(),
     ...(probeLinuxTray ? { probeLinuxTray } : {}),
@@ -131,7 +158,7 @@ function createTrayHost(probeLinuxTray?: () => Promise<boolean | undefined>) {
       } as never,
       {
         ...stubModule("Status"),
-        current: () => ({ tone: "ready", label: "Ready" }),
+        current: () => ({ tone: "online", label: "Ready", running: 0 }),
       } as never,
       {
         ...stubModule("PowerGuard"),
@@ -235,8 +262,9 @@ describe("TrayModule tooltip", () => {
     vi.useFakeTimers();
     try {
       const f = await startTooltipTray();
-      f.status.tone = "busy" as unknown as typeof f.status.tone;
+      f.status.tone = "busy";
       f.status.label = "Running 1 Task";
+      f.status.running = 1;
       f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
       expect(vi.getTimerCount()).toBe(1);
 
@@ -252,6 +280,90 @@ describe("TrayModule tooltip", () => {
       vi.useRealTimers();
       Object.defineProperty(process, "platform", platform);
     }
+  });
+
+  it("shows the running task count in the macOS menu bar title and clears it when idle", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    try {
+      const f = await startTooltipTray(["en-US"], { enrolled: true });
+      const mockTray = state.trays.at(-1)!;
+      expect(mockTray.setTitle).toHaveBeenCalledTimes(1);
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("");
+
+      f.status.tone = "busy";
+      f.status.label = "Running 2 Tasks";
+      f.status.running = 2;
+      f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("2", {
+        fontType: "monospacedDigit",
+      });
+
+      // Redundant refreshes with the same count avoid extra AppKit updates.
+      const callsAtTwo = mockTray.setTitle.mock.calls.length;
+      f.bus.emit("power.changed");
+      expect(mockTray.setTitle).toHaveBeenCalledTimes(callsAtTwo);
+
+      // Count change updates the menu bar digit immediately.
+      f.status.label = "Running 3 Tasks";
+      f.status.running = 3;
+      f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("3", {
+        fontType: "monospacedDigit",
+      });
+
+      // Returning to idle clears the title.
+      f.status.tone = "online";
+      f.status.label = "Online · Idle";
+      f.status.running = 0;
+      f.bus.emit("status.changed", { tone: "online", label: f.status.label });
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("");
+
+      await f.host.stop("quit");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("does not call setTitle on Windows or Linux", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      for (const target of ["win32", "linux"] as const) {
+        Object.defineProperty(process, "platform", { value: target });
+        const f = await startTooltipTray(["en-US"], { enrolled: true });
+        const mockTray = state.trays.at(-1)!;
+        f.status.tone = "busy";
+        f.status.label = "Running 2 Tasks";
+        f.status.running = 2;
+        f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+        expect(mockTray.setTitle).not.toHaveBeenCalled();
+        await f.host.stop("quit");
+      }
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("opens the app and navigates to Action Center from the tray menu", async () => {
+    const f = await startTooltipTray(["en-US"], { enrolled: true });
+    f.status.tone = "busy";
+    f.status.label = "Running 2 Tasks";
+    f.status.running = 2;
+    f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+
+    const mockTray = state.trays.at(-1)!;
+    const builtMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
+      template: MenuItemConstructorOptions[];
+    };
+    const runningItem = builtMenu.template.find(
+      (item) => item.label === "View Running Tasks (2)…",
+    );
+    expect(runningItem).toBeDefined();
+    runningItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(f.showApp).toHaveBeenCalledOnce();
+    expect(f.navigate).toHaveBeenCalledWith(ACTION_CENTER_NAVIGATE_PATH);
+
+    await f.host.stop("quit");
   });
 });
 
@@ -289,8 +401,9 @@ describe("TrayModule availability", () => {
 
   it("probes live on demand on Linux instead of caching startup state", async () => {
     Object.defineProperty(process, "platform", { value: "linux" });
-    let hostRegistered: boolean | undefined = false;
-    const probe = vi.fn(async () => hostRegistered);
+    let status: LinuxTrayHostStatus = "watcher_absent";
+    const probe = vi.fn(async () => status);
+    const warn = vi.spyOn(silentLog, "warn");
     const { host, tray } = createTrayHost(probe);
     await host.start();
     // Startup must not run a one-shot probe.
@@ -298,26 +411,38 @@ describe("TrayModule availability", () => {
 
     expect(await tray.checkAvailable()).toBe(false);
     expect(probe).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith("tray.linux_host_unavailable", {
+      reason: "watcher_absent",
+    });
 
     // Panel / AppIndicator extension registers later -> live probe reflects it.
-    hostRegistered = true;
+    status = "registered";
     expect(await tray.checkAvailable()).toBe(true);
     expect(probe).toHaveBeenCalledTimes(2);
 
     // Panel stops later -> live probe reflects it.
-    hostRegistered = false;
+    status = "host_not_registered";
     expect(await tray.checkAvailable()).toBe(false);
     expect(probe).toHaveBeenCalledTimes(3);
 
-    // Indeterminate probe stays conservative (keeps tray available).
-    hostRegistered = undefined;
-    expect(await tray.checkAvailable()).toBe(true);
+    status = "session_bus_address_missing";
+    expect(await tray.checkAvailable()).toBe(false);
+    expect(warn).toHaveBeenCalledWith("tray.linux_host_unavailable", {
+      reason: status,
+    });
+
+    probe.mockRejectedValueOnce(new Error("Probe failed"));
+    expect(await tray.checkAvailable()).toBe(false);
+    expect(warn).toHaveBeenCalledWith("tray.linux_host_unavailable", {
+      reason: "probe_failed",
+    });
+    warn.mockRestore();
     await host.stop("quit");
   });
 
   it("probes live even if called before Tray.start() finishes", async () => {
     Object.defineProperty(process, "platform", { value: "linux" });
-    const probe = vi.fn(async () => true);
+    const probe = vi.fn(async () => "registered" as const);
     const { tray } = createTrayHost(probe);
     expect(await tray.checkAvailable()).toBe(true);
     expect(probe).toHaveBeenCalledOnce();
@@ -326,12 +451,205 @@ describe("TrayModule availability", () => {
   it("does not run the Linux D-Bus probe on macOS or Windows", async () => {
     for (const platform of ["darwin", "win32"] as const) {
       Object.defineProperty(process, "platform", { value: platform });
-      const probe = vi.fn(async () => false);
+      const probe = vi.fn(async () => "watcher_absent" as const);
       const { host, tray } = createTrayHost(probe);
       await host.start();
       expect(await tray.checkAvailable()).toBe(true);
       expect(probe).not.toHaveBeenCalled();
       await host.stop("quit");
     }
+  });
+
+  it("toggles and resets the Dynamic Island HUD from the tray menu and refreshes on hud-island.changed", async () => {
+    let hudEnabled = false;
+    let hudCustomPos = false;
+    const bus = new EventBus();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const toggle = vi.fn(() => {
+      hudEnabled = !hudEnabled;
+      bus.emit("hud-island.changed");
+    });
+    const resetPosition = vi.fn(() => {
+      hudCustomPos = false;
+      bus.emit("hud-island.changed");
+    });
+    const tray = new TrayModule({ quit: () => {} });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+          stopComputerUseApp: () => {},
+          stopAllComputerUse: () => {},
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        {
+          ...stubModule("HudIsland"),
+          isEnabled: () => hudEnabled,
+          hasCustomPosition: () => hudCustomPos,
+          toggle,
+          resetPosition,
+        } as never,
+        tray,
+      ],
+      { computerId: "computer-1" },
+      bus,
+    );
+
+    await host.start();
+    const lastTemplate = () => {
+      const mockTray = state.trays[state.trays.length - 1]!;
+      const calls = mockTray.setContextMenu.mock.calls;
+      return (
+        calls[calls.length - 1]![0] as {
+          template: MenuItemConstructorOptions[];
+        }
+      ).template;
+    };
+
+    const toggleItem = lastTemplate().find(
+      (item) => item.label === "Dynamic Island HUD",
+    );
+    expect(toggleItem?.checked).toBe(false);
+    expect(
+      lastTemplate().some((item) => item.label === "Reset HUD to Top Center"),
+    ).toBe(false);
+
+    toggleItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(toggle).toHaveBeenCalledOnce();
+    expect(
+      lastTemplate().find((item) => item.label === "Dynamic Island HUD")
+        ?.checked,
+    ).toBe(true);
+
+    hudCustomPos = true;
+    bus.emit("hud-island.changed");
+    const resetItem = lastTemplate().find(
+      (item) => item.label === "Reset HUD to Top Center",
+    );
+    expect(resetItem).toBeDefined();
+    resetItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(resetPosition).toHaveBeenCalledOnce();
+
+    await host.stop("quit");
+  });
+
+  it("rebuilds the tray context menu only once across 500 downloading bundle progress updates", async () => {
+    const bus = new EventBus();
+    const tray = new TrayModule({ quit: vi.fn() });
+    let bundleState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "downloading";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+          readonly bytesDownloaded: number;
+          readonly bytesTotal: number;
+        }
+      | {
+          readonly kind: "staged";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+        } = { kind: "idle" };
+    let orchestratorState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "ready";
+          readonly version: string;
+          readonly diff: {
+            readonly scope: "web" | "backend";
+            readonly action: "reload-web" | "restart-services";
+          };
+        } = { kind: "idle" };
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        {
+          ...stubModule("BundleUpdater"),
+          state: () => bundleState,
+          lastCheckSucceeded: () => true,
+        } as never,
+        {
+          ...stubModule("ReleaseOrchestrator"),
+          state: () => orchestratorState,
+        } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "computer-1" },
+      bus,
+    );
+
+    await host.start();
+    const mockTray = state.trays.at(-1)!;
+    // Clear initial startup refresh counts.
+    mockTray.setContextMenu.mockClear();
+    mockTray.setImage.mockClear();
+    mockTray.setToolTip.mockClear();
+
+    const totalBytes = 500 * 32_768;
+    for (let i = 0; i < 500; i += 1) {
+      bundleState = {
+        kind: "downloading",
+        version: "0.2.40",
+        changedModules: ["web"],
+        bytesDownloaded: (i + 1) * 32_768,
+        bytesTotal: totalBytes,
+      };
+      bus.emit("bundle.update_changed", "downloading");
+    }
+
+    // Native menu, icon, and tooltip must only refresh once on entering downloading.
+    expect(mockTray.setContextMenu).toHaveBeenCalledTimes(1);
+    expect(mockTray.setImage).toHaveBeenCalledTimes(1);
+    expect(mockTray.setToolTip).toHaveBeenCalledTimes(1);
+
+    // Transitioning out of downloading (e.g. staged -> ready) refreshes the menu again.
+    bundleState = {
+      kind: "staged",
+      version: "0.2.40",
+      changedModules: ["web"],
+    };
+    orchestratorState = {
+      kind: "ready",
+      version: "0.2.40",
+      diff: { scope: "web", action: "reload-web" },
+    };
+    bus.emit("bundle.update_changed", "staged");
+    expect(mockTray.setContextMenu).toHaveBeenCalledTimes(2);
+
+    await host.stop("quit");
   });
 });

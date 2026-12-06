@@ -1,12 +1,10 @@
-import { BlockNoteEditor } from "@blocknote/core";
-import type {
-  Block,
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema,
-} from "@blocknote/core";
 import { yDocToBlocks } from "@blocknote/core/yjs";
 import * as Y from "yjs";
+
+import {
+  getSharedBlockNoteEditor,
+  type DefaultBlock,
+} from "./blocknote-runtime.js";
 
 import {
   ROOM_DOCUMENT_COMMENT_MARK_PATTERN,
@@ -27,12 +25,6 @@ const mediaBlockTypes = ROOM_DOCUMENT_MEDIA_BLOCK_TYPES;
 const textEncoder = new TextEncoder();
 export const ROOM_DOCUMENT_ASSET_REFERENCE_PREFIX = "document-asset:";
 
-type DefaultBlock = Block<
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema
->;
-
 export interface RoomDocumentStateInspection {
   completeReferences: {
     documentAssetIds: string[];
@@ -48,13 +40,17 @@ export function inspectRoomDocumentState(
     throw invalidState("Room Document state exceeds 32 MiB");
   }
   const document = new Y.Doc({ gc: true });
-  document.getXmlFragment(blockNoteFragmentKey);
   try {
-    Y.applyUpdate(document, stateBytes);
-  } catch {
-    throw invalidState("Room Document state is not a valid Yjs update");
+    document.getXmlFragment(blockNoteFragmentKey);
+    try {
+      Y.applyUpdate(document, stateBytes);
+    } catch {
+      throw invalidState("Room Document state is not a valid Yjs update");
+    }
+    return inspectRoomDocument(document);
+  } finally {
+    document.destroy();
   }
-  return inspectRoomDocument(document);
 }
 
 /**
@@ -84,14 +80,15 @@ export function inspectRoomDocument(
     throw invalidState("Room Document references exceed their limit");
   }
   const stateVectorBeforeSchemaRead = Y.encodeStateVector(document);
-  const editor = BlockNoteEditor.create();
   let blocks: DefaultBlock[];
   try {
-    blocks = yDocToBlocks(editor, document, blockNoteFragmentKey);
+    blocks = yDocToBlocks(
+      getSharedBlockNoteEditor(),
+      document,
+      blockNoteFragmentKey,
+    );
   } catch {
     throw invalidState("Room Document BlockNote schema is invalid");
-  } finally {
-    editor.unmount();
   }
   if (
     !bytesEqual(stateVectorBeforeSchemaRead, Y.encodeStateVector(document)) ||

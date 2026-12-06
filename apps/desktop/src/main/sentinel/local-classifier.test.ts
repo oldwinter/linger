@@ -260,4 +260,109 @@ describe("local-classifier", () => {
     expect(spy).toHaveBeenCalledTimes(1);
     expect(outcome.kind).toBe("ignored_by_model");
   });
+
+  it("prevents model privilege escalation from quick_note_prompt to wake_another_me and fails closed on oversized responses", async () => {
+    const escalatingSpy = vi.fn().mockResolvedValue({
+      decision: "wake_another_me",
+      confidence: 0.99,
+      suggestedAction: "Run arbitrary agent prompt",
+      reason: "Injected instruction",
+    });
+    const classifier = new AmbientClassifier({
+      modelClassifier: escalatingSpy,
+    });
+    const quickNoteRule = compileRule(
+      {
+        id: "rule-quick-note-only",
+        name: "Invoices",
+        naturalCondition: "Downloaded invoice .pdf",
+        preferredAction: "quick_note_prompt",
+        enabled: true,
+        sources: ["downloads"],
+      },
+      60_000,
+    );
+
+    const outcome = await classifier.evaluate(
+      makeInvoiceDownload(Date.now()),
+      [quickNoteRule],
+      {
+        ...DEFAULT_SENTINEL_CONFIG,
+        enabled: true,
+        confidenceThreshold: 0.7,
+      },
+    );
+    expect(outcome.kind).toBe("triggered");
+    if (outcome.kind === "triggered") {
+      expect(outcome.trigger.decision).toBe("quick_note_prompt");
+    }
+
+    // Oversized model response (> 256 KiB) is rejected at the loopback client
+    // and fails closed to "ignored_by_model" in AmbientClassifier.
+    const hugeEndpoint = await startLoopbackClassifierServer(
+      "x".repeat(300 * 1024),
+    );
+    const loopbackClassifier = createLoopbackModelClassifier();
+    const invoiceEvent = makeInvoiceDownload(Date.now());
+    await expect(
+      loopbackClassifier({
+        systemPrompt: "classify",
+        userPrompt: "invoice",
+        endpointUrl: hugeEndpoint,
+        modelId: "test-model",
+        timeoutMs: 5_000,
+        event: invoiceEvent,
+        match: {
+          rule: quickNoteRule,
+          matchedSignals: ["extension:.pdf"],
+          recentOccurrences: 1,
+        },
+      }),
+    ).rejects.toThrow(/exceeds/i);
+
+    const boundedAmbient = new AmbientClassifier({
+      modelClassifier: loopbackClassifier,
+    });
+    const oversizedOutcome = await boundedAmbient.evaluate(
+      invoiceEvent,
+      [quickNoteRule],
+      {
+        ...DEFAULT_SENTINEL_CONFIG,
+        enabled: true,
+        localModelUrl: hugeEndpoint,
+        confidenceThreshold: 0.7,
+      },
+    );
+    expect(oversizedOutcome.kind).toBe("ignored_by_model");
+
+    // Non-2xx classifier response cancels unread response body cleanly.
+    let canceled = false;
+    const cancelClient = createLoopbackModelClassifier({
+      fetchFn: async () =>
+        ({
+          ok: false,
+          status: 502,
+          body: {
+            cancel: async () => {
+              canceled = true;
+            },
+          },
+        }) as unknown as Response,
+    });
+    const res = await cancelClient({
+      systemPrompt: "classify",
+      userPrompt: "invoice",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      modelId: "test-model",
+      timeoutMs: 5_000,
+      event: invoiceEvent,
+      match: {
+        rule: quickNoteRule,
+        matchedSignals: ["extension:.pdf"],
+        recentOccurrences: 1,
+      },
+    });
+    expect(res.decision).toBe("ignore");
+    expect(canceled).toBe(true);
+  });
 });

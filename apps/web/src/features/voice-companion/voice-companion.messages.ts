@@ -1,18 +1,20 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const voiceCompanionStrings = defineMessages("voiceCompanion", {
-  pageTitle: "Offline Voice Companion",
+  pageTitle: "Bot FM & Briefing",
   pageSubtitle:
     "Clone your voice locally, listen to commute briefings, and get private real-time meeting hints.",
   localPrivacyBadge: "100% Local Audio — Zero Cloud Upload",
   localPrivacyDetail: "Loopback only ({host})",
   tabBriefing: "Commute Briefing",
+  tabBotFm: "Bot FM",
   tabVoiceStudio: "Voice Studio",
   tabMeetingCoach: "Meeting Coach",
   studioHeading: "Local Voice Cloning Studio",
   studioDescription:
     "Record or upload a clean 10-second WAV sample to personalize Another Me and your commute podcast hosts.",
   recordCardTitle: "New 10-Second Reference Clip",
+  idealDurationBadge: "{seconds}s ideal",
   recordSamplePrompt:
     'Read aloud naturally: "Good morning, here is what moved overnight and the three decisions to keep on my radar today."',
   profileNameLabel: "Voice profile name",
@@ -61,6 +63,18 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   briefingEmptyTitle: "No commute briefing generated yet",
   briefingEmptyBody:
     "Pick Solo Host or Duo Banter and generate today's offline audio briefing.",
+  defaultDateLabel: "Today",
+  autoplayBlockedNotice: "Audio paused by browser",
+  tapToEnableAudio: "Tap to enable companion audio",
+  contextSourcesHeading: "Ready for today's briefing",
+  contextAwayRecapCount: "{count} overnight threads",
+  contextCalendarCount: "{count} schedule items",
+  contextFollowUpsCount: "{count} follow-ups",
+  contextPocketNotesCount: "{count} Pocket Notes",
+  contextHighlightsCount: "{count} highlights",
+  scheduleMorningRoutine: "Schedule daily 07:30 morning briefing",
+  morningRoutineScheduled: "Daily 07:30 briefing scheduled",
+  schedulingMorningRoutine: "Scheduling…",
   playButton: "Play",
   pauseButton: "Pause",
   previousChapterButton: "Previous chapter",
@@ -75,7 +89,18 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
     "Ask a follow-up question or draft a quick reply...",
   interruptSendButton: "Send to Another Me",
   interruptSentNotice: 'Sent to Another Me: "{utterance}"',
-  resumeBriefingButton: "Resume briefing",
+  pushToTalkButton: "Hold or tap to speak",
+  pushToTalkStopSend: "Stop & send ({seconds}s)",
+  pushToTalkTranscribing: "Transcribing…",
+  pushToTalkMicDenied:
+    "Microphone permission was denied. Type your question below instead.",
+  pushToTalkMicUnsupported:
+    "Live microphone capture is unavailable here. Type your question below instead.",
+  pushToTalkEmptyTranscript:
+    "No speech was detected. Try speaking again or type your question below.",
+  bargeInReceiptLink: "Sent to Another Me · Open chat",
+  bargeInFallbackAck: "Noted. Handed off to Another Me.",
+  resumeBriefingButton: "Resume (-2s)",
   scriptHeading: "Synchronized Transcript",
   chapterCount: "{count} chapters",
   generatedByLocalLlm: "Local LLM script",

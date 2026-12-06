@@ -30,6 +30,13 @@ func TestRefusesFraming(t *testing.T) {
 		{"either source without the page's scheme", csp("frame-ancestors https:"), "", false},
 		{"wildcard host source", csp("frame-ancestors https://*"), "https", false},
 		{"wildcard host source of another scheme", csp("frame-ancestors https://*"), "http", true},
+		{"uppercase http pageScheme still enforced", csp("frame-ancestors https:"), "HTTP", true},
+		{"wildcard host with non-wildcard port refused", csp("frame-ancestors https://*:8443"), "https", true},
+		{"wildcard host with restricted path refused", csp("frame-ancestors https://*/admin/"), "https", true},
+		{"wildcard host with wildcard port allowed", csp("frame-ancestors https://*:*"), "https", false},
+		{"wildcard host with root path allowed", csp("frame-ancestors https://*/"), "https", false},
+		{"wildcard host with default https port allowed", csp("frame-ancestors https://*:443/"), "https", false},
+		{"wildcard host with mismatched scheme port refused", csp("frame-ancestors https://*:80"), "https", true},
 		{"every policy is enforced", csp("frame-ancestors *", "frame-ancestors 'self'"), "", true},
 		{"comma separated policies", csp("frame-ancestors *, frame-ancestors 'none'"), "", true},
 		{"policy without frame-ancestors keeps X-Frame-Options", http.Header{

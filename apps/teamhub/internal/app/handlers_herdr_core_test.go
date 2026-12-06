@@ -10,19 +10,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	api "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	agentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -573,4 +579,426 @@ func TestProxyWebSocketsEnforcesReadLimit(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("proxyWebSockets did not terminate after oversized client frame")
 	}
+}
+
+func TestAttachHerdrCoreTerminalStopStreamsClosesBothSidesAndExits(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstreamClosed := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != herdrCoreAttachWSPath {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+			close(upstreamClosed)
+		}()
+		for {
+			msgType, payload, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(msgType, payload); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	streamsDone, stopStreams := context.WithCancel(context.Background())
+	defer stopStreams()
+	now := time.Now().UTC()
+	p := testPrincipal("acct_hc", "tenant_hc", "actor_hc", "tok_hc_shutdown", time.Now().Add(time.Hour))
+	application := &App{
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		broker:      realtime.NewBroker(16),
+		streamsDone: streamsDone,
+		stopStreams: stopStreams,
+		cfg: config.ForTest(func(c *config.Config) {
+			c.NodeServicesURL = upstream.URL
+			c.NodeServicesInternalToken = "test-herdr-secret"
+		}),
+		localComputerGetter: func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+			return agentruntimestate.LocalComputer{
+				ComputerID:  "comp-1",
+				DisplayName: "Dev Mac",
+				Status:      "online",
+				LastSeenAt:  &now,
+				Owner:       agentruntimestate.LocalComputerOwner{TenantID: "tenant_hc", OwnerActorID: "actor_hc"},
+			}, nil
+		},
+		streamSessionChecker: func(context.Context, []byte) (store.GetActiveSessionRow, error) {
+			return p.Session, nil
+		},
+	}
+
+	handlerDone := make(chan struct{})
+	engine := gin.New()
+	engine.GET("/api/v1/computers/:computerId/herdr-core/attach", func(c *gin.Context) {
+		defer close(handlerDone)
+		c.Set(principalKey, p)
+		application.attachHerdrCoreTerminal(c)
+	})
+	teamhubServer := httptest.NewServer(engine)
+	defer teamhubServer.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(teamhubServer.URL, "http") + "/api/v1/computers/comp-1/herdr-core/attach?address=t1"
+	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial attach WS: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if err := client.WriteMessage(websocket.BinaryMessage, []byte("hello")); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	msgType, data, err := client.ReadMessage()
+	if err != nil || msgType != websocket.BinaryMessage || string(data) != "hello" {
+		t.Fatalf("echo failed: type=%d data=%q err=%v", msgType, data, err)
+	}
+
+	// StopStreams must tear down both client and upstream WebSocket connections
+	// and release the hijacked handler cleanly within 1s.
+	clientClosed := make(chan error, 1)
+	go func() {
+		_, _, readErr := client.ReadMessage()
+		clientClosed <- readErr
+	}()
+
+	application.StopStreams()
+
+	select {
+	case err := <-clientClosed:
+		if err == nil {
+			t.Fatal("expected client WS read to fail after StopStreams")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("client WS connection did not close within 1s after StopStreams")
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(time.Second):
+		t.Fatal("upstream WS connection did not close within 1s after StopStreams")
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		t.Fatal("attachHerdrCoreTerminal handler did not exit within 1s after StopStreams")
+	}
+
+	wgDone := make(chan struct{})
+	go func() {
+		application.activeStreamsWG.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(time.Second):
+		t.Fatal("activeStreamsWG did not drain after StopStreams")
+	}
+}
+
+func TestProxyWebSocketsKeepaliveTimesOutSilentPeer(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstreamClosed := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+			close(upstreamClosed)
+		}()
+		// Swallow Pings without sending Pong to simulate a blackholed peer.
+		conn.SetPingHandler(func(string) error { return nil })
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	proxyDone := make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(proxyDone)
+		upConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = upConn.Close() }()
+		clientConn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = clientConn.Close() }()
+		proxyWebSocketsWithOptions(r.Context(), clientConn, upConn, wsProxyOptions{
+			pingInterval: 30 * time.Millisecond,
+			readTimeout:  120 * time.Millisecond,
+			writeTimeout: 500 * time.Millisecond,
+		})
+	}))
+	defer proxy.Close()
+
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		_, _, readErr := client.ReadMessage()
+		clientDone <- readErr
+	}()
+
+	select {
+	case <-proxyDone:
+	case <-time.After(time.Second):
+		t.Fatal("proxyWebSocketsWithOptions did not time out silent upstream peer within 1s")
+	}
+	select {
+	case <-clientDone:
+	case <-time.After(time.Second):
+		t.Fatal("client side was not closed after silent upstream timeout")
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(time.Second):
+		t.Fatal("upstream side was not closed after silent upstream timeout")
+	}
+}
+
+func TestProxyWebSocketsKeepaliveKeepsIdleHealthyConnectionAlive(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			msgType, payload, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(msgType, payload); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = upConn.Close() }()
+		clientConn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = clientConn.Close() }()
+		proxyWebSocketsWithOptions(r.Context(), clientConn, upConn, wsProxyOptions{
+			pingInterval: 25 * time.Millisecond,
+			readTimeout:  100 * time.Millisecond,
+			writeTimeout: 500 * time.Millisecond,
+		})
+	}))
+	defer proxy.Close()
+
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Keep a reader active so gorilla/websocket processes Ping frames and replies Pong.
+	echoed := make(chan string, 1)
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			msgType, data, err := client.ReadMessage()
+			if err != nil {
+				readErrCh <- err
+				return
+			}
+			if msgType == websocket.BinaryMessage {
+				echoed <- string(data)
+			}
+		}
+	}()
+
+	// Remain idle for >2.5x readTimeout; Pings/Pongs must keep the tunnel alive.
+	time.Sleep(260 * time.Millisecond)
+
+	if err := client.WriteMessage(websocket.BinaryMessage, []byte("still-alive")); err != nil {
+		t.Fatalf("write after idle keepalive failed: %v", err)
+	}
+	select {
+	case got := <-echoed:
+		if got != "still-alive" {
+			t.Fatalf("echo=%q want still-alive", got)
+		}
+	case err := <-readErrCh:
+		t.Fatalf("healthy idle WS closed prematurely: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for post-idle echo")
+	}
+}
+
+func TestProxyWebSocketsSessionRenewalAndRevocation(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			msgType, payload, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(msgType, payload); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	t.Run("renewal extends expiry and explicit revocation closes immediately", func(t *testing.T) {
+		broker := realtime.NewBroker(8)
+		application := &App{broker: broker}
+		initialExpiry := time.Now().Add(80 * time.Millisecond)
+		p := testPrincipal("acct_ws", "tenant_ws", "actor_ws", "tok_ws_renew", initialExpiry)
+
+		var mu sync.Mutex
+		currentExpiry := time.Now().Add(time.Hour)
+		revoked := false
+		var checkCalls atomic.Int32
+
+		proxyDone := make(chan struct{})
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(proxyDone)
+			upConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = upConn.Close() }()
+			clientConn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = clientConn.Close() }()
+			watch := application.watchSessionRevocation(p.Token, p.Session.AccountID)
+			defer watch.Close()
+			proxyWebSocketsWithOptions(r.Context(), clientConn, upConn, wsProxyOptions{
+				pingInterval:         time.Hour,
+				readTimeout:          5 * time.Second,
+				sessionCheckInterval: time.Hour,
+				sessionExpiresAt:     initialExpiry,
+				sessionRevoked:       watch,
+				checkSession: func(context.Context) (time.Time, bool, error) {
+					checkCalls.Add(1)
+					mu.Lock()
+					defer mu.Unlock()
+					if revoked {
+						return time.Time{}, false, nil
+					}
+					return currentExpiry, true, nil
+				},
+			})
+		}))
+		defer proxy.Close()
+
+		client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = client.Close() }()
+
+		// Wait past initialExpiry; renewal should keep the WS open.
+		time.Sleep(150 * time.Millisecond)
+		if checkCalls.Load() < 1 {
+			t.Fatal("expected expiry timer to revalidate session")
+		}
+		if err := client.WriteMessage(websocket.BinaryMessage, []byte("renewed")); err != nil {
+			t.Fatalf("write after renewal failed: %v", err)
+		}
+		if _, data, err := client.ReadMessage(); err != nil || string(data) != "renewed" {
+			t.Fatalf("read after renewal data=%q err=%v", data, err)
+		}
+
+		// Revoke session and notify via broker; proxy must close immediately with 1008.
+		mu.Lock()
+		revoked = true
+		mu.Unlock()
+		application.notifySessionTokenRevoked(p.Token)
+
+		_, _, readErr := client.ReadMessage()
+		var closeErr *websocket.CloseError
+		if !errors.As(readErr, &closeErr) || closeErr.Code != websocket.ClosePolicyViolation {
+			t.Fatalf("readErr=%v want ClosePolicyViolation (1008)", readErr)
+		}
+		select {
+		case <-proxyDone:
+		case <-time.After(time.Second):
+			t.Fatal("proxy did not exit after revocation")
+		}
+	})
+
+	t.Run("periodic revalidation closes silently revoked session", func(t *testing.T) {
+		var revoked atomic.Bool
+		proxyDone := make(chan struct{})
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(proxyDone)
+			upConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = upConn.Close() }()
+			clientConn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = clientConn.Close() }()
+			proxyWebSocketsWithOptions(r.Context(), clientConn, upConn, wsProxyOptions{
+				pingInterval:         time.Hour,
+				readTimeout:          5 * time.Second,
+				sessionCheckInterval: 40 * time.Millisecond,
+				checkSession: func(context.Context) (time.Time, bool, error) {
+					if revoked.Load() {
+						return time.Time{}, false, nil
+					}
+					return time.Now().Add(time.Hour), true, nil
+				},
+			})
+		}))
+		defer proxy.Close()
+
+		client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = client.Close() }()
+
+		revoked.Store(true)
+		_, _, readErr := client.ReadMessage()
+		var closeErr *websocket.CloseError
+		if !errors.As(readErr, &closeErr) || closeErr.Code != websocket.ClosePolicyViolation {
+			t.Fatalf("readErr=%v want ClosePolicyViolation (1008)", readErr)
+		}
+		select {
+		case <-proxyDone:
+		case <-time.After(time.Second):
+			t.Fatal("proxy did not exit after periodic revocation check")
+		}
+	})
 }

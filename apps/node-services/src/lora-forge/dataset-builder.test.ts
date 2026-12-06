@@ -230,4 +230,123 @@ describe("buildPersonalDataset", () => {
       }),
     ).rejects.toThrow(/escapes allowed root/i);
   });
+
+  it("defeats zero-width secret obfuscation, scrubs tags/dates, rejects symlinks, and enforces size/record bounds", async () => {
+    const rootDir = await makeTempDir();
+    const outsideDir = await makeTempDir();
+
+    // Zero-width chars injected inside synthetic token and email must still be scrubbed.
+    const syntheticToken = `sk-proj-\u200B${"A".repeat(24)}`;
+    const obfuscated = `Token: ${syntheticToken}, mail: a\u200Blice@example.org, -----BEGIN RSA PRIVATE KEY-----\n${"M".repeat(48)}`;
+    const scrubbed = scrubSensitiveText(obfuscated);
+    expect(scrubbed.text).not.toContain("sk-proj-");
+    expect(scrubbed.text).not.toContain("alice@example.org");
+    expect(scrubbed.text).not.toContain("M".repeat(24));
+    expect(scrubbed.byCategory.api_key).toBe(1);
+    expect(scrubbed.byCategory.email).toBe(1);
+    expect(scrubbed.byCategory.private_key).toBe(1);
+
+    // Adversarial ReDoS probe must finish linearly.
+    const t0 = performance.now();
+    scrubSensitiveText(
+      `${"-----BEGIN PRIVATE KEY----- ".repeat(500)}${"a.".repeat(10_000)}@b`,
+    );
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    // Tags and pocket note dates must also be scrubbed before writing to disk.
+    const tagOutDir = path.join(rootDir, "scrub-tags");
+    const built = await buildPersonalDataset({
+      outputDir: tagOutDir,
+      allowedRootDir: rootDir,
+      format: "sft",
+      logger: silentLogger(),
+      sources: {
+        wikiExcerpts: [
+          {
+            id: "w-tag",
+            title: "Ops",
+            content: "Clean body",
+            tags: ["owner-bob@example.org"],
+          },
+        ],
+        pocketNotes: [
+          {
+            id: "p-date",
+            date: "2026-12-01 password=SyntheticPass123",
+            content: "Remember to rotate.",
+          },
+        ],
+      },
+    });
+    const trainDisk = await fs.readFile(built.manifest.trainPath, "utf8");
+    const validDisk = await fs.readFile(built.manifest.validPath, "utf8");
+    expect(`${trainDisk}${validDisk}`).not.toContain("owner-bob@example.org");
+    expect(`${trainDisk}${validDisk}`).not.toContain("SyntheticPass123");
+
+    // Symlink outputDir escaping allowedRootDir must be refused.
+    const symlinkDir = path.join(rootDir, "linked-out");
+    await fs.symlink(outsideDir, symlinkDir);
+    await expect(
+      buildPersonalDataset({
+        outputDir: path.join(symlinkDir, "ds"),
+        allowedRootDir: rootDir,
+        format: "sft",
+        logger: silentLogger(),
+        sources: {
+          pocketNotes: [{ id: "p1", date: "2026-12-01", content: "Note" }],
+        },
+      }),
+    ).rejects.toThrow(/symbolic link/i);
+
+    // Pre-planted symlink at train.jsonl must also be refused.
+    const plantedDir = path.join(rootDir, "planted");
+    await fs.mkdir(plantedDir, { recursive: true });
+    await fs.symlink(
+      path.join(outsideDir, "victim.jsonl"),
+      path.join(plantedDir, "train.jsonl"),
+    );
+    await expect(
+      buildPersonalDataset({
+        outputDir: plantedDir,
+        allowedRootDir: rootDir,
+        format: "sft",
+        logger: silentLogger(),
+        sources: {
+          pocketNotes: [{ id: "p1", date: "2026-12-01", content: "Note" }],
+        },
+      }),
+    ).rejects.toThrow(/symbolic link/i);
+
+    // Record count and output byte caps must be enforced.
+    await expect(
+      buildPersonalDataset({
+        outputDir: path.join(rootDir, "over-records"),
+        allowedRootDir: rootDir,
+        format: "sft",
+        maxRecords: 1,
+        logger: silentLogger(),
+        sources: {
+          pocketNotes: [
+            { id: "p1", date: "2026-12-01", content: "One" },
+            { id: "p2", date: "2026-12-02", content: "Two" },
+          ],
+        },
+      }),
+    ).rejects.toThrow(/maximum record limit/i);
+
+    await expect(
+      buildPersonalDataset({
+        outputDir: path.join(rootDir, "over-bytes"),
+        allowedRootDir: rootDir,
+        format: "sft",
+        maxOutputBytes: 1024,
+        logger: silentLogger(),
+        sources: {
+          pocketNotes: [
+            { id: "p1", date: "2026-12-01", content: "A".repeat(2000) },
+          ],
+        },
+      }),
+    ).rejects.toThrow(/exceeds limit/i);
+  });
 });

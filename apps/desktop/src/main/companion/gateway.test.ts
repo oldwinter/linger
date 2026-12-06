@@ -1,16 +1,24 @@
+import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { silentLog, tempDirectory } from "../test-support.js";
-import { CompanionGateway } from "./gateway.js";
+import {
+  ALLOWED_V0_ROUTE_SPECS,
+  buildUpstreamHeaders,
+  CompanionGateway,
+  isAllowedV0Route,
+  readJsonBody,
+} from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 import { computeSpkiFingerprint, ensureTlsMaterial } from "./tls.js";
 
@@ -18,6 +26,7 @@ interface HttpResponse {
   readonly status: number;
   readonly headers: http.IncomingHttpHeaders;
   readonly body: string;
+  readonly rawBody: Buffer;
   readonly tlsProtocol?: string | null;
   readonly peerSpkiFingerprint?: string;
 }
@@ -55,10 +64,12 @@ function requestRaw(options: {
       }
       res.on("data", (chunk: Buffer) => chunks.push(chunk));
       res.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
         resolve({
           status: res.statusCode ?? 0,
           headers: res.headers,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: rawBody.toString("utf8"),
+          rawBody,
           tlsProtocol,
           peerSpkiFingerprint,
         });
@@ -135,7 +146,9 @@ describe("CompanionGateway end-to-end", () => {
       readonly pairRateLimitWindowMs?: number;
       readonly maxSsePerDevice?: number;
       readonly maxSseTotal?: number;
+      readonly bodyReadTimeoutMs?: number;
       readonly upstreamHeaderTimeoutMs?: number;
+      readonly wsHandshakeTimeoutMs?: number;
       readonly getHerdrCoreBridge?: () => HerdrCoreLocalBridge | undefined;
       readonly workspaceRoots?: readonly {
         readonly path: string;
@@ -228,8 +241,14 @@ describe("CompanionGateway end-to-end", () => {
       ...(options.getHerdrCoreBridge
         ? { getHerdrCoreBridge: options.getHerdrCoreBridge }
         : {}),
+      ...(options.bodyReadTimeoutMs !== undefined
+        ? { bodyReadTimeoutMs: options.bodyReadTimeoutMs }
+        : {}),
       ...(options.upstreamHeaderTimeoutMs !== undefined
         ? { upstreamHeaderTimeoutMs: options.upstreamHeaderTimeoutMs }
+        : {}),
+      ...(options.wsHandshakeTimeoutMs !== undefined
+        ? { wsHandshakeTimeoutMs: options.wsHandshakeTimeoutMs }
         : {}),
       ...(options.workspaceRoots
         ? { getWorkspaceRoots: () => options.workspaceRoots! }
@@ -1239,7 +1258,7 @@ describe("CompanionGateway end-to-end", () => {
       maxSseTotal: 3,
       upstreamHeaderTimeoutMs: 120,
       teamhubHandler: (req, res) => {
-        if (req.url === "/v0/hang") {
+        if (req.url === "/v0/rooms/hang_room") {
           req.on("close", () => {
             hungUpstreamClosed = true;
           });
@@ -1337,7 +1356,7 @@ describe("CompanionGateway end-to-end", () => {
     const timedOut = await requestRaw({
       tls: true,
       port: h.port,
-      path: "/v0/hang",
+      path: "/v0/rooms/hang_room",
       headers: { authorization: `Bearer ${devA.token}` },
     });
     expect(timedOut.status).toBe(504);
@@ -1476,5 +1495,805 @@ describe("CompanionGateway end-to-end", () => {
     expect(gitBody.diff).not.toContain("MAIN_LIVE_SECRET_777");
     expect(gitBody.diff).not.toContain("FEAT_LIVE_SECRET_999");
     expect(gitBody.diff).not.toContain("BASE_VAL");
+  });
+
+  it("enforces strict /v0/* method+path allowlist and strips hop-by-hop and proxy-spoofing headers", async () => {
+    const upstreamHits: string[] = [];
+    let lastUpstreamHeaders: http.IncomingHttpHeaders = {};
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        upstreamHits.push(`${req.method ?? "GET"} ${req.url ?? ""}`);
+        lastUpstreamHeaders = { ...req.headers };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Direct allowlist checks reject traversal and encoded slashes.
+    expect(isAllowedV0Route("GET", "/v0/rooms/../me")).toBe(false);
+    expect(isAllowedV0Route("GET", "/v0/rooms/a%2fb")).toBe(false);
+    expect(isAllowedV0Route("GET", "/v0/rooms/a%5cb")).toBe(false);
+    expect(isAllowedV0Route("GET", "/v0/me")).toBe(true);
+    expect(isAllowedV0Route("DELETE", "/v0/me")).toBe(false);
+
+    // High-risk control-plane endpoints must all be blocked with 403 and never reach TeamHub.
+    const blockedRequests: readonly (readonly [string, string])[] = [
+      ["PUT", "/v0/account/email"],
+      ["POST", "/v0/account/email"],
+      ["GET", "/v0/me/phone-pairings"],
+      ["POST", "/v0/me/phone-pairings"],
+      ["POST", "/v0/me/phones/phone_1/approve"],
+      ["GET", "/v0/mobile/relays"],
+      ["POST", "/v0/mobile/relays"],
+      ["DELETE", "/v0/mobile/relays/relay_1"],
+      ["GET", "/v0/tenants/t1/mcp-servers"],
+      ["POST", "/v0/tenants/t1/mcp-servers"],
+      ["POST", "/v0/agents/ag_1/mcp-servers"],
+      ["GET", "/v0/tenants/t1/external-channels"],
+      ["POST", "/v0/agents/ag_1/external-channels/bindings"],
+      ["POST", "/v0/lora-forge/jobs"],
+      ["DELETE", "/v0/me"],
+    ];
+
+    for (const [method, blockedPath] of blockedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: blockedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${blockedPath} must return 403`).toBe(403);
+    }
+    expect(upstreamHits).toEqual([]);
+
+    // Allowlisted route strips Connection-nominated hop-by-hop headers, x-real-ip,
+    // x-forwarded-*, forwarded, and x-linger-* headers before proxying upstream.
+    const allowedRes = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "GET",
+      path: "/v0/me",
+      headers: {
+        authorization: `Bearer ${paired.token}`,
+        connection: "x-hop-secret, x-second-hop",
+        "x-hop-secret": "should-be-stripped",
+        "x-second-hop": "also-stripped",
+        "x-real-ip": "203.0.113.9",
+        "x-forwarded-for": "203.0.113.9",
+        "x-forwarded-host": "evil.example",
+        "x-forwarded-proto": "https",
+        "x-forwarded-port": "443",
+        forwarded: "for=203.0.113.9;proto=https",
+        "x-linger-phone-session": "true",
+        "x-linger-privacy-decision": "pseudonymize_and_send",
+        "x-request-id": "req-keep-me",
+      },
+    });
+    expect(allowedRes.status).toBe(200);
+    expect(upstreamHits).toEqual(["GET /v0/me"]);
+    expect(lastUpstreamHeaders["x-hop-secret"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-second-hop"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-real-ip"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-for"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-host"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-proto"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-port"]).toBeUndefined();
+    expect(lastUpstreamHeaders.forwarded).toBeUndefined();
+    expect(lastUpstreamHeaders["x-linger-phone-session"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-linger-privacy-decision"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-request-id"]).toBe("req-keep-me");
+
+    // Direct unit check on buildUpstreamHeaders for hop-by-hop headers.
+    const built = buildUpstreamHeaders(
+      {
+        headers: {
+          connection: "keep-alive, X-Custom-Hop",
+          "keep-alive": "timeout=5",
+          "x-custom-hop": "drop",
+          "proxy-authorization": "Basic abc",
+          "x-forwarded-prefix": "/admin",
+          "x-linger-internal": "1",
+          accept: "application/json",
+        },
+      } as unknown as http.IncomingMessage,
+      "127.0.0.1:8080",
+      { cookie: "teamhub_session=tok" },
+    );
+    expect(built.connection).toBeUndefined();
+    expect(built["keep-alive"]).toBeUndefined();
+    expect(built["x-custom-hop"]).toBeUndefined();
+    expect(built["proxy-authorization"]).toBeUndefined();
+    expect(built["x-forwarded-prefix"]).toBeUndefined();
+    expect(built["x-linger-internal"]).toBeUndefined();
+    expect(built.accept).toBe("application/json");
+    expect(built.cookie).toBe("teamhub_session=tok");
+  });
+
+  it("allows legitimate mobile companion routes (local-models actions, local-speech, proactive rules, compute/workspace APIs) while rejecting invalid methods, traversal, and forbidden control-plane routes", async () => {
+    const upstreamHits: string[] = [];
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        upstreamHits.push(`${req.method ?? "GET"} ${req.url ?? ""}`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Positive allow checks for restored mobile companion routes.
+    const allowedRequests: readonly (readonly [string, string])[] = [
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/local-models"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/llama3.3-8b:Q4_K_M/actions",
+      ],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/local-speech"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/local-speech"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/model-source"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/model-source/test"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/model-source/models"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/permissions"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/permissions"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/app-grants"],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/app-grants/ag_1"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/browser-connection"],
+      ["PUT", "/v0/tenants/ten_1/local-computers/comp_1/browser-connection"],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/browser-connection"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/browser-connection/pairing",
+      ],
+      [
+        "DELETE",
+        "/v0/tenants/ten_1/local-computers/comp_1/browser-connection/pairing",
+      ],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/skill-scans"],
+      ["PATCH", "/v0/tenants/ten_1/me/proactive-rules/rule_1"],
+      ["DELETE", "/v0/tenants/ten_1/me/proactive-rules/rule_1"],
+      ["PUT", "/v0/tenants/ten_1/me/proactive-rules/rule_1/pin"],
+      ["PUT", "/v0/tenants/ten_1/me/proactive-rules/rule_1/mandate"],
+      ["POST", "/v0/tenants/ten_1/me/proactive-rules/rule_1/promotion"],
+      ["PUT", "/v0/rooms/room_1/members/act_1"],
+      ["DELETE", "/v0/rooms/room_1/members/act_1"],
+      ["POST", "/v0/rooms/room_1/messages/msg_1/forward"],
+      ["POST", "/v0/rooms/room_1/history-shares/create"],
+      ["GET", "/v0/work-items/wi_1/timeline"],
+      ["POST", "/v0/work-items/wi_1/archive"],
+      ["GET", "/v0/tenants/ten_1/me/document-tree"],
+      ["GET", "/v0/tenants/ten_1/personal-wiki/graph"],
+      ["GET", "/v0/tenants/ten_1/voice-media-policy"],
+      ["POST", "/v0/voice-captures/vc_1/questions"],
+      ["PUT", "/v0/tenants/ten_1/agents/ag_1/skill-bindings/skill.git"],
+      ["GET", "/v0/tenants/ten_1/sidebar-organization"],
+      ["PUT", "/v0/tenants/ten_1/sidebar-organization"],
+    ];
+
+    for (const [method, allowedPath] of allowedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: allowedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${allowedPath} must return 200`).toBe(200);
+    }
+    expect(upstreamHits).toHaveLength(allowedRequests.length);
+    upstreamHits.length = 0;
+
+    // Negative HTTP method, extra segment, and high-risk control-plane denials -> 403.
+    const deniedRequests: readonly (readonly [string, string])[] = [
+      [
+        "GET",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/qwen3-4b/actions",
+      ],
+      [
+        "DELETE",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/qwen3-4b/actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/qwen3-4b/actions/extra",
+      ],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/local-models"],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/local-speech"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions"],
+      [
+        "DELETE",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions",
+      ],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1"],
+      ["GET", "/v0/tenants/ten_1/me/proactive-rules/rule_1/promotion"],
+      ["PUT", "/v0/voice-provider-keys/soniox"],
+      ["POST", "/v0/documents/doc_1/collaboration-credentials"],
+      ["POST", "/v0/tenants/ten_1/webhooks"],
+      ["PUT", "/v0/tenants/ten_1/connectors/google-direct"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/subscription-accounts"],
+      ["POST", "/v0/tenants/ten_1/agents/import-package"],
+      ["POST", "/v0/tenants/ten_1/agents/ag_1/export-package"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router"],
+      ["DELETE", "/v0/tenants/ten_1/sidebar-organization"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/foo..bar/actions",
+      ],
+    ];
+
+    for (const [method, deniedPath] of deniedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: deniedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${deniedPath} must return 403`).toBe(403);
+    }
+
+    // Traversal, encoded slash/dot, and control-character probes on restored routes -> 400.
+    const malformedRequests: readonly (readonly [string, string])[] = [
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/../actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/%2e%2e/actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/a%2fb/actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/a%5cb/actions",
+      ],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/local-speech%00"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions%0d%0a",
+      ],
+    ];
+
+    for (const [method, malformedPath] of malformedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: malformedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${malformedPath} must return 400`).toBe(
+        400,
+      );
+    }
+
+    // Direct isAllowedV0Route checks for raw control chars & traversal.
+    expect(
+      isAllowedV0Route(
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/m1\n/actions",
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedV0Route(
+        "GET",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-speech\x00",
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedV0Route(
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/foo..bar/actions",
+      ),
+    ).toBe(false);
+    expect(upstreamHits).toEqual([]);
+  });
+
+  it("maintains parity with TeamHub mobilegateway/allowlist.go and validates every allowlisted route against TeamHub publicRoutes", () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const repoRoot = path.resolve(testDir, "../../../../..");
+
+    // 1. Every route in apps/teamhub/internal/mobilegateway/allowlist.go (except intentionally
+    //    excluded mobile relay control-plane routes) must be allowed by CompanionGateway.
+    const goAllowlistPath = path.join(
+      repoRoot,
+      "apps/teamhub/internal/mobilegateway/allowlist.go",
+    );
+    const goAllowlistSource = readFileSync(goAllowlistPath, "utf8");
+    const goRoutePattern = /\{"([A-Z]+)",\s*"(\/v[01][^"]+)"\}/gu;
+    const excludedGoRoutes = new Set([
+      "GET /v0/mobile/relays",
+      "POST /v0/mobile/relays",
+    ]);
+    let matchedGoRoutes = 0;
+    for (const match of goAllowlistSource.matchAll(goRoutePattern)) {
+      const method = match[1]!;
+      const pattern = match[2]!;
+      const key = `${method} ${pattern}`;
+      matchedGoRoutes += 1;
+      const samplePath = pattern
+        .split("/")
+        .map((seg, idx) => (seg === ":" ? `seg_${idx}` : seg))
+        .join("/");
+      if (excludedGoRoutes.has(key)) {
+        expect(
+          isAllowedV0Route(method, samplePath),
+          `${key} must remain excluded from CompanionGateway`,
+        ).toBe(false);
+      } else {
+        expect(
+          isAllowedV0Route(method, samplePath),
+          `${key} from mobilegateway/allowlist.go must be allowed by CompanionGateway`,
+        ).toBe(true);
+      }
+    }
+    expect(matchedGoRoutes).toBeGreaterThan(50);
+
+    // 2. Every route in ALLOWED_V0_ROUTE_SPECS must be unique, correspond to a real
+    //    TeamHub public route in routes_public.go, and never match forbidden control-plane prefixes.
+    const publicRoutesPath = path.join(
+      repoRoot,
+      "apps/teamhub/internal/app/routes_public.go",
+    );
+    const publicRoutesSource = readFileSync(publicRoutesPath, "utf8");
+    const methodLookup: Record<string, string> = {
+      "http.MethodGet": "GET",
+      "http.MethodPost": "POST",
+      "http.MethodPut": "PUT",
+      "http.MethodPatch": "PATCH",
+      "http.MethodDelete": "DELETE",
+      "http.MethodHead": "HEAD",
+    };
+    const publicRoutes = new Set<string>();
+    const publicRoutePattern = /route\((http\.Method\w+),\s*"([^"]+)"/gu;
+    for (const match of publicRoutesSource.matchAll(publicRoutePattern)) {
+      const method = methodLookup[match[1]!];
+      if (!method) continue;
+      const normalized = `/${match[2]!
+        .replace(/^\/+|\/+$/gu, "")
+        .split("/")
+        .map((seg) => (seg.startsWith(":") ? ":" : seg))
+        .join("/")}`;
+      publicRoutes.add(`${method} ${normalized}`);
+    }
+    expect(publicRoutes.size).toBeGreaterThan(100);
+
+    const forbiddenSubstrings = [
+      "/v0/auth/",
+      "/v0/account/",
+      "/v0/local/",
+      "/v0/agent-runtime/",
+      "/api/",
+      "/internal/",
+      "/v0/me/phone-pairings",
+      "/v0/me/phones",
+      "/v0/me/desktop/handoff-state",
+      "/v0/mobile/relays",
+      "/v0/voice-provider-keys",
+      "/v1/voice-companion/dj/",
+      "/collaboration-credentials",
+      "/local-computer-enrollments",
+      "/mcp-servers",
+      "/mcp-settings",
+      "/external-channels",
+      "/external-askers",
+      "/webhooks",
+      "/lora-forge",
+      "/local-arena",
+      "/local-benchmarks",
+      "/compute-mesh",
+      "/privacy-router",
+      "/connectors/google-direct",
+      "/subscription-accounts",
+      "/export-package",
+      "/import-package",
+    ];
+
+    const seen = new Set<string>();
+    for (const [method, pattern] of ALLOWED_V0_ROUTE_SPECS) {
+      const key = `${method} ${pattern}`;
+      expect(seen.has(key), `duplicate allowlist entry: ${key}`).toBe(false);
+      seen.add(key);
+      expect(
+        publicRoutes.has(key),
+        `${key} must exist in apps/teamhub/internal/app/routes_public.go`,
+      ).toBe(true);
+      for (const forbidden of forbiddenSubstrings) {
+        expect(
+          pattern.includes(forbidden),
+          `${key} must not match forbidden control-plane pattern ${forbidden}`,
+        ).toBe(false);
+      }
+    }
+  });
+
+  it("proxies allowlisted Top 3 /v1/voice-companion/* and /v0/* routes with binary audio Range support while blocking non-allowlisted /v1/* with 404", async () => {
+    const fullWav = Buffer.from([
+      0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45,
+      0x00, 0x7f, 0x80, 0xff, 0xde, 0xad, 0xbe, 0xef,
+    ]);
+    const upstreamHits: string[] = [];
+    let seenRangeHeader: string | undefined;
+
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        upstreamHits.push(`${req.method ?? "GET"} ${req.url ?? ""}`);
+        if (
+          req.method === "GET" &&
+          req.url === "/v1/voice-companion/briefings/brief_1/chapters/0/audio"
+        ) {
+          seenRangeHeader =
+            typeof req.headers.range === "string"
+              ? req.headers.range
+              : undefined;
+          if (seenRangeHeader === "bytes=8-15") {
+            const slice = fullWav.subarray(8, 16);
+            res.writeHead(206, {
+              "content-type": "audio/wav",
+              "accept-ranges": "bytes",
+              "content-range": `bytes 8-15/${fullWav.length}`,
+              "content-length": String(slice.length),
+            });
+            res.end(slice);
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "audio/wav",
+            "accept-ranges": "bytes",
+            "content-length": String(fullWav.length),
+          });
+          res.end(fullWav);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, path: req.url }));
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Every allowlisted Top 3 mobile route proxies cleanly.
+    const allowedTop3: readonly (readonly [string, string])[] = [
+      ["GET", "/v1/voice-companion/briefings/latest?includeAudio=false"],
+      ["POST", "/v1/voice-companion/briefings/generate"],
+      ["POST", "/v1/voice-companion/briefings/brief_1/playback"],
+      ["POST", "/v1/voice-companion/audio/transcribe"],
+      ["GET", "/v0/tenants/ten_1/voice-companion/briefing-context"],
+      ["POST", "/v0/tenants/ten_1/voice-companion/barge-in"],
+      ["GET", "/v0/tenants/ten_1/studio/snapshot"],
+      ["PUT", "/v0/me/phone/live-activity-grant"],
+      ["DELETE", "/v0/me/phone/live-activity-grant?token_kind=push_to_start"],
+      ["POST", "/v0/tenants/ten_1/quick-ask"],
+    ];
+
+    for (const [method, allowedPath] of allowedTop3) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: allowedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${allowedPath} must return 200`).toBe(200);
+    }
+
+    // Binary WAV audio chapter stream preserves exact bytes, 206 Partial Content, and Range headers.
+    const fullAudioRes = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "GET",
+      path: "/v1/voice-companion/briefings/brief_1/chapters/0/audio",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(fullAudioRes.status).toBe(200);
+    expect(fullAudioRes.headers["content-type"]).toBe("audio/wav");
+    expect(fullAudioRes.headers["accept-ranges"]).toBe("bytes");
+    expect(fullAudioRes.rawBody.equals(fullWav)).toBe(true);
+
+    const partialAudioRes = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "GET",
+      path: "/v1/voice-companion/briefings/brief_1/chapters/0/audio",
+      headers: {
+        authorization: `Bearer ${paired.token}`,
+        range: "bytes=8-15",
+      },
+    });
+    expect(partialAudioRes.status).toBe(206);
+    expect(seenRangeHeader).toBe("bytes=8-15");
+    expect(partialAudioRes.headers["content-type"]).toBe("audio/wav");
+    expect(partialAudioRes.headers["accept-ranges"]).toBe("bytes");
+    expect(partialAudioRes.headers["content-range"]).toBe("bytes 8-15/20");
+    expect(partialAudioRes.rawBody.equals(fullWav.subarray(8, 16))).toBe(true);
+
+    upstreamHits.length = 0;
+
+    // Non-allowlisted /v1/* routes (including DJ speak, voices, wrong methods) must return 404.
+    const blockedV1: readonly (readonly [string, string])[] = [
+      ["POST", "/v1/voice-companion/dj/speak"],
+      ["GET", "/v1/voice-companion/voices"],
+      ["POST", "/v1/voice-companion/voices"],
+      ["GET", "/v1/voice-companion/meeting-coach/state"],
+      ["DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"],
+      ["GET", "/v1/voice-companion/briefings/foo..bar/chapters/0/audio"],
+      ["GET", "/v1/runner-gateway"],
+      ["POST", "/v1/unknown/endpoint"],
+    ];
+    for (const [method, blockedPath] of blockedV1) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: blockedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${blockedPath} must return 404`).toBe(404);
+    }
+
+    // Desktop-only /v0/* routes must remain blocked with 403.
+    const blockedV0: readonly (readonly [string, string])[] = [
+      ["POST", "/v0/me/desktop/handoff-state"],
+      ["GET", "/v0/tenants/ten_1/studio/timelapse"],
+    ];
+    for (const [method, blockedPath] of blockedV0) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: blockedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${blockedPath} must return 403`).toBe(403);
+    }
+    expect(upstreamHits).toEqual([]);
+  });
+
+  it("cleans up upstream WS upgrade and #connections when client disconnects before 101 or upstream handshake times out", async () => {
+    let resolveUpstreamReceived!: () => void;
+    let upstreamReceived = new Promise<void>((resolve) => {
+      resolveUpstreamReceived = resolve;
+    });
+    let resolveUpstreamClosed!: () => void;
+    let upstreamClosed = new Promise<void>((resolve) => {
+      resolveUpstreamClosed = resolve;
+    });
+    let upstreamWasClosed = false;
+
+    const h = await createHarness({
+      tls: false,
+      wsHandshakeTimeoutMs: 150,
+      docUpgrade: (_req, socket) => {
+        // Intentionally hold the upgrade without sending HTTP 101.
+        resolveUpstreamReceived();
+        socket.once("end", () => {
+          if (!socket.destroyed) socket.destroy();
+        });
+        socket.once("close", () => {
+          upstreamWasClosed = true;
+          resolveUpstreamClosed();
+        });
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Case 1: Client initiates WS upgrade then cleanly closes TCP socket before 101 arrives.
+    const clientSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      clientSock.once("connect", resolve);
+      clientSock.once("error", reject);
+    });
+    clientSock.write(
+      [
+        "GET /document-collaboration/doc-1 HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        `Authorization: Bearer ${paired.token}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    await upstreamReceived;
+    expect(h.gateway.activeConnectionsCount()).toBe(1);
+    expect(h.gateway.activeConnectionsForDevice(paired.device_id).ws).toBe(1);
+
+    // Clean FIN / destroy before 101 must destroy upstreamReq and clear #connections.
+    clientSock.end();
+    clientSock.destroy();
+    await Promise.race([
+      upstreamClosed,
+      new Promise((_resolve, reject) =>
+        setTimeout(() => reject(new Error("upstream socket leaked")), 1_000),
+      ),
+    ]);
+    expect(upstreamWasClosed).toBe(true);
+    expect(h.gateway.activeConnectionsCount()).toBe(0);
+    expect(h.gateway.activeConnectionsForDevice(paired.device_id).total).toBe(
+      0,
+    );
+
+    // Case 2: Hung upstream WS handshake times out with 504 and clears #connections.
+    upstreamWasClosed = false;
+    upstreamReceived = new Promise<void>((resolve) => {
+      resolveUpstreamReceived = resolve;
+    });
+    upstreamClosed = new Promise<void>((resolve) => {
+      resolveUpstreamClosed = resolve;
+    });
+
+    const timeoutSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      timeoutSock.once("connect", resolve);
+      timeoutSock.once("error", reject);
+    });
+    const responseChunks: Buffer[] = [];
+    const timeoutDone = new Promise<string>((resolve) => {
+      timeoutSock.on("data", (c) =>
+        responseChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)),
+      );
+      timeoutSock.once("close", () =>
+        resolve(Buffer.concat(responseChunks).toString("utf8")),
+      );
+    });
+    timeoutSock.write(
+      [
+        "GET /document-collaboration/doc-hang HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        `Authorization: Bearer ${paired.token}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    await upstreamReceived;
+    const rawReply = await timeoutDone;
+    await upstreamClosed;
+    expect(rawReply).toContain("504 Gateway Timeout");
+    expect(upstreamWasClosed).toBe(true);
+    expect(h.gateway.activeConnectionsCount()).toBe(0);
+  });
+
+  it("settles readJsonBody promptly on aborted/closed streams, oversized bodies, and read timeouts without listener leaks", async () => {
+    const createMockReq = (headers: Record<string, string> = {}) => {
+      const ee = new EventEmitter();
+      const pause = vi.fn();
+      const req = Object.assign(ee, {
+        headers,
+        aborted: false,
+        destroyed: false,
+        pause,
+      });
+      return req as unknown as IncomingMessage &
+        EventEmitter & { pause: ReturnType<typeof vi.fn> };
+    };
+
+    // 1. Aborted stream settles immediately and cleans up all listeners.
+    const abortedReq = createMockReq();
+    const abortedPromise = readJsonBody(abortedReq, 1024, 5_000);
+    abortedReq.emit("data", Buffer.from('{"partial":'));
+    abortedReq.emit("aborted");
+    const abortedResult = await abortedPromise;
+    expect(abortedResult).toMatchObject({ ok: false, status: 400 });
+    expect(abortedReq.listenerCount("data")).toBe(0);
+    expect(abortedReq.listenerCount("end")).toBe(0);
+    expect(abortedReq.listenerCount("error")).toBe(0);
+    expect(abortedReq.listenerCount("aborted")).toBe(0);
+    expect(abortedReq.listenerCount("close")).toBe(0);
+
+    // 2. Closed stream before end settles immediately and cleans up all listeners.
+    const closedReq = createMockReq();
+    const closedPromise = readJsonBody(closedReq, 1024, 5_000);
+    closedReq.emit("close");
+    const closedResult = await closedPromise;
+    expect(closedResult).toMatchObject({ ok: false, status: 400 });
+    expect(closedReq.listenerCount("close")).toBe(0);
+
+    // 3. Oversized chunk pauses stream, removes all listeners, and rejects with 413.
+    const bigReq = createMockReq();
+    const bigPromise = readJsonBody(bigReq, 16, 5_000);
+    bigReq.emit("data", Buffer.alloc(32, 0x41));
+    const bigResult = await bigPromise;
+    expect(bigResult).toMatchObject({
+      ok: false,
+      status: 413,
+      closeConnection: true,
+    });
+    expect(bigReq.pause).toHaveBeenCalledTimes(1);
+    expect(bigReq.listenerCount("data")).toBe(0);
+
+    // 4. Slow/stalled body times out with 408 and cleans up listeners.
+    const slowReq = createMockReq();
+    const slowPromise = readJsonBody(slowReq, 1024, 50);
+    slowReq.emit("data", Buffer.from("{"));
+    const slowResult = await slowPromise;
+    expect(slowResult).toMatchObject({
+      ok: false,
+      status: 408,
+      code: "REQUEST_TIMEOUT",
+      closeConnection: true,
+    });
+    expect(slowReq.pause).toHaveBeenCalledTimes(1);
+    expect(slowReq.listenerCount("data")).toBe(0);
+
+    // 5. End-to-end live gateway rejects stalled and oversized POST bodies cleanly and recovers after mid-body client abort.
+    const h = await createHarness({
+      tls: false,
+      bodyReadTimeoutMs: 120,
+      pairRateLimitMax: 20,
+    });
+
+    // Aborted mid-body POST must settle cleanly on the server.
+    const abortSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      abortSock.once("connect", resolve);
+      abortSock.once("error", reject);
+    });
+    abortSock.write(
+      [
+        "POST /companion/v1/pair HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Content-Type: application/json",
+        "Content-Length: 100",
+        "",
+        '{"incomplete":',
+      ].join("\r\n"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    abortSock.destroy();
+
+    // Oversized POST body gets 413 with Connection: close.
+    const oversized = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/pair",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pad: "x".repeat(20_000) }),
+    });
+    expect(oversized.status).toBe(413);
+    expect(oversized.headers.connection).toBe("close");
+
+    // Stalled POST body exceeding bodyReadTimeoutMs returns 408 REQUEST_TIMEOUT and closes socket.
+    const stalledSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      stalledSock.once("connect", resolve);
+      stalledSock.once("error", reject);
+    });
+    const stalledChunks: Buffer[] = [];
+    const stalledClosed = new Promise<string>((resolve) => {
+      stalledSock.on("data", (chunk) =>
+        stalledChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
+      );
+      stalledSock.once("close", () =>
+        resolve(Buffer.concat(stalledChunks).toString("utf8")),
+      );
+    });
+    stalledSock.write(
+      [
+        "POST /companion/v1/pair HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Content-Type: application/json",
+        "Content-Length: 50",
+        "",
+        '{"token":"slow',
+      ].join("\r\n"),
+    );
+    const stalledResponse = await stalledClosed;
+    expect(stalledResponse).toContain("408");
+    expect(stalledResponse).toContain("REQUEST_TIMEOUT");
   });
 });

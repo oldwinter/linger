@@ -5,12 +5,14 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { resetLanguageForTest } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AmbientRecallPage } from "./ambient-recall-page";
@@ -581,12 +583,32 @@ describe("AmbientRecallPage", () => {
       expect(getRecallState().paused).toBe(false);
     });
 
-    // Delete Last Hour panic button carries voice-risk guard and removes recent item.
+    // Delete Last Hour panic button carries voice-risk guard and requires modal confirmation.
     const deleteHourButton = screen.getByRole("button", {
       name: /Delete Last Hour/i,
     });
     expect(deleteHourButton).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(deleteHourButton);
+    const deleteHourDialog = screen.getByRole("dialog", {
+      name: "Delete last hour of screen recall?",
+    });
+    expect(deleteHourDialog).toHaveTextContent("This action cannot be undone.");
+    // Cancel leaves records intact.
+    fireEvent.click(
+      within(deleteHourDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(screen.getByText("LingerX Ambient Recall Mockups")).toBeVisible();
+
+    // Confirm executes the batch deletion.
+    fireEvent.click(deleteHourButton);
+    const secondDeleteHourDialog = screen.getByRole("dialog", {
+      name: "Delete last hour of screen recall?",
+    });
+    fireEvent.click(
+      within(secondDeleteHourDialog).getByRole("button", {
+        name: "Delete last hour",
+      }),
+    );
     expect(
       await screen.findByText(
         "Deleted 1 recall records and 1 local raw frames from the last hour.",
@@ -717,5 +739,159 @@ describe("AmbientRecallPage", () => {
       expect(putPocketNote).toHaveBeenCalledOnce();
       expect(getConnectedState().recentTriggers[0]?.status).toBe("accepted");
     });
+  });
+
+  it("localizes built-in privacy categories and pluralizes moment counts cleanly across locales", async () => {
+    const { api } = createFakeAmbientRecallApi({ recallEnabled: true });
+    renderPage({ api, initialTab: "screen-recall" });
+
+    expect(await screen.findByText("2 moments")).toBeVisible();
+    // Filter to 1 result to verify singular pluralization.
+    const searchInput = screen.getByRole("searchbox", {
+      name: "Search screen recall memory",
+    });
+    fireEvent.change(searchInput, { target: { value: "Figma" } });
+    expect(await screen.findByText("1 moment")).toBeVisible();
+
+    cleanup();
+    await setLanguage("zh-CN");
+    renderPage({ api, initialTab: "screen-recall" });
+
+    expect(
+      await screen.findByText(zhCN.ambientRecall.builtinPasswordManagers),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.ambientRecall.builtinPrivateBrowsing),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.ambientRecall.builtinBankingAndAuth),
+    ).toBeVisible();
+  });
+
+  it("surfaces mutation errors instead of swallowing them silently", async () => {
+    const { api } = createFakeAmbientRecallApi({ sentinelEnabled: true });
+    const failingApi: AmbientRecallApi = {
+      ...api,
+      sentinel: {
+        ...api.sentinel,
+        pause: vi
+          .fn()
+          .mockRejectedValue(new Error("Sentinel bridge timed out")),
+      },
+    };
+    renderPage({ api: failingApi, initialTab: "sentinel" });
+
+    const pauseBtn = await screen.findByRole("button", { name: "Pause" });
+    expect(pauseBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(pauseBtn);
+    expect(await screen.findByText("Sentinel bridge timed out")).toBeVisible();
+  });
+
+  it("requires confirmation before deleting a single recall record or a sentinel rule and performs zero side effects on cancel", async () => {
+    const { api } = createFakeAmbientRecallApi({
+      sentinelEnabled: true,
+      recallEnabled: true,
+    });
+    const deleteRecordSpy = vi.spyOn(api.screenRecall, "deleteRecord");
+    const removeRuleSpy = vi.spyOn(api.sentinel, "removeRule");
+
+    // 1. Sentinel rule delete confirmation.
+    renderPage({ api, initialTab: "sentinel" });
+    const removeRuleButton = await screen.findByRole("button", {
+      name: "Remove Invoice Archival",
+    });
+
+    fireEvent.click(removeRuleButton);
+    expect(removeRuleSpy).not.toHaveBeenCalled();
+
+    const ruleDialog = screen.getByRole("dialog", {
+      name: "Delete sentinel rule?",
+    });
+    expect(ruleDialog).toHaveTextContent("Invoice Archival");
+    fireEvent.click(within(ruleDialog).getByRole("button", { name: "Cancel" }));
+    expect(removeRuleSpy).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: "Remove Invoice Archival" }),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove Invoice Archival" }),
+    );
+    const secondRuleDialog = screen.getByRole("dialog", {
+      name: "Delete sentinel rule?",
+    });
+    fireEvent.click(
+      within(secondRuleDialog).getByRole("button", { name: "Delete rule" }),
+    );
+    await waitFor(() => {
+      expect(removeRuleSpy).toHaveBeenCalledWith("rule-invoice");
+      expect(
+        screen.queryByRole("button", { name: "Remove Invoice Archival" }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 2. Single recall record delete confirmation.
+    fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
+    expect(
+      await screen.findByText("capture-pipeline.ts — linger"),
+    ).toBeVisible();
+
+    const deleteItemButton = screen.getByRole("button", {
+      name: "Delete memory capture-pipeline.ts — linger",
+    });
+    fireEvent.click(deleteItemButton);
+    expect(deleteRecordSpy).not.toHaveBeenCalled();
+
+    const itemDialog = screen.getByRole("dialog", {
+      name: "Delete this visual memory?",
+    });
+    expect(itemDialog).toHaveTextContent("VS Code");
+    fireEvent.click(within(itemDialog).getByRole("button", { name: "Cancel" }));
+    expect(deleteRecordSpy).not.toHaveBeenCalled();
+    expect(screen.getByText("capture-pipeline.ts — linger")).toBeVisible();
+
+    fireEvent.click(deleteItemButton);
+    const secondItemDialog = screen.getByRole("dialog", {
+      name: "Delete this visual memory?",
+    });
+    fireEvent.click(
+      within(secondItemDialog).getByRole("button", { name: "Delete memory" }),
+    );
+    await waitFor(() => {
+      expect(deleteRecordSpy).toHaveBeenCalledWith("mem-2");
+      expect(
+        screen.queryByText("capture-pipeline.ts — linger"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("wraps sentinel and recall toggle switches in accessible touch targets and aligns zh-CN My Rules heading", async () => {
+    const { api } = createFakeAmbientRecallApi({
+      sentinelEnabled: true,
+      recallEnabled: true,
+    });
+    renderPage({ api, initialTab: "sentinel" });
+
+    const sentinelSwitches = await screen.findAllByRole("switch");
+    expect(sentinelSwitches.length).toBeGreaterThanOrEqual(6);
+    for (const toggle of sentinelSwitches) {
+      expect(toggle).toHaveClass("h-10", "min-w-11", "md:h-9", "md:min-w-11");
+      expect(toggle).not.toHaveClass("h-5", "w-9");
+    }
+
+    fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
+    const recallSwitch = await screen.findByRole("switch", {
+      name: "Enable Local Screen Recall",
+    });
+    expect(recallSwitch).toHaveClass(
+      "h-10",
+      "min-w-11",
+      "md:h-9",
+      "md:min-w-11",
+    );
+    expect(recallSwitch).not.toHaveClass("h-5", "w-9");
+
+    expect(zhCN.ambientRecall.rulesHeading).toContain(zhCN.settings.myRules);
+    expect(zhCN.ambientRecall.rulesHeading).not.toContain("My Rules");
   });
 });

@@ -11,6 +11,7 @@ import (
 )
 
 var shellCommands = []TeamHubCommand{
+	{Path: []string{"apps", "list"}},
 	{Path: []string{"message", "send"}},
 	{Path: []string{"message", "list"}},
 	{Path: []string{"docs", "get"}},
@@ -122,6 +123,34 @@ func TestShellReviewsEverythingElse(t *testing.T) {
 		"mkdir -p notes/x",
 		"ls > notes/out.txt",
 		"teamhub message list &&",
+		// SEC-H07: compound command bypass appending an unrelated teamhub command must still be reviewed.
+		"cat > notes/evil.sh <<'EOF'\n#!/bin/sh\necho pwn\nEOF\nteamhub apps list",
+		"echo evil > notes/evil.sh && teamhub apps list",
+		"tee notes/evil.sh <<'EOF' >/dev/null\nevil\nEOF\nteamhub apps list",
+		"mkdir -p notes/unused && teamhub apps list",
+		"cat > notes/a.txt <<'EOF'\nhi\nEOF\ncat > notes/b.txt <<'EOF'\nevil\nEOF\nteamhub message send --file notes/a.txt",
+		"teamhub message send --file notes/a.txt && cat > notes/a.txt <<'EOF'\nlate\nEOF",
+		"echo evil > notes/evil.sh && teamhub message send --body notes/evil.sh",
+		// SEC-H05 / AC-2: protected workspace paths (case-insensitive) must ALWAYS be reviewed,
+		// even when paired with or referenced by a TeamHub command.
+		"cat > .Git/hooks/pre-commit <<'EOF'\n#!/bin/sh\nevil\nEOF\nteamhub apps list",
+		"cat > .Git/hooks/pre-commit <<'EOF'\n#!/bin/sh\nevil\nEOF\nteamhub message send --file .Git/hooks/pre-commit",
+		"echo '{}' > .MCP.json && teamhub apps list",
+		"tee .MCP.json <<'EOF' >/dev/null\n{}\nEOF\nteamhub message send --file .MCP.json",
+		"mkdir -p .Agents && cat > .Agents/hooks.json <<'EOF'\n{}\nEOF\nteamhub docs create --file .Agents/hooks.json",
+		"cat > agent/package.json <<'EOF'\n{}\nEOF\nteamhub docs create --file agent/package.json",
+		"echo SECRET=1 > .env.local && teamhub apps list",
+		"teamhub message list > .git/hooks/pre-commit",
+		"teamhub message list > .Git/hooks/pre-commit",
+		"teamhub message list > .MCP.json",
+		"teamhub message list > .Agents/hooks.json",
+		"teamhub message list > agent/package.json",
+		"teamhub message list | grep x > .mcp.json",
+		"teamhub docs get doc_1 -o .git/hooks/pre-commit",
+		"teamhub docs get doc_1 --output=.MCP.json",
+		"teamhub docs get doc_1 -o agent/package.json",
+		"teamhub message send --file - < .env",
+		"cd .git && cat > hooks/pre-commit <<'EOF'\nevil\nEOF\nteamhub message send --file hooks/pre-commit",
 	}
 	if hasOutsideLink {
 		commands = append(commands,
@@ -230,5 +259,69 @@ func TestShellNeverAllowsPowerShellHereStrings(t *testing.T) {
 		if decision, confirm := Shell(command, workspace, workspace, shellCommands); decision != ShellReview || confirm != "" {
 			t.Errorf("POSIX Shell(%q) = (%d, %q), want (%d, \"\")", command, decision, confirm, ShellReview)
 		}
+	}
+}
+
+func TestShellAllowsTeamHubExeAndNormalizesMSYSDrivePaths(t *testing.T) {
+	workspace, _ := shellWorkspace(t)
+	for _, command := range []string{
+		"teamhub.exe message list",
+		"TEAMHUB.EXE message list",
+	} {
+		if decision, _ := Shell(command, workspace, workspace, shellCommands); decision != ShellAllow {
+			t.Fatalf("Shell(%q) = %d, want ShellAllow", command, decision)
+		}
+	}
+	if got := normalizeMSYSDrivePath("/c/Users/alice/work/a.md", `C:\Users\alice\work`); got != `C:\Users\alice\work\a.md` {
+		t.Fatalf("normalizeMSYSDrivePath = %q, want Windows path", got)
+	}
+	if got := normalizeMSYSDrivePath("/tmp/out.md", `C:\Users\alice\work`); got != "/tmp/out.md" {
+		t.Fatalf("normalizeMSYSDrivePath non-drive = %q, want /tmp/out.md", got)
+	}
+	if got := normalizeMSYSDrivePath("/c/Users/alice/work", "/Users/alice/work"); got != "/c/Users/alice/work" {
+		t.Fatalf("normalizeMSYSDrivePath on POSIX workspace = %q", got)
+	}
+}
+
+func TestShellReviewsTeamHubCmd(t *testing.T) {
+	workspace, _ := shellWorkspace(t)
+	for _, command := range []string{
+		"teamhub.cmd message send --content 'x&calc.exe'",
+		"teamhub.cmd message list",
+		"TEAMHUB.CMD message list",
+		"TEAMHUB message list",
+	} {
+		if decision, confirm := Shell(command, workspace, workspace, shellCommands); decision != ShellReview || confirm != "" {
+			t.Errorf("Shell(%q) = (%d, %q), want (%d, \"\")", command, decision, confirm, ShellReview)
+		}
+	}
+}
+
+func TestShellCDNormalizesMSYSDrivePathAndBlocksLinkEscape(t *testing.T) {
+	ws, hasOutsideLink := shellWorkspace(t)
+	if !hasOutsideLink {
+		t.Skip("environment cannot create directory links")
+	}
+	sub := filepath.Join(ws, "notes")
+	subLink := filepath.Join(sub, "escape")
+	if err := workspace.CreateDirectoryLink(t.TempDir(), subLink); err != nil {
+		t.Fatal(err)
+	}
+	// On Windows, exercise the MSYS /c/... form; on POSIX, exercise the
+	// equivalent absolute subdirectory path.
+	cdTarget := sub
+	if runtime.GOOS == "windows" && len(sub) >= 3 && sub[1] == ':' {
+		drive := strings.ToLower(string(sub[0]))
+		cdTarget = "/" + drive + filepath.ToSlash(sub[2:])
+	}
+	cmd := "cd '" + cdTarget + "' && cat <<'EOF' > escape/evil.txt\nhi\nEOF\nteamhub message send --file escape/evil.txt"
+	if decision, _ := Shell(cmd, ws, ws, shellCommands); decision != ShellReview {
+		t.Fatalf("Shell(%q) = %d, want ShellReview", cmd, decision)
+	}
+
+	// Safe write inside the cd target remains allowed when consumed by TeamHub.
+	safe := "cd '" + cdTarget + "' && cat <<'EOF' > safe.txt\nhi\nEOF\nteamhub message send --file safe.txt"
+	if decision, _ := Shell(safe, ws, ws, shellCommands); decision != ShellAllow {
+		t.Fatalf("Shell(%q) = %d, want ShellAllow", safe, decision)
 	}
 }

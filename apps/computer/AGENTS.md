@@ -43,6 +43,56 @@
   - `linger-computer-daemon model-source apply` is the sole atomic writer of
     `model-source.json`, accepting `--claude-path`, `--codex-path`, `--pi-path`,
     and `--bundled-pi-path` to filter and persist non-harness `runtime_paths`.
+  - Signed `localmodels` kit resolution and component updater
+    (`internal/localmodels/kit_manifest.go`, `kit_active.go`, `tool_handle.go`,
+    `kit_unpack.go`, `kit_smoke.go`, `kit_updater.go`): on startup (and in
+    stateless `localmodels`, `model-source`, and `setup-*` CLI paths), the
+    Daemon verifies any `<toolsRoot>/active.json` record
+    (`linger.localmodels-active/v1`) fail-closed against the pinned Ed25519
+    `keyId` registry, Schema v2 compatibility gates (`cliContract` major `3`,
+    `archiveLayout`, `LINGER_APP_VERSION` vs `min/maxLingerVersion`,
+    `minDaemonVersion`, `maxCatalogModels`, required disk/HTTP contracts,
+    managed runtime baselines), and non-symlink `<toolsRoot>/<sha256>/tool.json`
+    integrity, activating it when newer than the bundled baseline and retiring
+    stale or incompatible records on startup while leaving
+    `LINGER_LOCALMODELS_DEV_*` untouched. `Library`, `ModelSource`,
+    `SpeechLibrary`, and `TtsLibrary` share one lock-free atomic `ToolHandle` so
+    in-process kit swaps bump the tool generation and automatically invalidate
+    cached Speech/TTS support probes and TTS voice lists without restarting the
+    Daemon. `KitUpdater` performs silent background metadata-only checks (90 s
+    initial delay plus bounded jitter, 6 h interval; disabled under
+    `LINGER_LOCALMODELS_DEV_*`) against signed channel feeds with region-ordered
+    npm dist-tag fallback, never auto-downloading or auto-applying without an
+    explicit trigger. On apply, it downloads via region-ordered mirrors over
+    `netguard`-hardened HTTPS with exact SHA-256 verification, unpacks safely
+    with POSIX `0700`/`0600` permissions (Windows owner-only private ACLs) and
+    PEP 552 `.pyc` source mtime preservation, runs isolated pre-activation smoke
+    checks (`capabilities --json` and `library status --json`), waits only for
+    active CLI download/load/unload jobs (`ActiveJobCount`) without disturbing
+    active LLM inference leases, persists the verified bundled baseline in
+    `<toolsRoot>/bundled.json` (`linger.localmodels-bundled/v1`) before the
+    first bundled-to-active swap so restarts, rollbacks, incompatible/corrupt
+    `active.json` retirements, and kit GC never lose the baseline, atomically
+    updates `active.json`, `computer.json`
+    (`computerconfig.UpdateLocalModelsTool`), and `ToolHandle`, runs
+    `kit migrate --base-dir <dir> --json`, and verifies live `Library.Refresh`
+    — rolling back automatically to the prior kit and recording
+    `<version>:<sha256>` in `rejected.json` on genuine live failure (while
+    aborting and restoring cleanly without blacklisting when `StopAll` or
+    cancellation interrupts activation). The
+    owner-only control socket exposes `GET /localmodels/kit-update` and
+    `POST /localmodels/kit-update` (`check`, `apply`, `rollback`, `dismiss`),
+    and `linger-computer-daemon localmodels update` delegates to a live Daemon
+    when reachable or runs standalone when offline.
+  - Stateless `linger-computer-daemon localmodels setup-inspect`,
+    `setup-check`, and `prepare` serve pre-enrollment setup. `setup-inspect`
+    prefers one `setup inspect --include-models` fork and falls back to
+    `setup inspect` plus `library status` plus `stack hardware` on older kits.
+    `prepare` downloads and loads under the offline lifecycle lock, waits
+    read-only on a pre-existing `operation.sqlite`, never creates that file,
+    and refuses with `DAEMON_OWNS_STATE` when `GET /localmodels/owner` reports
+    that a live Daemon owns the same state directory. Model-source writes stay
+    on `model-source apply`.
   - Otherwise it never chooses a model on its own: it loads only the downloaded
     model a Run names, never downloads a model, and never unloads another one to
     make room. Fit, placement and recommendation come from `localmodels`.
@@ -231,6 +281,21 @@
   the Daemon classifies the abort as `failed` with `context_too_long` /
   `contextWindowExceeded`, while caller/scheduler cancellation still takes
   precedence).
+- For every completed Pi assistant turn with usage data, the managed extension
+  (`tools/pi-mcp.mjs`) emits fire-and-forget `linger.kv_cache` status telemetry
+  and the Daemon logs `pi.turn.kv_cache` (`operation_id`, 0-based `turn_index`,
+  `provider`, `model`, `engine` distinguishing `polystrata`, `mlx`, `llama.cpp`, and
+  cloud/provider IDs, `input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+  `prompt_tokens`, `output_tokens`, `kv_hit_ratio`, and `deferred_tools_loaded`)
+  without mutating prompts, tool declarations, or request routing.
+- On Pi, managed loopback MCP servers (including `computer`, which exposes
+  `ui_exec` with a compact OS-scoped static stub and `ui_reset`, injecting the
+  full `ui_guide` playbook lazily on the first `ui_exec` call) default to
+  `exposure: "direct"` and reorder lexicographically at the tail of `tools[]`
+  (`applyOrderedActiveTools`), while `--tools` retains `tool_search,mcp__*` for
+  deferred-server and rolling-upgrade compatibility and `pi-mcp.mjs` strips
+  `tool_search` whenever no deferred server is configured so `WarmupPiPrefix`
+  and every turn of a Run declare an identical static tool schema.
 
 - Default tests use deterministic providers and real fixture child processes;
   they never call a live model.
@@ -240,6 +305,34 @@
 - A wire request never supplies a local path, executable, environment, or
   credential. Resolve canonical workspace grants before invoking an
   installed Runtime provider.
+- Runtime isolation and sandboxing enforce defense-in-depth across every local
+  provider:
+  - `provider.RuntimeSecurityCapabilities` (mirrored in TeamHub Look Around and
+    Agent Service `runner-look-around`) gates `PolicyModeReadOnlySweep` fail-closed
+    with `LOOK_AROUND_RUNTIME_UNSUPPORTED` unless the runtime has hard read-only
+    enforcement (`codex`, `claude`, `pi`, `antigravity`). Cursor discovery accepts
+    only `cursor-agent` (never an unverified bare `agent` binary on `PATH`).
+  - BYOR ACP runtimes (`gemini`, `cursor`, `opencode`, `hermes`) run inside
+    hashed per-`(TenantID, OwnerActorID, AgentID, ScopeID, ProviderType)`
+    isolated `RuntimeHome` directories (`internal/workspace/byor_home.go`) that
+    project only minimal auth files without inheriting host ambient MCP servers
+    or auto-approve settings, and launch with managed safety arguments
+    (`internal/provider/native/byor_acp.go`).
+  - Antigravity projects `settings.json` through a strict JSON allowlist
+    (`internal/workspace/antigravity_home.go`), enforces fail-closed `PreToolUse`
+    hooks across macOS, Linux, and Windows (expanding to `"*"` under
+    `PolicyModeReadOnlySweep` and calling `permission.EvaluateReadOnlySweep`),
+    and seals the managed hook directory read-only (POSIX mode bits and Windows
+    protected DACLs).
+  - Subprocess environments use a minimal allowlist
+    (`internal/computerconfig/environment.go`, with optional validated
+    `env_passthrough` in `computer.json` and per-runtime scoped BYOR API keys),
+    and child runs are wrapped by OS-level sandboxing
+    (`internal/process/sandbox`: macOS Seatbelt, Linux Landlock via
+    `linger-computer-daemon sandbox-exec` with `bwrap` fallback, and Windows
+    DACL sealing plus restricted token support), while Codex launches with
+    `sandbox_mode="read-only"` during `read_only_sweep` and
+    `sandbox_mode="workspace-write"` otherwise.
 - The `feishu_mail` Computer tool (`localtools.FeishuMail`) runs the owner's
   own lark-cli for TeamHub's Feishu Mail. It finds lark-cli where Runtime
   discovery looks (`provider.ExecutableCandidates`: PATH, `~/.local/bin`,
@@ -273,7 +366,11 @@
   native ScreenCaptureKit per-window capture streams (displaying macOS's
   system menu bar screen-sharing indicator with no custom border overlay) and
   report active apps and stop commands to the Desktop purple tray indicator
-  (`apps/desktop/src/main/tray.ts`, `tray-icon.ts`, `tray-menu.ts`).
+  (`apps/desktop/src/main/tray.ts`, `tray-icon.ts`, `tray-menu.ts`). The same
+  helper binary also exposes a ScreenCaptureKit-free `--query-daemon` JSON-line
+  mode used by `internal/linger/localtools/cua_mac_query_darwin.go` (mirrored in
+  embedded `mac_cg_query_darwin.swift` for unbundled developer runs, with
+  automatic fallback to `/usr/bin/osascript`).
 - The bundled sculpted purple `cua-driver` cursor theme lives at
   `apps/computer/assets/cursor-themes/com.heylinger.cursor.purple.cua-theme`
   and is deterministically regenerated via

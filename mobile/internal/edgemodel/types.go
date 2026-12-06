@@ -212,6 +212,7 @@ type DecisionTriageInput struct {
 	Rationale   string   `json:"rationale,omitempty"`
 	Input       string   `json:"input,omitempty"`
 	Patch       string   `json:"patch,omitempty"`
+	Script      string   `json:"script,omitempty"`
 	Command     string   `json:"command,omitempty"`
 	Prompt      string   `json:"prompt,omitempty"`
 	Detail      string   `json:"detail,omitempty"`

@@ -230,8 +230,16 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 	}), func() {
 		components.StatusDotPill(c, i18n.ModelSourceLabel(msMode), components.ToneBrand)
 	}, func() {
-		// Smooth borderless pill 3-column switcher tray with elevated active pill thumb.
-		ui.Row(c).FillWidth().Background(ex.MutedBg).Radius(999).Padding(3, 3).Gap(2).Children(func() {
+		// V3 Swiss Ceramic 3-column model source switcher with sculpted active thumb.
+		trackBg := ex.MutedBg
+		if t.Dark {
+			trackBg = t.Background
+		}
+		tray := ui.Row(c).FillWidth().Background(trackBg).Radius(14).Padding(3, 3).Gap(2)
+		if t.Dark {
+			tray.Border(1, ex.SubtleBorder)
+		}
+		tray.Children(func() {
 			for _, m := range []string{"local", "subscription", "byok"} {
 				m := m
 				isCurrent := strings.EqualFold(msMode, m)
@@ -239,7 +247,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 				disabled := activeCompID == "" || msBusy
 				fg := t.TextMuted
 				if isCurrent {
-					fg = t.Text
+					fg = ex.BrandText
 				}
 				btn := ui.Row(c.Key("ms_" + m)).Grow(1).Basis(0).MinHeight(theme.TouchTarget).
 					AlignItems(ui.Center).Justify(ui.Center).
@@ -255,11 +263,11 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					innerBg = t.SurfacePressed
 				}
 				btn.Children(func() {
-					thumb := ui.Row(c).FillWidth().Height(36).PaddingX(8).Radius(999).Background(innerBg).
+					thumb := ui.Row(c).FillWidth().Height(36).PaddingX(8).Radius(11).Background(innerBg).
 						AlignItems(ui.Center).Justify(ui.Center).Gap(5)
 					if isCurrent {
 						if t.Dark {
-							thumb.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
+							thumb.Border(0.75, ex.SubtleBorder).InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 						} else {
 							thumb.Shadow(0, 1, 4, 0, ex.CardShadow)
 						}

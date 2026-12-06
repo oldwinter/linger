@@ -1170,4 +1170,520 @@ describe("BundleUpdaterModule", () => {
     expect(leftovers.filter((name) => name.includes(".part"))).toEqual([]);
     await host3.stop("quit");
   });
+
+  it("blocks cross-channel manifest replay, SSRF redirects to restricted hosts, and mismatched compatIndex fallbacks", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const dummyRef = {
+      artifactId: "x-111111111111",
+      format: "tar.zst" as const,
+      url: "https://cdn.example.com/x.tar.zst",
+      sha256: "a".repeat(64),
+      size: 10,
+    };
+    const makeManifest = (
+      overrides: Partial<AppManifestV3> = {},
+    ): AppManifestV3 => ({
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.3.0",
+      appVersion: "0.3.0",
+      publishedAt: "2026-12-05T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 1,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.3.0",
+          inputHash: "1".repeat(64),
+          artifact: dummyRef,
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.3.0",
+          inputHash: "2".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+      },
+      ...overrides,
+    });
+
+    // 1. Cross-channel replay: canary manifest served on stable channel is rejected.
+    const home1 = await makeTempDir("linger-updater-chan-");
+    const canarySigned = makeSignedPayload(
+      makeManifest({ channel: "canary" }),
+      privateKey,
+    );
+    const updater1 = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        return u.endsWith(".sig")
+          ? new Response(canarySigned.sig, { status: 200 })
+          : new Response(new Uint8Array(canarySigned.bytes), { status: 200 });
+      },
+    });
+    const host1 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        new BundleStoreModule({ home: home1, target: "darwin-arm64" }),
+        updater1,
+      ],
+      {
+        config: new ConfigStore(path.join(home1, "config.json"), {
+          updateFeedUrl: "https://cdn.example.com/linger",
+          updateChannel: "stable",
+          installId: "chan-test",
+        }),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host1.start();
+    await updater1.check();
+    expect(updater1.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/channel mismatch/i),
+    });
+    await host1.stop("quit");
+
+    // 2. SSRF redirect to cloud metadata IP is rejected.
+    const home2 = await makeTempDir("linger-updater-ssrf-");
+    const updater2 = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://169.254.169.254/latest/meta-data/" },
+        }),
+    });
+    const host2 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        new BundleStoreModule({ home: home2, target: "darwin-arm64" }),
+        updater2,
+      ],
+      {
+        config: new ConfigStore(path.join(home2, "config.json"), {
+          updateFeedUrl: "https://cdn.example.com/linger",
+          updateChannel: "stable",
+          installId: "ssrf-test",
+        }),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host2.start();
+    await updater2.check();
+    expect(updater2.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/restricted host/i),
+    });
+    await host2.stop("quit");
+
+    // 3. Mismatched compatIndex fallback appVersion is rejected.
+    const home3 = await makeTempDir("linger-updater-compat-");
+    const rootSigned = makeSignedPayload(
+      makeManifest({
+        appVersion: "0.4.0",
+        compat: {
+          minShellVersion: "0.4.0",
+          minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+          runnerGatewayProtocol: 1,
+          dbSchemaEpoch: 1,
+          rollbackSafe: true,
+        },
+        compatIndex: [
+          {
+            maxShellVersion: "0.3.9",
+            appVersion: "0.2.18",
+            manifestUrl:
+              "https://cdn.example.com/linger/fallback/app-manifest.json",
+            signatureUrl:
+              "https://cdn.example.com/linger/fallback/app-manifest.json.sig",
+          },
+        ],
+      }),
+      privateKey,
+    );
+    const mismatchedFallback = makeSignedPayload(
+      makeManifest({ appVersion: "0.2.10" }),
+      privateKey,
+    );
+    const updater3 = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (u.includes("/fallback/")) {
+          return u.endsWith(".sig")
+            ? new Response(mismatchedFallback.sig, { status: 200 })
+            : new Response(new Uint8Array(mismatchedFallback.bytes), {
+                status: 200,
+              });
+        }
+        return u.endsWith(".sig")
+          ? new Response(rootSigned.sig, { status: 200 })
+          : new Response(new Uint8Array(rootSigned.bytes), { status: 200 });
+      },
+    });
+    const host3 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        new BundleStoreModule({ home: home3, target: "darwin-arm64" }),
+        updater3,
+      ],
+      {
+        config: new ConfigStore(path.join(home3, "config.json"), {
+          updateFeedUrl: "https://cdn.example.com/linger",
+          updateChannel: "stable",
+          installId: "compat-test",
+        }),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host3.start();
+    await updater3.check();
+    expect(updater3.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/compatIndex/i),
+    });
+    await host3.stop("quit");
+  });
+
+  it("throttles downloading progress broadcasts to 250ms across 500-chunk streams while always emitting terminal progress and staged state", async () => {
+    const home = await makeTempDir("linger-updater-throttle-");
+    const payload = await makeTempDir("linger-updater-throttle-p-");
+    const out = await makeTempDir("linger-updater-throttle-out-");
+    // Create an archive large enough to split into 500 non-empty chunks.
+    await writeFile(
+      path.join(payload, "bundle.txt"),
+      Array.from({ length: 1_500 }, (_, i) => `row-${i}-${i * 17}`).join("\n"),
+      "utf8",
+    );
+    const pack = await packDeterministicTarZst(payload, out, "web");
+    const archiveBytes = await readFile(pack.filePath);
+    expect(archiveBytes.byteLength).toBeGreaterThanOrEqual(500);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const make500ChunkStream = (
+      bytes: Buffer,
+      onChunk?: (index: number) => void,
+    ): ReadableStream<Uint8Array> => {
+      const chunkCount = 500;
+      const baseSize = Math.floor(bytes.byteLength / chunkCount);
+      let index = 0;
+      let offset = 0;
+      return new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (index >= chunkCount) {
+              controller.close();
+              return;
+            }
+            const isLast = index === chunkCount - 1;
+            const end = isLast ? bytes.byteLength : offset + baseSize;
+            const slice = new Uint8Array(bytes.subarray(offset, end));
+            offset = end;
+            onChunk?.(index);
+            index += 1;
+            controller.enqueue(slice);
+          },
+        },
+        { highWaterMark: 1 },
+      );
+    };
+
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.2.40",
+      appVersion: "0.2.40",
+      publishedAt: "2026-12-06T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: `sha256:${"d".repeat(64)}`,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.2.40",
+          inputHash: "a".repeat(64),
+          artifact: {
+            artifactId: "web-throttle",
+            format: "tar.zst",
+            url: "https://cdn.example.com/linger/artifacts/web-throttle.tar.zst",
+            sha256: pack.sha256,
+            size: pack.size,
+          },
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.2.40",
+          inputHash: "b".repeat(64),
+          targets: {
+            "darwin-arm64": {
+              artifactId: "backend-cached",
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/artifacts/backend.tar.zst",
+              sha256: pack.sha256,
+              size: pack.size,
+            },
+          },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.40",
+          inputHash: "c".repeat(64),
+          targets: {
+            "darwin-arm64": {
+              artifactId: "node-deps-cached",
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/artifacts/node-deps.tar.zst",
+              sha256: pack.sha256,
+              size: pack.size,
+            },
+          },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "throttle-test",
+    });
+
+    // Simulate 500 chunks arriving over 1,000 ms (2 ms per chunk).
+    let nowMs = 10_000;
+    const bus = new EventBus();
+    const emittedDownloads: Array<{
+      readonly at: number;
+      readonly bytesDownloaded: number;
+      readonly bytesTotal: number;
+    }> = [];
+    const emittedKinds: string[] = [];
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      now: () => nowMs,
+      fetch: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith(".sig")) {
+          return new Response(signed.sig, { status: 200 });
+        }
+        if (url.endsWith("manifest.json")) {
+          return new Response(new Uint8Array(signed.bytes), { status: 200 });
+        }
+        return new Response(
+          make500ChunkStream(archiveBytes, () => {
+            nowMs += 2;
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    bus.on("bundle.update_changed", (kind) => {
+      emittedKinds.push(kind);
+      const st = updater.state();
+      if (st.kind === "downloading") {
+        emittedDownloads.push({
+          at: nowMs,
+          bytesDownloaded: st.bytesDownloaded,
+          bytesTotal: st.bytesTotal,
+        });
+      }
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      // Pre-stage backend and node-native-deps so only `web` downloads in 500 chunks.
+      await store.stageModuleArchive(
+        "backend",
+        "backend-cached",
+        pack.filePath,
+        pack.sha256,
+      );
+      await store.stageNodeDepsArchive(
+        `nd-${"d".repeat(16)}`,
+        pack.filePath,
+        pack.sha256,
+      );
+
+      await updater.check();
+
+      expect(updater.state()).toEqual({
+        kind: "staged",
+        version: "0.2.40",
+        changedModules: ["web"],
+      });
+      // Initial 0-byte transition + throttled intermediate progress (<= 4/sec) + terminal 100% emit.
+      const intermediateDownloads = emittedDownloads.slice(1, -1);
+      expect(intermediateDownloads.length).toBeLessThanOrEqual(4);
+      expect(emittedDownloads.length).toBeGreaterThanOrEqual(2);
+      expect(emittedDownloads.length).toBeLessThanOrEqual(6);
+      expect(emittedDownloads[0]?.bytesDownloaded).toBe(0);
+      expect(emittedDownloads.at(-1)?.bytesDownloaded).toBe(pack.size);
+      // Every non-terminal progress emit after the initial one is spaced >= 250ms apart.
+      for (let i = 1; i < emittedDownloads.length - 1; i += 1) {
+        expect(
+          emittedDownloads[i]!.at - emittedDownloads[i - 1]!.at,
+        ).toBeGreaterThanOrEqual(250);
+      }
+      expect(emittedKinds[0]).toBe("checking");
+      expect(emittedKinds.at(-1)).toBe("staged");
+
+      // Fast 500-chunk burst (< 250ms elapsed): emits only initial 0B + terminal 100% downloading events.
+      await rm(path.join(store.releasesDir, "0.2.40"), {
+        recursive: true,
+        force: true,
+      });
+      await rm(path.join(store.storeDir, "web"), {
+        recursive: true,
+        force: true,
+      });
+      bus.emit("release.committed", "0.2.40");
+      emittedDownloads.length = 0;
+      const burstUpdater = new BundleUpdaterModule({
+        shellVersion: "0.2.0",
+        target: "darwin-arm64",
+        enabled: true,
+        checkDelayMs: 60 * 60_000,
+        publicKey: publicPem,
+        now: () => 50_000,
+        fetch: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.endsWith(".sig")) {
+            return new Response(signed.sig, { status: 200 });
+          }
+          if (url.endsWith("manifest.json")) {
+            return new Response(new Uint8Array(signed.bytes), { status: 200 });
+          }
+          return new Response(make500ChunkStream(archiveBytes), {
+            status: 200,
+          });
+        },
+      });
+      const burstBus = new EventBus();
+      const burstDownloads: number[] = [];
+      burstBus.on("bundle.update_changed", () => {
+        const st = burstUpdater.state();
+        if (st.kind === "downloading") {
+          burstDownloads.push(st.bytesDownloaded);
+        }
+      });
+      const burstHost = new ModuleHost(
+        [
+          {
+            name: "Config",
+            dependsOn: [],
+            start: async () => {},
+            stop: async () => {},
+          },
+          store,
+          burstUpdater,
+        ],
+        { config, log: noopLog, bus: burstBus },
+      );
+      await burstHost.start();
+      try {
+        await burstUpdater.check();
+        expect(burstDownloads).toEqual([0, pack.size]);
+      } finally {
+        await burstHost.stop("quit");
+      }
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

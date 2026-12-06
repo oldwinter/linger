@@ -56,6 +56,10 @@ type diskModelRecord struct {
 	API              string
 	DeployDir        string
 	APIKeyFile       string
+	Engine           string
+	Pool             string
+	SlotsURL         string
+	MetricsURL       string
 	ContextTokens    uint64
 	Vision           bool
 	ReasoningEfforts []string
@@ -80,13 +84,17 @@ type rawRuntimeIndex struct {
 }
 
 type rawRuntimeIndexModel struct {
-	ID         string `json:"id"`
-	State      string `json:"state"`
-	PiModel    string `json:"pi_model"`
-	BaseURL    string `json:"base_url"`
-	HealthURL  string `json:"health_url"`
-	APIKeyFile string `json:"api_key_file"`
-	ErrorCode  string `json:"error_code"`
+	ID         string  `json:"id"`
+	State      string  `json:"state"`
+	Pool       string  `json:"pool"`
+	Engine     string  `json:"engine"`
+	PiModel    string  `json:"pi_model"`
+	BaseURL    string  `json:"base_url"`
+	HealthURL  string  `json:"health_url"`
+	SlotsURL   *string `json:"slots_url"`
+	MetricsURL *string `json:"metrics_url"`
+	APIKeyFile string  `json:"api_key_file"`
+	ErrorCode  string  `json:"error_code"`
 	Error      *struct {
 		Code string `json:"code"`
 	} `json:"error"`
@@ -127,16 +135,23 @@ type rawDiskModelRecord struct {
 			ModelID     string `json:"model_id"`
 		} `json:"model"`
 		Launch *struct {
-			Window any `json:"window"`
-			Vision any `json:"vision"`
+			Window  any    `json:"window"`
+			Vision  any    `json:"vision"`
+			Runtime string `json:"runtime"`
 		} `json:"launch"`
 		Endpoint *struct {
-			BaseURL string `json:"base_url"`
-			Model   string `json:"model"`
+			BaseURL     string  `json:"base_url"`
+			Model       string  `json:"model"`
+			SlotsPath   *string `json:"slots_path"`
+			MetricsPath *string `json:"metrics_path"`
 		} `json:"endpoint"`
 		Service *struct {
 			DeployDir string `json:"deploy_dir"`
 		} `json:"service"`
+		Placement *struct {
+			Pool string `json:"pool"`
+		} `json:"placement"`
+		Engine json.RawMessage `json:"engine"`
 	} `json:"plan"`
 	Registration *struct {
 		Kind       string `json:"kind"`
@@ -328,12 +343,24 @@ func parseRuntimeIndexModel(doc rawRuntimeIndexModel) (diskModelRecord, bool) {
 	if !ok {
 		return diskModelRecord{}, false
 	}
+	rawEngine := strings.TrimSpace(doc.Engine)
+	if rawEngine == "" && piSpec != nil {
+		rawEngine = strings.TrimSpace(piSpec.Engine)
+	}
+	normalizedEngine := ""
+	if rawEngine != "" {
+		normalizedEngine = normalizeEngineName(rawEngine)
+	}
 	rec := diskModelRecord{
-		ID:        id,
-		State:     strings.TrimSpace(doc.State),
-		BaseURL:   strings.TrimSpace(doc.BaseURL),
-		HealthURL: strings.TrimSpace(doc.HealthURL),
-		PiSpec:    piSpec,
+		ID:         id,
+		State:      strings.TrimSpace(doc.State),
+		Pool:       strings.TrimSpace(doc.Pool),
+		Engine:     normalizedEngine,
+		BaseURL:    strings.TrimSpace(doc.BaseURL),
+		HealthURL:  strings.TrimSpace(doc.HealthURL),
+		SlotsURL:   derefString(doc.SlotsURL),
+		MetricsURL: derefString(doc.MetricsURL),
+		PiSpec:     piSpec,
 	}
 	if apiKeyFile := strings.TrimSpace(doc.APIKeyFile); isSafeAbsolutePath(apiKeyFile) {
 		rec.APIKeyFile = filepath.Clean(apiKeyFile)
@@ -509,10 +536,24 @@ func parseDiskModelRecord(raw []byte) (diskModelRecord, bool) {
 		ID:    id,
 		State: strings.TrimSpace(doc.State),
 	}
+	hasExplicitPlanEngine := false
 	if doc.Plan != nil {
 		if doc.Plan.Endpoint != nil {
 			rec.BaseURL = strings.TrimSpace(doc.Plan.Endpoint.BaseURL)
 			rec.ServedModel = strings.TrimSpace(doc.Plan.Endpoint.Model)
+			rec.SlotsURL = derefString(doc.Plan.Endpoint.SlotsPath)
+			rec.MetricsURL = derefString(doc.Plan.Endpoint.MetricsPath)
+		}
+		launchRuntime := ""
+		if doc.Plan.Launch != nil {
+			launchRuntime = doc.Plan.Launch.Runtime
+		}
+		trimmedPlanEngine := bytes.TrimSpace(doc.Plan.Engine)
+		hasExplicitPlanEngine = (len(trimmedPlanEngine) > 0 && !bytes.Equal(trimmedPlanEngine, []byte("null"))) ||
+			strings.TrimSpace(launchRuntime) != ""
+		rec.Engine = engineFromPlan(doc.Plan.Engine, launchRuntime)
+		if doc.Plan.Placement != nil {
+			rec.Pool = strings.TrimSpace(doc.Plan.Placement.Pool)
 		}
 		if doc.Plan.Model != nil {
 			rec.DisplayName = strings.TrimSpace(doc.Plan.Model.DisplayName)
@@ -570,6 +611,9 @@ func parseDiskModelRecord(raw []byte) (diskModelRecord, bool) {
 		return diskModelRecord{}, false
 	}
 	rec.PiSpec = piSpec
+	if piSpec != nil && strings.TrimSpace(piSpec.Engine) != "" && (!hasExplicitPlanEngine || rec.Engine == "") {
+		rec.Engine = normalizeEngineName(piSpec.Engine)
+	}
 
 	piModel := strings.TrimSpace(doc.PiModel)
 	if piModel == "" && doc.Registration != nil {
@@ -696,6 +740,27 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		if spec.APIKeyFile == "" {
 			spec.APIKeyFile = rec.APIKeyFile
 		}
+		if strings.TrimSpace(spec.Engine) == "" && rec.Engine != "" {
+			spec.Engine = rec.Engine
+		}
+		if isOMLXSpec(spec) {
+			if strings.TrimSpace(spec.Family) == "" {
+				spec.Family = DetectOMLXModelFamily(spec.Model, "")
+			}
+			if len(spec.Efforts) == 0 || strings.TrimSpace(spec.DefaultEffort) == "" {
+				ctxTokens := spec.ContextTokens
+				if ctxTokens == 0 {
+					ctxTokens = defaultLocalContext
+				}
+				profile := ResolveOMLXProfile(spec.Model, spec.Family, ctxTokens)
+				if len(spec.Efforts) == 0 {
+					spec.Efforts = slices.Clone(profile.Efforts)
+				}
+				if strings.TrimSpace(spec.DefaultEffort) == "" {
+					spec.DefaultEffort = ResolveLocalDefaultEffort(spec.Efforts, profile.DefaultEffort)
+				}
+			}
+		}
 		return spec, true
 	}
 
@@ -725,8 +790,20 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		ctxTokens = defaultLocalContext
 	}
 	efforts := rec.ReasoningEfforts
-	if len(efforts) == 0 {
-		efforts = []string{"low", "medium", "high"}
+	family := ""
+	var defaultEffort string
+	if rec.Engine == EngineOMLX || rec.Engine == EngineMLX {
+		family = DetectOMLXModelFamily(servedModel, "")
+		profile := ResolveOMLXProfile(servedModel, family, ctxTokens)
+		if len(efforts) == 0 {
+			efforts = slices.Clone(profile.Efforts)
+		}
+		defaultEffort = ResolveLocalDefaultEffort(efforts, profile.DefaultEffort)
+	} else {
+		if len(efforts) == 0 {
+			efforts = []string{"low", "medium", "high"}
+		}
+		defaultEffort = ResolveLocalDefaultEffort(efforts, "")
 	}
 	return DirectPiModelSpec{
 		Provider:      providerID,
@@ -738,8 +815,10 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		ContextTokens: ctxTokens,
 		Vision:        rec.Vision,
 		Efforts:       efforts,
-		DefaultEffort: ResolveLocalDefaultEffort(efforts, ""),
+		DefaultEffort: defaultEffort,
 		APIKeyFile:    rec.APIKeyFile,
+		Engine:        rec.Engine,
+		Family:        family,
 	}, true
 }
 

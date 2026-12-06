@@ -16,6 +16,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
+import { formatArenaForgeError } from "./formatters";
 import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import { useRunCyberDebateMutation } from "./queries";
 import type {
@@ -202,7 +203,7 @@ export function CyberDebatePanel({
       setResult(debateResult);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to run cyber debate.",
+        formatArenaForgeError(error, t(m.debateErrorFallback), t),
       );
     } finally {
       if (abortRef.current === controller) {
@@ -212,7 +213,37 @@ export function CyberDebatePanel({
   }
 
   function handleCancelDebate() {
-    abortRef.current?.abort(new Error("Debate cancelled by user."));
+    abortRef.current?.abort(new Error(t(m.debateCancelled)));
+  }
+
+  function displayPersonaName(persona: DebatePersonaConfig): string {
+    switch (persona.presetId) {
+      case "sharp_pm":
+        return t(m.personaSharpPmName);
+      case "paranoid_security":
+        return t(m.personaParanoidSecurityName);
+      case "pragmatic_architect":
+        return t(m.personaPragmaticArchitectName);
+      case "cost_controller":
+        return t(m.personaCostControllerName);
+      default:
+        return persona.name;
+    }
+  }
+
+  function displayPersonaRole(persona: DebatePersonaConfig): string {
+    switch (persona.presetId) {
+      case "sharp_pm":
+        return t(m.personaSharpPmRole);
+      case "paranoid_security":
+        return t(m.personaParanoidSecurityRole);
+      case "pragmatic_architect":
+        return t(m.personaPragmaticArchitectRole);
+      case "cost_controller":
+        return t(m.personaCostControllerRole);
+      default:
+        return persona.roleLabel;
+    }
   }
 
   const canStart =
@@ -306,6 +337,7 @@ export function CyberDebatePanel({
               {t(m.debatePersonasHeading)}
             </span>
             <Button
+              aria-expanded={showCustomForm}
               onClick={() => setShowCustomForm((open) => !open)}
               size="compact"
               tone="ghost"
@@ -317,10 +349,12 @@ export function CyberDebatePanel({
           <div className="mt-2 flex flex-wrap gap-2">
             {resolvedPersonas.map((persona) => {
               const selected = selectedIds.includes(persona.id);
+              const personaName = displayPersonaName(persona);
+              const personaRole = displayPersonaRole(persona);
               return (
                 <div
                   className={cn(
-                    "flex items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors",
+                    "flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border p-1 transition-colors",
                     selected
                       ? "border-app-accent-border bg-app-accent-surface"
                       : "border-border bg-card",
@@ -330,22 +364,24 @@ export function CyberDebatePanel({
                   <button
                     aria-pressed={selected}
                     className={cn(
-                      "text-left text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "inline-flex min-h-9 min-w-0 cursor-pointer items-center rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors hover:bg-app-hover/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none md:min-h-8",
                       selected ? "text-app-accent-text" : "text-app-muted",
                     )}
                     data-persona-chip={persona.id}
                     onClick={() => togglePersona(persona.id)}
                     type="button"
                   >
-                    {persona.name}
-                    <span className="ml-1 font-normal text-muted-foreground">
-                      ({persona.roleLabel})
+                    <span className="min-w-0">
+                      {personaName}
+                      <span className="ml-1 font-normal text-muted-foreground">
+                        ({personaRole})
+                      </span>
                     </span>
                   </button>
                   {selected ? (
                     <select
-                      aria-label={`${persona.name} ${t(m.debateModelLabel)}`}
-                      className="rounded border border-border bg-app-surface px-1.5 py-0.5 text-xs text-foreground disabled:opacity-50"
+                      aria-label={`${personaName} ${t(m.debateModelLabel)}`}
+                      className="min-h-9 max-w-full min-w-0 rounded-md border border-border bg-app-surface px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 md:min-h-8"
                       disabled={models.length === 0}
                       onChange={(event) =>
                         updatePersonaModel(persona.id, event.target.value)
@@ -370,7 +406,7 @@ export function CyberDebatePanel({
 
           {showCustomForm ? (
             <div className="mt-3 grid gap-2 rounded-lg border border-border bg-app-surface-soft p-3 md:grid-cols-3">
-              <div>
+              <div className="min-w-0">
                 <label
                   className="mb-1 block text-xs font-medium text-app-ink"
                   htmlFor={customNameId}
@@ -378,13 +414,13 @@ export function CyberDebatePanel({
                   {t(m.debateCustomPersonaName)}
                 </label>
                 <input
-                  className="w-full rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground"
+                  className="w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={customNameId}
                   onChange={(event) => setCustomName(event.target.value)}
                   value={customName}
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label
                   className="mb-1 block text-xs font-medium text-app-ink"
                   htmlFor={customRoleId}
@@ -392,22 +428,22 @@ export function CyberDebatePanel({
                   {t(m.debateCustomPersonaRole)}
                 </label>
                 <input
-                  className="w-full rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground"
+                  className="w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={customRoleId}
                   onChange={(event) => setCustomRole(event.target.value)}
                   value={customRole}
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label
                   className="mb-1 block text-xs font-medium text-app-ink"
                   htmlFor={customPromptId}
                 >
                   {t(m.debateCustomPersonaPrompt)}
                 </label>
-                <div className="flex gap-2">
+                <div className="flex flex-col gap-2 sm:flex-row">
                   <input
-                    className="w-full rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground"
+                    className="min-w-0 flex-1 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     id={customPromptId}
                     onChange={(event) => setCustomPrompt(event.target.value)}
                     value={customPrompt}
@@ -431,15 +467,15 @@ export function CyberDebatePanel({
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <label
-              className="text-xs font-medium text-app-muted"
+              className="shrink-0 text-xs font-medium text-app-muted"
               htmlFor={moderatorId}
             >
               {t(m.debateModeratorLabel)}
             </label>
             <select
-              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
+              className="max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               disabled={models.length === 0}
               id={moderatorId}
               onChange={(event) => setModeratorModelId(event.target.value)}
@@ -456,7 +492,7 @@ export function CyberDebatePanel({
               )}
             </select>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {activePersonas.length < 2 ? (
               <span className="text-xs text-app-warning">
                 {t(m.debateMinPersonasHint)}
@@ -474,7 +510,9 @@ export function CyberDebatePanel({
               onClick={() => void handleStartDebate()}
               tone="primary"
             >
-              <Icon icon={PlayIcon} size={14} />
+              {debateMutation.isPending ? null : (
+                <Icon icon={PlayIcon} size={14} />
+              )}
               <span>
                 {debateMutation.isPending
                   ? t(m.debateRunning)
@@ -513,13 +551,13 @@ export function CyberDebatePanel({
             </p>
 
             <div className="mt-4 grid gap-3 md:grid-cols-3">
-              <div className="rounded-lg border border-border bg-card p-3">
+              <div className="min-w-0 rounded-lg border border-border bg-card p-3">
                 <h4 className="flex items-center gap-1.5 text-xs font-semibold text-app-success">
                   <Icon icon={CheckmarkCircle02Icon} size={14} />
                   <span>{t(m.debateConsensusHeading)}</span>
                 </h4>
                 {result.synthesis.consensus.length > 0 ? (
-                  <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-foreground">
+                  <ul className="mt-2 list-disc space-y-1 break-words pl-4 text-xs text-foreground">
                     {result.synthesis.consensus.map((item) => (
                       <li key={item}>{item}</li>
                     ))}
@@ -531,7 +569,7 @@ export function CyberDebatePanel({
                 )}
               </div>
 
-              <div className="rounded-lg border border-border bg-card p-3">
+              <div className="min-w-0 rounded-lg border border-border bg-card p-3">
                 <h4 className="text-xs font-semibold text-app-warning">
                   {t(m.debateDivergencesHeading)}
                 </h4>
@@ -542,10 +580,10 @@ export function CyberDebatePanel({
                         className="rounded-md bg-app-surface-soft p-2"
                         key={div.topic}
                       >
-                        <div className="text-xs font-medium text-app-ink">
+                        <div className="break-words text-xs font-medium text-app-ink">
                           {div.topic}
                         </div>
-                        <ul className="mt-1 space-y-1 text-xs text-muted-foreground">
+                        <ul className="mt-1 space-y-1 break-words text-xs text-muted-foreground">
                           {div.positions.map((pos) => (
                             <li key={`${div.topic}:${pos.personaId}`}>
                               <span className="font-medium text-foreground">
@@ -565,12 +603,12 @@ export function CyberDebatePanel({
                 )}
               </div>
 
-              <div className="rounded-lg border border-border bg-card p-3">
+              <div className="min-w-0 rounded-lg border border-border bg-card p-3">
                 <h4 className="text-xs font-semibold text-app-ink">
                   {t(m.debateNextStepsHeading)}
                 </h4>
                 {result.synthesis.recommendedNextSteps.length > 0 ? (
-                  <ol className="mt-2 list-decimal space-y-1 pl-4 text-xs text-foreground">
+                  <ol className="mt-2 list-decimal space-y-1 break-words pl-4 text-xs text-foreground">
                     {result.synthesis.recommendedNextSteps.map((step) => (
                       <li key={step}>{step}</li>
                     ))}
@@ -600,11 +638,11 @@ export function CyberDebatePanel({
                   <div className="grid gap-2 md:grid-cols-2">
                     {round.turns.map((turn) => (
                       <article
-                        className="rounded-lg border border-border bg-card p-3"
+                        className="min-w-0 rounded-lg border border-border bg-card p-3"
                         key={turn.turnId}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
+                          <div className="min-w-0">
                             <span className="text-xs font-semibold text-app-ink">
                               {turn.personaName}
                             </span>
@@ -612,7 +650,7 @@ export function CyberDebatePanel({
                               {turn.roleLabel}
                             </span>
                           </div>
-                          <span className="text-xs tabular-nums text-muted-foreground">
+                          <span className="break-all text-xs tabular-nums text-muted-foreground">
                             {turn.modelId} ·{" "}
                             {t(m.debateTokensMeta, {
                               tokens: turn.promptTokens + turn.completionTokens,
@@ -620,7 +658,7 @@ export function CyberDebatePanel({
                             })}
                           </span>
                         </div>
-                        <p className="mt-2 whitespace-pre-wrap text-xs leading-5 text-foreground">
+                        <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-5 text-foreground">
                           {turn.content}
                         </p>
                       </article>

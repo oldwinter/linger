@@ -91,8 +91,17 @@ type Service struct {
 	// canvasDraftSyncs holds, per Document, the timer that saves its draft
 	// ahead once it stops changing.
 	canvasDraftSyncs sync.Map
+	// documentLocksMu guards documentLocks for serializing concurrent live tool
+	// calls that target the same Document without holding a database connection.
+	documentLocksMu sync.Mutex
+	documentLocks   map[string]*voiceLiveDocumentLock
 	// saveMailCanvasDraft overrides s.agentConnectedApps.SaveMailCanvasDraft in unit tests.
 	saveMailCanvasDraft func(ctx context.Context, token, connectionID, target, draftID string, built agentconnectedapps.CanvasDraft) (composio.GmailDraft, error)
+}
+
+type voiceLiveDocumentLock struct {
+	ch   chan struct{}
+	refs int
 }
 
 // canvasDraftJob is one claimed draft save for a canvas and mail connection.

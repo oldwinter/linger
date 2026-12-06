@@ -18,8 +18,10 @@ import {
   inspectRuntime,
   inspectRuntimeDescriptors,
   prepareRuntime,
+  readModelSourceRuntimeHints,
   runtimeEnvironmentFromDescriptors,
 } from "./managed-runtimes.js";
+import { localmodelsStateDirectory } from "./localmodels-tool.js";
 import { atomicPrivate, privateDirectory } from "./instance.js";
 const noDaemon = async () => null;
 const roots: string[] = [];
@@ -1427,4 +1429,29 @@ it("keeps installing the private Harness copy for BYOK even when the daemon find
     { localmodels, probeRuntimes },
   ).catch(() => undefined);
   expect(localmodels.mock.calls.map(([, args]) => args[1])).toContain("plan");
+});
+
+it("strips exact-match legacy byok-home and gateway-home profile hints in readModelSourceRuntimeHints", async () => {
+  const options = await fixture();
+  const stateDir = localmodelsStateDirectory(options.home);
+  await privateDirectory(stateDir);
+  const exactByok = path.join(stateDir, "byok-home");
+  const exactGateway = path.join(stateDir, "gateway-home");
+  const validPiDir = path.join(stateDir, "pi-home");
+  await atomicPrivate(
+    path.join(stateDir, "model-source.json"),
+    JSON.stringify({
+      schema: "localmodels.model-source/v1",
+      environment: {
+        CODEX_HOME: exactByok,
+        CLAUDE_CONFIG_DIR: exactGateway,
+        PI_CODING_AGENT_DIR: validPiDir,
+      },
+      runtime_paths: {},
+    }),
+  );
+  const hints = await readModelSourceRuntimeHints(options.home);
+  expect(hints.environment.CODEX_HOME).toBeUndefined();
+  expect(hints.environment.CLAUDE_CONFIG_DIR).toBeUndefined();
+  expect(hints.environment.PI_CODING_AGENT_DIR).toBe(validPiDir);
 });

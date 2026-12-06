@@ -1,10 +1,14 @@
 export {
   assertLoopbackForgeUrl,
+  assertSafeLocalForgePath,
+  PayloadTooLargeError,
+  validateForgeIdentifier,
   validateLocalForgePath,
   type DatasetFormat,
   type LoraBackendKind,
   type PowerSourceState,
   type ThermalState,
+  type ValidateForgeIdentifierOptions,
 } from "./types.js";
 
 export {
@@ -29,6 +33,17 @@ export {
 } from "./dataset-builder.js";
 
 export {
+  createHostMemoryProbe,
+  DEFAULT_HOST_MEMORY_CACHE_TTL_MS,
+  DEFAULT_VM_STAT_TIMEOUT_MS,
+  parseDarwinVmStatAvailableBytes,
+  parseLinuxMeminfoAvailableBytes,
+  readAvailableHostMemoryBytes,
+  type HostMemoryProbe,
+  type HostMemoryProbeOptions,
+} from "./host-memory.js";
+
+export {
   DEFAULT_IDLE_GATE_POLICY,
   evaluateIdleGate,
   IdleGateMonitor,
@@ -51,15 +66,18 @@ export {
 } from "./adapter-registry.js";
 
 export {
+  buildSanitizedChildEnv,
   buildTrainingCommandSpec,
   createNodeProcessRunner,
   LoraTrainer,
+  LoraTrainerBusyError,
   parseTrainingProgressLine,
   type LocalProcessRunner,
   type LoraTrainerOptions,
   type LoraTrainingHyperparameters,
   type LoraTrainingJobConfig,
   type LoraTrainingJobResult,
+  type NodeProcessRunnerOptions,
   type ProcessRunCallbacks,
   type ProcessRunResult,
   type TrainingJobStatus,

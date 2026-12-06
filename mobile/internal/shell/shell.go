@@ -16,11 +16,15 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
+	"github.com/oldwinter/linger/mobile/internal/screens/briefing"
 	"github.com/oldwinter/linger/mobile/internal/screens/connect"
 	"github.com/oldwinter/linger/mobile/internal/screens/library"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
+	"github.com/oldwinter/linger/mobile/internal/screens/quicktalk"
 	"github.com/oldwinter/linger/mobile/internal/screens/rooms"
 	"github.com/oldwinter/linger/mobile/internal/screens/settings"
 	"github.com/oldwinter/linger/mobile/internal/screens/terminals"
@@ -50,25 +54,32 @@ type Shell struct {
 	libraryScr   *library.Screen
 	settingsScr  *settings.Screen
 	voiceScr     *voiceScreen.Screen
+	briefingScr  *briefing.Screen
+	quickTalkScr *quicktalk.Screen
 	systemDark   func() bool
 
-	mu                   sync.Mutex
-	shellCtx             context.Context
-	shellCancel          context.CancelFunc
-	hooks                TabHooks
-	syncedKey            string
-	syncedClient         *api.Client
-	toastMessage         string
-	toastTone            components.Tone
-	toastUntil           time.Time
-	toastTTL             time.Duration
-	toastGen             uint64
-	toastTimer           *time.Timer
-	unlockError          string
-	unlocking            bool
-	biometricUnsupported bool
-	biometricAvail       biometrics.Kind
-	authenticateFn       func(context.Context, string) error
+	mu             sync.Mutex
+	shellCtx       context.Context
+	shellCancel    context.CancelFunc
+	hooks          TabHooks
+	syncedKey      string
+	syncedClient   *api.Client
+	toastMessage   string
+	toastTone      components.Tone
+	toastUntil     time.Time
+	toastTTL       time.Duration
+	toastGen       uint64
+	toastTimer     *time.Timer
+	unlockError    string
+	unlocking      bool
+	biometricAvail biometrics.Kind
+	authenticateFn func(context.Context, string) error
+
+	// Deferred cross-host deep link held until SwitchHostByRelayOrID finishes
+	// connecting and resetScreensForHostChange completes on the target host.
+	deferredDeepLink string
+	deferredHostID   string
+	deferredAt       time.Time
 
 	// Quick Host Switcher & Paired Device Revocation sheet state.
 	hostSwitcherOpen    bool
@@ -106,7 +117,11 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 	s.connectHub.SetOnConnected(func(toastMsg string) {
 		s.resetScreensForHostChange()
 		if s.store.Routers[state.TabMore].Path() != "/more" {
-			s.store.Routers[state.TabMore].Replace("/more")
+			// Replace with a fresh router so switching back to TabMore later renders
+			// /more immediately at full opacity instead of replaying a stale
+			// /more/connect -> /more cross-fade (Opacity(0.0) blank frame + offscreen
+			// group layer compositing) on the first frame after returning to TabMore.
+			s.store.Routers[state.TabMore] = ui.NewRouter("/more")
 		}
 		s.store.SetActiveTab(state.TabRooms)
 		if toastMsg != "" {
@@ -136,6 +151,9 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		},
 		OnOpenTerminals:  s.OpenTerminals,
 		OnOpenWorkspaces: s.OpenWorkspaces,
+		OnOpenBriefing:   s.OpenBriefing,
+		OnAuthenticate:   s.authenticateBiometric,
+		ShowToast:        s.ShowToast,
 	})
 	s.terminalsScr = terminals.New(terminals.Deps{
 		Store:           store,
@@ -207,6 +225,24 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		},
 		ShowToast: s.ShowToast,
 	})
+	s.briefingScr = briefing.New(briefing.Deps{
+		Store:      store,
+		OnOpenRoom: s.OpenRoom,
+		ShowToast:  s.ShowToast,
+	})
+	s.quickTalkScr = quicktalk.New(quicktalk.Deps{
+		Store: store,
+		IsVoiceCallActive: func() bool {
+			return s.voiceScr != nil && s.voiceScr.IsCallActive()
+		},
+		OnOpenRoom: s.OpenRoom,
+		ShowToast:  s.ShowToast,
+	})
+	store.SetOnQuickAskFlushed(func(count int) {
+		if count > 0 {
+			s.ShowToast(i18n.Tf("quicktalk.toast_flushed", map[string]any{"count": count}))
+		}
+	})
 	return s
 }
 
@@ -246,6 +282,12 @@ func (s *Shell) Close() {
 	}
 	if s.voiceScr != nil {
 		s.voiceScr.Close()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.Close()
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.Close()
 	}
 }
 
@@ -340,8 +382,199 @@ func (s *Shell) Settings() *settings.Screen { return s.settingsScr }
 // Voice returns the Live Voice WebRTC sheet screen controller.
 func (s *Shell) Voice() *voiceScreen.Screen { return s.voiceScr }
 
+// BriefingScreen returns the Bot FM & Commute Briefing player screen controller.
+func (s *Shell) BriefingScreen() *briefing.Screen { return s.briefingScr }
+
+// QuickTalkScreen returns the Pocket Handoff Quick-Talk intercom screen controller.
+func (s *Shell) QuickTalkScreen() *quicktalk.Screen { return s.quickTalkScr }
+
+func (s *Shell) authenticateBiometric(ctx context.Context, reason string) error {
+	s.mu.Lock()
+	authFn := s.authenticateFn
+	s.mu.Unlock()
+	if authFn == nil {
+		authFn = biometrics.Authenticate
+	}
+	return authFn(ctx, reason)
+}
+
+// OpenQuickTalk presents the Lock-Screen / Action Button Quick-Talk Intercom sheet.
+// Automatically pauses and minimizes any active Briefing playback and avoids
+// stacking sheets with Live Voice or Approval Focus.
+func (s *Shell) OpenQuickTalk(utterance, source string) {
+	if s.briefingScr != nil {
+		s.briefingScr.Pause()
+		s.briefingScr.MinimizeIfOpen()
+	}
+	if s.voiceScr != nil {
+		if s.voiceScr.IsCallActive() {
+			if s.voiceScr.IsOpen() {
+				s.voiceScr.Minimize()
+			}
+		} else if s.voiceScr.IsOpen() {
+			s.voiceScr.Dismiss()
+		}
+	}
+	if s.liveCtl != nil && s.liveCtl.IsApprovalFocusOpen() {
+		s.liveCtl.CloseApprovalFocus()
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.Open(utterance, source)
+	}
+}
+
+// OpenApprovalFocus routes to Tab 2 Live > Approvals > Needs You and opens the
+// Pocket Handoff risk-triaged Approval Focus sheet for decisionID.
+func (s *Shell) OpenApprovalFocus(decisionID, roomID string) {
+	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.MinimizeIfOpen()
+	}
+	s.store.SetActiveTab(state.TabLive)
+	if s.store.Routers[state.TabLive].Path() != "/live" {
+		s.store.Routers[state.TabLive].Replace("/live")
+	}
+	if s.liveCtl != nil {
+		s.liveCtl.OpenApprovalFocus(decisionID, roomID)
+	}
+}
+
+// HandleDeepLink parses and dispatches a lingerx:// or linger:// URI inside Shell.
+// When the URI targets a different saved host, it initiates the host switch and
+// defers dispatch until the new host connects and host-scoped screens finish resetting.
+func (s *Shell) HandleDeepLink(rawURL string) bool {
+	link, err := deeplink.Parse(rawURL)
+	if err != nil {
+		if deeplink.IsSupportedScheme(rawURL) {
+			s.ShowToastWithTone(components.ToneWarning, i18n.T(deeplink.ErrorI18nKey(err)))
+		}
+		return false
+	}
+	if link.HostID != "" && link.Kind != deeplink.KindPair {
+		switching, targetHostID := s.store.SwitchHostByRelayOrID(s.shellCtx, link.HostID)
+		if targetHostID == "" {
+			s.mu.Lock()
+			s.deferredDeepLink = ""
+			s.deferredHostID = ""
+			s.deferredAt = time.Time{}
+			s.mu.Unlock()
+			s.ShowToastWithTone(components.ToneWarning, i18n.T("handoff.deeplink.unknown_host"))
+			return false
+		}
+		snap := s.store.Snapshot()
+		waitingConnect := snap.Phase == state.PhaseConnecting && snap.TenantID == ""
+		if switching || waitingConnect {
+			s.mu.Lock()
+			s.deferredDeepLink = link.RawURI
+			s.deferredHostID = targetHostID
+			s.deferredAt = time.Now()
+			s.mu.Unlock()
+			s.store.Notify()
+			return true
+		}
+	}
+	s.mu.Lock()
+	s.deferredDeepLink = ""
+	s.deferredHostID = ""
+	s.deferredAt = time.Time{}
+	s.mu.Unlock()
+	return s.dispatchParsedDeepLink(link)
+}
+
+func (s *Shell) dispatchParsedDeepLink(link deeplink.Link) bool {
+	switch link.Kind {
+	case deeplink.KindPair:
+		s.store.SetPendingPairURI(link.RawURI)
+		s.OpenConnect()
+		return true
+	case deeplink.KindBriefing:
+		s.OpenBriefing()
+		return true
+	case deeplink.KindRoom:
+		s.OpenRoom(link.RoomID)
+		return true
+	case deeplink.KindTalk:
+		s.OpenQuickTalk(link.Utterance, link.Source)
+		return true
+	case deeplink.KindApproval:
+		s.OpenApprovalFocus(link.DecisionID, link.RoomID)
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Shell) consumeReadyDeferredDeepLink(snap state.Snapshot) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deferredDeepLink == "" {
+		return ""
+	}
+	if !s.deferredAt.IsZero() && time.Since(s.deferredAt) > 20*time.Second {
+		s.deferredDeepLink = ""
+		s.deferredHostID = ""
+		s.deferredAt = time.Time{}
+		return ""
+	}
+	if snap.ActiveHost == nil {
+		return ""
+	}
+	if s.deferredHostID != "" && snap.ActiveHost.ID != s.deferredHostID {
+		return ""
+	}
+	if snap.Phase == state.PhaseConnecting {
+		return ""
+	}
+	if snap.Phase == state.PhaseConnected && snap.TenantID == "" {
+		return ""
+	}
+	uri := s.deferredDeepLink
+	s.deferredDeepLink = ""
+	s.deferredHostID = ""
+	s.deferredAt = time.Time{}
+	return uri
+}
+
+// OpenBriefing presents the Bot FM & Commute Briefing player sheet.
+// To prevent stacked modal sheets or competing audio streams with Live Voice,
+// an idle Live Voice sheet is dismissed and an active Live Voice call keeps
+// audio focus (minimized while briefing stays paused).
+func (s *Shell) OpenBriefing() {
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
+	if s.voiceScr != nil {
+		if s.voiceScr.IsCallActive() {
+			if s.voiceScr.IsOpen() {
+				s.voiceScr.Minimize()
+			}
+			if s.briefingScr != nil {
+				s.briefingScr.Pause()
+			}
+		} else if s.voiceScr.IsOpen() {
+			s.voiceScr.Dismiss()
+		}
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.Open()
+	}
+}
+
 // OpenVoice presents the Live Voice sheet bound to roomID.
+// Automatically pauses and minimizes any active Commute Briefing session so
+// Live Voice and Bot FM audio never play simultaneously or stack sheets.
 func (s *Shell) OpenVoice(roomID, roomName string) {
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.Pause()
+		s.briefingScr.MinimizeIfOpen()
+	}
 	if s.voiceScr != nil {
 		s.voiceScr.Open(roomID, roomName)
 	}
@@ -354,6 +587,12 @@ func (s *Shell) SetSuspended(suspended bool) {
 	}
 	if s.voiceScr != nil {
 		s.voiceScr.SetSuspended(suspended)
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.SetSuspended(suspended)
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.SetSuspended(suspended)
 	}
 }
 
@@ -397,6 +636,12 @@ func (s *Shell) resetScreensForHostChange() {
 	}
 	if s.workspaceScr != nil {
 		s.workspaceScr.Reset()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.ResetForHostChange()
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.ResetForHostChange()
 	}
 }
 
@@ -709,7 +954,27 @@ func (s *Shell) maybeSyncTabsForConnection(snap state.Snapshot) {
 func (s *Shell) View(c *ui.Context) {
 	s.store.DrainUI()
 	snap := s.store.Snapshot()
+	// Sync connection & reset host-scoped screens BEFORE dispatching deep links so
+	// a cross-host switch never wipes out the newly opened Approval Focus or Quick-Talk sheet.
 	s.maybeSyncTabsForConnection(snap)
+	s.store.DrainUI()
+	snap = s.store.Snapshot()
+	// Consume queued lingerx:// deep links only once unlocked so incoming
+	// approval or talk links never bypass the Biometric Lock Gate.
+	if !snap.BiometricLocked {
+		if deferredURI := s.consumeReadyDeferredDeepLink(snap); deferredURI != "" {
+			if link, err := deeplink.Parse(deferredURI); err == nil {
+				s.dispatchParsedDeepLink(link)
+				snap = s.store.Snapshot()
+			}
+		}
+		if snap.PendingDeepLink != "" {
+			if pendingURI := s.store.ConsumePendingDeepLink(); pendingURI != "" {
+				s.HandleDeepLink(pendingURI)
+				snap = s.store.Snapshot()
+			}
+		}
+	}
 	livePath := s.store.Routers[state.TabLive].Path()
 	if snap.ActiveTab != state.TabLive || livePath != "/live" {
 		s.stopLiveTelemetry()
@@ -746,9 +1011,14 @@ func (s *Shell) View(c *ui.Context) {
 		// Editorial top navigation bar with live connection health beacon.
 		s.viewTopBar(c, snap, activeTab, router, m)
 
-		// Minimized Active Voice Call floating pill: tap to return, explicit crimson End button to hang up.
+		// Persistent minimized bar: never stack Live Voice, Briefing, and Pocket Handoff
+		// banners vertically; prioritize Live Voice > Briefing > Pocket Handoff progress.
 		if s.voiceScr != nil && s.voiceScr.IsMinimizedActive() {
 			s.viewMinimizedVoiceBanner(c)
+		} else if s.briefingScr != nil && s.briefingScr.IsMinimizedActive() {
+			s.viewMinimizedBriefingBanner(c)
+		} else if snap.LiveHandoff != nil && snap.LiveHandoff.Active && !unpairedOnboarding {
+			s.viewLiveHandoffBanner(c, snap.LiveHandoff)
 		}
 
 		// Global Offline / Reconnecting status banner with direct one-tap Ask Offline Assistant CTA.
@@ -799,6 +1069,11 @@ func (s *Shell) View(c *ui.Context) {
 				s.roomsCtl.ViewSplitPane(c, router, snap, m)
 				return
 			}
+			if c.Preferences().ReduceMotion {
+				router.Transition = ui.TransitionNone
+			} else {
+				router.Transition = ui.TransitionAuto
+			}
 			router.View(c, func(r *ui.Route) {
 				switch activeTab {
 				case state.TabRooms:
@@ -836,6 +1111,12 @@ func (s *Shell) View(c *ui.Context) {
 		if s.voiceScr != nil {
 			s.voiceScr.ViewSheet(c, snap)
 		}
+		if s.briefingScr != nil {
+			s.briefingScr.ViewSheet(c, snap)
+		}
+		if s.quickTalkScr != nil {
+			s.quickTalkScr.ViewSheet(c, snap)
+		}
 		s.viewHostSwitcherSheet(c, snap)
 		s.viewEdgeAssistantSheet(c, snap)
 		return
@@ -854,6 +1135,12 @@ func (s *Shell) View(c *ui.Context) {
 	})
 	if s.voiceScr != nil {
 		s.voiceScr.ViewSheet(c, snap)
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.ViewSheet(c, snap)
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.ViewSheet(c, snap)
 	}
 	s.viewHostSwitcherSheet(c, snap)
 	s.viewEdgeAssistantSheet(c, snap)
@@ -894,7 +1181,7 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 		}
 	}
 	liveBadge := formatBadge(liveNeedsYou)
-	liveDot := liveNeedsYou == 0 && activeRunCount > 0
+	liveDot := liveNeedsYou == 0 && (activeRunCount > 0 || len(snap.RunningTasks) > 0)
 	liveBadgeColor := t.Danger
 	liveBadgeText := ex.OnDanger
 	if liveDot {
@@ -1015,24 +1302,26 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 			lblCol := ex.TextSubtle
 			iconFn := item.Icon
 			itemBg := ui.Transparent
+			haloBg := ex.SidebarBg
 			if active {
-				iconCol = t.Text
-				lblCol = t.Text
+				iconCol = ex.DockActiveText
+				lblCol = ex.DockActiveText
 				iconFn = item.ActiveIcon
 				itemBg = ex.DockActivePill
+				haloBg = ex.DockActivePill
 			}
 
 			tabBtn := ui.Column(c.Key(item.Index)).FillWidth().MinHeight(52).Padding(6, 4).Gap(3).
-				Radius(14).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+				Radius(16).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleTab).Label(item.Label).Checked(active)
 			if tabBtn.Pressed() {
 				tabBtn.Scale(0.96, 0.96)
 			}
 			tabBtn.Children(func() {
-				renderTabIcon(c, item, iconCol, iconFn, ex.SidebarBg, false)
+				renderTabIcon(c, item, iconCol, iconFn, haloBg, active)
 				txt := ui.Text(c, item.Label).FontSize(10.5).TextColor(lblCol).NoWrap().MaxLines(1)
 				if active {
-					txt.FontWeight(600)
+					txt.FontWeight(700)
 				} else {
 					txt.FontWeight(500)
 				}
@@ -1044,17 +1333,19 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 	})
 }
 
-func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn theme.IconFunc, haloSurf ui.Color, activePill bool) {
-	ex := theme.Extra(c.Theme())
-	pillBg := ui.Transparent
-	if activePill {
-		pillBg = ex.DockActivePill
-	}
-	iconWrap := ui.Row(c).Size(48, 28).Radius(14).Background(pillBg).AlignItems(ui.Center).Justify(ui.Center)
+func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn theme.IconFunc, haloSurf ui.Color, active bool) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	iconWrap := ui.Row(c).Size(40, 22).Radius(11).Background(ui.Transparent).AlignItems(ui.Center).Justify(ui.Center)
 	if item.Badge != "" {
 		badgeTxt := item.Badge
 		badgeBg := item.BadgeColor
 		badgeFg := item.BadgeText
+		// When the active tab already sits inside the Cobalt capsule, invert Cobalt badges to crisp white-on-Cobalt.
+		if active && (badgeBg == ex.DockActivePill || badgeBg == ex.Brand || badgeBg == t.Accent) {
+			badgeBg = ex.DockActiveText
+			badgeFg = ex.DockActivePill
+		}
 		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			bw := float32(15)
 			if len(badgeTxt) >= 2 {
@@ -1064,8 +1355,8 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 				bw = 25
 			}
 			bh := float32(15)
-			bx := r.X + r.W - bw - 2
-			by := r.Y - 2
+			bx := r.X + r.W - bw - 1
+			by := r.Y - 3
 			outer := ui.Rect{X: bx - 1.5, Y: by - 1.5, W: bw + 3, H: bh + 3}
 			p.Fill(outer, haloSurf, (bh+3)/2)
 			p.Fill(ui.Rect{X: bx, Y: by, W: bw, H: bh}, badgeBg, bh/2)
@@ -1079,16 +1370,19 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 		})
 	} else if item.BadgeDot {
 		dotCol := item.BadgeColor
+		if active && (dotCol == ex.DockActivePill || dotCol == ex.Brand || dotCol == t.Accent) {
+			dotCol = ex.DockActiveText
+		}
 		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			const dotSize = float32(7)
-			dx := r.X + r.W - dotSize - 2
-			dy := r.Y - 1
+			dx := r.X + r.W - dotSize - 1
+			dy := r.Y - 2
 			p.Fill(ui.Rect{X: dx - 1.5, Y: dy - 1.5, W: dotSize + 3, H: dotSize + 3}, haloSurf, (dotSize+3)/2)
 			p.Fill(ui.Rect{X: dx, Y: dy, W: dotSize, H: dotSize}, dotCol, dotSize/2)
 		})
 	}
 	iconWrap.Children(func() {
-		theme.IconBox(c, 19.5, iconCol, iconFn)
+		theme.IconBox(c, 19, iconCol, iconFn)
 	})
 }
 
@@ -1103,61 +1397,77 @@ func (s *Shell) viewBottomBar(c *ui.Context, snap state.Snapshot, activeTab int,
 		return
 	}
 
-	padTop := float32(6)
-	padBottom := 8 + safeBottom
+	outerTop := float32(4)
+	outerBottom := 8 + safeBottom
+	outerSide := float32(14)
 	btnMinH := float32(48)
+	if m.Width > 0 && m.Width < 360 {
+		outerSide = 10
+	}
 	if m.ShortHeight {
 		// Compact vertical chrome on short displays such as iPhone Duo cover (466x678).
-		padTop = 4
-		padBottom = 5 + safeBottom
+		outerTop = 2
+		outerBottom = 5 + safeBottom
 		btnMinH = 44
 	}
 
-	dock := ui.Row(c).Background(ex.DockBg).
-		Padding(padTop, 8+m.SafeRight, padBottom, 8+m.SafeLeft).
+	// Signature V3 Swiss Ceramic detached floating pill navigation dock hovering above the safe edge.
+	tray := ui.Row(c).Background(t.Background).
+		Padding(outerTop, outerSide+m.SafeRight, outerBottom, outerSide+m.SafeLeft).
 		Margin(0, -m.SafeRight, -safeBottom, -m.SafeLeft).
-		Gap(2).Shrink(0).
-		BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).
+		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 		Role(ui.RoleTabList).Label(i18n.T("nav.navigation"))
 	if (m.SafeLeft > 0 || m.SafeRight > 0) && m.Width > 0 {
-		// Bleed edge-to-edge under horizontal safe-area insets (e.g. iPhone Duo cover
-		// screen's right-edge Dynamic Island status pillar or landscape phone cutouts).
-		dock.Width(m.Width)
+		tray.Width(m.Width)
 	} else {
-		dock.FillWidth()
+		tray.FillWidth()
 	}
-	dock.Children(func() {
-		for _, item := range tabs {
-			item := item
-			active := item.Index == activeTab
-			iconCol := ex.TextSubtle
-			lblCol := ex.TextSubtle
-			iconFn := item.Icon
-			if active {
-				iconCol = t.Text
-				lblCol = t.Text
-				iconFn = item.ActiveIcon
-			}
 
-			tabBtn := ui.Column(c.Key(item.Index)).Grow(1).Basis(0).MinHeight(btnMinH).Padding(2, 2, 2, 2).Gap(3).
-				Radius(12).AlignItems(ui.Center).Justify(ui.Center).
-				Role(ui.RoleTab).Label(item.Label).Checked(active)
-			if tabBtn.Pressed() {
-				tabBtn.Scale(0.96, 0.96)
-			}
-			tabBtn.Children(func() {
-				renderTabIcon(c, item, iconCol, iconFn, ex.DockBg, active)
-				txt := ui.Text(c, item.Label).FontSize(10.5).TextColor(lblCol).NoWrap().MaxLines(1)
-				if active {
-					txt.FontWeight(600)
-				} else {
-					txt.FontWeight(500)
-				}
-			})
-			if tabBtn.Clicked() {
-				s.activateNavTab(snap, item.Index, active)
-			}
+	tray.Children(func() {
+		dock := ui.Row(c).FillWidth().Background(ex.DockBg).
+			Radius(29).Padding(5, 6).Gap(2).Shrink(0).
+			Border(1, ex.DockBorder).Shadow(0, 6, 20, 0, ex.DockShadow)
+		if t.Dark {
+			dock.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 		}
+		dock.Children(func() {
+			for _, item := range tabs {
+				item := item
+				active := item.Index == activeTab
+				iconCol := ex.TextSubtle
+				lblCol := ex.TextSubtle
+				iconFn := item.Icon
+				itemBg := ui.Transparent
+				haloSurf := ex.DockBg
+				if active {
+					iconCol = ex.DockActiveText
+					lblCol = ex.DockActiveText
+					iconFn = item.ActiveIcon
+					itemBg = ex.DockActivePill
+					haloSurf = ex.DockActivePill
+				}
+
+				tabBtn := ui.Column(c.Key(item.Index)).Grow(1).Basis(0).MinHeight(btnMinH).
+					Padding(5, 2, 5, 2).Gap(2.5).
+					Radius(24).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).
+					Role(ui.RoleTab).Label(item.Label).Checked(active)
+				if tabBtn.Pressed() {
+					tabBtn.Scale(0.96, 0.96)
+				}
+				tabBtn.Children(func() {
+					renderTabIcon(c, item, iconCol, iconFn, haloSurf, active)
+					txt := ui.Text(c, item.Label).FontSize(10).TextColor(lblCol).NoWrap().MaxLines(1)
+					if active {
+						txt.FontWeight(700)
+					} else {
+						txt.FontWeight(500)
+					}
+				})
+				if tabBtn.Clicked() {
+					s.activateNavTab(snap, item.Index, active)
+				}
+			}
+		})
 	})
 }
 
@@ -1232,22 +1542,47 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 		return
 	}
 
-	// Seamless chrome-free root-tab header blending directly into the warm canvas.
+	// Seamless Swiss modernist root-tab header blending directly into the porcelain/obsidian canvas.
 	minH := float32(52)
-	padTop := float32(6)
+	padTop := float32(8)
 	padBottom := float32(4)
-	titleSize := float32(22)
+	titleSize := float32(24)
 	if m.ShortHeight {
 		minH = 44
 		padTop = 3
 		padBottom = 2
-		titleSize = 19
+		titleSize = 20
 	}
-	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, 16, padBottom, 18).Gap(8).Background(t.Background).
+	padRight := float32(16)
+	padLeft := float32(18)
+	barGap := float32(8)
+	if tab == state.TabLive && m.Width > 0 && m.Width < 360 {
+		padRight = 8
+		padLeft = 10
+		barGap = 2
+	}
+	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, padRight, padBottom, padLeft).Gap(barGap).Background(t.Background).
 		AlignItems(ui.Center).Justify(ui.SpaceBetween).Shrink(0)
 	bar.Children(func() {
-		ui.Text(c, title).FontSize(titleSize).FontWeight(700).LetterSpacing(-0.45).TextColor(t.Text).
+		ui.Text(c, title).FontSize(titleSize).FontWeight(700).LetterSpacing(-0.55).TextColor(t.Text).
 			Grow(1).Basis(0).MaxLines(1)
+		if tab == state.TabLive && s.briefingScr != nil {
+			briefBtn := components.TopBarIconButton(c, i18n.T("briefing.nav_a11y"), theme.IconHeadphones, t.Text)
+			if s.briefingScr.IsPlaying() {
+				dotCol := ex.Brand
+				surf := t.Background
+				briefBtn.DrawOver(func(p *ui.Painter, r ui.Rect) {
+					dx := r.X + r.W - 10
+					dy := r.Y + 6
+					p.Fill(ui.Rect{X: dx - 1.5, Y: dy - 1.5, W: 10, H: 10}, surf, 5)
+					p.Fill(ui.Rect{X: dx, Y: dy, W: 7, H: 7}, dotCol, 3.5)
+				})
+			}
+			if briefBtn.Clicked() {
+				components.HapticLight()
+				s.OpenBriefing()
+			}
+		}
 		if tab == state.TabLive && s.workspaceScr != nil {
 			wsBtn := components.TopBarIconButton(c, i18n.T("ws.nav_a11y"), theme.IconFolder, t.Text)
 			if wsBtn.Clicked() {
@@ -1489,6 +1824,145 @@ func (s *Shell) viewMinimizedVoiceBanner(c *ui.Context) {
 	})
 }
 
+func (s *Shell) viewMinimizedBriefingBanner(c *ui.Context) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	title := s.briefingScr.ActiveTitle()
+	chapter := s.briefingScr.ActiveChapterTitle()
+	playing := s.briefingScr.IsPlaying()
+
+	reopenA11y := i18n.Tf("briefing.mini_bar_a11y", map[string]any{"title": title})
+	toggleA11y := i18n.T("briefing.btn.play")
+	toggleIcon := theme.IconPlay
+	dotCol := t.TextMuted
+	if playing {
+		toggleA11y = i18n.T("briefing.btn.pause")
+		toggleIcon = theme.IconPause
+		dotCol = ex.Brand
+	}
+
+	ui.Box(c).FillWidth().Padding(4, 14, 4, 14).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(4, 6, 4, 12).Gap(6).
+			Radius(16).Background(ex.BrandTint).Border(0.75, ex.Brand.Alpha(0.30)).
+			AlignItems(ui.Center).Children(func() {
+			reopenBtn := ui.Row(c.Key("briefing_mini_reopen")).Grow(1).Basis(0).MinHeight(theme.TouchTarget).
+				AlignItems(ui.Center).Gap(8).Role(ui.RoleButton).Label(reopenA11y)
+			reopenBtn.Children(func() {
+				ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shrink(0)
+				theme.IconBox(c, 16, ex.BrandText, theme.IconHeadphones)
+				ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+					ui.Text(c, title).FontSize(12.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+					ui.Text(c, chapter).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+				})
+			})
+			if reopenBtn.Clicked() {
+				components.HapticLight()
+				s.briefingScr.Reopen()
+			}
+
+			toggleBtn := ui.Row(c.Key("briefing_mini_toggle")).Size(theme.TouchTarget, theme.TouchTarget).
+				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+				Role(ui.RoleButton).Label(toggleA11y)
+			toggleBtn.Children(func() {
+				ui.Row(c).Size(34, 34).Radius(17).Background(t.Accent).
+					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					theme.IconBox(c, 14, t.AccentText, toggleIcon)
+				})
+			})
+			if toggleBtn.Clicked() {
+				components.HapticLight()
+				s.briefingScr.TogglePlayPause()
+			}
+
+			closeBtn := components.CompactIconButton(c, i18n.T("briefing.btn.close_mini"), theme.IconClose, false)
+			if closeBtn.Clicked() {
+				components.HapticLight()
+				s.briefingScr.StopMiniBar()
+			}
+		})
+	})
+}
+
+func (s *Shell) viewLiveHandoffBanner(c *ui.Context, handoff *pushbridge.LiveHandoffState) {
+	if handoff == nil || !handoff.Active {
+		return
+	}
+	t := c.Theme()
+	ex := theme.Extra(t)
+	pl := handoff.Payload
+
+	agent := strings.TrimSpace(pl.PrimaryAgentLabel)
+	if agent == "" {
+		agent = "LingerX"
+	}
+	var primaryLine string
+	if pl.ProgressTotal > 0 {
+		primaryLine = i18n.Tf("handoff.banner.active_summary", map[string]any{
+			"agent":   agent,
+			"current": pl.ProgressCurrent,
+			"total":   pl.ProgressTotal,
+		})
+	} else {
+		primaryLine = i18n.Tf("handoff.banner.active_simple", map[string]any{
+			"agent": agent,
+		})
+	}
+
+	bg := ex.BrandTint
+	borderCol := ex.Brand.Alpha(0.30)
+	dotCol := ex.Brand
+	switch pl.RiskTier {
+	case "high":
+		bg = ex.DangerTint
+		borderCol = t.Danger.Alpha(0.35)
+		dotCol = t.Danger
+	case "medium":
+		bg = ex.WarnTint
+		borderCol = t.Warning.Alpha(0.35)
+		dotCol = t.Warning
+	case "low":
+		bg = ex.OKTint
+		borderCol = t.Success.Alpha(0.35)
+		dotCol = t.Success
+	}
+
+	openA11y := i18n.Tf("handoff.banner.open_a11y", map[string]any{"title": primaryLine})
+	ui.Box(c).FillWidth().Padding(4, 14, 4, 14).Shrink(0).Children(func() {
+		ui.Row(c.Key("pocket_handoff_banner")).FillWidth().MinHeight(theme.TouchTarget).
+			Padding(4, 6, 4, 12).Gap(8).Radius(16).
+			Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Children(func() {
+			openBtn := ui.Row(c.Key("pocket_handoff_banner_open")).Grow(1).Basis(0).
+				MinHeight(theme.TouchTarget).AlignItems(ui.Center).Gap(8).
+				Role(ui.RoleButton).Label(openA11y)
+			openBtn.Children(func() {
+				ui.Box(c).Size(8, 8).Radius(4).Background(dotCol).Shrink(0)
+				ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+					ui.Text(c, primaryLine).FontSize(12.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+					if pl.NeedsYouCount > 0 {
+						ui.Text(c, i18n.Tf("handoff.banner.needs_you_badge", map[string]any{"count": pl.NeedsYouCount})).
+							FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+					}
+				})
+				ui.Text(c, i18n.T("handoff.banner.open_btn")).FontSize(12).FontWeight(600).TextColor(ex.BrandText).Shrink(0)
+			})
+			if openBtn.Clicked() {
+				components.HapticLight()
+				target := strings.TrimSpace(handoff.DeepLinkURI)
+				if target == "" {
+					target = pl.DeepLinkURI()
+				}
+				s.HandleDeepLink(target)
+			}
+
+			dismissBtn := components.CompactIconButton(c, i18n.T("handoff.banner.dismiss_a11y"), theme.IconClose, false)
+			if dismissBtn.Clicked() {
+				components.HapticLight()
+				s.store.ClearLiveHandoff(pl.HostID)
+			}
+		})
+	})
+}
+
 func (s *Shell) viewOfflineBanner(c *ui.Context, snap state.Snapshot) {
 	t := c.Theme()
 	ex := theme.Extra(t)
@@ -1528,7 +2002,6 @@ func (s *Shell) viewBiometricLockGate(c *ui.Context, m layout.Metrics) {
 	s.mu.Lock()
 	unlockErr := s.unlockError
 	unlocking := s.unlocking
-	unsupported := s.biometricUnsupported
 	s.mu.Unlock()
 
 	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(24, 24).Gap(20).
@@ -1554,17 +2027,6 @@ func (s *Shell) viewBiometricLockGate(c *ui.Context, m layout.Metrics) {
 			unlockBtn.FillWidth()
 			if unlockBtn.Clicked() {
 				s.triggerBiometricUnlock()
-			}
-			if unsupported {
-				disableBtn := components.DangerTouchButton(c, i18n.T("auth.disable_biometric"), false)
-				disableBtn.FillWidth()
-				if disableBtn.Clicked() {
-					s.mu.Lock()
-					s.biometricUnsupported = false
-					s.unlockError = ""
-					s.mu.Unlock()
-					_ = s.store.SetBiometricPreference(false)
-				}
 			}
 		})
 	})
@@ -1593,13 +2055,11 @@ func (s *Shell) triggerBiometricUnlock() {
 		switch {
 		case err == nil:
 			s.unlockError = ""
-			s.biometricUnsupported = false
 			s.mu.Unlock()
 			s.store.SetBiometricLocked(false)
 			return
 		case errors.Is(err, errors.ErrUnsupported):
-			// Fail closed: never auto-unlock when biometric hardware is unavailable.
-			s.biometricUnsupported = true
+			// Fail closed: never offer a zero-auth bypass when device auth is unavailable.
 			s.unlockError = i18n.T("auth.biometrics_unavailable")
 		case errors.Is(err, biometrics.ErrCanceled):
 			s.unlockError = i18n.T("auth.canceled")

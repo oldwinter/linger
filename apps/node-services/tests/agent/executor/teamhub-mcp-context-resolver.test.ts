@@ -339,6 +339,171 @@ describe("TeamHub MCP Context resolver", () => {
     ).rejects.toMatchObject({ code: "invalid_resolver_response" });
     expect(resolveContext).not.toHaveBeenCalled();
   });
+
+  it("decodes an 8 MiB canonical Base64 Document without V8 regex stack overflow", async () => {
+    // 8 MiB exceeds the ~4 MiB threshold where a grouped (?:[A-Za-z0-9+/]{4})*
+    // regex recurses past the V8 Irregexp stack limit and throws RangeError.
+    const sizeBytes = 8 * 1024 * 1024;
+    const raw = Buffer.alloc(sizeBytes, 0x61); // 'a' repeated 8 MiB
+    raw.write("# Large Document\n", 0, "utf8");
+    const encoded = raw.toString("base64");
+    const sha256 = createHash("sha256").update(raw).digest("hex");
+
+    const resolver = createTeamHubMcpContextResolver({
+      async resolveContext() {
+        return responseFor(
+          "agent-1",
+          { kind: "document", document_id: "document_large" },
+          {
+            document_comment_runtime: {
+              comments_markdown: "# Comments",
+              current_document: {
+                content: encoded,
+                document_id: "document_large",
+                filename: "large.md",
+                media_type: "text/markdown",
+                sha256,
+                size_bytes: sizeBytes,
+              },
+            },
+          },
+        );
+      },
+    });
+
+    const resolution = await resolver.resolve({
+      ref: {
+        kind: "document",
+        agentId: "agent-1",
+        documentId: "document_large",
+      },
+      signal: new AbortController().signal,
+    });
+
+    const doc = resolution.documentCommentRuntime?.currentDocument;
+    expect(doc?.bytes.byteLength).toBe(sizeBytes);
+    expect(doc?.sha256).toBe(sha256);
+    expect(Buffer.from(doc!.bytes.subarray(0, 17)).toString("utf8")).toBe(
+      "# Large Document\n",
+    );
+  });
+
+  it("accepts an empty 0-byte canonical Base64 Document", async () => {
+    const empty = Buffer.alloc(0);
+    const sha256 = createHash("sha256").update(empty).digest("hex");
+    const resolver = createTeamHubMcpContextResolver({
+      async resolveContext() {
+        return responseFor(
+          "agent-1",
+          { kind: "document", document_id: "document_empty" },
+          {
+            document_comment_runtime: {
+              comments_markdown: "# Comments",
+              current_document: {
+                content: "",
+                document_id: "document_empty",
+                filename: "empty.md",
+                media_type: "text/markdown",
+                sha256,
+                size_bytes: 0,
+              },
+            },
+          },
+        );
+      },
+    });
+
+    const resolution = await resolver.resolve({
+      ref: {
+        kind: "document",
+        agentId: "agent-1",
+        documentId: "document_empty",
+      },
+      signal: new AbortController().signal,
+    });
+
+    expect(resolution.documentCommentRuntime?.currentDocument.bytes).toEqual(
+      new Uint8Array(0),
+    );
+  });
+
+  it.each([
+    {
+      name: "non-zero trailing padding bits",
+      raw: Buffer.from([0x00]),
+      encoded: "AB==",
+    },
+    {
+      name: "missing padding",
+      raw: Buffer.from("a", "utf8"),
+      encoded: "YQ",
+    },
+    {
+      name: "all-padding block",
+      raw: Buffer.alloc(0),
+      encoded: "====",
+    },
+    {
+      name: "embedded padding before trailing characters",
+      raw: Buffer.from("a", "utf8"),
+      encoded: "YQ==AAAA",
+    },
+    {
+      name: "URL-safe Base64 characters (- and _)",
+      raw: Buffer.from([0xfb, 0xff, 0xbf]),
+      encoded: "-_-_",
+    },
+    {
+      name: "embedded whitespace",
+      raw: Buffer.from("hello!", "utf8"),
+      encoded: "aGVs\nbG8h",
+    },
+    {
+      name: "size_bytes mismatch",
+      raw: Buffer.from("hello", "utf8"),
+      encoded: Buffer.from("hello", "utf8").toString("base64"),
+      sizeBytesOverride: 6,
+    },
+  ])(
+    "rejects non-canonical Base64 Document payload ($name)",
+    async ({ raw, encoded, sizeBytesOverride }) => {
+      const resolver = createTeamHubMcpContextResolver({
+        async resolveContext() {
+          return responseFor(
+            "agent-1",
+            { kind: "document", document_id: "document_bad" },
+            {
+              document_comment_runtime: {
+                comments_markdown: "# Comments",
+                current_document: {
+                  content: encoded,
+                  document_id: "document_bad",
+                  filename: "bad.md",
+                  media_type: "text/markdown",
+                  sha256: createHash("sha256").update(raw).digest("hex"),
+                  size_bytes: sizeBytesOverride ?? raw.byteLength,
+                },
+              },
+            },
+          );
+        },
+      });
+
+      await expect(
+        resolver.resolve({
+          ref: {
+            kind: "document",
+            agentId: "agent-1",
+            documentId: "document_bad",
+          },
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({
+        name: "TeamHubMcpContextResolverError",
+        code: "invalid_resolver_response",
+      });
+    },
+  );
 });
 
 const responseFor = (

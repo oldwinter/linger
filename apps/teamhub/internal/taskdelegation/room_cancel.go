@@ -53,15 +53,38 @@ func (s *Service) CancelFromRoom(ctx context.Context, accountID, roomID, taskID 
 	if index < 0 {
 		return RoomTaskNotRunning, nil
 	}
+	// Lock the Task row and re-verify it is still actively running before
+	// stopping so a Task that finished concurrently is never overwritten to
+	// canceled. Pre-lock its delivery Rooms in canonical order before StopTask
+	// appends Room events and NotifyMetaOfHumanCancel writes the callback.
+	snapshot, err := queries.LockTaskExecutionSnapshot(ctx, taskID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RoomTaskNotRunning, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if snapshot.TenantID != room.TenantID || snapshot.ArchivedAt.Valid ||
+		!snapshot.TaskExecutionStatus.Valid || !isCancelableRoomTaskStatus(snapshot.TaskExecutionStatus.String) {
+		return RoomTaskNotRunning, nil
+	}
+	if err := queries.LockWorkItemDeliveryRooms(ctx, store.LockWorkItemDeliveryRoomsParams{
+		TenantID: room.TenantID, WorkItemID: taskID, OriginRoomID: snapshot.EventRoomID,
+	}); err != nil {
+		return "", err
+	}
 	revision, err := StopTask(ctx, tx, queries, room.TenantID, taskID, human.ID)
 	if err != nil {
 		return "", mapTaskExecutionError(err)
+	}
+	if revision == 0 {
+		return RoomTaskNotRunning, nil
 	}
 	if running[index].Live {
 		if _, err := queries.CancelVoiceLiveTask(ctx, taskID); err != nil {
 			return "", err
 		}
-	} else if revision > 0 {
+	} else {
 		if err := taskexecution.NotifyMetaOfHumanCancel(ctx, queries, taskID, human); err != nil {
 			return "", mapTaskExecutionError(err)
 		}
@@ -70,4 +93,8 @@ func (s *Service) CancelFromRoom(ctx context.Context, accountID, roomID, taskID 
 		return "", err
 	}
 	return RoomTaskCanceled, nil
+}
+
+func isCancelableRoomTaskStatus(status string) bool {
+	return status == "running" || status == "waiting_for_approval"
 }

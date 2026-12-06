@@ -342,6 +342,9 @@ export const localModelsMessages = defineMessages("localModels", {
     "Add multiple subscription profiles per runtime for automatic failover when a plan hits its rate limit, plus automatic task resume once quota resets.",
   subscriptionPoolAddButton: "Add account",
   subscriptionPoolCancelAdd: "Cancel",
+  subscriptionPoolCountdownHoursMinutes: "{hours}h {minutes}m",
+  subscriptionPoolCountdownMinutesSeconds: "{minutes}m {seconds}s",
+  subscriptionPoolCountdownSeconds: "{seconds}s",
   subscriptionPoolSaveButton: "Save account",
   subscriptionPoolFieldRuntime: "Runtime",
   subscriptionPoolFieldLabel: "Account label",
@@ -363,8 +366,11 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionPoolMoveUp: "Raise priority for {label}",
   subscriptionPoolMoveDown: "Lower priority for {label}",
   subscriptionPoolResetCooldown: "Reset cooldown",
+  subscriptionPoolResetCooldownAria: "Reset cooldown for {label}",
   subscriptionPoolEnable: "Enable",
+  subscriptionPoolEnableAria: "Enable {label}",
   subscriptionPoolDisable: "Disable",
+  subscriptionPoolDisableAria: "Disable {label}",
   subscriptionPoolRemove: "Remove",
   subscriptionPoolRemoveAria: "Remove {label}",
   subscriptionPoolRemoveConfirmTitle: "Remove {label}?",
@@ -810,6 +816,45 @@ export const localModelsMessages = defineMessages("localModels", {
   sourceReadUnconfirmed: "The computer didn't answer in time.",
   sourceReadFailed:
     "Couldn't read how Agents on this computer get their model.",
+
+  // Unified memory multimodal budget bar and modality group cards.
+  multimodalBudgetRegion: "Unified memory multimodal budget",
+  multimodalBudgetTitle: "Unified memory multimodal budget",
+  multimodalBudgetActive: "{active} / {ceiling} active",
+  multimodalBudgetSafeLine: "Safe ceiling {ceiling} / {total}",
+  multimodalBudgetStatusSafe: "Within safe ceiling",
+  multimodalBudgetStatusNear: "Near safe ceiling",
+  multimodalBudgetStatusOver: "Above safe ceiling",
+  multimodalBudgetBarAria:
+    "Unified memory usage: {active} active against {ceiling} safe ceiling out of {total} total.",
+  multimodalLegendPinned: "Pinned retrieval · {size}",
+  multimodalLegendLlm: "Primary LLM · {size}",
+  multimodalLegendCeiling: "Safe ceiling · {ceiling}",
+  multimodalLegendReserve: "System reserve · {size}",
+  multimodalGroupResidentTitle: "Resident retrieval & decision",
+  multimodalGroupResidentModels:
+    "Qwen3-Embedding-0.6B · Qwen3-Reranker-0.6B · oMLX /v1/systemone",
+  multimodalGroupResidentNote:
+    "Pinned in oMLX (~{size}) for hybrid retrieval and zero-decode memory decisions.",
+  multimodalGroupLlmTitle: "Primary LLM",
+  multimodalGroupLlmStandby: "No local LLM loaded",
+  multimodalGroupLlmHeadroom:
+    "{headroom} headroom before safe ceiling; oMLX SSD KV speeds up reload after yield.",
+  multimodalGroupLlmOverNote:
+    "Active memory exceeds the safe ceiling; unload unused models or rely on soft yield.",
+  multimodalGroupImageTitle: "On-demand image",
+  multimodalGroupImageNote:
+    "mflux sidecar auto-unloads after 60 s idle; soft yield preserves oMLX SSD KV.",
+  multimodalGroupVideoTitle: "Exclusive video",
+  multimodalGroupVideoNote:
+    "Unloads active LLM during async clip render and returns Metal memory immediately on exit (14B blocked).",
+  multimodalStrategyCoexist: "Coexist",
+  multimodalStrategySoftYield: "Soft yield",
+  multimodalStrategyExclusive: "Exclusive lease",
+  multimodalStrategyOverBudget: "Over ceiling",
+  multimodalStrategyActive: "Active",
+  multimodalStrategyStandby: "Standby",
+  multimodalPeakSize: "{size} peak",
 
   // What freeing memory other apps hold would unlock.
 });

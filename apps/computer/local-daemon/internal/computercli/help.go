@@ -5,7 +5,11 @@ import "strings"
 const runtimePathOptions = `  --codex-path <path>          Use this Codex executable
   --claude-path <path>         Use this Claude Code executable
   --pi-path <path>             Use this Pi executable
-  --antigravity-path <path>    Use this Antigravity (agy) executable`
+  --antigravity-path <path>    Use this Antigravity (agy) executable
+  --gemini-path <path>         Use this Gemini CLI executable
+  --cursor-path <path>         Use this Cursor CLI executable
+  --opencode-path <path>       Use this OpenCode executable
+  --hermes-path <path>         Use this Hermes executable`
 
 const configOption = `  --config <path>              Use another Computer config file`
 
@@ -98,15 +102,15 @@ Options:
   linger-computer daemon service stop <name>
 `,
 	"runtime": `Usage:
-  linger-computer runtime check [codex|claude|pi|antigravity] [options]
-  linger-computer runtime login <codex|claude|pi|antigravity> [options]
+  linger-computer runtime check [codex|claude|pi|antigravity|gemini|cursor|opencode|hermes] [options]
+  linger-computer runtime login <codex|claude|pi|antigravity|gemini|cursor|opencode|hermes> [options]
 
 Commands:
-  check                        Check Codex, Claude Code, Pi, and Antigravity on this computer
+  check                        Check Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor CLI, OpenCode, and Hermes on this computer
   login                        Open one of them here so you can sign in to it
 `,
 	"runtime login": `Usage:
-  linger-computer runtime login <codex|claude|pi|antigravity> [options]
+  linger-computer runtime login <codex|claude|pi|antigravity|gemini|cursor|opencode|hermes> [options]
 
 Open a runtime on this terminal so you can sign in to it, for example enter
 /login in Pi. The runtime starts the way the daemon starts it: its native entry
@@ -116,7 +120,7 @@ Node on your PATH. When the runtime exits, this command checks it again.
 Options:
 ` + runtimePathOptions + "\n" + configOption + "\n",
 	"runtime check": `Usage:
-  linger-computer runtime check [codex|claude|pi|antigravity] [options]
+  linger-computer runtime check [codex|claude|pi|antigravity|gemini|cursor|opencode|hermes] [options]
 
 Check whether each runtime is installed, signed in, and compatible.
 Works without login and without a running daemon.
@@ -269,7 +273,7 @@ Commands:
   daemon status                Show the connection and runtime summary
   daemon logs [-f]             Show daemon logs
   service install|status       Manage the always-on OS service
-  runtime check [name]         Check Codex, Claude Code, Pi, and Antigravity
+  runtime check [name]         Check Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor CLI, OpenCode, and Hermes
   runtime login <name>         Open a runtime here to sign in to it
   bot-import preview|apply     Safely preview and import OpenClaw/Hermes/Orca bots
   google status|connect|scopes Manage local Direct Google OAuth (Gmail/Calendar/Drive)

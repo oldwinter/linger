@@ -1,7 +1,9 @@
 package localmodels
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"reflect"
 	"slices"
@@ -632,5 +634,328 @@ func TestMapStatusMacOSUnifiedDualEngine(t *testing.T) {
 	if len(specs) != 1 || specs[0].Provider != "localmodels-lib-inkling-2-mini-q4-poly" ||
 		specs[0].PiModel != "localmodels-lib-inkling-2-mini-q4-poly/Inkling-2-Mini" || !specs[0].Vision {
 		t.Fatalf("polystrata pi_specs = %+v", specs)
+	}
+}
+
+func TestMapStatusIsolatesIncompatibleRowsAndPools(t *testing.T) {
+	encoded, err := os.ReadFile("testdata/library-status-dev38.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(encoded, &document); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add an unknown future pool (npu:0) and a malformed pool alongside healthy pools.
+	pools := document["pools"].([]any)
+	pools = append(pools,
+		map[string]any{"id": "npu:0", "total_bytes": float64(8 << 30), "used_bytes": float64(0), "holders": []any{}},
+		map[string]any{"id": "gpu:9", "total_bytes": "bad-number"},
+	)
+	document["pools"] = pools
+
+	// Mix healthy rows with incompatible/future rows across all failure modes.
+	rows := document["models"].([]any)
+	healthyCount := len(rows)
+	baseRow := func() map[string]any {
+		raw, _ := json.Marshal(rows[0])
+		var cp map[string]any
+		_ = json.Unmarshal(raw, &cp)
+		return cp
+	}
+
+	compatRow := baseRow()
+	compatRow["id"] = "future-upgrading-compat:Q4"
+	compatRow["state"] = "upgrading"
+	compatRow["compat_state"] = "loading"
+
+	unknownStateRow := baseRow()
+	unknownStateRow["id"] = "future-unknown-state:Q4"
+	unknownStateRow["state"] = "upgrading"
+
+	unknownFitRow := baseRow()
+	unknownFitRow["id"] = "future-npu-fit:Q4"
+	unknownFitRow["fit"] = "npu"
+
+	unknownPoolRow := baseRow()
+	unknownPoolRow["id"] = "future-npu-pool:Q4"
+	unknownPoolRow["pool"] = "npu:0"
+
+	badSourceURLRow := baseRow()
+	badSourceURLRow["id"] = "future-hf-scheme:Q4"
+	badSourceURLRow["source_url"] = "hf://org/model"
+
+	oversizedPiModelRow := baseRow()
+	oversizedPiModelRow["id"] = "future-long-pi:Q4"
+	oversizedPiModelRow["pi_model"] = strings.Repeat("a", 201)
+
+	invalidIDRow := baseRow()
+	invalidIDRow["id"] = "../escape-model"
+
+	typeDriftRow := baseRow()
+	typeDriftRow["id"] = "future-type-drift:Q4"
+	typeDriftRow["download_bytes"] = "not-a-uint64"
+
+	rows = append(rows,
+		compatRow,
+		unknownStateRow,
+		unknownFitRow,
+		unknownPoolRow,
+		badSourceURLRow,
+		oversizedPiModelRow,
+		invalidIDRow,
+		typeDriftRow,
+	)
+	document["models"] = rows
+
+	payload, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prevLogger)
+
+	snapshot, err := mapStatus(payload, time.Now())
+	if err != nil {
+		t.Fatalf("mapStatus aborted whole snapshot on incompatible row/pool: %v", err)
+	}
+	if len(snapshot.Pools) != 2 {
+		t.Fatalf("healthy pools = %d, want 2: %+v", len(snapshot.Pools), snapshot.Pools)
+	}
+	if len(snapshot.Models) != healthyCount+1 {
+		t.Fatalf("surviving models = %d, want %d", len(snapshot.Models), healthyCount+1)
+	}
+	mapped := modelState(snapshot, "future-upgrading-compat:Q4")
+	if mapped == nil || mapped.State != "loading" {
+		t.Fatalf("compat_state model = %+v, want state=loading", mapped)
+	}
+	for _, skippedID := range []string{
+		"future-unknown-state:Q4",
+		"future-npu-fit:Q4",
+		"future-npu-pool:Q4",
+		"future-hf-scheme:Q4",
+		"future-long-pi:Q4",
+		"../escape-model",
+		"future-type-drift:Q4",
+	} {
+		if modelState(snapshot, skippedID) != nil {
+			t.Errorf("incompatible model %q should have been skipped", skippedID)
+		}
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "local_models.row_skipped_incompatible") {
+		t.Errorf("expected local_models.row_skipped_incompatible warning in logs, got %s", logs)
+	}
+	if !strings.Contains(logs, "local_models.pool_skipped_incompatible") {
+		t.Errorf("expected local_models.pool_skipped_incompatible warning in logs, got %s", logs)
+	}
+	if !strings.Contains(logs, "future-type-drift:Q4") || !strings.Contains(logs, "npu:0") {
+		t.Errorf("expected skipped identifiers in warning logs, got %s", logs)
+	}
+}
+
+func TestMapStatusEngineMlxAndFutureEngineWireSafety(t *testing.T) {
+	encoded, err := os.ReadFile("testdata/library-status-dev38.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(encoded, &document); err != nil {
+		t.Fatal(err)
+	}
+	rows := document["models"].([]any)
+
+	mlxRow := rows[0].(map[string]any)
+	mlxRow["engine"] = "mlx"
+	mlxRow["engine_label"] = "MLX 0.25 · Metal"
+	mlxRow["engine_display_name"] = "MLX"
+
+	futureWithLabel := rows[1].(map[string]any)
+	futureWithLabel["engine"] = "vllm"
+	futureWithLabel["engine_label"] = "vLLM 0.9 · CUDA"
+
+	futureNoLabel := rows[2].(map[string]any)
+	futureNoLabel["engine"] = "sglang"
+	delete(futureNoLabel, "engine_label")
+
+	futureUnsafe := rows[3].(map[string]any)
+	futureUnsafe["engine"] = "bad\x00engine"
+	delete(futureUnsafe, "engine_label")
+
+	payload, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := mapStatus(payload, time.Now())
+	if err != nil {
+		t.Fatalf("mapStatus: %v", err)
+	}
+	if snapshot.Models[0].Engine != "mlx" || snapshot.Models[0].EngineLabel != "MLX 0.25 · Metal" || snapshot.Models[0].EngineDisplayName != "MLX" {
+		t.Fatalf("mlx row = %+v", snapshot.Models[0])
+	}
+	if snapshot.Models[1].Engine != "" || snapshot.Models[1].EngineLabel != "vLLM 0.9 · CUDA" {
+		t.Fatalf("future engine with label = %+v", snapshot.Models[1])
+	}
+	if snapshot.Models[2].Engine != "" || snapshot.Models[2].EngineLabel != "sglang" {
+		t.Fatalf("future engine without label = %+v", snapshot.Models[2])
+	}
+	if snapshot.Models[3].Engine != "" || snapshot.Models[3].EngineLabel != "" {
+		t.Fatalf("unsafe future engine = %+v", snapshot.Models[3])
+	}
+}
+
+func TestMapStatusUnknownErrorCodePreservesRefusalMetadata(t *testing.T) {
+	encoded, err := os.ReadFile("testdata/library-status-dev38.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(encoded, &document); err != nil {
+		t.Fatal(err)
+	}
+	rows := document["models"].([]any)
+	row0 := rows[0].(map[string]any)
+	row0["state"] = "failed"
+	row0["error"] = map[string]any{
+		"code":            "FUTURE_KV_CACHE_EXHAUSTED",
+		"detail":          "Not enough VRAM for KV cache",
+		"cause":           "FUTURE_CAUSE",
+		"path":            "/tmp/ignored",
+		"pool":            "gpu:0",
+		"need_bytes":      float64(12_000_000_000),
+		"free_bytes":      float64(8_000_000_000),
+		"shortfall_bytes": float64(4_000_000_000),
+		"can_force":       true,
+	}
+	row1 := rows[1].(map[string]any)
+	row1["state"] = "failed"
+	row1["error"] = map[string]any{
+		"code":       "FUTURE_NPU_FULL",
+		"pool":       "npu:0",
+		"need_bytes": float64(6_000_000_000),
+		"free_bytes": float64(2_000_000_000),
+		"can_force":  false,
+	}
+
+	payload, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := mapStatus(payload, time.Now())
+	if err != nil {
+		t.Fatalf("mapStatus: %v", err)
+	}
+	err0 := snapshot.Models[0].Error
+	if err0 == nil || err0.Code != "UNKNOWN_ERROR" || err0.Cause != "" || err0.Path != "" ||
+		err0.Detail != "Not enough VRAM for KV cache" || err0.Pool != "gpu:0" ||
+		err0.NeedBytes == nil || *err0.NeedBytes != 12_000_000_000 ||
+		err0.FreeBytes == nil || *err0.FreeBytes != 8_000_000_000 ||
+		err0.ShortfallBytes == nil || *err0.ShortfallBytes != 4_000_000_000 ||
+		err0.CanForce == nil || !*err0.CanForce {
+		t.Fatalf("unknown error code dropped refusal metadata: %+v", err0)
+	}
+	err1 := snapshot.Models[1].Error
+	if err1 == nil || err1.Code != "UNKNOWN_ERROR" || err1.Pool != "" ||
+		err1.NeedBytes == nil || *err1.NeedBytes != 6_000_000_000 ||
+		err1.FreeBytes == nil || *err1.FreeBytes != 2_000_000_000 ||
+		err1.CanForce == nil || *err1.CanForce {
+		t.Fatalf("unknown error code with invalid pool = %+v", err1)
+	}
+
+	var event libraryEvent
+	if err := json.Unmarshal([]byte(`{"event":"error","code":"FUTURE_KV_CACHE_EXHAUSTED","pool":"gpu:0","need_bytes":12000,"free_bytes":8000,"shortfall_bytes":4000,"can_force":true}`), &event); err != nil {
+		t.Fatal(err)
+	}
+	cause := event.cause()
+	if cause == nil || cause.Code != "UNKNOWN_ERROR" || cause.Pool != "gpu:0" ||
+		cause.NeedBytes == nil || *cause.NeedBytes != 12000 ||
+		cause.FreeBytes == nil || *cause.FreeBytes != 8000 ||
+		cause.ShortfallBytes == nil || *cause.ShortfallBytes != 4000 ||
+		cause.CanForce == nil || !*cause.CanForce {
+		t.Fatalf("unknown event cause = %+v", cause)
+	}
+}
+
+func TestMapStatusNormalizesOMLXCaseVariantsAndPropagatesPiSpecEngine(t *testing.T) {
+	payload := `{
+		"schema": "localmodels.library-status/v1",
+		"tool_version": "0.2.0",
+		"observed_at": "2026-12-05T12:00:00Z",
+		"host": {
+			"platform": "darwin",
+			"arch": "arm64",
+			"os_label": "macOS 15.5 · Apple M4",
+			"engine_label": "oMLX · Apple Silicon Metal",
+			"ram_total_bytes": 25769803776,
+			"gpus": []
+		},
+		"pools": [
+			{"id": "unified", "kind": "unified", "total_bytes": 25769803776, "used_bytes": 6200000000, "holders": []}
+		],
+		"models": [
+			{
+				"id": "qwen35-9b:oq4e",
+				"name": "Qwen3.5 9B (oQ4e)",
+				"quant": "oQ4e",
+				"family": "qwen",
+				"state": "warming",
+				"compat_state": "loaded",
+				"engine": "oMLX",
+				"engine_display_name": "oMLX",
+				"engine_label": "oMLX · Apple Silicon Metal",
+				"fit": "unified",
+				"pool": "unified",
+				"memory_bytes": 6200000000,
+				"context_tokens": 65536,
+				"pi_model": "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e",
+				"endpoint": {"base_url": "http://127.0.0.1:8000/v1"},
+				"pi_spec": {
+					"provider": "localmodels-lib-omlx-qwen35",
+					"model": "Qwen3.5-9B-oQ4e",
+					"pi_model": "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e",
+					"name": "Qwen3.5 9B (oQ4e)",
+					"api": "openai-completions",
+					"base_url": "http://127.0.0.1:8000/v1",
+					"context_tokens": 65536,
+					"efforts": ["none", "low", "medium", "high"],
+					"default_effort": "medium"
+				},
+				"availability": {"downloadable": true}
+			},
+			{
+				"id": "gemma4-9b:4bit",
+				"name": "Gemma 4 9B",
+				"quant": "4bit",
+				"state": "idle",
+				"engine": "mlx-lm",
+				"engine_display_name": "MLX",
+				"fit": "unified",
+				"pool": "unified",
+				"availability": {"downloadable": true}
+			}
+		]
+	}`
+
+	snap, specs, err := mapStatusWithSpecs([]byte(payload), time.Now())
+	if err != nil {
+		t.Fatalf("mapStatusWithSpecs: %v", err)
+	}
+	if len(snap.Models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(snap.Models))
+	}
+	m0 := snap.Models[0]
+	if m0.State != "loaded" || m0.Engine != EngineOMLX || m0.EngineDisplayName != "oMLX" || m0.Endpoint == nil {
+		t.Fatalf("oMLX compat_state/case normalization failed: %+v", m0)
+	}
+	if len(specs) != 1 || specs[0].Engine != EngineOMLX || specs[0].Family != "qwen" {
+		t.Fatalf("expected pi_spec to inherit engine=omlx and family=qwen, got %+v", specs)
+	}
+	m1 := snap.Models[1]
+	if m1.Engine != EngineMLX || m1.EngineDisplayName != "MLX" {
+		t.Fatalf("mlx-lm normalization failed: %+v", m1)
 	}
 }

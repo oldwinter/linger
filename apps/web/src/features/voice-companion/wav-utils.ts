@@ -287,6 +287,43 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** Decodes a base64 WAV payload into an object URL (or data URL fallback). */
+export function base64ToAudioUrl(
+  base64: string,
+  contentType = "audio/wav",
+): { readonly url: string; readonly revoke: () => void } | null {
+  const trimmed = base64.trim();
+  if (!trimmed) return null;
+  const clean = trimmed.includes(",")
+    ? trimmed.slice(trimmed.indexOf(",") + 1)
+    : trimmed;
+  if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    try {
+      const binary = atob(clean);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: contentType });
+      const objectUrl = URL.createObjectURL(blob);
+      return {
+        url: objectUrl,
+        revoke: () => {
+          if (typeof URL.revokeObjectURL === "function") {
+            URL.revokeObjectURL(objectUrl);
+          }
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+  return {
+    url: `data:${contentType};base64,${clean}`,
+    revoke: () => {},
+  };
+}
+
 /** Formats milliseconds into `m:ss` for podcast timelines and meeting timestamps. */
 export function formatTimeMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1_000));

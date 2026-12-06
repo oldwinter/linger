@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 )
 
 const (
@@ -32,6 +33,18 @@ func ownedCommand(ctx context.Context, inv Invocation, args ...string) *exec.Cmd
 	}
 	cmd.Cancel = func() error { return process.Signal(cmd, syscall.SIGKILL) }
 	process.Prepare(cmd)
+	if inv.SandboxPolicy != nil {
+		applied, err := sandbox.Apply(cmd, *inv.SandboxPolicy, inv.SandboxApplyOptions)
+		if err != nil {
+			logger := inv.SandboxApplyOptions.Logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Warn("process.sandbox.apply_failed", "program", inv.Program, "error", err)
+		} else if applied.Cleanup != nil && inv.OnSandboxCleanup != nil {
+			inv.OnSandboxCleanup(applied.Cleanup)
+		}
+	}
 	return cmd
 }
 

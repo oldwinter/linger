@@ -207,13 +207,8 @@ func (d *WikiRefreshDispatcher) prepareCandidates(
 	}
 	result, err := d.generator.GenerateWikiCandidates(ctx, WikiCandidateGenerationRequest{
 		SavePreview: func(pages map[string]string) error {
-			if len(pages) > maxWikiPages {
-				return ErrInvalidInput
-			}
-			for path, content := range pages {
-				if !validWikiPageKey(path) || len(content) == 0 || len(content) > 16<<20 {
-					return ErrInvalidInput
-				}
+			if err := validateWikiPreviewPages(pages); err != nil {
+				return err
 			}
 			data, err := json.Marshal(pages)
 			if err != nil {

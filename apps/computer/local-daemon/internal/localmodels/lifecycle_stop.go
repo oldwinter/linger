@@ -265,7 +265,8 @@ func newDirectLoopbackStopClient(timeout time.Duration) *http.Client {
 // HasInstalledTool reports whether the library is bound to an installed
 // localmodels tool kit on disk.
 func (l *Library) HasInstalledTool() bool {
-	return l != nil && l.tool != nil && l.tool.installed()
+	tool := l.currentTool()
+	return tool != nil && tool.installed()
 }
 
 // StopAll records active LLM models into resume-models.json, cancels active
@@ -292,9 +293,10 @@ func (l *Library) StopAll(ctx context.Context, opts StopOptions) (StopResult, er
 		return StopResult{OK: false, Errors: []string{fmt.Sprintf("wait for in-flight localmodels launches: %v", err)}}, err
 	}
 
+	tool := l.currentTool()
 	stateDir := strings.TrimSpace(opts.StateDirectory)
-	if stateDir == "" && l.tool != nil {
-		stateDir = strings.TrimSpace(l.tool.StateDirectory)
+	if stateDir == "" && tool != nil {
+		stateDir = strings.TrimSpace(tool.StateDirectory)
 	}
 	if stateDir != "" {
 		unlock, err := AcquireOfflineLifecycleLock(lockCtx, stateDir)
@@ -311,7 +313,7 @@ func (l *Library) StopAll(ctx context.Context, opts StopOptions) (StopResult, er
 	if tempDir == "" {
 		tempDir = l.jobDirectory
 	}
-	return stopAll(lockCtx, l.tool, l.environment, tempDir, l, opts)
+	return stopAll(lockCtx, tool, l.environment, tempDir, l, opts)
 }
 
 // StopAllOffline runs the unified localmodels stop sequence outside a resident
@@ -659,6 +661,9 @@ func stopSidecarInFlightLoads(ctx context.Context, speech *SpeechLibrary, tts *T
 func toolMightSupportFullShutdown(tool *Tool) bool {
 	if tool == nil {
 		return false
+	}
+	if supported, known := tool.HasCapabilityFromDisk("library_unload_all"); known {
+		return supported
 	}
 	if modDir := strings.TrimSpace(tool.ModuleDirectory); modDir != "" {
 		unloadPy := filepath.Join(filepath.Clean(modDir), "localmodels", "library_unload.py")
@@ -1075,7 +1080,11 @@ func runLegacyStopFallback(
 		}
 		stepCtx, stepCancel := context.WithTimeout(ctx, stepTimeout)
 		fullArgs := append([]string{"-P", "-s", "-m", "localmodels"}, subArgs...)
-		stdout, _, exitCode, err := tool.runBufferedWith(stepCtx, environment, tempDir, "stop-step", maxEventLine, fullArgs, nil, customize)
+		var limit int64 = maxEventLine
+		if len(subArgs) >= 2 && subArgs[0] == "library" && subArgs[1] == "status" {
+			limit = maxStatusOutputBytes
+		}
+		stdout, _, exitCode, err := tool.runBufferedWith(stepCtx, environment, tempDir, "stop-step", limit, fullArgs, nil, customize)
 		stepCancel()
 		if err != nil {
 			if report {
@@ -1431,6 +1440,7 @@ func (l *Library) resetStateAfterStop(stateDir string) {
 	l.mu.Lock()
 	l.specs = nil
 	l.healthURLs = make(map[string]cachedHealthEndpoint)
+	l.diskEngines = make(map[string]string)
 	l.lastRefreshAt = time.Time{}
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()

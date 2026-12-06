@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	prefsHostsKey = "linger.hosts.v1"
-	prefsAppKey   = "linger.preferences.v1"
-	secretService = "dev.oldwinter.lingerx.mobile"
+	prefsHostsKey    = "linger.hosts.v1"
+	prefsAppKey      = "linger.preferences.v1"
+	prefsRoomOrgsKey = "linger.room_orgs.v1"
+	secretService    = "dev.oldwinter.lingerx.mobile"
 )
 
 // ErrSecretNotFound is returned when no secret is stored for a host.
@@ -59,34 +60,36 @@ const (
 
 // HostProfile describes one saved Desktop Companion, Direct TeamHub, or Noise_XK Relay host.
 type HostProfile struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	Mode            HostMode  `json:"mode"`
-	PrimaryURL      string    `json:"primary_url"`
-	TailscaleURL    string    `json:"tailscale_url,omitempty"`
-	RelayURL        string    `json:"relay_url,omitempty"`
-	RelayURLs       []string  `json:"relay_urls,omitempty"`
-	LANNoiseURLs    []string  `json:"lan_noise_urls,omitempty"`
-	HostPublicKey   string    `json:"host_public_key,omitempty"`
-	RelayHostID     string    `json:"relay_host_id,omitempty"`
-	PhoneID         string    `json:"phone_id,omitempty"`
-	PreferredRoute  string    `json:"preferred_route,omitempty"`
-	PushServiceURL  string    `json:"push_service_url,omitempty"`
-	PushEnabled     bool      `json:"push_enabled,omitempty"`
-	PushReplies     *bool     `json:"push_replies,omitempty"`
-	PushDecisions   *bool     `json:"push_decisions,omitempty"`
-	PushWhenActive  bool      `json:"push_when_active,omitempty"`
-	TLS             bool      `json:"tls"`
-	TLSFingerprint  string    `json:"tls_fingerprint,omitempty"`
-	AllowPlainHTTP  bool      `json:"allow_plain_http,omitempty"`
-	DeviceID        string    `json:"device_id,omitempty"`
-	TenantID        string    `json:"tenant_id,omitempty"`
-	SessionMode     string    `json:"session_mode,omitempty"`
-	DesktopVersion  string    `json:"desktop_version,omitempty"`
-	AccountEmail    string    `json:"account_email,omitempty"`
-	AddedAt         time.Time `json:"added_at"`
-	LastConnectedAt time.Time `json:"last_connected_at,omitempty"`
-	LastRTTMs       int       `json:"last_rtt_ms,omitempty"`
+	ID              string              `json:"id"`
+	Name            string              `json:"name"`
+	Mode            HostMode            `json:"mode"`
+	PrimaryURL      string              `json:"primary_url"`
+	TailscaleURL    string              `json:"tailscale_url,omitempty"`
+	RelayURL        string              `json:"relay_url,omitempty"`
+	RelayURLs       []string            `json:"relay_urls,omitempty"`
+	RelaySPKIPins   map[string][]string `json:"relay_spki_pins,omitempty"`
+	LANNoiseURLs    []string            `json:"lan_noise_urls,omitempty"`
+	HostPublicKey   string              `json:"host_public_key,omitempty"`
+	RelayHostID     string              `json:"relay_host_id,omitempty"`
+	PhoneID         string              `json:"phone_id,omitempty"`
+	PreferredRoute  string              `json:"preferred_route,omitempty"`
+	PushServiceURL  string              `json:"push_service_url,omitempty"`
+	PushEnabled     bool                `json:"push_enabled,omitempty"`
+	PushReplies     *bool               `json:"push_replies,omitempty"`
+	PushDecisions   *bool               `json:"push_decisions,omitempty"`
+	PushWhenActive  bool                `json:"push_when_active,omitempty"`
+	TLS             bool                `json:"tls"`
+	TLSFingerprint  string              `json:"tls_fingerprint,omitempty"`
+	AllowPlainHTTP  bool                `json:"allow_plain_http,omitempty"`
+	DeviceID        string              `json:"device_id,omitempty"`
+	TenantID        string              `json:"tenant_id,omitempty"`
+	SessionMode     string              `json:"session_mode,omitempty"`
+	DesktopVersion  string              `json:"desktop_version,omitempty"`
+	AccountID       string              `json:"account_id,omitempty"`
+	AccountEmail    string              `json:"account_email,omitempty"`
+	AddedAt         time.Time           `json:"added_at"`
+	LastConnectedAt time.Time           `json:"last_connected_at,omitempty"`
+	LastRTTMs       int                 `json:"last_rtt_ms,omitempty"`
 }
 
 // HasRelayConfig reports whether this host has a pinned computer static public
@@ -439,11 +442,12 @@ func (m *MemorySecretsBackend) Delete(key string) error {
 
 // Store manages saved HostProfiles, AppPreferences, and host secrets.
 type Store struct {
-	mu      sync.RWMutex
-	prefs   PreferencesBackend
-	secrets SecretsBackend
-	hosts   []HostProfile
-	app     AppPreferences
+	mu       sync.RWMutex
+	prefs    PreferencesBackend
+	secrets  SecretsBackend
+	hosts    []HostProfile
+	app      AppPreferences
+	roomOrgs map[string]RoomSidebarOrganization
 }
 
 // NewStore creates a Store backed by prefs and secrets and loads existing data.
@@ -455,9 +459,10 @@ func NewStore(prefs PreferencesBackend, secrets SecretsBackend) *Store {
 		secrets = MyGoSecretsBackend{Service: secretService}
 	}
 	s := &Store{
-		prefs:   prefs,
-		secrets: secrets,
-		app:     AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
+		prefs:    prefs,
+		secrets:  secrets,
+		app:      AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
+		roomOrgs: map[string]RoomSidebarOrganization{},
 	}
 	s.Load()
 	return s
@@ -485,6 +490,22 @@ func (s *Store) Load() {
 		app.Updates = NormalizeUpdatePreferences(app.Updates)
 	}
 	s.app = app
+
+	orgs := map[string]RoomSidebarOrganization{}
+	var rawOrgs map[string]json.RawMessage
+	if s.prefs.Get(prefsRoomOrgsKey, &rawOrgs) && len(rawOrgs) > 0 {
+		for rawKey, rawVal := range rawOrgs {
+			key := strings.TrimSpace(rawKey)
+			if key == "" {
+				continue
+			}
+			norm := ParseRoomSidebarOrganizationJSON(rawVal)
+			if !IsDefaultRoomSidebarOrganization(norm) {
+				orgs[key] = norm
+			}
+		}
+	}
+	s.roomOrgs = orgs
 }
 
 // Hosts returns a copy of all saved host profiles.
@@ -569,6 +590,9 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 			if profile.AddedAt.IsZero() {
 				profile.AddedAt = s.hosts[i].AddedAt
 			}
+			if profile.AccountID == "" {
+				profile.AccountID = s.hosts[i].AccountID
+			}
 			s.hosts[i] = profile
 			updated = true
 			break
@@ -605,6 +629,28 @@ func (s *Store) UpdateHostMeta(id, name, tailscaleURL string) (bool, error) {
 		if s.hosts[i].ID == id {
 			s.hosts[i].Name = name
 			s.hosts[i].TailscaleURL = tailscaleURL
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// UpdateHostAccountID atomically records the hydrated TeamHub account ID on an
+// existing host profile without clobbering concurrent metadata updates.
+func (s *Store) UpdateHostAccountID(id, accountID string) (bool, error) {
+	id = strings.TrimSpace(id)
+	accountID = strings.TrimSpace(accountID)
+	if id == "" || accountID == "" {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			if s.hosts[i].AccountID == accountID {
+				return false, nil
+			}
+			s.hosts[i].AccountID = accountID
 			return true, s.prefs.Set(prefsHostsKey, s.hosts)
 		}
 	}
@@ -658,6 +704,31 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 			}
 			if strings.TrimSpace(relayHostID) != "" {
 				s.hosts[i].RelayHostID = strings.TrimSpace(relayHostID)
+			}
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// UpdateHostRelaySPKIPins merges per-relay TLS SPKI pin lists advertised by a
+// computer's pairing URI or Noise_XK welcome payload onto a saved host profile.
+func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string) (bool, error) {
+	if len(relayPins) == 0 {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			if s.hosts[i].RelaySPKIPins == nil {
+				s.hosts[i].RelaySPKIPins = map[string][]string{}
+			}
+			for key, pins := range relayPins {
+				if key == "" || len(pins) == 0 {
+					continue
+				}
+				s.hosts[i].RelaySPKIPins[key] = append([]string(nil), pins...)
 			}
 			return true, s.prefs.Set(prefsHostsKey, s.hosts)
 		}
@@ -728,6 +799,21 @@ func (s *Store) RemoveHost(id string) error {
 			return err
 		}
 	}
+	hostOrgPrefix := "host:" + strings.TrimSpace(id)
+	orgChanged := false
+	for key := range s.roomOrgs {
+		if key == hostOrgPrefix || strings.HasPrefix(key, hostOrgPrefix+":") {
+			delete(s.roomOrgs, key)
+			orgChanged = true
+		}
+	}
+	if orgChanged {
+		if len(s.roomOrgs) == 0 {
+			_ = s.prefs.Delete(prefsRoomOrgsKey)
+		} else {
+			_ = s.prefs.Set(prefsRoomOrgsKey, s.roomOrgs)
+		}
+	}
 	_ = s.secrets.Delete(secretKeyForHost(id))
 	_ = s.secrets.Delete(noiseKeyForHost(id))
 	_ = s.secrets.Delete(pushGrantKeyForHost(id))
@@ -773,6 +859,64 @@ func (s *Store) SetPreferences(p AppPreferences) error {
 	defer s.mu.Unlock()
 	s.app = p
 	return s.prefs.Set(prefsAppKey, s.app)
+}
+
+// RoomSidebarOrganization returns the persisted Room sidebar organization for
+// scopeKey along with whether a non-default entry exists.
+func (s *Store) RoomSidebarOrganization(scopeKey string) (RoomSidebarOrganization, bool) {
+	key := strings.TrimSpace(scopeKey)
+	if key == "" {
+		return DefaultRoomSidebarOrganization(), false
+	}
+	s.mu.RLock()
+	org, ok := s.roomOrgs[key]
+	s.mu.RUnlock()
+	if !ok {
+		return DefaultRoomSidebarOrganization(), false
+	}
+	return CloneRoomSidebarOrganization(org), true
+}
+
+// SetRoomSidebarOrganization normalizes and persists the Room sidebar
+// organization for scopeKey. Saving a default organization removes the scope entry.
+func (s *Store) SetRoomSidebarOrganization(scopeKey string, org RoomSidebarOrganization) error {
+	key := strings.TrimSpace(scopeKey)
+	if key == "" {
+		return errors.New("config: room organization scope key is required")
+	}
+	norm := NormalizeRoomSidebarOrganization(org)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.roomOrgs == nil {
+		s.roomOrgs = map[string]RoomSidebarOrganization{}
+	}
+	if IsDefaultRoomSidebarOrganization(norm) {
+		delete(s.roomOrgs, key)
+	} else {
+		s.roomOrgs[key] = norm
+	}
+	if len(s.roomOrgs) == 0 {
+		return s.prefs.Delete(prefsRoomOrgsKey)
+	}
+	return s.prefs.Set(prefsRoomOrgsKey, s.roomOrgs)
+}
+
+// DeleteRoomSidebarOrganization deletes the saved Room organization for scopeKey.
+func (s *Store) DeleteRoomSidebarOrganization(scopeKey string) error {
+	key := strings.TrimSpace(scopeKey)
+	if key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.roomOrgs[key]; !ok {
+		return nil
+	}
+	delete(s.roomOrgs, key)
+	if len(s.roomOrgs) == 0 {
+		return s.prefs.Delete(prefsRoomOrgsKey)
+	}
+	return s.prefs.Set(prefsRoomOrgsKey, s.roomOrgs)
 }
 
 // SaveSecret stores the auth secret (Companion Bearer token or Direct session cookie) for hostID.

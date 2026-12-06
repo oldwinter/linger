@@ -12,6 +12,14 @@ import { assertNoUnhandledTestRoutes } from "@/test/teamhub-test-server";
 // Marks a global this setup wrapped, so a file loading it again in a shared
 // environment does not wrap the wrapper.
 const SETUP_WRAPPED = Symbol.for("linger.test.setupWrapped");
+// Shared per-worker handle registry so every test file loading this setup can
+// cancel undrained jsdom animation frames at teardown.
+const ANIMATION_FRAME_TRACKER = Symbol.for("linger.test.animationFrameTracker");
+
+interface AnimationFrameTracker {
+  pending: Map<number, FrameRequestCallback>;
+  rawCancel: typeof cancelAnimationFrame;
+}
 
 // Tests assert the Room timing diagnostics, which are off by default in browsers.
 setRoomDiagnosticsEnabledForTest(true);
@@ -57,14 +65,56 @@ if (typeof document !== "undefined") {
   // Node's, which starts with the process. Under the threads pool that is the
   // shared Vitest process, so frame-driven animations ran for minutes and kept
   // re-rendering until they starved pending Suspense retries.
-  // Files sharing a window load this setup again; wrap the frame function once.
-  if (!(SETUP_WRAPPED in window.requestAnimationFrame)) {
-    const stampAnimationFrame = window.requestAnimationFrame.bind(window);
-    globalThis.requestAnimationFrame = Object.assign(
-      (callback: FrameRequestCallback) =>
-        stampAnimationFrame(() => callback(performance.now())),
-      { [SETUP_WRAPPED]: true },
-    );
+  // Tracking active handles also lets teardown cancel undrained frames so
+  // jsdom's internal ongoing-callback counter returns to 0 after fake timers
+  // uninstall and never stalls later tests in the shared worker.
+  // Files sharing a window load this setup again; wrap the frame functions once.
+  if (
+    typeof window.requestAnimationFrame === "function" &&
+    typeof window.cancelAnimationFrame === "function" &&
+    !(SETUP_WRAPPED in window.requestAnimationFrame)
+  ) {
+    const rawRequestAnimationFrame = window.requestAnimationFrame.bind(window);
+    const rawCancelAnimationFrame = window.cancelAnimationFrame.bind(window);
+    const pending = new Map<number, FrameRequestCallback>();
+    (globalThis as { [ANIMATION_FRAME_TRACKER]?: AnimationFrameTracker })[
+      ANIMATION_FRAME_TRACKER
+    ] = {
+      pending,
+      rawCancel: rawCancelAnimationFrame,
+    };
+    Object.defineProperty(globalThis, "requestAnimationFrame", {
+      configurable: true,
+      enumerable: true,
+      value: Object.assign(
+        (callback: FrameRequestCallback) => {
+          let handle = 0;
+          let ran = false;
+          handle = rawRequestAnimationFrame(() => {
+            ran = true;
+            pending.delete(handle);
+            callback(performance.now());
+          });
+          if (!ran) pending.set(handle, callback);
+          return handle;
+        },
+        { [SETUP_WRAPPED]: true },
+      ),
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "cancelAnimationFrame", {
+      configurable: true,
+      enumerable: true,
+      value: Object.assign(
+        (handle: number) => {
+          pending.delete(handle);
+          pending.delete(Number(handle) >>> 0);
+          rawCancelAnimationFrame(handle);
+        },
+        { [SETUP_WRAPPED]: true },
+      ),
+      writable: true,
+    });
   }
 
   if (typeof window !== "undefined" && !window.matchMedia) {
@@ -142,12 +192,16 @@ type TimerGlobal =
   | "clearTimeout"
   | "setInterval"
   | "clearInterval"
+  | "requestAnimationFrame"
+  | "cancelAnimationFrame"
   | "Date";
 const TIMER_GLOBALS: TimerGlobal[] = [
   "setTimeout",
   "clearTimeout",
   "setInterval",
   "clearInterval",
+  "requestAnimationFrame",
+  "cancelAnimationFrame",
   "Date",
 ];
 const realTimers = ((
@@ -156,23 +210,83 @@ const realTimers = ((
   TIMER_GLOBALS.map((name) => [name, globalThis[name]]),
 ) as Record<TimerGlobal, unknown>);
 
+function restoreTimerGlobal(name: TimerGlobal) {
+  if (realTimers[name] === undefined) {
+    Reflect.deleteProperty(globalThis, name);
+    return;
+  }
+  try {
+    Object.assign(globalThis, { [name]: realTimers[name] });
+  } catch {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      value: realTimers[name],
+      writable: true,
+    });
+  }
+}
+
+// Motion's singleton frame loop (motion-dom's createRenderBatcher) keeps a
+// module-level `runNextFrame` flag that only clears when its `processBatch`
+// callback executes. Cancelling its rAF handle without running it once after
+// React unmounts would stall Motion (<AnimatePresence mode="wait">, etc.) for
+// every later test in this shared worker.
+function isMotionFrameLoop(callback: FrameRequestCallback): boolean {
+  return (
+    callback.name === "processBatch" &&
+    callback.length === 0 &&
+    Function.prototype.toString
+      .call(callback)
+      .includes("MotionGlobalConfig.useManualTiming")
+  );
+}
+
+function cancelPendingAnimationFrames() {
+  const tracker = (
+    globalThis as { [ANIMATION_FRAME_TRACKER]?: AnimationFrameTracker }
+  )[ANIMATION_FRAME_TRACKER];
+  if (!tracker || tracker.pending.size === 0) return;
+  const motionCallbacks = new Set<FrameRequestCallback>();
+  for (const [handle, callback] of [...tracker.pending.entries()]) {
+    tracker.pending.delete(handle);
+    tracker.rawCancel(handle);
+    if (isMotionFrameLoop(callback)) {
+      motionCallbacks.add(callback);
+    }
+  }
+  for (const callback of motionCallbacks) {
+    callback(performance.now());
+  }
+  // Cancel any follow-up frame scheduled while draining Motion's empty batch.
+  for (const handle of [...tracker.pending.keys()]) {
+    tracker.pending.delete(handle);
+    tracker.rawCancel(handle);
+  }
+}
+
 // A spy created on a timer while fake timers are on records the fake clock's
 // function as the original; restoring it after useRealTimers writes that dead
 // function back, and every later timer in the worker never fires (waitFor
-// stops re-checking). Restore the real ones and fail the test that leaked.
+// stops re-checking, or requestAnimationFrame never triggers). Restore the real
+// ones and fail the test that leaked.
 function assertRealTimerGlobals() {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   const leaked = TIMER_GLOBALS.filter(
     (name) => globalThis[name] !== realTimers[name],
   );
   if (leaked.length === 0) return;
   for (const name of leaked) {
-    Object.assign(globalThis, { [name]: realTimers[name] });
+    restoreTimerGlobal(name);
   }
   throw new Error(
     `This test left fake ${leaked.join(", ")} on the global object. ` +
-      "Restore timer spies before vi.useRealTimers(), or spy on timers before vi.useFakeTimers().",
+      "Restore timer spies and global stubs before vi.useRealTimers(), or create them before vi.useFakeTimers().",
   );
+}
+
+export function assertRealTimerGlobalsForTest() {
+  assertRealTimerGlobals();
 }
 
 afterEach(() => {
@@ -199,8 +313,12 @@ afterEach(() => {
     clearToasts();
     resetRoomTimelineReadingPositions?.();
     // Timers first: a later assertion that throws must not leave a leaked fake
-    // timer on the window the next file shares.
-    assertRealTimerGlobals();
+    // timer or undrained jsdom animation frame on the window the next file shares.
+    try {
+      assertRealTimerGlobals();
+    } finally {
+      cancelPendingAnimationFrames();
+    }
     assertNoUnhandledTestRoutes();
   }
 });

@@ -47,4 +47,24 @@ func TestRoutineErrorsNameAnUnavailableTemplateAgent(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("forbidden protected routine update returns 403", func(t *testing.T) {
+		a := &App{}
+		web := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(web)
+		c.Request = httptest.NewRequest(http.MethodPatch, "/v0/routines/routine_1", nil)
+		c.Set("request_id", "routine-forbidden-test")
+		a.writeReminderError(c, "update Routine", reminder.ErrForbidden)
+		if web.Code != http.StatusForbidden || !strings.Contains(web.Body.String(), `"code":"FORBIDDEN"`) {
+			t.Fatalf("web: %d %s, want 403 FORBIDDEN", web.Code, web.Body.String())
+		}
+		mcp := httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(mcp)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/routines/updates", nil)
+		c.Set("request_id", "routine-forbidden-test")
+		a.writeAgentRoutineError(c, reminder.ErrForbidden)
+		if mcp.Code != http.StatusForbidden || !strings.Contains(mcp.Body.String(), `"code":"operation_forbidden"`) {
+			t.Fatalf("mcp: %d %s, want 403 operation_forbidden", mcp.Code, mcp.Body.String())
+		}
+	})
 }

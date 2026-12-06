@@ -63,6 +63,9 @@ export interface IdleGateMonitorOptions {
 }
 
 const GIB = 1024 ** 3;
+const MIN_POLL_INTERVAL_MS = 50;
+const MAX_POLL_INTERVAL_MS = 300_000;
+const DEFAULT_POLL_INTERVAL_MS = 5_000;
 
 export const DEFAULT_IDLE_GATE_POLICY: IdleGatePolicy = {
   requireAcPower: true,
@@ -81,61 +84,126 @@ const THERMAL_RANK: Readonly<Record<ThermalState, number>> = {
 };
 
 function formatGiB(bytes: number): string {
+  if (!Number.isFinite(bytes)) return "unknown";
   return `${(bytes / GIB).toFixed(1)} GiB`;
+}
+
+function isNonNegativeFinite(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function sanitizePolicy(overrides?: Partial<IdleGatePolicy>): IdleGatePolicy {
+  const maxThermalState =
+    overrides?.maxThermalState === "nominal" ||
+    overrides?.maxThermalState === "fair"
+      ? overrides.maxThermalState
+      : DEFAULT_IDLE_GATE_POLICY.maxThermalState;
+  return {
+    requireAcPower:
+      typeof overrides?.requireAcPower === "boolean"
+        ? overrides.requireAcPower
+        : DEFAULT_IDLE_GATE_POLICY.requireAcPower,
+    maxActiveInferenceSlots: isNonNegativeFinite(
+      overrides?.maxActiveInferenceSlots,
+    )
+      ? Math.trunc(overrides.maxActiveInferenceSlots)
+      : DEFAULT_IDLE_GATE_POLICY.maxActiveInferenceSlots,
+    minUserIdleSeconds: isNonNegativeFinite(overrides?.minUserIdleSeconds)
+      ? overrides.minUserIdleSeconds
+      : DEFAULT_IDLE_GATE_POLICY.minUserIdleSeconds,
+    maxThermalState,
+    maxGpuTempCelsius: isNonNegativeFinite(overrides?.maxGpuTempCelsius)
+      ? overrides.maxGpuTempCelsius
+      : DEFAULT_IDLE_GATE_POLICY.maxGpuTempCelsius,
+    minFreeMemoryBytes: isNonNegativeFinite(overrides?.minFreeMemoryBytes)
+      ? overrides.minFreeMemoryBytes
+      : DEFAULT_IDLE_GATE_POLICY.minFreeMemoryBytes,
+  };
 }
 
 /**
  * Evaluates whether local hardware telemetry permits starting or continuing
- * a background Personal LoRA training job.
+ * a background Personal LoRA training job. Invalid or non-finite telemetry
+ * values fail closed.
  */
 export function evaluateIdleGate(
   snapshot: HostTelemetrySnapshot,
   policyOverrides?: Partial<IdleGatePolicy>,
   now: () => Date = () => new Date(),
 ): IdleGateEvaluation {
-  const policy: IdleGatePolicy = {
-    ...DEFAULT_IDLE_GATE_POLICY,
-    ...policyOverrides,
-  };
+  const policy = sanitizePolicy(policyOverrides);
 
   const powerPassed = !policy.requireAcPower || snapshot.powerSource === "ac";
   const powerDetail = powerPassed
     ? "Plugged into AC power"
     : snapshot.powerSource === "battery"
-      ? `Running on battery${snapshot.batteryPercent !== undefined ? ` (${String(snapshot.batteryPercent)}%)` : ""}`
+      ? `Running on battery${isNonNegativeFinite(snapshot.batteryPercent) ? ` (${String(snapshot.batteryPercent)}%)` : ""}`
       : "Power source unknown; AC power required";
 
+  const validSlots = isNonNegativeFinite(snapshot.activeInferenceSlots);
   const slotsPassed =
+    validSlots &&
     snapshot.activeInferenceSlots <= policy.maxActiveInferenceSlots;
-  const slotsDetail = slotsPassed
-    ? "All local inference slots are idle"
-    : `${String(snapshot.activeInferenceSlots)} interactive inference slot(s) currently active`;
+  const slotsDetail = !validSlots
+    ? "Invalid active inference slot telemetry"
+    : slotsPassed
+      ? "All local inference slots are idle"
+      : `${String(snapshot.activeInferenceSlots)} interactive inference slot(s) currently active`;
 
+  const validSessions = isNonNegativeFinite(snapshot.activeUserSessions);
+  const validIdleSeconds = isNonNegativeFinite(snapshot.userIdleSeconds);
   const userIdlePassed =
-    snapshot.activeUserSessions === 0 ||
-    snapshot.userIdleSeconds >= policy.minUserIdleSeconds;
-  const userIdleDetail = userIdlePassed
-    ? `Host idle for ${String(snapshot.userIdleSeconds)}s`
-    : `User active (idle ${String(snapshot.userIdleSeconds)}s < required ${String(policy.minUserIdleSeconds)}s)`;
+    validSessions &&
+    validIdleSeconds &&
+    (snapshot.activeUserSessions === 0 ||
+      snapshot.userIdleSeconds >= policy.minUserIdleSeconds);
+  const userIdleDetail =
+    !validSessions || !validIdleSeconds
+      ? "Invalid user idle telemetry"
+      : userIdlePassed
+        ? `Host idle for ${String(snapshot.userIdleSeconds)}s`
+        : `User active (idle ${String(snapshot.userIdleSeconds)}s < required ${String(policy.minUserIdleSeconds)}s)`;
 
+  const validThermalState =
+    typeof snapshot.thermalState === "string" &&
+    Object.hasOwn(THERMAL_RANK, snapshot.thermalState);
   const thermalRankOk =
+    validThermalState &&
     THERMAL_RANK[snapshot.thermalState] <= THERMAL_RANK[policy.maxThermalState];
-  const gpuTempOk =
+  const validGpuTemp =
     snapshot.gpuTempCelsius === undefined ||
-    snapshot.gpuTempCelsius <= policy.maxGpuTempCelsius;
+    (typeof snapshot.gpuTempCelsius === "number" &&
+      Number.isFinite(snapshot.gpuTempCelsius) &&
+      snapshot.gpuTempCelsius >= 0);
+  const gpuTempOk =
+    validGpuTemp &&
+    (snapshot.gpuTempCelsius === undefined ||
+      snapshot.gpuTempCelsius <= policy.maxGpuTempCelsius);
   const thermalPassed = thermalRankOk && gpuTempOk;
-  const thermalDetail = thermalPassed
-    ? snapshot.gpuTempCelsius !== undefined
-      ? `Thermal ${snapshot.thermalState} (${String(snapshot.gpuTempCelsius)} C)`
-      : `Thermal state ${snapshot.thermalState}`
-    : !thermalRankOk
-      ? `Thermal state "${snapshot.thermalState}" exceeds threshold "${policy.maxThermalState}"`
-      : `GPU temperature ${String(snapshot.gpuTempCelsius)} C exceeds ceiling ${String(policy.maxGpuTempCelsius)} C`;
+  const thermalDetail = !validThermalState
+    ? "Unknown thermal state telemetry"
+    : !validGpuTemp
+      ? "Invalid GPU temperature telemetry"
+      : thermalPassed
+        ? snapshot.gpuTempCelsius !== undefined
+          ? `Thermal ${snapshot.thermalState} (${String(snapshot.gpuTempCelsius)} C)`
+          : `Thermal state ${snapshot.thermalState}`
+        : !thermalRankOk
+          ? `Thermal state "${snapshot.thermalState}" exceeds threshold "${policy.maxThermalState}"`
+          : `GPU temperature ${String(snapshot.gpuTempCelsius)} C exceeds ceiling ${String(policy.maxGpuTempCelsius)} C`;
 
-  const memoryPassed = snapshot.freeMemoryBytes >= policy.minFreeMemoryBytes;
-  const memoryDetail = memoryPassed
-    ? `${formatGiB(snapshot.freeMemoryBytes)} free memory headroom`
-    : `Free memory ${formatGiB(snapshot.freeMemoryBytes)} below required ${formatGiB(policy.minFreeMemoryBytes)}`;
+  const validMemory =
+    isNonNegativeFinite(snapshot.freeMemoryBytes) &&
+    isNonNegativeFinite(snapshot.totalMemoryBytes) &&
+    (snapshot.totalMemoryBytes === 0 ||
+      snapshot.freeMemoryBytes <= snapshot.totalMemoryBytes);
+  const memoryPassed =
+    validMemory && snapshot.freeMemoryBytes >= policy.minFreeMemoryBytes;
+  const memoryDetail = !validMemory
+    ? "Invalid host memory telemetry"
+    : memoryPassed
+      ? `${formatGiB(snapshot.freeMemoryBytes)} free memory headroom`
+      : `Free memory ${formatGiB(snapshot.freeMemoryBytes)} below required ${formatGiB(policy.minFreeMemoryBytes)}`;
 
   const checks: readonly IdleGateCheck[] = [
     { id: "power", passed: powerPassed, detail: powerDetail },
@@ -171,10 +239,14 @@ export class IdleGateMonitor {
   constructor(options: IdleGateMonitorOptions) {
     this.#telemetryProvider = options.telemetryProvider;
     this.#policy = options.policy ?? {};
-    this.#pollIntervalMs = Math.max(
-      50,
-      Math.trunc(options.pollIntervalMs ?? 5_000),
-    );
+    const requestedPollMs = options.pollIntervalMs;
+    this.#pollIntervalMs =
+      requestedPollMs !== undefined && Number.isFinite(requestedPollMs)
+        ? Math.min(
+            MAX_POLL_INTERVAL_MS,
+            Math.max(MIN_POLL_INTERVAL_MS, Math.trunc(requestedPollMs)),
+          )
+        : DEFAULT_POLL_INTERVAL_MS;
     this.#logger =
       options.logger ??
       createJsonLogger({ service: "node-services" }).child({

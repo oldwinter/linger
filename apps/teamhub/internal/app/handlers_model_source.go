@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -127,6 +128,7 @@ func (a *App) getLocalComputerModelSource(c *gin.Context) {
 			a.internalError(c, "project Local Computer model source", err)
 			return
 		}
+		public = resolveDefaultSubscriptionRuntime(public, computer)
 		view.Status = &public
 	}
 	c.Header("Cache-Control", "no-store")
@@ -548,4 +550,76 @@ func publicModelSourceStatus(status nodeservicesinternal.ModelSourceStatus) (htt
 		err = errors.New("model source status has an unknown mode or Runtime")
 	}
 	return public, err
+}
+
+var subscriptionRuntimePriority = []httpapi.ModelSourceRuntime{
+	httpapi.ModelSourceRuntimeClaude,
+	httpapi.ModelSourceRuntimeCodex,
+	httpapi.ModelSourceRuntimeAntigravity,
+	httpapi.ModelSourceRuntimeGemini,
+	httpapi.ModelSourceRuntimeCursor,
+	httpapi.ModelSourceRuntimeOpencode,
+	httpapi.ModelSourceRuntimeHermes,
+}
+
+// resolveDefaultSubscriptionRuntime maps the daemon's unconfigured fallback
+// subscription runtime (mode="subscription", runtime_model="") onto a ready
+// subscription runtime reported by the Computer when the fallback itself is not
+// ready, preventing Codex-only or BYOR-only hosts from claiming Claude Code is
+// active.
+func resolveDefaultSubscriptionRuntime(status httpapi.ModelSourceStatus, computer agentruntimestate.LocalComputer) httpapi.ModelSourceStatus {
+	if status.Mode != httpapi.ModelSourceModeSubscription || strings.TrimSpace(status.RuntimeModel) != "" {
+		return status
+	}
+	ready := map[httpapi.ModelSourceRuntime]bool{}
+	var preferred httpapi.ModelSourceRuntime
+	if len(computer.RuntimeDiagnostics) > 0 {
+		if active, err := agentruntimestate.ActiveLocalRuntimeDiagnostics(computer.RuntimeDiagnostics); err == nil {
+			var diagnostics []struct {
+				Type      string `json:"type"`
+				Status    string `json:"status"`
+				Preferred bool   `json:"preferred"`
+			}
+			if json.Unmarshal(active, &diagnostics) == nil {
+				for _, diag := range diagnostics {
+					if diag.Status != "ready" {
+						continue
+					}
+					rt := httpapi.ModelSourceRuntime(diag.Type)
+					if !rt.Valid() || rt == httpapi.ModelSourceRuntimePi {
+						continue
+					}
+					ready[rt] = true
+					if diag.Preferred && preferred == "" {
+						preferred = rt
+					}
+				}
+			}
+		}
+	}
+	if len(ready) == 0 && len(computer.Runtimes) > 0 {
+		var names []string
+		if json.Unmarshal(computer.Runtimes, &names) == nil {
+			for _, name := range names {
+				rt := httpapi.ModelSourceRuntime(name)
+				if rt.Valid() && rt != httpapi.ModelSourceRuntimePi {
+					ready[rt] = true
+				}
+			}
+		}
+	}
+	if len(ready) == 0 || ready[status.Runtime] {
+		return status
+	}
+	if preferred != "" {
+		status.Runtime = preferred
+		return status
+	}
+	for _, candidate := range subscriptionRuntimePriority {
+		if ready[candidate] {
+			status.Runtime = candidate
+			return status
+		}
+	}
+	return status
 }

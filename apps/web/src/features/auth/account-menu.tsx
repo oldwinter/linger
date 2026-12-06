@@ -1,4 +1,5 @@
 import {
+  Cancel01Icon,
   ComputerIcon,
   Download04Icon,
   Logout01Icon,
@@ -32,13 +33,18 @@ import { cn } from "@/lib/cn";
 import { accountMenuMessages } from "./account-menu.messages";
 import { authMessages } from "./auth.messages";
 
+interface UpdateActionPresentation {
+  readonly label: string;
+  readonly run: "install" | "installNow" | "cancelWait" | "check";
+}
+
 interface UpdatePresentation {
   // One line under the version; none while nothing is happening.
   readonly status?: string;
   readonly tone?: "danger";
   // A full error for the tooltip when the line is cut short.
   readonly detail?: string;
-  readonly action?: { label: string; run: "install" | "check" };
+  readonly actions?: readonly UpdateActionPresentation[];
   // An update waits for the person: the avatar carries a dot.
   readonly attention: boolean;
 }
@@ -67,12 +73,14 @@ function updatePresentation(
         status: isServiceUpdate
           ? t(accountMenuMessages.serviceReady)
           : t(accountMenuMessages.ready, { version: state.version }),
-        action: {
-          label: isServiceUpdate
-            ? t(accountMenuMessages.updateServices)
-            : t(accountMenuMessages.restartToUpdate),
-          run: "install",
-        },
+        actions: [
+          {
+            label: isServiceUpdate
+              ? t(accountMenuMessages.updateServices)
+              : t(accountMenuMessages.restartToUpdate),
+            run: "install",
+          },
+        ],
         attention: true,
       };
     case "waiting":
@@ -80,6 +88,18 @@ function updatePresentation(
         status: isServiceUpdate
           ? t(accountMenuMessages.serviceWaiting)
           : t(accountMenuMessages.waiting, { version: state.version }),
+        actions: [
+          {
+            label: isServiceUpdate
+              ? t(accountMenuMessages.stopTasksAndUpdateServicesNow)
+              : t(accountMenuMessages.stopTasksAndUpdateNow),
+            run: "installNow",
+          },
+          {
+            label: t(accountMenuMessages.cancelUpdateWait),
+            run: "cancelWait",
+          },
+        ],
         attention: false,
       };
     case "installing":
@@ -92,10 +112,12 @@ function updatePresentation(
     case "available":
       return {
         status: t(accountMenuMessages.available, { version: state.version }),
-        action: {
-          label: t(accountMenuMessages.downloadUpdate),
-          run: "install",
-        },
+        actions: [
+          {
+            label: t(accountMenuMessages.downloadUpdate),
+            run: "install",
+          },
+        ],
         attention: true,
       };
     case "failed":
@@ -103,7 +125,7 @@ function updatePresentation(
         status: t(accountMenuMessages.failed, { error: state.error }),
         tone: "danger",
         detail: state.error,
-        action: { label: t(accountMenuMessages.tryAgain), run: "check" },
+        actions: [{ label: t(accountMenuMessages.tryAgain), run: "check" }],
         attention: false,
       };
     default:
@@ -138,30 +160,38 @@ export function AccountMenu({
   const t = useT();
   const { preference, setPreference } = useTheme();
   const update = updatePresentation(desktop?.state, t);
-  const action = desktop && update.action;
-  const updateItems: ActionMenuItem[] = action
-    ? [
-        {
-          label: action.label,
-          icon: (
-            <Icon
-              icon={
-                desktop.state?.kind === "available"
-                  ? Download04Icon
-                  : RefreshIcon
-              }
-              size={14}
-            />
-          ),
-          onSelect: action.run === "install" ? desktop.install : desktop.check,
-        },
-      ]
+  const updateItems: ActionMenuItem[] = desktop
+    ? (update.actions ?? []).flatMap((action): ActionMenuItem[] => {
+        const handler =
+          action.run === "install"
+            ? desktop.install
+            : action.run === "installNow"
+              ? desktop.installNow
+              : action.run === "cancelWait"
+                ? desktop.cancelWait
+                : desktop.check;
+        if (!handler) return [];
+        const icon =
+          action.run === "cancelWait"
+            ? Cancel01Icon
+            : desktop.state?.kind === "available"
+              ? Download04Icon
+              : RefreshIcon;
+        return [
+          {
+            label: action.label,
+            icon: <Icon icon={icon} size={14} />,
+            onSelect: handler,
+          },
+        ];
+      })
     : [];
   return (
     <>
       <ActionMenu
         label={t(accountMenuMessages.label)}
         placement="top-start"
+        menuClassName="app-popover-card fixed z-[100] w-[264px] p-1"
         buttonClassName={`flex size-11 items-center justify-center rounded-full outline-none transition-colors hover:bg-sidebar-muted aria-expanded:bg-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring md:size-8 ${inSettings ? "bg-sidebar-muted" : ""}`}
         trigger={
           <span className="relative flex">
@@ -242,7 +272,7 @@ export function AccountMenu({
                     <button
                       aria-checked={active}
                       className={cn(
-                        "flex min-h-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        "flex min-h-8 min-w-0 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                         active
                           ? "bg-app-surface text-app-ink shadow-sm"
                           : "text-app-muted hover:text-app-ink",
@@ -255,7 +285,7 @@ export function AccountMenu({
                       role="radio"
                       type="button"
                     >
-                      <Icon icon={option.icon} size={14} />
+                      <Icon className="shrink-0" icon={option.icon} size={14} />
                       <span className="truncate">{t(option.label)}</span>
                     </button>
                   );

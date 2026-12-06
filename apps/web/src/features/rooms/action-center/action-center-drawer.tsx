@@ -40,6 +40,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { roomBackgroundTasksQueryKey } from "../chat/use-room-background-tasks";
 import { ActorAvatar } from "../members/actor-avatar";
 import { RoomAvatar } from "../members/room-avatar";
 import { spokenRoomFace } from "../members/room-spoken-face";
@@ -52,14 +53,20 @@ import {
 } from "../room-queries";
 import { openPanelTab } from "../task-sidebar/panel-tab-store";
 import { PANEL_COLLECTION_TAB_TITLES } from "../task-sidebar/panel-tab-types";
+import type { TenantRunningTask } from "../use-room-activity";
 import { useWorkingClock, workingDuration } from "../working-duration";
 import {
+  ActionCenterRunningTaskRow,
   InboxDecisionCardRow,
   InboxHerdrTerminalRow,
   InboxWaitingWorkItemRow,
 } from "./action-center-items";
 import { actionCenterMessages as m } from "./action-center.messages";
-import { type SnoozePresetId, useNeedsYouInbox } from "./use-needs-you-inbox";
+import {
+  needsYouInboxQueryKey,
+  type SnoozePresetId,
+  useNeedsYouInbox,
+} from "./use-needs-you-inbox";
 
 const LazyHerdrCoreComputerDialog = lazy(() =>
   import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
@@ -68,6 +75,8 @@ const LazyHerdrCoreComputerDialog = lazy(() =>
 );
 
 export type ActionCenterTab = "needs-you" | "waiting" | "running" | "snoozed";
+
+const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
 
 export interface ActionCenterDrawerProps {
   accountId?: string;
@@ -80,6 +89,7 @@ export interface ActionCenterDrawerProps {
   returnFocusTo?: RefObject<HTMLElement | null>;
   rooms: readonly TeamHubRoomListItem[];
   runningRoomIds: readonly string[];
+  runningTasks?: readonly TenantRunningTask[];
   tenantId: string;
 }
 
@@ -165,12 +175,14 @@ export function ActionCenterDrawer({
   returnFocusTo,
   rooms,
   runningRoomIds,
+  runningTasks = EMPTY_RUNNING_TASKS,
   tenantId,
 }: ActionCenterDrawerProps) {
   const t = useT();
   const titleId = useId();
   const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const skipFocusRestoreRef = useRef(false);
   const runtime = useOptionalTeamHubRuntime();
   const desktopComputer = useDesktopComputer();
   const queryClient = useContext(QueryClientContext);
@@ -180,6 +192,9 @@ export function ActionCenterDrawer({
   const [activeTerminal, setActiveTerminal] =
     useState<TeamHubNeedsYouHerdrTerminalItem | null>(null);
   const [stoppingRoomIds, setStoppingRoomIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [stoppingTaskIds, setStoppingTaskIds] = useState<Set<string>>(
     () => new Set(),
   );
   const [markingReadRoomIds, setMarkingReadRoomIds] = useState<Set<string>>(
@@ -202,7 +217,11 @@ export function ActionCenterDrawer({
     () => returnFocusTo?.current ?? null,
   );
   const handleClose = useEffectEvent(() => onClose());
-  const workingClock = useWorkingClock(runningRoomIds);
+  const clockTrackedIds = useMemo(
+    () => [...runningRoomIds, ...runningTasks.map((task) => task.task_id)],
+    [runningRoomIds, runningTasks],
+  );
+  const workingClock = useWorkingClock(clockTrackedIds);
   const inbox = useNeedsYouInbox(tenantId, true);
 
   useEffect(() => {
@@ -257,15 +276,17 @@ export function ActionCenterDrawer({
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      if (skipFocusRestoreRef.current) return;
       const focusWasInside =
         !dialog ||
         document.activeElement === null ||
         document.activeElement === document.body ||
+        document.activeElement === document.documentElement ||
         dialog.contains(document.activeElement);
       if (focusWasInside) {
         const fallback = resolveReturnFocus();
         queueMicrotask(() => {
-          if (dialog?.isConnected) return;
+          if (skipFocusRestoreRef.current || dialog?.isConnected) return;
           const active = document.activeElement;
           if (
             active !== null &&
@@ -433,7 +454,7 @@ export function ActionCenterDrawer({
   const needsYouCount =
     activeDecisions.length + activeTerminals.length + attentionItemCount;
   const waitingCount = activeWaitingItems.length;
-  const runningCount = activeRunCount;
+  const runningCount = runningTasks.length + activeRunCount;
   const snoozedCount =
     snoozedDecisions.length +
     snoozedWaitingItems.length +
@@ -446,6 +467,7 @@ export function ActionCenterDrawer({
     snoozedCount === 0;
 
   const handleRoomJump = () => {
+    skipFocusRestoreRef.current = true;
     onClose();
     onNavigate?.();
   };
@@ -472,6 +494,52 @@ export function ActionCenterDrawer({
       await action();
     } catch {
       setActionError(t(m.actionFailed));
+    }
+  };
+
+  const handleStopBackgroundTask = async (task: TenantRunningTask) => {
+    if (!runtime || stoppingTaskIds.has(task.task_id)) return;
+    setActionError(null);
+    setStoppingTaskIds((current) => {
+      const next = new Set(current);
+      next.add(task.task_id);
+      return next;
+    });
+    try {
+      await teamHubData(
+        runtime.client.api.POST(
+          "/v0/rooms/{roomId}/background-tasks/{taskId}/cancel",
+          {
+            params: {
+              path: { roomId: task.origin_room_id, taskId: task.task_id },
+            },
+          },
+        ),
+      );
+      if (queryClient) {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: tenantRoomActivityQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: roomBackgroundTasksQueryKey(
+              tenantId,
+              task.origin_room_id,
+            ),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: needsYouInboxQueryKey(tenantId),
+          }),
+        ]);
+      }
+    } catch {
+      setActionError(t(m.stopTaskFailed));
+    } finally {
+      setStoppingTaskIds((current) => {
+        const next = new Set(current);
+        next.delete(task.task_id);
+        return next;
+      });
     }
   };
 
@@ -583,6 +651,43 @@ export function ActionCenterDrawer({
     { count: snoozedCount, id: "snoozed", label: t(m.tabSnoozed) },
   ];
 
+  const backgroundTasksSection =
+    runningTasks.length > 0 ? (
+      <section aria-label={t(m.backgroundTasksTitle)}>
+        <SectionHeading
+          count={runningTasks.length}
+          icon={
+            <span
+              aria-hidden="true"
+              className="size-1.5 rounded-full bg-app-success motion-safe:animate-pulse"
+            />
+          }
+          title={t(m.backgroundTasksTitle)}
+        />
+        <ul className="space-y-2.5">
+          {runningTasks.map((task) => {
+            const originRoom = roomsById.get(task.origin_room_id);
+            return (
+              <ActionCenterRunningTaskRow
+                key={task.task_id}
+                now={workingClock.now}
+                onNavigate={handleRoomJump}
+                onStop={
+                  runtime ? () => handleStopBackgroundTask(task) : undefined
+                }
+                originRoomName={
+                  originRoom ? roomDisplayName(originRoom) : undefined
+                }
+                stopping={stoppingTaskIds.has(task.task_id)}
+                task={task}
+                tenantId={tenantId}
+              />
+            );
+          })}
+        </ul>
+      </section>
+    ) : null;
+
   const activeRunsSection =
     activeEntries.length > 0 ? (
       <section aria-label={t(m.activeRunsTitle)}>
@@ -595,7 +700,7 @@ export function ActionCenterDrawer({
             {t(m.activeRunsTitle)}
           </h3>
           <span className="text-2xs font-medium text-app-subtle tabular-nums">
-            {runningCount}
+            {activeRunCount}
           </span>
         </div>
         <ul className="space-y-2">
@@ -813,7 +918,7 @@ export function ActionCenterDrawer({
 
         <div
           aria-label={t(m.tabsLabel)}
-          className="flex items-center gap-1 border-b border-border bg-app-surface-soft/40 px-3 py-2"
+          className="flex items-center gap-1 overflow-x-auto border-b border-border bg-app-surface-soft/40 px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           role="tablist"
         >
           {tabs.map((tab) => {
@@ -821,7 +926,7 @@ export function ActionCenterDrawer({
             return (
               <button
                 aria-selected={selected}
-                className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10 ${
+                className={`inline-flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 [@media(pointer:coarse)]:min-h-10 ${
                   selected
                     ? "bg-card text-foreground shadow-xs ring-1 ring-border"
                     : "text-app-muted hover:bg-app-hover hover:text-foreground"
@@ -1261,14 +1366,19 @@ export function ActionCenterDrawer({
             )
           ) : null}
 
-          {activeTab === "running"
-            ? (activeRunsSection ?? (
-                <CalmEmptyState
-                  description={t(m.emptyRunningDescription)}
-                  title={t(m.emptyRunningTitle)}
-                />
-              ))
-            : null}
+          {activeTab === "running" ? (
+            backgroundTasksSection || activeRunsSection ? (
+              <div className="space-y-5">
+                {backgroundTasksSection}
+                {activeRunsSection}
+              </div>
+            ) : (
+              <CalmEmptyState
+                description={t(m.emptyRunningDescription)}
+                title={t(m.emptyRunningTitle)}
+              />
+            )
+          ) : null}
 
           {activeTab === "snoozed" ? (
             snoozedCount === 0 ? (

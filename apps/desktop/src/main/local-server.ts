@@ -12,6 +12,7 @@ import {
   constants as fsConstants,
   copyFile,
   cp,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -44,14 +45,23 @@ import {
   tarCommand,
 } from "@linger/local-installation/archive";
 import { stopLocalmodelsWithDaemon } from "@linger/local-installation/daemon-localmodels";
+import {
+  extractByokStderrFailure,
+  LOCALMODELS_STATE_OWNER_UNSAFE,
+} from "@linger/local-installation/byok-source";
 import { downloadInRegion } from "@linger/local-installation/region";
 import { latestLegacyBackup } from "@linger/local-installation/legacy-database";
 import { legacyMigrationPending } from "@linger/local-installation/home";
 import { loadInstance } from "@linger/local-installation/instance";
 import {
+  isStopCoveredByCompletion,
+  readStopCompletion,
+} from "@linger/local-installation/stop-completion";
+import {
   foldersInUse,
   inspectNativeProcess,
 } from "@linger/local-installation/native-process";
+import { isValidSemver } from "@linger/local-installation/localmodels-active";
 import {
   bundledToolArchivePath,
   ensureLocalmodelsTool,
@@ -62,6 +72,8 @@ import {
   type GpuMemoryShortfall,
   gpuMemoryShortfall,
   normalizeFailurePunctuation,
+  sliceSafeStderrHead,
+  sliceSafeStderrTail,
 } from "@linger/local-installation/localmodels-failure";
 import {
   canBuildNativeServicesFromSource,
@@ -98,6 +110,7 @@ import {
   NATIVE_RUNTIME_DIRECTORY,
   readNativeRuntime,
 } from "@linger/local-installation/native-runtime";
+import { windowsTreeTermination } from "@linger/local-installation/process";
 import {
   resolveIsolatedNodeSpawn,
   type IsolatedSpawnSpec,
@@ -142,7 +155,7 @@ import {
   sameOrigin,
 } from "./navigation.js";
 import { humanTenant, type EnrollmentModule } from "./enrollment.js";
-import { compareVersions } from "./update-manifest.js";
+import { compareVersions, isRestrictedNetworkHost } from "./update-manifest.js";
 import { systemProxy } from "./system-proxy.js";
 import type { WindowManagerModule } from "./window-manager.js";
 import type {
@@ -483,6 +496,11 @@ export interface LocalServerOptions {
   readonly home: string;
   // This app's version, recorded with the source package it unpacks.
   readonly version: string;
+  // Effective Linger app version (active V2 release appVersion when present,
+  // else Shell version) forwarded as LINGER_APP_VERSION for active.json checks.
+  readonly effectiveAppVersion?:
+    | string
+    | (() => string | undefined | Promise<string | undefined>);
   // The resolved user terminal environment passed ONLY to read-only setup
   // inspection (--inspect) so daemon runtime probing can read profile
   // variables (e.g. ANTHROPIC_BASE_URL, OPENAI_API_KEY, CODEX_HOME). Never
@@ -577,7 +595,7 @@ export interface LocalServerOptions {
   readonly quitStopWaitMs?: number;
   // How long an explicit quit waits for the Go Computer Daemon to stop local
   // models and Speech/TTS sidecars before terminating the Daemon;
-  // QUIT_LOCAL_MODELS_TIMEOUT_MS (15 s) by default.
+  // QUIT_LOCAL_MODELS_TIMEOUT_MS (8 s) by default.
   readonly quitLocalModelsTimeoutMs?: number;
   // Stops local models during explicit quit; `stopLocalmodelsWithDaemon` by
   // default.
@@ -606,9 +624,46 @@ const UNREACHABLE_GRACE_MS = 20_000;
 // How long an explicit quit waits for the detached stop helper to finish
 // stopping all local background services before exiting anyway.
 const QUIT_STOP_WAIT_MS = 20_000;
+const INSTALLER_STARTUP_TIMEOUT_MS = 60_000;
+const MAX_LOCAL_RECORD_BYTES = 256 * 1024;
+const MAX_LAUNCH_HTML_BYTES = 64 * 1024;
+const MAX_INSTALLER_STDOUT_BYTES = 256 * 1024;
+const MAX_CHILD_OUTPUT_BYTES = 64 * 1024;
+
+const STRIPPED_CHILD_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_FORCE_FLAT_NAMESPACE",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "ELECTRON_RUN_AS_NODE",
+  "LINGER_COMPUTER_TOKEN",
+  "TEAMHUB_LOCAL_IDENTITY_KEY",
+]);
+
+/**
+ * Strips dynamic loader injection variables, Node option injection flags, and
+ * unrelated Desktop credentials from child process environments without
+ * mutating the source env object.
+ */
+export function sanitizeChildEnv(
+  source: Readonly<NodeJS.ProcessEnv>,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (STRIPPED_CHILD_ENV_KEYS.has(key.toUpperCase())) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
 // Bounded timeout budget for stopping local models via Go Computer Daemon
 // before terminating the Daemon on Desktop quit.
-const QUIT_LOCAL_MODELS_TIMEOUT_MS = 15_000;
+const QUIT_LOCAL_MODELS_TIMEOUT_MS = 8_000;
+// Bounded waits while Desktop quit cancels in-flight setup/background
+// `localmodels prepare` processes before invoking `localmodels stop`.
+const QUIT_BACKGROUND_STOP_WAIT_MS = 3_000;
+const QUIT_CANCEL_ACTIVE_TIMEOUT_MS = 3_000;
 // How long an explicit quit waits for an aborted resume subprocess to release
 // the instance lock before spawning `--stop`.
 const RESUME_ABORT_WAIT_MS = 3_000;
@@ -643,6 +698,11 @@ export function pollDelayMs(
 
 // The instance the desktop installs.
 export { LOCAL_INSTANCE };
+
+function daemonStateDirArgs(daemonDirectory: string | undefined): string[] {
+  if (!daemonDirectory) return [];
+  return ["--daemon-state-dir", path.join(daemonDirectory, "state")];
+}
 
 export interface LegacyMigrationRun {
   code: number | null;
@@ -730,6 +790,7 @@ export class LocalServerModule implements Module {
   #started = false;
   #running: Promise<void> | undefined;
   #hadRunningInstallAtStop = false;
+  readonly #failedQuitLocalModelsHomes = new Set<string>();
   #check: LocalModelsCheck = { state: "unchecked" };
   #checkedAt: number | undefined;
   // Read once from the bundled installer's distribution.
@@ -1004,7 +1065,8 @@ export class LocalServerModule implements Module {
     // `ModuleHost.stop()` finishes so ComputerDaemon and WindowManager are
     // already stopped and the bounded `--stop` wait is not clipped by
     // ModuleHost's 5 s module timeout.
-    this.#hadRunningInstallAtStop = this.#running !== undefined;
+    this.#hadRunningInstallAtStop =
+      this.#hadRunningInstallAtStop || this.#running !== undefined;
     this.#cancelPrestage("stopped");
     this.#cancelBackgroundReconcile();
     this.#recoveryGraceAbort?.abort();
@@ -1019,63 +1081,179 @@ export class LocalServerModule implements Module {
 
   // Runs BEFORE `ModuleHost.stop("quit")` terminates `ComputerDaemon` so local
   // LLM/Speech/TTS models stop through the live Daemon's owner-only control
-  // endpoint (`POST /localmodels/stop`) under a 15 s budget, falling back
-  // automatically to stateless `linger-computer-daemon localmodels stop` when
-  // the Daemon is not running or owns another home.
-  async stopLocalModelsOnQuit(daemonStateDirectory?: string): Promise<void> {
+  // endpoint (`POST /localmodels/stop`) under one shared deadline budget,
+  // falling back automatically to stateless `linger-computer-daemon
+  // localmodels stop` when unreachable or to `--stop` when the budget expires.
+  async stopLocalModelsOnQuit(
+    daemonStateDirectory?: string,
+    options?: { readonly requestedAt?: number; readonly timeoutMs?: number },
+  ): Promise<void> {
+    if (this.#running !== undefined) this.#hadRunningInstallAtStop = true;
+    this.#failedQuitLocalModelsHomes.clear();
+    const startedAt = Date.now();
+    const totalBudgetMs =
+      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+        ? Math.max(0, Math.round(options.timeoutMs))
+        : (this.#options.quitLocalModelsTimeoutMs ??
+          QUIT_LOCAL_MODELS_TIMEOUT_MS);
+    const deadlineAt = startedAt + totalBudgetMs;
+    const remainingMs = (): number => Math.max(0, deadlineAt - Date.now());
+    // Stop any background local-model download and cancel any active Setup
+    // install job before invoking `stopModels` so in-flight `localmodels
+    // prepare` processes exit and release `daemon-localmodels.lock`.
+    this.#installAbort?.abort();
+    const bgWaitMs = Math.min(QUIT_BACKGROUND_STOP_WAIT_MS, remainingMs());
+    const cancelWaitMs = Math.min(QUIT_CANCEL_ACTIVE_TIMEOUT_MS, remainingMs());
+    await Promise.all([
+      this.#background.stopAndWait(bgWaitMs),
+      this.#installer
+        ?.cancelActive(AbortSignal.timeout(cancelWaitMs))
+        .catch(() => undefined),
+    ]);
     const effectiveDaemonStateDir =
       daemonStateDirectory ??
       (this.#options.daemonDirectory
         ? path.join(this.#options.daemonDirectory, "state")
         : undefined);
-    const { hasLocalState, allHomes } = await this.#collectQuitHomes();
+    const { hasLocalState, allHomes, logHome } = await this.#collectQuitHomes();
     if (!hasLocalState) return;
     const homes =
       allHomes.length > 0 ? allHomes : [path.resolve(this.#options.home)];
-    const [daemonExecutable, daemonEnv, toolSource] = await Promise.all([
+    const validRequestedAt = normalizeRequestedAt(options?.requestedAt);
+    if (validRequestedAt !== undefined) {
+      const completion = await readStopCompletion(
+        path.join(logHome, "installer"),
+      );
+      if (
+        isStopCoveredByCompletion(
+          completion,
+          LOCAL_INSTANCE,
+          homes,
+          validRequestedAt,
+          Date.now(),
+          { requireLocalModels: true },
+        )
+      ) {
+        this.#ctx?.log.info("local_server.quit_local_models_already_stopped", {
+          homes,
+          instance: LOCAL_INSTANCE,
+        });
+        return;
+      }
+    }
+    // Fail-safe by default: mark every target home as pending/failed up front
+    // and clear each home only once `stopModels` confirms success, so even an
+    // outer QuitGuard timeout causes `stopLocalServicesOnQuit()` to omit
+    // `--skip-localmodels` and finish model cleanup.
+    for (const targetHome of homes) {
+      this.#failedQuitLocalModelsHomes.add(targetHome);
+    }
+    const [daemonExecutable, daemonEnv, bundledToolSource] = await Promise.all([
       this.#resolveDaemonExecutable().catch(() => undefined),
-      this.#daemonEnv().catch(() => ({ ...process.env })),
+      this.#daemonEnv().catch(async () => {
+        const appVersion = await this.#resolveAppVersion();
+        const sanitized = sanitizeChildEnv(process.env);
+        return {
+          ...sanitized,
+          ...(!sanitized.LINGER_APP_VERSION && appVersion
+            ? { LINGER_APP_VERSION: appVersion }
+            : {}),
+        };
+      }),
       readPublishedTool(
         path.join(this.#options.installerDirectory, "distribution.json"),
       ).catch(() => undefined),
     ]);
     const stopModels =
       this.#options.stopLocalModels ?? stopLocalmodelsWithDaemon;
-    const timeoutMs =
-      this.#options.quitLocalModelsTimeoutMs ?? QUIT_LOCAL_MODELS_TIMEOUT_MS;
-    const startedAt = Date.now();
+    const modelsRemainingMs = remainingMs();
     this.#ctx?.log.info("local_server.quit_local_models_stopping", {
       homes,
       has_daemon_state: Boolean(effectiveDaemonStateDir),
+      budget_ms: totalBudgetMs,
     });
-    for (const targetHome of homes) {
-      try {
-        await stopModels(targetHome, {
-          signal: AbortSignal.timeout(timeoutMs + 5_000),
-          daemonExecutable,
-          ...(effectiveDaemonStateDir
-            ? { daemonStateDirectory: effectiveDaemonStateDir }
-            : {}),
-          ...(toolSource ? { toolSource } : {}),
-          timeoutMs,
-          env: daemonEnv,
-          platform: this.#options.platform,
-          log: (message) => {
-            this.#ctx?.log.info("local_server.quit_local_models_log", {
-              home: targetHome,
-              message,
-            });
-          },
-        });
-      } catch (error) {
+    if (modelsRemainingMs <= 0) {
+      for (const targetHome of homes) {
         this.#ctx?.log.warn("local_server.quit_local_models_stop_failed", {
           home: targetHome,
-          error: error instanceof Error ? error.message : String(error),
+          error: `Local models stop budget exhausted (${totalBudgetMs}ms)`,
         });
+      }
+    } else {
+      const stopController = new AbortController();
+      let budgetTimer: NodeJS.Timeout | undefined;
+      const budgetExceeded = new Promise<never>((_resolve, reject) => {
+        budgetTimer = setTimeout(() => {
+          const timeoutError = new Error(
+            `Local models stop timed out after ${totalBudgetMs}ms`,
+          );
+          stopController.abort(timeoutError);
+          reject(timeoutError);
+        }, modelsRemainingMs);
+        budgetTimer.unref?.();
+      });
+      budgetExceeded.catch(() => undefined);
+      try {
+        await Promise.all(
+          homes.map(async (targetHome) => {
+            try {
+              const summary = await Promise.race([
+                stopModels(targetHome, {
+                  signal: stopController.signal,
+                  daemonExecutable,
+                  ...(effectiveDaemonStateDir
+                    ? { daemonStateDirectory: effectiveDaemonStateDir }
+                    : {}),
+                  ...(bundledToolSource
+                    ? { toolSource: bundledToolSource }
+                    : {}),
+                  timeoutMs: totalBudgetMs,
+                  deadlineAt,
+                  env: daemonEnv,
+                  platform: this.#options.platform,
+                  ...(this.#options.arch ? { arch: this.#options.arch } : {}),
+                  log: (message) => {
+                    this.#ctx?.log.info("local_server.quit_local_models_log", {
+                      home: targetHome,
+                      message,
+                    });
+                  },
+                }),
+                budgetExceeded,
+              ]);
+              if (summary && !summary.ok) {
+                this.#ctx?.log.warn(
+                  "local_server.quit_local_models_stop_failed",
+                  {
+                    home: targetHome,
+                    error:
+                      summary.errors.join("; ") ||
+                      "localmodels stop returned ok=false",
+                  },
+                );
+              } else {
+                this.#failedQuitLocalModelsHomes.delete(targetHome);
+              }
+            } catch (error) {
+              this.#ctx?.log.warn(
+                "local_server.quit_local_models_stop_failed",
+                {
+                  home: targetHome,
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              );
+            }
+          }),
+        );
+      } finally {
+        if (budgetTimer !== undefined) clearTimeout(budgetTimer);
       }
     }
     this.#ctx?.log.info("local_server.quit_local_models_stopped", {
       homes,
+      ...(this.#failedQuitLocalModelsHomes.size > 0
+        ? { failed_homes: [...this.#failedQuitLocalModelsHomes] }
+        : {}),
       duration_ms: Date.now() - startedAt,
     });
   }
@@ -1083,9 +1261,25 @@ export class LocalServerModule implements Module {
   // Runs after `ModuleHost.stop("quit")` completes so ComputerDaemon and
   // WindowManager are already stopped and the bounded shutdown wait is not
   // capped by ModuleHost's 5 s per-module timeout.
-  async stopLocalServicesOnQuit(): Promise<void> {
-    await this.#waitForInFlightResume();
-    await this.#stopLocalServices();
+  async stopLocalServicesOnQuit(options?: {
+    readonly requestedAt?: number;
+    readonly timeoutMs?: number;
+  }): Promise<void> {
+    const startedAt = Date.now();
+    const totalWaitMs =
+      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+        ? Math.max(0, Math.round(options.timeoutMs))
+        : undefined;
+    const resumeWaitMs =
+      totalWaitMs !== undefined
+        ? Math.min(RESUME_ABORT_WAIT_MS, Math.floor(totalWaitMs / 4))
+        : RESUME_ABORT_WAIT_MS;
+    await this.#waitForInFlightResume(resumeWaitMs);
+    const serviceWaitMs =
+      totalWaitMs !== undefined
+        ? Math.max(0, totalWaitMs - (Date.now() - startedAt))
+        : undefined;
+    await this.#stopLocalServices(options?.requestedAt, serviceWaitMs);
   }
 
   async #collectQuitHomes(): Promise<{
@@ -1099,7 +1293,8 @@ export class LocalServerModule implements Module {
       record !== undefined ||
       this.#running !== undefined ||
       this.#hadRunningInstallAtStop ||
-      this.#installer !== undefined;
+      this.#installer !== undefined ||
+      this.#background.state() !== undefined;
     const defaultHomeResolved = path.resolve(this.#options.home);
     const extraHomes: string[] = [];
     for (const candidate of [
@@ -1158,29 +1353,89 @@ export class LocalServerModule implements Module {
   // Closing the main window only hides it to the tray for warm reopen; an
   // explicit Quit stops local background services (installation manager,
   // teamhub, livekit, node-services, web, and postgres) through the bundled
-  // installer's `--stop --skip-localmodels --instance desktop` command. Local
+  // installer's `--stop [--skip-localmodels] --instance desktop` command. Local
   // models are stopped separately via the Go Computer Daemon in
   // `stopLocalModelsOnQuit()` before `ModuleHost.stop("quit")` terminates the
-  // Daemon. Updates, relaunches, and uninstaller `--quit` pass
-  // `reason = "update"` and skip this so they never race the updater or
-  // uninstaller.
-  async #stopLocalServices(): Promise<void> {
-    const { hasLocalState, extraHomes, logHome } =
+  // Daemon; if that failed for any home, `--skip-localmodels` is omitted so
+  // local models still stop after the installer manager exits. Waits bounded so
+  // processes and ports are released before exit, detaching only if shutdown
+  // takes longer than `quitStopWaitMs`. Updates, relaunches, and
+  // setup/uninstaller `--quit --keep-services` pass `reason = "update"` and
+  // skip this so they never kill warm `/update` services or race setup's own
+  // `--stop`.
+  async #stopLocalServices(
+    requestedAt?: number,
+    waitMsOverride?: number,
+  ): Promise<void> {
+    const { hasLocalState, extraHomes, allHomes, logHome } =
       await this.#collectQuitHomes();
+    const skipLocalModels = !allHomes.some((home) =>
+      this.#failedQuitLocalModelsHomes.has(home),
+    );
     this.#hadRunningInstallAtStop = false;
+    this.#failedQuitLocalModelsHomes.clear();
     if (!hasLocalState || !existsSync(this.#installerScript())) return;
     const directory = path.join(logHome, "installer");
+    const validRequestedAt = normalizeRequestedAt(requestedAt);
+    // Skip spawning a second `--stop` helper when another stop (for example a
+    // preserved older Windows uninstaller's `--stop`) already completed cleanly
+    // for every target home after this quit began. When `stopLocalModelsOnQuit`
+    // failed for any home (`skipLocalModels === false`), require that the
+    // recorded stop also covered local models.
+    if (validRequestedAt !== undefined) {
+      const completion = await readStopCompletion(directory);
+      if (
+        isStopCoveredByCompletion(
+          completion,
+          LOCAL_INSTANCE,
+          allHomes,
+          validRequestedAt,
+          Date.now(),
+          { requireLocalModels: !skipLocalModels },
+        )
+      ) {
+        this.#ctx?.log.info("local_server.quit_stop_already_completed", {
+          home: this.#options.home,
+          instance: LOCAL_INSTANCE,
+        });
+        return;
+      }
+    }
     let output: number;
     try {
+      const existingDir = await lstat(directory).catch(() => undefined);
+      if (
+        existingDir &&
+        (existingDir.isSymbolicLink() || !existingDir.isDirectory())
+      ) {
+        throw new Error("Installer log directory is not a regular directory");
+      }
       await mkdir(directory, { recursive: true, mode: 0o700 });
-      output = openSync(path.join(directory, "quit-stop.log"), "w", 0o600);
+      const logFile = path.join(directory, "quit-stop.log");
+      const existingLog = await lstat(logFile).catch(() => undefined);
+      if (existingLog?.isSymbolicLink()) {
+        await rm(logFile, { force: true });
+      }
+      const noFollow =
+        process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+      output = openSync(
+        logFile,
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_TRUNC |
+          noFollow,
+        0o600,
+      );
     } catch (error) {
       this.#ctx?.log.warn("local_server.quit_stop_failed", {
         error: String(error),
       });
       return;
     }
-    const waitMs = this.#options.quitStopWaitMs ?? QUIT_STOP_WAIT_MS;
+    const waitMs =
+      waitMsOverride !== undefined
+        ? waitMsOverride
+        : (this.#options.quitStopWaitMs ?? QUIT_STOP_WAIT_MS);
     const startedAt = Date.now();
     let child: ReturnType<typeof spawn>;
     try {
@@ -1192,8 +1447,11 @@ export class LocalServerModule implements Module {
           "--home",
           this.#options.home,
           ...extraHomes.flatMap((extraHome) => ["--extra-home", extraHome]),
+          ...(validRequestedAt !== undefined
+            ? ["--requested-at", String(validRequestedAt)]
+            : []),
           "--stop",
-          "--skip-localmodels",
+          ...(skipLocalModels ? ["--skip-localmodels"] : []),
           "--instance",
           LOCAL_INSTANCE,
         ],
@@ -1220,6 +1478,7 @@ export class LocalServerModule implements Module {
     this.#ctx?.log.info("local_server.quit_stopping", {
       home: this.#options.home,
       instance: LOCAL_INSTANCE,
+      skip_localmodels: skipLocalModels,
     });
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -1333,6 +1592,7 @@ export class LocalServerModule implements Module {
         { signal: effectiveSignal },
         {
           source,
+          origin: "bundled",
           bundledArchivePath: bundledToolArchivePath(distributionFile),
           fetcher: followHttps(this.#options.fetch ?? fetch),
         },
@@ -1716,6 +1976,7 @@ export class LocalServerModule implements Module {
       this.#installerScript(),
       "--home",
       home,
+      ...daemonStateDirArgs(this.#options.daemonDirectory),
       ...args,
     ]);
     const child = spawn(launch.command, launch.args, {
@@ -1741,22 +2002,73 @@ export class LocalServerModule implements Module {
       if (value && typeof value === "object" && !Array.isArray(value))
         options.onLine(value as Record<string, unknown>);
     });
+    let stopping = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearKillTimer = (): void => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
     const done = new Promise<number>((resolve) => {
       child.once("error", (error) => {
+        clearKillTimer();
         this.#ctx?.log.warn("local_server.setup_command_failed", {
           command: args[0],
           error: error.message,
         });
         resolve(1);
       });
-      child.once("close", (code) => resolve(code ?? 1));
+      child.once("close", (code) => {
+        clearKillTimer();
+        resolve(code ?? 1);
+      });
     });
     return {
       write: (line) => {
         if (child.stdin.writable) child.stdin.write(`${line}\n`);
       },
       stop: () => {
-        if (child.exitCode === null) child.kill("SIGTERM");
+        if (stopping || child.exitCode !== null || child.signalCode !== null)
+          return;
+        stopping = true;
+        if (process.platform === "win32") {
+          const invocation = windowsTreeTermination(child);
+          if (invocation) {
+            spawn(invocation.command, invocation.args, {
+              shell: false,
+              windowsHide: true,
+              stdio: "ignore",
+            }).once("error", () => {
+              try {
+                child.kill();
+              } catch {
+                // Already exited.
+              }
+            });
+            return;
+          }
+          try {
+            child.kill();
+          } catch {
+            // Already exited.
+          }
+          return;
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Already exited.
+        }
+        killTimer = setTimeout(() => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }, 2_000);
+        killTimer.unref?.();
       },
       done,
     };
@@ -2054,6 +2366,9 @@ export class LocalServerModule implements Module {
         : {
             state: "failed",
             message: byokFailure(out, "Could not list the endpoint's models."),
+            ...(typeof out.code === "string" && out.code
+              ? { code: out.code }
+              : {}),
           };
   }
 
@@ -2089,26 +2404,46 @@ export class LocalServerModule implements Module {
     });
   }
 
+  async #resolveAppVersion(): Promise<string | undefined> {
+    const configured = this.#options.effectiveAppVersion;
+    let candidate: string | undefined;
+    try {
+      candidate =
+        typeof configured === "function" ? await configured() : configured;
+    } catch {
+      candidate = undefined;
+    }
+    const effective = candidate?.trim() || this.#options.version?.trim();
+    return effective && isValidSemver(effective) ? effective : undefined;
+  }
+
   async #daemonEnv(): Promise<NodeJS.ProcessEnv> {
-    const daemon = await this.#resolveDaemonExecutable();
-    return daemon
-      ? {
-          ...process.env,
-          LINGER_COMPUTER_DAEMON: daemon,
-        }
-      : { ...process.env };
+    const [daemon, appVersion] = await Promise.all([
+      this.#resolveDaemonExecutable(),
+      this.#resolveAppVersion(),
+    ]);
+    const env = sanitizeChildEnv(process.env);
+    if (daemon) {
+      env.LINGER_COMPUTER_DAEMON = daemon;
+    }
+    if (!env.LINGER_APP_VERSION && appVersion) {
+      env.LINGER_APP_VERSION = appVersion;
+    }
+    return env;
   }
 
   async #inspectEnv(): Promise<NodeJS.ProcessEnv> {
-    const [resolved, daemon] = await Promise.all([
+    const [resolved, daemon, appVersion] = await Promise.all([
       this.#options.inspectEnv,
       this.#resolveDaemonExecutable(),
+      this.#resolveAppVersion(),
     ]);
-    const base: NodeJS.ProcessEnv = resolved
-      ? { ...resolved }
-      : { ...process.env };
+    const base = sanitizeChildEnv(resolved ?? process.env);
     if (daemon) {
       base.LINGER_COMPUTER_DAEMON = daemon;
+    }
+    if (!base.LINGER_APP_VERSION && appVersion) {
+      base.LINGER_APP_VERSION = appVersion;
     }
     return base;
   }
@@ -2147,21 +2482,99 @@ export class LocalServerModule implements Module {
           signal: AbortSignal.timeout(timeoutMs),
         });
         let last = "";
-        createInterface({ input: child.stdout }).on("line", (line) => {
-          if (line.trim()) last = line;
+        let settled = false;
+        let stderrHead = "";
+        let stderrTail = "";
+        let stderrTruncated = false;
+        let dropUntilWhitespace = false;
+        const rl = createInterface({ input: child.stdout });
+        rl.on("line", (line) => {
+          if (line.trim()) last = line.slice(0, MAX_CHILD_OUTPUT_BYTES);
         });
-        child.once("error", reject);
-        child.once("close", () => resolve(last));
+        // Prevent uncaught EPIPE if the child exits before stdin finishes writing.
+        child.stdin.on("error", () => undefined);
+        child.stderr.setEncoding("utf8");
+        child.stderr.on("data", (chunk: string) => {
+          if (stderrHead.length <= 16_384) {
+            stderrHead += chunk.slice(0, 16_385 - stderrHead.length);
+          }
+          let piece = chunk;
+          if (dropUntilWhitespace) {
+            const boundary = piece.search(/[\s\r\n]/);
+            if (boundary < 0) return;
+            piece = piece.slice(boundary + 1);
+            dropUntilWhitespace = false;
+          }
+          stderrTail += piece;
+          if (stderrTail.length > 32_768) {
+            stderrTruncated = true;
+            stderrTail = sliceSafeStderrTail(stderrTail, 32_768);
+            if (!stderrTail) dropUntilWhitespace = true;
+          }
+        });
+        child.once("error", (error) => {
+          if (settled) return;
+          settled = true;
+          rl.close();
+          reject(error);
+        });
+        child.once("close", () => {
+          if (settled) return;
+          settled = true;
+          rl.close();
+          if (last) {
+            try {
+              const parsed: unknown = JSON.parse(last);
+              if (
+                parsed &&
+                typeof parsed === "object" &&
+                !Array.isArray(parsed)
+              ) {
+                resolve(last);
+                return;
+              }
+            } catch {
+              // Non-JSON stdout falls through to bounded, redacted stderr below.
+            }
+          }
+          const tailFailure = extractByokStderrFailure(
+            stderrTail,
+            input.apiKey,
+          );
+          let stderrFailure = tailFailure;
+          if (
+            stderrTruncated &&
+            tailFailure?.code !== LOCALMODELS_STATE_OWNER_UNSAFE
+          ) {
+            const headFailure = extractByokStderrFailure(
+              sliceSafeStderrHead(stderrHead, 16_384),
+              input.apiKey,
+            );
+            stderrFailure =
+              headFailure?.code === LOCALMODELS_STATE_OWNER_UNSAFE
+                ? headFailure
+                : (tailFailure ?? headFailure);
+          }
+          resolve(
+            stderrFailure
+              ? JSON.stringify({
+                  ok: false,
+                  message: stderrFailure.message,
+                  ...(stderrFailure.code ? { code: stderrFailure.code } : {}),
+                })
+              : "{}",
+          );
+        });
         child.stdin.end(JSON.stringify(input));
       });
       const parsed: unknown = JSON.parse(output);
-      return parsed && typeof parsed === "object"
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
         ? (parsed as Record<string, unknown>)
         : {};
     } catch (error) {
       return {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        message: redact(error instanceof Error ? error.message : String(error)),
       };
     }
   }
@@ -2180,6 +2593,7 @@ export class LocalServerModule implements Module {
       this.#installerScript(),
       "--home",
       this.#options.home,
+      ...daemonStateDirArgs(this.#options.daemonDirectory),
       "--inspect",
       "--inspect-target",
       targetHome,
@@ -3329,18 +3743,69 @@ export class LocalServerModule implements Module {
     ]);
     return new Promise<{ ok?: boolean; message?: string }>(
       (resolve, reject) => {
+        if (signal.aborted) {
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+          return;
+        }
         const child = spawn(launch.command, launch.args, {
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
           env,
-          signal,
         });
         let stdout = "";
         let stderr = "";
         let settled = false;
+        let abortReason: unknown;
+        let escalationTimer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          signal.removeEventListener("abort", onAbort);
+          if (escalationTimer) {
+            clearTimeout(escalationTimer);
+            escalationTimer = undefined;
+          }
+        };
+        const onAbort = () => {
+          if (settled) return;
+          abortReason ??=
+            signal.reason ?? new DOMException("Aborted", "AbortError");
+          try {
+            if (process.platform === "win32") child.kill();
+            else child.kill("SIGTERM");
+          } catch {
+            // Already exited.
+          }
+          escalationTimer ??= setTimeout(() => {
+            if (settled) return;
+            try {
+              if (process.platform === "win32" && child.pid) {
+                spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+                  stdio: "ignore",
+                  windowsHide: true,
+                }).once("error", () => {
+                  try {
+                    child.kill("SIGKILL");
+                  } catch {
+                    // Already exited.
+                  }
+                });
+              } else {
+                child.kill("SIGKILL");
+              }
+            } catch {
+              // Already exited.
+            }
+          }, 2_000);
+          escalationTimer.unref?.();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
         const finish = (code: number | null) => {
           if (settled) return;
           settled = true;
+          cleanup();
+          if (abortReason !== undefined) {
+            reject(asError(abortReason));
+            return;
+          }
           const lastLine = stdout.trim().split("\n").at(-1) ?? "";
           try {
             const parsed = JSON.parse(lastLine) as {
@@ -3368,7 +3833,9 @@ export class LocalServerModule implements Module {
           }
         };
         child.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
+          stdout = (stdout + chunk.toString("utf8")).slice(
+            -MAX_INSTALLER_STDOUT_BYTES,
+          );
         });
         child.stderr.on("data", (chunk: Buffer) => {
           stderr = (stderr + chunk.toString("utf8")).slice(-8_192);
@@ -3376,6 +3843,7 @@ export class LocalServerModule implements Module {
         child.once("error", (error) => {
           if (settled) return;
           settled = true;
+          cleanup();
           reject(error);
         });
         child.once("close", (code) => finish(code));
@@ -3896,6 +4364,8 @@ export class LocalServerModule implements Module {
       });
       let output = "";
       let error = "";
+      let settled = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       child.stdout.on("data", (chunk: Buffer) => {
         output = (output + chunk.toString("utf8")).slice(-20_000);
       });
@@ -3903,15 +4373,38 @@ export class LocalServerModule implements Module {
         error = (error + chunk.toString("utf8")).slice(-2000);
       });
       const finish = (result: LegacyMigrationRun): void => {
+        if (settled) return;
+        settled = true;
         this.#abort.signal.removeEventListener("abort", onAbort);
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
         resolve(result);
       };
+      const terminate = (): void => {
+        try {
+          if (process.platform === "win32") child.kill();
+          else child.kill("SIGTERM");
+        } catch {
+          // Already exited.
+        }
+        killTimer ??= setTimeout(() => {
+          if (settled) return;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }, 2_000);
+        killTimer.unref?.();
+      };
       const onAbort = (): void => {
-        child.kill();
+        terminate();
       };
       if (this.#abort.signal.aborted) {
-        child.kill();
-        resolve({ code: null, output, error: "Aborted" });
+        terminate();
+        finish({ code: null, output, error: "Aborted" });
         return;
       }
       this.#abort.signal.addEventListener("abort", onAbort, { once: true });
@@ -4515,7 +5008,7 @@ export class LocalServerModule implements Module {
           try {
             await run(
               "/bin/cp",
-              ["-Rpc", from, copied],
+              ["-Rpc", "--", from, copied],
               path.dirname(copied),
               signal,
             );
@@ -4566,16 +5059,19 @@ export class LocalServerModule implements Module {
     return new Promise<boolean>((resolve, reject) => {
       const child = spawn(
         "/usr/bin/xattr",
-        ["-p", "com.apple.quarantine", ...existing],
+        ["-p", "com.apple.quarantine", "--", ...existing],
         {
           stdio: ["ignore", "pipe", "ignore"],
+          env: sanitizeChildEnv(process.env),
           signal,
           windowsHide: true,
         },
       );
-      let stdout = "";
+      let hasOutput = false;
       child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+        if (!hasOutput && chunk.toString("utf8").trim().length > 0) {
+          hasOutput = true;
+        }
       });
       child.once("error", () => {
         if (signal.aborted) reject(signal.reason);
@@ -4584,7 +5080,7 @@ export class LocalServerModule implements Module {
       child.once("close", (code) => {
         if (signal.aborted) reject(signal.reason);
         else if (code === 0) resolve(true);
-        else if (code === 1) resolve(stdout.trim().length > 0);
+        else if (code === 1) resolve(hasOutput);
         else resolve(true);
       });
     });
@@ -4603,7 +5099,7 @@ export class LocalServerModule implements Module {
       return;
     await run(
       "/usr/bin/xattr",
-      ["-dr", "com.apple.quarantine", directory],
+      ["-dr", "com.apple.quarantine", "--", directory],
       directory,
       signal,
     ).catch((error: unknown) => {
@@ -4767,6 +5263,9 @@ export class LocalServerModule implements Module {
   ): Promise<void> {
     if (this.#options.checkout) return;
     const parent = path.join(home, "desktop", "source");
+    const parentInfo = await lstat(parent).catch(() => undefined);
+    if (!parentInfo || parentInfo.isSymbolicLink() || !parentInfo.isDirectory())
+      return;
     const kept = new Set(
       keep.flatMap((item) => (item ? [path.basename(item)] : [])),
     );
@@ -4804,6 +5303,12 @@ export class LocalServerModule implements Module {
         this.#ctx?.log.info("local_server.source_in_use", {
           source: path.basename(folder),
         });
+        continue;
+      }
+      const folderInfo = await lstat(folder).catch(() => undefined);
+      if (!folderInfo) continue;
+      if (folderInfo.isSymbolicLink()) {
+        await rm(folder, { force: true }).catch(() => undefined);
         continue;
       }
       if (existsSync(path.join(folder, ".linger-keep"))) {
@@ -4986,11 +5491,21 @@ export class LocalServerModule implements Module {
         signal,
       });
       let text = "";
+      let settled = false;
       child.stdout.on("data", (chunk: Buffer) => {
-        text += chunk.toString("utf8");
+        text = (text + chunk.toString("utf8")).slice(-MAX_CHILD_OUTPUT_BYTES);
       });
-      child.once("error", reject);
-      child.once("close", () => resolve(text));
+      child.stdin.on("error", () => undefined);
+      child.once("error", (error) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      });
+      child.once("close", () => {
+        if (settled) return;
+        settled = true;
+        resolve(text);
+      });
       child.stdin.end(JSON.stringify(installerKeyChanges(changes)));
     });
     let outcome: { saved?: unknown; error?: unknown; refusal?: unknown } = {};
@@ -5030,6 +5545,7 @@ export class LocalServerModule implements Module {
         this.#installerScript(),
         "--home",
         home,
+        ...daemonStateDirArgs(this.#options.daemonDirectory),
         "--source-repo",
         repo,
         "--external-computer",
@@ -5067,37 +5583,107 @@ export class LocalServerModule implements Module {
     });
     const origin = await new Promise<string>((resolve, reject) => {
       let output = "";
-      const fail = (message: string) => {
-        child.stdout.removeAllListeners("data");
+      let settled = false;
+      let startupTimer: ReturnType<typeof setTimeout> | undefined;
+      const terminateChild = () => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        try {
+          if (process.platform === "win32") child.kill();
+          else child.kill("SIGTERM");
+        } catch {
+          // Already exited.
+        }
+        const killTimer = setTimeout(() => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          try {
+            if (process.platform === "win32" && child.pid) {
+              spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+                stdio: "ignore",
+                windowsHide: true,
+              }).once("error", () => {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // Already exited.
+                }
+              });
+            } else {
+              child.kill("SIGKILL");
+            }
+          } catch {
+            // Already exited.
+          }
+        }, 2_000);
+        killTimer.unref?.();
+      };
+      const cleanup = () => {
+        if (startupTimer) {
+          clearTimeout(startupTimer);
+          startupTimer = undefined;
+        }
+        child.stdout.off("data", onStdout);
+        child.off("error", onError);
+        child.off("close", onClose);
+        signal.removeEventListener("abort", onAbort);
+      };
+      const fail = (message: string, kill = false) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (kill) terminateChild();
         reject(
           Object.assign(new Error(message), {
             refusal: startRefusal(output),
           }),
         );
       };
-      child.stdout.on("data", (chunk: Buffer) => {
-        output += chunk.toString("utf8");
+      const onStdout = (chunk: Buffer) => {
+        output = (output + chunk.toString("utf8")).slice(
+          -MAX_CHILD_OUTPUT_BYTES,
+        );
         const match =
           /Installer is running at (http:\/\/127\.0\.0\.1:\d+)/.exec(output);
-        if (match) resolve(match[1]!);
-      });
-      child.once("error", () => fail("The installer could not start"));
+        if (match && !settled) {
+          settled = true;
+          cleanup();
+          resolve(match[1]!);
+        }
+      };
+      const onError = () => fail("The installer could not start");
       // "close" follows exit once stderr, which explains it, is drained.
-      child.once("close", () =>
+      const onClose = () =>
         fail(
           reason
             ? `The installer stopped while starting. ${reason}`
             : "The installer stopped while starting",
-        ),
+        );
+      const onAbort = () => fail("Cancelled", true);
+      if (signal.aborted) {
+        fail("Cancelled", true);
+        return;
+      }
+      child.stdout.on("data", onStdout);
+      child.once("error", onError);
+      child.once("close", onClose);
+      signal.addEventListener("abort", onAbort, { once: true });
+      startupTimer = setTimeout(
+        () => fail("The installer did not start in time", true),
+        INSTALLER_STARTUP_TIMEOUT_MS,
       );
-      signal.addEventListener("abort", () => fail("Cancelled"), { once: true });
+      startupTimer.unref?.();
     });
     child.stdout.resume();
     child.unref();
-    const launcher = await readFile(
-      path.join(home, "installer", "launch.html"),
-      "utf8",
-    );
+    const launchHtmlPath = path.join(home, "installer", "launch.html");
+    const launchHtmlInfo = await lstat(launchHtmlPath);
+    if (
+      launchHtmlInfo.isSymbolicLink() ||
+      !launchHtmlInfo.isFile() ||
+      launchHtmlInfo.size > MAX_LAUNCH_HTML_BYTES
+    ) {
+      throw new Error("The installer launch file is invalid");
+    }
+    const launcher = await readFile(launchHtmlPath, "utf8");
     const target = /url=([^"]+)"/.exec(launcher)?.[1]?.replaceAll("&amp;", "&");
     if (!target || new URL(target).origin !== origin)
       throw new Error("The installer did not provide a sign-in link");
@@ -5146,9 +5732,14 @@ export class LocalServerModule implements Module {
           signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
         },
       );
-      if (response.status === 404) return undefined;
-      if (!response.ok)
+      if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         throw new Error(`${pathname} failed (${String(response.status)})`);
+      }
       return response.json();
     };
     const tenant = humanTenant(await get("/v0/me"));
@@ -6191,8 +6782,17 @@ export class LocalServerModule implements Module {
 
   async #readRecord(): Promise<LocalRecord | undefined> {
     try {
+      const recordFile = this.#recordFile();
+      const info = await lstat(recordFile);
+      if (
+        info.isSymbolicLink() ||
+        !info.isFile() ||
+        info.size > MAX_LOCAL_RECORD_BYTES
+      ) {
+        return undefined;
+      }
       const value = JSON.parse(
-        await readFile(this.#recordFile(), "utf8"),
+        await readFile(recordFile, "utf8"),
       ) as Partial<LocalRecord>;
       return typeof value.repo === "string" && typeof value.origin === "string"
         ? {
@@ -6215,12 +6815,26 @@ export class LocalServerModule implements Module {
   }
 
   async #writeRecord(record: LocalRecord): Promise<void> {
-    await mkdir(this.#desktopDirectory(), { recursive: true, mode: 0o700 });
+    const dir = this.#desktopDirectory();
+    const existingDir = await lstat(dir).catch(() => undefined);
+    if (
+      existingDir &&
+      (existingDir.isSymbolicLink() || !existingDir.isDirectory())
+    ) {
+      throw new Error("Local server record directory is not a regular folder");
+    }
+    await mkdir(dir, { recursive: true, mode: 0o700 });
     // Written aside and moved into place: a record cut short by a power loss
     // would read as no installation while the window still points at it.
-    const staged = `${this.#recordFile()}.${randomBytes(4).toString("hex")}.tmp`;
+    const staged = `${this.#recordFile()}.${randomBytes(8).toString("hex")}.tmp`;
     try {
-      await writeFile(staged, JSON.stringify(record), { mode: 0o600 });
+      await writeFile(staged, JSON.stringify(record), {
+        flag: "wx",
+        mode: 0o600,
+      });
+      if ((this.#options.platform ?? process.platform) !== "win32") {
+        await chmod(staged, 0o600);
+      }
       await renameRetrying(staged, this.#recordFile());
     } catch (error) {
       // Each failed write would otherwise leave one more staged file.
@@ -7043,6 +7657,7 @@ export class InstallerApi {
       reconnect,
     );
     const response = await api.#call("/api/session", { token });
+    await response.body?.cancel().catch(() => undefined);
     if (!response.ok)
       throw new Error(`The installer refused the session (${response.status})`);
     const session = response.headers
@@ -7093,7 +7708,13 @@ export class InstallerApi {
         // the app or the computer stopped part way through setup, a new job
         // starts them again.
         (finished(latest) &&
-          (await this.#call(`/api/instances/${LOCAL_INSTANCE}/login`)).ok &&
+          (await (async () => {
+            const loginRes = await this.#call(
+              `/api/instances/${LOCAL_INSTANCE}/login`,
+            );
+            await loginRes.body?.cancel().catch(() => undefined);
+            return loginRes.ok;
+          })()) &&
           (await answers(this.#fetch, latest.origin!))))
     )
       job = latest;
@@ -7154,6 +7775,7 @@ export class InstallerApi {
     // Where the bar last stood, kept while the installer cannot be reached.
     let shown: [LocalServerStep, number] | undefined;
     for (;;) {
+      signal.throwIfAborted();
       const at = job.stage ? STAGES[job.stage] : undefined;
       if (at) {
         const current = job.stage;
@@ -7296,16 +7918,26 @@ export class InstallerApi {
   }
 
   // Stops the desktop installation's job still running or waiting, as
-  // when setup leaves the local model for another source.
-  async cancelActive(): Promise<void> {
-    const { items } = await this.#json<{ items: Job[] }>("/api/jobs");
+  // when setup leaves the local model for another source or the app quits.
+  async cancelActive(signal?: AbortSignal): Promise<void> {
+    const { items } = await this.#json<{ items: Job[] }>(
+      "/api/jobs",
+      undefined,
+      "GET",
+      signal,
+    );
     for (const job of items)
       if (
         job.instance === LOCAL_INSTANCE &&
         !job.preparation &&
         ["queued", "running", "waiting_user"].includes(job.state)
       )
-        await this.#json(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, {});
+        await this.#json(
+          `/api/jobs/${encodeURIComponent(job.id)}/cancel`,
+          {},
+          "POST",
+          signal,
+        );
   }
 
   // Reads the job again. The read is idempotent, so a dropped connection is
@@ -8116,7 +8748,10 @@ export const changeOwnerPassword = async (
       { current_password: current, new_password: next },
       cookie,
     );
-    if (answer.status === 204) return;
+    if (answer.status === 204) {
+      await answer.body?.cancel().catch(() => undefined);
+      return;
+    }
     let code: unknown;
     try {
       code = ((await answer.json()) as { error?: { code?: unknown } })?.error
@@ -8145,20 +8780,62 @@ export const changeOwnerPassword = async (
 };
 
 // Release assets redirect to a CDN; the digest, not the host, is what is
-// trusted, but every hop stays on HTTPS.
+// trusted, but every hop stays on HTTPS without embedded credentials or SSRF
+// redirects into loopback/private networks.
 export const followHttps =
   (fetcher: typeof fetch): typeof fetch =>
   async (input, init) => {
     let url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.protocol !== "https:")
+      throw new Error("Download URL must use HTTPS");
+    if (url.username || url.password)
+      throw new Error("Download URL must not contain credentials");
+    const initialRestricted = isRestrictedNetworkHost(url.hostname);
+    let currentInit = init;
     for (let hop = 0; hop < 5; hop++) {
-      const response = await fetcher(url, { ...init, redirect: "manual" });
+      const response = await fetcher(url, {
+        ...currentInit,
+        redirect: "manual",
+      });
       const location = response.headers.get("location");
-      if (response.status < 300 || response.status >= 400 || !location)
+      if (response.status < 300 || response.status >= 400 || !location) {
+        if (response.url) {
+          const finalUrl = new URL(response.url);
+          if (finalUrl.protocol !== "https:") {
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error("Download redirected away from HTTPS");
+          }
+          if (finalUrl.username || finalUrl.password) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error("Download redirected to URL with credentials");
+          }
+          if (
+            !initialRestricted &&
+            finalUrl.hostname !== url.hostname &&
+            isRestrictedNetworkHost(finalUrl.hostname)
+          ) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error("Download redirected to a restricted host");
+          }
+        }
         return response;
-      await response.body?.cancel();
-      url = new URL(location, url);
-      if (url.protocol !== "https:")
+      }
+      await response.body?.cancel().catch(() => undefined);
+      const next = new URL(location, url);
+      if (next.protocol !== "https:")
         throw new Error("Download redirected away from HTTPS");
+      if (next.username || next.password)
+        throw new Error("Download redirected to URL with credentials");
+      if (!initialRestricted && isRestrictedNetworkHost(next.hostname))
+        throw new Error("Download redirected to a restricted host");
+      if (next.origin !== url.origin && currentInit?.headers) {
+        const headers = new Headers(currentInit.headers);
+        headers.delete("authorization");
+        headers.delete("cookie");
+        headers.delete("proxy-authorization");
+        currentInit = { ...currentInit, headers };
+      }
+      url = next;
     }
     throw new Error("Too many download redirects");
   };
@@ -8551,6 +9228,7 @@ export function runChild(
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
+      env: sanitizeChildEnv(process.env),
       stdio: [input ? "pipe" : "ignore", "ignore", "ignore"],
       windowsHide: true,
     });
@@ -8627,6 +9305,16 @@ export function runChild(
 }
 
 const run = runChild;
+
+function normalizeRequestedAt(
+  requestedAt: number | undefined,
+): number | undefined {
+  return requestedAt !== undefined &&
+    Number.isFinite(requestedAt) &&
+    requestedAt >= 0
+    ? Math.trunc(requestedAt)
+    : undefined;
+}
 
 const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
   if (signal.aborted) return Promise.reject(signal.reason);

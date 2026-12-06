@@ -1282,3 +1282,55 @@ func TestDiscoverFallsBackAcrossPathAndManagedCandidatesAndPreservesFirstFailure
 		}
 	})
 }
+
+func TestDiscoverRejectsGenericAgentBinaryForCursorRuntime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX script")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	homeDir := filepath.Join(root, "home")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	markerFile := filepath.Join(root, "agent-executed.marker")
+	fakeAgent := filepath.Join(binDir, "agent")
+	script := "#!/bin/sh\necho executed > " + markerFile + "\necho '2026.12.02-fake'\nexit 0\n"
+	if err := os.WriteFile(fakeAgent, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := Discover(context.Background(), DiscoveryOptions{
+		Runtimes:    []string{"cursor"},
+		Environment: map[string]string{"PATH": binDir, "HOME": homeDir},
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Discover(cursor): %v", err)
+	}
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %+v, want 1", result.Diagnostics)
+	}
+	if got := result.Diagnostics[0]; got.Status != "not_installed" || got.ExecutablePath != "" {
+		t.Fatalf("fake `agent` script was misidentified as cursor: %+v", got)
+	}
+	if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
+		t.Fatalf("fake `agent` script must never be executed during cursor discovery")
+	}
+
+	// Native cursor adapter must also refuse to resolve generic `agent` from PATH.
+	t.Setenv("PATH", binDir)
+	rt, err := native.Open("cursor", native.Profile{Env: map[string]string{"PATH": binDir, "HOME": homeDir}})
+	if err != nil {
+		t.Fatalf("native.Open(cursor): %v", err)
+	}
+	if _, err := rt.Start(context.Background(), "hello", native.RunSpec{Dir: t.TempDir()}); err == nil {
+		t.Fatalf("cursor adapter unexpectedly launched generic `agent` from PATH")
+	}
+	if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
+		t.Fatalf("fake `agent` script was executed by cursor runtime Start")
+	}
+}

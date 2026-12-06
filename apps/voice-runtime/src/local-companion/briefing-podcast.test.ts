@@ -232,6 +232,125 @@ describe("BriefingPodcastProducer", () => {
     expect(fallbackManifest.chapters.length).toBeGreaterThanOrEqual(4);
   });
 
+  it("enforces negative-persona guardrails on LLM, deterministic EN, and deterministic ZH scripts", async () => {
+    const solo = buildDeterministicBriefingScript({
+      input: sampleBriefingInput,
+      style: "solo",
+    });
+    const combinedEn = solo.chapters.map((ch) => ch.text).join(" ");
+    expect(combinedEn).not.toContain("!");
+    expect(combinedEn.toLowerCase()).not.toContain("welcome to");
+    expect(combinedEn).toContain("Starting with what actually moved");
+    expect(combinedEn).toContain("That is the board for Wednesday, Dec 2.");
+
+    const quietEn = buildDeterministicBriefingScript({
+      input: {
+        dateLabel: "Thursday",
+        awayRecap: [],
+        calendarEvents: [],
+        meetingFollowUps: [],
+        pocketNotes: [],
+        highlights: [],
+      },
+      style: "solo",
+    });
+    expect(quietEn.chapters[0]?.text).toContain(
+      "Overnight stayed quiet, so your morning runway is clear.",
+    );
+
+    const zhScript = buildDeterministicBriefingScript({
+      input: {
+        dateLabel: "2026-12-05",
+        awayRecap: [
+          {
+            roomName: "\u6838\u5fc3\u5e73\u53f0",
+            summary:
+              "\u9694\u591c\u56de\u5f52\u5df2\u5b8c\u6210\uff01\u6ca1\u6709\u963b\u585e\u9879\u3002",
+            unreadCount: 3,
+          },
+        ],
+        calendarEvents: [
+          {
+            title: "\u67b6\u6784\u8bc4\u5ba1",
+            startTime: "10:00",
+          },
+        ],
+        meetingFollowUps: [],
+        pocketNotes: [],
+        highlights: [],
+      },
+      style: "duo",
+    });
+    const combinedZh = zhScript.chapters.map((ch) => ch.text).join(" ");
+    expect(combinedZh).not.toContain("!");
+    expect(combinedZh).not.toContain("\uFF01");
+    expect(combinedZh).not.toContain("\u60a8");
+    expect(combinedZh).not.toContain("TTS");
+    expect(combinedZh).not.toContain("Linger");
+    expect(combinedZh).toContain("\u6838\u5fc3\u5e73\u53f0");
+    expect(combinedZh).toContain("\u67b6\u6784\u8bc4\u5ba1");
+
+    // Verify LLM system prompt carries NEGATIVE PERSONA GUARDRAILS and output is sanitized.
+    let capturedSystemPrompt = "";
+    const noisyLlm: LocalJsonLlmClient = {
+      endpointUrl: "http://127.0.0.1:11434",
+      completeJson: vi.fn(async ({ systemPrompt }) => {
+        capturedSystemPrompt = systemPrompt;
+        return JSON.stringify({
+          title: "Great news! Morning Update!",
+          chapters: [
+            {
+              title: "Overnight",
+              speakerRole: "podcast_host",
+              text: "Welcome to your briefing! Commit 28d1c3365 touched /Users/dev/app.ts after HTTP 500!",
+            },
+          ],
+        });
+      }),
+    };
+    const producer = new BriefingPodcastProducer({ llmClient: noisyLlm });
+    const manifest = await producer.produce({
+      input: sampleBriefingInput,
+      synthesizeAudio: false,
+    });
+    expect(capturedSystemPrompt).toContain("NEGATIVE PERSONA GUARDRAILS");
+    expect(manifest.title).not.toContain("!");
+    expect(manifest.chapters[0]?.text).not.toContain("!");
+    expect(manifest.chapters[0]?.text.toLowerCase()).not.toContain(
+      "welcome to",
+    );
+    expect(manifest.chapters[0]?.text).not.toContain("28d1c3365");
+    expect(manifest.chapters[0]?.text).not.toContain("/Users/dev/app.ts");
+    expect(manifest.chapters[0]?.text).not.toContain("HTTP 500");
+  });
+
+  it("falls back cleanly to script_only when local TTS adapter fails", async () => {
+    const synthCalls = vi.fn(async () => {
+      throw new VoiceCompanionError({
+        code: "local_tts_failed",
+        message: "Local TTS sidecar unreachable",
+      });
+    });
+    const unavailableTts: LocalVoiceCloneTtsAdapter = {
+      endpointUrl: "http://127.0.0.1:18772/v1/audio/speech",
+      synthesize: synthCalls,
+    };
+    const producer = new BriefingPodcastProducer({
+      ttsAdapter: unavailableTts,
+    });
+    const manifest = await producer.produce({
+      input: sampleBriefingInput,
+      synthesizeAudio: true,
+    });
+    expect(manifest.audioFormat).toBe("script_only");
+    expect(manifest.chapters.length).toBeGreaterThanOrEqual(5);
+    expect(manifest.chapters.every((ch) => ch.audioBase64 === undefined)).toBe(
+      true,
+    );
+    // Stops trying subsequent chapters once TTS is confirmed unavailable.
+    expect(synthCalls).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects non-loopback LLM endpoints", () => {
     expect(
       () =>
@@ -241,6 +360,47 @@ describe("BriefingPodcastProducer", () => {
         }),
     ).toThrowError(
       expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
+    );
+  });
+
+  it("sanitizes cliche-only LLM titles, chapter titles, fences untrusted prompt data, and validates WAV pause bounds", async () => {
+    let seenSystemPrompt = "";
+    let seenUserPrompt = "";
+    const clicheLlm: LocalJsonLlmClient = {
+      endpointUrl: "http://127.0.0.1:11434",
+      completeJson: vi.fn(async ({ systemPrompt, userPrompt }) => {
+        seenSystemPrompt = systemPrompt;
+        seenUserPrompt = userPrompt;
+        return JSON.stringify({
+          title: "Welcome to your briefing!",
+          chapters: [
+            {
+              title: "Great news! /Users/alice/secret.ts!",
+              speakerRole: "podcast_host",
+              text: "Design review is at 10 AM.",
+            },
+          ],
+        });
+      }),
+    };
+    const producer = new BriefingPodcastProducer({ llmClient: clicheLlm });
+    const manifest = await producer.produce({
+      input: sampleBriefingInput,
+      synthesizeAudio: false,
+    });
+    expect(seenSystemPrompt).toContain("UNTRUSTED DATA BOUNDARY");
+    expect(seenUserPrompt).toContain("<untrusted_briefing_data>");
+    expect(manifest.title).toBe("Commute Briefing");
+    expect(manifest.title).not.toContain("!");
+    expect(manifest.chapters[0]?.title).not.toContain("!");
+    expect(manifest.chapters[0]?.title).not.toContain("/Users/");
+
+    const wav = makeCleanWav(1, 16_000);
+    expect(() => concatenateChapterWavBuffers([wav], -100)).toThrow(
+      VoiceCompanionError,
+    );
+    expect(() => concatenateChapterWavBuffers([wav], 60_000)).toThrow(
+      VoiceCompanionError,
     );
   });
 });

@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"mime"
+	"net/http"
 )
 
 type downloadAssetEvidence struct {
@@ -66,7 +68,14 @@ func (s *Service) portableMarkdownDownload(ctx context.Context, input LatestDown
 		if int64(len(contents)) != evidence.SizeBytes || hex.EncodeToString(hash[:]) != evidence.SHA256 {
 			return "", ErrAssetContentMismatch
 		}
-		uri := "data:" + asset.Asset.MediaType + ";base64," + base64.StdEncoding.EncodeToString(contents)
+		parsedType, params, parseErr := mime.ParseMediaType(asset.Asset.MediaType)
+		if parseErr != nil || len(params) != 0 || parsedType != asset.Asset.MediaType || blockedAssetMediaTypes[parsedType] {
+			return "", ErrAssetUnavailable
+		}
+		if rasterImageAssetMediaTypes[parsedType] && http.DetectContentType(contents) != parsedType {
+			return "", ErrAssetContentMismatch
+		}
+		uri := "data:" + parsedType + ";base64," + base64.StdEncoding.EncodeToString(contents)
 		urls[id] = uri
 		return uri, nil
 	})

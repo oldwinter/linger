@@ -6,6 +6,7 @@ import {
   type ReactElement,
   type ReactNode,
   Suspense,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -54,8 +55,14 @@ export function Select({
   variant?: "field" | "pill" | "subtle";
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+  const wasOpenRef = useRef(false);
   const listboxId = useId();
   const [open, setOpen] = useState(false);
+  if (disabled && open) {
+    setOpen(false);
+  }
+  const isOpen = open && !disabled;
   const options = useMemo(
     () =>
       Children.toArray(children).flatMap((child) =>
@@ -66,15 +73,39 @@ export function Select({
   const selectedIndex = options.findIndex((option) => option.value === value);
 
   function close(focusTrigger = false) {
+    restoreFocusOnCloseRef.current = focusTrigger;
     setOpen(false);
-    if (focusTrigger) requestAnimationFrame(() => triggerRef.current?.focus());
   }
+
+  useEffect(() => {
+    if (isOpen) {
+      wasOpenRef.current = true;
+      restoreFocusOnCloseRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) return;
+    wasOpenRef.current = false;
+    const shouldRestoreFocus = restoreFocusOnCloseRef.current;
+    restoreFocusOnCloseRef.current = false;
+    if (!shouldRestoreFocus) return;
+    const trigger = triggerRef.current;
+    if (!trigger || !trigger.isConnected || trigger.disabled) return;
+    const active = document.activeElement;
+    if (
+      active === null ||
+      active === document.body ||
+      active === document.documentElement ||
+      active === trigger
+    ) {
+      trigger.focus();
+    }
+  }, [isOpen]);
 
   return (
     <>
       <button
-        aria-controls={open ? listboxId : undefined}
-        aria-expanded={open}
+        aria-controls={isOpen ? listboxId : undefined}
+        aria-expanded={isOpen}
         aria-haspopup="listbox"
         aria-describedby={ariaDescribedBy}
         aria-invalid={ariaInvalid || undefined}
@@ -90,10 +121,14 @@ export function Select({
         } ${className}`}
         disabled={disabled}
         id={id}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          restoreFocusOnCloseRef.current = false;
+          setOpen((current) => !current);
+        }}
         onKeyDown={(event) => {
           if (["ArrowDown", "ArrowUp", "Enter", " "].includes(event.key)) {
             event.preventDefault();
+            restoreFocusOnCloseRef.current = false;
             setOpen(true);
           }
         }}
@@ -110,12 +145,12 @@ export function Select({
             placeholder}
         </span>
         <Icon
-          className={`shrink-0 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`}
+          className={`shrink-0 text-muted-foreground transition-transform ${isOpen ? "rotate-180" : ""}`}
           icon={ArrowDown01Icon}
           size={variant === "subtle" ? 12 : 14}
         />
       </button>
-      {open ? (
+      {isOpen ? (
         <Suspense fallback={null}>
           <SelectPopup
             align={align}

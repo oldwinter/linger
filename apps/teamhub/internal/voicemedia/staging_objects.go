@@ -27,8 +27,9 @@ var (
 )
 
 var (
-	stagingObjectKeyPattern = regexp.MustCompile(`^(voice-staging/[A-Za-z0-9_-]+/epoch-[0-9]+)(_[0-9]{5,}\.ts|\.m3u8)$`)
-	stagingPrefixPattern    = regexp.MustCompile(`^voice-staging/[A-Za-z0-9_-]+/$`)
+	stagingObjectKeyPattern   = regexp.MustCompile(`^(voice-staging/[A-Za-z0-9_-]+/epoch-[0-9]+)(_[0-9]{5,}\.ts|\.m3u8)$`)
+	stagingEpochPrefixPattern = regexp.MustCompile(`^voice-staging/[A-Za-z0-9_-]+/epoch-[0-9]+$`)
+	stagingPrefixPattern      = regexp.MustCompile(`^voice-staging/[A-Za-z0-9_-]+/$`)
 )
 
 // LocalStagingStore keeps the HLS objects Voice Runtime records as files under
@@ -59,6 +60,9 @@ func (s *LocalStagingStore) Open(_ context.Context, key string) (io.ReadCloser, 
 
 // List returns the keys of one epoch prefix after the given key, in key order.
 func (s *LocalStagingStore) List(_ context.Context, prefix, after string) ([]string, error) {
+	if !stagingEpochPrefixPattern.MatchString(prefix) {
+		return nil, ErrRecordingInvalid
+	}
 	directory := path.Dir(prefix)
 	entries, err := os.ReadDir(s.path(directory))
 	if errors.Is(err, os.ErrNotExist) {
@@ -130,16 +134,25 @@ func (s *LocalStagingStore) Put(ctx context.Context, key string, body []byte) er
 	// A link never replaces an existing segment, so concurrent uploads of one
 	// key keep the first bytes and the others compare against them.
 	if err = os.Link(temporary.Name(), target); errors.Is(err, os.ErrExist) {
-		existing, readErr := os.ReadFile(target)
+		existing, readErr := readBoundedStagingFile(target, maximumSegmentBytes)
 		if readErr != nil {
 			return readErr
 		}
-		if !bytes.Equal(existing, body) {
+		if len(existing) > maximumSegmentBytes || !bytes.Equal(existing, body) {
 			return ErrRecordingConflict
 		}
 		return nil
 	}
 	return err
+}
+
+func readBoundedStagingFile(filePath string, maxBytes int64) ([]byte, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(io.LimitReader(file, maxBytes+1))
 }
 
 // RecordingReport is one Voice Runtime recorder state change for an epoch.

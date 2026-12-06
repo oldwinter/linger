@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -10,11 +11,18 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+type agentPackageService interface {
+	ExportForSponsor(ctx context.Context, accountID, tenantID, agentActorID string, opts agentpackage.ExportOptions) (agentpackage.ExportResult, error)
+	ImportForSponsor(ctx context.Context, accountID, tenantID string, archiveBytes []byte, opts agentpackage.ImportOptions) (agentpackage.ImportOutcome, error)
+	SponsorAccountForActor(ctx context.Context, tenantID, actorID string) (string, error)
+}
 
 const (
 	exportAgentPackageAction = "export_agent_package"
@@ -142,6 +150,35 @@ func (a *App) importTenantAgentPackage(c *gin.Context) {
 	c.JSON(status, publicImportResponse(outcome))
 }
 
+func (a *App) rejectExternalNonOwnerAgentContext(c *gin.Context, auth agentauth.Authorization, action string) bool {
+	resolver := a.externalAttribution
+	if resolver == nil && a.externalChannels != nil {
+		resolver = a.externalChannels
+	}
+	if resolver == nil {
+		return false
+	}
+	attr, err := resolver.ResolveExternalAttribution(
+		c.Request.Context(),
+		auth.TenantID,
+		auth.AgentActorID,
+		auth.RoomID,
+		auth.ParticipantTaskID,
+	)
+	if err != nil {
+		if a.logger != nil {
+			a.logger.Error("agent_api.external_attribution_failed", "action", action, "request_id", c.GetString("request_id"), "error", err)
+		}
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "External channel attribution could not be verified")
+		return true
+	}
+	if attr.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "This action is not permitted in an externally triggered non-owner session")
+		return true
+	}
+	return false
+}
+
 func (a *App) exportAgentCliPackage(c *gin.Context) {
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
@@ -151,17 +188,31 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 	if a.writeAgentAuthError(c, "authorize export Agent package", err) {
 		return
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Agent package export is forbidden in an external non-Owner context")
+		return
+	}
+	if a.rejectExternalNonOwnerAgentContext(c, auth, exportAgentPackageAction) {
+		return
+	}
 	var req api.AgentPackageCliExportRequest
 	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
+	// Lock CLI package export strictly to the calling Agent's own identity so a
+	// General Agent cannot exfiltrate another Agent or AnotherMe owned by the
+	// same Sponsor.
+	if req.ActorId != nil {
+		requestedActorID := strings.TrimSpace(*req.ActorId)
+		if requestedActorID != "" && requestedActorID != auth.AgentActorID {
+			a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Agent CLI package export may only export the calling Agent itself")
+			return
+		}
+	}
+	targetActorID := auth.AgentActorID
 	accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, auth.SponsorActorID)
 	if a.writeCLIAgentPackageError(c, "resolve sponsor account", err) {
 		return
-	}
-	targetActorID := auth.AgentActorID
-	if req.ActorId != nil && strings.TrimSpace(*req.ActorId) != "" {
-		targetActorID = strings.TrimSpace(*req.ActorId)
 	}
 	opts := agentpackage.DefaultExportOptions()
 	if req.IncludeMemory != nil {
@@ -205,6 +256,13 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	// unauthenticated requests cannot amplify memory or CPU usage.
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, importAgentPackageAction)
 	if a.writeAgentAuthError(c, "authorize import Agent package", err) {
+		return
+	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Agent package import is forbidden in an external non-Owner context")
+		return
+	}
+	if a.rejectExternalNonOwnerAgentContext(c, auth, importAgentPackageAction) {
 		return
 	}
 	var req api.AgentPackageCliImportRequest

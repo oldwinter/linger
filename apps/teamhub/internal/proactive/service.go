@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +24,7 @@ type GuidelineSource func(context.Context, Owner) (Guideline, error)
 
 // Service judges proactive events, rules, windows, and herdr-core terminal alerts.
 type Service struct {
+	mu                          sync.RWMutex
 	pool                        *pgxpool.Pool
 	judge                       EventJudge
 	guideline                   GuidelineSource
@@ -43,24 +45,69 @@ func New(pool *pgxpool.Pool, judge EventJudge, guideline GuidelineSource) *Servi
 // SetReminderService connects the Routine service so matching once_wait
 // Routines fire immediately when an inbound external event arrives.
 func (s *Service) SetReminderService(reminders *reminder.Service) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
 	s.reminders = reminders
+	s.mu.Unlock()
+}
+
+func (s *Service) reminderService() *reminder.Service {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	reminders := s.reminders
+	s.mu.RUnlock()
+	return reminders
 }
 
 // SetClock overrides the clock used by Service for calendar-day and quiet-hours
 // checks. Passing nil restores time.Now.
 func (s *Service) SetClock(now func() time.Time) {
+	if s == nil {
+		return
+	}
 	if now == nil {
 		now = time.Now
 	}
+	s.mu.Lock()
 	s.now = now
+	s.mu.Unlock()
+}
+
+func (s *Service) clockNow() time.Time {
+	if s == nil {
+		return time.Now()
+	}
+	s.mu.RLock()
+	fn := s.now
+	s.mu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
 }
 
 // WithClock returns the Service judging as if now were the given time.
 // Passing nil falls back to time.Now.
 func (s *Service) WithClock(now func() time.Time) *Service {
-	clocked := *s
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	clocked := &Service{
+		pool:                        s.pool,
+		judge:                       s.judge,
+		guideline:                   s.guideline,
+		reminders:                   s.reminders,
+		blockedTerminalPushEnqueuer: s.blockedTerminalPushEnqueuer,
+		now:                         s.now,
+	}
+	s.mu.RUnlock()
 	clocked.SetClock(now)
-	return &clocked
+	return clocked
 }
 
 // Outcome is what one candidate came to.

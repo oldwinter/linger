@@ -409,33 +409,36 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 
 // Defines values for AgentRuntimeExecutionFailureCode.
 const (
-	AgentRuntimeExecutionFailureCodeAuthenticationRequired  AgentRuntimeExecutionFailureCode = "authentication_required"
-	AgentRuntimeExecutionFailureCodeCleanupUnconfirmed      AgentRuntimeExecutionFailureCode = "cleanup_unconfirmed"
-	AgentRuntimeExecutionFailureCodeComputerUnavailable     AgentRuntimeExecutionFailureCode = "computer_unavailable"
-	AgentRuntimeExecutionFailureCodeContextTooLong          AgentRuntimeExecutionFailureCode = "context_too_long"
-	AgentRuntimeExecutionFailureCodeExecutionFailed         AgentRuntimeExecutionFailureCode = "execution_failed"
-	AgentRuntimeExecutionFailureCodeExecutionOutcomeUnknown AgentRuntimeExecutionFailureCode = "execution_outcome_unknown"
-	AgentRuntimeExecutionFailureCodeInterrupted             AgentRuntimeExecutionFailureCode = "interrupted"
-	AgentRuntimeExecutionFailureCodeLocalModelUnavailable   AgentRuntimeExecutionFailureCode = "local_model_unavailable"
-	AgentRuntimeExecutionFailureCodeModelGatewayUnavailable AgentRuntimeExecutionFailureCode = "model_gateway_unavailable"
-	AgentRuntimeExecutionFailureCodeModelNotOffered         AgentRuntimeExecutionFailureCode = "model_not_offered"
-	AgentRuntimeExecutionFailureCodeModelServiceError       AgentRuntimeExecutionFailureCode = "model_service_error"
-	AgentRuntimeExecutionFailureCodeModelUnavailable        AgentRuntimeExecutionFailureCode = "model_unavailable"
-	AgentRuntimeExecutionFailureCodeNetworkError            AgentRuntimeExecutionFailureCode = "network_error"
-	AgentRuntimeExecutionFailureCodeProtocolIncompatible    AgentRuntimeExecutionFailureCode = "protocol_incompatible"
-	AgentRuntimeExecutionFailureCodeRateLimited             AgentRuntimeExecutionFailureCode = "rate_limited"
-	AgentRuntimeExecutionFailureCodeReplyNotSent            AgentRuntimeExecutionFailureCode = "reply_not_sent"
-	AgentRuntimeExecutionFailureCodeReplyUndelivered        AgentRuntimeExecutionFailureCode = "reply_undelivered"
-	AgentRuntimeExecutionFailureCodeResponseTooLarge        AgentRuntimeExecutionFailureCode = "response_too_large"
-	AgentRuntimeExecutionFailureCodeSessionNotFound         AgentRuntimeExecutionFailureCode = "session_not_found"
-	AgentRuntimeExecutionFailureCodeTimeout                 AgentRuntimeExecutionFailureCode = "timeout"
-	AgentRuntimeExecutionFailureCodeUnclassified            AgentRuntimeExecutionFailureCode = "unclassified"
+	AgentRuntimeExecutionFailureCodeAuthenticationRequired   AgentRuntimeExecutionFailureCode = "authentication_required"
+	AgentRuntimeExecutionFailureCodeByokAuthenticationFailed AgentRuntimeExecutionFailureCode = "byok_authentication_failed"
+	AgentRuntimeExecutionFailureCodeCleanupUnconfirmed       AgentRuntimeExecutionFailureCode = "cleanup_unconfirmed"
+	AgentRuntimeExecutionFailureCodeComputerUnavailable      AgentRuntimeExecutionFailureCode = "computer_unavailable"
+	AgentRuntimeExecutionFailureCodeContextTooLong           AgentRuntimeExecutionFailureCode = "context_too_long"
+	AgentRuntimeExecutionFailureCodeExecutionFailed          AgentRuntimeExecutionFailureCode = "execution_failed"
+	AgentRuntimeExecutionFailureCodeExecutionOutcomeUnknown  AgentRuntimeExecutionFailureCode = "execution_outcome_unknown"
+	AgentRuntimeExecutionFailureCodeInterrupted              AgentRuntimeExecutionFailureCode = "interrupted"
+	AgentRuntimeExecutionFailureCodeLocalModelUnavailable    AgentRuntimeExecutionFailureCode = "local_model_unavailable"
+	AgentRuntimeExecutionFailureCodeModelGatewayUnavailable  AgentRuntimeExecutionFailureCode = "model_gateway_unavailable"
+	AgentRuntimeExecutionFailureCodeModelNotOffered          AgentRuntimeExecutionFailureCode = "model_not_offered"
+	AgentRuntimeExecutionFailureCodeModelServiceError        AgentRuntimeExecutionFailureCode = "model_service_error"
+	AgentRuntimeExecutionFailureCodeModelUnavailable         AgentRuntimeExecutionFailureCode = "model_unavailable"
+	AgentRuntimeExecutionFailureCodeNetworkError             AgentRuntimeExecutionFailureCode = "network_error"
+	AgentRuntimeExecutionFailureCodeProtocolIncompatible     AgentRuntimeExecutionFailureCode = "protocol_incompatible"
+	AgentRuntimeExecutionFailureCodeRateLimited              AgentRuntimeExecutionFailureCode = "rate_limited"
+	AgentRuntimeExecutionFailureCodeReplyNotSent             AgentRuntimeExecutionFailureCode = "reply_not_sent"
+	AgentRuntimeExecutionFailureCodeReplyUndelivered         AgentRuntimeExecutionFailureCode = "reply_undelivered"
+	AgentRuntimeExecutionFailureCodeResponseTooLarge         AgentRuntimeExecutionFailureCode = "response_too_large"
+	AgentRuntimeExecutionFailureCodeSessionNotFound          AgentRuntimeExecutionFailureCode = "session_not_found"
+	AgentRuntimeExecutionFailureCodeTimeout                  AgentRuntimeExecutionFailureCode = "timeout"
+	AgentRuntimeExecutionFailureCodeUnclassified             AgentRuntimeExecutionFailureCode = "unclassified"
 )
 
 // Valid indicates whether the value is a known member of the AgentRuntimeExecutionFailureCode enum.
 func (e AgentRuntimeExecutionFailureCode) Valid() bool {
 	switch e {
 	case AgentRuntimeExecutionFailureCodeAuthenticationRequired:
+		return true
+	case AgentRuntimeExecutionFailureCodeByokAuthenticationFailed:
 		return true
 	case AgentRuntimeExecutionFailureCodeCleanupUnconfirmed:
 		return true
@@ -1433,6 +1436,48 @@ func (e DecisionStatus) Valid() bool {
 	case DecisionStatusSucceeded:
 		return true
 	case DecisionStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DesktopHandoffAction.
+const (
+	DesktopHandoffActionEnd    DesktopHandoffAction = "end"
+	DesktopHandoffActionNoop   DesktopHandoffAction = "noop"
+	DesktopHandoffActionStart  DesktopHandoffAction = "start"
+	DesktopHandoffActionUpdate DesktopHandoffAction = "update"
+)
+
+// Valid indicates whether the value is a known member of the DesktopHandoffAction enum.
+func (e DesktopHandoffAction) Valid() bool {
+	switch e {
+	case DesktopHandoffActionEnd:
+		return true
+	case DesktopHandoffActionNoop:
+		return true
+	case DesktopHandoffActionStart:
+		return true
+	case DesktopHandoffActionUpdate:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DesktopLockState.
+const (
+	DesktopLockStateLocked   DesktopLockState = "locked"
+	DesktopLockStateUnlocked DesktopLockState = "unlocked"
+)
+
+// Valid indicates whether the value is a known member of the DesktopLockState enum.
+func (e DesktopLockState) Valid() bool {
+	switch e {
+	case DesktopLockStateLocked:
+		return true
+	case DesktopLockStateUnlocked:
 		return true
 	default:
 		return false
@@ -2570,6 +2615,102 @@ func (e HerdrCoreWorktreeTreeEntryKind) Valid() bool {
 	case Dir:
 		return true
 	case File:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LiveActivityRiskTier.
+const (
+	LiveActivityRiskTierHigh   LiveActivityRiskTier = "high"
+	LiveActivityRiskTierLow    LiveActivityRiskTier = "low"
+	LiveActivityRiskTierMedium LiveActivityRiskTier = "medium"
+	LiveActivityRiskTierNone   LiveActivityRiskTier = "none"
+)
+
+// Valid indicates whether the value is a known member of the LiveActivityRiskTier enum.
+func (e LiveActivityRiskTier) Valid() bool {
+	switch e {
+	case LiveActivityRiskTierHigh:
+		return true
+	case LiveActivityRiskTierLow:
+		return true
+	case LiveActivityRiskTierMedium:
+		return true
+	case LiveActivityRiskTierNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LiveActivityTokenKind.
+const (
+	LiveActivityTokenKindActivityUpdate LiveActivityTokenKind = "activity_update"
+	LiveActivityTokenKindPushToStart    LiveActivityTokenKind = "push_to_start"
+)
+
+// Valid indicates whether the value is a known member of the LiveActivityTokenKind enum.
+func (e LiveActivityTokenKind) Valid() bool {
+	switch e {
+	case LiveActivityTokenKindActivityUpdate:
+		return true
+	case LiveActivityTokenKindPushToStart:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LiveStudioHandoffEdgeKind.
+const (
+	LiveStudioHandoffEdgeKindProtocol      LiveStudioHandoffEdgeKind = "protocol"
+	LiveStudioHandoffEdgeKindRecentHandoff LiveStudioHandoffEdgeKind = "recent_handoff"
+)
+
+// Valid indicates whether the value is a known member of the LiveStudioHandoffEdgeKind enum.
+func (e LiveStudioHandoffEdgeKind) Valid() bool {
+	switch e {
+	case LiveStudioHandoffEdgeKindProtocol:
+		return true
+	case LiveStudioHandoffEdgeKindRecentHandoff:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LiveStudioTimelapseEventKind.
+const (
+	LiveStudioTimelapseEventKindCompacting   LiveStudioTimelapseEventKind = "compacting"
+	LiveStudioTimelapseEventKindDone         LiveStudioTimelapseEventKind = "done"
+	LiveStudioTimelapseEventKindError        LiveStudioTimelapseEventKind = "error"
+	LiveStudioTimelapseEventKindHandoff      LiveStudioTimelapseEventKind = "handoff"
+	LiveStudioTimelapseEventKindLookAround   LiveStudioTimelapseEventKind = "look_around"
+	LiveStudioTimelapseEventKindNeedsYou     LiveStudioTimelapseEventKind = "needs_you"
+	LiveStudioTimelapseEventKindWaitingQuota LiveStudioTimelapseEventKind = "waiting_quota"
+	LiveStudioTimelapseEventKindWorking      LiveStudioTimelapseEventKind = "working"
+)
+
+// Valid indicates whether the value is a known member of the LiveStudioTimelapseEventKind enum.
+func (e LiveStudioTimelapseEventKind) Valid() bool {
+	switch e {
+	case LiveStudioTimelapseEventKindCompacting:
+		return true
+	case LiveStudioTimelapseEventKindDone:
+		return true
+	case LiveStudioTimelapseEventKindError:
+		return true
+	case LiveStudioTimelapseEventKindHandoff:
+		return true
+	case LiveStudioTimelapseEventKindLookAround:
+		return true
+	case LiveStudioTimelapseEventKindNeedsYou:
+		return true
+	case LiveStudioTimelapseEventKindWaitingQuota:
+		return true
+	case LiveStudioTimelapseEventKindWorking:
 		return true
 	default:
 		return false
@@ -3821,24 +3962,6 @@ func (e LocalSpeechEffectiveDevice) Valid() bool {
 	}
 }
 
-// Defines values for LocalSpeechEngine.
-const (
-	LocalSpeechEngineSherpaOnnx LocalSpeechEngine = "sherpa-onnx"
-	LocalSpeechEngineWhisperCpp LocalSpeechEngine = "whisper.cpp"
-)
-
-// Valid indicates whether the value is a known member of the LocalSpeechEngine enum.
-func (e LocalSpeechEngine) Valid() bool {
-	switch e {
-	case LocalSpeechEngineSherpaOnnx:
-		return true
-	case LocalSpeechEngineWhisperCpp:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for LocalSpeechErrorCode.
 const (
 	LOCALCOMPUTEROFFLINE           LocalSpeechErrorCode = "LOCAL_COMPUTER_OFFLINE"
@@ -3972,6 +4095,7 @@ func (e LocalSpeechModelState) Valid() bool {
 const (
 	LocalSpeechQualityFastCjk          LocalSpeechQualityRating = "fast-cjk"
 	LocalSpeechQualityHighMultilingual LocalSpeechQualityRating = "high-multilingual"
+	LocalSpeechQualityUnknown          LocalSpeechQualityRating = ""
 )
 
 // Valid indicates whether the value is a known member of the LocalSpeechQualityRating enum.
@@ -3980,6 +4104,8 @@ func (e LocalSpeechQualityRating) Valid() bool {
 	case LocalSpeechQualityFastCjk:
 		return true
 	case LocalSpeechQualityHighMultilingual:
+		return true
+	case LocalSpeechQualityUnknown:
 		return true
 	default:
 		return false
@@ -5228,6 +5354,45 @@ func (e ProactiveRuleStatus) Valid() bool {
 	}
 }
 
+// Defines values for QuickAskSource.
+const (
+	QuickAskSourceActionButton QuickAskSource = "action_button"
+	QuickAskSourceDesktopHud   QuickAskSource = "desktop_hud"
+	QuickAskSourceMobile       QuickAskSource = "mobile"
+)
+
+// Valid indicates whether the value is a known member of the QuickAskSource enum.
+func (e QuickAskSource) Valid() bool {
+	switch e {
+	case QuickAskSourceActionButton:
+		return true
+	case QuickAskSourceDesktopHud:
+		return true
+	case QuickAskSourceMobile:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for QuickAskStatus.
+const (
+	QuickAskStatusAnswered QuickAskStatus = "answered"
+	QuickAskStatusQueued   QuickAskStatus = "queued"
+)
+
+// Valid indicates whether the value is a known member of the QuickAskStatus enum.
+func (e QuickAskStatus) Valid() bool {
+	switch e {
+	case QuickAskStatusAnswered:
+		return true
+	case QuickAskStatusQueued:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ReferenceSegmentTargetType.
 const (
 	ReferenceSegmentTargetTypeAgent ReferenceSegmentTargetType = "agent"
@@ -5549,6 +5714,27 @@ func (e RoomRunVisibilityKind) Valid() bool {
 	}
 }
 
+// Defines values for RoomSidebarSortMode.
+const (
+	Default      RoomSidebarSortMode = "default"
+	Manual       RoomSidebarSortMode = "manual"
+	RunningFirst RoomSidebarSortMode = "running-first"
+)
+
+// Valid indicates whether the value is a known member of the RoomSidebarSortMode enum.
+func (e RoomSidebarSortMode) Valid() bool {
+	switch e {
+	case Default:
+		return true
+	case Manual:
+		return true
+	case RunningFirst:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomSnapshotPayloadKind.
 const (
 	RoomCreated RoomSnapshotPayloadKind = "room.created"
@@ -5852,6 +6038,57 @@ func (e SlackConversationKind) Valid() bool {
 	case PrivateChannel:
 		return true
 	case PublicChannel:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for StudioAgentState.
+const (
+	StudioAgentStateDone         StudioAgentState = "done"
+	StudioAgentStateError        StudioAgentState = "error"
+	StudioAgentStateIdle         StudioAgentState = "idle"
+	StudioAgentStateLookAround   StudioAgentState = "look_around"
+	StudioAgentStateNeedsYou     StudioAgentState = "needs_you"
+	StudioAgentStateWaitingQuota StudioAgentState = "waiting_quota"
+	StudioAgentStateWorking      StudioAgentState = "working"
+)
+
+// Valid indicates whether the value is a known member of the StudioAgentState enum.
+func (e StudioAgentState) Valid() bool {
+	switch e {
+	case StudioAgentStateDone:
+		return true
+	case StudioAgentStateError:
+		return true
+	case StudioAgentStateIdle:
+		return true
+	case StudioAgentStateLookAround:
+		return true
+	case StudioAgentStateNeedsYou:
+		return true
+	case StudioAgentStateWaitingQuota:
+		return true
+	case StudioAgentStateWorking:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for StudioLighting.
+const (
+	StudioLightingDay            StudioLighting = "day"
+	StudioLightingNightQuotaWait StudioLighting = "night_quota_wait"
+)
+
+// Valid indicates whether the value is a known member of the StudioLighting enum.
+func (e StudioLighting) Valid() bool {
+	switch e {
+	case StudioLightingDay:
+		return true
+	case StudioLightingNightQuotaWait:
 		return true
 	default:
 		return false
@@ -6503,6 +6740,24 @@ func (e TenantAgentAvailabilityStatus) Valid() bool {
 	}
 }
 
+// Defines values for TenantRunningTaskStatus.
+const (
+	TenantRunningTaskStatusRunning            TenantRunningTaskStatus = "running"
+	TenantRunningTaskStatusWaitingForApproval TenantRunningTaskStatus = "waiting_for_approval"
+)
+
+// Valid indicates whether the value is a known member of the TenantRunningTaskStatus enum.
+func (e TenantRunningTaskStatus) Valid() bool {
+	switch e {
+	case TenantRunningTaskStatusRunning:
+		return true
+	case TenantRunningTaskStatusWaitingForApproval:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for UnifiedDocumentFromBindingKind.
 const (
 	UnifiedDocumentFromBindingKindRoom       UnifiedDocumentFromBindingKind = "room"
@@ -6653,6 +6908,84 @@ func (e VoiceCaptureStatus) Valid() bool {
 	case VoiceCaptureStatusRecovering:
 		return true
 	case VoiceCaptureStatusStarting:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VoiceCompanionBriefingFollowUpStatus.
+const (
+	VoiceCompanionBriefingFollowUpStatusBlocked         VoiceCompanionBriefingFollowUpStatus = "blocked"
+	VoiceCompanionBriefingFollowUpStatusOpen            VoiceCompanionBriefingFollowUpStatus = "open"
+	VoiceCompanionBriefingFollowUpStatusPendingDecision VoiceCompanionBriefingFollowUpStatus = "pending_decision"
+)
+
+// Valid indicates whether the value is a known member of the VoiceCompanionBriefingFollowUpStatus enum.
+func (e VoiceCompanionBriefingFollowUpStatus) Valid() bool {
+	switch e {
+	case VoiceCompanionBriefingFollowUpStatusBlocked:
+		return true
+	case VoiceCompanionBriefingFollowUpStatusOpen:
+		return true
+	case VoiceCompanionBriefingFollowUpStatusPendingDecision:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VoiceCompanionBriefingHighlightImportance.
+const (
+	VoiceCompanionBriefingHighlightImportanceHigh   VoiceCompanionBriefingHighlightImportance = "high"
+	VoiceCompanionBriefingHighlightImportanceNormal VoiceCompanionBriefingHighlightImportance = "normal"
+)
+
+// Valid indicates whether the value is a known member of the VoiceCompanionBriefingHighlightImportance enum.
+func (e VoiceCompanionBriefingHighlightImportance) Valid() bool {
+	switch e {
+	case VoiceCompanionBriefingHighlightImportanceHigh:
+		return true
+	case VoiceCompanionBriefingHighlightImportanceNormal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VoiceCompanionDjEventKind.
+const (
+	VoiceCompanionDjEventKindBriefingAck  VoiceCompanionDjEventKind = "briefing_ack"
+	VoiceCompanionDjEventKindDone         VoiceCompanionDjEventKind = "done"
+	VoiceCompanionDjEventKindError        VoiceCompanionDjEventKind = "error"
+	VoiceCompanionDjEventKindIdle         VoiceCompanionDjEventKind = "idle"
+	VoiceCompanionDjEventKindLookAround   VoiceCompanionDjEventKind = "look_around"
+	VoiceCompanionDjEventKindMilestone    VoiceCompanionDjEventKind = "milestone"
+	VoiceCompanionDjEventKindNeedsYou     VoiceCompanionDjEventKind = "needs_you"
+	VoiceCompanionDjEventKindWaitingQuota VoiceCompanionDjEventKind = "waiting_quota"
+	VoiceCompanionDjEventKindWorking      VoiceCompanionDjEventKind = "working"
+)
+
+// Valid indicates whether the value is a known member of the VoiceCompanionDjEventKind enum.
+func (e VoiceCompanionDjEventKind) Valid() bool {
+	switch e {
+	case VoiceCompanionDjEventKindBriefingAck:
+		return true
+	case VoiceCompanionDjEventKindDone:
+		return true
+	case VoiceCompanionDjEventKindError:
+		return true
+	case VoiceCompanionDjEventKindIdle:
+		return true
+	case VoiceCompanionDjEventKindLookAround:
+		return true
+	case VoiceCompanionDjEventKindMilestone:
+		return true
+	case VoiceCompanionDjEventKindNeedsYou:
+		return true
+	case VoiceCompanionDjEventKindWaitingQuota:
+		return true
+	case VoiceCompanionDjEventKindWorking:
 		return true
 	default:
 		return false
@@ -8278,7 +8611,7 @@ type AgentRuntimeConfig struct {
 	ReasoningEffort *AgentReasoningEffort  `json:"reasoning_effort,omitempty"`
 }
 
-// AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
+// AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 type AgentRuntimeExecutionFailure struct {
 	Code AgentRuntimeExecutionFailureCode `json:"code"`
 
@@ -8356,7 +8689,7 @@ type AgentRuntimePresentationOutputCreatedEventSurface string
 
 // AgentRuntimeStoppedStatusChangedEvent defines model for AgentRuntimeStoppedStatusChangedEvent.
 type AgentRuntimeStoppedStatusChangedEvent struct {
-	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
+	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 	Failure *AgentRuntimeExecutionFailure                `json:"failure,omitempty"`
 	Outcome AgentRuntimeStoppedStatusChangedEventOutcome `json:"outcome"`
 	Status  string                                       `json:"status"`
@@ -9351,6 +9684,37 @@ type DecisionRequestedMessageCard struct {
 
 // DecisionStatus For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
 type DecisionStatus string
+
+// DesktopHandoffAction defines model for DesktopHandoffAction.
+type DesktopHandoffAction string
+
+// DesktopHandoffStateRequest defines model for DesktopHandoffStateRequest.
+type DesktopHandoffStateRequest struct {
+	ActiveCount *int `json:"active_count,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId        *Id                   `json:"computer_id,omitempty"`
+	NeedsYouCount     *int                  `json:"needs_you_count,omitempty"`
+	PrimaryAgentLabel *string               `json:"primary_agent_label,omitempty"`
+	PrimaryAvatarKey  *string               `json:"primary_avatar_key,omitempty"`
+	ProgressCurrent   *int                  `json:"progress_current,omitempty"`
+	ProgressTotal     *int                  `json:"progress_total,omitempty"`
+	RiskTier          *LiveActivityRiskTier `json:"risk_tier,omitempty"`
+	State             DesktopLockState      `json:"state"`
+}
+
+// DesktopHandoffStateResponse defines model for DesktopHandoffStateResponse.
+type DesktopHandoffStateResponse struct {
+	Action DesktopHandoffAction `json:"action"`
+
+	// ContentState Strictly content-free Live Activity lock-screen state payload. Must never carry raw chat, terminal, or diff text.
+	ContentState     *LiveActivityContentState `json:"content_state,omitempty"`
+	HandoffTriggered bool                      `json:"handoff_triggered"`
+	Reason           *string                   `json:"reason,omitempty"`
+}
+
+// DesktopLockState defines model for DesktopLockState.
+type DesktopLockState string
 
 // DirectRoomOpenRequest defines model for DirectRoomOpenRequest.
 type DirectRoomOpenRequest struct {
@@ -11219,6 +11583,146 @@ type LatestMessageSummary struct {
 	RoomSeq RoomSeq `json:"room_seq"`
 }
 
+// LiveActivityContentState Strictly content-free Live Activity lock-screen state payload. Must never carry raw chat, terminal, or diff text.
+type LiveActivityContentState struct {
+	ActiveCount       int                  `json:"active_count"`
+	Handle            LiveActivityHandle   `json:"handle"`
+	NeedsYouCount     int                  `json:"needs_you_count"`
+	PrimaryAgentLabel string               `json:"primary_agent_label"`
+	PrimaryAvatarKey  *string              `json:"primary_avatar_key,omitempty"`
+	ProgressCurrent   *int                 `json:"progress_current,omitempty"`
+	ProgressTotal     *int                 `json:"progress_total,omitempty"`
+	RiskTier          LiveActivityRiskTier `json:"risk_tier"`
+
+	// State Unified seven-state lifecycle status shared across Live Studio, Pocket Handoff Live Activities, and Bot FM DJ announcements.
+	State StudioAgentState `json:"state"`
+}
+
+// LiveActivityHandle defines model for LiveActivityHandle.
+type LiveActivityHandle struct {
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId *Id     `json:"decision_id,omitempty"`
+	EventId    *string `json:"event_id,omitempty"`
+	HostId     string  `json:"host_id"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// LiveActivityRiskTier defines model for LiveActivityRiskTier.
+type LiveActivityRiskTier string
+
+// LiveActivityTokenKind defines model for LiveActivityTokenKind.
+type LiveActivityTokenKind string
+
+// LiveStudioAgentEntry defines model for LiveStudioAgentEntry.
+type LiveStudioAgentEntry struct {
+	ActivityLabel *string `json:"activity_label,omitempty"`
+
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId    Id     `json:"actor_id"`
+	AvatarKey  string `json:"avatar_key"`
+	Compacting bool   `json:"compacting"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId   *Id        `json:"decision_id,omitempty"`
+	DisplayName  string     `json:"display_name"`
+	ErrorStreak  int        `json:"error_streak"`
+	QuotaResetAt *time.Time `json:"quota_reset_at,omitempty"`
+	Role         *string    `json:"role,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// State Unified seven-state lifecycle status shared across Live Studio, Pocket Handoff Live Activities, and Bot FM DJ announcements.
+	State StudioAgentState `json:"state"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// LiveStudioHandoffEdge defines model for LiveStudioHandoffEdge.
+type LiveStudioHandoffEdge struct {
+	// FromActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	FromActorId Id                        `json:"from_actor_id"`
+	Kind        LiveStudioHandoffEdgeKind `json:"kind"`
+	Label       *string                   `json:"label,omitempty"`
+
+	// OccurredAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OccurredAt *Timestamp `json:"occurred_at,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// ToActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ToActorId Id `json:"to_actor_id"`
+}
+
+// LiveStudioHandoffEdgeKind defines model for LiveStudioHandoffEdgeKind.
+type LiveStudioHandoffEdgeKind string
+
+// LiveStudioSnapshotResponse defines model for LiveStudioSnapshotResponse.
+type LiveStudioSnapshotResponse struct {
+	Agents []LiveStudioAgentEntry `json:"agents"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt    Timestamp               `json:"generated_at"`
+	HandoffEdges   []LiveStudioHandoffEdge `json:"handoff_edges"`
+	QuotaResetAt   *time.Time              `json:"quota_reset_at,omitempty"`
+	StudioLighting StudioLighting          `json:"studio_lighting"`
+}
+
+// LiveStudioTimelapseEvent defines model for LiveStudioTimelapseEvent.
+type LiveStudioTimelapseEvent struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId     Id                           `json:"actor_id"`
+	AvatarKey   string                       `json:"avatar_key"`
+	DisplayName string                       `json:"display_name"`
+	EventKind   LiveStudioTimelapseEventKind `json:"event_kind"`
+	Id          string                       `json:"id"`
+	Label       string                       `json:"label"`
+
+	// OccurredAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OccurredAt Timestamp `json:"occurred_at"`
+
+	// RedactedLabel Privacy-safe event label safe for external sharing and screen recordings.
+	RedactedLabel string `json:"redacted_label"`
+
+	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetActorId *Id `json:"target_actor_id,omitempty"`
+}
+
+// LiveStudioTimelapseEventKind defines model for LiveStudioTimelapseEventKind.
+type LiveStudioTimelapseEventKind string
+
+// LiveStudioTimelapseResponse defines model for LiveStudioTimelapseResponse.
+type LiveStudioTimelapseResponse struct {
+	Events   []LiveStudioTimelapseEvent `json:"events"`
+	Redacted bool                       `json:"redacted"`
+	Summary  LiveStudioTimelapseSummary `json:"summary"`
+
+	// WindowEnd UTC timestamp in RFC 3339 format with an explicit offset.
+	WindowEnd Timestamp `json:"window_end"`
+
+	// WindowStart UTC timestamp in RFC 3339 format with an explicit offset.
+	WindowStart Timestamp `json:"window_start"`
+}
+
+// LiveStudioTimelapseSummary defines model for LiveStudioTimelapseSummary.
+type LiveStudioTimelapseSummary struct {
+	ActiveDurationSec  int `json:"active_duration_sec"`
+	CompletedWorkItems int `json:"completed_work_items"`
+
+	// LocalSavingsUsd Estimated USD saved by local inference during the timelapse window; omitted when <= 0.
+	LocalSavingsUsd  *float32 `json:"local_savings_usd,omitempty"`
+	LookAroundSweeps int      `json:"look_around_sweeps"`
+	MergedPrs        int      `json:"merged_prs"`
+	QuotaWaits       int      `json:"quota_waits"`
+}
+
 // LocalAgentRuntimeStatus defines model for LocalAgentRuntimeStatus.
 type LocalAgentRuntimeStatus struct {
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -12095,8 +12599,8 @@ type LocalSpeechDownloadProgressStep string
 // LocalSpeechEffectiveDevice defines model for LocalSpeechEffectiveDevice.
 type LocalSpeechEffectiveDevice string
 
-// LocalSpeechEngine defines model for LocalSpeechEngine.
-type LocalSpeechEngine string
+// LocalSpeechEngine Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine).
+type LocalSpeechEngine = string
 
 // LocalSpeechError defines model for LocalSpeechError.
 type LocalSpeechError struct {
@@ -12127,17 +12631,21 @@ type LocalSpeechModel struct {
 	CommercialNotice *string                      `json:"commercial_notice,omitempty"`
 	DiskSizeBytes    int64                        `json:"disk_size_bytes"`
 	Download         *LocalSpeechDownloadProgress `json:"download,omitempty"`
-	Engine           LocalSpeechEngine            `json:"engine"`
-	Error            *LocalSpeechModelError       `json:"error,omitempty"`
-	GpuSupported     bool                         `json:"gpu_supported"`
+
+	// Engine Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine).
+	Engine       LocalSpeechEngine      `json:"engine"`
+	Error        *LocalSpeechModelError `json:"error,omitempty"`
+	GpuSupported bool                   `json:"gpu_supported"`
 
 	// Id Stable localmodels speech catalog id, such as sensevoice-small or whisper-large-v3-turbo.
-	Id                LocalSpeechModelId       `json:"id"`
-	LanguageCount     int                      `json:"language_count"`
-	Languages         []string                 `json:"languages"`
-	License           string                   `json:"license"`
-	LicenseUrl        string                   `json:"license_url"`
-	Name              string                   `json:"name"`
+	Id            LocalSpeechModelId `json:"id"`
+	LanguageCount int                `json:"language_count"`
+	Languages     []string           `json:"languages"`
+	License       string             `json:"license"`
+	LicenseUrl    string             `json:"license_url"`
+	Name          string             `json:"name"`
+
+	// QualityRating Known speech quality tier, or empty string when a newer kit reports an unrecognized tier.
 	QualityRating     LocalSpeechQualityRating `json:"quality_rating"`
 	RamEstimateBytes  int64                    `json:"ram_estimate_bytes"`
 	State             LocalSpeechModelState    `json:"state"`
@@ -12156,7 +12664,7 @@ type LocalSpeechModelId = string
 // LocalSpeechModelState defines model for LocalSpeechModelState.
 type LocalSpeechModelState string
 
-// LocalSpeechQualityRating defines model for LocalSpeechQualityRating.
+// LocalSpeechQualityRating Known speech quality tier, or empty string when a newer kit reports an unrecognized tier.
 type LocalSpeechQualityRating string
 
 // LocalSpeechRefreshAccepted defines model for LocalSpeechRefreshAccepted.
@@ -12176,19 +12684,21 @@ type LocalSpeechRequestedDevice string
 // LocalSpeechRuntime defines model for LocalSpeechRuntime.
 type LocalSpeechRuntime struct {
 	// ActiveModel Stable localmodels speech catalog id, such as sensevoice-small or whisper-large-v3-turbo.
-	ActiveModel          *LocalSpeechModelId         `json:"active_model,omitempty"`
-	ActiveSessions       int                         `json:"active_sessions"`
-	EffectiveDevice      *LocalSpeechEffectiveDevice `json:"effective_device,omitempty"`
-	Engine               *LocalSpeechEngine          `json:"engine,omitempty"`
-	FallbackDetail       *string                     `json:"fallback_detail,omitempty"`
-	FallbackReason       *LocalSpeechFallbackReason  `json:"fallback_reason,omitempty"`
-	IdleRemainingSeconds *int                        `json:"idle_remaining_seconds,omitempty"`
-	KeepLoadedSeconds    int                         `json:"keep_loaded_seconds"`
-	RamUsedBytes         int64                       `json:"ram_used_bytes"`
-	RequestedDevice      LocalSpeechRequestedDevice  `json:"requested_device"`
-	Running              bool                        `json:"running"`
-	State                LocalSpeechRuntimeState     `json:"state"`
-	VramUsedBytes        int64                       `json:"vram_used_bytes"`
+	ActiveModel     *LocalSpeechModelId         `json:"active_model,omitempty"`
+	ActiveSessions  int                         `json:"active_sessions"`
+	EffectiveDevice *LocalSpeechEffectiveDevice `json:"effective_device,omitempty"`
+
+	// Engine Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine).
+	Engine               *LocalSpeechEngine         `json:"engine,omitempty"`
+	FallbackDetail       *string                    `json:"fallback_detail,omitempty"`
+	FallbackReason       *LocalSpeechFallbackReason `json:"fallback_reason,omitempty"`
+	IdleRemainingSeconds *int                       `json:"idle_remaining_seconds,omitempty"`
+	KeepLoadedSeconds    int                        `json:"keep_loaded_seconds"`
+	RamUsedBytes         int64                      `json:"ram_used_bytes"`
+	RequestedDevice      LocalSpeechRequestedDevice `json:"requested_device"`
+	Running              bool                       `json:"running"`
+	State                LocalSpeechRuntimeState    `json:"state"`
+	VramUsedBytes        int64                      `json:"vram_used_bytes"`
 }
 
 // LocalSpeechRuntimeState defines model for LocalSpeechRuntimeState.
@@ -13475,6 +13985,16 @@ type PersonalWikiRefreshRequest struct {
 // PersonalWikiState refreshing while a refresh runs or its follow-up is queued; failed when the latest refresh failed or conflicted.
 type PersonalWikiState string
 
+// PhoneLiveActivityGrantRequest defines model for PhoneLiveActivityGrantRequest.
+type PhoneLiveActivityGrantRequest struct {
+	ActivityId *string `json:"activity_id,omitempty"`
+
+	// Grant Relay-sealed apns-la:<hex> Live Activity grant or Android progress fallback grant.
+	Grant          string                `json:"grant"`
+	HandoffEnabled *bool                 `json:"handoff_enabled,omitempty"`
+	TokenKind      LiveActivityTokenKind `json:"token_kind"`
+}
+
 // PhonePairingCode A one-time code a Mobile App scans to pair with this computer. The URI carries the computer's public key and an invite that works once and only until expires_at; docs/mobile.md defines its format.
 type PhonePairingCode struct {
 	ComputerName string    `json:"computer_name"`
@@ -13751,6 +14271,12 @@ type ProviderKeyDecisionView struct {
 type QuestionDecisionView struct {
 	Questions []DecisionQuestion `json:"questions"`
 }
+
+// QuickAskSource defines model for QuickAskSource.
+type QuickAskSource string
+
+// QuickAskStatus defines model for QuickAskStatus.
+type QuickAskStatus string
 
 // ReadRoomHistoryShare defines model for ReadRoomHistoryShare.
 type ReadRoomHistoryShare struct {
@@ -14233,6 +14759,35 @@ type RoomRunVisibilityKind string
 // RoomSeq Monotonically increasing sequence allocated within one Room.
 type RoomSeq = int64
 
+// RoomSidebarCustomSection defines model for RoomSidebarCustomSection.
+type RoomSidebarCustomSection struct {
+	Id      string   `json:"id"`
+	Name    string   `json:"name"`
+	RoomIds []string `json:"room_ids"`
+}
+
+// RoomSidebarOrganization defines model for RoomSidebarOrganization.
+type RoomSidebarOrganization struct {
+	CollapsedSections map[string]bool            `json:"collapsed_sections"`
+	CustomSections    []RoomSidebarCustomSection `json:"custom_sections"`
+	ManualOrder       []string                   `json:"manual_order"`
+	PinnedOrder       []string                   `json:"pinned_order"`
+
+	// SortMode Ordering strategy for the Messages sidebar room list.
+	SortMode RoomSidebarSortMode `json:"sort_mode"`
+}
+
+// RoomSidebarOrganizationState defines model for RoomSidebarOrganizationState.
+type RoomSidebarOrganizationState struct {
+	Organization RoomSidebarOrganization `json:"organization"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// RoomSidebarSortMode Ordering strategy for the Messages sidebar room list.
+type RoomSidebarSortMode string
+
 // RoomSnapshotPayload defines model for RoomSnapshotPayload.
 type RoomSnapshotPayload struct {
 	Kind RoomSnapshotPayloadKind `json:"kind"`
@@ -14711,6 +15266,12 @@ type SlackConversationPage struct {
 
 // StateVector defines model for StateVector.
 type StateVector = string
+
+// StudioAgentState Unified seven-state lifecycle status shared across Live Studio, Pocket Handoff Live Activities, and Bot FM DJ announcements.
+type StudioAgentState string
+
+// StudioLighting defines model for StudioLighting.
+type StudioLighting string
 
 // SubscriptionAccount One named subscription account profile managed for a Local Computer runtime.
 type SubscriptionAccount struct {
@@ -15474,6 +16035,32 @@ type TenantList struct {
 	Items []Tenant `json:"items"`
 }
 
+// TenantQuickAskRequest defines model for TenantQuickAskRequest.
+type TenantQuickAskRequest struct {
+	IncludeAudio *bool           `json:"include_audio,omitempty"`
+	Source       *QuickAskSource `json:"source,omitempty"`
+	TimeoutMs    *int            `json:"timeout_ms,omitempty"`
+	Utterance    string          `json:"utterance"`
+}
+
+// TenantQuickAskResponse defines model for TenantQuickAskResponse.
+type TenantQuickAskResponse struct {
+	ContentType           *string `json:"content_type,omitempty"`
+	FriendlyStatusMessage *string `json:"friendly_status_message,omitempty"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId        Id      `json:"message_id"`
+	ReplyAudioBase64 *string `json:"reply_audio_base64,omitempty"`
+	ReplyText        *string `json:"reply_text,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId  *Id            `json:"run_id,omitempty"`
+	Status QuickAskStatus `json:"status"`
+}
+
 // TenantRoomActivity defines model for TenantRoomActivity.
 type TenantRoomActivity struct {
 	// FailedRoomIds Room IDs whose latest visible Local Run in the last 7 days is failed and that have no running Local Run. An empty array means no visible Room has a current failed run.
@@ -15481,7 +16068,40 @@ type TenantRoomActivity struct {
 
 	// RunningRoomIds Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working.
 	RunningRoomIds []string `json:"running_room_ids"`
+
+	// RunningTasks Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients.
+	RunningTasks *[]TenantRunningTask `json:"running_tasks,omitempty"`
 }
+
+// TenantRunningTask defines model for TenantRunningTask.
+type TenantRunningTask struct {
+	// AssigneeAgentId Actor ID of the Agent executing this Task, or empty when no execution generation is active.
+	AssigneeAgentId string `json:"assignee_agent_id"`
+
+	// AssigneeName Display name of the executing Agent, when known.
+	AssigneeName *string `json:"assignee_name,omitempty"`
+
+	// AssigneeRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AssigneeRoomId *Id `json:"assignee_room_id,omitempty"`
+
+	// LatestSummary Latest public activity or progress step summary reported by the Task's active Run, omitted when none is recorded.
+	LatestSummary *string `json:"latest_summary,omitempty"`
+
+	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OriginRoomId Id                      `json:"origin_room_id"`
+	StartedAt    time.Time               `json:"started_at"`
+	Status       TenantRunningTaskStatus `json:"status"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId Id     `json:"task_id"`
+	Title  string `json:"title"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
+}
+
+// TenantRunningTaskStatus defines model for TenantRunningTask.Status.
+type TenantRunningTaskStatus string
 
 // TenantSharedMcpServerListResponse defines model for TenantSharedMcpServerListResponse.
 type TenantSharedMcpServerListResponse struct {
@@ -15550,6 +16170,11 @@ type UnifiedDocumentVersionRef struct {
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
+}
+
+// UpdateRoomSidebarOrganizationRequest defines model for UpdateRoomSidebarOrganizationRequest.
+type UpdateRoomSidebarOrganizationRequest struct {
+	Organization RoomSidebarOrganization `json:"organization"`
 }
 
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
@@ -15712,6 +16337,151 @@ type VoiceCaptureStartRequest struct {
 
 // VoiceCaptureStatus defines model for VoiceCaptureStatus.
 type VoiceCaptureStatus string
+
+// VoiceCompanionAudioTranscribeRequest defines model for VoiceCompanionAudioTranscribeRequest.
+type VoiceCompanionAudioTranscribeRequest struct {
+	// AudioWavBase64 Base64-encoded short WAV audio clip (up to 60 seconds).
+	AudioWavBase64 string `json:"audio_wav_base64"`
+
+	// Language Optional BCP-47 language hint for local ASR.
+	Language *string `json:"language,omitempty"`
+
+	// MimeType Optional MIME type hint, defaults to audio/wav.
+	MimeType *string `json:"mime_type,omitempty"`
+}
+
+// VoiceCompanionAudioTranscribeResponse defines model for VoiceCompanionAudioTranscribeResponse.
+type VoiceCompanionAudioTranscribeResponse struct {
+	DurationMs *int    `json:"duration_ms,omitempty"`
+	Language   *string `json:"language,omitempty"`
+	Transcript string  `json:"transcript"`
+}
+
+// VoiceCompanionBargeInRequest defines model for VoiceCompanionBargeInRequest.
+type VoiceCompanionBargeInRequest struct {
+	BriefingId   string `json:"briefing_id"`
+	ChapterTitle string `json:"chapter_title"`
+
+	// IncludeAudio When true, requests a short negative-persona verbal handoff acknowledgement audio clip alongside the text acknowledgement.
+	IncludeAudio *bool `json:"include_audio,omitempty"`
+
+	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetActorId *Id    `json:"target_actor_id,omitempty"`
+	Utterance     string `json:"utterance"`
+}
+
+// VoiceCompanionBargeInResponse defines model for VoiceCompanionBargeInResponse.
+type VoiceCompanionBargeInResponse struct {
+	// AcknowledgementAudioBase64 Base64-encoded acknowledgement audio when include_audio was requested and synthesized.
+	AcknowledgementAudioBase64 *string `json:"acknowledgement_audio_base64,omitempty"`
+
+	// AcknowledgementText Restrained negative-persona verbal handoff acknowledgement played before rewinding two seconds and resuming the briefing.
+	AcknowledgementText string `json:"acknowledgement_text"`
+
+	// ContentType MIME type of acknowledgement_audio_base64, typically audio/wav.
+	ContentType *string `json:"content_type,omitempty"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId *Id `json:"run_id,omitempty"`
+}
+
+// VoiceCompanionBriefingAwayRecapItem defines model for VoiceCompanionBriefingAwayRecapItem.
+type VoiceCompanionBriefingAwayRecapItem struct {
+	HighlightedBy *string `json:"highlighted_by,omitempty"`
+	RoomName      string  `json:"room_name"`
+	Summary       string  `json:"summary"`
+	UnreadCount   *int    `json:"unread_count,omitempty"`
+}
+
+// VoiceCompanionBriefingCalendarEvent defines model for VoiceCompanionBriefingCalendarEvent.
+type VoiceCompanionBriefingCalendarEvent struct {
+	Attendees *[]string `json:"attendees,omitempty"`
+	EndTime   *string   `json:"end_time,omitempty"`
+	Location  *string   `json:"location,omitempty"`
+	Notes     *string   `json:"notes,omitempty"`
+	StartTime string    `json:"start_time"`
+	Title     string    `json:"title"`
+}
+
+// VoiceCompanionBriefingContextCounts defines model for VoiceCompanionBriefingContextCounts.
+type VoiceCompanionBriefingContextCounts struct {
+	AwayRecap        int `json:"away_recap"`
+	CalendarEvents   int `json:"calendar_events"`
+	Highlights       int `json:"highlights"`
+	MeetingFollowUps int `json:"meeting_follow_ups"`
+	PocketNotes      int `json:"pocket_notes"`
+}
+
+// VoiceCompanionBriefingContextResponse Server-aggregated real inputs for generating a personal commute briefing podcast, mirroring the BriefingInput structure.
+type VoiceCompanionBriefingContextResponse struct {
+	AwayRecap        []VoiceCompanionBriefingAwayRecapItem   `json:"away_recap"`
+	CalendarEvents   []VoiceCompanionBriefingCalendarEvent   `json:"calendar_events"`
+	Counts           VoiceCompanionBriefingContextCounts     `json:"counts"`
+	DateLabel        string                                  `json:"date_label"`
+	Highlights       []VoiceCompanionBriefingHighlight       `json:"highlights"`
+	ListenerName     *string                                 `json:"listener_name,omitempty"`
+	MeetingFollowUps []VoiceCompanionBriefingMeetingFollowUp `json:"meeting_follow_ups"`
+	PocketNotes      []VoiceCompanionBriefingPocketNote      `json:"pocket_notes"`
+}
+
+// VoiceCompanionBriefingFollowUpStatus defines model for VoiceCompanionBriefingFollowUpStatus.
+type VoiceCompanionBriefingFollowUpStatus string
+
+// VoiceCompanionBriefingHighlight defines model for VoiceCompanionBriefingHighlight.
+type VoiceCompanionBriefingHighlight struct {
+	Importance *VoiceCompanionBriefingHighlightImportance `json:"importance,omitempty"`
+	Source     string                                     `json:"source"`
+	Summary    string                                     `json:"summary"`
+}
+
+// VoiceCompanionBriefingHighlightImportance defines model for VoiceCompanionBriefingHighlightImportance.
+type VoiceCompanionBriefingHighlightImportance string
+
+// VoiceCompanionBriefingMeetingFollowUp defines model for VoiceCompanionBriefingMeetingFollowUp.
+type VoiceCompanionBriefingMeetingFollowUp struct {
+	Action       string                                `json:"action"`
+	DueAt        *string                               `json:"due_at,omitempty"`
+	MeetingTitle string                                `json:"meeting_title"`
+	Owner        *string                               `json:"owner,omitempty"`
+	Status       *VoiceCompanionBriefingFollowUpStatus `json:"status,omitempty"`
+}
+
+// VoiceCompanionBriefingPocketNote defines model for VoiceCompanionBriefingPocketNote.
+type VoiceCompanionBriefingPocketNote struct {
+	Content   string  `json:"content"`
+	CreatedAt *string `json:"created_at,omitempty"`
+	Id        *string `json:"id,omitempty"`
+	Title     *string `json:"title,omitempty"`
+}
+
+// VoiceCompanionDjEventKind Event classification for Bot FM Track 3 negative-persona DJ drops, covering all StudioAgentState values plus milestone and briefing_ack.
+type VoiceCompanionDjEventKind string
+
+// VoiceCompanionDjSpeakRequest defines model for VoiceCompanionDjSpeakRequest.
+type VoiceCompanionDjSpeakRequest struct {
+	ActorName *string `json:"actor_name,omitempty"`
+
+	// EventKind Event classification for Bot FM Track 3 negative-persona DJ drops, covering all StudioAgentState values plus milestone and briefing_ack.
+	EventKind VoiceCompanionDjEventKind `json:"event_kind"`
+	Locale    *string                   `json:"locale,omitempty"`
+	RoomName  *string                   `json:"room_name,omitempty"`
+	Summary   string                    `json:"summary"`
+}
+
+// VoiceCompanionDjSpeakResponse defines model for VoiceCompanionDjSpeakResponse.
+type VoiceCompanionDjSpeakResponse struct {
+	AudioBase64   *string `json:"audio_base64,omitempty"`
+	ContentType   *string `json:"content_type,omitempty"`
+	DurationMs    *int    `json:"duration_ms,omitempty"`
+	SkippedReason *string `json:"skipped_reason,omitempty"`
+	Text          string  `json:"text"`
+}
 
 // VoiceConnectionCredential defines model for VoiceConnectionCredential.
 type VoiceConnectionCredential struct {
@@ -16965,6 +17735,12 @@ type GetLocalBenchmarkRecommendationsParams struct {
 	AgentCompositeScore     *float32                `form:"agent_composite_score,omitempty" json:"agent_composite_score,omitempty"`
 }
 
+// DeletePhoneLiveActivityGrantParams defines parameters for DeletePhoneLiveActivityGrant.
+type DeletePhoneLiveActivityGrantParams struct {
+	// TokenKind Optional token kind to clear; omits all Live Activity grants when absent.
+	TokenKind *LiveActivityTokenKind `form:"token_kind,omitempty" json:"token_kind,omitempty"`
+}
+
 // ListRoomDocumentsParams defines parameters for ListRoomDocuments.
 type ListRoomDocumentsParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -17212,6 +17988,18 @@ type ListSkillManifestsParams struct {
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// GetLiveStudioTimelapseParams defines parameters for GetLiveStudioTimelapse.
+type GetLiveStudioTimelapseParams struct {
+	// From Inclusive RFC 3339 start timestamp for the timelapse window.
+	From *Timestamp `form:"from,omitempty" json:"from,omitempty"`
+
+	// To Inclusive RFC 3339 end timestamp for the timelapse window.
+	To *Timestamp `form:"to,omitempty" json:"to,omitempty"`
+
+	// Redact When true (default), marks the response for privacy-redacted presentation.
+	Redact *bool `form:"redact,omitempty" json:"redact,omitempty"`
+}
+
 // ListTenantWebhooksParams defines parameters for ListTenantWebhooks.
 type ListTenantWebhooksParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
@@ -17374,6 +18162,18 @@ type TransitionWorkItemParams struct {
 type UnarchiveWorkItemParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// GetLatestVoiceCompanionBriefingParams defines parameters for GetLatestVoiceCompanionBriefing.
+type GetLatestVoiceCompanionBriefingParams struct {
+	// IncludeAudio When false, omits embedded base64 WAV audio from chapter manifests so mobile clients fetch chapter streams on demand. Defaults to true.
+	IncludeAudio *bool `form:"includeAudio,omitempty" json:"includeAudio,omitempty"`
+}
+
+// GetVoiceCompanionBriefingChapterAudioParams defines parameters for GetVoiceCompanionBriefingChapterAudio.
+type GetVoiceCompanionBriefingChapterAudioParams struct {
+	// Range Optional single RFC 9110 byte range.
+	Range *string `json:"Range,omitempty"`
 }
 
 // GetVoiceCompanionMeetingCoachStateParams defines parameters for GetVoiceCompanionMeetingCoachState.
@@ -17542,6 +18342,12 @@ type RunLoraForgeSandboxJSONRequestBody = JsonObjectPayload
 
 // RateLoraForgeSandboxJSONRequestBody defines body for RateLoraForgeSandbox for application/json ContentType.
 type RateLoraForgeSandboxJSONRequestBody = JsonObjectPayload
+
+// ReportDesktopHandoffStateJSONRequestBody defines body for ReportDesktopHandoffState for application/json ContentType.
+type ReportDesktopHandoffStateJSONRequestBody = DesktopHandoffStateRequest
+
+// PutPhoneLiveActivityGrantJSONRequestBody defines body for PutPhoneLiveActivityGrant for application/json ContentType.
+type PutPhoneLiveActivityGrantJSONRequestBody = PhoneLiveActivityGrantRequest
 
 // PutPhonePushGrantJSONRequestBody defines body for PutPhonePushGrant for application/json ContentType.
 type PutPhonePushGrantJSONRequestBody = PhonePushGrantRequest
@@ -17780,8 +18586,17 @@ type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest
 // RefreshPersonalWikiJSONRequestBody defines body for RefreshPersonalWiki for application/json ContentType.
 type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest
 
+// SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
+type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest
+
 // CreateRoomJSONRequestBody defines body for CreateRoom for application/json ContentType.
 type CreateRoomJSONRequestBody = HumanRoomCreateRequest
+
+// PutRoomSidebarOrganizationJSONRequestBody defines body for PutRoomSidebarOrganization for application/json ContentType.
+type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRequest
+
+// SubmitVoiceCompanionBargeInJSONRequestBody defines body for SubmitVoiceCompanionBargeIn for application/json ContentType.
+type SubmitVoiceCompanionBargeInJSONRequestBody = VoiceCompanionBargeInRequest
 
 // UpdateVoiceSettingsJSONRequestBody defines body for UpdateVoiceSettings for application/json ContentType.
 type UpdateVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest
@@ -17840,11 +18655,17 @@ type TransitionWorkItemJSONRequestBody = WorkItemTransitionRequest
 // UnarchiveWorkItemJSONRequestBody defines body for UnarchiveWorkItem for application/json ContentType.
 type UnarchiveWorkItemJSONRequestBody = WorkItemVersionRequest
 
+// TranscribeVoiceCompanionAudioJSONRequestBody defines body for TranscribeVoiceCompanionAudio for application/json ContentType.
+type TranscribeVoiceCompanionAudioJSONRequestBody = VoiceCompanionAudioTranscribeRequest
+
 // GenerateVoiceCompanionBriefingJSONRequestBody defines body for GenerateVoiceCompanionBriefing for application/json ContentType.
 type GenerateVoiceCompanionBriefingJSONRequestBody = JsonObjectPayload
 
 // ControlVoiceCompanionBriefingPlaybackJSONRequestBody defines body for ControlVoiceCompanionBriefingPlayback for application/json ContentType.
 type ControlVoiceCompanionBriefingPlaybackJSONRequestBody = JsonObjectPayload
+
+// SpeakVoiceCompanionDjDropJSONRequestBody defines body for SpeakVoiceCompanionDjDrop for application/json ContentType.
+type SpeakVoiceCompanionDjDropJSONRequestBody = VoiceCompanionDjSpeakRequest
 
 // PinVoiceCompanionMeetingCoachCardJSONRequestBody defines body for PinVoiceCompanionMeetingCoachCard for application/json ContentType.
 type PinVoiceCompanionMeetingCoachCardJSONRequestBody = JsonObjectPayload

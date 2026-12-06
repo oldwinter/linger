@@ -60,7 +60,13 @@ export interface CompanionGatewayOptions {
   readonly pairRateLimitWindowMs?: number;
   readonly maxSsePerDevice?: number;
   readonly maxSseTotal?: number;
+  readonly maxConnections?: number;
+  readonly headersTimeoutMs?: number;
+  readonly requestTimeoutMs?: number;
+  readonly keepAliveTimeoutMs?: number;
+  readonly bodyReadTimeoutMs?: number;
   readonly upstreamHeaderTimeoutMs?: number;
+  readonly wsHandshakeTimeoutMs?: number;
   readonly stopTimeoutMs?: number;
 }
 
@@ -77,35 +83,272 @@ const DEFAULT_PAIR_RATE_LIMIT_MAX = 15;
 const DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_SSE_PER_DEVICE = 4;
 const DEFAULT_MAX_SSE_TOTAL = 16;
+const DEFAULT_MAX_HTTP_CONNECTIONS = 256;
+const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+const DEFAULT_BODY_READ_TIMEOUT_MS = 15_000;
 const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 15_000;
+const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 
 const STRIPPED_UPSTREAM_HEADERS = new Set([
   "authorization",
+  "connection",
   "cookie",
+  "forwarded",
   "host",
+  "keep-alive",
   "origin",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
   "referer",
   "sec-fetch-dest",
   "sec-fetch-mode",
   "sec-fetch-site",
   "sec-fetch-user",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "x-real-ip",
 ]);
 
-const FORBIDDEN_V0_EXACT_OR_PREFIX = [
-  "/v0/local/identity",
-  "/v0/local/session",
-  "/v0/auth/login",
-  "/v0/auth/logout",
-  "/v0/account/password",
-  "/v0/local-computer-enrollments",
+const STRIPPED_UPSTREAM_HEADER_PREFIXES = [
+  "x-forwarded-",
+  "x-linger-",
+] as const;
+
+interface AllowedV0Route {
+  readonly method: string;
+  readonly segments: readonly string[];
+}
+
+// Strict method + path allowlist aligned with apps/teamhub/internal/mobilegateway/allowlist.go
+// and the Desktop Companion mobile client routes in mobile/internal/api/**.
+// High-risk control-plane routes (auth/account email/password, local identity/session,
+// phone pairings/approvals, mobile relay management, local computer enrollments/removal,
+// voice provider keys, collaboration credentials, Agent MCP & external channel/webhook
+// configuration, and Local AI Lab admin routes) are intentionally excluded.
+export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
+  ["GET", "/v0/me"],
+  ["GET", "/v0/session"],
+  ["POST", "/v0/session"],
+  ["GET", "/v0/events"],
+  ["GET", "/v0/tenants/:/rooms"],
+  ["GET", "/v0/tenants/:/another-me"],
+  ["GET", "/v0/tenants/:/agent-availability"],
+  ["GET", "/v0/tenants/:/agents"],
+  ["PATCH", "/v0/tenants/:/agents/:"],
+  ["DELETE", "/v0/tenants/:/agents/:"],
+  ["GET", "/v0/tenants/:/agents/:/avatar-image"],
+  ["GET", "/v0/tenants/:/agents/:/skill-bindings"],
+  ["PUT", "/v0/tenants/:/agents/:/skill-bindings/:"],
+  ["DELETE", "/v0/tenants/:/agents/:/skill-bindings/:"],
+  ["GET", "/v0/rooms/:"],
+  ["DELETE", "/v0/rooms/:"],
+  ["GET", "/v0/rooms/:/events"],
+  ["GET", "/v0/rooms/:/members"],
+  ["PUT", "/v0/rooms/:/members/:"],
+  ["DELETE", "/v0/rooms/:/members/:"],
+  ["PUT", "/v0/rooms/:/participation"],
+  ["GET", "/v0/rooms/:/messages"],
+  ["GET", "/v0/rooms/:/messages/:"],
+  ["GET", "/v0/rooms/:/messages/:/activities"],
+  ["POST", "/v0/rooms/:/messages/:/forward"],
+  ["POST", "/v0/rooms/:/messages"],
+  ["PUT", "/v0/rooms/:/read-state"],
+  ["POST", "/v0/rooms/:/message-attachment-uploads"],
+  ["DELETE", "/v0/rooms/:/message-attachment-uploads/:"],
+  ["GET", "/v0/rooms/:/run-statuses"],
+  ["GET", "/v0/rooms/:/runtime-presentation-runs"],
+  ["GET", "/v0/rooms/:/runs/:/runtime-presentation-events"],
+  ["POST", "/v0/rooms/:/runs/:/cancel"],
+  ["POST", "/v0/rooms/:/runs/:/redeliver-unconfirmed-inputs"],
+  ["GET", "/v0/rooms/:/runs/:/activities"],
+  ["GET", "/v0/rooms/:/documents"],
+  ["GET", "/v0/rooms/:/team-md"],
+  ["GET", "/v0/rooms/:/history-shares"],
+  ["POST", "/v0/rooms/:/history-shares/create"],
+  ["DELETE", "/v0/rooms/:/history-shares/:"],
+  ["GET", "/v0/rooms/:/voice-sessions"],
+  ["GET", "/v0/rooms/:/active-voice-capture"],
+  ["POST", "/v0/decisions/:"],
+  ["GET", "/v0/decisions/:/screenshot"],
+  ["POST", "/v0/rooms/:/voice-sessions"],
+  ["GET", "/v0/voice-sessions/:"],
+  ["POST", "/v0/voice-sessions/:/connection-credentials"],
+  ["POST", "/v0/voice-sessions/:/dictation-commit"],
+  ["POST", "/v0/voice-sessions/:/captures"],
+  ["POST", "/v0/voice-captures/:/stop"],
+  ["GET", "/v0/voice-captures/:"],
+  ["GET", "/v0/voice-captures/:/questions"],
+  ["POST", "/v0/voice-captures/:/questions"],
+  ["POST", "/v0/voice-captures/:/questions/:/task"],
+  ["POST", "/v0/voice-captures/:/transcript-recovery/retry"],
+  ["GET", "/v0/voice-sessions/:/events"],
+  ["GET", "/v0/voice-sessions/:/events/stream"],
+  ["GET", "/v0/voice-sessions/:/transcript-events"],
+  ["DELETE", "/v0/voice-sessions/:"],
+  ["GET", "/v0/tenants/:/voice-media-policy"],
+  ["GET", "/v0/tenants/:/memory"],
+  ["GET", "/v0/tenants/:/memory/:"],
+  ["POST", "/v0/tenants/:/documents"],
+  ["POST", "/v0/tenants/:/documents/uploads"],
+  ["GET", "/v0/documents/:"],
+  ["PATCH", "/v0/documents/:"],
+  ["DELETE", "/v0/documents/:"],
+  ["GET", "/v0/documents/:/downloads"],
+  ["GET", "/v0/documents/:/versions"],
+  ["GET", "/v0/documents/:/history"],
+  ["POST", "/v0/documents/:/history/:/restore"],
+  ["GET", "/v0/documents/:/comment-threads"],
+  ["POST", "/v0/documents/:/comment-threads"],
+  ["PATCH", "/v0/document-comment-threads/:"],
+  ["POST", "/v0/document-comment-threads/:/comments"],
+  ["GET", "/v0/document-versions/:"],
+  ["GET", "/v0/document-versions/:/content"],
+  ["POST", "/v0/document-versions/:/preview-sessions"],
+  ["GET", "/v0/document-assets/:/content"],
+  ["PUT", "/v0/document-comments/:/reactions/:"],
+  ["DELETE", "/v0/document-comments/:/reactions/:"],
+  ["GET", "/v0/tenants/:/me/document-tree"],
+  ["GET", "/v0/tenants/:/me/shared-document-tree"],
+  ["GET", "/v0/tenants/:/personal-wiki/documents"],
+  ["GET", "/v0/tenants/:/personal-wiki/graph"],
+  ["GET", "/v0/tenants/:/personal-wiki/preview"],
+  ["POST", "/v0/tenants/:/personal-wiki/refresh"],
+  ["GET", "/v0/library/documents"],
+  ["PUT", "/v0/me/phone/push-grant"],
+  ["DELETE", "/v0/me/phone/push-grant"],
+  ["PUT", "/v0/me/phone/push-preferences"],
+  ["POST", "/v0/rooms/:/presence"],
+  ["GET", "/v0/rooms/:/routines"],
+  ["GET", "/v0/external-apps"],
+  ["GET", "/v0/external-connections"],
+  ["GET", "/v0/external-connections/:/agent-grants"],
+  ["PUT", "/v0/external-connections/:/agent-grants/:"],
+  ["PUT", "/v0/external-connections/:/auto-reminders"],
+  ["POST", "/v0/external-connections/:/disconnects"],
+  ["GET", "/v0/tenants/:/local-computers"],
+  ["POST", "/v0/tenants/:/agents"],
+  ["POST", "/v0/tenants/:/direct-rooms"],
+  ["PATCH", "/v0/routines/:"],
+  ["GET", "/v0/external-connections/:"],
+  ["POST", "/v0/external-connections"],
+  ["POST", "/v0/external-connections/:/reauthorizations"],
+  ["POST", "/v0/external-connections/:/status-checks"],
+  ["PUT", "/v0/external-apps/provider-key"],
+  ["GET", "/v0/web-search/backends"],
+  ["PUT", "/v0/web-search/backends/:/key"],
+  ["DELETE", "/v0/web-search/backends/:/key"],
+  ["PUT", "/v0/web-search/default"],
+  ["DELETE", "/v0/web-search/default"],
+  ["GET", "/v0/rooms/:/background-tasks"],
+  ["POST", "/v0/rooms/:/background-tasks/:/cancel"],
+  ["GET", "/v0/tasks/:/execution"],
+  ["GET", "/v0/tasks/:/conversation"],
+  ["GET", "/v0/tasks/:/runtime-presentation-runs"],
+  ["GET", "/v0/tenants/:/work-items"],
+  ["POST", "/v0/tenants/:/work-items"],
+  ["GET", "/v0/work-items/:"],
+  ["PATCH", "/v0/work-items/:"],
+  ["POST", "/v0/work-items/:/transitions"],
+  ["POST", "/v0/work-items/:/archive"],
+  ["POST", "/v0/work-items/:/unarchive"],
+  ["PUT", "/v0/work-items/:/assignments/:"],
+  ["DELETE", "/v0/work-items/:/assignments/:"],
+  ["GET", "/v0/work-items/:/comments"],
+  ["POST", "/v0/work-items/:/comments"],
+  ["PATCH", "/v0/work-items/:/comments/:"],
+  ["DELETE", "/v0/work-items/:/comments/:"],
+  ["GET", "/v0/work-items/:/timeline"],
+  ["GET", "/v0/tenants/:/inbox/needs-you"],
+  ["POST", "/v0/tenants/:/inbox/needs-you/snooze"],
+  ["POST", "/v0/tenants/:/inbox/needs-you/unsnooze"],
+  ["GET", "/v0/tenants"],
+  ["GET", "/v0/tenants/:"],
+  ["GET", "/v0/tenants/:/room-activity"],
+  ["GET", "/v0/tenants/:/sidebar-organization"],
+  ["PUT", "/v0/tenants/:/sidebar-organization"],
+  ["POST", "/v0/tenants/:/rooms"],
+  ["PATCH", "/v0/rooms/:"],
+  ["PUT", "/v0/rooms/:/pin"],
+  ["GET", "/v0/rooms/:/pins"],
+  ["PUT", "/v0/rooms/:/messages/:/pin"],
+  ["DELETE", "/v0/rooms/:/messages/:/pin"],
+  ["PUT", "/v0/rooms/:/messages/:/reactions/:"],
+  ["DELETE", "/v0/rooms/:/messages/:/reactions/:"],
+  ["POST", "/v0/rooms/:/messages/:/thread"],
+  ["POST", "/v0/rooms/:/routines"],
+  ["DELETE", "/v0/routines/:"],
+  ["POST", "/v0/routines/:/run"],
+  ["GET", "/v0/tenants/:/actors"],
+  ["GET", "/v0/tenants/:/skill-manifests"],
+  ["GET", "/v0/tenants/:/me/pocket-notes"],
+  ["PUT", "/v0/tenants/:/me/pocket-notes/today"],
+  ["DELETE", "/v0/tenants/:/me/pocket-notes/:"],
+  ["GET", "/v0/tenants/:/me/proactive-rules"],
+  ["PATCH", "/v0/tenants/:/me/proactive-rules/:"],
+  ["DELETE", "/v0/tenants/:/me/proactive-rules/:"],
+  ["PUT", "/v0/tenants/:/me/proactive-rules/:/pin"],
+  ["PUT", "/v0/tenants/:/me/proactive-rules/:/mandate"],
+  ["POST", "/v0/tenants/:/me/proactive-rules/:/promotion"],
+  ["GET", "/v0/tenants/:/account-profile"],
+  ["PATCH", "/v0/tenants/:/account-profile"],
+  ["GET", "/v0/tenants/:/personal-profile"],
+  ["POST", "/v0/tenants/:/personal-profile/revisions"],
+  ["GET", "/v0/tenants/:/personal-insights"],
+  ["DELETE", "/v0/tenants/:/personal-insights/:"],
+  ["GET", "/v0/tenants/:/personal-wiki"],
+  ["GET", "/v0/tenants/:/messages/search"],
+  ["GET", "/v0/library/documents/search"],
+  ["GET", "/v0/documents/:/mail"],
+  ["POST", "/v0/documents/:/mail"],
+  ["POST", "/v0/documents/:/mail/decline"],
+  ["GET", "/v0/tenants/:/local-computers/:/local-models"],
+  ["POST", "/v0/tenants/:/local-computers/:/local-models"],
+  ["POST", "/v0/tenants/:/local-computers/:/local-models/:/actions"],
+  ["GET", "/v0/tenants/:/local-computers/:/local-speech"],
+  ["POST", "/v0/tenants/:/local-computers/:/local-speech"],
+  ["POST", "/v0/tenants/:/local-computers/:/local-speech/actions"],
+  ["GET", "/v0/tenants/:/local-computers/:/model-source"],
+  ["POST", "/v0/tenants/:/local-computers/:/model-source"],
+  ["POST", "/v0/tenants/:/local-computers/:/model-source/test"],
+  ["POST", "/v0/tenants/:/local-computers/:/model-source/models"],
+  ["GET", "/v0/tenants/:/local-computers/:/permissions"],
+  ["POST", "/v0/tenants/:/local-computers/:/permissions"],
+  ["GET", "/v0/tenants/:/local-computers/:/app-grants"],
+  ["DELETE", "/v0/tenants/:/local-computers/:/app-grants/:"],
+  ["GET", "/v0/tenants/:/local-computers/:/browser-connection"],
+  ["PUT", "/v0/tenants/:/local-computers/:/browser-connection"],
+  ["DELETE", "/v0/tenants/:/local-computers/:/browser-connection"],
+  ["POST", "/v0/tenants/:/local-computers/:/browser-connection/pairing"],
+  ["DELETE", "/v0/tenants/:/local-computers/:/browser-connection/pairing"],
+  ["POST", "/v0/tenants/:/local-computers/:/skill-scans"],
+  ["GET", "/v0/tenants/:/local-computers/:/system-telemetry"],
+  ["GET", "/v0/tenants/:/local-computers/:/system-telemetry/stream"],
+  // Top 3 experiences: Pocket Handoff, Bot FM commute briefings, and Live Studio snapshot.
+  ["GET", "/v1/voice-companion/briefings/latest"],
+  ["POST", "/v1/voice-companion/briefings/generate"],
+  ["POST", "/v1/voice-companion/briefings/:/playback"],
+  ["GET", "/v1/voice-companion/briefings/:/chapters/:/audio"],
+  ["POST", "/v1/voice-companion/audio/transcribe"],
+  ["GET", "/v0/tenants/:/voice-companion/briefing-context"],
+  ["POST", "/v0/tenants/:/voice-companion/barge-in"],
+  ["GET", "/v0/tenants/:/studio/snapshot"],
+  ["PUT", "/v0/me/phone/live-activity-grant"],
+  ["DELETE", "/v0/me/phone/live-activity-grant"],
+  ["POST", "/v0/tenants/:/quick-ask"],
 ];
 
-const TENANT_ENROLLMENTS_PATTERN =
-  /^\/v0\/tenants\/[^/]+\/local-computer-enrollments(?:\/|$)/u;
+const ALLOWED_V0_ROUTES: readonly AllowedV0Route[] = ALLOWED_V0_ROUTE_SPECS.map(
+  ([method, pattern]) => ({
+    method,
+    segments: pattern.replace(/^\/+|\/+$/gu, "").split("/"),
+  }),
+);
 
 function writeJson(
   res: ServerResponse,
@@ -218,14 +461,62 @@ export function normalizeRequestPath(
   return { ok: true, pathname: collapsed, encodedPath, search };
 }
 
-export function isForbiddenV0Path(pathname: string): boolean {
-  const lower = pathname.split(/[?#]/u, 1)[0]!.toLowerCase();
-  for (const blocked of FORBIDDEN_V0_EXACT_OR_PREFIX) {
-    if (lower === blocked || lower.startsWith(`${blocked}/`)) {
-      return true;
+export function isAllowedV0Route(method: string, pathname: string): boolean {
+  if (
+    (!pathname.startsWith("/v0/") &&
+      !pathname.startsWith("/v1/voice-companion/")) ||
+    FORBIDDEN_RAW_PATH_ENCODINGS.test(pathname) ||
+    FORBIDDEN_DECODED_PATH_CHARS.test(pathname)
+  ) {
+    return false;
+  }
+  const normalizedMethod = method.trim().toUpperCase();
+  const trimmed = pathname.replace(/^\/+|\/+$/gu, "");
+  if (!trimmed) return false;
+  const segments = trimmed.split("/");
+  for (const segment of segments) {
+    if (
+      !segment ||
+      segment === "." ||
+      segment === ".." ||
+      segment.includes("..")
+    ) {
+      return false;
     }
   }
-  return TENANT_ENROLLMENTS_PATTERN.test(lower);
+  for (const route of ALLOWED_V0_ROUTES) {
+    if (route.method !== normalizedMethod) continue;
+    if (route.segments.length !== segments.length) continue;
+    let matched = true;
+    for (let i = 0; i < route.segments.length; i += 1) {
+      const part = route.segments[i]!;
+      if (part === ":") {
+        if (!segments[i]) {
+          matched = false;
+          break;
+        }
+        continue;
+      }
+      if (part !== segments[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+export function isForbiddenV0Path(pathname: string, method?: string): boolean {
+  if (method !== undefined) {
+    return !isAllowedV0Route(method, pathname);
+  }
+  for (const candidateMethod of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+    if (isAllowedV0Route(candidateMethod, pathname)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseBearerToken(req: IncomingMessage): string | undefined {
@@ -235,54 +526,92 @@ function parseBearerToken(req: IncomingMessage): string | undefined {
   return match?.[1];
 }
 
-function readJsonBody(
-  req: IncomingMessage,
-  maxBytes: number,
-): Promise<
+export type ReadJsonBodyResult =
   | { readonly ok: true; readonly data: unknown }
   | {
       readonly ok: false;
       readonly status: number;
       readonly code: string;
       readonly message: string;
+      readonly closeConnection?: boolean;
+    };
+
+export function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs = DEFAULT_BODY_READ_TIMEOUT_MS,
+): Promise<ReadJsonBodyResult> {
+  const rawContentLength = req.headers["content-length"];
+  const lengthHeader = Array.isArray(rawContentLength)
+    ? rawContentLength[0]
+    : rawContentLength;
+  if (lengthHeader !== undefined) {
+    const trimmedLen = lengthHeader.trim();
+    if (/^\d+$/u.test(trimmedLen)) {
+      const declared = Number(trimmedLen);
+      if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+        req.pause();
+        return Promise.resolve({
+          ok: false,
+          status: 413,
+          code: "INVALID_REQUEST",
+          message: "Request body is too large.",
+          closeConnection: true,
+        });
+      }
     }
-> {
+  }
+
+  if (req.aborted || req.destroyed) {
+    return Promise.resolve({
+      ok: false,
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "Request body stream aborted.",
+      closeConnection: true,
+    });
+  }
+
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+    let timer: NodeJS.Timeout | undefined;
 
-    const finish = (
-      result:
-        | { readonly ok: true; readonly data: unknown }
-        | {
-            readonly ok: false;
-            readonly status: number;
-            readonly code: string;
-            readonly message: string;
-          },
-    ): void => {
+    const finish = (result: ReadJsonBodyResult): void => {
       if (settled) return;
       settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      chunks.length = 0;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
       resolve(result);
     };
 
-    req.on("data", (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        req.resume();
+        req.pause();
         finish({
           ok: false,
           status: 413,
           code: "INVALID_REQUEST",
           message: "Request body is too large.",
+          closeConnection: true,
         });
         return;
       }
       chunks.push(chunk);
-    });
+    };
 
-    req.on("end", () => {
+    const onEnd = (): void => {
       const text = Buffer.concat(chunks).toString("utf8").trim();
       if (!text) {
         finish({
@@ -303,28 +632,108 @@ function readJsonBody(
           message: "Request body must be valid JSON.",
         });
       }
-    });
+    };
 
-    req.on("error", () => {
+    const onError = (): void => {
       finish({
         ok: false,
         status: 400,
         code: "INVALID_REQUEST",
         message: "Failed to read request body.",
+        closeConnection: true,
       });
-    });
+    };
+
+    const onAborted = (): void => {
+      finish({
+        ok: false,
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "Request body stream aborted.",
+        closeConnection: true,
+      });
+    };
+
+    const onClose = (): void => {
+      if (!settled) {
+        finish({
+          ok: false,
+          status: 400,
+          code: "INVALID_REQUEST",
+          message: "Request connection closed before body completed.",
+          closeConnection: true,
+        });
+      }
+    };
+
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        req.pause();
+        finish({
+          ok: false,
+          status: 408,
+          code: "REQUEST_TIMEOUT",
+          message: "Timed out reading request body.",
+          closeConnection: true,
+        });
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 }
 
-function buildUpstreamHeaders(
+function parseConnectionHeaderTokens(
+  header: string | string[] | undefined,
+): ReadonlySet<string> {
+  const tokens = new Set<string>();
+  if (header === undefined) return tokens;
+  const rawList = Array.isArray(header) ? header : [header];
+  for (const entry of rawList) {
+    for (const part of entry.split(",")) {
+      const token = part.trim().toLowerCase();
+      if (token) tokens.add(token);
+    }
+  }
+  return tokens;
+}
+
+function isStrippedUpstreamHeader(
+  lowerName: string,
+  connectionTokens: ReadonlySet<string>,
+): boolean {
+  if (
+    STRIPPED_UPSTREAM_HEADERS.has(lowerName) ||
+    connectionTokens.has(lowerName)
+  ) {
+    return true;
+  }
+  for (const prefix of STRIPPED_UPSTREAM_HEADER_PREFIXES) {
+    if (lowerName.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+export function buildUpstreamHeaders(
   req: IncomingMessage,
   targetHost: string,
   extra: Record<string, string | undefined>,
 ): OutgoingHttpHeaders {
+  const connectionTokens = parseConnectionHeaderTokens(req.headers.connection);
   const headers: OutgoingHttpHeaders = {};
   for (const [key, value] of Object.entries(req.headers)) {
     const lower = key.toLowerCase();
-    if (STRIPPED_UPSTREAM_HEADERS.has(lower) || value === undefined) continue;
+    if (
+      value === undefined ||
+      isStrippedUpstreamHeader(lower, connectionTokens)
+    ) {
+      continue;
+    }
     headers[lower] = value;
   }
   headers.host = targetHost;
@@ -390,6 +799,10 @@ export class CompanionGateway {
     return this.#options.tlsMaterial?.fingerprint ?? "";
   }
 
+  activeConnectionsCount(): number {
+    return this.#connections.size;
+  }
+
   activeConnectionsForDevice(deviceId: string): {
     readonly total: number;
     readonly sse: number;
@@ -449,6 +862,16 @@ export class CompanionGateway {
           onRequest,
         )
       : http.createServer(onRequest);
+
+    server.headersTimeout =
+      this.#options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS;
+    server.requestTimeout =
+      this.#options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    server.keepAliveTimeout =
+      this.#options.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+    server.maxHeadersCount = 100;
+    server.maxConnections =
+      this.#options.maxConnections ?? DEFAULT_MAX_HTTP_CONNECTIONS;
 
     server.on("connection", (socket) => {
       this.#sockets.add(socket);
@@ -623,7 +1046,7 @@ export class CompanionGateway {
 
     const query = new URLSearchParams(search);
     if (subAction === "tree") {
-      const result = listWorkspaceTree(
+      const result = await listWorkspaceTree(
         target,
         query.get("path"),
         query.get("q"),
@@ -642,7 +1065,11 @@ export class CompanionGateway {
         rawMax !== null && rawMax !== ""
           ? Number.parseInt(rawMax, 10)
           : undefined;
-      const result = readWorkspaceFile(target, query.get("path"), maxBytes);
+      const result = await readWorkspaceFile(
+        target,
+        query.get("path"),
+        maxBytes,
+      );
       if (!result.ok) {
         writeError(res, result.status, result.code, result.message);
         return;
@@ -834,9 +1261,36 @@ export class CompanionGateway {
         );
         return;
       }
-      const bodyResult = await readJsonBody(req, MAX_JSON_BODY_BYTES);
+      const bodyResult = await readJsonBody(
+        req,
+        MAX_JSON_BODY_BYTES,
+        this.#options.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS,
+      );
       if (!bodyResult.ok) {
-        writeError(res, bodyResult.status, bodyResult.code, bodyResult.message);
+        if (bodyResult.closeConnection) {
+          const socket = req.socket;
+          if (!res.destroyed && !res.writableEnded) {
+            res.once("finish", () => {
+              if (socket && !socket.destroyed) socket.destroy();
+            });
+            writeError(
+              res,
+              bodyResult.status,
+              bodyResult.code,
+              bodyResult.message,
+              { connection: "close" },
+            );
+          } else if (socket && !socket.destroyed) {
+            socket.destroy();
+          }
+        } else {
+          writeError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.message,
+          );
+        }
         return;
       }
       const outcome = await this.#options.pairing.pair(bodyResult.data);
@@ -1073,9 +1527,13 @@ export class CompanionGateway {
       return;
     }
 
-    // TeamHub reverse proxy: only /v0/* paths are exposed.
-    if (pathname === "/v0" || pathname.startsWith("/v0/")) {
-      if (isForbiddenV0Path(pathname)) {
+    // TeamHub reverse proxy: only strictly allowlisted /v0/* and /v1/voice-companion/* mobile routes are exposed.
+    const isV0Path = pathname === "/v0" || pathname.startsWith("/v0/");
+    const isAllowedVoiceCompanionV1Path =
+      pathname.startsWith("/v1/voice-companion/") &&
+      isAllowedV0Route(method, pathname);
+    if (isV0Path || isAllowedVoiceCompanionV1Path) {
+      if (isV0Path && !isAllowedV0Route(method, pathname)) {
         writeError(
           res,
           403,
@@ -1184,7 +1642,6 @@ export class CompanionGateway {
 
     const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
       cookie: `teamhub_session=${sessionCookie}`,
-      "x-forwarded-for": req.socket.remoteAddress ?? "",
     });
 
     let upstreamRes: IncomingMessage | undefined;
@@ -1399,6 +1856,9 @@ export class CompanionGateway {
         rejectUpgrade(socket, 503, "Service Unavailable");
         return;
       }
+      if (socket.destroyed) {
+        return;
+      }
       const connId = this.#trackConnection({
         deviceId: device.device_id,
         kind: "ws",
@@ -1442,8 +1902,13 @@ export class CompanionGateway {
     const requester = isHttps ? https.request : http.request;
 
     const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
-      "x-forwarded-for": req.socket.remoteAddress ?? "",
+      connection: "Upgrade",
+      upgrade: "websocket",
     });
+
+    if (socket.destroyed) {
+      return;
+    }
 
     const upstreamReq = requester({
       protocol: isHttps ? "https:" : "http:",
@@ -1456,27 +1921,77 @@ export class CompanionGateway {
     });
 
     let upstreamSocketRef: Duplex | undefined;
+    let handshakeTimer: NodeJS.Timeout | undefined;
+    let upgraded = false;
     let cleanedUp = false;
 
-    const connId = this.#trackConnection({
-      deviceId: device.device_id,
-      kind: "ws",
-      destroy: () => {
-        upstreamReq.destroy();
-        if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
-          upstreamSocketRef.destroy();
-        }
-        if (!socket.destroyed) socket.destroy();
-      },
-    });
+    const clearHandshakeTimer = (): void => {
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = undefined;
+      }
+    };
 
     const cleanup = (): void => {
       if (cleanedUp) return;
       cleanedUp = true;
+      clearHandshakeTimer();
+      socket.off("end", onPreUpgradeEnd);
       this.#untrackConnection(connId);
     };
 
+    const teardown = (): void => {
+      cleanup();
+      if (!upstreamReq.destroyed) upstreamReq.destroy();
+      if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
+        upstreamSocketRef.destroy();
+      }
+      if (!socket.destroyed) socket.destroy();
+    };
+
+    const onPreUpgradeEnd = (): void => teardown();
+
+    const connId = this.#trackConnection({
+      deviceId: device.device_id,
+      kind: "ws",
+      destroy: teardown,
+    });
+
+    // Attach client disconnect cleanup immediately after creating upstreamReq
+    // so disconnecting (FIN or RST) before the upstream 101 response tears down
+    // upstreamReq and removes connId from #connections without leaking.
+    // HTTP server sockets use allowHalfOpen=true, so a clean client FIN emits
+    // "end" before "close" until the server half is destroyed.
+    socket.once("close", teardown);
+    socket.once("end", onPreUpgradeEnd);
+    socket.once("error", teardown);
+
+    const handshakeTimeoutMs =
+      this.#options.wsHandshakeTimeoutMs ??
+      this.#options.upstreamHeaderTimeoutMs ??
+      DEFAULT_WS_HANDSHAKE_TIMEOUT_MS;
+    if (handshakeTimeoutMs > 0 && Number.isFinite(handshakeTimeoutMs)) {
+      handshakeTimer = setTimeout(() => {
+        if (cleanedUp || upgraded) return;
+        cleanup();
+        if (!upstreamReq.destroyed) upstreamReq.destroy();
+        if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
+          upstreamSocketRef.destroy();
+        }
+        rejectUpgrade(socket, 504, "Gateway Timeout");
+      }, handshakeTimeoutMs);
+      handshakeTimer.unref?.();
+    }
+
     upstreamReq.on("upgrade", (reply, upstreamSocket, upstreamHead) => {
+      clearHandshakeTimer();
+      socket.off("end", onPreUpgradeEnd);
+      if (cleanedUp || socket.destroyed) {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        teardown();
+        return;
+      }
+      upgraded = true;
       upstreamSocketRef = upstreamSocket;
       const lines = [
         `HTTP/1.1 101 ${reply.statusMessage || "Switching Protocols"}`,
@@ -1494,19 +2009,14 @@ export class CompanionGateway {
       upstreamSocket.pipe(socket);
       socket.pipe(upstreamSocket);
 
-      const teardown = (): void => {
-        cleanup();
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-        if (!socket.destroyed) socket.destroy();
-      };
-      upstreamSocket.on("close", teardown);
-      upstreamSocket.on("error", teardown);
-      socket.on("close", teardown);
-      socket.on("error", teardown);
+      upstreamSocket.once("close", teardown);
+      upstreamSocket.once("error", teardown);
     });
 
     upstreamReq.on("response", (reply) => {
+      clearHandshakeTimer();
       reply.resume();
+      if (cleanedUp) return;
       cleanup();
       rejectUpgrade(
         socket,
@@ -1516,6 +2026,8 @@ export class CompanionGateway {
     });
 
     upstreamReq.on("error", (error) => {
+      clearHandshakeTimer();
+      if (cleanedUp) return;
       cleanup();
       rejectUpgrade(socket, 502, "Bad Gateway");
       this.#options.log?.warn("companion.ws_proxy_error", {
@@ -1524,11 +2036,9 @@ export class CompanionGateway {
       });
     });
 
-    socket.on("error", () => {
-      cleanup();
-      upstreamReq.destroy();
-      if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
-        upstreamSocketRef.destroy();
+    upstreamReq.once("close", () => {
+      if (!upgraded && !cleanedUp) {
+        teardown();
       }
     });
 

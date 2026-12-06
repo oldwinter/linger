@@ -34,7 +34,11 @@ const (
 	// maxRereadInterval bounds the backoff of status reads after failures.
 	maxRereadInterval = time.Minute
 	tailPollInterval  = 100 * time.Millisecond
-	maxEventLine      = 1 << 20
+	// maxEventLine bounds one streamed JSONL event line from a running job.
+	maxEventLine = 1 << 20
+	// maxStatusOutputBytes bounds a single buffered library status document
+	// (aligned with the 4 MiB Runner Gateway frame limit for up to 1024 models).
+	maxStatusOutputBytes = 4 << 20
 	// defaultEnsureLoadTimeout bounds how long a Run waits for its model to
 	// load before it starts.
 	defaultEnsureLoadTimeout = 10 * time.Minute
@@ -54,6 +58,10 @@ const (
 type Options struct {
 	// Tool is nil on a Computer the installer gave no localmodels tool.
 	Tool *Tool
+	// ToolHandle provides an atomic swappable tool handle shared across
+	// Library, ModelSource, SpeechLibrary, and TtsLibrary. When nil, New wraps
+	// Tool in a fresh ToolHandle.
+	ToolHandle *ToolHandle
 	// StateDirectory holds managed Pi profiles when operating with pluggable
 	// backends and without a legacy localmodels Tool. When empty, Tool.StateDirectory
 	// is used.
@@ -128,7 +136,7 @@ type Options struct {
 // reads the job records localmodels keeps on disk, and polls it while a job
 // it did not start is running.
 type Library struct {
-	tool                     *Tool
+	toolHandle               *ToolHandle
 	stateDir                 string
 	backends                 []LocalModelBackend
 	environment              map[string]string
@@ -214,6 +222,10 @@ type Library struct {
 	// runtime-index.json keyed by model ID so warm-cache health probes honor
 	// custom health paths without extra disk I/O.
 	healthURLs map[string]cachedHealthEndpoint
+	// diskEngines caches normalized serving engine names keyed by canonical
+	// local Pi model selector for disk-synced models before a Python status
+	// snapshot populates current.
+	diskEngines map[string]string
 	// settleOnce starts the one installer lock probe; settledCh closes when
 	// it ends.
 	settleOnce sync.Once
@@ -295,8 +307,13 @@ func New(options Options) *Library {
 			backends = append(backends, backend)
 		}
 	}
+	handle := options.ToolHandle
+	if handle == nil {
+		handle = NewToolHandle(options.Tool)
+	}
+	initialTool := handle.Current()
 	library := &Library{
-		tool: options.Tool, stateDir: strings.TrimSpace(options.StateDirectory), backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
+		toolHandle: handle, stateDir: strings.TrimSpace(options.StateDirectory), backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
 		ensureLoadTimeout:        options.EnsureLoadTimeout,
@@ -315,6 +332,7 @@ func New(options Options) *Library {
 		changed: make(chan struct{}), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
 		activity: make(map[string]*modelActivity), unloading: make(map[string]struct{}),
 		healthURLs:     make(map[string]cachedHealthEndpoint),
+		diskEngines:    make(map[string]string),
 		bgRefreshDelay: 250 * time.Millisecond,
 		launchCtx:      launchCtx,
 		launchCancel:   launchCancel,
@@ -323,10 +341,7 @@ func New(options Options) *Library {
 	if probeCacheDir == "" && options.JobDirectory != "" {
 		probeCacheDir = filepath.Dir(options.JobDirectory)
 	}
-	toolStateDir := ""
-	if options.Tool != nil {
-		toolStateDir = options.Tool.StateDirectory
-	}
+	toolStateDir := library.effectiveStateDir()
 	if probeCacheDir == "" {
 		probeCacheDir = toolStateDir
 	}
@@ -357,13 +372,68 @@ func New(options Options) *Library {
 		// Output files of jobs a previous Daemon started are no longer read.
 		_ = os.RemoveAll(library.jobDirectory)
 	}
-	if (library.tool != nil || len(library.backends) > 0) && library.idleUnloadTTL > 0 && library.track(1) {
+	if (initialTool != nil || len(library.backends) > 0) && library.idleUnloadTTL > 0 && library.track(1) {
 		go func() {
 			defer library.wg.Done()
 			library.runIdleSweeper()
 		}()
 	}
 	return library
+}
+
+// ToolHandle returns the atomic ToolHandle backing this Library.
+func (l *Library) ToolHandle() *ToolHandle {
+	if l == nil {
+		return nil
+	}
+	return l.toolHandle
+}
+
+// ActiveJobCount reports the number of active localmodels CLI download, load,
+// unload, pre-launch, or adopted jobs. Active LLM inference leases are
+// intentionally excluded so kit hot-swaps never wait on or interrupt chat turns.
+func (l *Library) ActiveJobCount() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	count := len(l.jobs) + l.activePreLaunch + len(l.unloading)
+	if l.current != nil {
+		for _, model := range l.current.Models {
+			if model.State != "downloading" && model.State != "loading" {
+				continue
+			}
+			if _, probing := l.probes[model.ID]; probing {
+				continue
+			}
+			if _, supervised := l.jobs[model.ID]; !supervised {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func (l *Library) isStoppingOrClosed() bool {
+	stopping, _ := l.stopState()
+	return stopping
+}
+
+func (l *Library) stopState() (stopping bool, stopGen uint64) {
+	if l == nil {
+		return false, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed || l.stoppingCount > 0, l.stopGen
+}
+
+func (l *Library) currentTool() *Tool {
+	if l == nil {
+		return nil
+	}
+	return l.toolHandle.Current()
 }
 
 // Close stops supervision and polling, and returns only after the Library's
@@ -376,6 +446,7 @@ func (l *Library) Close() {
 	l.closed = true
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
+		l.progressTimer = nil
 	}
 	l.cancelAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
@@ -400,8 +471,8 @@ func (l *Library) effectiveStateDir() string {
 	if l == nil {
 		return ""
 	}
-	if l.tool != nil && strings.TrimSpace(l.tool.StateDirectory) != "" {
-		return l.tool.StateDirectory
+	if tool := l.currentTool(); tool != nil && strings.TrimSpace(tool.StateDirectory) != "" {
+		return tool.StateDirectory
 	}
 	return l.stateDir
 }
@@ -410,7 +481,8 @@ func (l *Library) hasAnySource() bool {
 	if l == nil {
 		return false
 	}
-	return (l.tool != nil && l.tool.installed()) || len(l.backends) > 0
+	tool := l.currentTool()
+	return (tool != nil && tool.installed()) || len(l.backends) > 0
 }
 
 // track reserves n goroutines for Close to wait for, or reports false once
@@ -705,7 +777,8 @@ func (l *Library) tryDiskLoadedFastPath(
 // HEALTH_CHECK_FAILED records fall through to Refresh so library status (2s
 // probe) and needsUnloadBeforeLoad handle recovery authoritatively.
 func (l *Library) directLoadStateFromDisk(ctx context.Context, rec diskModelRecord) (string, bool) {
-	if ctx.Err() != nil || l.tool == nil {
+	tool := l.currentTool()
+	if ctx.Err() != nil || tool == nil {
 		return "", false
 	}
 	l.mu.Lock()
@@ -713,7 +786,7 @@ func (l *Library) directLoadStateFromDisk(ctx context.Context, rec diskModelReco
 	_, jobRunning := l.jobs[rec.ID]
 	_, probing := l.probes[rec.ID]
 	l.mu.Unlock()
-	if unloading || jobRunning || probing || hasDiskJobFile(l.tool.StateDirectory, rec.ID) {
+	if unloading || jobRunning || probing || hasDiskJobFile(tool.StateDirectory, rec.ID) {
 		return "", false
 	}
 	switch rec.State {
@@ -739,10 +812,11 @@ func (l *Library) directLoadStateFromDisk(ctx context.Context, rec diskModelReco
 // loaded, healthy local model is materialized in pi-home/.pi/agent/models.json
 // without spawning Python.
 func (l *Library) BootstrapDiskFastPath(ctx context.Context) {
-	if l == nil || l.tool == nil || !l.tool.installed() || l.tool.StateDirectory == "" {
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() || tool.StateDirectory == "" {
 		return
 	}
-	scan := readDiskModelRecords(l.tool.StateDirectory)
+	scan := readDiskModelRecords(tool.StateDirectory)
 	for _, rec := range scan.records {
 		if ctx.Err() != nil {
 			return
@@ -768,7 +842,8 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 	if l == nil {
 		return false
 	}
-	if l.tool == nil || !l.tool.installed() {
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() {
 		l.Refresh(ctx)
 		return true
 	}
@@ -790,10 +865,10 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 	cachedCommits := l.commits
 	l.mu.Unlock()
 
-	if hasAnyDiskJobFiles(l.tool.StateDirectory) {
+	if hasAnyDiskJobFiles(tool.StateDirectory) {
 		return false
 	}
-	scan := readDiskModelRecords(l.tool.StateDirectory)
+	scan := readDiskModelRecords(tool.StateDirectory)
 	if scan.hadParseErrors {
 		return false
 	}
@@ -853,12 +928,14 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 }
 
 func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpec DirectPiModelSpec) {
-	if l.tool == nil || l.tool.StateDirectory == "" {
+	tool := l.currentTool()
+	if tool == nil || tool.StateDirectory == "" {
 		return
 	}
-	stateDir := l.tool.StateDirectory
+	stateDir := tool.StateDirectory
 	loadedSpecs := collectLoadedDiskSpecs(records, targetSpec)
 	l.mu.Lock()
+	l.recordDiskEnginesLocked(records)
 	if len(l.specs) == 0 || !slices.ContainsFunc(l.specs, func(s DirectPiModelSpec) bool {
 		return sameLocalPiModel(s.PiModel, targetSpec.PiModel) && s.BaseURL == targetSpec.BaseURL
 	}) {
@@ -885,9 +962,10 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 // loopback /health, avoiding a synchronous Python `library status` fork during
 // ModelSource.Apply.
 func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID string) (specs []DirectPiModelSpec, preferredPiModel string, ok bool) {
-	if l == nil || l.tool == nil || !l.tool.installed() {
+	if l == nil || !l.hasAnySource() {
 		return nil, "", false
 	}
+	tool := l.currentTool()
 	l.mu.Lock()
 	read := l.current != nil
 	known := read && l.current.Available
@@ -903,7 +981,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		return nil, "", false
 	}
 	if known && snapshotTrusted {
-		effectiveSpecs := specsFromSnapshot(l.tool.StateDirectory, cachedSnapshot, cachedSpecs)
+		effectiveSpecs := specsFromSnapshot(l.effectiveStateDir(), cachedSnapshot, cachedSpecs)
 		if localModelID != "" {
 			index := slices.IndexFunc(cachedSnapshot.Models, func(model wire.LocalModel) bool { return model.ID == localModelID })
 			if index >= 0 {
@@ -932,8 +1010,12 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		}
 	}
 
+	if tool == nil || !tool.installed() || tool.StateDirectory == "" {
+		return nil, "", false
+	}
+
 	if localModelID != "" {
-		scan, rec, found := findDiskModelByID(l.tool.StateDirectory, localModelID)
+		scan, rec, found := findDiskModelByID(tool.StateDirectory, localModelID)
 		if !found || rec.State != "loaded" {
 			return nil, "", false
 		}
@@ -965,6 +1047,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		}
 		loadedSpecs := collectLoadedDiskSpecs(scan.records, targetSpec)
 		l.mu.Lock()
+		l.recordDiskEnginesLocked(scan.records)
 		l.specs = loadedSpecs
 		l.mu.Unlock()
 		if !read || !snapshotTrusted {
@@ -973,7 +1056,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		return loadedSpecs, targetSpec.PiModel, true
 	}
 
-	scan := readDiskModelRecords(l.tool.StateDirectory)
+	scan := readDiskModelRecords(tool.StateDirectory)
 	var loadedSpecs []DirectPiModelSpec
 	for _, rec := range scan.records {
 		if rec.State != "loaded" {
@@ -1000,6 +1083,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		return nil, "", false
 	}
 	l.mu.Lock()
+	l.recordDiskEnginesLocked(scan.records)
 	l.specs = loadedSpecs
 	l.mu.Unlock()
 	if !read || !snapshotTrusted {
@@ -1036,6 +1120,7 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		return current
 	}
 	l.mu.Unlock()
+	tool := l.currentTool()
 	var effectiveSpecs []DirectPiModelSpec
 	if snapshot.Available {
 		l.reconcileProbes(&snapshot)
@@ -1062,8 +1147,8 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		l.cancelAllPrefixWarmups()
 	}
 	var runtimeIndexHealth map[string]cachedHealthEndpoint
-	if snapshot.Available && l.tool != nil && l.tool.StateDirectory != "" {
-		if idx, ok := readRuntimeIndex(l.tool.StateDirectory); ok {
+	if snapshot.Available && tool != nil && tool.StateDirectory != "" {
+		if idx, ok := readRuntimeIndex(tool.StateDirectory); ok {
 			runtimeIndexHealth = make(map[string]cachedHealthEndpoint, len(idx.models))
 			for _, rec := range idx.models {
 				if rec.State != "loaded" || strings.TrimSpace(rec.HealthURL) == "" {
@@ -1218,7 +1303,9 @@ func (l *Library) syncPiCompactionSettings(snapshot wire.LocalModelsSnapshot) {
 // library snapshot and managed Pi profile. Used when switching to subscription
 // mode to release GPU/RAM.
 func (l *Library) UnloadAllLoaded(ctx context.Context) {
-	if l.tool == nil || !l.tool.installed() {
+	tool := l.currentTool()
+	hasLegacyTool := tool != nil && tool.installed()
+	if !hasLegacyTool && !l.hasIdleUnloadableBackend() {
 		return
 	}
 	loadedIDs, resolved := l.loadedModelIDsWithoutRefresh()
@@ -1259,12 +1346,34 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		}
 		l.cancelProbe(modelID)
 		l.mu.Lock()
+		targetRow := wire.LocalModel{ID: modelID}
+		if l.current != nil {
+			if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
+				targetRow = *row
+			}
+		}
 		l.cancelPrefixWarmupLocked(modelID)
 		l.unloading[modelID] = struct{}{}
 		l.mu.Unlock()
 
+		backend := l.idleUnloadBackendFor(targetRow)
+		if backend == nil && !hasLegacyTool {
+			l.mu.Lock()
+			delete(l.unloading, modelID)
+			l.mu.Unlock()
+			<-ensure.turn
+			continue
+		}
 		unloadCtx, cancel := context.WithTimeout(ctx, l.actionTimeout)
-		_, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: modelID})
+		var (
+			exitCode int
+			err      error
+		)
+		if backend != nil {
+			err = backend.UnloadModel(unloadCtx, modelID)
+		} else {
+			_, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
+		}
 		cancel()
 
 		l.mu.Lock()
@@ -1305,13 +1414,14 @@ func (l *Library) loadedModelIDsWithoutRefresh() ([]string, bool) {
 	}
 	l.mu.Unlock()
 
-	if l.tool == nil || l.tool.StateDirectory == "" {
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() || tool.StateDirectory == "" {
 		return ids, hasCached
 	}
-	if hasAnyDiskJobFiles(l.tool.StateDirectory) {
+	if hasAnyDiskJobFiles(tool.StateDirectory) {
 		return nil, false
 	}
-	scan := readDiskModelRecords(l.tool.StateDirectory)
+	scan := readDiskModelRecords(tool.StateDirectory)
 	if scan.hadParseErrors {
 		return nil, false
 	}
@@ -1329,11 +1439,14 @@ func (l *Library) loadedModelIDsWithoutRefresh() ([]string, bool) {
 func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	unloadedProviders := make(map[string]struct{}, len(unloadedIDs))
+	unloadedProviders := make(map[string]struct{}, len(unloadedIDs)*2)
 	unloadedPiModels := make(map[string]struct{}, len(unloadedIDs))
 	for id := range unloadedIDs {
 		if pid := localPiProviderID(id); pid != "" {
 			unloadedProviders[pid] = struct{}{}
+		}
+		if omlxPID := localPiProviderID("omlx-" + id); omlxPID != "" {
+			unloadedProviders[omlxPID] = struct{}{}
 		}
 	}
 	if l.current != nil {
@@ -1367,14 +1480,27 @@ func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 		}
 		l.specs = remaining
 	}
+	for key := range l.diskEngines {
+		if _, dropModel := unloadedPiModels[key]; dropModel {
+			delete(l.diskEngines, key)
+			continue
+		}
+		if prefix, _, ok := strings.Cut(key, "/"); ok {
+			if _, dropProvider := unloadedProviders[prefix]; dropProvider {
+				delete(l.diskEngines, key)
+			}
+		}
+	}
 }
 
 // EnsureLoadedByID loads the downloaded library model identified by modelID
 // unless it is already loaded, waiting until it finishes loading.
 func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
-	if modelID == "" || l.tool == nil || !l.tool.installed() {
+	if modelID == "" || !l.hasAnySource() {
 		return nil
 	}
+	tool := l.currentTool()
+	hasLegacyTool := tool != nil && tool.installed()
 	waitedFrom := time.Now()
 	if !l.settled() {
 		if err := l.awaitSettled(ctx); err != nil {
@@ -1404,8 +1530,8 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !unloading {
-		if scan, rec, found := findDiskModelByID(l.tool.StateDirectory, modelID); found {
+	if !unloading && hasLegacyTool && tool.StateDirectory != "" {
+		if scan, rec, found := findDiskModelByID(tool.StateDirectory, modelID); found {
 			sameDeadURL := cachedLoadedUnhealthy && failedCachedHealthURL != "" && rec.healthURL() == failedCachedHealthURL
 			needBgRefresh := !read || !snapshotTrusted || cached == nil || cached.State != "loaded" || cachedLoadedUnhealthy
 			if !sameDeadURL && l.tryDiskLoadedFastPath(ctx, scan, rec, diskLoadedFastPathOptions{
@@ -1440,6 +1566,9 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
 		return nil
 	}
+	if !hasLegacyTool {
+		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: modelID}
+	}
 	return l.ensureByID(ctx, row.ID, loadState(row), waitedFrom)
 }
 
@@ -1447,11 +1576,12 @@ func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectP
 	now := l.now()
 	var baseSnapshot wire.LocalModelsSnapshot
 	var baseSpecs []DirectPiModelSpec
-	if l.tool == nil || !l.tool.installed() {
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() {
 		baseSnapshot = unavailable(CodeToolNotInstalled, "", now)
 	} else {
 		readCtx, cancel := context.WithTimeout(ctx, l.statusTimeout)
-		stdout, exitCode, err := l.runOnce(readCtx, Action{Name: ActionRefresh})
+		stdout, exitCode, err := l.runOnceWithTool(readCtx, tool, Action{Name: ActionRefresh})
 		cancel()
 		if err != nil || exitCode != 0 {
 			slog.Warn("local_models.status_failed", "exit_code", exitCode, "error", err)
@@ -1462,11 +1592,11 @@ func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectP
 				slog.Warn("local_models.status_invalid", "error", mapErr)
 				baseSnapshot = unavailable(CodeToolFailed, "localmodels reported a library status outside its contract", now)
 			} else {
-				l.tool.CacheVersion(snapshot.ToolVersion)
+				tool.CacheVersion(snapshot.ToolVersion)
 				// Older localmodels kits omit host.models_dir; derive <base_dir>/models so
 				// Linger's double-nested weights folder is still surfaced accurately.
-				if snapshot.Host != nil && snapshot.Host.ModelsDir == "" && l.tool.BaseDirectory != "" {
-					modelsDir := clip(filepath.Join(filepath.Clean(l.tool.BaseDirectory), "models"), 4096)
+				if snapshot.Host != nil && snapshot.Host.ModelsDir == "" && tool.BaseDirectory != "" {
+					modelsDir := clip(filepath.Join(filepath.Clean(tool.BaseDirectory), "models"), 4096)
 					snapshot.Host.ModelsDir = modelsDir
 					if snapshot.Host.ModelsDirExists == nil {
 						info, statErr := os.Stat(modelsDir)
@@ -1558,6 +1688,20 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool) wir
 		if postSettle {
 			l.postSettleSnapshot = true
 		}
+		nextEngines := make(map[string]string, len(snapshot.Models))
+		for _, row := range snapshot.Models {
+			if row.State != "loaded" {
+				continue
+			}
+			if engine := l.rowEngineLocked(row); engine != "" {
+				if norm := NormalizeLocalPiModel(row.PiModel); norm != "" {
+					nextEngines[norm] = engine
+				}
+			}
+		}
+		l.diskEngines = nextEngines
+	} else {
+		l.diskEngines = make(map[string]string)
 	}
 	l.signalLocked()
 	// Progress lines edit current in place; receivers get their own copy
@@ -1575,7 +1719,13 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool) wir
 // outcome reaches the owner through the snapshots published once the tool
 // decides.
 func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (refusal *wire.LocalModelActionRefusal, answered bool) {
-	if l.tool == nil || !l.tool.installed() {
+	if action.Name == ActionUnload {
+		if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
+			return l.runBackendUnloadAction(ctx, action.Model, backend, engine, deadline)
+		}
+	}
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() {
 		if action.Name == ActionRefresh {
 			snapshot := l.Refresh(ctx)
 			if len(l.backends) > 0 {
@@ -1627,7 +1777,18 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 // start or restart a long-lived server (the local model gateway) that
 // inherits its output and process group, and that server must survive.
 func (l *Library) runOnce(ctx context.Context, action Action) ([]byte, int, error) {
-	output, stderrBytes, exitCode, err := l.tool.runBuffered(ctx, l.environment, l.jobDirectory, "job", maxEventLine, l.tool.arguments(action), nil)
+	return l.runOnceWithTool(ctx, l.currentTool(), action)
+}
+
+func (l *Library) runOnceWithTool(ctx context.Context, tool *Tool, action Action) ([]byte, int, error) {
+	if tool == nil {
+		return nil, -1, errors.New("localmodels tool is not configured")
+	}
+	limit := int64(maxEventLine)
+	if action.Name == ActionRefresh {
+		limit = maxStatusOutputBytes
+	}
+	output, stderrBytes, exitCode, err := tool.runBuffered(ctx, l.environment, l.jobDirectory, "job", limit, tool.arguments(action), nil)
 	if exitCode != 0 && len(stderrBytes) > 0 {
 		// Local diagnostics only: tool prose can name local paths.
 		slog.Debug("local_models.tool_stderr", "action", action.Name, "stderr", string(stderrBytes))
@@ -1682,6 +1843,84 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			// Nobody heard the refusal, or an active concurrency probe was
 			// cancelled before the refused call: refresh so the owner sees
 			// accurate state.
+			l.Refresh(l.ctx)
+		}
+	}()
+	return answer.await(ctx, deadline)
+}
+
+func (l *Library) backendForModelUnload(modelID string) (IdleUnloadableBackend, string) {
+	if modelID == "" || len(l.backends) == 0 {
+		return nil, ""
+	}
+	l.mu.Lock()
+	targetRow := wire.LocalModel{ID: modelID}
+	if l.current != nil {
+		if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
+			targetRow = *row
+		}
+	}
+	l.mu.Unlock()
+	backend := l.idleUnloadBackendFor(targetRow)
+	if backend == nil {
+		return nil, ""
+	}
+	engine := normalizeModelTelemetryEngine(targetRow.Engine)
+	if engine == "" {
+		if named, ok := backend.(LocalModelBackend); ok {
+			engine = normalizeModelTelemetryEngine(named.Name())
+		}
+	}
+	return backend, engine
+}
+
+func (l *Library) runBackendUnloadAction(
+	ctx context.Context,
+	modelID string,
+	backend IdleUnloadableBackend,
+	engine string,
+	deadline time.Time,
+) (*wire.LocalModelActionRefusal, bool) {
+	if !l.track(1) {
+		refusal := closedRefusal
+		return &refusal, true
+	}
+	answer := newPendingAnswer()
+	go func() {
+		defer l.wg.Done()
+		cancelledProbe := l.cancelProbe(modelID)
+		l.mu.Lock()
+		l.cancelPrefixWarmupLocked(modelID)
+		l.unloading[modelID] = struct{}{}
+		l.mu.Unlock()
+
+		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
+		err := backend.UnloadModel(runCtx, modelID)
+		cancel()
+
+		l.mu.Lock()
+		delete(l.unloading, modelID)
+		l.mu.Unlock()
+
+		var refusal *wire.LocalModelActionRefusal
+		if err != nil {
+			refusal = &wire.LocalModelActionRefusal{
+				Code:   CodeToolFailed,
+				Detail: clip(redact.Text(err.Error()), 500),
+			}
+		}
+		slog.Info("local_models.action_finished", "action", ActionUnload, "model", modelID,
+			"engine", engine, "refused", refusal != nil)
+		if refusal == nil {
+			l.markModelsUnloaded(map[string]struct{}{modelID: {}})
+			snap := l.Refresh(l.ctx)
+			l.persistStandbyResumeIfIdle(snap)
+			answer.give(nil)
+			l.runtimeChanged()
+			return
+		}
+		answer.give(refusal)
+		if answer.missed() || cancelledProbe {
 			l.Refresh(l.ctx)
 		}
 	}()
@@ -1774,8 +2013,9 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 			snapshotTrusted := !settleWaited || l.postSettleSnapshot
 			l.mu.Unlock()
 			hadBusySettle := !snapshotTrusted || (!settledBefore && settleWaited)
-			if hadBusySettle && !action.Force && len(action.UnloadFirst) == 0 && l.tool != nil {
-				if scan, rec, found := findDiskModelByID(l.tool.StateDirectory, action.Model); found {
+			tool := l.currentTool()
+			if hadBusySettle && !action.Force && len(action.UnloadFirst) == 0 && tool != nil {
+				if scan, rec, found := findDiskModelByID(tool.StateDirectory, action.Model); found {
 					if l.tryDiskLoadedFastPath(launchCtx, scan, rec, diskLoadedFastPathOptions{
 						touchActivity:   true,
 						scheduleRefresh: true,
@@ -1899,7 +2139,15 @@ func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pe
 		answer.give(fenced)
 		return
 	}
-	cmd := l.tool.command(l.environment, action)
+	tool := l.currentTool()
+	if tool == nil {
+		l.wg.Add(-2)
+		_ = output.Close()
+		_ = os.Remove(output.Name())
+		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolNotInstalled})
+		return
+	}
+	cmd := tool.command(l.environment, action)
 	cmd.Stdout, cmd.Stderr = output, output
 	// Its own process group, outside any job object: the job must outlive
 	// this Daemon.
@@ -2113,10 +2361,12 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 		}
 	}
 	l.mu.Unlock()
-	if action.Name == ActionLoad && final != nil && final.Event == "result" && l.tool != nil {
-		if models, exists := ReadResumeLocalModels(l.tool.StateDirectory); exists && len(models) == 0 {
-			if err := ClearResumeLocalModels(l.tool.StateDirectory); err != nil {
-				slog.Warn("local_models.standby_resume_clear_failed", "error", err)
+	if action.Name == ActionLoad && final != nil && final.Event == "result" {
+		if tool := l.currentTool(); tool != nil {
+			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
+				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {
+					slog.Warn("local_models.standby_resume_clear_failed", "error", err)
+				}
 			}
 		}
 	}
@@ -2152,6 +2402,12 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	l.reconcileProbes(&snapshot)
 	l.publishMu.Lock()
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		l.publishMu.Unlock()
+		l.refreshMu.Unlock()
+		return
+	}
 	key := loadedKey(snapshot)
 	changed := l.loaded != nil && *l.loaded != key
 	l.loaded = &key
@@ -2160,14 +2416,19 @@ func (l *Library) phaseStarted(event libraryEvent) {
 		l.postSettleSnapshot = true
 	}
 	l.signalLocked()
+	var toPublish *wire.LocalModelsSnapshot
 	if event.Phase == "load" {
-		l.publishProgressLocked()
+		published := l.prepareProgressPublishLocked()
+		toPublish = &published
 	} else {
-		l.publishThrottledLocked()
+		toPublish = l.prepareThrottledPublishLocked()
 	}
 	l.mu.Unlock()
-	l.publishMu.Unlock()
 	l.refreshMu.Unlock()
+	if toPublish != nil {
+		l.publish(*toPublish)
+	}
+	l.publishMu.Unlock()
 	// A model unloaded first leaves Pi's catalog.
 	if changed {
 		l.runtimeChanged()
@@ -2185,53 +2446,65 @@ func (l *Library) applyProgressEvent(event libraryEvent, immediate bool) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.current == nil || !applyProgress(l.current, event) {
+	if l.closed || l.current == nil || !applyProgress(l.current, event) {
+		l.mu.Unlock()
 		return
 	}
 	l.signalLocked()
+	var toPublish *wire.LocalModelsSnapshot
 	if immediate {
-		l.publishProgressLocked()
-		return
+		published := l.prepareProgressPublishLocked()
+		toPublish = &published
+	} else {
+		toPublish = l.prepareThrottledPublishLocked()
 	}
-	l.publishThrottledLocked()
+	l.mu.Unlock()
+	if toPublish != nil {
+		l.publish(*toPublish)
+	}
 }
 
-// publishThrottledLocked publishes current now, or when the progress
-// interval since the last publish ends. It runs with publishMu and mu held.
-func (l *Library) publishThrottledLocked() {
+// prepareThrottledPublishLocked returns a cloned snapshot to publish now if
+// the progress interval since the last publish has elapsed, or schedules a
+// flush timer and returns nil. It runs with publishMu and mu held; the caller
+// invokes l.publish outside mu.
+func (l *Library) prepareThrottledPublishLocked() *wire.LocalModelsSnapshot {
 	wait := l.progressInterval - l.now().Sub(l.lastProgress)
 	if wait <= 0 {
-		l.publishProgressLocked()
-		return
+		snapshot := l.prepareProgressPublishLocked()
+		return &snapshot
 	}
-	if l.progressTimer == nil {
+	if l.progressTimer == nil && !l.closed {
 		l.progressTimerID++
 		id := l.progressTimerID
 		l.progressTimer = time.AfterFunc(wait, func() { l.flushProgress(id) })
 	}
+	return nil
 }
 
 func (l *Library) flushProgress(id uint64) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.ctx.Err() != nil || l.current == nil || l.progressTimer == nil || l.progressTimerID != id {
+	if l.closed || l.ctx.Err() != nil || l.current == nil || l.progressTimer == nil || l.progressTimerID != id {
+		l.mu.Unlock()
 		return
 	}
-	l.publishProgressLocked()
+	published := l.prepareProgressPublishLocked()
+	l.mu.Unlock()
+	l.publish(published)
 }
 
-// publishProgressLocked runs with publishMu and mu held.
-func (l *Library) publishProgressLocked() {
+// prepareProgressPublishLocked clears the pending progress timer, updates
+// lastProgress, and clones current for publication after mu is released.
+// It runs with publishMu and mu held.
+func (l *Library) prepareProgressPublishLocked() wire.LocalModelsSnapshot {
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
 		l.progressTimer = nil
 	}
 	l.lastProgress = l.now()
-	snapshot := cloneSnapshot(*l.current)
-	l.publish(snapshot)
+	return cloneSnapshot(*l.current)
 }
 
 // applyProgress moves the progress line's model into downloading or
@@ -2319,8 +2592,8 @@ func (l *Library) pollAdopted(retryFailedRead bool) {
 			}
 		}
 		stateDir := ""
-		if l.tool != nil {
-			stateDir = l.tool.StateDirectory
+		if tool := l.currentTool(); tool != nil {
+			stateDir = tool.StateDirectory
 		}
 		l.mu.Unlock()
 
@@ -2382,8 +2655,8 @@ func (l *Library) applyDiskAdoptedJobs(jobs []diskLibraryJob) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed || l.current == nil || !l.current.Available {
+		l.mu.Unlock()
 		return
 	}
 	changed := false
@@ -2404,15 +2677,22 @@ func (l *Library) applyDiskAdoptedJobs(jobs []diskLibraryJob) {
 		}
 	}
 	if !changed {
+		l.mu.Unlock()
 		return
 	}
 	l.current.ObservedAt = l.now().UTC().Format(time.RFC3339Nano)
 	l.signalLocked()
+	var toPublish *wire.LocalModelsSnapshot
 	if immediate {
-		l.publishProgressLocked()
-		return
+		published := l.prepareProgressPublishLocked()
+		toPublish = &published
+	} else {
+		toPublish = l.prepareThrottledPublishLocked()
 	}
-	l.publishThrottledLocked()
+	l.mu.Unlock()
+	if toPublish != nil {
+		l.publish(*toPublish)
+	}
 }
 
 func applyDiskLibraryJob(snapshot *wire.LocalModelsSnapshot, job diskLibraryJob) (changed, immediate bool) {
@@ -2553,9 +2833,11 @@ type ensureLoad struct {
 // stops waiting leaves the load running, so the next Run finds the model
 // loaded; concurrent callers for one model share one load.
 func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
-	if piModel == "" || l.tool == nil || !l.tool.installed() {
+	if piModel == "" || !l.hasAnySource() {
 		return nil
 	}
+	tool := l.currentTool()
+	hasLegacyTool := tool != nil && tool.installed()
 	waitedFrom := time.Now()
 	// On the path from a person's message to the model's first token: a
 	// ready model, or one outside the library, must cost no tool call.
@@ -2618,8 +2900,8 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	// $LOCALMODELS_STATE/runtime-index.json (localmodels.runtime-index/v1)
 	// with fallback to $LOCALMODELS_STATE/library/models/*.json + direct
 	// loopback /health.
-	if !unloading {
-		if scan, rec, found := findDiskModelByPiModel(l.tool.StateDirectory, piModel); found {
+	if !unloading && hasLegacyTool && tool.StateDirectory != "" {
+		if scan, rec, found := findDiskModelByPiModel(tool.StateDirectory, piModel); found {
 			sameDeadURL := cachedLoadedUnhealthy && failedCachedHealthURL != "" && rec.healthURL() == failedCachedHealthURL
 			needBgRefresh := !read || !snapshotTrusted || cached == nil || cached.State != "loaded" || cachedLoadedUnhealthy
 			if !sameDeadURL && l.tryDiskLoadedFastPath(ctx, scan, rec, diskLoadedFastPathOptions{
@@ -2669,6 +2951,9 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	unloading = l.isUnloadingLocked(row.ID)
 	l.mu.Unlock()
 	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
+		return nil
+	}
+	if !hasLegacyTool {
 		return nil
 	}
 	return l.ensureByID(ctx, row.ID, loadState(row), waitedFrom)
@@ -2999,15 +3284,17 @@ func (l *Library) AcquireUse(piModel string) func() {
 		}
 	} else if row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) }); row != nil {
 		ids = []string{row.ID}
-	} else if l.current == nil && l.tool != nil && l.tool.StateDirectory != "" {
-		// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
-		// below.
-		stateDir := l.tool.StateDirectory
-		l.mu.Unlock()
-		if _, rec, found := findDiskModelByPiModel(stateDir, piModel); found {
-			ids = []string{rec.ID}
+	} else if l.current == nil {
+		if tool := l.currentTool(); tool != nil && tool.StateDirectory != "" {
+			// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
+			// below.
+			stateDir := tool.StateDirectory
+			l.mu.Unlock()
+			if _, rec, found := findDiskModelByPiModel(stateDir, piModel); found {
+				ids = []string{rec.ID}
+			}
+			l.mu.Lock()
 		}
-		l.mu.Lock()
 	}
 	for _, id := range ids {
 		act := l.activity[id]
@@ -3016,6 +3303,12 @@ func (l *Library) AcquireUse(piModel string) func() {
 			l.activity[id] = act
 		}
 		act.activeLeases++
+		// Preempt any in-flight oMLX background prefill so a live user Run or
+		// model_invoke never queues behind speculative warmup on a 24 GB Mac.
+		if active, ok := l.prefixWarmups[id]; ok && active.fp.WarmupMode == PrefixWarmupModeOMLXPrefill {
+			active.cancel()
+			delete(l.prefixWarmups, id)
+		}
 	}
 	l.mu.Unlock()
 	if len(ids) == 0 {
@@ -3069,7 +3362,8 @@ func (l *Library) isUnloadingLocked(id string) bool {
 // downloaded library model in idle, loading, or failed state, false when it is
 // already loaded, not downloaded, or outside the library.
 func (l *Library) WillLoad(piModel string) bool {
-	if piModel == "" || l.tool == nil || !l.tool.installed() {
+	tool := l.currentTool()
+	if piModel == "" || tool == nil || !tool.installed() {
 		return false
 	}
 	l.mu.Lock()
@@ -3097,7 +3391,8 @@ func (l *Library) WillLoad(piModel string) bool {
 // be read, true when the library model is loaded and healthy, and false when
 // the library model is unloaded or unhealthy. Never starts a load.
 func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
-	if piModel == "" || ((l.tool == nil || !l.tool.installed()) && len(l.backends) == 0) {
+	tool := l.currentTool()
+	if piModel == "" || ((tool == nil || !tool.installed()) && len(l.backends) == 0) {
 		return true
 	}
 	l.mu.Lock()
@@ -3123,8 +3418,8 @@ func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
 	// Cold cache: inspect runtime-index.json (with fallback to
 	// library/models/*.json) + loopback /health directly in Go without spawning
 	// a 5s Python status call.
-	if l.tool != nil && l.tool.StateDirectory != "" {
-		if scan, rec, found := findDiskModelByPiModel(l.tool.StateDirectory, piModel); found {
+	if tool != nil && tool.StateDirectory != "" {
+		if scan, rec, found := findDiskModelByPiModel(tool.StateDirectory, piModel); found {
 			return l.tryDiskLoadedFastPath(ctx, scan, rec, diskLoadedFastPathOptions{})
 		}
 		if len(l.backends) == 0 {
@@ -3271,6 +3566,101 @@ func (l *Library) idleUnloadBackendFor(row wire.LocalModel) IdleUnloadableBacken
 	return nil
 }
 
+func normalizeModelTelemetryEngine(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	switch normalizeEngineName(raw) {
+	case "polystrata", "strata":
+		return "polystrata"
+	case EngineOMLX:
+		return EngineOMLX
+	case EngineMLX:
+		return EngineMLX
+	case "llama.cpp":
+		return "llama.cpp"
+	default:
+		return ""
+	}
+}
+
+func (l *Library) recordDiskEnginesLocked(records []diskModelRecord) {
+	if l.diskEngines == nil {
+		l.diskEngines = make(map[string]string, len(records))
+	}
+	for _, rec := range records {
+		if rec.State != "loaded" {
+			continue
+		}
+		engine := normalizeModelTelemetryEngine(rec.Engine)
+		if engine == "" {
+			continue
+		}
+		if norm := NormalizeLocalPiModel(rec.PiModel); norm != "" {
+			l.diskEngines[norm] = engine
+		}
+		if spec, ok := rec.toDirectPiSpec(); ok {
+			if norm := NormalizeLocalPiModel(spec.PiModel); norm != "" {
+				l.diskEngines[norm] = engine
+			}
+		}
+	}
+}
+
+func (l *Library) rowEngineLocked(row wire.LocalModel) string {
+	if engine := normalizeModelTelemetryEngine(row.Engine); engine != "" {
+		return engine
+	}
+	for _, backend := range l.backends {
+		if unloadable, ok := backend.(IdleUnloadableBackend); ok && unloadable.HandlesModel(row) {
+			if engine := normalizeModelTelemetryEngine(backend.Name()); engine != "" {
+				return engine
+			}
+		}
+	}
+	if row.PiModel != "" {
+		for _, spec := range l.specs {
+			if sameLocalPiModel(spec.PiModel, row.PiModel) {
+				if engine := normalizeModelTelemetryEngine(spec.Engine); engine != "" {
+					return engine
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// EngineForModel returns the normalized serving engine ("polystrata", "omlx",
+// "mlx", or "llama.cpp") for a known local library model selector, or "" when
+// unknown. Both "polystrata" and CUDA-only "strata" rows normalize to
+// "polystrata".
+func (l *Library) EngineForModel(piModel string) string {
+	if l == nil {
+		return ""
+	}
+	norm := NormalizeLocalPiModel(piModel)
+	if norm == "" {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current != nil && l.current.Available {
+		if row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, norm) }); row != nil {
+			if engine := l.rowEngineLocked(*row); engine != "" {
+				return engine
+			}
+		}
+	}
+	for _, spec := range l.specs {
+		if sameLocalPiModel(spec.PiModel, norm) {
+			if engine := normalizeModelTelemetryEngine(spec.Engine); engine != "" {
+				return engine
+			}
+		}
+	}
+	return l.diskEngines[norm]
+}
+
 func (l *Library) touchActivity(id string) {
 	l.mu.Lock()
 	l.touchActivityLocked(id)
@@ -3335,7 +3725,8 @@ func (l *Library) runIdleSweeper() {
 }
 
 func (l *Library) sweepIdleModels() {
-	hasLegacyTool := l.tool != nil && l.tool.installed()
+	tool := l.currentTool()
+	hasLegacyTool := tool != nil && tool.installed()
 	if (!hasLegacyTool && !l.hasIdleUnloadableBackend()) || l.idleUnloadTTL <= 0 {
 		return
 	}
@@ -3439,11 +3830,12 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		slog.Info("local_models.idle_unloaded", "model", id, "engine", targetRow.Engine, "idle_seconds", int64(idleFor.Seconds()))
 		return
 	}
-	if l.tool == nil || !l.tool.installed() {
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() {
 		cancel()
 		return
 	}
-	stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: id})
+	stdout, exitCode, err := l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: id})
 	cancel()
 	if l.ctx.Err() != nil {
 		return
@@ -3466,7 +3858,8 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 }
 
 func (l *Library) persistStandbyResumeIfIdle(snapshot wire.LocalModelsSnapshot) {
-	if l == nil || l.tool == nil || strings.TrimSpace(l.tool.StateDirectory) == "" || !snapshot.Available {
+	tool := l.currentTool()
+	if tool == nil || strings.TrimSpace(tool.StateDirectory) == "" || !snapshot.Available {
 		return
 	}
 	for _, row := range snapshot.Models {
@@ -3474,7 +3867,7 @@ func (l *Library) persistStandbyResumeIfIdle(snapshot wire.LocalModelsSnapshot) 
 			return
 		}
 	}
-	if err := persistResumeModels(l.tool.StateDirectory, nil, true); err != nil {
+	if err := persistResumeModels(tool.StateDirectory, nil, true); err != nil {
 		slog.Warn("local_models.standby_resume_write_failed", "error", err)
 	}
 }

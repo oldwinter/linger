@@ -10,6 +10,8 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -106,7 +108,10 @@ function sampleAccount(
   };
 }
 
-function renderPanel(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
+function renderPanel(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+  defaultRuntime?: SubscriptionAccount["runtime"],
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -115,6 +120,7 @@ function renderPanel(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
       <TeamHubRuntimeProvider runtime={runtime}>
         <SubscriptionAccountsPanel
           computerId={computerId}
+          defaultRuntime={defaultRuntime}
           disabled={false}
           tenantId={tenantId}
         />
@@ -124,6 +130,7 @@ function renderPanel(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
 }
 
 afterEach(() => {
+  resetLanguageForTest();
   cleanup();
 });
 
@@ -135,6 +142,27 @@ describe("formatCountdown", () => {
     expect(formatCountdown("2026-12-04T18:00:45Z", now)).toBe("45s");
     expect(formatCountdown("2026-12-04T17:59:00Z", now)).toBeNull();
     expect(formatCountdown("not-a-date", now)).toBeNull();
+  });
+
+  it("localizes cooldown units in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const now = Date.parse("2026-12-04T18:00:00Z");
+    expect(formatCountdown("2026-12-04T20:15:00Z", now)).toBe(
+      zhCN.localModels.subscriptionPoolCountdownHoursMinutes
+        .replace("{hours}", "2")
+        .replace("{minutes}", "15"),
+    );
+    expect(formatCountdown("2026-12-04T18:05:30Z", now)).toBe(
+      zhCN.localModels.subscriptionPoolCountdownMinutesSeconds
+        .replace("{minutes}", "5")
+        .replace("{seconds}", "30"),
+    );
+    expect(formatCountdown("2026-12-04T18:00:45Z", now)).toBe(
+      zhCN.localModels.subscriptionPoolCountdownSeconds.replace(
+        "{seconds}",
+        "45",
+      ),
+    );
   });
 });
 
@@ -296,13 +324,15 @@ describe("SubscriptionAccountsPanel", () => {
     });
 
     // Reset cooldown on rate-limited profile
-    fireEvent.click(screen.getByRole("button", { name: "Reset cooldown" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset cooldown for Work Max" }),
+    );
     await waitFor(() => {
       expect(resetCalls).toEqual(["subacct_1"]);
     });
     await waitFor(() => {
       expect(
-        screen.queryByRole("button", { name: "Reset cooldown" }),
+        screen.queryByRole("button", { name: "Reset cooldown for Work Max" }),
       ).not.toBeInTheDocument();
     });
 
@@ -387,8 +417,93 @@ describe("SubscriptionAccountsPanel", () => {
     const addBtn = screen.getByRole("button", { name: "Add account" });
     expect(addBtn).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(addBtn);
+    const cancelButtons = screen.getAllByRole("button", { name: "Cancel" });
+    expect(cancelButtons).toHaveLength(1);
+    expect(cancelButtons[0]).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("defaults the add-account runtime selector to the ready host runtime without duplicate Cancel controls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", collectionPath, () => buildPoolView([], true));
+
+    renderPanel(runtime, "codex");
+
     expect(
-      screen.getAllByRole("button", { name: "Cancel" })[0],
-    ).toHaveAttribute("aria-expanded", "true");
+      await screen.findByText(/No extra subscription profiles yet/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+    expect(screen.getByLabelText("Runtime")).toHaveValue("codex");
+  });
+
+  it("disambiguates Reset cooldown and Disable/Enable buttons per account in English and zh-CN", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const futureReset = new Date(Date.now() + 30 * 60 * 1_000).toISOString();
+    const accounts: SubscriptionAccount[] = [
+      sampleAccount({
+        cooldown_until: futureReset,
+        enabled: true,
+        id: "subacct_primary",
+        label: "Codex Work Pool",
+        priority: 1,
+        runtime: "codex",
+        status: "rate_limited",
+      }),
+      sampleAccount({
+        enabled: false,
+        id: "subacct_backup",
+        label: "Codex Backup Pool",
+        priority: 2,
+        runtime: "codex",
+        status: "disabled",
+      }),
+    ];
+    runtime.server.on("GET", collectionPath, () =>
+      buildPoolView(accounts, true),
+    );
+
+    renderPanel(runtime, "codex");
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Reset cooldown for Codex Work Pool",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Disable Codex Work Pool" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Enable Codex Backup Pool" }),
+    ).toBeInTheDocument();
+
+    cleanup();
+    await setLanguage("zh-CN");
+    renderPanel(runtime, "codex");
+
+    expect(
+      await screen.findByRole("button", {
+        name: zhCN.localModels.subscriptionPoolResetCooldownAria.replace(
+          "{label}",
+          "Codex Work Pool",
+        ),
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: zhCN.localModels.subscriptionPoolDisableAria.replace(
+          "{label}",
+          "Codex Work Pool",
+        ),
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: zhCN.localModels.subscriptionPoolEnableAria.replace(
+          "{label}",
+          "Codex Backup Pool",
+        ),
+      }),
+    ).toBeInTheDocument();
   });
 });

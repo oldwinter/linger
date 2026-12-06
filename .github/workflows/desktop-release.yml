@@ -390,3 +390,31 @@ jobs:
         run: >-
           scripts/ci/desktop-release.sh github-release release
           "${{ needs.prepare.outputs.tag }}" "${{ needs.prepare.outputs.version }}"
+
+  prune-caches:
+    needs: [build, build-win32]
+    if: ${{ always() && !cancelled() && (needs.build.result != 'skipped' || needs.build-win32.result != 'skipped') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prune superseded Desktop release Actions caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          node scripts/ci/prune-actions-caches.mjs \
+            --ref refs/heads/main \
+            --keep 1 \
+            --keep-latest desktop-gobuild-darwin-arm64- \
+            --keep-latest desktop-gobuild-linux-x64- \
+            --keep-latest desktop-gobuild-win32-x64- \
+            --keep-latest desktop-downloads-darwin-arm64- \
+            --keep-latest desktop-downloads-linux-x64- \
+            --keep-latest desktop-downloads-win32-x64- \
+            --drop-if-present node-cache-Linux-x64-pnpm-:node-modules-Linux-X64- \
+            --prune-tag-caches \
+            --current-ref "$CURRENT_REF"

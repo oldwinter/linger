@@ -63,6 +63,18 @@ func TestVerifySignatureSlack(t *testing.T) {
 	if err := VerifySignature(ProviderSlack, "wrong_secret_value", signSlack(secret, now.Unix(), body), body, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature for wrong secret, got %v", err)
 	}
+
+	// Duplicate signature or timestamp header rejected (header smuggling protection).
+	dupSig := signSlack(secret, now.Unix(), body)
+	dupSig.Add("X-Slack-Signature", "v0=0000000000000000000000000000000000000000000000000000000000000000")
+	if err := VerifySignature(ProviderSlack, secret, dupSig, body, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for duplicate X-Slack-Signature, got %v", err)
+	}
+	dupTS := signSlack(secret, now.Unix(), body)
+	dupTS.Add("X-Slack-Request-Timestamp", strconv.FormatInt(now.Unix(), 10))
+	if err := VerifySignature(ProviderSlack, secret, dupTS, body, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for duplicate X-Slack-Request-Timestamp, got %v", err)
+	}
 }
 
 func TestVerifySignatureGitHub(t *testing.T) {
@@ -79,6 +91,12 @@ func TestVerifySignatureGitHub(t *testing.T) {
 	if err := VerifySignature(ProviderGitHub, secret, h, body, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
 	}
+
+	dup := signGitHub(secret, body)
+	dup.Add("X-Hub-Signature-256", "sha256="+hex.EncodeToString(make([]byte, 32)))
+	if err := VerifySignature(ProviderGitHub, secret, dup, body, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for duplicate X-Hub-Signature-256, got %v", err)
+	}
 }
 
 func TestVerifySignatureLinear(t *testing.T) {
@@ -90,6 +108,16 @@ func TestVerifySignatureLinear(t *testing.T) {
 		t.Fatalf("expected valid Linear signature, got %v", err)
 	}
 
+	// Unix-seconds timestamp within window and payloads without webhookTimestamp stay accepted.
+	secBody := []byte(fmt.Sprintf(`{"type":"Comment","action":"create","webhookTimestamp":%d}`, now.Unix()))
+	if err := VerifySignature(ProviderLinear, secret, signLinear(secret, secBody), secBody, now, DefaultReplayWindow); err != nil {
+		t.Fatalf("expected valid Unix-seconds Linear timestamp, got %v", err)
+	}
+	noTSBody := []byte(`{"type":"Comment","action":"create"}`)
+	if err := VerifySignature(ProviderLinear, secret, signLinear(secret, noTSBody), noTSBody, now, DefaultReplayWindow); err != nil {
+		t.Fatalf("expected valid Linear payload without webhookTimestamp, got %v", err)
+	}
+
 	staleBody := []byte(fmt.Sprintf(`{"type":"Comment","action":"create","webhookTimestamp":%d}`, now.Add(-15*time.Minute).UnixMilli()))
 	if err := VerifySignature(ProviderLinear, secret, signLinear(secret, staleBody), staleBody, now, DefaultReplayWindow); !errors.Is(err, ErrTimestampReplay) {
 		t.Fatalf("expected ErrTimestampReplay, got %v", err)
@@ -97,6 +125,40 @@ func TestVerifySignatureLinear(t *testing.T) {
 
 	if err := VerifySignature(ProviderLinear, secret, signLinear("other_key_value", freshBody), freshBody, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
+	}
+
+	// Duplicate Linear-Signature header must be rejected.
+	dupHdr := signLinear(secret, freshBody)
+	dupHdr.Add("Linear-Signature", hex.EncodeToString(make([]byte, 32)))
+	if err := VerifySignature(ProviderLinear, secret, dupHdr, freshBody, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for duplicate Linear-Signature, got %v", err)
+	}
+
+	// Fail closed on null, string, float, boolean, duplicate, non-positive, future, or malformed JSON webhookTimestamp.
+	badLinearBodies := []struct {
+		name string
+		body string
+	}{
+		{"null", `{"type":"Comment","webhookTimestamp":null}`},
+		{"string", fmt.Sprintf(`{"type":"Comment","webhookTimestamp":"%d"}`, now.UnixMilli())},
+		{"float", fmt.Sprintf(`{"type":"Comment","webhookTimestamp":%d.5}`, now.Unix())},
+		{"boolean", `{"type":"Comment","webhookTimestamp":true}`},
+		{"object", `{"type":"Comment","webhookTimestamp":{}}`},
+		{"zero", `{"type":"Comment","webhookTimestamp":0}`},
+		{"negative", `{"type":"Comment","webhookTimestamp":-100}`},
+		{"future", fmt.Sprintf(`{"type":"Comment","webhookTimestamp":%d}`, now.Add(15*time.Minute).UnixMilli())},
+		{"duplicate stale then fresh", fmt.Sprintf(`{"webhookTimestamp":1,"webhookTimestamp":%d}`, now.UnixMilli())},
+		{"duplicate fresh then stale", fmt.Sprintf(`{"webhookTimestamp":%d,"webhookTimestamp":1}`, now.UnixMilli())},
+		{"malformed json", fmt.Sprintf(`{"webhookTimestamp":%d`, now.UnixMilli())},
+		{"non-object json", `["not","an","object"]`},
+		{"trailing concatenated json", fmt.Sprintf(`{"type":"Comment"}{"webhookTimestamp":%d}`, now.UnixMilli())},
+	}
+	for _, tc := range badLinearBodies {
+		raw := []byte(tc.body)
+		err := VerifySignature(ProviderLinear, secret, signLinear(secret, raw), raw, now, DefaultReplayWindow)
+		if !errors.Is(err, ErrTimestampReplay) {
+			t.Errorf("Linear %s: got err=%v, want ErrTimestampReplay", tc.name, err)
+		}
 	}
 }
 

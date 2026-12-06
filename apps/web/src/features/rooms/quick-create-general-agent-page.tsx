@@ -49,6 +49,7 @@ interface QuickCreateGeneralAgentProps {
   tenantId: string;
   localTarget: LocalAgentTarget;
   onCreated?: () => void;
+  embedded?: boolean;
 }
 
 interface AcceptedAgent {
@@ -63,9 +64,10 @@ export function QuickCreateGeneralAgent(props: QuickCreateGeneralAgentProps) {
     retry: false,
   });
   const keyScope = quickCreateScope(props.tenantId, props.localTarget);
+  const Container = props.embedded ? "div" : "main";
   if (identity.isError) {
     return (
-      <main className="flex flex-col items-center px-4 py-3 text-center">
+      <Container className="flex flex-col items-center px-4 py-3 text-center">
         <p className="text-sm text-app-muted" role="alert">
           {t(createAgentMessages.accountUnconfirmed)}
         </p>
@@ -77,7 +79,7 @@ export function QuickCreateGeneralAgent(props: QuickCreateGeneralAgentProps) {
         >
           {t(createAgentMessages.retry)}
         </Button>
-      </main>
+      </Container>
     );
   }
   if (!identity.data) return <AgentCreationProgress stage="preparing" />;
@@ -95,6 +97,7 @@ function QuickCreateGeneralAgentFlow({
   tenantId,
   localTarget,
   onCreated,
+  embedded = false,
   keyScope,
   accountId,
 }: QuickCreateGeneralAgentProps & { keyScope: string; accountId: string }) {
@@ -170,6 +173,7 @@ function QuickCreateGeneralAgentFlow({
       <AcceptedAgentChat
         actorId={accepted.actorId}
         accountId={accountId}
+        embedded={embedded}
         tenantId={tenantId}
         keyScope={keyScope}
         onCreated={onCreated}
@@ -177,8 +181,10 @@ function QuickCreateGeneralAgentFlow({
     );
   }
 
+  const Container = embedded ? "div" : "main";
+
   return (
-    <main className="flex h-full min-h-0 flex-1 flex-col items-center justify-center bg-app-surface px-4 py-3 text-center text-app-ink">
+    <Container className="flex h-full min-h-0 flex-1 flex-col items-center justify-center bg-app-surface px-4 py-3 text-center text-app-ink">
       {error !== null ? (
         <>
           <h1 className="text-base font-semibold">
@@ -194,19 +200,21 @@ function QuickCreateGeneralAgentFlow({
       ) : (
         <AgentCreationProgress stage="creating" />
       )}
-    </main>
+    </Container>
   );
 }
 
 function AcceptedAgentChat({
   actorId,
   accountId,
+  embedded = false,
   tenantId,
   keyScope,
   onCreated,
 }: {
   actorId: string;
   accountId: string;
+  embedded?: boolean;
   tenantId: string;
   keyScope: string;
   onCreated?: () => void;
@@ -291,8 +299,9 @@ function AcceptedAgentChat({
       : null;
   const error = registration.error ?? chat.error;
   const errorMessage = error instanceof Error ? error.message : statusError;
+  const Container = embedded ? "div" : "main";
   return (
-    <main className="flex h-full min-h-0 flex-1 flex-col items-center justify-center bg-app-surface px-4 py-3 text-center text-app-ink">
+    <Container className="flex h-full min-h-0 flex-1 flex-col items-center justify-center bg-app-surface px-4 py-3 text-center text-app-ink">
       {errorMessage ? (
         <>
           <h1 className="text-base font-semibold">
@@ -320,7 +329,7 @@ function AcceptedAgentChat({
       ) : (
         <AgentCreationProgress stage="opening" />
       )}
-    </main>
+    </Container>
   );
 }
 

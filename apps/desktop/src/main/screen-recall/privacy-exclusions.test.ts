@@ -132,4 +132,104 @@ describe("privacy-exclusions", () => {
 
     expect(evaluatePrivacyGuard(win(), activeGuard)).toEqual({ allowed: true });
   });
+
+  it("fails closed on missing metadata and blocks Unicode/zero-width/CJK/SSH/secret/banking bypasses", () => {
+    // Missing app identity fails closed instead of silently allowing capture.
+    expect(
+      evaluatePrivacyGuard(
+        win({ appName: "   ", bundleId: undefined, windowTitle: "Untitled" }),
+        activeGuard,
+      ),
+    ).toMatchObject({ allowed: false, reason: "missing_metadata" });
+
+    // Fullwidth NFKC and zero-width/bidi obfuscation cannot bypass password-manager or private blocks.
+    expect(
+      evaluatePrivacyGuard(
+        win({ appName: "１Ｐａｓｓｗｏｒｄ", windowTitle: "Vault" }),
+        activeGuard,
+      ),
+    ).toMatchObject({ allowed: false, reason: "builtin_app" });
+
+    expect(
+      evaluatePrivacyGuard(
+        win({ appName: "1\u200bPass\u202eword", windowTitle: "Vault" }),
+        activeGuard,
+      ),
+    ).toMatchObject({ allowed: false, reason: "builtin_app" });
+
+    expect(
+      evaluatePrivacyGuard(
+        win({
+          appName: "\u94a5\u5319\u4e32\u8bbf\u95ee", // zh-Hans: Keychain Access
+          windowTitle: "\u767b\u5f55", // zh-Hans: login
+        }),
+        activeGuard,
+      ),
+    ).toMatchObject({ allowed: false, reason: "builtin_app" });
+
+    expect(
+      evaluatePrivacyGuard(
+        win({ appName: "Google Chrome", windowTitle: "Tab - In\u200bcognito" }),
+        activeGuard,
+      ),
+    ).toMatchObject({ allowed: false, reason: "builtin_private_window" });
+
+    expect(
+      evaluatePrivacyGuard(
+        win({
+          appName: "Safari",
+          windowTitle: "\u65b0\u6807\u7b7e\u9875 - \u65e0\u75d5\u6d4f\u89c8", // zh-Hans: New Tab - Incognito
+        }),
+        activeGuard,
+      ),
+    ).toMatchObject({ allowed: false, reason: "builtin_private_window" });
+
+    // Terminal .env / SSH key / secret & localized banking titles are hard-blocked.
+    for (const sensitiveTitle of [
+      "vim .env.production — zsh",
+      "ssh ops@prod-bastion — cat ~/.ssh/id_ed25519",
+      "KUBECONFIG=/tmp/prod — iTerm2",
+      "\u62db\u5546\u94f6\u884c \u7f51\u4e0a\u94f6\u884c \u652f\u4ed8\u5bc6\u7801", // zh-Hans: Online banking payment password
+    ]) {
+      expect(
+        evaluatePrivacyGuard(
+          win({ appName: "Terminal", windowTitle: sensitiveTitle }),
+          activeGuard,
+        ),
+        sensitiveTitle,
+      ).toMatchObject({ allowed: false, reason: "builtin_sensitive_title" });
+    }
+  });
+
+  it("rejects catastrophic ReDoS user regex patterns cleanly without hanging", () => {
+    const evilPatterns = [
+      "/((a+))+$/",
+      "/(a|aa)+$/",
+      "/(a{1,5})+$/",
+      "/(a+)\\1+$/",
+      "/(a+)(a+)b/",
+      "/.*a.*a.*b/",
+      "/.*a.*a.*a.*a.*b/",
+      "/a{0,32}a{0,32}a{0,32}a{0,32}a{0,32}b/",
+      "/a{0,100}b/",
+      "/foo/g",
+    ];
+    const startMs = Date.now();
+    const verdict = evaluatePrivacyGuard(
+      win({
+        appName: "Notes",
+        windowTitle: `${"a".repeat(200)}!`,
+      }),
+      {
+        enabled: true,
+        paused: false,
+        exclusions: {
+          blockedApps: [],
+          blockedTitlePatterns: evilPatterns,
+        },
+      },
+    );
+    expect(verdict).toEqual({ allowed: true });
+    expect(Date.now() - startMs).toBeLessThan(200);
+  });
 });

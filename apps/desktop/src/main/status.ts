@@ -18,6 +18,7 @@ export interface StatusInput {
 export interface StatusSummary {
   readonly tone: StatusTone;
   readonly label: string;
+  readonly running: number;
 }
 
 // One line shown at the top of the tray menu.
@@ -25,24 +26,28 @@ export const summarizeStatus = (
   input: StatusInput,
   t: Translate,
 ): StatusSummary => {
-  if (!input.enrolled) return { tone: "setup", label: t(m.notConnected) };
+  const running = Number.isFinite(input.running)
+    ? Math.max(0, Math.floor(input.running))
+    : 0;
+  if (!input.enrolled)
+    return { tone: "setup", label: t(m.notConnected), running: 0 };
   switch (input.connection) {
     case "auth_failed":
-      return { tone: "error", label: t(m.signInExpired) };
+      return { tone: "error", label: t(m.signInExpired), running: 0 };
     case "identity_conflict":
-      return { tone: "error", label: t(m.identityConflict) };
+      return { tone: "error", label: t(m.identityConflict), running: 0 };
     case "upgrade_required":
-      return { tone: "error", label: t(m.updateRequired) };
+      return { tone: "error", label: t(m.updateRequired), running: 0 };
   }
   if (input.runtime === "crashed")
-    return { tone: "error", label: t(m.runtimeError) };
+    return { tone: "error", label: t(m.runtimeError), running: 0 };
   if (input.runtime !== "ready")
-    return { tone: "offline", label: t(m.starting) };
+    return { tone: "offline", label: t(m.starting), running: 0 };
   if (input.connection !== "online")
-    return { tone: "offline", label: t(m.offline) };
-  if (input.running > 0)
-    return { tone: "busy", label: t(m.running, { count: input.running }) };
-  return { tone: "online", label: t(m.idle) };
+    return { tone: "offline", label: t(m.offline), running: 0 };
+  if (running > 0)
+    return { tone: "busy", label: t(m.running, { count: running }), running };
+  return { tone: "online", label: t(m.idle), running: 0 };
 };
 
 // Recomputes the summary from module state and announces changes.
@@ -54,6 +59,7 @@ export class StatusModule implements Module {
   #current: StatusSummary = {
     tone: "offline",
     label: translator("en")(m.starting),
+    running: 0,
   };
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -90,7 +96,11 @@ export class StatusModule implements Module {
       },
       ctx.get<LanguageModule>("Language").t,
     );
-    if (next.tone === this.#current.tone && next.label === this.#current.label)
+    if (
+      next.tone === this.#current.tone &&
+      next.label === this.#current.label &&
+      next.running === this.#current.running
+    )
       return;
     this.#current = next;
     ctx.bus.emit("status.changed", next);

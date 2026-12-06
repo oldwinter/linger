@@ -21,6 +21,7 @@ import {
 } from "react-router";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 
+import { markDesktopShell } from "@/app/desktop-shell";
 import type { RoomShellOutletContext } from "@/features/search/room-search-scope";
 import { SettingsLayout } from "@/features/settings/settings-page";
 import {
@@ -427,6 +428,106 @@ describe("Room shell Account menu", () => {
           "/t/tenant-northstar/settings/account",
         ),
       );
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
+
+  it("opens Action Center over any route without changing the URL when Desktop sends window.onNavigate('/__action-center')", async () => {
+    let navListener: ((path: string) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      window: {
+        onNavigate: (cb: (path: string) => void) => {
+          navListener = cb;
+          return () => {
+            navListener = undefined;
+          };
+        },
+      },
+    };
+    try {
+      const { router } = await renderAccountShell({
+        initialEntry: "/t/tenant-northstar/settings/account",
+      });
+      await act(async () => {
+        await import("@/features/search/global-search-dialog");
+      });
+      fireEvent.keyDown(window, { key: "k", metaKey: true });
+      expect(
+        await screen.findByRole("dialog", { name: "Search" }),
+      ).toBeVisible();
+
+      act(() => navListener?.("/__action-center"));
+      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      expect(screen.queryByRole("dialog", { name: "Search" })).toBeNull();
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/settings/account",
+      );
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
+
+  it("buffers a cold-start Desktop window.onNavigate('/__action-center') event until RoomShell mounts", async () => {
+    let navListener: ((path: string) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      window: {
+        onNavigate: (cb: (path: string) => void) => {
+          navListener = cb;
+          return () => {
+            navListener = undefined;
+          };
+        },
+      },
+    };
+    const root = document.createElement("html");
+    try {
+      markDesktopShell(root);
+      expect(navListener).toBeDefined();
+      navListener?.("/__action-center");
+
+      const { router } = await renderAccountShell({
+        initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+      });
+      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
+
+  it("ignores Desktop Action Center navigation while LocalComputerGate is blocking", async () => {
+    let navListener: ((path: string) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      window: {
+        onNavigate: (cb: (path: string) => void) => {
+          navListener = cb;
+          return () => {
+            navListener = undefined;
+          };
+        },
+      },
+    };
+    try {
+      await renderAccountShell({
+        initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+        configureRuntime: (runtime) => {
+          runtime.server.on(
+            "GET",
+            "/v0/tenants/{tenantId}/another-me",
+            () => ({}),
+          );
+        },
+      });
+      await waitFor(() =>
+        expect(
+          document.querySelector(".app-shell")?.hasAttribute("inert"),
+        ).toBe(true),
+      );
+      act(() => navListener?.("/__action-center"));
+      expect(screen.queryByTestId("action-center-drawer")).toBeNull();
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }

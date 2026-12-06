@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -51,6 +52,7 @@ type Service struct {
 	pool          *pgxpool.Pool
 	box           *secretbox.Box
 	proactive     *proactive.Service
+	clockMu       sync.RWMutex
 	now           func() time.Time
 	replayWindow  time.Duration
 	rejectMu      sync.Mutex
@@ -80,7 +82,8 @@ func (s *Service) shouldRecordRejectedDelivery(hookID, status string, now time.T
 	}
 	key := hookID + "\x00" + status
 	if bucket, ok := s.rejectBuckets[key]; ok {
-		if now.Sub(bucket.windowStart) < rejectLogWindow {
+		elapsed := now.Sub(bucket.windowStart)
+		if elapsed >= 0 && elapsed < rejectLogWindow {
 			if bucket.count >= rejectLogMaxPerHookStatus {
 				return false
 			}
@@ -92,7 +95,8 @@ func (s *Service) shouldRecordRejectedDelivery(hookID, status string, now time.T
 	}
 	if len(s.rejectBuckets) >= rejectLogMaxBuckets {
 		for k, b := range s.rejectBuckets {
-			if now.Sub(b.windowStart) >= rejectLogWindow {
+			elapsed := now.Sub(b.windowStart)
+			if elapsed < 0 || elapsed >= rejectLogWindow {
 				delete(s.rejectBuckets, k)
 			}
 		}
@@ -117,10 +121,21 @@ func (s *Service) shouldRecordRejectedDelivery(hookID, status string, now time.T
 // SetClock overrides the clock used for timestamp replay and rate-limit checks.
 func (s *Service) SetClock(now func() time.Time) {
 	if now == nil {
-		s.now = time.Now
-		return
+		now = time.Now
 	}
+	s.clockMu.Lock()
 	s.now = now
+	s.clockMu.Unlock()
+}
+
+func (s *Service) clockNow() time.Time {
+	s.clockMu.RLock()
+	fn := s.now
+	s.clockMu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
 }
 
 // HumanAuthority resolves the signed-in Human's webhook management authority in
@@ -190,11 +205,16 @@ func (s *Service) Create(ctx context.Context, auth Authority, input CreateInput)
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
+	hookID := ids.New("wh")
 	plaintextSecret, err := generateWebhookSecret()
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
-	ciphertext, err := s.box.Seal([]byte(plaintextSecret))
+	aad, err := webhookSecretAAD(auth.TenantID, hookID)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ciphertext, err := s.box.SealWithAAD([]byte(plaintextSecret), aad)
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
@@ -211,7 +231,7 @@ func (s *Service) Create(ctx context.Context, auth Authority, input CreateInput)
 		return EndpointWithSecret{}, err
 	}
 	row, err := queries.CreateWebhookEndpoint(ctx, store.CreateWebhookEndpointParams{
-		ID:               ids.New("wh"),
+		ID:               hookID,
 		TenantID:         auth.TenantID,
 		OwnerActorID:     auth.OwnerActorID,
 		Name:             name,
@@ -262,7 +282,8 @@ func (s *Service) List(ctx context.Context, auth Authority, limit int) ([]Endpoi
 
 // Get fetches one webhook endpoint owned by auth.OwnerActorID in auth.TenantID.
 func (s *Service) Get(ctx context.Context, auth Authority, hookID string) (Endpoint, error) {
-	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+	hookID = strings.TrimSpace(hookID)
+	if !hookIDPattern.MatchString(hookID) {
 		return Endpoint{}, ErrNotFound
 	}
 	row, err := store.New(s.pool).GetWebhookEndpointForOwner(ctx, store.GetWebhookEndpointForOwnerParams{
@@ -281,7 +302,8 @@ func (s *Service) Get(ctx context.Context, auth Authority, hookID string) (Endpo
 
 // Update modifies mutable settings of an owner's webhook endpoint.
 func (s *Service) Update(ctx context.Context, auth Authority, hookID string, input UpdateInput) (Endpoint, error) {
-	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+	hookID = strings.TrimSpace(hookID)
+	if !hookIDPattern.MatchString(hookID) {
 		return Endpoint{}, ErrNotFound
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -362,20 +384,29 @@ func (s *Service) Update(ctx context.Context, auth Authority, hookID string, inp
 	return endpointFromStore(updated)
 }
 
+func webhookSecretAAD(tenantID, hookID string) ([]byte, error) {
+	return secretbox.BuildAAD("webhook_endpoints", tenantID, hookID, "secret")
+}
+
 // RotateSecret replaces the endpoint's signing secret, increments secret_epoch,
 // and returns the new secret once.
 func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID string) (EndpointWithSecret, error) {
 	if s.box == nil {
 		return EndpointWithSecret{}, ErrSecretStorageUnavailable
 	}
-	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+	hookID = strings.TrimSpace(hookID)
+	if !hookIDPattern.MatchString(hookID) {
 		return EndpointWithSecret{}, ErrNotFound
 	}
 	plaintextSecret, err := generateWebhookSecret()
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
-	ciphertext, err := s.box.Seal([]byte(plaintextSecret))
+	aad, err := webhookSecretAAD(auth.TenantID, hookID)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ciphertext, err := s.box.SealWithAAD([]byte(plaintextSecret), aad)
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
@@ -400,7 +431,8 @@ func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID strin
 
 // Delete removes a webhook endpoint and its delivery logs.
 func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) error {
-	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+	hookID = strings.TrimSpace(hookID)
+	if !hookIDPattern.MatchString(hookID) {
 		return ErrNotFound
 	}
 	_, err := store.New(s.pool).DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
@@ -417,7 +449,8 @@ func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) err
 // ListDeliveries returns recent delivery records (within the 7-day retention
 // window) for an owner's webhook endpoint.
 func (s *Service) ListDeliveries(ctx context.Context, auth Authority, hookID string, limit int) ([]Delivery, error) {
-	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+	hookID = strings.TrimSpace(hookID)
+	if !hookIDPattern.MatchString(hookID) {
 		return nil, ErrNotFound
 	}
 	if _, err := s.Get(ctx, auth, hookID); err != nil {
@@ -452,6 +485,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	if !hookIDPattern.MatchString(hookID) {
 		return ReceiveResult{}, ErrNotFound
 	}
+	headers := canonicalizeHeaders(input.Headers)
 	queries := store.New(s.pool)
 	row, err := queries.GetWebhookEndpointByID(ctx, hookID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -464,7 +498,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	if err != nil {
 		return ReceiveResult{}, err
 	}
-	now := s.now().UTC()
+	now := s.clockNow().UTC()
 	deliveryID := ids.New("whd")
 
 	if !ep.Enabled {
@@ -476,11 +510,16 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	if s.box == nil {
 		return ReceiveResult{}, ErrSecretStorageUnavailable
 	}
-	secretBytes, err := s.box.Open(row.SecretCiphertext)
+	aad, err := webhookSecretAAD(row.TenantID, row.ID)
 	if err != nil {
 		return ReceiveResult{}, ErrSecretStorageUnavailable
 	}
-	if sigErr := VerifySignature(ep.Adapter, string(secretBytes), input.Headers, input.RawBody, now, s.replayWindow); sigErr != nil {
+	secretBytes, _, err := s.box.OpenWithAADOrLegacy(row.SecretCiphertext, aad)
+	if err != nil {
+		return ReceiveResult{}, ErrSecretStorageUnavailable
+	}
+	defer clear(secretBytes)
+	if sigErr := VerifySignature(ep.Adapter, string(secretBytes), headers, input.RawBody, now, s.replayWindow); sigErr != nil {
 		code := "signature_invalid"
 		if errors.Is(sigErr, ErrTimestampReplay) {
 			code = "timestamp_replay"
@@ -553,8 +592,8 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		return ReceiveResult{DeliveryID: deliveryID, Status: "rate_limited"}, ErrRateLimited
 	}
 
-	var doc map[string]any
-	if err := json.Unmarshal(input.RawBody, &doc); err != nil || doc == nil {
+	doc, err := decodeWebhookObject(input.RawBody)
+	if err != nil {
 		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, map[string]any{}, "invalid_json_object", now); recErr == nil {
 			if commitErr := admitTx.Commit(ctx); commitErr == nil {
 				admitCommitted = true
@@ -577,7 +616,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 
 	summary := ApplyPick(doc, ep.Filters.Pick)
-	parsed, err := buildEvent(ep, input.Headers, input.RawBody, doc, summary, deliveryID)
+	parsed, err := buildEvent(ep, headers, input.RawBody, doc, summary, deliveryID)
 	if err != nil {
 		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, summary, "event_build_failed", now); recErr == nil {
 			if commitErr := admitTx.Commit(ctx); commitErr == nil {
@@ -880,7 +919,8 @@ func validateTargets(ctx context.Context, queries *store.Queries, auth Authority
 
 func normalizeEndpointName(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > MaxNameRunes {
+	if trimmed == "" || !utf8.ValidString(trimmed) || utf8.RuneCountInString(trimmed) > MaxNameRunes ||
+		strings.IndexFunc(trimmed, unicode.IsControl) >= 0 {
 		return "", ErrInvalid
 	}
 	return trimmed, nil

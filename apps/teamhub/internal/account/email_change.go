@@ -45,11 +45,17 @@ func ValidateLoginEmail(value string) (string, error) {
 	}
 	at := strings.IndexByte(normalized, '@')
 	domain := normalized[at+1:]
-	if !strings.Contains(domain, ".") ||
+	if len(domain) > 253 ||
+		!strings.Contains(domain, ".") ||
 		strings.HasPrefix(domain, ".") ||
 		strings.HasSuffix(domain, ".") ||
 		strings.Contains(domain, "..") {
 		return "", ErrInvalidEmail
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return "", ErrInvalidEmail
+		}
 	}
 	return normalized, nil
 }
@@ -57,6 +63,8 @@ func ValidateLoginEmail(value string) (string, error) {
 func validEmailChangePassword(input EmailChange) bool {
 	return input.AccountID != "" &&
 		input.SessionID != "" &&
+		!strings.ContainsRune(input.AccountID, '\x00') &&
+		!strings.ContainsRune(input.SessionID, '\x00') &&
 		input.CurrentPassword != "" &&
 		len(input.CurrentPassword) <= PasswordMaxBytes
 }
@@ -67,6 +75,9 @@ func validEmailChangePassword(input EmailChange) bool {
 // device remains signed in; subsequent session lookups read the updated email
 // directly from the accounts row.
 func (l *Lifecycle) ChangeEmail(ctx context.Context, input EmailChange) (string, error) {
+	if l == nil || l.pool == nil {
+		return "", errors.New("account lifecycle is not configured")
+	}
 	if !validEmailChangePassword(input) {
 		return "", ErrInvalidEmailChange
 	}
@@ -124,10 +135,14 @@ func (l *Lifecycle) ChangeEmail(ctx context.Context, input EmailChange) (string,
 	// ChangePassword so callers cannot bypass the attempt cap via email change.
 	windowStart, used := now, 0
 	if windowStarted != nil && windowStarted.Add(passwordChangeWindow).After(now) {
-		if *attempts >= passwordChangeLimit {
+		attemptCount := 0
+		if attempts != nil {
+			attemptCount = *attempts
+		}
+		if attemptCount >= passwordChangeLimit {
 			return "", &RateLimitError{RetryAfter: windowStarted.Add(passwordChangeWindow).Sub(now)}
 		}
-		windowStart, used = *windowStarted, *attempts
+		windowStart, used = *windowStarted, attemptCount
 	}
 	if _, err := tx.Exec(
 		ctx,

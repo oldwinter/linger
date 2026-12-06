@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 )
 
 const (
@@ -62,7 +63,11 @@ func (s *Service) SaveManagedKey(ctx context.Context, key string) error {
 		}
 		return errors.Join(ErrUnavailable, err)
 	}
-	sealed, err := s.managed.keyBox.Seal([]byte(key))
+	aad, err := composioManagedKeyAAD()
+	if err != nil {
+		return err
+	}
+	sealed, err := s.managed.keyBox.SealWithAAD([]byte(key), aad)
 	if err != nil {
 		return err
 	}
@@ -85,10 +90,18 @@ func (s *Service) loadManagedKey(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	key, err := s.managed.keyBox.Open(sealed)
+	aad, err := composioManagedKeyAAD()
+	if err != nil {
+		return err
+	}
+	key, _, err := s.managed.keyBox.OpenWithAADOrLegacy(sealed, aad)
 	if err != nil {
 		return errors.New("open the saved Composio API key: check TEAMHUB_SECRET_ENCRYPTION_KEY")
 	}
 	s.setManagedKey(string(key))
 	return nil
+}
+
+func composioManagedKeyAAD() ([]byte, error) {
+	return secretbox.BuildAAD("composio_settings", "global", "singleton", "api_key")
 }

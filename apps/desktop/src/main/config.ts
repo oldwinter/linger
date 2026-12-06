@@ -1,5 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import { z } from "zod";
@@ -35,6 +41,18 @@ const mobileCompanionConfig = z.object({
   customHost: z.string().trim().min(1).max(255).optional(),
 });
 export type MobileCompanionConfig = z.infer<typeof mobileCompanionConfig>;
+
+const hudIslandConfig = z.object({
+  enabled: z.boolean().default(false),
+  anchor: z.enum(["top-center", "bottom-right"]).default("top-center"),
+  position: z
+    .object({
+      x: z.number().int(),
+      y: z.number().int(),
+    })
+    .optional(),
+});
+export type HudIslandConfig = z.infer<typeof hudIslandConfig>;
 
 // Non-secret desktop settings. The Gateway credential is kept apart
 // (computer-credential.ts). Keys of older versions, such as sandboxMode,
@@ -126,6 +144,7 @@ const desktopConfig = z.object({
     })
     .optional(),
   mobileCompanion: mobileCompanionConfig.optional().catch(undefined),
+  hudIsland: hudIslandConfig.optional().catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
   shortcuts: z
@@ -160,6 +179,19 @@ export function allowLoopbackUpdateFeed(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return env.LINGER_ALLOW_LOOPBACK_TEST_FEED === "1";
+}
+
+export function hasSessionBusAddress(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.DBUS_SESSION_BUS_ADDRESS?.trim()) return true;
+  const runtimeDir = env.XDG_RUNTIME_DIR;
+  if (!runtimeDir || !path.isAbsolute(runtimeDir)) return false;
+  try {
+    return statSync(path.join(runtimeDir, "bus")).isSocket();
+  } catch {
+    return false;
+  }
 }
 
 // Why config.json, which exists, could not be used: unreadable, not JSON,

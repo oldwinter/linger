@@ -23,7 +23,8 @@ runner-gateway/
   envelope.schema.json
   fixtures/
 fixtures/
-  service-credentials/      # shared TypeScript and Go derivation vectors
+  service-credentials/            # shared TypeScript and Go derivation vectors
+  localmodels-manifest-vectors.json # shared TypeScript and Go Schema v2 kit manifest vectors
 generated/
   typescript/
     package.json            # @linger/wire-contracts
@@ -119,15 +120,19 @@ Progress and outcomes travel back only as snapshots:
    features); otherwise the Daemon strips it. `[]` means localmodels found no
    closeable app, while an absent field means not reported.
    `service_features` also declares `local_model_unavailable`,
-   `model_gateway_unavailable`, `dynamic_reasoning_efforts`,
+   `model_gateway_unavailable`, `byok_authentication_failed`,
+   `dynamic_reasoning_efforts`,
    `antigravity_usage_provider`, `pi_usage_provider`,
-   `model_invoke_usage_details`, and `session_compact_usage` to every Computer
+   `model_invoke_usage_details`, `session_compact_usage`, and
+   `windows_git_bash` to every Computer
    that receives the field: a Daemon ignores a feature it does not know, one
    that knows `local_model_unavailable` reports a Pi Run whose local model it
    could not load with that Run failure code instead of `model_unavailable`,
    one that knows `model_gateway_unavailable` reports a Run whose local model
    gateway it could not start or reach with `model_gateway_unavailable` instead
-   of `execution_failed`, one that knows `dynamic_reasoning_efforts` publishes
+   of `execution_failed`, one that knows `byok_authentication_failed` reports a
+   BYOK Run whose upstream endpoint rejected its API key with
+   `byok_authentication_failed` instead of `authentication_required`, one that knows `dynamic_reasoning_efforts` publishes
    model-advertised reasoning efforts beyond the legacy 7-value set in
    `runner.runtime_diagnostics` (and `ModelSourceStatus`) after filtering
    `runner.hello` to legacy values for older Agent Services, one that knows
@@ -137,8 +142,15 @@ Progress and outcomes travel back only as snapshots:
    Service that does not advertise it), one that knows
    `model_invoke_usage_details` preserves optional `input_includes_cached`,
    `cache_write_input_tokens`, and `reasoning_tokens` on `ModelInvoked.usage`,
-   and one that knows `session_compact_usage` sends optional `model`, `usage`,
-   and `usage_entries` on `SessionCompacted`. During rolling deploys, roll out
+   one that knows `session_compact_usage` sends optional `model`, `usage`,
+   and `usage_entries` on `SessionCompacted`, and one that knows
+   `windows_git_bash` reports `windows_git_bash` (`true` or `false` on Windows)
+   on post-welcome `runner.runtime_diagnostics` frames (never in
+   `runner.hello.capabilities`) and `?windows_git_bash=1`/`0` on
+   `/static-prefixes/v1`, enabling dual `bash` + `powershell` tools and guides
+   on Windows Pi when a usable non-WSL Git Bash runtime is present and falling
+   back to PowerShell-only otherwise or when connected to an older Agent
+   Service that does not advertise the feature. During rolling deploys, roll out
    TeamHub accepting a new
    provider before the Agent Service advertises its usage provider feature, so
    older TeamHub instances do not skip those entries.

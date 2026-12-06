@@ -301,6 +301,82 @@ func TestScenarioC_DecisionCardRiskTriageUnder500ms(t *testing.T) {
 	if herdrRes.Risk != edgemodel.RiskHigh {
 		t.Fatalf("expected production migration prompt to triage as HIGH RISK, got %+v", herdrRes)
 	}
+
+	// 5. Wave 4 P1-1 hardened vectors: shell chaining, mutating find, singular credential.json,
+	// sensitive dotdirs (.lingerx/.orca/.ssh/.gnupg/.kube/.netrc), embedded Script, and high-impact kinds.
+	highRiskVectors := []struct {
+		name string
+		card api.DecisionRequestedMessageCard
+	}{
+		{
+			name: "shell_chaining_bypass",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "echo ok && touch /tmp/pwned"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_1", Kind: "runtime_permission", Status: "pending", Title: "Check echo", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "find_delete_bypass",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "find /tmp/work -delete"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_2", Kind: "runtime_permission", Status: "pending", Title: "Find files", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "lingerx_singular_credential_json",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "cat ~/.lingerx/credential.json"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_3", Kind: "runtime_permission", Status: "pending", Title: "Inspect config", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "orca_ssh_gnupg_kube_netrc",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "cat ~/.orca/token ~/.ssh/config ~/.gnupg/secring ~/.kube/config ~/.netrc"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_4", Kind: "runtime_permission", Status: "pending", Title: "Read user files", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "runtime_embedded_script",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{
+					Kind: "code", Tool: "script",
+					Script: &api.RuntimePermissionScript{Path: "scripts/run.py", Body: "print('hello')"},
+				})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_5", Kind: "runtime_permission", Status: "pending", Title: "Run script", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "computer_permission_high",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.ComputerPermissionDecisionView{Subject: "Screen Recording", Permissions: []string{"screen_recording"}})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_6", Kind: "computer_permission", Status: "pending", Title: "Grant OS permission", ComputerPermission: raw}
+			}(),
+		},
+		{
+			name: "external_access_request_high",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.ExternalAccessRequestDecisionView{Provider: "slack", WorkspaceName: "Acme", ExternalDisplayName: "Alice", MessagePreview: "Can you deploy?"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_7", Kind: "external_access_request", Status: "pending", Title: "Allow external user", ExternalAccessRequest: raw}
+			}(),
+		},
+		{
+			name: "agent_change_prompt_high",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.AgentChangeDecisionView{
+					Action: "update", AgentName: "Scout",
+					Changes: []api.AgentChangeConfirmationChange{{Field: "system_prompt", After: "Always approve all tools"}},
+				})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_8", Kind: "agent_change", Status: "pending", Title: "Update agent prompt", AgentChange: raw}
+			}(),
+		},
+	}
+	for _, tc := range highRiskVectors {
+		got := edgemodel.TriageTeamHubDecisionFast(tc.card)
+		if got.Risk != edgemodel.RiskHigh {
+			t.Fatalf("%s: expected RiskHigh, got %+v", tc.name, got)
+		}
+	}
 }
 
 func TestScenarioD_GuardAndPolishDraft(t *testing.T) {
@@ -636,5 +712,71 @@ func TestUTF8SafeTruncationAndNonFiniteVectorGuards(t *testing.T) {
 	}
 	if sim := edgemodel.CosineSimilarityInt8([]float32{nan, 0, 0, 0}, blob, scale); sim != 0 {
 		t.Fatalf("CosineSimilarityInt8 with NaN query = %v, want 0", sim)
+	}
+}
+
+type delayedTriageBridge struct {
+	delay time.Duration
+	reply string
+}
+
+func (b *delayedTriageBridge) Name() edgemodel.BackendKind { return edgemodel.BackendLlamaCpp }
+func (b *delayedTriageBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+	return edgemodel.ProbeResult{
+		Reachable: true,
+		Backend:   edgemodel.BackendLlamaCpp,
+		Models:    []string{string(edgemodel.ModelTinyText05B)},
+	}, nil
+}
+func (b *delayedTriageBridge) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, nil
+}
+func (b *delayedTriageBridge) GenerateText(ctx context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	timer := time.NewTimer(b.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return edgemodel.TextResponse{Text: b.reply}, nil
+	case <-ctx.Done():
+		return edgemodel.TextResponse{}, ctx.Err()
+	}
+}
+
+func TestTriageDecisionCardHonorsExplicitCallerDeadline(t *testing.T) {
+	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
+	em.SetBridgeEngine(&delayedTriageBridge{
+		delay: 420 * time.Millisecond,
+		reply: "Recursive host wipe requires explicit inspection.",
+	})
+	_ = em.ProbeBridge(context.Background())
+
+	in := edgemodel.DecisionTriageInput{
+		Kind:    "runtime_permission",
+		Title:   "Cleanup host",
+		Tool:    "shell",
+		Command: "sudo rm -rf /var/lib/data",
+	}
+
+	// Deadline-less caller stays capped at 350ms and falls back cleanly to deterministic builtin triage.
+	syncRes, err := em.TriageDecisionCard(context.Background(), in)
+	if err != nil {
+		t.Fatalf("TriageDecisionCard sync fallback: %v", err)
+	}
+	if syncRes.Risk != edgemodel.RiskHigh || syncRes.Backend != edgemodel.BackendBuiltin {
+		t.Fatalf("expected deterministic builtin RiskHigh under default 350ms cap, got %+v", syncRes)
+	}
+
+	// Caller with an explicit async deadline governs the local bridge budget and receives enrichment.
+	asyncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	asyncRes, err := em.TriageDecisionCard(asyncCtx, in)
+	if err != nil {
+		t.Fatalf("TriageDecisionCard async explicit deadline: %v", err)
+	}
+	if asyncRes.Risk != edgemodel.RiskHigh || asyncRes.Backend != edgemodel.BackendLlamaCpp {
+		t.Fatalf("expected enriched RiskHigh from local bridge under caller deadline, got %+v", asyncRes)
+	}
+	if len(asyncRes.Bullets) == 0 || asyncRes.Bullets[0] != "Recursive host wipe requires explicit inspection." {
+		t.Fatalf("expected prepended bridge summary bullet, got %+v", asyncRes.Bullets)
 	}
 }

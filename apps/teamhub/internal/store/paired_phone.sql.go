@@ -438,7 +438,13 @@ func (q *Queries) PairedPhoneExists(ctx context.Context, arg PairedPhoneExistsPa
 
 const removePairedPhone = `-- name: RemovePairedPhone :one
 UPDATE paired_phones
-SET removed_at = now(), push_grant = NULL, push_service_url = NULL
+SET removed_at = now(),
+    push_grant = NULL,
+    push_service_url = NULL,
+    push_to_start_grant = '',
+    active_activity_grant = '',
+    activity_id = '',
+    live_activity_updated_at = now()
 WHERE id = $1 AND account_id = $2 AND removed_at IS NULL
 RETURNING session_id
 `

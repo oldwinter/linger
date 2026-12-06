@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { createRef, useState } from "react";
+import { createRef, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { Select, SelectItem } from "./select";
@@ -251,7 +251,7 @@ describe("Select", () => {
     expect(alpha.closest("[data-select-portal]")?.parentElement).toBe(
       document.body,
     );
-    await vi.waitFor(() => expect(alpha).toHaveFocus());
+    expect(alpha).toHaveFocus();
 
     const listbox = screen.getByRole("listbox");
     fireEvent.keyDown(listbox, { key: "End" });
@@ -479,6 +479,191 @@ describe("Select", () => {
         configurable: true,
         value: originalInnerHeight,
       });
+    }
+  });
+
+  it("focuses the initial enabled option and restores trigger focus without relying on requestAnimationFrame", async () => {
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation(() => 1);
+    try {
+      render(
+        <Select aria-label="Runtime" onValueChange={vi.fn()} value="disabled">
+          <SelectItem disabled value="disabled">
+            Disabled
+          </SelectItem>
+          <SelectItem value="alpha">Alpha</SelectItem>
+          <SelectItem value="beta">Beta</SelectItem>
+        </Select>,
+      );
+
+      const trigger = screen.getByRole("combobox", { name: "Runtime" });
+      fireEvent.click(trigger);
+
+      const alpha = await screen.findByRole("option", { name: "Alpha" });
+      expect(alpha).toHaveFocus();
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(trigger).toHaveFocus();
+      expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
+
+  it("does not steal focus on rapid reopen, unmount on choose, or when onValueChange focuses another control", async () => {
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation(() => 1);
+    try {
+      function ReopenHarness() {
+        const [value, setValue] = useState("alpha");
+        return (
+          <Select aria-label="Model" onValueChange={setValue} value={value}>
+            <SelectItem value="alpha">Alpha</SelectItem>
+            <SelectItem value="beta">Beta</SelectItem>
+          </Select>
+        );
+      }
+
+      const reopenView = render(<ReopenHarness />);
+      const trigger = screen.getByRole("combobox", { name: "Model" });
+      fireEvent.click(trigger);
+      const beta = await screen.findByRole("option", { name: "Beta" });
+      fireEvent.keyDown(beta, { key: "Enter" });
+      expect(trigger).toHaveFocus();
+
+      // Reopening immediately keeps focus on the active option rather than the trigger.
+      fireEvent.click(trigger);
+      const reopenedBeta = await screen.findByRole("option", { name: "Beta" });
+      expect(reopenedBeta).toHaveFocus();
+      reopenView.unmount();
+
+      function RedirectFocusHarness() {
+        const [value, setValue] = useState("alpha");
+        const followUpRef = useRef<HTMLInputElement>(null);
+        return (
+          <>
+            <Select
+              aria-label="Redirect"
+              onValueChange={(next) => {
+                setValue(next);
+                followUpRef.current?.focus();
+              }}
+              value={value}
+            >
+              <SelectItem value="alpha">Alpha</SelectItem>
+              <SelectItem value="beta">Beta</SelectItem>
+            </Select>
+            <input aria-label="Follow-up" ref={followUpRef} />
+          </>
+        );
+      }
+
+      const redirectView = render(<RedirectFocusHarness />);
+      fireEvent.click(screen.getByRole("combobox", { name: "Redirect" }));
+      fireEvent.click(await screen.findByRole("option", { name: "Beta" }));
+      expect(screen.getByRole("textbox", { name: "Follow-up" })).toHaveFocus();
+      redirectView.unmount();
+
+      function UnmountOnChooseHarness() {
+        const [mounted, setMounted] = useState(true);
+        return mounted ? (
+          <Select
+            aria-label="Transient"
+            onValueChange={() => setMounted(false)}
+            value="alpha"
+          >
+            <SelectItem value="alpha">Alpha</SelectItem>
+            <SelectItem value="beta">Beta</SelectItem>
+          </Select>
+        ) : null;
+      }
+
+      render(<UnmountOnChooseHarness />);
+      fireEvent.click(screen.getByRole("combobox", { name: "Transient" }));
+      fireEvent.click(await screen.findByRole("option", { name: "Beta" }));
+      expect(screen.queryByRole("combobox", { name: "Transient" })).toBeNull();
+      expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
+
+  it("preserves keyboard-navigated option focus across unrelated parent rerenders and closes cleanly when disabled", async () => {
+    function RerenderHarness() {
+      const [tick, setTick] = useState(0);
+      const [disabled, setDisabled] = useState(false);
+      return (
+        <div>
+          <button onClick={() => setTick((n) => n + 1)} type="button">
+            Rerender {tick}
+          </button>
+          <button onClick={() => setDisabled((d) => !d)} type="button">
+            Toggle disabled
+          </button>
+          <Select
+            aria-label="Engine"
+            disabled={disabled}
+            onValueChange={vi.fn()}
+            value="alpha"
+          >
+            <SelectItem value="alpha">Alpha</SelectItem>
+            <SelectItem value="beta">Beta</SelectItem>
+          </Select>
+        </div>
+      );
+    }
+
+    render(<RerenderHarness />);
+    const trigger = screen.getByRole("combobox", { name: "Engine" });
+    fireEvent.click(trigger);
+
+    const alpha = await screen.findByRole("option", { name: "Alpha" });
+    const beta = screen.getByRole("option", { name: "Beta" });
+    expect(alpha).toHaveFocus();
+
+    fireEvent.keyDown(alpha, { key: "ArrowDown" });
+    expect(beta).toHaveFocus();
+
+    fireEvent.click(screen.getByRole("button", { name: "Rerender 0" }));
+    expect(beta).toHaveFocus();
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle disabled" }));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(trigger).toBeDisabled();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // Re-enabling later must keep the select closed instead of resurfacing the popup.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle disabled" }));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(trigger).toBeEnabled();
+  });
+
+  it("ignores InvalidStateError from showPopover and hidePopover", async () => {
+    const originalShow = HTMLElement.prototype.showPopover;
+    const originalHide = HTMLElement.prototype.hidePopover;
+    HTMLElement.prototype.showPopover = vi.fn(() => {
+      throw new DOMException("Already open", "InvalidStateError");
+    });
+    HTMLElement.prototype.hidePopover = vi.fn(() => {
+      throw new DOMException("Already closed", "InvalidStateError");
+    });
+    try {
+      const { unmount } = render(
+        <Select aria-label="Popover" onValueChange={vi.fn()} value="alpha">
+          <SelectItem value="alpha">Alpha</SelectItem>
+        </Select>,
+      );
+      fireEvent.click(screen.getByRole("combobox", { name: "Popover" }));
+      expect(
+        await screen.findByRole("option", { name: "Alpha", hidden: true }),
+      ).toBeInTheDocument();
+      expect(() => unmount()).not.toThrow();
+    } finally {
+      HTMLElement.prototype.showPopover = originalShow;
+      HTMLElement.prototype.hidePopover = originalHide;
     }
   });
 });

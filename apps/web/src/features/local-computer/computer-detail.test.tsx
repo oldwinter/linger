@@ -4,6 +4,7 @@ import {
   fireEvent,
   render,
   screen,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
@@ -548,4 +549,52 @@ it("prioritizes active and installed harnesses above available ones and shows Ag
   });
   expect(harnessHint).toHaveClass("left-0");
   expect(harnessHint).not.toHaveClass("-translate-x-1/2");
+});
+
+it("wraps all 8 BYOR runtime choices and stacks setup steps on mobile viewports", () => {
+  const computer = {
+    active_operations: 0,
+    computer_id: "mac-empty",
+    daemon_version: "0.74.0",
+    display_name: "Empty Mac",
+    platform: "darwin" as const,
+    runtimes: [
+      { models: [], status: "not_installed" as const, type: "claude" as const },
+      { models: [], status: "not_installed" as const, type: "codex" as const },
+      { models: [], status: "not_installed" as const, type: "pi" as const },
+      {
+        models: [],
+        status: "not_installed" as const,
+        type: "antigravity" as const,
+      },
+      { models: [], status: "not_installed" as const, type: "gemini" as const },
+      { models: [], status: "not_installed" as const, type: "cursor" as const },
+      {
+        models: [],
+        status: "not_installed" as const,
+        type: "opencode" as const,
+      },
+      { models: [], status: "not_installed" as const, type: "hermes" as const },
+    ],
+    status: "online" as const,
+    upgrade_required: false,
+    workspace_grants: [],
+  };
+
+  render(
+    <ComputerDetail
+      agentAvailabilities={new Map()}
+      agents={[]}
+      computer={computer}
+      onOpenAgent={vi.fn()}
+      onRemove={vi.fn()}
+    />,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Set up Claude Code" }));
+  const dialog = screen.getByRole("dialog");
+  const hermesOption = within(dialog).getByRole("button", { name: "Hermes" });
+  expect(hermesOption.parentElement).toHaveClass("flex-wrap", "max-w-full");
+  const stepsList = dialog.querySelector("ol");
+  expect(stepsList).toHaveClass("grid-cols-1", "sm:grid-cols-3");
 });

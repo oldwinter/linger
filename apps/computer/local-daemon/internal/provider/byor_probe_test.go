@@ -28,7 +28,7 @@ func TestDiscoverBYORExecutableCandidatesAndFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Cursor falls back to `agent` when `cursor-agent` is absent.
+	// Generic `agent` on PATH must NOT be discovered as Cursor (SEC-L04).
 	agentPath := filepath.Join(binDir, "agent")
 	writeStub(agentPath)
 	// OpenCode is found under ~/.opencode/bin even when not on PATH.
@@ -42,8 +42,15 @@ func TestDiscoverBYORExecutableCandidatesAndFallback(t *testing.T) {
 		},
 	}
 	cursorCandidates := resolveExecutableCandidates(context.Background(), "cursor", "cursor-agent", opts)
-	if len(cursorCandidates) == 0 {
-		t.Fatalf("expected cursor fallback candidate `agent` to be discovered")
+	if len(cursorCandidates) != 0 {
+		t.Fatalf("generic `agent` binary must not be discovered as cursor: %+v", cursorCandidates)
+	}
+	// Explicit `cursor-agent` binary IS discovered.
+	cursorAgentPath := filepath.Join(binDir, "cursor-agent")
+	writeStub(cursorAgentPath)
+	cursorCandidates = resolveExecutableCandidates(context.Background(), "cursor", "cursor-agent", opts)
+	if len(cursorCandidates) != 1 || filepath.Base(cursorCandidates[0].entry) != "cursor-agent" {
+		t.Fatalf("expected cursor-agent to be discovered, got %+v", cursorCandidates)
 	}
 	opencodeCandidates := resolveExecutableCandidates(context.Background(), "opencode", "opencode", opts)
 	if len(opencodeCandidates) == 0 {

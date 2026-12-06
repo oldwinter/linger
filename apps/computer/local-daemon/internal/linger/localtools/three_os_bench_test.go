@@ -91,7 +91,7 @@ func TestThreeOSComputerAndBrowserBench(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		switch r.URL.Path {
 		case "/next":
-			_, _ = fmt.Fprint(w, `<!doctype html><title>Form Page</title><h1>Second page</h1><form id="f"><label>Note<input name="note"></label><button type="submit">Save #42</button></form><script>f.onsubmit=async e=>{e.preventDefault();await fetch('/saved',{method:'POST'});document.body.innerHTML='<h1>Saved OK</h1>';};</script>`)
+			_, _ = fmt.Fprint(w, `<!doctype html><title>Form Page</title><h1>Second page</h1><form id="f"><label>Note<input name="note"></label><label>Route<select name="route"><option value="West">West</option><option value="East">East</option></select></label><button type="submit">Save #42</button></form><script>f.onsubmit=async e=>{e.preventDefault();const r=new FormData(f).get('route');await fetch('/saved',{method:'POST'});document.body.innerHTML='<h1>Saved OK ('+r+')</h1>';};</script>`)
 		case "/saved":
 			submits.Add(1)
 			_, _ = fmt.Fprint(w, "ok")
@@ -211,12 +211,25 @@ func TestThreeOSComputerAndBrowserBench(t *testing.T) {
 		results["ui_exec_warm_ms"] = warmMs
 		results["ui_exec_warm_ok"] = !isErr
 
-		_, _, errMs := execTimed(fMicro, `throw new Error("intentional test error");`)
+		rawThrow, _, errMs := execTimed(fMicro, `state.microProbe = 42; throw new Error("intentional test error");`)
 		results["ui_exec_throw_ms"] = errMs
 
-		_, isErr, afterErrMs := execTimed(fMicro, `return await ui.help();`)
+		rawAfter, isErr, afterErrMs := execTimed(fMicro, `return { help: await ui.help(), kept: state.microProbe };`)
 		results["ui_exec_after_js_error_ms"] = afterErrMs
 		results["ui_exec_after_js_error_ok"] = !isErr
+		var afterWrap struct {
+			Structured struct {
+				StateReset bool `json:"state_reset"`
+				Value      struct {
+					Kept int `json:"kept"`
+				} `json:"value"`
+			} `json:"structuredContent"`
+		}
+		results["ui_exec_state_preserved_ok"] = !isErr &&
+			!strings.Contains(string(rawThrow), `"state_reset":true`) &&
+			json.Unmarshal(rawAfter, &afterWrap) == nil &&
+			!afterWrap.Structured.StateReset &&
+			afterWrap.Structured.Value.Kept == 42
 	}()
 
 	// =========================================================================
@@ -230,6 +243,28 @@ func TestThreeOSComputerAndBrowserBench(t *testing.T) {
 		raw, isErr, firstPageMs := execTimed(f1, fmt.Sprintf(`const v = await ui.page(%q); return v.text;`, fixture.URL))
 		results["browser_op1_first_page_ms"] = firstPageMs
 		results["browser_op1_first_page_ok"] = !isErr && strings.Contains(string(raw), "First page")
+		navExtraSnapshots := -1
+		var firstPageWrap struct {
+			Structured struct {
+				Receipts []uiDispatchReceipt `json:"receipts"`
+			} `json:"structuredContent"`
+		}
+		if !isErr && json.Unmarshal(raw, &firstPageWrap) == nil {
+			extra := 0
+			sawNav := false
+			for _, rec := range firstPageWrap.Structured.Receipts {
+				if rec.Method == "browser_navigate" {
+					sawNav = true
+				} else if rec.Method == "browser_snapshot" {
+					extra++
+				}
+			}
+			if sawNav {
+				navExtraSnapshots = extra
+			}
+		}
+		results["browser_nav_extra_snapshots"] = navExtraSnapshots
+		results["browser_nav_reuse_snapshot_ok"] = navExtraSnapshots == 0
 		if isErr {
 			results["browser_op1_first_page_err"] = truncateBench(string(raw), 300)
 		}
@@ -239,13 +274,14 @@ func TestThreeOSComputerAndBrowserBench(t *testing.T) {
 const p1 = await ui.page();
 const p2 = await p1.click('link', 'Next');
 const p3 = await p2.type('textbox', 'Note', 'hello 3os');
-await p3.click('button', 'Save #42');
-await ui.browser.wait_for({text: 'Saved OK'});
+const p4 = await p3.select('combobox', 'Route', 'East');
+await p4.click('button', 'Save #42');
+await ui.browser.wait_for({text: 'Saved OK (East)'});
 const finalView = await ui.page();
 return finalView.text;
 `)
 			results["browser_op1_flow_ms"] = flowMs
-			results["browser_op1_flow_ok"] = !flowErr && submits.Load() == 1 && strings.Contains(string(rawFlow), "Saved OK")
+			results["browser_op1_flow_ok"] = !flowErr && submits.Load() == 1 && strings.Contains(string(rawFlow), "Saved OK (East)")
 			if flowErr {
 				results["browser_op1_flow_err"] = truncateBench(string(rawFlow), 300)
 			}
@@ -356,6 +392,17 @@ return next;
 				_, isErr2, ms2 := execTimed(f2, `const r = await ui.computer.list_windows({}); return r.structuredContent.windows.length;`)
 				results["mac_cua_op2_list_ms"] = ms2
 				results["mac_cua_op2_list_ok"] = !isErr2
+				if !isErr2 {
+					_, isWarmErr, warmMs := execTimed(f2, `const r = await ui.computer.list_windows({}); return r.structuredContent.windows.length;`)
+					results["mac_cua_op2_warm_list_ms"] = warmMs
+					results["mac_cua_op2_warm_list_ok"] = !isWarmErr
+				}
+				cgStarted := time.Now()
+				_, cgErr := allFloatingPanels(ctx)
+				results["mac_cg_query_ms"] = time.Since(cgStarted).Milliseconds()
+				results["mac_cg_query_ok"] = cgErr == nil
+				results["mac_cg_query_helper_active"] = macQueryHelperActive()
+				results["mac_cg_query_native_expected"] = macQueryNativeExpected(ctx)
 			}
 		}
 	}
@@ -378,10 +425,11 @@ return next;
 
 func assertBenchStrict(t *testing.T, results map[string]any) {
 	t.Helper()
-	mustTrue := []string{"ui_exec_cold_ok", "ui_exec_warm_ok", "ui_exec_after_js_error_ok"}
+	mustTrue := []string{"ui_exec_cold_ok", "ui_exec_warm_ok", "ui_exec_after_js_error_ok", "ui_exec_state_preserved_ok"}
 	if os.Getenv("LINGER_BENCH_SKIP_BROWSER") != "1" {
 		mustTrue = append(mustTrue,
 			"browser_op1_first_page_ok",
+			"browser_nav_reuse_snapshot_ok",
 			"browser_op1_flow_ok",
 			"browser_page_screenshot_ok",
 			"browser_local_file_ok",
@@ -401,6 +449,19 @@ func assertBenchStrict(t *testing.T, results map[string]any) {
 	if nativeDesktop() && os.Getenv("LINGER_BENCH_BROWSER_ONLY") != "1" && os.Getenv("LINGER_BENCH_SKIP_DESKTOP") != "1" {
 		if reason, _ := results["desktop_skipped_reason"].(string); reason != "" {
 			t.Fatalf("Tier 0 strict assertion failed: desktop benchmark skipped (%s); configure LINGER_COMPUTER_CUA_PATH/LINGER_COMPUTER_TOOLS or set LINGER_BENCH_BROWSER_ONLY=1", reason)
+		}
+		if runtime.GOOS == "darwin" && results["mac_cua_op1_list_ok"] == true {
+			if results["mac_cua_op2_list_ok"] != true || results["mac_cua_op2_warm_list_ok"] != true || results["mac_cg_query_ok"] != true {
+				t.Fatalf("Tier 0 strict assertion failed: darwin list/query ok flags: op2=%v warm=%v cg=%v", results["mac_cua_op2_list_ok"], results["mac_cua_op2_warm_list_ok"], results["mac_cg_query_ok"])
+			}
+			if results["mac_cg_query_native_expected"] == true {
+				if results["mac_cg_query_helper_active"] != true {
+					t.Fatal("Tier 0 strict assertion failed: expected native macOS Swift query helper to be active")
+				}
+				if cgMs, ok := results["mac_cg_query_ms"].(int64); !ok || cgMs >= 30 {
+					t.Fatalf("Tier 0 strict assertion failed: mac_cg_query_ms=%v, want < 30ms with native helper", results["mac_cg_query_ms"])
+				}
+			}
 		}
 	}
 }

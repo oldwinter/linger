@@ -1,0 +1,1899 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title data-t="pageTitle"></title>
+    <style>
+      :root {
+        --app-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+        --hud-inset: 16px;
+        --hud-bg: rgba(255, 255, 255, 0.92);
+        --hud-bg-elevated: rgba(246, 246, 242, 0.94);
+        --hud-border: rgba(26, 25, 24, 0.12);
+        --hud-border-strong: rgba(26, 25, 24, 0.22);
+        --hud-shadow:
+          0 0 0 1px rgba(26, 25, 24, 0.08), 0 6px 20px rgba(0, 0, 0, 0.12),
+          0 2px 5px rgba(0, 0, 0, 0.06);
+        --hud-ink: #181816;
+        --hud-body: #32322d;
+        --hud-muted: #57564f;
+        --hud-control: rgba(24, 24, 22, 0.06);
+        --hud-control-hover: rgba(24, 24, 22, 0.12);
+        --hud-action: #181816;
+        --hud-action-hover: #2d2d29;
+        --hud-action-ink: #ffffff;
+        --hud-focus: #181816;
+        --hud-dot-online: #2b8a3e;
+        --hud-dot-busy: #b86a00;
+        --hud-dot-offline: #737269;
+        --hud-dot-drop: #1c6dd0;
+        --hud-risk-low-strip: #2b8a3e;
+        --hud-risk-low-bg: rgba(43, 138, 62, 0.12);
+        --hud-risk-low-ink: #1f6c2f;
+        --hud-risk-medium-strip: #c77d00;
+        --hud-risk-medium-bg: rgba(199, 125, 0, 0.14);
+        --hud-risk-medium-ink: #804d00;
+        --hud-risk-high-strip: #c92a2a;
+        --hud-risk-high-bg: rgba(201, 42, 42, 0.12);
+        --hud-risk-high-ink: #a61e1e;
+        --hud-danger-ink: #ffffff;
+        color-scheme: light;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --hud-bg: rgba(28, 28, 25, 0.92);
+          --hud-bg-elevated: rgba(38, 38, 34, 0.94);
+          --hud-border: rgba(242, 241, 237, 0.13);
+          --hud-border-strong: rgba(242, 241, 237, 0.24);
+          --hud-shadow:
+            0 0 0 1px rgba(255, 255, 255, 0.09),
+            0 10px 26px rgba(0, 0, 0, 0.52), 0 2px 6px rgba(0, 0, 0, 0.36);
+          --hud-ink: #f2f1ed;
+          --hud-body: #d7d6cf;
+          --hud-muted: #a6a49b;
+          --hud-control: rgba(242, 241, 237, 0.09);
+          --hud-control-hover: rgba(242, 241, 237, 0.16);
+          --hud-action: #f2f1ed;
+          --hud-action-hover: #ffffff;
+          --hud-action-ink: #161614;
+          --hud-focus: #f2f1ed;
+          --hud-dot-online: #69db7c;
+          --hud-dot-busy: #fcc419;
+          --hud-dot-offline: #8c8a80;
+          --hud-dot-drop: #74c0fc;
+          --hud-risk-low-strip: #69db7c;
+          --hud-risk-low-bg: rgba(105, 219, 124, 0.16);
+          --hud-risk-low-ink: #8ce99a;
+          --hud-risk-medium-strip: #fcc419;
+          --hud-risk-medium-bg: rgba(252, 196, 25, 0.16);
+          --hud-risk-medium-ink: #ffd43b;
+          --hud-risk-high-strip: #ff7a66;
+          --hud-risk-high-bg: rgba(255, 122, 102, 0.18);
+          --hud-risk-high-ink: #ffa899;
+          --hud-danger-ink: #161614;
+          color-scheme: dark;
+        }
+      }
+
+      :root[data-theme="dark"] {
+        --hud-bg: rgba(28, 28, 25, 0.92);
+        --hud-bg-elevated: rgba(38, 38, 34, 0.94);
+        --hud-border: rgba(242, 241, 237, 0.13);
+        --hud-border-strong: rgba(242, 241, 237, 0.24);
+        --hud-shadow:
+          0 0 0 1px rgba(255, 255, 255, 0.09), 0 10px 26px rgba(0, 0, 0, 0.52),
+          0 2px 6px rgba(0, 0, 0, 0.36);
+        --hud-ink: #f2f1ed;
+        --hud-body: #d7d6cf;
+        --hud-muted: #a6a49b;
+        --hud-control: rgba(242, 241, 237, 0.09);
+        --hud-control-hover: rgba(242, 241, 237, 0.16);
+        --hud-action: #f2f1ed;
+        --hud-action-hover: #ffffff;
+        --hud-action-ink: #161614;
+        --hud-focus: #f2f1ed;
+        --hud-dot-online: #69db7c;
+        --hud-dot-busy: #fcc419;
+        --hud-dot-offline: #8c8a80;
+        --hud-dot-drop: #74c0fc;
+        --hud-risk-low-strip: #69db7c;
+        --hud-risk-low-bg: rgba(105, 219, 124, 0.16);
+        --hud-risk-low-ink: #8ce99a;
+        --hud-risk-medium-strip: #fcc419;
+        --hud-risk-medium-bg: rgba(252, 196, 25, 0.16);
+        --hud-risk-medium-ink: #ffd43b;
+        --hud-risk-high-strip: #ff7a66;
+        --hud-risk-high-bg: rgba(255, 122, 102, 0.18);
+        --hud-risk-high-ink: #ffa899;
+        --hud-danger-ink: #161614;
+        color-scheme: dark;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+
+      body {
+        padding: var(--hud-inset);
+        color: var(--hud-ink);
+        font:
+          12.5px/1.4 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          "PingFang SC",
+          "Microsoft YaHei",
+          "Noto Sans CJK SC",
+          system-ui,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .island {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+        border-radius: 24px;
+        background: var(--hud-bg);
+        backdrop-filter: blur(22px) saturate(1.25);
+        -webkit-backdrop-filter: blur(22px) saturate(1.25);
+        box-shadow: var(--hud-shadow);
+        overflow: hidden;
+        transition:
+          transform 150ms var(--app-ease-spring),
+          opacity 150ms var(--app-ease-spring),
+          border-radius 150ms var(--app-ease-spring),
+          box-shadow 150ms var(--app-ease-spring);
+      }
+
+      .island[data-expanded="true"] {
+        border-radius: 20px;
+      }
+
+      .island[data-state="drop_hungry"] {
+        box-shadow:
+          0 0 0 1.5px var(--hud-dot-drop),
+          var(--hud-shadow);
+      }
+
+      .island[data-state="handoff_ghost"] {
+        opacity: 0;
+        transform: scale(0.92) translateY(-6px);
+      }
+
+      .pill-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 48px;
+        min-height: 48px;
+        padding: 0 10px 0 14px;
+        -webkit-app-region: drag;
+      }
+
+      .island[data-state="drop_hungry"] .pill-row {
+        -webkit-app-region: no-drag;
+      }
+
+      .pill-leading {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: 1;
+        min-width: 0;
+      }
+
+      .status-dot {
+        flex: none;
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--hud-dot-online);
+      }
+
+      .island[data-state="ambient"] .status-dot[data-tone="online"] {
+        animation: hud-breathe 3.4s ease-in-out infinite;
+      }
+
+      .status-dot[data-tone="busy"] {
+        background: var(--hud-dot-busy);
+        animation: hud-pulse 1.6s ease-in-out infinite;
+      }
+
+      .status-dot[data-tone="offline"],
+      .status-dot[data-tone="setup"] {
+        background: var(--hud-dot-offline);
+      }
+
+      .status-dot[data-tone="error"] {
+        background: var(--hud-risk-high-strip);
+      }
+
+      .status-dot[data-tone="drop"] {
+        background: var(--hud-dot-drop);
+      }
+
+      .status-dot[data-risk="low"] {
+        background: var(--hud-risk-low-strip);
+      }
+
+      .status-dot[data-risk="medium"] {
+        background: var(--hud-risk-medium-strip);
+      }
+
+      .status-dot[data-risk="high"] {
+        background: var(--hud-risk-high-strip);
+      }
+
+      .agent-badge {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--hud-control);
+        border: 1px solid var(--hud-border);
+        color: var(--hud-ink);
+        font-size: 10.5px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+
+      .pill-text {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .pill-primary {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-weight: 500;
+        color: var(--hud-ink);
+      }
+
+      .pill-secondary {
+        flex: none;
+        color: var(--hud-muted);
+        font-size: 11.5px;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .count-pill {
+        flex: none;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--hud-control);
+        border: 1px solid var(--hud-border);
+        color: var(--hud-ink);
+        font-size: 11px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .pill-controls {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        -webkit-app-region: no-drag;
+      }
+
+      .icon-btn {
+        display: grid;
+        place-items: center;
+        width: 26px;
+        height: 26px;
+        padding: 0;
+        border: 0;
+        border-radius: 999px;
+        background: transparent;
+        color: var(--hud-muted);
+        cursor: pointer;
+        transition:
+          background-color 120ms ease,
+          color 120ms ease;
+      }
+
+      .icon-btn:hover:not(:disabled) {
+        background: var(--hud-control-hover);
+        color: var(--hud-ink);
+      }
+
+      .icon-btn:focus-visible,
+      .btn:focus-visible,
+      .drop-target-pill:focus-visible {
+        outline: 2px solid var(--hud-focus);
+        outline-offset: 1px;
+      }
+
+      .drawer {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        border-top: 1px solid var(--hud-border);
+        -webkit-app-region: no-drag;
+        animation: hud-drawer-in 150ms var(--app-ease-spring);
+      }
+
+      /* Drop-hungry panel */
+      .drop-panel {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        padding: 9px 14px 11px;
+      }
+
+      .drop-header {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .drop-target-label {
+        color: var(--hud-muted);
+        font-size: 11.5px;
+        font-weight: 500;
+        line-height: 1.4;
+      }
+
+      .drop-close-btn {
+        width: 22px;
+        height: 22px;
+      }
+
+      .drop-targets {
+        flex: none;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .drop-target-pill {
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        max-width: 158px;
+        padding: 4px 9px 4px 6px;
+        border: 1px solid var(--hud-border-strong);
+        border-radius: 999px;
+        background: var(--hud-bg-elevated);
+        color: var(--hud-ink);
+        font: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        line-height: 1.3;
+        cursor: pointer;
+        transition:
+          background-color 120ms ease,
+          border-color 120ms ease,
+          box-shadow 120ms ease,
+          transform 120ms ease;
+      }
+
+      .drop-target-pill:hover {
+        background: var(--hud-control-hover);
+      }
+
+      .drop-target-pill[data-selected="true"] {
+        border-color: var(--hud-dot-drop);
+        background: rgba(28, 109, 208, 0.12);
+      }
+
+      :root[data-theme="dark"] .drop-target-pill[data-selected="true"] {
+        background: rgba(116, 192, 252, 0.16);
+      }
+
+      .drop-target-pill[data-drag-hover="true"] {
+        border-color: var(--hud-dot-drop);
+        background: rgba(28, 109, 208, 0.22);
+        box-shadow: 0 0 0 2px rgba(28, 109, 208, 0.25);
+        transform: scale(1.03);
+      }
+
+      :root[data-theme="dark"] .drop-target-pill[data-drag-hover="true"] {
+        background: rgba(116, 192, 252, 0.26);
+        box-shadow: 0 0 0 2px rgba(116, 192, 252, 0.3);
+      }
+
+      .drop-target-pill-avatar {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 16px;
+        height: 16px;
+        border-radius: 999px;
+        background: var(--hud-control);
+        font-size: 9.5px;
+        font-weight: 600;
+      }
+
+      .drop-target-pill-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .drop-zone {
+        flex: 1;
+        min-height: 58px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        padding: 8px 10px;
+        border: 1.5px dashed var(--hud-dot-drop);
+        border-radius: 12px;
+        background: var(--hud-bg-elevated);
+        text-align: center;
+      }
+
+      .drop-zone-title {
+        flex: none;
+        font-weight: 600;
+        color: var(--hud-ink);
+        font-size: 13px;
+        line-height: 1.4;
+      }
+
+      .drop-zone-sub {
+        flex: none;
+        color: var(--hud-muted);
+        font-size: 11.5px;
+        line-height: 1.4;
+      }
+
+      .inline-feedback {
+        flex: none;
+        min-height: 17px;
+        margin: 0;
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: var(--hud-muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .inline-feedback[data-tone="ok"] {
+        color: var(--hud-risk-low-ink);
+        font-weight: 500;
+      }
+
+      .inline-feedback[data-tone="error"] {
+        color: var(--hud-risk-high-ink);
+        font-weight: 500;
+      }
+
+      /* Decision confirmation hold panel */
+      .decision-confirm-panel {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 14px 16px;
+      }
+
+      .confirm-icon {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 28px;
+        height: 28px;
+        border-radius: 999px;
+        background: var(--hud-risk-low-bg);
+        color: var(--hud-risk-low-ink);
+        font-size: 14px;
+        font-weight: 700;
+      }
+
+      .decision-confirm-panel[data-decision="deny"] .confirm-icon {
+        background: var(--hud-risk-high-bg);
+        color: var(--hud-risk-high-ink);
+      }
+
+      .confirm-copy {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .confirm-title {
+        flex: none;
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.4;
+        font-weight: 600;
+        color: var(--hud-risk-low-ink);
+      }
+
+      .decision-confirm-panel[data-decision="deny"] .confirm-title {
+        color: var(--hud-risk-high-ink);
+      }
+
+      .confirm-subtitle {
+        flex: none;
+        margin: 0;
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: var(--hud-muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* Needs You panel */
+      .needs-you-panel {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 9px 14px 11px 18px;
+      }
+
+      .risk-strip {
+        position: absolute;
+        top: 8px;
+        bottom: 8px;
+        left: 6px;
+        width: 4px;
+        border-radius: 999px;
+        background: var(--hud-risk-medium-strip);
+      }
+
+      .needs-you-panel[data-risk="low"] .risk-strip {
+        background: var(--hud-risk-low-strip);
+      }
+
+      .needs-you-panel[data-risk="medium"] .risk-strip {
+        background: var(--hud-risk-medium-strip);
+      }
+
+      .needs-you-panel[data-risk="high"] .risk-strip {
+        background: var(--hud-risk-high-strip);
+      }
+
+      .ny-header {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .ny-meta {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        max-width: 100%;
+      }
+
+      .risk-badge {
+        flex: none;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        background: var(--hud-risk-medium-bg);
+        color: var(--hud-risk-medium-ink);
+      }
+
+      .needs-you-panel[data-risk="low"] .risk-badge {
+        background: var(--hud-risk-low-bg);
+        color: var(--hud-risk-low-ink);
+      }
+
+      .needs-you-panel[data-risk="high"] .risk-badge {
+        background: var(--hud-risk-high-bg);
+        color: var(--hud-risk-high-ink);
+      }
+
+      .ny-requester {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--hud-muted);
+        font-size: 11.5px;
+      }
+
+      .pager {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 2px;
+      }
+
+      .pager-count {
+        color: var(--hud-muted);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        padding: 0 3px;
+      }
+
+      .ny-title {
+        flex: none;
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.45;
+        font-weight: 600;
+        color: var(--hud-ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .ny-summary {
+        flex: none;
+        margin: 0;
+        padding: 5px 8px;
+        border-radius: 8px;
+        background: var(--hud-bg-elevated);
+        border: 1px solid var(--hud-border);
+        color: var(--hud-body);
+        font-size: 11.5px;
+        line-height: 1.4;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .high-risk-banner {
+        flex: none;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 6px 9px;
+        border-radius: 9px;
+        background: var(--hud-risk-high-bg);
+        border: 1px solid var(--hud-risk-high-strip);
+      }
+
+      .high-risk-text {
+        flex: none;
+        margin: 0;
+        font-size: 11.5px;
+        line-height: 1.38;
+        color: var(--hud-risk-high-ink);
+        font-weight: 500;
+      }
+
+      .ny-actions {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: auto;
+      }
+
+      .btn {
+        padding: 5px 11px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          background-color 120ms ease,
+          border-color 120ms ease,
+          opacity 120ms ease;
+      }
+
+      .btn:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+
+      .btn-primary {
+        background: var(--hud-action);
+        color: var(--hud-action-ink);
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: var(--hud-action-hover);
+      }
+
+      .btn-danger {
+        background: var(--hud-risk-high-strip);
+        color: var(--hud-danger-ink);
+      }
+
+      .btn-danger:hover:not(:disabled) {
+        filter: brightness(0.92);
+      }
+
+      .btn-secondary {
+        background: var(--hud-control);
+        border-color: var(--hud-border);
+        color: var(--hud-ink);
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background: var(--hud-control-hover);
+      }
+
+      .btn-link {
+        margin-left: auto;
+        padding: 5px 8px;
+        background: transparent;
+        color: var(--hud-muted);
+      }
+
+      .btn-link:hover:not(:disabled) {
+        background: var(--hud-control);
+        color: var(--hud-ink);
+      }
+
+      .shortcut-hint {
+        flex: none;
+        color: var(--hud-muted);
+        font-size: 10.5px;
+        line-height: 1.4;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      @keyframes hud-breathe {
+        0%,
+        100% {
+          opacity: 0.55;
+          transform: scale(0.95);
+        }
+        50% {
+          opacity: 1;
+          transform: scale(1.08);
+        }
+      }
+
+      @keyframes hud-pulse {
+        0%,
+        100% {
+          opacity: 0.65;
+          transform: scale(0.92);
+        }
+        50% {
+          opacity: 1;
+          transform: scale(1.18);
+        }
+      }
+
+      @keyframes hud-drawer-in {
+        from {
+          opacity: 0;
+          transform: translateY(-4px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .island,
+        .drawer,
+        .icon-btn,
+        .btn,
+        .drop-target-pill,
+        .status-dot {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <section
+      class="island"
+      id="island"
+      data-state="ambient"
+      data-expanded="false"
+      role="region"
+      data-t-aria-label="pageTitle"
+    >
+      <header class="pill-row" id="pill-row">
+        <div class="pill-leading">
+          <span class="status-dot" id="status-dot" data-tone="online"></span>
+          <span class="agent-badge" id="agent-badge" hidden>A</span>
+          <div class="pill-text">
+            <span
+              class="pill-primary"
+              id="pill-primary"
+              data-t="ambientIdle"
+            ></span>
+            <span class="pill-secondary" id="pill-secondary" hidden></span>
+            <span class="count-pill" id="count-pill" hidden></span>
+          </div>
+        </div>
+        <div class="pill-controls">
+          <button
+            class="icon-btn"
+            id="toggle-expand-btn"
+            type="button"
+            hidden
+            data-t-title="expandHud"
+            data-t-aria-label="expandHud"
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M4 6.5L8 10.5L12 6.5"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button
+            class="icon-btn"
+            id="open-drop-btn"
+            type="button"
+            data-t-title="openDropPanel"
+            data-t-aria-label="openDropPanel"
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8 10.5V3M8 3L5.25 5.75M8 3L10.75 5.75M3 12.5H13"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button
+            class="icon-btn"
+            id="reset-pos-btn"
+            type="button"
+            hidden
+            data-t-title="resetPosition"
+            data-t-aria-label="resetPosition"
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8 2.5V6.5M8 2.5L5.75 4.75M8 2.5L10.25 4.75M3 12.5H13"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button
+            class="icon-btn"
+            id="hide-btn"
+            type="button"
+            data-t-title="hideHud"
+            data-t-aria-label="hideHud"
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="drawer" id="drawer" hidden>
+        <div class="drop-panel" id="drop-panel" hidden>
+          <div class="drop-header">
+            <span class="drop-target-label" data-t="dropTargetLabel"></span>
+            <button
+              class="icon-btn drop-close-btn"
+              id="drop-close-btn"
+              type="button"
+              data-t-title="closeDropPanel"
+              data-t-aria-label="closeDropPanel"
+            >
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+          <div
+            class="drop-targets"
+            id="drop-targets"
+            role="group"
+            data-t-aria-label="dropTargetLabel"
+          ></div>
+          <div class="drop-zone" id="drop-zone">
+            <div
+              class="drop-zone-title"
+              id="drop-zone-title"
+              data-t="dropTitle"
+            ></div>
+            <div
+              class="drop-zone-sub"
+              id="drop-zone-sub"
+              data-t="dropSubtitle"
+            ></div>
+          </div>
+          <p
+            class="inline-feedback"
+            id="drop-status"
+            role="status"
+            aria-live="polite"
+          ></p>
+        </div>
+
+        <div
+          class="decision-confirm-panel"
+          id="decision-confirm-panel"
+          data-decision="approve"
+          hidden
+        >
+          <span class="confirm-icon" id="confirm-icon" aria-hidden="true"
+            >✓</span
+          >
+          <div class="confirm-copy">
+            <p class="confirm-title" id="confirm-title"></p>
+            <p class="confirm-subtitle" id="confirm-subtitle" hidden></p>
+          </div>
+        </div>
+
+        <div
+          class="needs-you-panel"
+          id="needs-you-panel"
+          data-risk="medium"
+          hidden
+        >
+          <div class="risk-strip" aria-hidden="true"></div>
+          <div class="ny-header">
+            <div class="ny-meta">
+              <span class="risk-badge" id="ny-risk-badge"></span>
+              <span class="ny-requester" id="ny-requester"></span>
+            </div>
+            <div class="pager" id="ny-pager" hidden>
+              <button
+                class="icon-btn"
+                id="ny-prev"
+                type="button"
+                data-t-title="prevItem"
+                data-t-aria-label="prevItem"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M10 4L6 8L10 12"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+              <span class="pager-count" id="ny-pager-count"></span>
+              <button
+                class="icon-btn"
+                id="ny-next"
+                type="button"
+                data-t-title="nextItem"
+                data-t-aria-label="nextItem"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6 4L10 8L6 12"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <p class="ny-title" id="ny-title"></p>
+          <p class="ny-summary" id="ny-action-summary" hidden></p>
+
+          <div class="high-risk-banner" id="ny-high-risk-banner" hidden>
+            <p class="high-risk-text" data-t="highRiskNotice"></p>
+          </div>
+
+          <div class="ny-actions" id="ny-primary-actions">
+            <button
+              class="btn btn-primary"
+              id="ny-approve-btn"
+              type="button"
+              data-t="approve"
+            ></button>
+            <button
+              class="btn btn-primary"
+              id="ny-high-open-btn"
+              type="button"
+              hidden
+              data-t="openInLinger"
+            ></button>
+            <button
+              class="btn btn-secondary"
+              id="ny-decline-btn"
+              type="button"
+              data-t="decline"
+            ></button>
+            <button
+              class="btn btn-link"
+              id="ny-open-btn"
+              type="button"
+              data-t="openInLinger"
+            ></button>
+          </div>
+
+          <p
+            class="inline-feedback"
+            id="ny-status"
+            role="status"
+            aria-live="polite"
+            hidden
+          ></p>
+          <div class="shortcut-hint" id="shortcut-hint"></div>
+        </div>
+      </div>
+    </section>
+
+    <script>
+      const DROP_CONFIRM_MS = 1_500;
+      const DROP_ERROR_COLLAPSE_MS = 3_000;
+      const DECISION_CONFIRM_MS = 1_200;
+      const MAX_DROP_TARGET_PILLS = 5;
+
+      const island = document.getElementById("island");
+      const statusDot = document.getElementById("status-dot");
+      const agentBadge = document.getElementById("agent-badge");
+      const pillPrimary = document.getElementById("pill-primary");
+      const pillSecondary = document.getElementById("pill-secondary");
+      const countPill = document.getElementById("count-pill");
+      const toggleExpandBtn = document.getElementById("toggle-expand-btn");
+      const openDropBtn = document.getElementById("open-drop-btn");
+      const resetPosBtn = document.getElementById("reset-pos-btn");
+      const hideBtn = document.getElementById("hide-btn");
+      const drawer = document.getElementById("drawer");
+      const dropPanel = document.getElementById("drop-panel");
+      const dropCloseBtn = document.getElementById("drop-close-btn");
+      const dropTargetsEl = document.getElementById("drop-targets");
+      const dropStatus = document.getElementById("drop-status");
+      const decisionConfirmPanel = document.getElementById(
+        "decision-confirm-panel",
+      );
+      const confirmIcon = document.getElementById("confirm-icon");
+      const confirmTitle = document.getElementById("confirm-title");
+      const confirmSubtitle = document.getElementById("confirm-subtitle");
+      const needsYouPanel = document.getElementById("needs-you-panel");
+      const nyRiskBadge = document.getElementById("ny-risk-badge");
+      const nyRequester = document.getElementById("ny-requester");
+      const nyPager = document.getElementById("ny-pager");
+      const nyPagerCount = document.getElementById("ny-pager-count");
+      const nyPrevBtn = document.getElementById("ny-prev");
+      const nyNextBtn = document.getElementById("ny-next");
+      const nyTitle = document.getElementById("ny-title");
+      const nyActionSummary = document.getElementById("ny-action-summary");
+      const nyHighRiskBanner = document.getElementById("ny-high-risk-banner");
+      const nyHighOpenBtn = document.getElementById("ny-high-open-btn");
+      const nyApproveBtn = document.getElementById("ny-approve-btn");
+      const nyDeclineBtn = document.getElementById("ny-decline-btn");
+      const nyOpenBtn = document.getElementById("ny-open-btn");
+      const nyStatus = document.getElementById("ny-status");
+      const shortcutHint = document.getElementById("shortcut-hint");
+
+      let snapshot = {
+        state: "ambient",
+        theme: "light",
+        inset: 16,
+        anchor: "top-center",
+        hasCustomPosition: false,
+        online: true,
+        statusTone: "online",
+        statusLabel: "",
+        needsYouItems: [],
+        dropTargets: [],
+      };
+      let activeIndex = 0;
+      let deciding = false;
+      let uploading = false;
+      let dragDepth = 0;
+      let dropConfirmTimer = null;
+      let dropErrorTimer = null;
+      let decisionFeedbackTimer = null;
+      let lastExpandedIpcKey = "";
+
+      const syncExpandedIpc = (expanded, height, options) => {
+        const collapsedSig =
+          options &&
+          Object.prototype.hasOwnProperty.call(
+            options,
+            "collapsedNeedsYouSignature",
+          )
+            ? options.collapsedNeedsYouSignature
+            : undefined;
+        const key = JSON.stringify([expanded, height ?? null, collapsedSig]);
+        if (key === lastExpandedIpcKey) return;
+        lastExpandedIpcKey = key;
+        if (options !== undefined) {
+          window.lingerHudIsland?.setExpanded(expanded, height, options);
+        } else if (height !== undefined) {
+          window.lingerHudIsland?.setExpanded(expanded, height);
+        } else {
+          window.lingerHudIsland?.setExpanded(expanded);
+        }
+      };
+      let userCollapsedNeedsYou = false;
+      let collapsedNeedsYouIds = new Set();
+      let selectedTargetRoomId = "";
+
+      const isMac = () =>
+        window.lingerHudIsland?.platform === "darwin" ||
+        /Mac/i.test(navigator.platform || navigator.userAgent);
+
+      const initialsFor = (label) => {
+        const trimmed = (label || "A").trim();
+        return (trimmed[0] || "A").toUpperCase();
+      };
+
+      const isHighRiskItem = (item) =>
+        Boolean(item) &&
+        (item.riskTier === "high" || item.requiresSecondStepConfirm);
+
+      const needsYouSignature = (items) => {
+        if (!Array.isArray(items) || items.length === 0) return "";
+        return [...new Set(items.map((item) => item.decisionId))]
+          .sort()
+          .join(",");
+      };
+
+      const currentItem = () => {
+        const items = snapshot.needsYouItems || [];
+        if (items.length === 0) return null;
+        if (activeIndex >= items.length) activeIndex = 0;
+        if (activeIndex < 0) activeIndex = items.length - 1;
+        return items[activeIndex] || null;
+      };
+
+      const clearDropTimers = () => {
+        if (dropConfirmTimer) {
+          clearTimeout(dropConfirmTimer);
+          dropConfirmTimer = null;
+        }
+        if (dropErrorTimer) {
+          clearTimeout(dropErrorTimer);
+          dropErrorTimer = null;
+        }
+      };
+
+      const clearTimers = () => {
+        clearDropTimers();
+        if (decisionFeedbackTimer) {
+          clearTimeout(decisionFeedbackTimer);
+          decisionFeedbackTimer = null;
+        }
+      };
+
+      const setDropFeedback = (text, tone) => {
+        dropStatus.textContent = text;
+        if (tone) dropStatus.dataset.tone = tone;
+        else delete dropStatus.dataset.tone;
+      };
+
+      const setDecisionFeedback = (text, tone) => {
+        nyStatus.textContent = text;
+        nyStatus.hidden = !text;
+        if (tone) nyStatus.dataset.tone = tone;
+        else delete nyStatus.dataset.tone;
+      };
+
+      const updateSelectedDropPill = () => {
+        for (const pill of dropTargetsEl.querySelectorAll(
+          ".drop-target-pill",
+        )) {
+          const selected =
+            (pill.dataset.roomId || "") === (selectedTargetRoomId || "");
+          pill.dataset.selected = selected ? "true" : "false";
+          pill.setAttribute("aria-pressed", selected ? "true" : "false");
+        }
+      };
+
+      const clearDropPillHover = () => {
+        for (const pill of dropTargetsEl.querySelectorAll(
+          ".drop-target-pill",
+        )) {
+          delete pill.dataset.dragHover;
+        }
+      };
+
+      const dismissDropPanel = () => {
+        if (uploading) return;
+        clearDropTimers();
+        dragDepth = 0;
+        clearDropPillHover();
+        setDropFeedback("", "");
+        window.lingerHudIsland?.setDropActive?.(false);
+      };
+
+      const armDropErrorCollapse = () => {
+        if (dropErrorTimer) clearTimeout(dropErrorTimer);
+        dropErrorTimer = setTimeout(() => {
+          dropErrorTimer = null;
+          dragDepth = 0;
+          clearDropPillHover();
+          setDropFeedback("", "");
+          window.lingerHudIsland?.setDropActive?.(false);
+        }, DROP_ERROR_COLLAPSE_MS);
+      };
+
+      const syncDropTargets = () => {
+        const targets = (snapshot.dropTargets || []).slice(
+          0,
+          MAX_DROP_TARGET_PILLS,
+        );
+        const list =
+          targets.length > 0
+            ? targets
+            : [{ roomId: "", label: "Another Me", isDefault: true }];
+        const previous = selectedTargetRoomId;
+        const matched = list.find((item) => item.roomId === previous);
+        const preferred =
+          matched || list.find((item) => item.isDefault) || list[0];
+        selectedTargetRoomId = preferred ? preferred.roomId : "";
+
+        const signature = list
+          .map((item) => `${item.roomId}\0${item.label}`)
+          .join("\n");
+        if (dropTargetsEl.dataset.signature === signature) {
+          updateSelectedDropPill();
+          return;
+        }
+        dropTargetsEl.dataset.signature = signature;
+        dropTargetsEl.innerHTML = "";
+
+        for (const target of list) {
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "drop-target-pill";
+          pill.dataset.roomId = target.roomId;
+          pill.title = target.label;
+
+          const avatar = document.createElement("span");
+          avatar.className = "drop-target-pill-avatar";
+          avatar.setAttribute("aria-hidden", "true");
+          avatar.textContent = initialsFor(target.label);
+
+          const name = document.createElement("span");
+          name.className = "drop-target-pill-name";
+          name.textContent = target.label;
+
+          pill.append(avatar, name);
+
+          pill.addEventListener("click", () => {
+            selectedTargetRoomId = target.roomId;
+            updateSelectedDropPill();
+          });
+
+          pill.addEventListener("dragenter", (event) => {
+            event.preventDefault();
+            selectedTargetRoomId = target.roomId;
+            clearDropPillHover();
+            pill.dataset.dragHover = "true";
+            updateSelectedDropPill();
+          });
+
+          pill.addEventListener("dragover", (event) => {
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+            selectedTargetRoomId = target.roomId;
+            clearDropPillHover();
+            pill.dataset.dragHover = "true";
+            updateSelectedDropPill();
+          });
+
+          pill.addEventListener("dragleave", () => {
+            delete pill.dataset.dragHover;
+          });
+
+          pill.addEventListener("drop", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            dragDepth = 0;
+            clearDropPillHover();
+            selectedTargetRoomId = target.roomId;
+            updateSelectedDropPill();
+            void handleDropFiles(event.dataTransfer?.files, target.roomId);
+          });
+
+          dropTargetsEl.appendChild(pill);
+        }
+        updateSelectedDropPill();
+      };
+
+      const computeNeedsYouHeight = (item) => {
+        const hasSummary =
+          Boolean(item.actionSummary) &&
+          (item.riskTier === "medium" || item.riskTier === "high");
+        const hasStatus = !nyStatus.hidden && Boolean(nyStatus.textContent);
+        if (isHighRiskItem(item)) {
+          if (hasSummary) return hasStatus ? 296 : 284;
+          return hasStatus ? 268 : 252;
+        }
+        if (hasSummary) {
+          return hasStatus ? 260 : 240;
+        }
+        return hasStatus ? 236 : 216;
+      };
+
+      const render = () => {
+        document.documentElement.dataset.theme = snapshot.theme || "light";
+        document.documentElement.style.setProperty(
+          "--hud-inset",
+          `${Number.isFinite(snapshot.inset) ? snapshot.inset : 16}px`,
+        );
+
+        const state = snapshot.state || "ambient";
+        const item = currentItem();
+        const decisionFeedback =
+          state === "needs_you" && item === null
+            ? snapshot.decisionFeedback || null
+            : null;
+        const showNeedsYouDrawer =
+          state === "needs_you" && item !== null && !userCollapsedNeedsYou;
+        const showDecisionConfirm = decisionFeedback !== null;
+        const showDropDrawer = state === "drop_hungry";
+        const expanded =
+          showDropDrawer || showNeedsYouDrawer || showDecisionConfirm;
+
+        island.dataset.state = state;
+        island.dataset.expanded = expanded ? "true" : "false";
+        drawer.hidden = !expanded;
+        dropPanel.hidden = !showDropDrawer;
+        decisionConfirmPanel.hidden = !showDecisionConfirm;
+        needsYouPanel.hidden = !showNeedsYouDrawer;
+
+        delete statusDot.dataset.risk;
+        agentBadge.hidden = true;
+        pillSecondary.hidden = true;
+        countPill.hidden = true;
+        toggleExpandBtn.hidden = state !== "needs_you" || !item;
+        openDropBtn.hidden = state !== "ambient" && state !== "live_pulse";
+        resetPosBtn.hidden = !snapshot.hasCustomPosition;
+
+        if (state === "handoff_ghost") {
+          statusDot.dataset.tone = "offline";
+          pillPrimary.textContent = t("handoffGhost");
+        } else if (state === "drop_hungry") {
+          statusDot.dataset.tone = "drop";
+          pillPrimary.textContent = t("dropTitle");
+          dropCloseBtn.disabled = uploading;
+          syncDropTargets();
+        } else if (state === "needs_you" && item) {
+          statusDot.dataset.tone = "busy";
+          statusDot.dataset.risk = item.riskTier;
+          agentBadge.hidden = false;
+          agentBadge.textContent = initialsFor(item.requesterName);
+          pillPrimary.textContent = `${item.requesterName} · ${t("needsYouBadge")}`;
+          const total = snapshot.needsYouItems.length;
+          if (total > 1) {
+            countPill.hidden = false;
+            countPill.textContent = `${activeIndex + 1}/${total}`;
+          }
+          const expandLabel = t(
+            showNeedsYouDrawer ? "collapseHud" : "expandHud",
+          );
+          toggleExpandBtn.setAttribute("title", expandLabel);
+          toggleExpandBtn.setAttribute("aria-label", expandLabel);
+          renderNeedsYou(item);
+        } else if (showDecisionConfirm) {
+          const approved = decisionFeedback.decision === "approve";
+          const label = t(approved ? "approvedDone" : "declinedDone");
+          statusDot.dataset.tone = approved ? "online" : "error";
+          agentBadge.hidden = false;
+          agentBadge.textContent = initialsFor(decisionFeedback.requesterName);
+          pillPrimary.textContent = label;
+          decisionConfirmPanel.dataset.decision = decisionFeedback.decision;
+          confirmIcon.textContent = approved ? "✓" : "✕";
+          confirmTitle.textContent = label;
+          confirmSubtitle.textContent = decisionFeedback.title || "";
+          confirmSubtitle.hidden = !decisionFeedback.title;
+        } else if (state === "live_pulse" && snapshot.livePulse) {
+          const pulse = snapshot.livePulse;
+          statusDot.dataset.tone = pulse.completedRecently ? "online" : "busy";
+          agentBadge.hidden = false;
+          agentBadge.textContent = initialsFor(pulse.primaryAgentLabel);
+          const actionText = pulse.completedRecently
+            ? t("completedAction")
+            : pulse.actionLabel || t("runningAction");
+          const progressText =
+            pulse.progressCurrent !== undefined &&
+            pulse.progressTotal !== undefined &&
+            pulse.progressTotal > 0
+              ? ` ${pulse.progressCurrent}/${pulse.progressTotal}`
+              : "";
+          pillPrimary.textContent = `${pulse.primaryAgentLabel} · ${actionText}`;
+          if (progressText) {
+            pillSecondary.hidden = false;
+            pillSecondary.textContent = progressText.trim();
+          }
+          if (pulse.extraCount > 0) {
+            countPill.hidden = false;
+            countPill.textContent = t("extraCountBadge", {
+              count: pulse.extraCount,
+            });
+          }
+        } else {
+          const tone =
+            snapshot.statusTone || (snapshot.online ? "online" : "offline");
+          statusDot.dataset.tone = tone;
+          pillPrimary.textContent =
+            snapshot.statusLabel ||
+            t(
+              tone === "setup"
+                ? "ambientSetup"
+                : snapshot.online
+                  ? "ambientIdle"
+                  : "ambientOffline",
+            );
+        }
+
+        if (state === "needs_you" && item) {
+          const expandedHeight = computeNeedsYouHeight(item);
+          syncExpandedIpc(
+            showNeedsYouDrawer,
+            showNeedsYouDrawer ? expandedHeight : undefined,
+            {
+              collapsedNeedsYouSignature: userCollapsedNeedsYou
+                ? needsYouSignature(snapshot.needsYouItems)
+                : null,
+            },
+          );
+        } else if (showDecisionConfirm) {
+          syncExpandedIpc(true, 136);
+        } else if (state === "drop_hungry") {
+          const targetsCount = Math.min(
+            MAX_DROP_TARGET_PILLS,
+            (snapshot.dropTargets || []).length,
+          );
+          const dropHeight = targetsCount > 2 ? 292 : 248;
+          syncExpandedIpc(true, dropHeight);
+        } else {
+          syncExpandedIpc(false);
+        }
+      };
+
+      const renderNeedsYou = (item) => {
+        needsYouPanel.dataset.risk = item.riskTier;
+        const highRisk = isHighRiskItem(item);
+        const riskKey =
+          item.riskTier === "high"
+            ? "riskHigh"
+            : item.riskTier === "low"
+              ? "riskLow"
+              : "riskMedium";
+        nyRiskBadge.textContent = t(riskKey);
+        nyRequester.textContent = item.roomName
+          ? `${item.requesterName} · ${item.roomName}`
+          : item.requesterName;
+
+        const total = snapshot.needsYouItems.length;
+        nyPager.hidden = total <= 1;
+        nyPagerCount.textContent = `${activeIndex + 1} / ${total}`;
+
+        nyTitle.textContent = item.title;
+        const showSummary =
+          Boolean(item.actionSummary) &&
+          (item.riskTier === "medium" || item.riskTier === "high");
+        nyActionSummary.hidden = !showSummary;
+        nyActionSummary.textContent = showSummary ? item.actionSummary : "";
+
+        nyHighRiskBanner.hidden = !highRisk;
+
+        if (highRisk) {
+          nyApproveBtn.hidden = true;
+          nyHighOpenBtn.hidden = false;
+          nyDeclineBtn.hidden = !item.canInlineApprove;
+          nyDeclineBtn.className = "btn btn-danger";
+          nyOpenBtn.hidden = true;
+        } else {
+          nyApproveBtn.hidden = !item.canInlineApprove;
+          nyApproveBtn.textContent = t("approve");
+          nyHighOpenBtn.hidden = item.canInlineApprove;
+          nyDeclineBtn.hidden = !item.canInlineApprove;
+          nyDeclineBtn.className = "btn btn-secondary";
+          nyOpenBtn.hidden = !item.canInlineApprove;
+        }
+
+        nyApproveBtn.disabled = deciding;
+        nyDeclineBtn.disabled = deciding;
+        nyHighOpenBtn.disabled = deciding;
+        nyOpenBtn.disabled = deciding;
+
+        const mac = isMac();
+        shortcutHint.textContent = highRisk
+          ? t(mac ? "shortcutHintHighMac" : "shortcutHintHighOther")
+          : t(mac ? "shortcutHintMac" : "shortcutHintOther");
+      };
+
+      const submitDecision = async (decision) => {
+        const item = currentItem();
+        if (!item || deciding || !item.canInlineApprove) return;
+        if (decision === "approve" && isHighRiskItem(item)) return;
+        deciding = true;
+        setDecisionFeedback(t("deciding"), "");
+        render();
+        try {
+          const result = await window.lingerHudIsland.decide({
+            decisionId: item.decisionId,
+            expectedVersion: item.expectedVersion,
+            decision,
+          });
+          if (result.ok) {
+            setDecisionFeedback(
+              t(decision === "approve" ? "approvedDone" : "declinedDone"),
+              "ok",
+            );
+            if (decisionFeedbackTimer) clearTimeout(decisionFeedbackTimer);
+            decisionFeedbackTimer = setTimeout(() => {
+              decisionFeedbackTimer = null;
+              setDecisionFeedback("", "");
+              render();
+            }, DECISION_CONFIRM_MS);
+            return;
+          }
+          setDecisionFeedback(result.message || t("decisionFailed"), "error");
+        } catch {
+          setDecisionFeedback(t("decisionFailed"), "error");
+        } finally {
+          deciding = false;
+          render();
+        }
+      };
+
+      const handleDropFiles = async (fileList, explicitRoomId) => {
+        if (uploading) return;
+        clearDropTimers();
+        const files = Array.from(fileList || []);
+        const filePaths = window.lingerHudIsland?.resolveFilePaths
+          ? window.lingerHudIsland.resolveFilePaths(files)
+          : [];
+        if (filePaths.length === 0) {
+          setDropFeedback(t("dropNoFiles"), "error");
+          armDropErrorCollapse();
+          return;
+        }
+        const targetRoomId =
+          explicitRoomId !== undefined
+            ? explicitRoomId
+            : selectedTargetRoomId || "";
+        uploading = true;
+        dropCloseBtn.disabled = true;
+        setDropFeedback(t("dropUploading"), "");
+        try {
+          const result = await window.lingerHudIsland.handoffFiles({
+            targetRoomId,
+            filePaths,
+          });
+          if (result.ok) {
+            setDropFeedback(
+              t("handedOffTo", { name: result.targetName }),
+              "ok",
+            );
+            dropConfirmTimer = setTimeout(() => {
+              dropConfirmTimer = null;
+              setDropFeedback("", "");
+              window.lingerHudIsland?.setDropActive?.(false);
+            }, DROP_CONFIRM_MS);
+            return;
+          }
+          setDropFeedback(result.message || t("dropFailed"), "error");
+          armDropErrorCollapse();
+        } catch {
+          setDropFeedback(t("dropFailed"), "error");
+          armDropErrorCollapse();
+        } finally {
+          uploading = false;
+          dropCloseBtn.disabled = false;
+        }
+      };
+
+      const collapseNeedsYou = () => {
+        userCollapsedNeedsYou = true;
+        collapsedNeedsYouIds = new Set(
+          (snapshot.needsYouItems || []).map((i) => i.decisionId),
+        );
+        render();
+      };
+
+      const expandNeedsYou = () => {
+        userCollapsedNeedsYou = false;
+        collapsedNeedsYouIds.clear();
+        render();
+      };
+
+      const cycleItem = (delta) => {
+        const items = snapshot.needsYouItems || [];
+        if (items.length <= 1) return;
+        activeIndex = (activeIndex + delta + items.length) % items.length;
+        setDecisionFeedback("", "");
+        render();
+      };
+
+      // User interactions (explicit click focuses the HUD).
+      island.addEventListener("mousedown", () => {
+        window.lingerHudIsland?.focusSelf?.();
+      });
+
+      toggleExpandBtn.addEventListener("click", () => {
+        if (userCollapsedNeedsYou) expandNeedsYou();
+        else collapseNeedsYou();
+      });
+
+      openDropBtn.addEventListener("click", () => {
+        clearDropTimers();
+        setDropFeedback("", "");
+        window.lingerHudIsland?.setDropActive?.(true);
+      });
+
+      dropCloseBtn.addEventListener("click", dismissDropPanel);
+
+      resetPosBtn.addEventListener("click", () => {
+        window.lingerHudIsland?.resetPosition?.();
+      });
+
+      hideBtn.addEventListener("click", () => {
+        clearTimers();
+        window.lingerHudIsland?.hide?.();
+      });
+
+      nyPrevBtn.addEventListener("click", () => cycleItem(-1));
+      nyNextBtn.addEventListener("click", () => cycleItem(1));
+
+      nyApproveBtn.addEventListener("click", () => {
+        void submitDecision("approve");
+      });
+
+      nyDeclineBtn.addEventListener("click", () => {
+        void submitDecision("deny");
+      });
+
+      const openCurrentInLinger = () => {
+        const item = currentItem();
+        window.lingerHudIsland?.openInLinger?.(
+          item
+            ? { roomId: item.roomId, decisionId: item.decisionId }
+            : undefined,
+        );
+      };
+
+      nyOpenBtn.addEventListener("click", openCurrentInLinger);
+      nyHighOpenBtn.addEventListener("click", openCurrentInLinger);
+
+      // Drag-and-drop file handoff.
+      document.addEventListener("dragenter", (event) => {
+        event.preventDefault();
+        dragDepth += 1;
+        if (dragDepth === 1) {
+          clearDropTimers();
+          setDropFeedback("", "");
+          window.lingerHudIsland?.setDropActive?.(true);
+        }
+      });
+
+      document.addEventListener("dragover", (event) => {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+      });
+
+      document.addEventListener("dragleave", (event) => {
+        event.preventDefault();
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (
+          dragDepth === 0 &&
+          !uploading &&
+          !dropConfirmTimer &&
+          !dropErrorTimer
+        ) {
+          clearDropPillHover();
+          window.lingerHudIsland?.setDropActive?.(false);
+        }
+      });
+
+      document.addEventListener("drop", (event) => {
+        event.preventDefault();
+        dragDepth = 0;
+        clearDropPillHover();
+        const pill =
+          event.target && typeof event.target.closest === "function"
+            ? event.target.closest(".drop-target-pill")
+            : null;
+        const explicitRoomId = pill ? pill.dataset.roomId || "" : undefined;
+        if (explicitRoomId !== undefined) {
+          selectedTargetRoomId = explicitRoomId;
+          updateSelectedDropPill();
+        }
+        void handleDropFiles(event.dataTransfer?.files, explicitRoomId);
+      });
+
+      // Keyboard controls when focused.
+      document.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        const item = currentItem();
+        if (event.key === "Escape") {
+          event.preventDefault();
+          if (snapshot.state === "drop_hungry") {
+            dismissDropPanel();
+            return;
+          }
+          if (
+            snapshot.state === "needs_you" &&
+            item &&
+            !userCollapsedNeedsYou
+          ) {
+            collapseNeedsYou();
+            return;
+          }
+          syncExpandedIpc(false);
+          return;
+        }
+        if (snapshot.state !== "needs_you" || !item || userCollapsedNeedsYou) {
+          return;
+        }
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          cycleItem(-1);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          cycleItem(1);
+        } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          // High-risk items never allow keyboard approval from the HUD.
+          if (item.canInlineApprove && !isHighRiskItem(item)) {
+            void submitDecision("approve");
+          }
+        } else if (
+          event.key === "Backspace" &&
+          (event.metaKey || event.ctrlKey)
+        ) {
+          event.preventDefault();
+          if (item.canInlineApprove) {
+            void submitDecision("deny");
+          }
+        }
+      });
+
+      const applySnapshot = (next) => {
+        if (!next) return;
+        const nextItems = next.needsYouItems || [];
+        if (nextItems.length === 0) {
+          userCollapsedNeedsYou = false;
+          collapsedNeedsYouIds.clear();
+        } else if (userCollapsedNeedsYou) {
+          const hasUnseen = nextItems.some(
+            (entry) => !collapsedNeedsYouIds.has(entry.decisionId),
+          );
+          if (hasUnseen) {
+            userCollapsedNeedsYou = false;
+            collapsedNeedsYouIds.clear();
+          } else {
+            collapsedNeedsYouIds = new Set(
+              nextItems.map((entry) => entry.decisionId),
+            );
+          }
+        }
+        if (next.state !== "drop_hungry") {
+          clearDropTimers();
+          dragDepth = 0;
+          clearDropPillHover();
+        }
+        snapshot = next;
+        render();
+      };
+
+      window.lingerHudIsland?.onStateChanged?.(applySnapshot);
+      window.lingerHudIsland?.onLanguageChanged?.((payload) => {
+        if (!payload || !payload.messages) return;
+        MESSAGES.language = payload.language;
+        MESSAGES.messages = payload.messages;
+        document.documentElement.lang = payload.language;
+        for (const el of document.querySelectorAll("[data-t]"))
+          el.textContent = t(el.dataset.t);
+        for (const attribute of ["title", "aria-label", "placeholder", "alt"])
+          for (const el of document.querySelectorAll(`[data-t-${attribute}]`))
+            el.setAttribute(
+              attribute,
+              t(el.getAttribute(`data-t-${attribute}`)),
+            );
+        render();
+      });
+
+      void window.lingerHudIsland
+        ?.getSnapshot?.()
+        .then(applySnapshot)
+        .catch(() => render());
+    </script>
+  </body>
+</html>

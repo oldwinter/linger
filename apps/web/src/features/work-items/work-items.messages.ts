@@ -265,4 +265,48 @@ export const workItemsMessages = defineMessages("workItems", {
   mandateStoryCreated: "Created by Another Me under “{rule}”.",
   mandateStoryCreatedAndHandedOff:
     "Created and handed off by Another Me under “{rule}”.",
+  // Side-by-side comparison and story activity sentences.
+  pairStateInProgress: "in progress",
+  pairStateOpen: "open",
+  pairStateResolved: "resolved",
+  pairStateWaiting: "waiting",
+  pairPriorityLow: "low",
+  pairPriorityMedium: "medium",
+  pairPriorityHigh: "high",
+  pairPriorityUrgent: "urgent",
+  pairStateDiff: "{leftTitle} is {leftState}; {rightTitle} is {rightState}.",
+  pairPriorityDiff:
+    "{leftTitle} is {leftPriority} priority; {rightTitle} is {rightPriority} priority.",
+  pairRoomDiff:
+    "{withRoomTitle} has a room doing the work; {withoutRoomTitle} does not.",
+  pairSameFacts: "Same state, same priority, and the same kind of room.",
+  pairItemStoryLabel: "{title} story",
+  storyStateInProgress: "In progress",
+  storyStateOpen: "Todo",
+  storyStateResolved: "Resolved",
+  storyStateWaiting: "Waiting",
+  storyStateOther: "another state",
+  storyCreated: "{name} opened this Work Item.",
+  storyStateTransitioned: "{name} moved it from {from} to {to}.",
+  storyWorkRoomCreated: "{name} opened a Room for this work.",
+  storyMandateRecorded: "{name} recorded the rule that created this Work Item.",
+  storyAssignmentAdded: "{name} added an assignee.",
+  storyAssignmentRemoved: "{name} removed an assignee.",
+  storyArchived: "{name} archived this Work Item.",
+  storyUnarchived: "{name} restored this Work Item.",
+  storyCommentEdited: "{name} edited a comment.",
+  storyCommentDeleted: "{name} removed a comment.",
+  storyUpdated: "{name} updated this Work Item.",
+  assigneeMissingFromRoomSingle:
+    "{name} is assigned and is not in the room doing this work.",
+  assigneeMissingFromRoomMultiple:
+    "{names} are assigned and are not in the room doing this work.",
+  assigneeListTwo: "{first} and {second}",
+  assigneeListMany: "{initial}, and {last}",
+  assigneeListSeparator: ", ",
+  openedDuringMeetingStart: "Opened as {label} began.",
+  openedDuringMeetingMinutes: {
+    one: "Opened {count} minute into {label}.",
+    other: "Opened {count} minutes into {label}.",
+  },
 });

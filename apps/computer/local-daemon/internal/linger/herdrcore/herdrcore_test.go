@@ -1036,8 +1036,8 @@ func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
 		t.Fatal("expected regular file to be rejected as socket")
 	}
 
-	// World-writable and group-accessible Unix sockets must be rejected.
-	for _, perm := range []os.FileMode{0o666, 0o660, 0o644, 0o755} {
+	// Group- and world-writable Unix sockets must be rejected even under a 0700 directory.
+	for _, perm := range []os.FileMode{0o666, 0o660, 0o777, 0o775} {
 		if err := os.Chmod(srv.socket, perm); err != nil {
 			t.Fatal(err)
 		}
@@ -1048,17 +1048,39 @@ func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
 			t.Fatalf("socket with perm %04o must not report Running()", perm)
 		}
 	}
+
+	// Non-group/world-writable sockets (such as 0755 created by real macOS hc under
+	// default umask 022) must be accepted ONLY when protected by a 0700 owner-only parent dir.
+	parentDir := filepath.Dir(srv.socket)
+	for _, perm := range []os.FileMode{0o755, 0o644} {
+		if err := os.Chmod(srv.socket, perm); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateUnixSocket(srv.socket); err != nil {
+			t.Fatalf("expected %04o socket under 0700 directory to pass, got %v", perm, err)
+		}
+		if err := os.Chmod(parentDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateUnixSocket(srv.socket); err == nil {
+			t.Fatalf("expected %04o socket under 0755 directory to be rejected", perm)
+		}
+		if err := os.Chmod(parentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Chmod(srv.socket, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Group- or world-accessible parent directory must be rejected.
-	parentDir := filepath.Dir(srv.socket)
-	if err := os.Chmod(parentDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateUnixSocket(srv.socket); err == nil {
-		t.Fatal("expected socket under 0755 directory to be rejected")
+	// Group- or world-accessible parent directory must be rejected even for a 0600 socket.
+	for _, dirPerm := range []os.FileMode{0o755, 0o750, 0o711} {
+		if err := os.Chmod(parentDir, dirPerm); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateUnixSocket(srv.socket); err == nil {
+			t.Fatalf("expected socket under %04o directory to be rejected", dirPerm)
+		}
 	}
 	if err := os.Chmod(parentDir, 0o700); err != nil {
 		t.Fatal(err)

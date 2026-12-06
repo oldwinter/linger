@@ -1,4 +1,7 @@
+import { errorMessage } from "@linger/service-kit";
+
 import type { ModelCallKind, RunKind, RunPriority } from "../model-tasks.js";
+import { redactSensitiveText } from "../sensitive-text.js";
 
 /** Linger workload categories supported by the task-granularity hybrid router. */
 export const HYBRID_TASK_KINDS = [
@@ -173,6 +176,10 @@ export interface SavingsCockpitSnapshot {
   readonly updated_at: string;
 }
 
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+export const MAX_ROUTER_HTTP_BODY_BYTES = 64 * 1024;
+const MAX_ROUTER_ERROR_LENGTH = 300;
+
 export function isHybridTaskKind(value: unknown): value is HybridTaskKind {
   return (
     typeof value === "string" &&
@@ -185,4 +192,85 @@ export function isRoutingTier(value: unknown): value is RoutingTier {
     typeof value === "string" &&
     (ROUTING_TIERS as readonly string[]).includes(value)
   );
+}
+
+/** Reports whether a key is a prototype-pollution property name. */
+export function isDangerousKey(value: string): boolean {
+  return DANGEROUS_KEYS.has(value);
+}
+
+/** Reports whether a string contains ASCII control characters (`0x00-0x1F`, `0x7F`). */
+export function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Sanitizes an identifier before emitting it into structured logs. */
+export function sanitizeLogIdentifier(value: string, maxLength = 128): string {
+  const redacted = redactSensitiveText(value);
+  let out = "";
+  for (let i = 0; i < redacted.length && out.length < maxLength; i += 1) {
+    const code = redacted.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? " " : redacted[i]!;
+  }
+  return out.trim();
+}
+
+/** Sanitizes an error message for HTTP responses (redacted, bounded, no control chars). */
+export function sanitizeRouterErrorMessage(error: unknown): string {
+  const cleaned = sanitizeLogIdentifier(
+    errorMessage(error),
+    MAX_ROUTER_ERROR_LENGTH,
+  );
+  return cleaned || "Hybrid router request failed";
+}
+
+export class HybridRouterPayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(
+      `Request body exceeds maximum allowed size of ${String(maxBytes)} bytes`,
+    );
+    this.name = "HybridRouterPayloadTooLargeError";
+  }
+}
+
+/** Reads and parses a JSON request body while enforcing a hard byte limit. */
+export async function readBoundedRouterJson(
+  request: Request,
+  maxBytes: number = MAX_ROUTER_HTTP_BODY_BYTES,
+): Promise<unknown> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null) {
+    const parsedLen = Number(declared);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new HybridRouterPayloadTooLargeError(maxBytes);
+    }
+  }
+  if (!request.body) {
+    throw new SyntaxError("Empty JSON request body");
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new HybridRouterPayloadTooLargeError(maxBytes);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const rawText = Buffer.concat(chunks, totalBytes).toString("utf8");
+  return JSON.parse(rawText) as unknown;
 }

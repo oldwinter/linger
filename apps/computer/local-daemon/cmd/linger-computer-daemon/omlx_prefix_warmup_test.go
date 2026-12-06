@@ -48,6 +48,8 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 		file          string
 		content       string
 		contextWindow int
+		localEngine   string
+		taskID        string
 	}
 	runWithMemory := func(t *testing.T, poolBytes uint64, contextTokens uint64) []call {
 		t.Helper()
@@ -62,7 +64,7 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 			TeamHubCLI:           true,
 			HTTPClient:           server.Client(),
 			HostTotalMemoryBytes: poolBytes,
-			RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _ string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) error {
+			RunWarmup: func(_ context.Context, profile native.Profile, _ string, instructionsFile, _ string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) error {
 				raw, err := os.ReadFile(instructionsFile)
 				if err != nil {
 					return err
@@ -75,6 +77,8 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 					file:          filepath.Base(instructionsFile),
 					content:       string(raw),
 					contextWindow: cw,
+					localEngine:   profile.LocalEngine,
+					taskID:        profile.TaskID,
 				})
 				return nil
 			},
@@ -99,7 +103,7 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 	if len(calls24) != 1 {
 		t.Fatalf("24GB warmup calls = %d, want 1 (linger-meta only)", len(calls24))
 	}
-	if calls24[0].file != "linger-meta.md" || !strings.HasPrefix(calls24[0].content, "META-MINIMAL") || calls24[0].contextWindow != 64*1024 {
+	if calls24[0].file != "linger-meta.md" || !strings.HasPrefix(calls24[0].content, "META-MINIMAL") || calls24[0].contextWindow != 64*1024 || calls24[0].localEngine != localmodels.EngineOMLX || calls24[0].taskID != "prefix-warmup:linger-meta" {
 		t.Fatalf("unexpected 24GB warmup call: %+v", calls24[0])
 	}
 
@@ -108,10 +112,10 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 	if len(calls64) != 2 {
 		t.Fatalf("64GB warmup calls = %d, want 2 (meta + alter-ego)", len(calls64))
 	}
-	if calls64[0].file != "linger-meta.md" || !strings.HasPrefix(calls64[0].content, "META-COMPACT") {
+	if calls64[0].file != "linger-meta.md" || !strings.HasPrefix(calls64[0].content, "META-COMPACT") || calls64[0].localEngine != localmodels.EngineOMLX || calls64[0].taskID != "prefix-warmup:linger-meta" {
 		t.Fatalf("unexpected 64GB meta call: %+v", calls64[0])
 	}
-	if calls64[1].file != "linger-alter-ego.md" || !strings.HasPrefix(calls64[1].content, "ALTER-COMPACT") {
+	if calls64[1].file != "linger-alter-ego.md" || !strings.HasPrefix(calls64[1].content, "ALTER-COMPACT") || calls64[1].localEngine != localmodels.EngineOMLX || calls64[1].taskID != "prefix-warmup:linger-alter-ego" {
 		t.Fatalf("unexpected 64GB alter-ego call: %+v", calls64[1])
 	}
 }

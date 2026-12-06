@@ -18,6 +18,7 @@ import {
 } from "electron";
 
 import { lingerHome } from "@linger/local-installation/home";
+import { isValidSemver } from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
 import { AppMenuModule } from "./app-menu.js";
@@ -56,6 +57,7 @@ import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
 import { headlessDisplay } from "./headless.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
+import { HudIslandModule } from "./hud-island.js";
 import {
   createElectronScreenCapturer,
   ScreenRecallModule,
@@ -89,6 +91,7 @@ import { MobileCompanionModule } from "./mobile-companion.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { openWithXdg } from "./open-url.js";
+import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
 import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
@@ -128,8 +131,9 @@ const APP_USER_MODEL_ID = "dev.oldwinter.lingerx.desktop";
 if (process.platform === "win32") app.setAppUserModelId(APP_USER_MODEL_ID);
 if (process.platform === "linux") app.setDesktopName(LINUX_DESKTOP_ENTRY_NAME);
 
-// `--quit` (the uninstaller) asks a running Linger to quit, and starts
-// nothing when none runs.
+// `--quit` asks a running Linger to perform an explicit quit (or skip local
+// service teardown when paired with `--keep-services` by setup/uninstaller),
+// and starts nothing when none runs.
 if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
   app.quit();
 } else {
@@ -153,6 +157,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const userData = app.getPath("userData");
   const log = fileLogger(path.join(userData, "logs"), {
     stderr: !app.isPackaged,
+  });
+  process.once("exit", () => {
+    log.flushSync();
   });
   // Before any module spawns a child that would inherit installDir as cwd;
   // Chromium's helpers already started there but exit with this process.
@@ -213,6 +220,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     askAboutUnreadableConfig,
   );
   if (!config) {
+    log.flushSync();
     app.exit(0);
     return;
   }
@@ -235,6 +243,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       "LingerX could not start",
       error instanceof Error ? error.message : String(error),
     );
+    log.flushSync();
     app.exit(1);
     return;
   }
@@ -271,6 +280,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
   const bundleStoreRef: { current?: BundleStoreModule } = {};
   const releaseOrchestratorRef: { current?: ReleaseOrchestratorModule } = {};
+  const shellVersion =
+    (!app.isPackaged && process.env.LINGER_SHELL_VERSION) || VERSION;
   const activeDaemonExecutable = async (): Promise<string> => {
     if (process.env.LINGER_COMPUTER_DAEMON) {
       return path.resolve(process.env.LINGER_COMPUTER_DAEMON);
@@ -278,10 +289,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     const bundled = await bundleStoreRef.current?.currentDaemonExecutable();
     return bundled ?? shellDaemonPath;
   };
+  const activeAppVersion = async (): Promise<string> => {
+    const release = await bundleStoreRef.current
+      ?.currentRelease()
+      .catch(() => undefined);
+    return release?.appVersion ?? shellVersion;
+  };
   const localServer = new LocalServerModule({
     home,
     daemonDirectory,
     daemonExecutable: activeDaemonExecutable,
+    effectiveAppVersion: activeAppVersion,
     beforeResume: async () => {
       await releaseOrchestratorRef.current?.recoverInterruptedPending();
     },
@@ -441,6 +459,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     quit: async () => {
       lifecycle.requestUpdateQuit();
     },
+    stopTasksBeforeUpdate: async () => {
+      const current = config.get();
+      await Promise.allSettled([
+        stopActiveRoomRunsBeforeQuit({
+          serverUrl: current.serverUrl,
+          tenantId: current.tenantId,
+          sessionCookie: webSessionCookie,
+          log,
+        }),
+        daemon.stopTasksAndTerminate(),
+      ]);
+    },
     openExternal: (url) => shell.openExternal(url),
   });
   // The app's own macOS permissions, which the daemon asks about over stdio
@@ -471,8 +501,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           },
         }
       : undefined;
-  const shellVersion =
-    (!app.isPackaged && process.env.LINGER_SHELL_VERSION) || VERSION;
   const activeLocalHome = await activeLocalHomePromise;
   const initialDaemon = await resolveColdStartDaemonLaunch({
     home: activeLocalHome,
@@ -505,7 +533,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     // own Node, so runtimes reply with a matching version and the computer needs no Node.
     teamhubCliDirectory: initialDaemon.teamhubCliDirectory,
     defaultDisplayName,
-    env: daemonEnv(loginShell, initialDaemon.toolsNodePath),
+    env: daemonEnv(
+      loginShell,
+      initialDaemon.toolsNodePath,
+      initialDaemon.appVersion || shellVersion,
+    ),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     ...(devLocalmodels ? { devLocalmodels } : {}),
     ...(process.platform === "win32"
@@ -617,6 +649,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       existsSync(process.env.LINGER_TEST_BUSY_FILE)
         ? 1
         : 0),
+    stopActiveOperations: async () => {
+      const current = config.get();
+      await stopActiveRoomRunsBeforeQuit({
+        serverUrl: current.serverUrl,
+        tenantId: current.tenantId,
+        sessionCookie: webSessionCookie,
+        log,
+      });
+    },
     ...(healthGateTimeoutMs !== undefined &&
     Number.isFinite(healthGateTimeoutMs)
       ? { healthGateTimeoutMs }
@@ -702,6 +743,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             extraEnv: {
               ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
               LINGER_CLI_NODE_PATH: process.execPath,
+              ...(isValidSemver(release.appVersion)
+                ? { LINGER_APP_VERSION: release.appVersion }
+                : {}),
               ...(existsSync(toolsDir)
                 ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir }
                 : {}),
@@ -737,6 +781,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
                 ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
                 // Allow externalized teamhub-cli wrappers to locate the Electron shell binary.
                 LINGER_CLI_NODE_PATH: process.execPath,
+                ...(isValidSemver(release.appVersion)
+                  ? { LINGER_APP_VERSION: release.appVersion }
+                  : {}),
                 // Keep Shell-bundled computer-tools (Playwright, CuaDriver.app, QuickJS)
                 // reachable after daemon binary moves into `<home>/store/backend/<id>/`.
                 ...(existsSync(toolsDir)
@@ -785,6 +832,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           extraEnv: {
             ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
             LINGER_CLI_NODE_PATH: process.execPath,
+            ...(isValidSemver(shellVersion)
+              ? { LINGER_APP_VERSION: shellVersion }
+              : {}),
             ...(existsSync(toolsDir)
               ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir }
               : {}),
@@ -904,6 +954,16 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
     }),
+    new PocketHandoffModule({
+      screenLock: electronScreenLock(),
+      sessionCookie: webSessionCookie,
+    }),
+    new HudIslandModule({
+      preload: path.join(here, "../preload/hud-island.cjs"),
+      sessionCookie: webSessionCookie,
+      userDataDir: userData,
+      homeDir: app.getPath("home"),
+    }),
     new GlobalShortcutModule(),
     updater,
     tray,
@@ -984,7 +1044,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   // Tasks run in the app, so quitting takes this computer offline; every
   // user-initiated quit path (Tray, Cmd+Q, Dock, App menu) confirms when
   // tasks are actively running or a V2 update is transitioning, while
-  // automatic updater/uninstaller quits proceed without blocking.
+  // automatic updater/uninstaller/CLI `--quit` exits proceed without blocking.
   const quitGuard = createQuitGuard({
     isBusy: () =>
       status.current().tone === "busy" || releaseOrchestrator.isTransitioning(),
@@ -1008,50 +1068,73 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       return response === 0;
     },
     prepareQuit: () => {
-      lifecycle.beginQuit();
+      const stopReason = lifecycle.beginQuit();
       host.abortStart();
       windows.prepareQuit();
+      return stopReason;
     },
-    stopTasksBeforeQuit: async () => {
+    stopTasksBeforeQuit: async (budgetMs) => {
+      // Arm the structured stop-tasks shutdown reason and cancel Computer Use
+      // overlays on the live Daemon WITHOUT terminating it yet so
+      // `stopLocalModels` still reuses the live Daemon before `host.stop()`.
+      daemon.prepareStopTasksOnQuit();
       const current = config.get();
-      await Promise.allSettled([
-        stopActiveRoomRunsBeforeQuit({
-          serverUrl: current.serverUrl,
-          tenantId: current.tenantId,
-          sessionCookie: webSessionCookie,
-          log,
-        }),
-        daemon.stopTasksAndTerminate(),
-      ]);
+      await stopActiveRoomRunsBeforeQuit({
+        serverUrl: current.serverUrl,
+        tenantId: current.tenantId,
+        sessionCookie: webSessionCookie,
+        log,
+        ...(budgetMs !== undefined
+          ? { timeoutMs: Math.min(2_500, budgetMs) }
+          : {}),
+      });
     },
-    // Setup and the uninstaller stop the services and the local models
-    // themselves right after --quit; a stop from here would race theirs.
-    stopHost: async (reason) => {
-      await releaseOrchestrator.prepareShutdown().catch((error) => {
+    prepareShutdown: async (budgetMs) => {
+      await releaseOrchestrator.prepareShutdown(budgetMs).catch((error) => {
         log.warn("release_orchestrator.prepare_shutdown_failed", {
           error: String(error),
         });
       });
-      // Stop local models through the live Go Computer Daemon before
-      // ModuleHost.stop("quit") terminates the Daemon, falling back to
-      // stateless `linger-computer-daemon localmodels stop` when unreachable.
-      if (reason === "quit") {
-        await localServer.stopLocalModelsOnQuit(daemon.stateDirectory());
-      }
-      await host.stop(reason);
-      // Run the bounded local-service teardown (`--stop --skip-localmodels`)
-      // after ModuleHost.stop() so ComputerDaemon and WindowManager are
-      // already stopped and the 20 s wait is not cut off by ModuleHost's 5 s
-      // per-module timeout.
-      if (reason === "quit") {
-        await localServer.stopLocalServicesOnQuit();
-      }
+    },
+    // Stop local models through the live Go Computer Daemon in parallel with
+    // `prepareShutdown` and `stopTasksBeforeQuit` before `ModuleHost.stop()`
+    // terminates the Daemon, falling back to stateless CLI or `--stop` if
+    // unreachable or the pre-host budget expires.
+    stopLocalModels: async (budgetMs) => {
+      const requestedAt = lifecycle.quitStartedAt();
+      await localServer.stopLocalModelsOnQuit(daemon.stateDirectory(), {
+        ...(requestedAt !== undefined ? { requestedAt } : {}),
+        timeoutMs: budgetMs,
+      });
+    },
+    // Setup and the uninstaller pass `--quit --keep-services` so their own
+    // `--stop` or warm `/update` does not race local service teardown; explicit
+    // `--quit` returns stopReason `"quit"` and tears down local models/services.
+    stopHost: async (reason, budgetMs) => {
+      await host.stop(
+        reason,
+        budgetMs !== undefined ? { timeoutMs: budgetMs } : undefined,
+      );
+    },
+    // Run the bounded local-service teardown (`--stop [--skip-localmodels]`)
+    // after ModuleHost.stop() with its dedicated reserved QuitGuard budget so
+    // ComputerDaemon and WindowManager are already stopped and local services
+    // are never left orphaned.
+    stopLocalServices: async (budgetMs) => {
+      const requestedAt = lifecycle.quitStartedAt();
+      await localServer.stopLocalServicesOnQuit({
+        ...(requestedAt !== undefined ? { requestedAt } : {}),
+        timeoutMs: budgetMs,
+      });
     },
     requestAppQuit: () => app.quit(),
     relaunchIfNeeded: async () => {
       if (lifecycle.shouldRelaunch()) await relaunchApp();
     },
-    exitApp: () => app.exit(0),
+    exitApp: () => {
+      log.flushSync();
+      app.exit(0);
+    },
     onShutdownError: (stage, error) => {
       log.warn("desktop.quit_shutdown_error", {
         stage,
@@ -1084,6 +1167,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       "LingerX",
       language.t(dialogMessages.startFailed, { error: String(error) }),
     );
+    log.flushSync();
     app.exit(1);
   }
 }
@@ -1183,6 +1267,21 @@ function electronPower(): PowerApi {
   };
 }
 
+function electronScreenLock(): ScreenLockApi {
+  return {
+    onLockChange: (listener) => {
+      const locked = (): void => listener("lock-screen");
+      const unlocked = (): void => listener("unlock-screen");
+      powerMonitor.on("lock-screen", locked);
+      powerMonitor.on("unlock-screen", unlocked);
+      return () => {
+        powerMonitor.off("lock-screen", locked);
+        powerMonitor.off("unlock-screen", unlocked);
+      };
+    },
+  };
+}
+
 async function resolveLoginShell(
   log: Logger,
 ): Promise<Record<string, string> | undefined> {
@@ -1219,6 +1318,7 @@ async function inspectEnv(
 async function daemonEnv(
   loginShell: Promise<Record<string, string> | undefined>,
   toolsNodePath?: string,
+  appVersion?: string,
 ): Promise<Record<string, string>> {
   const login = await loginShell;
   const env: Record<string, string> = {};
@@ -1233,6 +1333,9 @@ async function daemonEnv(
     if (value) env[name] = value;
   }
   env.LINGER_CLI_NODE_PATH = process.execPath;
+  if (appVersion && isValidSemver(appVersion)) {
+    env.LINGER_APP_VERSION = appVersion;
+  }
   if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
   const toolsDir = computerToolsDirectory();
   if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;

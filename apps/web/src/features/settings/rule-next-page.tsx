@@ -70,7 +70,7 @@ export function RuleNextPage() {
         </p>
       ) : rules.isError ? (
         <div className="flex flex-col items-start gap-3" role="alert">
-          <p className="text-sm text-destructive">
+          <p className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]">
             {rules.error instanceof Error && rules.error.message
               ? rules.error.message
               : t(m.ruleNextLoadFailed)}
@@ -91,7 +91,9 @@ export function RuleNextPage() {
         </p>
       ) : (
         <>
-          <h2 className="text-lg text-foreground">{rule.text}</h2>
+          <h2 className="text-lg text-foreground [overflow-wrap:anywhere]">
+            {rule.text}
+          </h2>
           {rule.status === "active" ? (
             <p className="text-sm text-foreground" role="status">
               {t(m.ruleNextAlreadyDecides)}
@@ -105,10 +107,10 @@ export function RuleNextPage() {
                 >
                   {changes.map((divergence) => (
                     <li
-                      className="rounded-2xl border border-border px-4 py-3 text-sm text-foreground"
+                      className="rounded-2xl border border-border px-4 py-3 text-sm text-foreground [overflow-wrap:anywhere]"
                       key={divergence.id}
                     >
-                      {nextTimeChange(divergence)}
+                      {nextTimeChange(divergence, t)}
                     </li>
                   ))}
                 </ul>
@@ -118,7 +120,10 @@ export function RuleNextPage() {
                 </p>
               )}
               {error ? (
-                <p className="text-sm text-destructive" role="alert">
+                <p
+                  className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+                  role="alert"
+                >
                   {error}
                 </p>
               ) : null}
@@ -134,7 +139,7 @@ export function RuleNextPage() {
         </>
       )}
       <Link
-        className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="self-start rounded-sm text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         to={rulesPath}
       >
         {t(m.backToMyRules)}

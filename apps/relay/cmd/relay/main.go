@@ -4,11 +4,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,21 +25,32 @@ const shutdownTimeout = 10 * time.Second
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(logger); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, logger); err != nil {
 		logger.Error("relay.exited", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger) error {
+func run(ctx context.Context, logger *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	return runWithConfig(ctx, cfg, logger)
+}
 
-	server := relay.New(relay.Options{Logger: logger, TrustedProxies: cfg.TrustedProxies})
+func runWithConfig(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	server := relay.New(relay.Options{
+		Logger:         logger,
+		TrustedProxies: cfg.TrustedProxies,
+		IdentityKey:    cfg.IdentityPrivateKey,
+	})
 	handler := server.Handler()
 	var connectorService *connectoringress.Service
 	if cfg.PushSealKey != nil || cfg.ConnectorIngressKey != nil {
@@ -95,14 +109,26 @@ func run(logger *slog.Logger) error {
 		mux.Handle("/", handler)
 		handler = mux
 	}
-	httpServer := &http.Server{
-		Addr:              cfg.HTTPAddress,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
+	ln, err := net.Listen("tcp", cfg.HTTPAddress)
+	if err != nil {
+		return err
 	}
+	httpServer := buildHTTPServer(cfg, handler)
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- httpServer.ListenAndServe() }()
-	logger.Info("relay.listening", "address", cfg.HTTPAddress, "trusted_proxies", len(cfg.TrustedProxies))
+	go func() {
+		defer ln.Close()
+		if cfg.TLSEnabled() {
+			serveErr <- httpServer.ServeTLS(ln, cfg.TLSCertFile, cfg.TLSKeyFile)
+			return
+		}
+		serveErr <- httpServer.Serve(ln)
+	}()
+	logger.Info("relay.listening",
+		"address", ln.Addr().String(),
+		"tls", cfg.TLSEnabled(),
+		"identity_key", len(cfg.IdentityPrivateKey) > 0,
+		"trusted_proxies", len(cfg.TrustedProxies),
+	)
 
 	select {
 	case err := <-serveErr:
@@ -110,16 +136,73 @@ func run(logger *slog.Logger) error {
 	case <-ctx.Done():
 	}
 	logger.Info("relay.shutting_down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return err
+	err = shutdownRelay(httpServer, server, connectorService, shutdownTimeout)
+	if srvErr := <-serveErr; err == nil && srvErr != nil && !errors.Is(srvErr, http.ErrServerClosed) {
+		return srvErr
 	}
-	// Upgraded sockets are outside http.Server's tracking; close them with
-	// going away so phones and hosts reconnect promptly.
-	_ = server.Shutdown(shutdownCtx)
+	return err
+}
+
+func shutdownRelay(
+	httpServer *http.Server,
+	server *relay.Server,
+	connectorService *connectoringress.Service,
+	timeout time.Duration,
+) error {
+	// Signal connector ingress before http.Server.Shutdown so active HTTP
+	// long-polls (up to 25s) return immediately instead of blocking HTTP
+	// shutdown until timeout.
 	if connectorService != nil {
-		_ = connectorService.Shutdown(shutdownCtx)
+		connectorService.BeginShutdown()
 	}
-	return nil
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// Drain HTTP requests and hijacked WebSocket tunnels concurrently so a
+	// slow in-flight HTTP handler cannot exhaust shutdownTimeout and starve
+	// WebSocket CloseGoingAway delivery.
+	var (
+		wg      sync.WaitGroup
+		httpErr error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		httpErr = httpServer.Shutdown(shutdownCtx)
+	}()
+	if server != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = server.Shutdown(shutdownCtx)
+		}()
+	}
+	if connectorService != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = connectorService.Shutdown(shutdownCtx)
+		}()
+	}
+	wg.Wait()
+	if errors.Is(httpErr, context.DeadlineExceeded) {
+		_ = httpServer.Close()
+		return nil
+	}
+	return httpErr
+}
+
+func buildHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
+	srv := &http.Server{
+		Addr:              cfg.HTTPAddress,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if cfg.TLSEnabled() {
+		srv.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+	return srv
 }

@@ -1523,7 +1523,7 @@ function ComposerToolbar({
               <Button
                 data-voice-risk="never"
                 aria-label={t(composerMessages.sendMessage)}
-                className="message-composer-send disabled:!opacity-100"
+                className="message-composer-send"
                 disabled={sendDisabled}
                 onClick={onSend}
                 size="compactIcon"

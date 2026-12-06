@@ -1,7 +1,15 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
+import { redactDiagnostics } from "../diagnostics-redaction.js";
 import { evaluatePrivacyGuard } from "./privacy-exclusions.js";
 import type { RecallStore } from "./recall-store.js";
 import type {
@@ -104,11 +112,16 @@ export type CaptureTickOutcome =
   | { readonly kind: "capture_unavailable" }
   | { readonly kind: "captured"; readonly record: RecallRecord };
 
+const DEFAULT_MAX_RAW_FRAME_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_RAW_FRAMES_BYTES = 512 * 1024 * 1024;
+
 export interface CapturePipelineOptions {
   readonly capturer: ScreenCapturer;
   readonly indexer: VisionIndexer;
   readonly store: RecallStore;
   readonly now?: () => number;
+  readonly maxRawFrameBytes?: number;
+  readonly maxTotalRawFramesBytes?: number;
 }
 
 /**
@@ -121,29 +134,72 @@ export class CapturePipeline {
   readonly #indexer: VisionIndexer;
   readonly #store: RecallStore;
   readonly #now: () => number;
+  readonly #maxRawFrameBytes: number;
+  readonly #maxTotalRawFramesBytes: number;
 
   #lastWindowKey: string | null = null;
   #lastSignature: PerceptualSignature | null = null;
   #lastCaptureMs = 0;
   #inFlight = false;
+  #inFlightPromise: Promise<CaptureTickOutcome> | undefined;
+  #activeAbort: AbortController | undefined;
+  #stopped = false;
+  #generation = 0;
 
   constructor(options: CapturePipelineOptions) {
     this.#capturer = options.capturer;
     this.#indexer = options.indexer;
     this.#store = options.store;
     this.#now = options.now ?? (() => Date.now());
+    this.#maxRawFrameBytes =
+      options.maxRawFrameBytes ?? DEFAULT_MAX_RAW_FRAME_BYTES;
+    this.#maxTotalRawFramesBytes =
+      options.maxTotalRawFramesBytes ?? DEFAULT_MAX_TOTAL_RAW_FRAMES_BYTES;
   }
 
-  async evaluateOnce(manual = false): Promise<CaptureTickOutcome> {
+  evaluateOnce(manual = false): Promise<CaptureTickOutcome> {
+    if (this.#stopped) {
+      return Promise.resolve({
+        kind: "skipped_privacy",
+        decision: {
+          allowed: false,
+          reason: "disabled",
+          matchedRule: "module_stopped",
+        },
+      });
+    }
     if (this.#inFlight) {
-      return { kind: "skipped_cooldown" };
+      return Promise.resolve({ kind: "skipped_cooldown" });
     }
     this.#inFlight = true;
-    try {
-      return await this.#evaluateLocked(manual);
-    } finally {
+    const run = this.#evaluateLocked(manual).finally(() => {
       this.#inFlight = false;
-    }
+      if (this.#inFlightPromise === run) {
+        this.#inFlightPromise = undefined;
+      }
+    });
+    this.#inFlightPromise = run;
+    return run;
+  }
+
+  /** Cancels any in-flight indexing work so pause/delete/disable cannot race with commits. */
+  invalidateInFlight(): void {
+    this.#generation += 1;
+    this.#activeAbort?.abort(new Error("Screen Recall capture invalidated"));
+    this.#activeAbort = undefined;
+  }
+
+  stop(): void {
+    this.#stopped = true;
+    this.invalidateInFlight();
+  }
+
+  resumePipeline(): void {
+    this.#stopped = false;
+  }
+
+  async waitForIdle(): Promise<void> {
+    await this.#inFlightPromise?.catch(() => undefined);
   }
 
   resetTracking(): void {
@@ -153,11 +209,22 @@ export class CapturePipeline {
   }
 
   async #evaluateLocked(manual: boolean): Promise<CaptureTickOutcome> {
+    const generation = this.#generation;
     const nowMs = this.#now();
     const config = this.#store.config();
     const paused = this.#store.isPaused(nowMs);
 
     const activeWindow = await this.#capturer.getActiveWindow();
+    if (this.#stopped || this.#generation !== generation) {
+      return {
+        kind: "skipped_privacy",
+        decision: {
+          allowed: false,
+          reason: "paused",
+          matchedRule: "invalidated_in_flight",
+        },
+      };
+    }
     if (!activeWindow) {
       return { kind: "no_window" };
     }
@@ -186,15 +253,26 @@ export class CapturePipeline {
     }
 
     const frame = await this.#capturer.captureActiveWindow(activeWindow);
+    if (this.#stopped || this.#generation !== generation) {
+      return {
+        kind: "skipped_privacy",
+        decision: {
+          allowed: false,
+          reason: "paused",
+          matchedRule: "invalidated_in_flight",
+        },
+      };
+    }
     if (!frame || frame.imageBytes.length === 0) {
       return { kind: "capture_unavailable" };
     }
 
     // Re-check privacy against the actual captured frame's window metadata.
+    const postCaptureConfig = this.#store.config();
     const postDecision = evaluatePrivacyGuard(frame.window, {
-      enabled: config.enabled,
+      enabled: postCaptureConfig.enabled,
       paused: this.#store.isPaused(this.#now()),
-      exclusions: config.exclusions,
+      exclusions: postCaptureConfig.exclusions,
     });
     if (!postDecision.allowed) {
       this.#store.recordEvaluation("privacy");
@@ -204,7 +282,7 @@ export class CapturePipeline {
     const signature = computePerceptualSignature(frame);
     if (!manual && !switchedWindow && this.#lastSignature) {
       const delta = visualDeltaRatio(this.#lastSignature, signature);
-      if (delta < config.visualDeltaThreshold) {
+      if (delta < postCaptureConfig.visualDeltaThreshold) {
         this.#store.recordEvaluation("unchanged");
         return { kind: "skipped_unchanged", delta };
       }
@@ -216,28 +294,69 @@ export class CapturePipeline {
         ? "window_switch"
         : "visual_delta";
 
-    const extracted = await this.#indexer.indexFrame(frame, config);
+    const abortController = new AbortController();
+    this.#activeAbort = abortController;
+    let extracted;
+    try {
+      extracted = await this.#indexer.indexFrame(
+        frame,
+        postCaptureConfig,
+        abortController.signal,
+      );
+    } finally {
+      if (this.#activeAbort === abortController) {
+        this.#activeAbort = undefined;
+      }
+    }
+
+    // Re-check stop/pause/disable/delete invalidation AFTER async inference
+    // finishes so no raw frame or record is committed after a privacy toggle.
+    if (this.#stopped || this.#generation !== generation) {
+      return {
+        kind: "skipped_privacy",
+        decision: {
+          allowed: false,
+          reason: "paused",
+          matchedRule: "invalidated_in_flight",
+        },
+      };
+    }
+    const latestConfig = this.#store.config();
+    const commitDecision = evaluatePrivacyGuard(frame.window, {
+      enabled: latestConfig.enabled,
+      paused: this.#store.isPaused(this.#now()),
+      exclusions: latestConfig.exclusions,
+    });
+    if (!commitDecision.allowed) {
+      return { kind: "skipped_privacy", decision: commitDecision };
+    }
+
     const id = randomUUID();
     const capturedAtIso = new Date(frame.capturedAtMs || nowMs).toISOString();
 
     let rawFramePath: string | null = null;
     let rawFramePurgedAt: string | null = null;
 
-    if (config.rawFrameRetentionHours > 0) {
+    if (
+      latestConfig.rawFrameRetentionHours > 0 &&
+      frame.imageBytes.byteLength <= this.#maxRawFrameBytes
+    ) {
       rawFramePath = this.#writeRawFrame(id, frame);
     } else {
-      // Retention 0h: delete/never retain raw image after indexing.
+      // Retention 0h (or oversized frame): never retain raw image on disk.
       rawFramePurgedAt = new Date(this.#now()).toISOString();
     }
 
     const record: RecallRecord = {
       id,
       captured_at: capturedAtIso,
-      app_name: extracted.app_name || frame.window.appName,
-      window_title: extracted.window_title || frame.window.windowTitle,
+      app_name: frame.window.appName.trim() || extracted.app_name,
+      window_title: redactDiagnostics(
+        frame.window.windowTitle.trim() || extracted.window_title,
+      ),
       ...(frame.window.bundleId ? { bundle_id: frame.window.bundleId } : {}),
-      summary: extracted.summary,
-      extracted_text: extracted.extracted_text,
+      summary: redactDiagnostics(extracted.summary),
+      extracted_text: redactDiagnostics(extracted.extracted_text),
       visual_tags: extracted.visual_tags,
       dominant_colors: extracted.dominant_colors,
       urls: extracted.urls,
@@ -249,7 +368,7 @@ export class CapturePipeline {
 
     this.#store.insertRecord(record);
     this.#store.recordEvaluation("captured", capturedAtIso);
-    if (config.rawFrameRetentionHours === 0) {
+    if (latestConfig.rawFrameRetentionHours === 0) {
       this.#store.markRawFramesPurged([], 1, rawFramePurgedAt ?? capturedAtIso);
     }
 
@@ -257,23 +376,53 @@ export class CapturePipeline {
     this.#lastSignature = signature;
     this.#lastCaptureMs = nowMs;
 
-    this.#purgeExpired(config);
+    this.#purgeExpired(latestConfig);
+    this.#store.enforceRawFramesQuota(this.#maxTotalRawFramesBytes);
 
     return { kind: "captured", record };
   }
 
   #writeRawFrame(id: string, frame: CapturedFrame): string {
     const framesDir = this.#store.framesDir();
+    try {
+      const existing = lstatSync(framesDir);
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error("Screen Recall frames directory cannot be a symlink");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+    }
     mkdirSync(framesDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(framesDir, 0o700);
+      } catch {
+        // Ignore chmod failure on restricted filesystems.
+      }
+    }
     const ext = extensionForMime(frame.mimeType);
     const targetPath = assertFramePathWithinRoot(
       framesDir,
       path.join(framesDir, `${id}${ext}`),
     );
     const staged = `${targetPath}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, frame.imageBytes, { mode: 0o600 });
-    renameSync(staged, targetPath);
-    return targetPath;
+    try {
+      writeFileSync(staged, frame.imageBytes, { mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") {
+        chmodSync(staged, 0o600);
+      }
+      renameSync(staged, targetPath);
+      return targetPath;
+    } catch (error) {
+      try {
+        rmSync(staged, { force: true });
+      } catch {
+        // Best-effort staged file cleanup.
+      }
+      throw error;
+    }
   }
 
   #purgeExpired(config: ScreenRecallConfig): void {

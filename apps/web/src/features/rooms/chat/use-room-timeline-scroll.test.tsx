@@ -582,4 +582,31 @@ describe("Live smooth auto-follow", () => {
     fireEvent.scroll(timelineB);
     expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
   });
+
+  it("keeps empty-state timelines pinned to the top so specialist task overviews are not clipped above the fold, then follows the first message", () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(1100);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(500);
+
+    const view = render(
+      <Timeline
+        visible
+        messageCount={0}
+        pendingMessageCount={0}
+        scope={{ accountId: "a", roomId: "direct-empty", tenantId: "t" }}
+      />,
+    );
+    const timeline = screen.getByLabelText("Room timeline");
+    expect(timeline.scrollTop).toBe(0);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+
+    view.rerender(
+      <Timeline
+        visible
+        messageCount={1}
+        pendingMessageCount={0}
+        scope={{ accountId: "a", roomId: "direct-empty", tenantId: "t" }}
+      />,
+    );
+    expect(timeline.scrollTop).toBe(1100);
+  });
 });

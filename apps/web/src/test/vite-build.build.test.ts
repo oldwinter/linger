@@ -23,8 +23,7 @@ describe("Vite build configuration", () => {
     ["office-preview-frame-docx", false],
     ["office-preview-frame-ppt", false],
     ["office-preview-frame-pptx", false],
-    ["office-preview-frame-xls", false],
-    ["office-preview-frame-xlsx", false],
+    ["office-preview-frame-sheet", false],
 
     ["office-preview-preflight-worker", true],
   ])(
@@ -63,11 +62,31 @@ describe("Vite build configuration", () => {
                 }
                 if (
                   entry === "office-preview-frame-docx" ||
-                  entry === "office-preview-frame-xlsx"
+                  entry === "office-preview-frame-sheet"
                 )
                   expect(ids.some((id) => id.includes("/pptx-renderer/"))).toBe(
                     false,
                   );
+                if (entry === "office-preview-frame-sheet") {
+                  expect(
+                    ids.some(
+                      (id) =>
+                        id.includes("/node_modules/xlsx/") ||
+                        id.includes("/@e965/xlsx/"),
+                    ),
+                  ).toBe(true);
+                  for (const dependency of [
+                    "docx-preview",
+                    "mammoth",
+                    "emf-converter",
+                    "pdfjs-dist",
+                  ])
+                    expect(
+                      ids.some((id) =>
+                        id.includes(`/node_modules/${dependency}/`),
+                      ),
+                    ).toBe(false);
+                }
               },
             },
           ],

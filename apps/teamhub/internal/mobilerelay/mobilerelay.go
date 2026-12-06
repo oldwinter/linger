@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // Kinds of node.
@@ -27,18 +30,41 @@ const (
 	KindCustom   = "custom"
 )
 
+// LegacyMainlandRelayURL is the legacy plaintext URL previously shipped for
+// relay_official_mainland, upgraded in place by Service.Prepare.
+const LegacyMainlandRelayURL = "ws://120.26.232.218:7787"
+
 // Official is one Relay node Linger runs.
 type Official struct {
 	ID, URL, Label string
+	// LegacyURLs lists retired URLs for this official node that Service.Prepare
+	// upgrades in place without leaving duplicate custom rows behind.
+	LegacyURLs []string
+	// SPKIPins lists accepted leaf certificate SubjectPublicKeyInfo SHA-256
+	// digests (unpadded base64url, primary + backup for zero-downtime
+	// rotation). When non-empty, both the host Gateway and Mobile clients
+	// enforce constant-time SPKI pinning for this node.
+	SPKIPins []string
+	// StaticPublicKey is the optional unpadded base64url 32-byte Ed25519
+	// static identity public key of this Relay node. When non-empty, the host
+	// Gateway verifies the Relay's challenge signature before sending its
+	// host proof.
+	StaticPublicKey string
 }
 
 // Officials are the nodes every computer links to unless the Human turns
 // them off: one abroad and one in mainland China, where the overseas path is
-// slow. The mainland node serves plain ws on an IP address, which needs no
-// domain filing; the Noise session through it stays end-to-end encrypted.
+// slow. Every official node uses wss:// TLS; operators populate SPKIPins
+// (primary + backup) and StaticPublicKey when rolling out or rotating a pinned
+// certificate and static Ed25519 identity key.
 var Officials = []Official{
 	{ID: "relay_official_global", URL: "wss://relay.heylinger.com", Label: "Linger Global"},
-	{ID: "relay_official_mainland", URL: "ws://120.26.232.218:7787", Label: "Linger Mainland China"},
+	{
+		ID:         "relay_official_mainland",
+		URL:        "wss://120.26.232.218:7787",
+		Label:      "Linger Mainland China",
+		LegacyURLs: []string{LegacyMainlandRelayURL},
+	},
 }
 
 const maxLabelLength = 60
@@ -69,17 +95,45 @@ type Node struct {
 	// enforces public-only addresses on every dial so DNS rebinding cannot
 	// redirect the computer to a private network.
 	PublicOnly bool
+	// SPKIPins lists compiled-in leaf SPKI SHA-256 pins for official nodes.
+	SPKIPins []string
+	// StaticPublicKey is the compiled-in Ed25519 static identity public key
+	// for official nodes.
+	StaticPublicKey string
+}
+
+type prepareQueries interface {
+	ListMobileRelayNodes(ctx context.Context) ([]store.MobileRelayNode, error)
+	DeleteCustomMobileRelayNodeByURL(ctx context.Context, url string) error
+	EnsureOfficialMobileRelayNode(ctx context.Context, arg store.EnsureOfficialMobileRelayNodeParams) error
+	SetMobileRelayNodeEnabled(ctx context.Context, arg store.SetMobileRelayNodeEnabledParams) (store.MobileRelayNode, error)
+	CreateMobileRelayNode(ctx context.Context, arg store.CreateMobileRelayNodeParams) (store.MobileRelayNode, error)
 }
 
 // Service stores the node list.
 type Service struct {
 	pool    *pgxpool.Pool
 	queries *store.Queries
+	runTx   func(ctx context.Context, fn func(prepareQueries) error) error
+	direct  prepareQueries
 }
 
 // New builds the Service.
 func New(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool, queries: store.New(pool)}
+	queries := store.New(pool)
+	return &Service{
+		pool:    pool,
+		queries: queries,
+		direct:  queries,
+		runTx: func(ctx context.Context, fn func(prepareQueries) error) error {
+			return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, relayNodesLockKey); err != nil {
+					return err
+				}
+				return fn(queries.WithTx(tx))
+			})
+		},
+	}
 }
 
 // NormalizeURL returns the canonical origin of a node URL: ws or wss, a host,
@@ -93,33 +147,37 @@ func NormalizeURL(raw string) (string, error) {
 	return parsed.Scheme + "://" + strings.ToLower(parsed.Host), nil
 }
 
-// sharedAddressSpace is RFC 6598's 100.64.0.0/10, which carrier NAT and
-// Tailscale use for private networks that net.IP.IsPrivate does not cover.
-var sharedAddressSpace = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
-
-// CheckPublic refuses a node URL whose host is, or resolves to, a loopback,
-// private, link-local or unspecified address. Only the computer itself may
-// add such a node; a phone may not point the computer into its network.
+// CheckPublic refuses a node URL whose host is, or resolves to, a non-public,
+// zoned, private, loopback, link-local, translated/tunneled, benchmarking,
+// reserved, or non-canonical numeric address. Only the computer itself may add
+// such a node; a phone may not point the computer into its network.
 func CheckPublic(ctx context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return ErrInvalidURL
 	}
-	host := parsed.Hostname()
-	addresses := []net.IP{net.ParseIP(host)}
-	if addresses[0] == nil {
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(resolved) == 0 {
-			return ErrInvalidURL
-		}
-		addresses = addresses[:0]
-		for _, address := range resolved {
-			addresses = append(addresses, address.IP)
-		}
+	host := netaddr.NormalizeHost(parsed.Hostname())
+	if host == "" {
+		return ErrInvalidURL
 	}
-	for _, ip := range addresses {
-		if ip.IsLoopback() || ip.IsPrivate() || sharedAddressSpace.Contains(ip) || ip.IsLinkLocalUnicast() ||
-			ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() {
+	if strings.Contains(host, "%") || netaddr.IsLocalOrInternalHostname(host) || netaddr.IsMetadataHostname(host) {
+		return ErrPrivate
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if !netaddr.IsPublicIP(addr) {
+			return ErrPrivate
+		}
+		return nil
+	}
+	if netaddr.IsNonCanonicalNumericHost(host) {
+		return ErrPrivate
+	}
+	resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(resolved) == 0 {
+		return ErrInvalidURL
+	}
+	for _, addr := range resolved {
+		if !netaddr.IsPublicIP(addr) {
 			return ErrPrivate
 		}
 	}
@@ -127,29 +185,42 @@ func CheckPublic(ctx context.Context, rawURL string) error {
 }
 
 // Prepare adds the official nodes and the node the environment names, once
-// each. A custom node with an official node's URL gives way to it and hands
-// on whether the Human had turned it off. The official nodes are committed
-// before the environment's node is read, so a bad environment URL cannot
-// undo them.
+// each, and upgrades legacy official URLs (such as relay_official_mainland from
+// ws:// to wss://) in place while preserving each node's enabled preference.
+// A custom node with an official node's current or legacy URL gives way to it
+// and hands on whether the Human had turned it off when no official row existed
+// yet. The official nodes are committed before the environment's node is read,
+// so a bad environment URL cannot undo them.
 func (s *Service) Prepare(ctx context.Context, environmentURL string) error {
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, relayNodesLockKey); err != nil {
-			return err
-		}
-		queries := s.queries.WithTx(tx)
+	err := s.runTx(ctx, func(queries prepareQueries) error {
 		rows, err := queries.ListMobileRelayNodes(ctx)
 		if err != nil {
 			return err
 		}
 		for index, official := range Officials {
+			hasOfficialRow := false
+			for _, row := range rows {
+				if row.ID == official.ID {
+					hasOfficialRow = true
+					break
+				}
+			}
 			turnedOff := false
 			for _, row := range rows {
-				if row.Url == official.URL && row.Kind != KindOfficial && !row.Enabled {
+				if row.Kind == KindOfficial {
+					continue
+				}
+				if (row.Url == official.URL || slices.Contains(official.LegacyURLs, row.Url)) && !hasOfficialRow && !row.Enabled {
 					turnedOff = true
 				}
 			}
 			if err := queries.DeleteCustomMobileRelayNodeByURL(ctx, official.URL); err != nil {
 				return err
+			}
+			for _, legacyURL := range official.LegacyURLs {
+				if err := queries.DeleteCustomMobileRelayNodeByURL(ctx, legacyURL); err != nil {
+					return err
+				}
 			}
 			if err := queries.EnsureOfficialMobileRelayNode(ctx, store.EnsureOfficialMobileRelayNodeParams{
 				ID: official.ID, Url: official.URL, Label: official.Label, Position: int32(index + 1),
@@ -157,7 +228,7 @@ func (s *Service) Prepare(ctx context.Context, environmentURL string) error {
 				return err
 			}
 			if turnedOff {
-				if _, err := queries.SetMobileRelayNodeEnabled(ctx, store.SetMobileRelayNodeEnabledParams{ID: official.ID}); err != nil {
+				if _, err := queries.SetMobileRelayNodeEnabled(ctx, store.SetMobileRelayNodeEnabledParams{ID: official.ID, Enabled: false}); err != nil {
 					return err
 				}
 			}
@@ -171,7 +242,8 @@ func (s *Service) Prepare(ctx context.Context, environmentURL string) error {
 	if err != nil {
 		return fmt.Errorf("TEAMHUB_MOBILE_RELAY_URL: %w", err)
 	}
-	_, err = s.queries.CreateMobileRelayNode(ctx, store.CreateMobileRelayNodeParams{
+	normalized = upgradeLegacyOfficialURL(normalized)
+	_, err = s.direct.CreateMobileRelayNode(ctx, store.CreateMobileRelayNodeParams{
 		ID: idgen.New("relay"), Url: normalized, Label: labelFor("", normalized),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -271,8 +343,35 @@ func (s *Service) Remove(ctx context.Context, id string) error {
 	return nil
 }
 
+func officialByID(id string) (Official, bool) {
+	for _, official := range Officials {
+		if official.ID == id {
+			return official, true
+		}
+	}
+	return Official{}, false
+}
+
+func upgradeLegacyOfficialURL(normalized string) string {
+	for _, official := range Officials {
+		if slices.Contains(official.LegacyURLs, normalized) {
+			return official.URL
+		}
+	}
+	return normalized
+}
+
 func fromRow(row store.MobileRelayNode) Node {
-	return Node{ID: row.ID, URL: row.Url, Label: row.Label, Kind: row.Kind, Enabled: row.Enabled, PublicOnly: row.PublicOnly}
+	node := Node{ID: row.ID, URL: row.Url, Label: row.Label, Kind: row.Kind, Enabled: row.Enabled, PublicOnly: row.PublicOnly}
+	if row.Kind == KindOfficial {
+		if official, ok := officialByID(row.ID); ok {
+			if len(official.SPKIPins) > 0 {
+				node.SPKIPins = append([]string(nil), official.SPKIPins...)
+			}
+			node.StaticPublicKey = official.StaticPublicKey
+		}
+	}
+	return node
 }
 
 // labelFor is the Human's label, or the node's host when they gave none.

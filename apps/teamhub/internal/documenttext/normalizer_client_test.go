@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -121,5 +123,78 @@ func TestNewNormalizerClientRejectsBadConfiguration(t *testing.T) {
 	}
 	if client.endpoint != "http://localhost:4320/mcp/v0/document-normalizations" {
 		t.Fatalf("endpoint = %q", client.endpoint)
+	}
+	if client.httpClient.Timeout <= 0 {
+		t.Fatalf("default normalizer client timeout = %s, want positive", client.httpClient.Timeout)
+	}
+	for _, badURL := range []string{
+		"file:///etc/passwd",
+		"ftp://localhost:4320",
+		"http://user:pass@localhost:4320",
+		"http://:4320",
+		"http://localhost:4320?q=1",
+		"http://localhost:4320#frag",
+	} {
+		if _, err := NewNormalizerClient(badURL, "token", nil); err == nil {
+			t.Fatalf("NewNormalizerClient accepted unsafe URL %q", badURL)
+		}
+	}
+	for _, badTok := range []string{"token\r\nX-Injected: 1", " token", "token ", "tok\x00en"} {
+		if _, err := NewNormalizerClient("http://localhost:4320", badTok, nil); err == nil {
+			t.Fatalf("NewNormalizerClient accepted unsafe token %q", badTok)
+		}
+	}
+}
+
+func TestNormalizerClientBlocksRedirectsAndSanitizesHeadersAndErrorCode(t *testing.T) {
+	t.Parallel()
+	var redirectTargetHit atomic.Bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	client, err := NewNormalizerClient(redirectSrv.URL, "secret-token", &http.Client{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Normalize(context.Background(), NormalizationSource{
+		MediaType: "application/pdf", Filename: "doc.pdf", RepresentationFormat: "pdf", Bytes: []byte("%PDF"),
+	}); err == nil {
+		t.Fatal("expected redirect response to fail rather than succeed")
+	}
+	if redirectTargetHit.Load() {
+		t.Fatal("normalizer client followed HTTP redirect")
+	}
+
+	var gotMediaType, gotFormat string
+	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMediaType = r.Header.Get("X-Source-Media-Type")
+		gotFormat = r.Header.Get("X-Source-Representation-Format")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"BAD\r\nINJECTED"}}`))
+	}))
+	defer echoSrv.Close()
+
+	echoClient, err := NewNormalizerClient(echoSrv.URL, "secret-token", echoSrv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = echoClient.Normalize(context.Background(), NormalizationSource{
+		MediaType:            "application/pdf\r\nX-Evil: 1",
+		Filename:             "doc.pdf",
+		RepresentationFormat: "pdf\nformat",
+		Bytes:                []byte("%PDF"),
+	})
+	if err == nil || strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("Normalize error = %v, want sanitized error without CR/LF", err)
+	}
+	if strings.ContainsAny(gotMediaType, "\r\n") || strings.ContainsAny(gotFormat, "\r\n") {
+		t.Fatalf("unsanitized metadata headers: media=%q format=%q", gotMediaType, gotFormat)
 	}
 }

@@ -586,13 +586,10 @@ func (ctl *Controller) viewCancelBackgroundTaskConfirm(c *ui.Context) {
 		OnTap: func() {
 			components.HapticWarning()
 			go func() {
-				if cl := ctl.store.Client(); cl != nil {
-					if err := cl.CancelRoomBackgroundTask(context.Background(), roomID, task.ID); err != nil {
-						ctl.store.SetTransientError(api.PresentError(err))
-						return
-					}
-					ctl.reloadBackgroundTasks(roomID)
+				if err := ctl.store.CancelBackgroundTask(context.Background(), roomID, task.ID); err != nil {
+					return
 				}
+				ctl.reloadBackgroundTasks(roomID)
 			}()
 		},
 	})

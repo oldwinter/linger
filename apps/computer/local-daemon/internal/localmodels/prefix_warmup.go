@@ -161,6 +161,14 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 		if _, running := l.prefixWarmups[id]; running {
 			continue
 		}
+		// Never launch a competing oMLX background prefill while an active user
+		// Run or model_invoke holds a lease on this model; leave it unmarked so
+		// the next idle Refresh warms cleanly without blocking first-token TTFT.
+		if pending.target.WarmupMode == PrefixWarmupModeOMLXPrefill {
+			if act := l.activity[id]; act != nil && act.activeLeases > 0 {
+				continue
+			}
+		}
 		l.wg.Add(1)
 		warmupCtx, warmupCancel := context.WithCancel(l.ctx)
 		active := &activePrefixWarmup{fp: pending.fp, cancel: warmupCancel}

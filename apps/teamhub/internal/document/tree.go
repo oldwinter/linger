@@ -39,6 +39,8 @@ var (
 	ErrFolderNameTaken = fmt.Errorf("%w: folder name is taken", ErrConflict)
 )
 
+const maxFolderTreeDepth = 64
+
 type Placement struct {
 	ID, NodeKind, Name, DocumentID, SortKey string
 	ParentID                                *string
@@ -139,9 +141,19 @@ func (s *Service) CreateFolder(ctx context.Context, input CreateFolderInput) (Pl
 	if err != nil {
 		return Placement{}, err
 	}
+	if err := lockPersonalTree(ctx, tx, tenantID, actorID); err != nil {
+		return Placement{}, treeWriteError(err)
+	}
 	if input.ParentID != nil {
 		if _, err := getPersonalPlacement(ctx, tx, input.AccountID, *input.ParentID, true, tenantID); err != nil {
 			return Placement{}, err
+		}
+		parentDepth, err := folderAncestorDepth(ctx, tx, tenantID, *input.ParentID)
+		if err != nil {
+			return Placement{}, err
+		}
+		if parentDepth+1 > maxFolderTreeDepth {
+			return Placement{}, ErrConflict
 		}
 	}
 	id := idgen.New("document_placement")
@@ -183,7 +195,7 @@ func (s *Service) UpdatePlacement(ctx context.Context, input UpdatePlacementInpu
 	if err := lockPersonalTree(ctx, tx, tenantID, actorID); err != nil {
 		return Placement{}, treeWriteError(err)
 	}
-	item, err := getPersonalPlacement(ctx, tx, input.AccountID, input.PlacementID, false, input.TenantID)
+	item, err := getPersonalPlacement(ctx, tx, input.AccountID, input.PlacementID, false, tenantID)
 	if err != nil {
 		return Placement{}, err
 	}
@@ -194,20 +206,24 @@ func (s *Service) UpdatePlacement(ctx context.Context, input UpdatePlacementInpu
 		if *input.ParentID == item.ID {
 			return Placement{}, ErrConflict
 		}
-		if _, err := getPersonalPlacement(ctx, tx, input.AccountID, *input.ParentID, true, input.TenantID); err != nil {
+		if _, err := getPersonalPlacement(ctx, tx, input.AccountID, *input.ParentID, true, tenantID); err != nil {
 			return Placement{}, err
 		}
-		var descendant bool
-		if err := tx.QueryRow(ctx, `WITH RECURSIVE descendants AS (
-			SELECT id FROM document_placements WHERE parent_id=$1 AND tenant_id=$3 AND deleted_at IS NULL
-			UNION ALL
-			SELECT child.id FROM document_placements child JOIN descendants parent ON child.parent_id=parent.id
-			WHERE child.tenant_id=$3 AND child.deleted_at IS NULL
-		) SELECT EXISTS(SELECT 1 FROM descendants WHERE id=$2)`, item.ID, *input.ParentID, tenantID).Scan(&descendant); err != nil {
+		descendant, folderSubtreeHeight, err := placementSubtreeCheck(ctx, tx, tenantID, item.ID, *input.ParentID)
+		if err != nil {
 			return Placement{}, err
 		}
 		if descendant {
 			return Placement{}, ErrConflict
+		}
+		if item.NodeKind == "folder" {
+			parentDepth, err := folderAncestorDepth(ctx, tx, tenantID, *input.ParentID)
+			if err != nil {
+				return Placement{}, err
+			}
+			if parentDepth+folderSubtreeHeight > maxFolderTreeDepth {
+				return Placement{}, ErrConflict
+			}
 		}
 	}
 	err = tx.QueryRow(ctx, `
@@ -215,9 +231,9 @@ func (s *Service) UpdatePlacement(ctx context.Context, input UpdatePlacementInpu
 			name=CASE WHEN $2<>'' THEN $2 ELSE name END,
 			parent_id=CASE WHEN $3 THEN NULL WHEN $4::text IS NOT NULL THEN $4 ELSE parent_id END,
 			updated_at=clock_timestamp()
-		WHERE id=$1
+		WHERE id=$1 AND tenant_id=$5 AND deleted_at IS NULL
 		RETURNING id,node_kind,coalesce(name,''),coalesce(document_id,''),parent_id,sort_key,created_at,updated_at
-	`, item.ID, input.Name, input.MoveToRoot, input.ParentID).Scan(
+	`, item.ID, input.Name, input.MoveToRoot, input.ParentID, tenantID).Scan(
 		&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID,
 		&item.SortKey, &item.CreatedAt, &item.UpdatedAt,
 	)
@@ -271,6 +287,41 @@ func lockPersonalTree(ctx context.Context, tx pgx.Tx, tenantID, actorID string) 
 	return rows.Err()
 }
 
+func folderAncestorDepth(ctx context.Context, tx pgx.Tx, tenantID, folderID string) (int, error) {
+	var depth int
+	err := tx.QueryRow(ctx, `WITH RECURSIVE ancestors(id, parent_id, depth) AS (
+		SELECT id, parent_id, 1
+		FROM document_placements
+		WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL
+		UNION ALL
+		SELECT parent.id, parent.parent_id, child.depth + 1
+		FROM document_placements parent
+		JOIN ancestors child ON parent.id=child.parent_id
+		WHERE parent.tenant_id=$2 AND parent.deleted_at IS NULL AND child.depth <= $3
+	)
+	SELECT coalesce(max(depth), 0) FROM ancestors`, folderID, tenantID, maxFolderTreeDepth+1).Scan(&depth)
+	return depth, err
+}
+
+func placementSubtreeCheck(ctx context.Context, tx pgx.Tx, tenantID, rootID, candidateParentID string) (bool, int, error) {
+	var descendant bool
+	var folderHeight int
+	err := tx.QueryRow(ctx, `WITH RECURSIVE descendants(id, node_kind, depth) AS (
+		SELECT id, node_kind, 1
+		FROM document_placements
+		WHERE id=$1 AND tenant_id=$3 AND deleted_at IS NULL
+		UNION ALL
+		SELECT child.id, child.node_kind, parent.depth + 1
+		FROM document_placements child
+		JOIN descendants parent ON child.parent_id=parent.id
+		WHERE child.tenant_id=$3 AND child.deleted_at IS NULL AND parent.depth <= $4
+	)
+	SELECT EXISTS(SELECT 1 FROM descendants WHERE id=$2),
+	       coalesce(max(CASE WHEN node_kind='folder' THEN depth ELSE 0 END), 0)
+	FROM descendants`, rootID, candidateParentID, tenantID, maxFolderTreeDepth+1).Scan(&descendant, &folderHeight)
+	return descendant, folderHeight, err
+}
+
 func (s *Service) DeleteFolder(ctx context.Context, input DeleteFolderInput) error {
 	if input.AccountID == "" || input.PlacementID == "" {
 		return ErrInvalidInput
@@ -280,26 +331,33 @@ func (s *Service) DeleteFolder(ctx context.Context, input DeleteFolderInput) err
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	item, err := getPersonalPlacement(ctx, tx, input.AccountID, input.PlacementID, true, input.TenantID)
+	tenantID, actorID, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID)
+	if err != nil {
+		return err
+	}
+	if err := lockPersonalTree(ctx, tx, tenantID, actorID); err != nil {
+		return treeWriteError(err)
+	}
+	item, err := getPersonalPlacement(ctx, tx, input.AccountID, input.PlacementID, true, tenantID)
 	if err != nil {
 		return err
 	}
 	var hasChildren bool
 	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM document_placements WHERE parent_id=$1 AND deleted_at IS NULL)
-	`, item.ID).Scan(&hasChildren); err != nil {
+		SELECT EXISTS(SELECT 1 FROM document_placements WHERE parent_id=$1 AND tenant_id=$2 AND deleted_at IS NULL)
+	`, item.ID, tenantID).Scan(&hasChildren); err != nil {
 		return err
 	}
 	if hasChildren {
 		return ErrFolderNotEmpty
 	}
-	if _, _, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
-		return err
+	if _, err := tx.Exec(ctx, `DELETE FROM document_placements WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, item.ID, tenantID); err != nil {
+		return treeWriteError(err)
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM document_placements WHERE id=$1`, item.ID); err != nil {
-		return err
+	if err := tx.Commit(ctx); err != nil {
+		return treeWriteError(err)
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func getPersonalPlacement(ctx context.Context, tx pgx.Tx, accountID, placementID string, requireFolder bool, tenantIDs ...string) (Placement, error) {

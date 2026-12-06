@@ -1,5 +1,10 @@
 import { serviceCredential } from "@linger/service-kit/node";
 
+import {
+  assertLoopbackEndpoint,
+  hasAsciiControlChars,
+} from "./local-companion/loopback.js";
+import { DEFAULT_LOCAL_TTS_ENDPOINT_URL } from "./local-companion/voice-clone.js";
 import { providerProxy, type ProviderProxy } from "./provider-proxy.js";
 
 export interface VoiceRuntimeConfig {
@@ -111,6 +116,12 @@ export const loadConfig = (
   if (!["", "/"].includes(new URL(config.livekitUrl).pathname)) {
     throw new Error("LIVEKIT_URL is invalid");
   }
+  validateLiveKitCredentials(
+    config.livekitUrl,
+    config.livekitApiKey,
+    config.livekitApiSecret,
+    env.WEB_PUBLIC_ORIGIN?.trim(),
+  );
   validateUrl(config.teamhubBaseUrl, ["http:", "https:"], "TEAMHUB_BASE_URL");
   validateUrl(
     config.nodeServicesInternalUrl,
@@ -156,6 +167,12 @@ export function loadBridgeConfig(
     token,
   };
   validateUrl(config.livekitUrl, ["ws:", "wss:"], "LIVEKIT_URL");
+  validateLiveKitCredentials(
+    config.livekitUrl,
+    config.livekitApiKey,
+    config.livekitApiSecret,
+    env.WEB_PUBLIC_ORIGIN?.trim(),
+  );
   return config;
 }
 
@@ -164,6 +181,9 @@ export interface VoiceCompanionWorkerConfig {
   token: string;
   storageDir: string;
   asrEndpointUrl: string;
+  ttsEndpointUrl: string;
+  llmEndpointUrl?: string;
+  llmModel: string;
 }
 
 /**
@@ -177,16 +197,39 @@ export function loadCompanionConfig(
   const token = env.VOICE_COMPANION_TOKEN?.trim();
   if (!token) throw new Error("VOICE_COMPANION_TOKEN is required");
   const storageDir = env.VOICE_COMPANION_STORAGE_DIR?.trim();
-  if (!storageDir) throw new Error("VOICE_COMPANION_STORAGE_DIR is required");
+  if (
+    !storageDir ||
+    storageDir.includes("\0") ||
+    hasAsciiControlChars(storageDir)
+  ) {
+    throw new Error("VOICE_COMPANION_STORAGE_DIR is required");
+  }
   const asrEndpointUrl =
     env.VOICE_LOCAL_ASR_URL?.trim() ||
     "http://127.0.0.1:18771/v1/audio/transcriptions";
   validateUrl(asrEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_ASR_URL");
+  assertLoopbackEndpoint(asrEndpointUrl, { label: "VOICE_LOCAL_ASR_URL" });
+
+  const ttsEndpointUrl =
+    env.VOICE_LOCAL_TTS_URL?.trim() || DEFAULT_LOCAL_TTS_ENDPOINT_URL;
+  validateUrl(ttsEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_TTS_URL");
+  assertLoopbackEndpoint(ttsEndpointUrl, { label: "VOICE_LOCAL_TTS_URL" });
+
+  const llmEndpointUrl = env.VOICE_LOCAL_LLM_URL?.trim() || undefined;
+  if (llmEndpointUrl) {
+    validateUrl(llmEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_LLM_URL");
+    assertLoopbackEndpoint(llmEndpointUrl, { label: "VOICE_LOCAL_LLM_URL" });
+  }
+  const llmModel = env.VOICE_LOCAL_LLM_MODEL?.trim() || "default";
+
   return {
     healthPort: readHealthPort(env),
     token,
     storageDir,
     asrEndpointUrl,
+    ttsEndpointUrl,
+    ...(llmEndpointUrl ? { llmEndpointUrl } : {}),
+    llmModel,
   };
 }
 
@@ -194,15 +237,55 @@ export const calculateWorkerLoad = (activeJobs: number, maxSessions: number) =>
   activeJobs / maxSessions;
 
 const validateUrl = (raw: string, protocols: string[], name: string) => {
-  const url = new URL(raw);
+  if (raw.includes("\\") || hasAsciiControlChars(raw)) {
+    throw new Error(`${name} is invalid`);
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`${name} is invalid`);
+  }
   if (
     !protocols.includes(url.protocol) ||
     url.username ||
     url.password ||
     url.search ||
-    url.hash
+    url.hash ||
+    url.port === "0"
   ) {
     throw new Error(`${name} is invalid`);
+  }
+};
+
+const isLoopbackOrigin = (raw: string): boolean => {
+  const url = new URL(raw);
+  const host = url.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+};
+
+const validateLiveKitCredentials = (
+  livekitUrl: string,
+  apiKey: string,
+  apiSecret: string,
+  webPublicOrigin?: string,
+) => {
+  let nonLoopback = !isLoopbackOrigin(livekitUrl);
+  if (!nonLoopback && webPublicOrigin) {
+    try {
+      nonLoopback = !isLoopbackOrigin(webPublicOrigin);
+    } catch {
+      nonLoopback = true;
+    }
+  }
+  if (
+    nonLoopback &&
+    (apiKey === livekitDefaults.LIVEKIT_API_KEY ||
+      apiSecret === livekitDefaults.LIVEKIT_API_SECRET)
+  ) {
+    throw new Error(
+      "LIVEKIT_API_KEY and LIVEKIT_API_SECRET must not use the public development defaults when LIVEKIT_URL or WEB_PUBLIC_ORIGIN is not loopback",
+    );
   }
 };
 

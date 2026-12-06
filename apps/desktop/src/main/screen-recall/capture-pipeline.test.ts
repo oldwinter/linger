@@ -185,4 +185,83 @@ describe("capture-pipeline", () => {
       existsSync(store.framesDir()) ? readdirSync(store.framesDir()) : [],
     ).toEqual([]);
   });
+
+  it("enforces raw frame byte quotas, skips oversized raw frames, and redacts secrets before persisting records", async () => {
+    const dataDir = tempDirectory();
+    let nowMs = Date.parse("2026-12-01T12:00:00Z");
+    const store = new RecallStore({ dataDir, now: () => nowMs });
+    store.updateConfig({
+      enabled: true,
+      rawFrameRetentionHours: 24,
+      minCaptureGapMs: 500,
+    });
+
+    let frameIdx = 0;
+    let frameSize = 60;
+    const fakeToken = ["sk", "-proj-", "SyntheticPipelineSecret8888"].join("");
+    const pipeline = new CapturePipeline({
+      store,
+      now: () => nowMs,
+      maxRawFrameBytes: 80,
+      maxTotalRawFramesBytes: 100,
+      capturer: {
+        getActiveWindow: async () => ({
+          windowId: `w-${frameIdx}`,
+          appName: "VS Code",
+          windowTitle: `doc-${frameIdx}.ts`,
+        }),
+        captureActiveWindow: async (window) => ({
+          window,
+          capturedAtMs: nowMs,
+          mimeType: "image/png",
+          imageBytes: Buffer.alloc(frameSize, frameIdx + 1),
+        }),
+      },
+      indexer: {
+        indexFrame: async (frame) => ({
+          app_name: frame.window.appName,
+          window_title: frame.window.windowTitle,
+          summary: `Editing with ${fakeToken}`,
+          extracted_text: `Authorization: Bearer pipe_secret_tok`,
+          visual_tags: ["code"],
+          dominant_colors: ["dark"],
+          urls: [],
+        }),
+      },
+    });
+
+    // Capture 1 (60 bytes) fits within 100-byte total quota.
+    frameIdx = 1;
+    const r1 = await pipeline.evaluateOnce();
+    expect(r1.kind).toBe("captured");
+    const path1 = r1.kind === "captured" ? r1.record.raw_frame_path! : "";
+    expect(existsSync(path1)).toBe(true);
+    if (r1.kind === "captured") {
+      expect(r1.record.summary).not.toContain(fakeToken);
+      expect(r1.record.extracted_text).not.toContain("pipe_secret_tok");
+    }
+
+    // Capture 2 (60 bytes -> 120 bytes > 100 quota) evicts oldest frame (path1) while keeping record 1.
+    nowMs += 5_000;
+    frameIdx = 2;
+    const r2 = await pipeline.evaluateOnce();
+    expect(r2.kind).toBe("captured");
+    expect(existsSync(path1)).toBe(false);
+    expect(store.records()).toHaveLength(2);
+    expect(
+      store.records().find((r) => r.window_title === "doc-1.ts")
+        ?.raw_frame_path,
+    ).toBeNull();
+
+    // Capture 3 (120 bytes > 80 maxRawFrameBytes) indexes metadata without persisting raw image.
+    nowMs += 5_000;
+    frameIdx = 3;
+    frameSize = 120;
+    const r3 = await pipeline.evaluateOnce();
+    expect(r3.kind).toBe("captured");
+    if (r3.kind === "captured") {
+      expect(r3.record.raw_frame_path).toBeNull();
+      expect(r3.record.raw_frame_purged_at).not.toBeNull();
+    }
+  });
 });

@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1113,5 +1115,84 @@ func TestApplyTtsProgressScopesByAction(t *testing.T) {
 	}
 	if snap.Models[0].State != "idle" || snap.Models[0].Active || snap.Models[1].State != "loading" || !snap.Models[1].Active {
 		t.Fatalf("load step=prepare models = %+v", snap.Models)
+	}
+}
+
+func TestTtsPostSynthesisSecurityHardening(t *testing.T) {
+	lib := NewTts(TtsOptions{})
+	defer lib.Close()
+
+	keyFile := filepath.Join(t.TempDir(), "api-key")
+	if err := os.WriteFile(keyFile, []byte("secret-tts-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 3xx redirect must NOT be followed in either postSynthesis or postSynthesisStream.
+	var targetHit atomic.Bool
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	if _, err := lib.postSynthesis(context.Background(), redirector.URL, keyFile, TtsSynthesizeRequest{Input: "hi"}); err == nil {
+		t.Fatal("expected postSynthesis 3xx redirect to fail")
+	}
+	if _, err := lib.postSynthesisStream(context.Background(), redirector.URL, keyFile, TtsSynthesizeRequest{Input: "hi"}, nil); err == nil {
+		t.Fatal("expected postSynthesisStream 3xx redirect to fail")
+	}
+	if targetHit.Load() {
+		t.Fatal("TTS HTTP client followed 3xx redirect and leaked bearer token")
+	}
+
+	// 2. X-Audio-Seconds: +Inf / NaN must be sanitized so JSON marshaling never fails.
+	for _, hdr := range []string{"+Inf", "NaN", "Inf"} {
+		infSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("X-Audio-Seconds", hdr)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("RIFFfakewav"))
+		}))
+		res, err := lib.postSynthesis(context.Background(), infSrv.URL, keyFile, TtsSynthesizeRequest{Input: "hi"})
+		infSrv.Close()
+		if err != nil {
+			t.Fatalf("postSynthesis with X-Audio-Seconds=%q failed: %v", hdr, err)
+		}
+		if res.DurationSeconds != 0 {
+			t.Fatalf("X-Audio-Seconds=%q yielded %v, want 0", hdr, res.DurationSeconds)
+		}
+		if _, err := json.Marshal(res); err != nil {
+			t.Fatalf("json.Marshal failed after X-Audio-Seconds=%q: %v", hdr, err)
+		}
+	}
+
+	// 3. Non-loopback baseURL and relative key_file rejected.
+	if _, err := lib.postSynthesis(context.Background(), "http://127.0.0.1:8080?x=1", keyFile, TtsSynthesizeRequest{Input: "hi"}); err == nil {
+		t.Fatal("expected query-string baseURL to be rejected")
+	}
+	if _, err := lib.postSynthesisStream(context.Background(), "https://example.com:8080", keyFile, TtsSynthesizeRequest{Input: "hi"}, nil); err == nil {
+		t.Fatal("expected non-loopback streaming baseURL to be rejected")
+	}
+	if _, _, err := parseTtsRuntimeStart(`{"base_url":"http://127.0.0.1:8080","key_file":"relative/key"}`); err == nil {
+		t.Fatal("expected relative tts key_file to be rejected")
+	}
+
+	// 4. Symlinked api-key rejected on POSIX.
+	if runtime.GOOS != "windows" {
+		symKey := filepath.Join(t.TempDir(), "sym-tts-key")
+		if err := os.Symlink(keyFile, symKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lib.postSynthesis(context.Background(), redirector.URL, symKey, TtsSynthesizeRequest{Input: "hi"}); err == nil {
+			t.Fatal("expected symlinked tts keyFile to be rejected")
+		}
+		if _, err := lib.postSynthesisStream(context.Background(), redirector.URL, symKey, TtsSynthesizeRequest{Input: "hi"}, nil); err == nil {
+			t.Fatal("expected symlinked tts streaming keyFile to be rejected")
+		}
 	}
 }

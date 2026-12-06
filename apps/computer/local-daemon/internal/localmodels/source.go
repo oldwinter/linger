@@ -102,6 +102,12 @@ var stripManagedOverlayEnvKeys = []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI
 
 var managedProfileHomes = []string{"pi-home", "byok-home", "gateway-home"}
 
+var supportedModelSourceRuntimes = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+
+func isSupportedModelSourceRuntime(runtimeName string) bool {
+	return slices.Contains(supportedModelSourceRuntimes, runtimeName)
+}
+
 // ReadOverlay reads the persisted model-source.json from stateDir, returning
 // nil when absent or invalid so callers preserve existing behavior. Only
 // PI_CODING_AGENT_DIR is loaded into Environment; legacy CODEX_HOME and
@@ -119,8 +125,8 @@ func ReadOverlay(stateDir string) *OverlayState {
 		return nil
 	}
 	if doc.Schema != modelSourceSchema ||
-		!slices.Contains([]string{"local", "subscription", "byok"}, doc.Mode) ||
-		!slices.Contains([]string{"claude", "codex", "pi"}, doc.Runtime) {
+		!isSupportedModelSourceMode(doc.Mode) ||
+		!isSupportedModelSourceRuntime(doc.Runtime) {
 		return nil
 	}
 	env := make(map[string]string)
@@ -128,7 +134,7 @@ func ReadOverlay(stateDir string) *OverlayState {
 		env["PI_CODING_AGENT_DIR"] = filepath.Clean(value)
 	}
 	paths := make(map[string]string)
-	for _, rt := range []string{"claude", "codex", "pi"} {
+	for _, rt := range managedRuntimeNames {
 		if value := strings.TrimSpace(doc.RuntimePaths[rt]); value != "" && filepath.IsAbs(value) {
 			paths[rt] = filepath.Clean(value)
 		}
@@ -758,6 +764,7 @@ type ModelSourceOptions struct {
 	// When empty, falls back to Tool.StateDirectory.
 	StateDirectory string
 	Tool           *Tool
+	ToolHandle     *ToolHandle
 	Library        *Library
 	Environment    map[string]string
 	JobDirectory   string
@@ -793,7 +800,7 @@ type RuntimeModelOption struct {
 // Bifrost or Python for subscription and BYOK flows.
 type ModelSource struct {
 	stateDir           string
-	tool               *Tool
+	toolHandle         *ToolHandle
 	library            *Library
 	librarySnapshot    func() *wire.LocalModelsSnapshot
 	environment        map[string]string
@@ -815,9 +822,21 @@ type ModelSource struct {
 
 // NewModelSource constructs a ModelSource controller.
 func NewModelSource(options ModelSourceOptions) *ModelSource {
+	handle := options.ToolHandle
+	if handle == nil {
+		if options.Tool != nil {
+			handle = NewToolHandle(options.Tool)
+		} else if options.Library != nil && options.Library.ToolHandle() != nil {
+			handle = options.Library.ToolHandle()
+		} else {
+			handle = NewToolHandle(nil)
+		}
+	}
 	stateDir := strings.TrimSpace(options.StateDirectory)
-	if stateDir == "" && options.Tool != nil {
-		stateDir = strings.TrimSpace(options.Tool.StateDirectory)
+	if stateDir == "" {
+		if cur := handle.Current(); cur != nil {
+			stateDir = strings.TrimSpace(cur.StateDirectory)
+		}
 	}
 	statusTimeout := options.StatusTimeout
 	if statusTimeout <= 0 {
@@ -837,7 +856,7 @@ func NewModelSource(options ModelSourceOptions) *ModelSource {
 	}
 	return &ModelSource{
 		stateDir:        stateDir,
-		tool:            options.Tool,
+		toolHandle:      handle,
 		library:         options.Library,
 		librarySnapshot: librarySnapshot,
 		environment:     maps.Clone(options.Environment),
@@ -849,6 +868,13 @@ func NewModelSource(options ModelSourceOptions) *ModelSource {
 		applyTimeout:    applyTimeout,
 		onApplied:       options.OnApplied,
 	}
+}
+
+func (m *ModelSource) currentTool() *Tool {
+	if m == nil {
+		return nil
+	}
+	return m.toolHandle.Current()
 }
 
 // Close shuts down any in-process custom-path BYOK proxy server.
@@ -997,7 +1023,7 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 			Message: "Unsupported model source mode.",
 		}
 	}
-	if apply.Runtime != "" && !slices.Contains([]string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}, apply.Runtime) {
+	if apply.Runtime != "" && !isSupportedModelSourceRuntime(apply.Runtime) {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:    "MODEL_SOURCE_INVALID",
 			Message: "Unsupported AI runtime.",
@@ -1133,10 +1159,11 @@ func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
 		m.library.UnloadAllLoaded(ctx)
 		return
 	}
-	if m.tool == nil || !m.tool.installed() {
+	tool := m.currentTool()
+	if tool == nil || !tool.installed() {
 		return
 	}
-	stdout, exitCode, err := m.runToolOnce(ctx, m.tool.arguments(Action{Name: ActionRefresh}))
+	stdout, exitCode, err := m.runToolOnce(ctx, Action{Name: ActionRefresh})
 	if err != nil || exitCode != 0 {
 		return
 	}
@@ -1146,7 +1173,7 @@ func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
 	}
 	for _, row := range snapshot.Models {
 		if row.State == "loaded" {
-			_, _, _ = m.runToolOnce(ctx, m.tool.arguments(Action{Name: ActionUnload, Model: row.ID}))
+			_, _, _ = m.runToolOnce(ctx, Action{Name: ActionUnload, Model: row.ID})
 		}
 	}
 	_, _, _ = SyncLocalPiProfile(m.stateDir, nil, "")
@@ -1273,7 +1300,8 @@ func (m *ModelSource) materializeByokLocked(creds ByokCredentials, previousPaths
 }
 
 func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
-	if m.tool == nil || !m.tool.installed() {
+	tool := m.currentTool()
+	if tool == nil || !tool.installed() {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:    CodeToolNotInstalled,
 			Message: "The localmodels tool is not installed on this Computer.",
@@ -1374,7 +1402,7 @@ func snapshotHasLoadedModel(snapshot wire.LocalModelsSnapshot, modelID string) b
 }
 
 func (m *ModelSource) readOneShotLocalStatusLocked(ctx context.Context) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
-	stdout, exitCode, err := m.runToolOnce(ctx, m.tool.arguments(Action{Name: ActionRefresh}))
+	stdout, exitCode, err := m.runToolOnce(ctx, Action{Name: ActionRefresh})
 	if err != nil || exitCode != 0 {
 		return wire.LocalModelsSnapshot{}, nil, &ModelSourceError{
 			Code:      CodeToolFailed,
@@ -1394,7 +1422,7 @@ func (m *ModelSource) readOneShotLocalStatusLocked(ctx context.Context) (wire.Lo
 }
 
 func (m *ModelSource) loadLocalModelOneShotLocked(ctx context.Context, modelID string) error {
-	stdout, exitCode, err := m.runToolOnce(ctx, m.tool.arguments(Action{Name: ActionLoad, Model: modelID}))
+	stdout, exitCode, err := m.runToolOnce(ctx, Action{Name: ActionLoad, Model: modelID})
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return &ModelSourceError{Code: "MODEL_SOURCE_TIMEOUT", Message: "Timed out loading the local model.", Retryable: true}
@@ -1416,12 +1444,20 @@ func (m *ModelSource) loadLocalModelOneShotLocked(ctx context.Context, modelID s
 	return nil
 }
 
-func (m *ModelSource) runToolOnce(ctx context.Context, args []string) ([]byte, int, error) {
+func (m *ModelSource) runToolOnce(ctx context.Context, action Action) ([]byte, int, error) {
+	tool := m.currentTool()
+	if tool == nil {
+		return nil, -1, errors.New("localmodels tool is not configured")
+	}
 	dir := m.jobDirectory
 	if dir == "" {
 		dir = os.TempDir()
 	}
-	stdout, _, exitCode, err := m.tool.runBuffered(ctx, m.environment, dir, "model-source", maxEventLine, args, nil)
+	var limit int64 = maxEventLine
+	if action.Name == ActionRefresh {
+		limit = maxStatusOutputBytes
+	}
+	stdout, _, exitCode, err := tool.runBuffered(ctx, m.environment, dir, "model-source", limit, tool.arguments(action), nil)
 	return stdout, exitCode, err
 }
 

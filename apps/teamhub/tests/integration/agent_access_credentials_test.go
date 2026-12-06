@@ -1,10 +1,13 @@
 package integration_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,4 +224,131 @@ func TestAgentAccessCredentialLifecycle(t *testing.T) {
 		}
 	})
 
+}
+
+func TestAgentRunTokenCleanupRevokeAndConcurrentRace(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, _, issued, _ := newAgentCLIIdentity(t)
+	ctx := t.Context()
+
+	var agentActorID, tenantID string
+	if err := env.pool.QueryRow(ctx, `SELECT actor_id, tenant_id FROM agent_registrations WHERE agent_management_id=$1`, issued.AgentID).Scan(&agentActorID, &tenantID); err != nil {
+		t.Fatalf("load agent registration: %v", err)
+	}
+
+	service := agentcredential.NewWithSigningKey(env.pool, []byte("test-cleanup-run-token-signing-key"))
+	now := time.Now().UTC()
+
+	// Seed 231 expired unrevoked Run Tokens, 131 revoked unexpired Run Tokens,
+	// 2 retained audit Run Tokens (one expired, one revoked) referenced by
+	// command_replays, and 20 live active Run Tokens.
+	for _, stmt := range []string{
+		`INSERT INTO agent_run_tokens (
+    jti, tenant_id, agent_actor_id, agent_management_id, run_id,
+    context_kind, context_id, assignment_revision, issued_at, expires_at, revoked_at
+)
+SELECT
+    'run_token_exp_' || n, $1, $2, $3, 'run_exp_' || n,
+    'room', 'room_cleanup', 1, $4::timestamptz - (n || ' seconds')::interval,
+    $4::timestamptz - interval '5 minutes', NULL
+FROM generate_series(1, 231) AS n`,
+		`INSERT INTO agent_run_tokens (
+    jti, tenant_id, agent_actor_id, agent_management_id, run_id,
+    context_kind, context_id, assignment_revision, issued_at, expires_at, revoked_at
+)
+SELECT
+    'run_token_rev_' || n, $1, $2, $3, 'run_rev_' || n,
+    'room', 'room_cleanup', 1, $4::timestamptz - (n || ' seconds')::interval,
+    $4::timestamptz + interval '30 minutes', $4::timestamptz - interval '1 minute'
+FROM generate_series(1, 131) AS n`,
+		`INSERT INTO agent_run_tokens (
+    jti, tenant_id, agent_actor_id, agent_management_id, run_id,
+    context_kind, context_id, assignment_revision, issued_at, expires_at, revoked_at
+)
+SELECT
+    'run_token_live_' || n, $1, $2, $3, 'run_live_' || n,
+    'room', 'room_cleanup', 1, $4::timestamptz - (n || ' seconds')::interval,
+    $4::timestamptz + interval '30 minutes', NULL
+FROM generate_series(1, 20) AS n`,
+	} {
+		if _, err := env.pool.Exec(ctx, stmt, tenantID, agentActorID, issued.AgentID, now); err != nil {
+			t.Fatalf("seed run tokens: %v", err)
+		}
+	}
+
+	// Retain one expired and one revoked Run Token via command_replays audit rows.
+	if _, err := env.pool.Exec(ctx, `
+INSERT INTO command_replays(scope, operation, key, state, credential_id, request_hash, resource_id, response_status, response_body)
+VALUES
+    ('agent:' || $1, 'send_message', 'rt-audit-exp', 'completed', 'run_token_exp_1', decode(repeat('11', 32), 'hex'), 'msg_rt_1', 200, '{}'::bytea),
+    ('agent:' || $1, 'send_message', 'rt-audit-rev', 'completed', 'run_token_rev_1', decode(repeat('22', 32), 'hex'), 'msg_rt_2', 200, '{}'::bytea)
+`, agentActorID); err != nil {
+		t.Fatalf("seed command_replays: %v", err)
+	}
+
+	// Canceled context must abort cleanly before draining.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := service.DeleteExpired(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DeleteExpired with canceled context = %v, want context.Canceled", err)
+	}
+
+	// Run 8 concurrent DeleteExpired goroutines under -race; SKIP LOCKED must
+	// partition batches without errors or double counting.
+	var totalDeleted atomic.Int64
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, err := service.DeleteExpired(ctx)
+			totalDeleted.Add(n)
+			if err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent DeleteExpired error: %v", err)
+	}
+
+	// Drain any stragglers that were momentarily skipped under concurrent SKIP LOCKED.
+	extra, err := service.DeleteExpired(ctx)
+	if err != nil {
+		t.Fatalf("final drain DeleteExpired: %v", err)
+	}
+	totalDeleted.Add(extra)
+
+	const wantDeleted = 230 + 130
+	if got := totalDeleted.Load(); got != wantDeleted {
+		t.Fatalf("total deleted run tokens = %d, want %d", got, wantDeleted)
+	}
+
+	// Verify 20 live + 2 retained audit rows remain.
+	var remaining int
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM agent_run_tokens WHERE agent_management_id = $1`, issued.AgentID).Scan(&remaining); err != nil || remaining != 22 {
+		t.Fatalf("remaining run tokens = %d (err=%v), want 22", remaining, err)
+	}
+
+	// Verify dynamic RevokeRunTokens filters (jti, run_id, agent_management_id+tenant_id).
+	if n, err := service.RevokeRunTokens(ctx, tenantID, "", "", "run_token_live_1"); err != nil || n != 1 {
+		t.Fatalf("RevokeRunTokens by jti = (%d, %v), want (1, nil)", n, err)
+	}
+	if n, err := service.RevokeRunTokens(ctx, tenantID, "", "run_live_2", ""); err != nil || n != 1 {
+		t.Fatalf("RevokeRunTokens by run_id = (%d, %v), want (1, nil)", n, err)
+	}
+	// 18 remaining live tokens + 1 retained expired-but-unrevoked audit row (run_token_exp_1).
+	if n, err := service.RevokeRunTokens(ctx, tenantID, issued.AgentID, "", ""); err != nil || n != 19 {
+		t.Fatalf("RevokeRunTokens by agent = (%d, %v), want (19, nil)", n, err)
+	}
+
+	// Subsequent DeleteExpired drains all 20 newly revoked live tokens while still
+	// preserving both command_replays-retained audit rows.
+	revokedCleaned, err := service.DeleteExpired(ctx)
+	if err != nil || revokedCleaned != 20 {
+		t.Fatalf("cleanup after RevokeRunTokens = (%d, %v), want (20, nil)", revokedCleaned, err)
+	}
 }

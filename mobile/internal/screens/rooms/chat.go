@@ -107,7 +107,7 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 					Label(i18n.T("chat.search_a11y"))
 				if searchNeedle != "" {
 					ui.Text(c, i18n.Tf("chat.search_count", map[string]any{"count": len(visibleMsgs)})).
-						FontSize(11.5).FontWeight(600).TextColor(ex.TextSubtle).NoWrap()
+						FontSize(11.5).FontWeight(600).TextColor(ex.TextSubtle).NoWrap().Shrink(0)
 				}
 				closeBtn := components.CompactIconButton(c, i18n.T("common.close"), theme.IconClose, false)
 				if closeBtn.Clicked() {
@@ -274,13 +274,13 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 			})
 		} else {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Grow(1).Basis(0).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(8).Grow(1).Basis(0).Clip().Children(func() {
 					components.AvatarBadge(c, m.Author.DisplayName, 26)
 					ui.Text(c, m.Author.DisplayName).FontSize(13.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
 					if m.RoutineName != nil && *m.RoutineName != "" {
 						components.StatusPill(c, i18n.Tf("chat.routine_label", map[string]any{"id": *m.RoutineName}), components.ToneInfo)
 					}
-					ui.Text(c, i18n.FormatRoomTime(m.CreatedAt)).FontSize(11.5).TextColor(ex.TextSubtle).NoWrap()
+					ui.Text(c, i18n.FormatRoomTime(m.CreatedAt)).FontSize(11.5).TextColor(ex.TextSubtle).NoWrap().Shrink(0)
 				})
 				moreBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Padding(4, 6).Radius(14).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
@@ -769,7 +769,7 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 					components.StatusDotPill(c, i18n.T("chat.edge_polish_preview_title"), components.ToneBrand)
 					if len(polishRes.PolishNotes) > 0 {
-						ui.Text(c, strings.Join(polishRes.PolishNotes, " \u00b7 ")).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+						ui.Text(c, strings.Join(polishRes.PolishNotes, " \u00b7 ")).FontSize(11).TextColor(t.TextMuted).Grow(1).Basis(0).TextAlign(ui.End).MaxLines(1)
 					}
 				})
 				ui.Text(c, polishRes.Polished).FontSize(12.5).LineHeight(1.38).TextColor(t.Text)
@@ -808,8 +808,8 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 		}
 
 		if replyMsg != nil {
-			ui.Row(c).FillWidth().Padding(5, 10).Radius(10).Background(ex.MutedBg).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-				ui.Text(c, i18n.Tf("chat.replying_to", map[string]any{"text": replyMsg.Author.DisplayName})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+			ui.Row(c).FillWidth().Padding(5, 10).Gap(8).Radius(10).Background(ex.MutedBg).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+				ui.Text(c, i18n.Tf("chat.replying_to", map[string]any{"text": replyMsg.Author.DisplayName})).FontSize(12).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
 				ghostActionButton(c, i18n.T("common.cancel"), func() {
 					ctl.mu.Lock()
 					delete(ctl.replyTarget, roomID)
@@ -820,16 +820,18 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 
 		// Attachment upload chips with remove button
 		if len(uploads) > 0 || uploading {
-			ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				if uploading {
-					components.StatusDotPill(c, i18n.T("chat.uploading"), components.ToneInfo)
+					ui.Row(c).FillWidth().Children(func() {
+						components.StatusDotPill(c, i18n.T("chat.uploading"), components.ToneInfo)
+					})
 				}
 				for _, up := range uploads {
 					up := up
-					ui.Row(c.Key(up.ID)).MinHeight(theme.TouchTarget).Padding(4, 9).Radius(6).Background(ex.MutedBg).
-						Border(0.75, ex.SubtleBorder).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, up.Filename).FontSize(11.5).FontWeight(500).TextColor(t.Text).MaxLines(1)
-						rmBtn := ui.Row(c).Size(theme.TouchTarget, theme.TouchTarget).AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("chat.remove_att_a11y", map[string]any{"name": up.Filename}))
+					ui.Row(c.Key(up.ID)).FillWidth().MinHeight(theme.TouchTarget).Padding(2, 4, 2, 12).Radius(10).Background(ex.MutedBg).
+						Border(0.75, ex.SubtleBorder).Gap(6).AlignItems(ui.Center).Clip().Children(func() {
+						ui.Text(c, up.Filename).FontSize(12).FontWeight(500).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+						rmBtn := ui.Row(c).Size(theme.TouchTarget, theme.TouchTarget).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Role(ui.RoleButton).Label(i18n.Tf("chat.remove_att_a11y", map[string]any{"name": up.Filename}))
 						rmBtn.Children(func() { ui.Text(c, "×").FontSize(14).TextColor(t.Danger) })
 						if rmBtn.Clicked() {
 							ctl.removeUploadAsync(roomID, up.ID)
@@ -839,9 +841,9 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 			})
 		}
 
-		// Sculpted Floating Pill Composer Island: unstyled TextAreaBase + inline tools + monochrome Send pill.
-		island := ui.Column(c).FillWidth().Background(ex.ComposerBg).Radius(24).
-			Border(0.75, ex.ComposerBorder).Padding(10, 10, 6, 16).Gap(4)
+		// Sculpted V3 Swiss Ceramic Composer Island: clean TextAreaBase + inline tools + Cobalt Send button.
+		island := ui.Column(c).FillWidth().Background(ex.ComposerBg).Radius(20).
+			Border(1, ex.ComposerBorder).Padding(10, 10, 6, 16).Gap(4)
 		if t.Dark {
 			island.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 		} else {
@@ -1013,12 +1015,8 @@ func (ctl *Controller) decisionCallbacks(snap state.Snapshot) components.Decisio
 		OnZoomImage:       ctl.openZoom,
 	}
 	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
-		em := ctl.store.EdgeModel()
 		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {
-			res, err := em.TriageTeamHubDecision(context.Background(), card)
-			if err != nil {
-				return nil
-			}
+			res := edgemodel.TriageTeamHubDecisionFast(card)
 			return &res
 		}
 	}

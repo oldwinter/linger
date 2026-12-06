@@ -233,17 +233,25 @@ function KeyRow({
   title: string;
 }) {
   return (
-    <div className="flex flex-col gap-3 px-6 py-4 sm:flex-row sm:items-center">
-      {logo}
-      <div className="min-w-0 flex-1">
-        <p className="flex items-center gap-2 text-sm text-foreground">
-          {title}
-          {pill}
-        </p>
-        <p className="text-sm text-muted-foreground">{detail}</p>
-        {error}
+    <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:px-6 sm:py-4">
+      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+        {logo}
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-2 text-sm text-foreground">
+            {title}
+            {pill}
+          </p>
+          <p className="mt-0.5 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+            {detail}
+          </p>
+          {error}
+        </div>
       </div>
-      {actions ? <div className="flex shrink-0 gap-2">{actions}</div> : null}
+      {actions ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          {actions}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -283,7 +291,10 @@ function ComposioKeyRow({ onOpen }: { onOpen: () => void }) {
       detail={detail}
       error={
         catalog.isError ? (
-          <p className="mt-1 text-xs text-destructive" role="alert">
+          <p
+            className="mt-1 text-xs text-(--app-status-danger-text)"
+            role="alert"
+          >
             {t(accountSettingsMessages.composioStatusLoadFailed)}
           </p>
         ) : null

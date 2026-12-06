@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,8 +37,16 @@ var tinyPNG = []byte{
 }
 
 func TestMain(m *testing.M) {
+	if os.Getenv("LINGER_TEST_SLEEP_GRANDCHILD") == "1" {
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
 	if os.Getenv("LINGER_TEST_MFLUX_HELPER") == "1" {
 		runMockMFluxHelperProcess(os.Args[1:])
+		return
+	}
+	if os.Getenv("LINGER_TEST_WAN_HELPER") == "1" {
+		runMockWanHelperProcess(os.Args[1:])
 		return
 	}
 	os.Exit(m.Run())
@@ -60,6 +72,26 @@ func runMockMFluxHelperProcess(args []string) {
 			if i+1 < len(args) {
 				model = args[i+1]
 				i++
+			}
+		}
+	}
+	if probeFile := os.Getenv("LINGER_TEST_SECRET_PROBE_FILE"); probeFile != "" {
+		leaked := os.Getenv("LINGER_AUDIT_HOST_SECRET") != "" ||
+			os.Getenv("AWS_SECRET_ACCESS_KEY") != "" ||
+			os.Getenv("HTTP_PROXY") != "" ||
+			os.Getenv("PYTHONSTARTUP") != ""
+		verdict := "CLEAN"
+		if leaked {
+			verdict = "LEAKED"
+		}
+		_ = os.WriteFile(probeFile, []byte(verdict), 0o600)
+	}
+	if grandchildFile := os.Getenv("LINGER_TEST_SPAWN_GRANDCHILD_FILE"); grandchildFile != "" {
+		if selfExe, exeErr := os.Executable(); exeErr == nil {
+			child := exec.Command(selfExe)
+			child.Env = []string{"LINGER_TEST_SLEEP_GRANDCHILD=1"}
+			if startErr := child.Start(); startErr == nil {
+				_ = os.WriteFile(grandchildFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 			}
 		}
 	}
@@ -196,6 +228,7 @@ func TestMFluxOnDemandLifecycleAndIdleAutoDestroy(t *testing.T) {
 
 	adapter, err := NewMFluxAdapter(MFluxConfig{
 		BinaryPath:     exe,
+		Env:            []string{"LINGER_TEST_MFLUX_HELPER=1"},
 		IdleTTL:        120 * time.Millisecond,
 		StartupTimeout: 5 * time.Second,
 		RequestTimeout: 5 * time.Second,
@@ -333,4 +366,131 @@ func TestMFluxAttachedMockServerAndValidation(t *testing.T) {
 	}); !errors.Is(err, ErrInvalidImageRequest) {
 		t.Fatalf("expected ErrInvalidImageRequest for non-multiple-of-16 width, got %v", err)
 	}
+}
+
+func TestMFluxSecurityHardening(t *testing.T) {
+	// 1. Rejects short/override ExtraArgs and leading-dash executable names.
+	blockedArgs := [][]string{
+		{"-H", "0.0.0.0"},
+		{"-p", "9999"},
+		{"-b", "0.0.0.0"},
+		{"--model=evil"},
+		{"-m", "evil"},
+		{"--output=/tmp/pwn"},
+		{"-o", "/tmp/pwn"},
+		{"--quantize=8"},
+		{"-q", "8"},
+		{"--api-key=secret"},
+		{"--config=/tmp/cfg"},
+	}
+	for _, args := range blockedArgs {
+		if _, err := NewMFluxAdapter(MFluxConfig{ExtraArgs: args}); !errors.Is(err, ErrInvalidMFluxConfig) {
+			t.Fatalf("NewMFluxAdapter(ExtraArgs=%v) err=%v, want ErrInvalidMFluxConfig", args, err)
+		}
+	}
+	if _, err := NewMFluxAdapter(MFluxConfig{BinaryPath: "-mflux"}); !errors.Is(err, ErrInvalidMFluxConfig) {
+		t.Fatalf("leading-dash BinaryPath err=%v, want ErrInvalidMFluxConfig", err)
+	}
+
+	// 2. Rejects HTTP 307 redirects even when caller supplies custom HTTPClient without CheckRedirect,
+	//    and rejects NaN/Inf guidance + invalid UTF-8 prompts.
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	adapter, err := NewMFluxAdapter(MFluxConfig{
+		BaseURL:    redirectSrv.URL,
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	nan := math.NaN()
+	if _, err := adapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:    PresetFlux2Klein4BID,
+		Prompt:   "fox",
+		Guidance: &nan,
+	}); !errors.Is(err, ErrInvalidImageRequest) {
+		t.Fatalf("NaN guidance err=%v, want ErrInvalidImageRequest", err)
+	}
+	inf := math.Inf(1)
+	if _, err := adapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:    PresetFlux2Klein4BID,
+		Prompt:   "fox",
+		Guidance: &inf,
+	}); !errors.Is(err, ErrInvalidImageRequest) {
+		t.Fatalf("Inf guidance err=%v, want ErrInvalidImageRequest", err)
+	}
+	if _, err := adapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:  PresetFlux2Klein4BID,
+		Prompt: string([]byte{0xff, 0xfe}),
+	}); !errors.Is(err, ErrInvalidImageRequest) {
+		t.Fatalf("invalid UTF-8 prompt err=%v, want ErrInvalidImageRequest", err)
+	}
+	if _, err := adapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:  PresetFlux2Klein4BID,
+		Prompt: "fox",
+	}); !errors.Is(err, ErrMFluxSidecarFailed) {
+		t.Fatalf("307 redirect err=%v, want ErrMFluxSidecarFailed", err)
+	}
+
+	// 3. Managed sidecar strips host secret env vars AND terminates grandchild worker processes on Close.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("LINGER_AUDIT_HOST_SECRET", "synthetic-audit-secret-value")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic-aws-placeholder")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("PYTHONSTARTUP", "/tmp/evil.py")
+
+	tmpDir := t.TempDir()
+	probeFile := filepath.Join(tmpDir, "env_probe.txt")
+	grandchildFile := filepath.Join(tmpDir, "grandchild.pid")
+
+	managed, err := NewMFluxAdapter(MFluxConfig{
+		BinaryPath: exe,
+		Env: []string{
+			"LINGER_TEST_MFLUX_HELPER=1",
+			"LINGER_TEST_SECRET_PROBE_FILE=" + probeFile,
+			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
+		},
+		IdleTTL:        5 * time.Second,
+		StartupTimeout: 5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter managed: %v", err)
+	}
+	if _, err := managed.Generate(t.Context(), ImageGenerateRequest{
+		Model:  PresetFlux2Klein4BID,
+		Prompt: "alpine lake",
+	}); err != nil {
+		t.Fatalf("managed Generate: %v", err)
+	}
+
+	verdict, err := os.ReadFile(probeFile)
+	if err != nil {
+		t.Fatalf("read env probe file: %v", err)
+	}
+	if string(verdict) != "CLEAN" {
+		t.Fatalf("sidecar env probe = %q, want CLEAN (host secrets must not leak)", string(verdict))
+	}
+
+	pidRaw, err := os.ReadFile(grandchildFile)
+	if err != nil {
+		t.Fatalf("read grandchild pid file: %v", err)
+	}
+	grandchildPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || grandchildPID <= 0 {
+		t.Fatalf("invalid grandchild pid %q: %v", string(pidRaw), err)
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := managed.Close(closeCtx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	assertGrandchildReaped(t, grandchildPID, 2*time.Second)
 }

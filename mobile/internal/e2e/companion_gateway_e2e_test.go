@@ -21,10 +21,12 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/screens/work"
+	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -918,5 +920,192 @@ void main().catch((err) => {
 	}
 	if att.Mode() != herdr.AttachModeDisconnected {
 		t.Fatalf("final Mode = %q, want disconnected", att.Mode())
+	}
+}
+
+// TestCrossStackGoMobileSidebarOrganizationCloudSyncViaRealCompanionGatewayTLS13
+// verifies the full Go Mobile Client -> Real Desktop Companion Gateway (TLS 1.3
+// with SPKI pinning + v0 route allowlist) -> TeamHub upstream path for sidebar
+// organization cloud sync:
+//  1. Initial GET returns default layout with empty updated_at.
+//  2. PUT saves sort_mode + pinned_order + manual_order + custom_sections + collapsed_sections.
+//  3. Second GET reads back identical normalized state with RFC 3339 updated_at.
+//  4. DELETE is fail-closed rejected by the real Companion Gateway allowlist (403 FORBIDDEN_PATH).
+//  5. Two independent state.AppStore mobile instances converge bidirectionally through the TLS 1.3 gateway.
+func TestCrossStackGoMobileSidebarOrganizationCloudSyncViaRealCompanionGatewayTLS13(t *testing.T) {
+	upstream, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer upstream: %v", err)
+	}
+	upstream.SeedAllFixtures()
+	defer upstream.Close()
+
+	boot, gwURL := startRealStandaloneGateway(t, upstream.URL, t.TempDir())
+	if !boot.TLS || boot.Port <= 0 || boot.TLSFingerprint == "" {
+		t.Fatalf("unexpected standalone.ts bootstrap: %+v", boot)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	parsed, err := discovery.ParsePairingURI(boot.PairingURI)
+	if err != nil {
+		t.Fatalf("ParsePairingURI: %v", err)
+	}
+	unauthClient, err := api.NewClient(api.ClientConfig{
+		BaseURL:        gwURL,
+		Mode:           api.AuthModeCompanion,
+		TLSFingerprint: boot.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient unauth: %v", err)
+	}
+	pairResp, err := unauthClient.Pair(ctx, api.PairRequest{
+		Code:       parsed.Code,
+		DeviceName: "Linger Mobile Sidebar Sync E2E",
+		Platform:   "ios",
+		AppVersion: "0.3.3",
+	})
+	if err != nil {
+		t.Fatalf("Pair via real Companion Gateway: %v", err)
+	}
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        gwURL,
+		Mode:           api.AuthModeCompanion,
+		Token:          pairResp.Token,
+		TLSFingerprint: boot.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient authed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// 1. Initial GET through real TLS 1.3 Companion Gateway -> default empty layout, UpdatedAt == "".
+	initial, err := client.GetSidebarOrganization(ctx, "ten_1")
+	if err != nil {
+		t.Fatalf("initial GetSidebarOrganization via Companion Gateway: %v", err)
+	}
+	if initial.UpdatedAt != "" || initial.Organization.SortMode != "default" ||
+		len(initial.Organization.PinnedOrder) != 0 || len(initial.Organization.ManualOrder) != 0 ||
+		len(initial.Organization.CustomSections) != 0 || len(initial.Organization.CollapsedSections) != 0 {
+		t.Fatalf("unexpected initial sidebar organization state: %+v", initial)
+	}
+
+	// 2. PUT rich organization (sort_mode + pinned_order + manual_order + custom_sections + collapsed_sections).
+	wantOrg := api.RoomSidebarOrganization{
+		SortMode:    "manual",
+		PinnedOrder: []string{"room_general"},
+		ManualOrder: []string{"room_ops", "room_dm_scout"},
+		CustomSections: []api.RoomSidebarCustomSection{
+			{ID: "sec_release", Name: "Release Ops", RoomIDs: []string{"room_ops"}},
+			{ID: "sec_inbox", Name: "Daily Triage", RoomIDs: []string{"room_dm_scout"}},
+		},
+		CollapsedSections: map[string]bool{
+			"custom:sec_release": true,
+			"pinned":             true,
+		},
+	}
+	saved, err := client.PutSidebarOrganization(ctx, "ten_1", wantOrg)
+	if err != nil {
+		t.Fatalf("PutSidebarOrganization via Companion Gateway: %v", err)
+	}
+	if saved.UpdatedAt == "" {
+		t.Fatalf("expected non-empty RFC 3339 updated_at after PUT, got %+v", saved)
+	}
+	if _, parseErr := time.Parse(time.RFC3339Nano, saved.UpdatedAt); parseErr != nil {
+		t.Fatalf("updated_at %q is not valid RFC 3339: %v", saved.UpdatedAt, parseErr)
+	}
+
+	// 3. Second GET through real TLS 1.3 Companion Gateway -> exact round-trip readback.
+	readback, err := client.GetSidebarOrganization(ctx, "ten_1")
+	if err != nil {
+		t.Fatalf("readback GetSidebarOrganization via Companion Gateway: %v", err)
+	}
+	if readback.UpdatedAt != saved.UpdatedAt ||
+		readback.Organization.SortMode != "manual" ||
+		fmt.Sprint(readback.Organization.PinnedOrder) != "[room_general]" ||
+		fmt.Sprint(readback.Organization.ManualOrder) != "[room_ops room_dm_scout]" ||
+		len(readback.Organization.CustomSections) != 2 ||
+		readback.Organization.CustomSections[0].ID != "sec_release" ||
+		readback.Organization.CustomSections[0].Name != "Release Ops" ||
+		fmt.Sprint(readback.Organization.CustomSections[0].RoomIDs) != "[room_ops]" ||
+		readback.Organization.CustomSections[1].ID != "sec_inbox" ||
+		!readback.Organization.CollapsedSections["custom:sec_release"] ||
+		!readback.Organization.CollapsedSections["pinned"] {
+		t.Fatalf("readback sidebar organization mismatch:\ngot:  %+v\nwant: %+v", readback, saved)
+	}
+
+	// 4. Verify real Desktop Companion Gateway strictly rejects DELETE (only GET/PUT are allowlisted).
+	delErr := client.DoJSON(ctx, http.MethodDelete, "/v0/tenants/ten_1/sidebar-organization", nil, nil)
+	var apiErr *api.APIError
+	if !errors.As(delErr, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 FORBIDDEN_PATH on DELETE /sidebar-organization, got %v", delErr)
+	}
+
+	// 5. Full AppStore bidirectional sync across two independent mobile devices via real TLS 1.3 gateway.
+	waitCond := func(desc string, fn func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if fn() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	device1 := state.NewAppStore(state.Options{
+		ConfigStore:         config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
+		DataDir:             t.TempDir(),
+		RoomOrgSyncDebounce: 40 * time.Millisecond,
+	})
+	defer device1.Close()
+
+	if err := device1.ConfigurePreviewHost(ctx, gwURL, pairResp.Token, boot.TLSFingerprint, false); err != nil {
+		t.Fatalf("device1 ConfigurePreviewHost: %v", err)
+	}
+	waitCond("device1 cloud hydration through TLS 1.3 gateway", func() bool {
+		org := device1.RoomOrganization()
+		return org.SortMode == config.RoomSortModeManual &&
+			len(org.CustomSections) == 2 &&
+			org.CollapsedSections["custom:sec_release"]
+	})
+
+	// Device 1 edits organization -> debounced PUT flows through real TLS 1.3 gateway to upstream.
+	if err := device1.SetRoomSortMode(config.RoomSortModeRunningFirst, nil); err != nil {
+		t.Fatalf("device1 SetRoomSortMode: %v", err)
+	}
+	createdSec, err := device1.CreateRoomCustomSection("Cross Device Sync", "room_general")
+	if err != nil {
+		t.Fatalf("device1 CreateRoomCustomSection: %v", err)
+	}
+	if err := device1.ToggleRoomSectionCollapsed(config.CustomSectionKey(createdSec.ID)); err != nil {
+		t.Fatalf("device1 ToggleRoomSectionCollapsed: %v", err)
+	}
+	waitCond("device1 debounced PUT to upstream through TLS 1.3 gateway", func() bool {
+		cloud := upstream.SidebarOrganization("ten_1").Organization
+		return cloud.SortMode == "running-first" &&
+			len(cloud.CustomSections) == 3 &&
+			cloud.CollapsedSections[config.CustomSectionKey(createdSec.ID)]
+	})
+
+	// Fresh Device 2 connects through real TLS 1.3 gateway and auto-hydrates Device 1's exact layout.
+	device2 := state.NewAppStore(state.Options{
+		ConfigStore:         config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
+		DataDir:             t.TempDir(),
+		RoomOrgSyncDebounce: 40 * time.Millisecond,
+	})
+	defer device2.Close()
+
+	if err := device2.ConfigurePreviewHost(ctx, gwURL, pairResp.Token, boot.TLSFingerprint, false); err != nil {
+		t.Fatalf("device2 ConfigurePreviewHost: %v", err)
+	}
+	waitCond("device2 convergence with device1 via TLS 1.3 gateway", func() bool {
+		return config.RoomSidebarOrganizationsEqual(device1.RoomOrganization(), device2.RoomOrganization())
+	})
+	if snap := device2.Snapshot(); snap.TransientError != "" {
+		t.Fatalf("unexpected device2 transient error: %q", snap.TransientError)
 	}
 }

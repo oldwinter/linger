@@ -40,16 +40,19 @@ export function AutoHeight({
     };
     // Starting from zero, grow on the next frame so the change animates.
     let frame = 0;
-    if (appear)
+    if (appear) {
       frame = requestAnimationFrame(() => {
+        frame = 0;
         measure();
         setGrown(true);
       });
-    else measure();
+    } else {
+      measure();
+    }
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => {
-      cancelAnimationFrame(frame);
+      if (frame !== 0) cancelAnimationFrame(frame);
       observer.disconnect();
     };
   }, [appear]);

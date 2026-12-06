@@ -1,6 +1,7 @@
 package document
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -29,6 +30,26 @@ const documentAssetUploadLease = 5 * time.Minute
 var (
 	documentAssetKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$`)
 	documentAssetSHA256     = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	// blockedAssetMediaTypes refuses active web content types as inline
+	// Document Assets to prevent stored XSS and SVG/HTML polyglot abuse.
+	blockedAssetMediaTypes = map[string]bool{
+		"text/html":                true,
+		"application/xhtml+xml":    true,
+		"image/svg+xml":            true,
+		"text/javascript":          true,
+		"application/javascript":   true,
+		"application/x-javascript": true,
+		"text/ecmascript":          true,
+		"application/ecmascript":   true,
+	}
+	// rasterImageAssetMediaTypes lists image media types whose uploaded bytes
+	// must match their declared magic bytes via http.DetectContentType.
+	rasterImageAssetMediaTypes = map[string]bool{
+		"image/png":  true,
+		"image/jpeg": true,
+		"image/gif":  true,
+		"image/webp": true,
+	}
 )
 
 type AssetOptions struct {
@@ -74,14 +95,19 @@ func (s *Service) ConfigureAssets(options AssetOptions) {
 	if options.MaxTenantObjects <= 0 {
 		options.MaxTenantObjects = defaults.MaxTenantObjects
 	}
+	s.configMu.Lock()
 	s.assetOptions = options
+	s.configMu.Unlock()
 }
 
 func (s *Service) resolvedAssetOptions() AssetOptions {
-	if s.assetOptions.MaxAssetBytes <= 0 {
+	s.configMu.RLock()
+	options := s.assetOptions
+	s.configMu.RUnlock()
+	if options.MaxAssetBytes <= 0 {
 		return defaultAssetOptions()
 	}
-	return s.assetOptions
+	return options
 }
 
 func (s *Service) MaxAssetBytes() int64 { return s.resolvedAssetOptions().MaxAssetBytes }
@@ -248,6 +274,11 @@ func (s *Service) storeAssetUpload(ctx context.Context, contents io.Reader, reco
 	}
 	var expectedDigest [sha256.Size]byte
 	copy(expectedDigest[:], expected)
+	contents, err = verifyAssetUploadStream(record.MediaType, contents)
+	if err != nil {
+		_ = s.releaseAssetUpload(ctx, record.ID, attemptID, tokenHash)
+		return AssetResult{}, err
+	}
 	object, storageReplay, err := s.objects.PutIfAbsent(
 		ctx, record.ObjectID, contents, record.SizeBytes, expectedDigest)
 	if errors.Is(err, artifactstore.ErrObjectConflict) {
@@ -270,6 +301,24 @@ func (s *Service) storeAssetUpload(ctx context.Context, contents io.Reader, reco
 	}
 	body, err := json.Marshal(available.Asset)
 	return AssetResult{Asset: available.Asset, Body: body, Replay: storageReplay}, err
+}
+
+func verifyAssetUploadStream(mediaType string, contents io.Reader) (io.Reader, error) {
+	if !rasterImageAssetMediaTypes[mediaType] {
+		return contents, nil
+	}
+	if contents == nil {
+		return nil, ErrAssetContentMismatch
+	}
+	var header [512]byte
+	n, err := io.ReadFull(contents, header[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	if n == 0 || http.DetectContentType(header[:n]) != mediaType {
+		return nil, ErrAssetContentMismatch
+	}
+	return io.MultiReader(bytes.NewReader(header[:n]), contents), nil
 }
 
 func (s *Service) verifyAvailableAssetReplay(ctx context.Context, record assetRecord) error {
@@ -331,15 +380,30 @@ func (s *Service) validAssetPlanPayload(input PlanAssetInput) bool {
 		documentAssetKeyPattern.MatchString(input.IdempotencyKey) &&
 		validAssetFilename(input.Filename) &&
 		err == nil && len(parameters) == 0 && parsed == input.MediaType &&
+		!blockedAssetMediaTypes[parsed] &&
 		input.SizeBytes > 0 && input.SizeBytes <= options.MaxAssetBytes &&
 		s.objects != nil && input.SizeBytes <= s.objects.MaxBytes() &&
 		documentAssetSHA256.MatchString(input.SHA256)
 }
 
 func validAssetFilename(filename string) bool {
-	return filename != "" && utf8.RuneCountInString(filename) <= 255 &&
+	return filename != "" && utf8.ValidString(filename) && utf8.RuneCountInString(filename) <= 255 &&
 		filename == norm.NFC.String(filename) && filename != "." && filename != ".." &&
-		filepath.Base(filename) == filename && !strings.ContainsAny(filename, "\\/\x00")
+		filepath.Base(filename) == filename && !strings.ContainsAny(filename, "\\/\x00") &&
+		!containsASCIIControl(filename)
+}
+
+func containsASCIIControl(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] <= 0x1f || value[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validDocumentMetadataField(value string, maxLen int) bool {
+	return value != "" && len(value) <= maxLen && utf8.ValidString(value) && !containsASCIIControl(value)
 }
 
 // admitAsset checks the quotas. The lock serializes admissions so concurrent

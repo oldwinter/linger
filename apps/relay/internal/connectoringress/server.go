@@ -270,14 +270,29 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/connectors/hosts/{hostId}/ws", s.handleHostWS)
 }
 
-// Shutdown closes active outbound host WebSocket tunnels and waits for pump
-// goroutines to finish or ctx to expire.
-func (s *Service) Shutdown(ctx context.Context) error {
+// BeginShutdown marks the service as shutting down and closes shutdownCh so
+// active HTTP long-poll handlers return immediately instead of blocking
+// http.Server.Shutdown. Call Shutdown to close active outbound host WebSocket
+// tunnels and wait for their goroutines to finish. Safe to call multiple times
+// or concurrently with Shutdown.
+func (s *Service) BeginShutdown() {
 	s.mu.Lock()
+	s.beginShutdownLocked()
+	s.mu.Unlock()
+}
+
+func (s *Service) beginShutdownLocked() {
 	if !s.shutdown {
 		s.shutdown = true
 		close(s.shutdownCh)
 	}
+}
+
+// Shutdown closes active outbound host WebSocket tunnels and waits for pump
+// goroutines to finish or ctx to expire.
+func (s *Service) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.beginShutdownLocked()
 	socks := make([]*hostSocket, 0, len(s.sockets))
 	for hs := range s.sockets {
 		socks = append(socks, hs)

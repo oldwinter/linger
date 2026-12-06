@@ -333,11 +333,16 @@ export function DayReviewPage() {
                   key={meeting.id}
                 >
                   <Link
-                    className="text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="min-w-0 truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     to={meetingPath(tenantId, meeting.id)}
                   >
                     {t(m.meetingNamed, {
-                      when: formatMeetingWhen(meeting.date, meeting.time),
+                      when: formatMeetingWhen(
+                        meeting.date,
+                        meeting.time,
+                        t,
+                        locale,
+                      ),
                     })}
                   </Link>
                   {meeting.recordingFilename ? (
@@ -416,14 +421,17 @@ function DayStepper({
   const atToday = day >= today;
   return (
     <nav aria-label={t(m.daysNav)} className="flex items-center gap-3 text-sm">
-      <Link className="text-foreground hover:underline" to={previous}>
+      <Link
+        className="rounded-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        to={previous}
+      >
         {t(m.previousDay)}
       </Link>
       {atToday ? (
         <span className="text-muted-foreground">{t(m.nextDay)}</span>
       ) : (
         <Link
-          className="text-foreground hover:underline"
+          className="rounded-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           to={dayReviewPath(tenantId, shiftDay(day, 1))}
         >
           {t(m.nextDay)}

@@ -61,6 +61,7 @@ import {
 import { RunnerDebugInspection } from "./runner-debug-inspection.js";
 import type {
   AgentCliCredentialEnsure,
+  AgentCliRunTokenRevoke,
   DetachedLocalHistoryRequest,
   LocalAgentRunnerOptions,
   LocalContextViewIdentity,
@@ -68,6 +69,7 @@ import type {
   RunnerAgentCliCredentialController,
   RunnerContextDebugInspector,
   RunnerGatewayConnection,
+  RunnerGatewayContext,
   RunnerGatewayControllers,
   RunnerGatewayOptions,
   RunnerGatewayPeer,
@@ -137,6 +139,7 @@ export type {
 } from "./agent-runner-desired-state.js";
 export type {
   AgentCliCredentialEnsure,
+  AgentCliRunTokenRevoke,
   DetachedLocalHistoryRequest,
   InvalidOperationFrame,
   LocalContextRunIdentity,
@@ -184,6 +187,7 @@ export class RunnerGateway
 {
   /** Serves Context View manifests and files to connected Computers. */
   readonly contextViewContent?: ContextViewContent;
+  readonly #context: RunnerGatewayContext;
   readonly #connections: RunnerConnections;
   readonly #lifecycle: AgentRunnerLifecycle;
   readonly #operations: RunnerOperations;
@@ -204,6 +208,7 @@ export class RunnerGateway
   readonly #googleDirect: RunnerGoogleDirect;
   constructor(options: RunnerGatewayOptions) {
     const context = createRunnerGatewayContext(options);
+    this.#context = context;
     const owners: RunnerGatewayControllers = {
       connections: () => this.#connections,
       lifecycle: () => this.#lifecycle,
@@ -286,6 +291,12 @@ export class RunnerGateway
         ? {
             ensureAgentCliCredential: (opts) =>
               this.#cli.ensureAgentCliCredential(opts),
+            ...(context.agentCliCredentialIssuer.revokeRunTokens
+              ? {
+                  revokeAgentRunTokens: (opts) =>
+                    this.revokeAgentRunTokens(opts),
+                }
+              : {}),
           }
         : {}),
       publishEmptyContextView: async (input) => {
@@ -346,12 +357,17 @@ export class RunnerGateway
         ...options.contextContent,
         isCurrentConnection: (computerId, connectionEpoch) =>
           this.#connections.isCurrentConnection(computerId, connectionEpoch),
-        staticPrefixes: (computerId) =>
+        staticPrefixes: (computerId, prefixOptions) =>
           renderStaticPrefixBundle({
             ...context.deploymentFeatures,
             shellDialect: shellDialectFromPlatform(
               this.#connections.localComputerPlatform(computerId),
               "pi",
+              {
+                windowsGitBash:
+                  prefixOptions?.windowsGitBash ??
+                  this.#connections.localComputerHasWindowsGitBash(computerId),
+              },
             ),
           }),
       });
@@ -377,6 +393,11 @@ export class RunnerGateway
   /** Admits Computers once this process has opened its epoch. */
   openConnections(): void {
     this.#connections.openConnections();
+  }
+
+  /** Disconnects active Computers and clears retained per-runner metadata caches. */
+  close(): void {
+    this.#connections.close();
   }
 
   async acceptConnection(
@@ -456,6 +477,19 @@ export class RunnerGateway
     options: AgentCliCredentialEnsure,
   ): Promise<void> {
     return this.#cli.ensureAgentCliCredential(options);
+  }
+
+  async revokeAgentRunTokens(options: AgentCliRunTokenRevoke): Promise<void> {
+    const issuer = this.#context.agentCliCredentialIssuer;
+    if (!issuer?.revokeRunTokens) return;
+    await issuer.revokeRunTokens(
+      { tenantId: options.tenantId, agentId: options.agentId },
+      {
+        ...(options.runId ? { runId: options.runId } : {}),
+        ...(options.jti ? { jti: options.jti } : {}),
+      },
+      options.signal,
+    );
   }
 
   async inspectDetachedLocalHistory(
@@ -610,6 +644,10 @@ export class RunnerGateway
 
   localComputerPlatform(computerId: string): string | undefined {
     return this.#connections.localComputerPlatform(computerId);
+  }
+
+  localComputerHasWindowsGitBash(computerId: string): boolean {
+    return this.#connections.localComputerHasWindowsGitBash(computerId);
   }
 
   /** The models a connected Computer reports for a Runtime; undefined while

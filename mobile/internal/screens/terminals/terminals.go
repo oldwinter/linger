@@ -102,11 +102,11 @@ type Screen struct {
 	highRiskPrompt      string
 	listScroll          ui.ScrollState
 	compScroll          ui.ScrollState
-	detailScroll       ui.ScrollState
-	plateToolbarScroll ui.ScrollState
-	detailKeysScroll   ui.ScrollState
-	refreshState       ui.RefreshState
-	blockedDrafts      map[string]*string
+	detailScroll        ui.ScrollState
+	plateToolbarScroll  ui.ScrollState
+	detailKeysScroll    ui.ScrollState
+	refreshState        ui.RefreshState
+	blockedDrafts       map[string]*string
 
 	// Detail view state (UI thread).
 	detailAddress        string
@@ -1000,7 +1000,6 @@ func (s *Screen) viewMachineChipsInline(c *ui.Context, machines []herdr.MachineV
 
 func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m layout.Metrics, headerTrailing func()) {
 	t := c.Theme()
-	ex := theme.Extra(t)
 
 	// Single tightly grouped editorial header (eliminates redundant stacked banner + eyebrow).
 	ui.Column(c).FillWidth().Gap(2).Children(func() {
@@ -1023,7 +1022,7 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 			draft := s.blockedDraftFor(term.Address)
 			busy := s.isBusy(term.Address)
 
-			card := ui.Column(c.Key("blocked_"+term.Address)).FillWidth().Background(t.Surface).Radius(20).Clip().
+			card := ui.Column(c.Key("blocked_"+term.Address)).FillWidth().Background(t.Surface).Radius(16).Clip().
 				Padding(16, 16, 16, 16).Gap(11)
 			components.ApplyCardElevation(card, t)
 			card.Children(func() {
@@ -1054,14 +1053,15 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 				// Linked Room / WorkItem / Parent / Keep badges directly on the approval card.
 				s.viewTerminalBadges(c, term)
 
-				// OSC 7501 approval message, optional detail, & cwd.
-				ui.Column(c).FillWidth().Padding(12, 14).Radius(14).Background(ex.MutedBg).Gap(4).Children(func() {
-					ui.Text(c, msg).FontSize(13).FontWeight(600).LineHeight(1.36).TextColor(t.Text)
+				// OSC 7501 approval message, optional detail, & cwd on deep ink monospace plate.
+				plate := theme.TerminalPlateColors(t)
+				ui.Column(c).FillWidth().Padding(12, 14).Radius(12).Background(plate.Bg).Border(1, plate.Border).Gap(4).Children(func() {
+					ui.Text(c, msg).Font("monospace").FontSize(12.5).FontWeight(600).LineHeight(1.38).TextColor(plate.Ink)
 					if det := strings.TrimSpace(st.Detail); det != "" {
-						ui.Text(c, det).FontSize(12).LineHeight(1.35).TextColor(t.TextMuted).MaxLines(2)
+						ui.Text(c, det).Font("monospace").FontSize(11.5).LineHeight(1.36).TextColor(plate.Muted).MaxLines(2)
 					}
 					if cwd := term.EffectiveCwd(); cwd != "" {
-						ui.Text(c, cwd).Font("monospace").FontSize(11).TextColor(ex.TextSubtle).MaxLines(1)
+						ui.Text(c, cwd).Font("monospace").FontSize(11).TextColor(plate.Muted).MaxLines(1)
 					}
 				})
 
@@ -1265,7 +1265,7 @@ func (s *Screen) viewTerminalGroupCard(c *ui.Context, grp []orderedTerminal) {
 			tone := statusTone(st.State)
 			components.InsetDivider(c, 16)
 
-			row := ui.Row(c.Key("term_" + ch.Address)).FillWidth().MinHeight(54).
+			row := ui.Row(c.Key("term_"+ch.Address)).FillWidth().MinHeight(54).
 				Padding(10, 14, 10, 16).Gap(10).AlignItems(ui.Center).
 				Role(ui.RoleButton).Label(i18n.Tf("terminals.list.row_a11y", map[string]any{
 				"name":   ch.DisplayName(),
@@ -1309,7 +1309,7 @@ func (s *Screen) viewTerminalCardInner(c *ui.Context, term herdr.Terminal) {
 	st := term.EffectiveStatus()
 	tone := statusTone(st.State)
 
-	card := ui.Column(c.Key("term_" + term.Address)).FillWidth().Padding(14, 16).Gap(8).
+	card := ui.Column(c.Key("term_"+term.Address)).FillWidth().Padding(14, 16).Gap(8).
 		Role(ui.RoleButton).Label(i18n.Tf("terminals.list.row_a11y", map[string]any{
 		"name":   term.DisplayName(),
 		"status": i18n.StatusLabel(st.State),

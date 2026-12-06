@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { hasControlChars } from "../navigation.js";
+
 export type SentinelSourceKind =
   | "clipboard"
   | "downloads"
@@ -263,25 +265,47 @@ export class LoopbackEndpointError extends Error {
 const LOOPBACK_IPV4_RE =
   /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
+const MAX_LOOPBACK_URL_LENGTH = 2_048;
+
+function redactErrorUrl(rawUrl: string): string {
+  return rawUrl
+    .replace(/([a-z][a-z0-9+.-]{0,15}:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
+    .slice(0, 256);
+}
+
 /**
  * Validates that a URL targets strictly this computer's loopback interface
  * (`localhost`, `127.0.0.0/8`, or `::1`) over HTTP(S) without embedded credentials.
  */
 export function assertLoopbackUrl(rawUrl: string): URL {
+  if (
+    typeof rawUrl !== "string" ||
+    rawUrl.length === 0 ||
+    rawUrl.length > MAX_LOOPBACK_URL_LENGTH ||
+    hasControlChars(rawUrl)
+  ) {
+    throw new LoopbackEndpointError(
+      redactErrorUrl(String(rawUrl)),
+      "invalid URL",
+    );
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new LoopbackEndpointError(rawUrl, "invalid URL");
+    throw new LoopbackEndpointError(redactErrorUrl(rawUrl), "invalid URL");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new LoopbackEndpointError(
-      rawUrl,
+      redactErrorUrl(rawUrl),
       `unsupported protocol ${parsed.protocol}`,
     );
   }
   if (parsed.username || parsed.password) {
-    throw new LoopbackEndpointError(rawUrl, "embedded credentials not allowed");
+    throw new LoopbackEndpointError(
+      redactErrorUrl(rawUrl),
+      "embedded credentials not allowed",
+    );
   }
   const host = parsed.hostname.toLowerCase();
   const isLoopback =
@@ -290,7 +314,10 @@ export function assertLoopbackUrl(rawUrl: string): URL {
     host === "[::1]" ||
     LOOPBACK_IPV4_RE.test(host);
   if (!isLoopback) {
-    throw new LoopbackEndpointError(rawUrl, `host "${host}" is not loopback`);
+    throw new LoopbackEndpointError(
+      redactErrorUrl(rawUrl),
+      `host "${host}" is not loopback`,
+    );
   }
   return parsed;
 }

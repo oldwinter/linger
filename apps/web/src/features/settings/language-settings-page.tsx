@@ -55,7 +55,10 @@ export function LanguageSettingsPage() {
           </Select>
         </div>
         {failed ? (
-          <p className="mt-3 text-sm text-app-danger" role="alert">
+          <p
+            className="mt-3 text-sm text-(--app-status-danger-text)"
+            role="alert"
+          >
             {t(settingsMessages.languageUnavailable)}
           </p>
         ) : null}

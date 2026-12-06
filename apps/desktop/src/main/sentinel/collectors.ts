@@ -1,19 +1,24 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  openSync,
-  readSync,
   closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
   readdirSync,
-  statSync,
+  readSync,
+  realpathSync,
   watch,
   type FSWatcher,
 } from "node:fs";
 import path from "node:path";
 
+import { redactDiagnostics } from "../diagnostics-redaction.js";
 import {
   terminalStatusWord,
   type HerdrCoreTerminal,
 } from "../herdr-core/types.js";
+import { isPathWithinRoot } from "../local-models-storage.js";
 import type {
   BrowserSentinelEvent,
   ClipboardSentinelEvent,
@@ -30,16 +35,66 @@ const PASSWORD_MANAGER_APPS = [
   "keepass",
   "keepassxc",
   "keychain access",
+  "passwords",
   "dashlane",
   "lastpass",
   "enpass",
   "nordpass",
   "proton pass",
+  "roboform",
+  "authy",
+  "yubico",
   "secrets",
+  // Localized password manager names (zh-Hans).
+  "\u94a5\u5319\u4e32\u8bbf\u95ee", // zh-Hans: Keychain Access
+  "\u5bc6\u7801\u7ba1\u7406\u5668", // zh-Hans: Password Manager
 ];
 
+const EXACT_PASSWORD_MANAGER_APPS = [
+  "\u5bc6\u7801", // zh-Hans: Apple Passwords app
+];
+
+// Strips Unicode Format characters (zero-width spaces/joiners, bidi overrides,
+// soft hyphens, BOM) plus CGJ/MVS so obfuscated app/window names cannot evade filters.
+const INVISIBLE_CHARS_RE = /\p{Cf}|\u034F|\u180E/gu;
+
+const PRIVATE_BROWSER_TITLE_PATTERNS = [
+  "incognito",
+  "inprivate",
+  "private browsing",
+  "private window",
+  "private tab",
+  "private mode",
+  "guest profile",
+  "tor browser",
+  // Localized incognito / private browsing labels (zh-Hans, ja).
+  "\u65e0\u75d5", // zh-Hans: incognito
+  "\u9690\u79c1\u6d4f\u89c8", // zh-Hans: private browsing
+  "\u79c1\u5bc6\u6d4f\u89c8", // zh-Hans: private browsing (Safari)
+  "\u9690\u8eab\u6a21\u5f0f", // zh-Hans: incognito mode
+  "プライバシー",
+] as const;
+
+const BRACKETED_PRIVATE_TITLE_RE = /[[(]\s*private\s*[\])]/i;
+
 const SECRET_PREFIX_RE =
-  /^(?:sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{30,}|xox[baprs]-[a-zA-Z0-9-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
+  /^(?:sk[-_][a-zA-Z0-9_-]{12,}|rk_(?:live|test)_[a-zA-Z0-9_-]{10,}|whsec_[a-zA-Z0-9_-]{10,}|gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|glpat-[a-zA-Z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,}|GOCSPX-[A-Za-z0-9_-]{10,}|xox[baprs]-[a-zA-Z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|fal_[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----)/;
+
+const EMBEDDED_SECRET_RE =
+  /(?:-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----|\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:Bearer|Basic|Token|ApiKey|Key|Bot)[ \t]+\S{4,}|\b(?:Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}|[a-z][a-z0-9+.-]{0,15}:\/\/[^\s/@:]+:[^\s/@]+@|\b[A-Z0-9_]{0,40}(?:API_KEY|SECRET_KEY|SECRET|ACCESS_KEY|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY)\s*=\s*\S{6,}|\b(?:sk[-_][a-zA-Z0-9_-]{16,}|rk_(?:live|test)_[a-zA-Z0-9_-]{10,}|whsec_[a-zA-Z0-9_-]{10,}|gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|glpat-[a-zA-Z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,}|GOCSPX-[A-Za-z0-9_-]{10,}|xox[baprs]-[a-zA-Z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|fal_[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b)/i;
+
+const MAX_KNOWN_DOWNLOAD_FILES = 10_000;
+const MAX_PENDING_DOWNLOAD_TIMERS = 256;
+const MAX_SEEN_TERMINAL_KEYS = 512;
+
+function normalizeCollectorText(value: string): string {
+  return value
+    .normalize("NFKC")
+    .replace(INVISIBLE_CHARS_RE, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .toLowerCase();
+}
 
 const PARTIAL_DOWNLOAD_EXTENSIONS = new Set([
   ".crdownload",
@@ -88,13 +143,16 @@ function sha256Hex(value: string): string {
 
 function isPasswordManagerApp(appName: string | undefined): boolean {
   if (!appName) return false;
-  const lower = appName.toLowerCase();
+  const lower = normalizeCollectorText(appName);
+  if (!lower) return false;
+  if (EXACT_PASSWORD_MANAGER_APPS.includes(lower)) return true;
   return PASSWORD_MANAGER_APPS.some((name) => lower.includes(name));
 }
 
 function looksLikeHighEntropySecret(text: string): boolean {
   const trimmed = text.trim();
   if (SECRET_PREFIX_RE.test(trimmed)) return true;
+  if (EMBEDDED_SECRET_RE.test(trimmed)) return true;
   // Single unbroken token of 16-128 characters mixing upper, lower, digit, and symbol.
   if (trimmed.length >= 16 && trimmed.length <= 128 && !/\s/.test(trimmed)) {
     const classes =
@@ -158,7 +216,7 @@ export class ClipboardWatcher implements SignalCollector {
     this.#emit = emit;
     // Seed initial clipboard digest so pre-existing clipboard contents do not fire on opt-in.
     try {
-      const initial = this.#reader.readText();
+      const initial = this.#reader.readText().trim();
       if (initial) {
         this.#lastDigest = sha256Hex(initial);
       }
@@ -309,11 +367,18 @@ function readBoundedTextSnippet(
   if (!TEXT_SNIPPET_EXTENSIONS.has(extension.toLowerCase())) return undefined;
   let fd: number | undefined;
   try {
-    fd = openSync(filePath, "r");
+    const openFlags =
+      fsConstants.O_RDONLY |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    fd = openSync(filePath, openFlags);
+    const fdStats = fstatSync(fd);
+    if (!fdStats.isFile()) return undefined;
     const buffer = Buffer.alloc(maxBytes);
     const bytesRead = readSync(fd, buffer, 0, maxBytes, 0);
     if (bytesRead <= 0) return undefined;
-    return buffer.subarray(0, bytesRead).toString("utf8").trim() || undefined;
+    const text = buffer.subarray(0, bytesRead).toString("utf8").trim();
+    if (!text || looksLikeHighEntropySecret(text)) return undefined;
+    return text;
   } catch {
     return undefined;
   } finally {
@@ -362,12 +427,19 @@ export class DownloadsWatcher implements SignalCollector {
     this.#emit = emit;
     this.#knownFiles.clear();
     try {
-      for (const entry of readdirSync(this.#directory)) {
-        this.#knownFiles.add(entry);
+      const resolvedDir = path.resolve(this.#directory);
+      const dirInfo = lstatSync(resolvedDir);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return;
+      for (const entry of readdirSync(resolvedDir)) {
+        this.#rememberKnownFile(entry);
       }
-      this.#watcher = watch(this.#directory, (_eventType, fileName) => {
+      this.#watcher = watch(resolvedDir, (_eventType, fileName) => {
         if (!fileName) return;
         this.#scheduleCheck(String(fileName));
+      });
+      this.#watcher.on("error", () => {
+        this.#watcher?.close();
+        this.#watcher = undefined;
       });
     } catch {
       // Directory may not exist yet; scanOnce can still be called later.
@@ -389,7 +461,10 @@ export class DownloadsWatcher implements SignalCollector {
     if (!this.#emit) return;
     let entries: string[];
     try {
-      entries = readdirSync(this.#directory);
+      const resolvedDir = path.resolve(this.#directory);
+      const dirInfo = lstatSync(resolvedDir);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return;
+      entries = readdirSync(resolvedDir);
     } catch {
       return;
     }
@@ -400,9 +475,21 @@ export class DownloadsWatcher implements SignalCollector {
     }
   }
 
+  #rememberKnownFile(fileName: string): void {
+    this.#knownFiles.add(fileName);
+    if (this.#knownFiles.size > MAX_KNOWN_DOWNLOAD_FILES) {
+      const oldest = this.#knownFiles.values().next().value;
+      if (oldest !== undefined) this.#knownFiles.delete(oldest);
+    }
+  }
+
   #scheduleCheck(fileName: string): void {
     const existing = this.#pendingTimers.get(fileName);
-    if (existing) clearTimeout(existing);
+    if (existing) {
+      clearTimeout(existing);
+    } else if (this.#pendingTimers.size >= MAX_PENDING_DOWNLOAD_TIMERS) {
+      return;
+    }
     const timer = setTimeout(() => {
       this.#pendingTimers.delete(fileName);
       this.#inspectFile(fileName);
@@ -413,21 +500,40 @@ export class DownloadsWatcher implements SignalCollector {
 
   #inspectFile(fileName: string): void {
     if (!this.#emit) return;
-    if (fileName.startsWith(".")) return;
+    if (
+      !fileName ||
+      fileName.startsWith(".") ||
+      fileName.includes("\0") ||
+      fileName.includes("/") ||
+      fileName.includes("\\") ||
+      fileName === ".." ||
+      path.basename(fileName) !== fileName
+    ) {
+      return;
+    }
     const extension = path.extname(fileName).toLowerCase();
     if (PARTIAL_DOWNLOAD_EXTENSIONS.has(extension)) return;
     if (this.#knownFiles.has(fileName)) return;
 
-    const fullPath = path.join(this.#directory, fileName);
+    const resolvedDir = path.resolve(this.#directory);
+    const fullPath = path.resolve(resolvedDir, fileName);
+    const rel = path.relative(resolvedDir, fullPath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
+
     let stats;
     try {
-      stats = statSync(fullPath);
+      const dirInfo = lstatSync(resolvedDir);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return;
+      stats = lstatSync(fullPath);
+      if (stats.isSymbolicLink() || !stats.isFile() || stats.size === 0) return;
+      const realDir = realpathSync(resolvedDir);
+      const realFile = realpathSync(fullPath);
+      if (!isPathWithinRoot(realDir, realFile, process.platform)) return;
     } catch {
       return;
     }
-    if (!stats.isFile() || stats.size === 0) return;
 
-    this.#knownFiles.add(fileName);
+    this.#rememberKnownFile(fileName);
     const category = classifyDownloadCategory(fileName, extension);
     const snippet = readBoundedTextSnippet(
       fullPath,
@@ -541,16 +647,22 @@ export class TerminalErrorCollector implements SignalCollector {
       return;
     }
     this.#seenKeys.set(terminal.address, dedupKey);
+    if (this.#seenKeys.size > MAX_SEEN_TERMINAL_KEYS) {
+      const oldestKey = this.#seenKeys.keys().next().value;
+      if (oldestKey !== undefined) this.#seenKeys.delete(oldestKey);
+    }
 
-    const command =
+    const rawCommand =
       terminal.foreground?.command ||
       (terminal.argv.length > 0 ? terminal.argv.join(" ") : undefined);
+    const command = rawCommand ? redactDiagnostics(rawCommand) : undefined;
     const label = terminal.name || terminal.title || terminal.address;
-    const detail =
+    const rawDetail =
       terminal.status?.msg ||
       terminal.status?.detail ||
       terminal.reason ||
       (hasNonZeroExit ? `Exited with code ${terminal.exit_code}` : undefined);
+    const detail = rawDetail ? redactDiagnostics(rawDetail) : undefined;
 
     const event: TerminalSentinelEvent = {
       id: randomUUID(),
@@ -608,6 +720,17 @@ export function sanitizeBrowserUrl(rawUrl: string): {
       parsed.searchParams.delete(key);
     }
   }
+  if (parsed.hash) {
+    const fragmentLower = parsed.hash.slice(1).toLowerCase();
+    if (
+      fragmentLower.includes("=") &&
+      SENSITIVE_QUERY_KEYS.some((sensitive) =>
+        fragmentLower.includes(sensitive),
+      )
+    ) {
+      parsed.hash = "";
+    }
+  }
   return {
     sanitizedUrl: parsed.toString(),
     domain: parsed.hostname.toLowerCase(),
@@ -644,8 +767,12 @@ export class BrowserContextCollector implements SignalCollector {
     if (input.incognito) return false;
     const title = input.title.trim();
     if (!title) return false;
+    const normalizedTitle = normalizeCollectorText(title);
     if (
-      /\b(incognito|inprivate|private browsing|private window)\b/i.test(title)
+      PRIVATE_BROWSER_TITLE_PATTERNS.some((pattern) =>
+        normalizedTitle.includes(pattern),
+      ) ||
+      BRACKETED_PRIVATE_TITLE_RE.test(normalizedTitle)
     ) {
       return false;
     }

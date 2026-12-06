@@ -1,0 +1,53 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const botFmMessages = defineMessages("botFm", {
+  miniBarLabel: "Bot FM companion audio bar",
+  brandTitle: "Bot FM",
+  statusOff: "Off",
+  statusPaused: "Paused",
+  statusOnAir: "On air",
+  statusMuted: "Muted",
+  statusSuspended: "Audio paused by browser",
+  statusUnsupported: "Web Audio unavailable",
+  statusDjSpeaking: "DJ speaking",
+  playButton: "Play Bot FM",
+  pauseButton: "Pause Bot FM",
+  muteButton: "Mute Bot FM",
+  unmuteButton: "Unmute Bot FM",
+  hideBarButton: "Hide Bot FM bar",
+  openFullView: "Open full view",
+  tapToEnableAudio: "Tap to enable companion audio",
+  controlsHeading: "Bot FM Three-Track Radio",
+  controlsSubtitle:
+    "Calm companion audio generated locally with Web Audio so you can hear Agent progress without staring at the screen.",
+  masterToggleOn: "Pause Bot FM",
+  masterToggleOff: "Start Bot FM",
+  track1Title: "Track 1 · Ambient Bed",
+  track1Description:
+    "Low-pass filtered pink noise and warm harmonic pad synthesized locally with zero audio downloads.",
+  track1ToggleLabel: "Ambient bed",
+  track1VolumeLabel: "Ambient volume",
+  track2Title: "Track 2 · Status Earcons",
+  track2Description:
+    "Soft 25-30% peak chords that never duck the ambient bed. Preview each Agent state below.",
+  track2ToggleLabel: "Status earcons",
+  earconWorking: "Working",
+  earconDone: "Done",
+  earconNeedsYou: "Needs You",
+  earconError: "Error",
+  previewEarconLabel: "Preview {kind} earcon",
+  track3Title: "Track 3 · Local DJ Drops",
+  track3Description:
+    "Restrained local voice drops that smoothly duck Track 1 to 35% and ramp back over 500 ms. Enforces a 90-second cooldown except for Needs You.",
+  djModeLabel: "DJ voice drop mode",
+  djModeOff: "Off",
+  djModeMilestonesOnly: "Milestones only",
+  djModeAllKeyEvents: "All key events",
+  recentActivityHeading: "Latest companion signal",
+  recentActivityEmpty:
+    "Start Bot FM to hear live Room activity, Needs You alerts, and milestones across every Room.",
+  eventWorkingSummary: "Agent started working in {room}",
+  eventDoneSummary: "Work finished in {room}",
+  eventNeedsYouSummary: "Needs You waiting for your input",
+  eventErrorSummary: "An Agent run hit an error in {room}",
+});

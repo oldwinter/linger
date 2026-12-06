@@ -13,6 +13,10 @@ const stagingCleanupRetryWait = time.Minute
 // after that: materialization and transcript recovery run only while a Capture
 // is finalizing or recovering, so recovering Captures keep theirs.
 func (s *Service) cleanStagingStep(ctx context.Context, captureID string) (time.Duration, error) {
+	cleaner, ok := s.materializer.(stagingCleaner)
+	if !ok {
+		return jobErrorWait, ErrProviderUnavailable
+	}
 	ready, err := s.queries.VoiceStagingCleanupReady(ctx, captureID)
 	if err != nil {
 		return jobErrorWait, err
@@ -20,7 +24,6 @@ func (s *Service) cleanStagingStep(ctx context.Context, captureID string) (time.
 	if !ready {
 		return JobDone, nil
 	}
-	cleaner := s.materializer.(stagingCleaner)
 	if err := cleaner.DeleteCaptureStaging(ctx, captureID); err != nil {
 		return stagingCleanupRetryWait, fmt.Errorf("delete staging of Capture %s: %w", captureID, err)
 	}

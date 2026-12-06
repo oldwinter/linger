@@ -53,7 +53,7 @@ function TopicTime({
   if (!time) return null;
   const start = onPlayTopic ? topicStartSeconds(time) : null;
   const className =
-    "shrink-0 self-start pt-px text-[12px] font-medium tabular-nums opacity-60";
+    "shrink-0 self-start pt-px text-[12px] font-medium tabular-nums opacity-80";
   if (start === null || !onPlayTopic) {
     return <span className={className}>{time}</span>;
   }
@@ -81,6 +81,7 @@ function TopicSpoken({
   return (
     <div className="px-2 pb-1">
       <button
+        aria-expanded={hiding}
         className="text-xs text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-voice-close={hiding || undefined}
         onClick={onRead}
@@ -170,7 +171,7 @@ export function MeetingOverviewCard({
           >
             <div className="flex items-center gap-2 px-2 pb-1.5 pt-1 text-[14px] font-semibold">
               <Icon className="shrink-0" icon={BubbleChatIcon} size={14} />
-              <span className="text-xs font-medium tabular-nums opacity-60">
+              <span className="text-xs font-medium tabular-nums opacity-80">
                 {String(index + 1).padStart(2, "0")}
               </span>
               <span className="min-w-0 flex-1 break-words">{topic.title}</span>
@@ -363,7 +364,7 @@ export function MeetingOutcomes({
                 <input
                   aria-label={text}
                   checked={done}
-                  className="mt-1 size-4 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  className="mt-1 size-4 shrink-0 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   disabled={!checks.ready}
                   onChange={() => checks.onToggle(text)}
                   type="checkbox"
@@ -380,7 +381,10 @@ export function MeetingOutcomes({
                 </span>
               ) : null}
               <div
-                className={cn("min-w-0", done && "text-app-muted line-through")}
+                className={cn(
+                  "min-w-0 flex-1 break-words",
+                  done && "text-app-muted line-through",
+                )}
               >
                 <RichText text={item.text} />
                 {item.children.length > 0 ? (
@@ -396,7 +400,7 @@ export function MeetingOutcomes({
               {item.label === "Action" && onTrack ? (
                 <Button
                   aria-label={t(m.trackAction, { text: item.text })}
-                  className="ml-auto"
+                  className="ml-auto shrink-0"
                   onClick={() => onTrack(item.text)}
                   size="compact"
                   tone="ghost"

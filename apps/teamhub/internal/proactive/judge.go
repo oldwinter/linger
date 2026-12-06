@@ -3,6 +3,7 @@ package proactive
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
@@ -11,6 +12,9 @@ import (
 // AgentEventJudge adapts the Agent Service's event rules call to an EventJudge.
 func AgentEventJudge(call func(context.Context, nodeservicesinternal.ProactiveEventJudgeRequest) (nodeservicesinternal.ProactiveEventJudgement, error)) EventJudge {
 	return func(ctx context.Context, request EventJudgeRequest) (string, error) {
+		if call == nil {
+			return "", ErrNoJudge
+		}
 		var body nodeservicesinternal.ProactiveEventJudgeRequest
 		body.Rules = request.Rules.Rules
 		body.ShadowRules = make([]nodeservicesinternal.ProactiveShadowRule, 0, len(request.Rules.ShadowRules))
@@ -40,7 +44,7 @@ func AgentEventJudge(call func(context.Context, nodeservicesinternal.ProactiveEv
 		if err != nil {
 			return "", err
 		}
-		if judgement.Instructions == "" {
+		if strings.TrimSpace(judgement.Instructions) == "" {
 			return "", errors.New("proactive event rules are empty")
 		}
 		return judgement.Instructions, nil

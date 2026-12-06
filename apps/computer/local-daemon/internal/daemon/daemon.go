@@ -51,7 +51,10 @@ type Options struct {
 	CLICredentials      *clicredential.Store
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; live voice cards
 	// post through it as the Agent.
-	TeamHubCLIBin       string
+	TeamHubCLIBin string
+	// WindowsGitBash reports whether a usable non-WSL Git Bash executable is
+	// available on this Windows Computer. Nil indicates a non-Windows Computer.
+	WindowsGitBash      *bool
 	ComputerID          string
 	OperationResolver   OperationResolver
 	RetryDelay          func(attempt int) time.Duration
@@ -177,6 +180,7 @@ type Daemon struct {
 	computerPermissions ComputerPermissions
 	owners              []ComputerOwner
 	cliCredentials      *clicredential.Store
+	windowsGitBash      *bool
 	teamhubCLIBin       string
 	onModelUnavailable  func(runtimeType, modelID string)
 	modelInvokeUnready  func(runtimeType string) bool
@@ -218,8 +222,14 @@ type Daemon struct {
 	// localModelsDownloadSource holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsDownloadSource in its welcome.
 	localModelsDownloadSource atomic.Bool
-	downloadSourceFile        string
-	downloadSourceEnv         map[string]string
+	// localModelsForwardCompat holds whether the current Agent Service declared
+	// serviceFeatureLocalModelsForwardCompat in its welcome.
+	localModelsForwardCompat atomic.Bool
+	// localSpeechForwardCompat holds whether the current Agent Service declared
+	// serviceFeatureLocalSpeechForwardCompat in its welcome.
+	localSpeechForwardCompat atomic.Bool
+	downloadSourceFile       string
+	downloadSourceEnv        map[string]string
 	// downloadSourceMu serializes set and redetect so region.json writes do not overlap.
 	downloadSourceMu sync.Mutex
 	// localModelLoadingStatus holds whether the current Agent Service declared
@@ -240,6 +250,9 @@ type Daemon struct {
 	// modelGatewayUnavailable holds whether the current Agent Service declared
 	// serviceFeatureModelGatewayUnavailable in its welcome.
 	modelGatewayUnavailable atomic.Bool
+	// byokAuthenticationFailed holds whether the current Agent Service declared
+	// serviceFeatureByokAuthenticationFailed in its welcome.
+	byokAuthenticationFailed atomic.Bool
 	// runtimeFailureDetail holds whether the current Agent Service declared
 	// serviceFeatureRuntimeFailureDetail in its welcome.
 	runtimeFailureDetail atomic.Bool
@@ -271,6 +284,9 @@ type Daemon struct {
 	// herdrCoreStatusKind holds whether the current Agent Service declared
 	// serviceFeatureHerdrCoreStatusKind in its welcome.
 	herdrCoreStatusKind atomic.Bool
+	// windowsGitBashFeature holds whether the current Agent Service declared
+	// serviceFeatureWindowsGitBash in its welcome.
+	windowsGitBashFeature atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool
@@ -320,8 +336,9 @@ type Daemon struct {
 	// after a failed model call; nil dials for real.
 	dialNetwork func(ctx context.Context, network, address string) error
 	// localModelsMu orders runner.local_models sends with their revision.
-	localModelsMu       sync.Mutex
-	localModelsRevision uint64
+	localModelsMu             sync.Mutex
+	localModelsRevision       uint64
+	localModelsPublishTimeout time.Duration
 	// localSpeechMu orders runner.local_speech sends with their revision.
 	localSpeechMu       sync.Mutex
 	localSpeechRevision uint64
@@ -442,6 +459,11 @@ func New(options Options) (*Daemon, error) {
 	if executor.SubscriptionPool == nil && subPool != nil {
 		executor.SubscriptionPool = subPool
 	}
+	var windowsGitBash *bool
+	if options.WindowsGitBash != nil {
+		enabled := *options.WindowsGitBash
+		windowsGitBash = &enabled
+	}
 	d := &Daemon{
 		controlPlane:          options.ControlPlane,
 		identityStore:         options.IdentityStore,
@@ -498,6 +520,7 @@ func New(options Options) (*Daemon, error) {
 		computerPermissions:   options.ComputerPermissions,
 		owners:                options.Owners,
 		cliCredentials:        options.CLICredentials,
+		windowsGitBash:        windowsGitBash,
 		teamhubCLIBin:         options.TeamHubCLIBin,
 		openMCPProxies:        mcpproxy.Open,
 		onModelUnavailable:    options.OnModelUnavailable,
@@ -535,6 +558,23 @@ func (d *Daemon) LocalMediaGatewayURL() string {
 		return ""
 	}
 	return d.localMedia.GatewayURL()
+}
+
+// WindowsGitBashActive reports whether this Computer has a usable non-WSL Git
+// Bash executable and the connected Agent Service negotiated windows_git_bash.
+func (d *Daemon) WindowsGitBashActive() bool {
+	return d.windowsGitBash != nil && *d.windowsGitBash && d.windowsGitBashFeature.Load()
+}
+
+// WindowsGitBashReport returns the negotiated windows_git_bash state to
+// advertise on Windows Computers, or nil on non-Windows Computers or when the
+// connected Agent Service did not advertise windows_git_bash.
+func (d *Daemon) WindowsGitBashReport() *bool {
+	if d.windowsGitBash == nil || !d.windowsGitBashFeature.Load() {
+		return nil
+	}
+	enabled := *d.windowsGitBash
+	return &enabled
 }
 
 // Run loads or creates the Daemon Identity and keeps the Gateway stream

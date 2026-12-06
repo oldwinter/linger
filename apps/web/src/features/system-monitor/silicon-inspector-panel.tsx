@@ -230,7 +230,7 @@ export function SiliconInspectorPanel({
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
-            <Icon icon={CpuIcon} size={15} />
+            <Icon className="shrink-0" icon={CpuIcon} size={15} />
             {t(m.inspectorTitle)}
           </h2>
           <p className="truncate text-xs text-muted-foreground">
@@ -290,17 +290,29 @@ function ThresholdMetersCard({
       {meters.map((meter) => (
         <div key={meter.id}>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-muted-foreground">{meter.label}</span>
+            <span className="min-w-0 truncate text-muted-foreground">
+              {meter.label}
+            </span>
             <span
               className={cn(
-                "font-mono font-medium",
+                "shrink-0 font-mono font-medium",
                 meter.pct == null ? "text-muted-foreground" : "text-foreground",
               )}
             >
               {meter.value}
             </span>
           </div>
-          <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
+          <div
+            aria-hidden={meter.pct == null ? true : undefined}
+            aria-label={meter.pct != null ? meter.label : undefined}
+            aria-valuemax={meter.pct != null ? 100 : undefined}
+            aria-valuemin={meter.pct != null ? 0 : undefined}
+            aria-valuenow={
+              meter.pct != null ? Math.round(clampPct(meter.pct)) : undefined
+            }
+            className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted"
+            role={meter.pct != null ? "progressbar" : undefined}
+          >
             {meter.pct != null ? (
               <div
                 className="h-full rounded-full transition-colors duration-200 motion-reduce:transition-none"
@@ -438,14 +450,14 @@ function VerboseHardwareDetails({
       ) : null}
 
       <div className="grid grid-cols-2 gap-2 text-[11px] tabular-nums">
-        <div className="rounded-lg border border-border bg-background/60 p-2.5">
+        <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
           <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon icon={FlashIcon} size={12} />
+            <Icon className="shrink-0" icon={FlashIcon} size={12} />
             {t(m.powerDomainsTitle)}
           </div>
           <div
             className={cn(
-              "mt-1 font-medium",
+              "mt-1 break-words font-medium",
               powerParts.length > 0
                 ? "text-foreground"
                 : "text-muted-foreground",
@@ -457,14 +469,14 @@ function VerboseHardwareDetails({
           </div>
         </div>
 
-        <div className="rounded-lg border border-border bg-background/60 p-2.5">
+        <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
           <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon icon={ThermometerIcon} size={12} />
+            <Icon className="shrink-0" icon={ThermometerIcon} size={12} />
             {t(m.gpuDetailTitle)}
           </div>
           <div
             className={cn(
-              "mt-1 font-medium",
+              "mt-1 break-words font-medium",
               gpuDetailParts.length > 0
                 ? "text-foreground"
                 : "text-muted-foreground",
@@ -476,14 +488,14 @@ function VerboseHardwareDetails({
           </div>
         </div>
 
-        <div className="rounded-lg border border-border bg-background/60 p-2.5">
+        <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
           <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon icon={HardDriveIcon} size={12} />
+            <Icon className="shrink-0" icon={HardDriveIcon} size={12} />
             {t(m.diskCacheTitle)}
           </div>
           <div
             className={cn(
-              "mt-1 font-medium",
+              "mt-1 break-words font-medium",
               diskParts.length > 0
                 ? "text-foreground"
                 : "text-muted-foreground",
@@ -495,14 +507,14 @@ function VerboseHardwareDetails({
           </div>
         </div>
 
-        <div className="rounded-lg border border-border bg-background/60 p-2.5">
+        <div className="min-w-0 rounded-lg border border-border bg-background/60 p-2.5">
           <div className="inline-flex items-center gap-1 text-muted-foreground">
-            <Icon icon={AiChipIcon} size={12} />
+            <Icon className="shrink-0" icon={AiChipIcon} size={12} />
             {t(m.coolingTitle)}
           </div>
           <div
             className={cn(
-              "mt-1 font-medium",
+              "mt-1 break-words font-medium",
               hardware.thermal.fan_rpm != null ||
                 hardware.thermal.fan_pct != null
                 ? "text-foreground"
@@ -516,17 +528,17 @@ function VerboseHardwareDetails({
 
       <div className="rounded-xl border border-border bg-background/60 p-3">
         <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-foreground">
-          <Icon icon={ServerStack01Icon} size={13} />
+          <Icon className="shrink-0" icon={ServerStack01Icon} size={13} />
           {t(m.loadedModelsTitle)}
         </div>
         {inference.loaded_models.length > 0 ? (
           <div className="space-y-1.5">
             {inference.loaded_models.map((model) => (
               <div
-                className="flex items-center justify-between gap-2 text-[11px] tabular-nums"
+                className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[11px] tabular-nums"
                 key={model.id}
               >
-                <div className="min-w-0 truncate">
+                <div className="min-w-0 break-words">
                   <span className="font-medium text-foreground">
                     {model.name}
                   </span>{" "}

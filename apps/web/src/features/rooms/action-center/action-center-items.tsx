@@ -4,6 +4,7 @@ import {
   BellOffIcon,
   Clock01Icon,
   ComputerTerminal01Icon,
+  StopIcon,
 } from "@hugeicons/core-free-icons";
 import { QueryClientContext } from "@tanstack/react-query";
 import {
@@ -38,6 +39,8 @@ import { formatDateTime } from "@/lib/date-format";
 import { DecisionCard } from "../cards/decision-card";
 import { createRoomCardDecisionController } from "../cards/room-card-decision-controller";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
+import type { TenantRunningTask } from "../use-room-activity";
+import { formatTaskElapsed } from "../working-now";
 import { actionCenterMessages as m } from "./action-center.messages";
 import {
   needsYouInboxQueryKey,
@@ -606,17 +609,20 @@ export function InboxWaitingWorkItemRow({
             <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
           ) : null}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {item.origin_room_id ? (
             <Link
               aria-label={t(m.openRoomAria, {
                 name: entry.origin_room_name ?? item.origin_room_id,
               })}
-              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground`}
+              className={`inline-flex ${ROW_ACTION_HEIGHT} min-w-0 max-w-40 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground sm:max-w-52`}
               onClick={onNavigate}
+              title={entry.origin_room_name ?? t(m.openRoom)}
               to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.origin_room_id)}/chat`}
             >
-              <span>{entry.origin_room_name ?? t(m.openRoom)}</span>
+              <span className="truncate">
+                {entry.origin_room_name ?? t(m.openRoom)}
+              </span>
             </Link>
           ) : null}
           <Link
@@ -625,6 +631,108 @@ export function InboxWaitingWorkItemRow({
             to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(item.id)}`}
           >
             <span>{t(m.openWorkItem)}</span>
+            <Icon icon={ArrowRight01Icon} size={12} />
+          </Link>
+        </div>
+      </div>
+    </li>
+  );
+}
+
+export function ActionCenterRunningTaskRow({
+  now,
+  onNavigate,
+  onStop,
+  originRoomName,
+  stopping,
+  task,
+  tenantId,
+}: {
+  now: number;
+  onNavigate: () => void;
+  onStop?: () => Promise<void> | void;
+  originRoomName?: string;
+  stopping?: boolean;
+  task: TenantRunningTask;
+  tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const elapsed = formatTaskElapsed(task.started_at, now);
+  const waitingApproval = task.status === "waiting_for_approval";
+
+  return (
+    <li className="rounded-xl border border-border bg-app-surface-soft/50 p-3 transition-colors hover:border-border-hover">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-sm font-medium text-foreground">
+              {task.title}
+            </span>
+            {task.assignee_name ? (
+              <StatusPill tone="neutral">{task.assignee_name}</StatusPill>
+            ) : null}
+            <StatusPill tone={waitingApproval ? "warning" : "success"}>
+              {waitingApproval
+                ? t(m.waitingForApprovalBadge)
+                : elapsed
+                  ? t(m.runningFor, { duration: elapsed })
+                  : t(m.runningTaskBadge)}
+            </StatusPill>
+            {waitingApproval && elapsed ? (
+              <span className="text-2xs text-app-muted tabular-nums">
+                {elapsed}
+              </span>
+            ) : null}
+          </div>
+          {originRoomName ? (
+            <p className="mt-1 truncate text-xs text-app-muted">
+              {t(m.originRoomLabel, { name: originRoomName })}
+            </p>
+          ) : null}
+          {task.latest_summary ? (
+            <p className="mt-1 line-clamp-2 text-xs leading-5 text-app-body">
+              {task.latest_summary}
+            </p>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onStop ? (
+            <button
+              aria-label={t(m.stopTaskAria, { title: task.title })}
+              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-(--app-status-danger-border) hover:bg-(--app-status-danger-surface) hover:text-(--app-status-danger-text) disabled:opacity-50`}
+              data-voice-risk="confirm"
+              disabled={stopping}
+              onClick={() => void onStop()}
+              type="button"
+            >
+              <Icon icon={StopIcon} size={12} />
+              <span>{stopping ? t(m.stoppingRun) : t(m.stopRun)}</span>
+            </button>
+          ) : null}
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <Link
+            aria-label={t(m.openRoomAria, {
+              name: originRoomName ?? task.origin_room_id,
+            })}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} min-w-0 max-w-40 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground sm:max-w-52`}
+            onClick={onNavigate}
+            title={originRoomName ?? t(m.openOriginRoom)}
+            to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(task.origin_room_id)}/chat`}
+          >
+            <span className="truncate">
+              {originRoomName ?? t(m.openOriginRoom)}
+            </span>
+          </Link>
+          <Link
+            className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
+            onClick={onNavigate}
+            to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(task.work_item_id)}`}
+          >
+            <span>{t(m.openTaskDetails)}</span>
             <Icon icon={ArrowRight01Icon} size={12} />
           </Link>
         </div>

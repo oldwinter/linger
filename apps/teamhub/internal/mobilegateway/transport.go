@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,11 +20,18 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"golang.org/x/crypto/curve25519"
 )
 
-// relayMaxMessage matches the Relay's per-message limit.
-const relayMaxMessage = 70000
+const (
+	// relayMaxMessage matches the Relay's per-message limit.
+	relayMaxMessage = 70000
+	// relaySilenceTimeout matches the Relay's 60-second silence timeout
+	// (pings every 20s per docs/mobile.md) so a half-open control or spare
+	// socket times out and releases its slot instead of hanging indefinitely.
+	relaySilenceTimeout = 60 * time.Second
+)
 
 // wsWire adapts a gorilla WebSocket to wire.
 type wsWire struct {
@@ -57,6 +65,82 @@ func (w *wsWire) Read(ctx context.Context) ([]byte, error) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, context.Cause(ctx)
+			}
+			return nil, err
+		}
+		if kind == websocket.BinaryMessage {
+			return message, nil
+		}
+	}
+}
+
+// readWithIdleTimeout reads the next binary message while enforcing an idle
+// read deadline renewed by WebSocket pings from the peer (used for idle Relay
+// spare sockets). If neither a binary message nor a ping arrives within idle,
+// it returns context.DeadlineExceeded so a half-open socket cannot hang.
+func (w *wsWire) readWithIdleTimeout(ctx context.Context, idle time.Duration) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	var (
+		deadlineMu sync.Mutex
+		canceled   bool
+	)
+	refreshDeadline := func() {
+		deadlineMu.Lock()
+		defer deadlineMu.Unlock()
+		if canceled {
+			return
+		}
+		if idle > 0 {
+			_ = w.conn.SetReadDeadline(deadline(idle))
+		} else {
+			_ = w.conn.SetReadDeadline(time.Time{})
+		}
+	}
+	refreshDeadline()
+
+	pongTimeout := 5 * time.Second
+	if idle > 0 && idle < pongTimeout {
+		pongTimeout = idle
+	}
+	w.conn.SetPingHandler(func(data string) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		refreshDeadline()
+		err := w.conn.WriteControl(websocket.PongMessage, []byte(data), deadline(pongTimeout))
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		return err
+	})
+	defer w.conn.SetPingHandler(nil)
+
+	afterDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
+		deadlineMu.Lock()
+		canceled = true
+		_ = w.conn.SetReadDeadline(time.Now())
+		deadlineMu.Unlock()
+	})
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+		_ = w.conn.SetReadDeadline(time.Time{})
+	}()
+
+	for {
+		kind, message, err := w.conn.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
+			var netErr net.Error
+			if idle > 0 && errors.As(err, &netErr) && netErr.Timeout() {
+				return nil, context.DeadlineExceeded
 			}
 			return nil, err
 		}
@@ -305,14 +389,16 @@ func classifyDirectAddresses(endpoints []string) ([]string, []string) {
 }
 
 type relayMessage struct {
-	Type     string `json:"type"`
-	RelayKey string `json:"relay_key,omitempty"`
-	Nonce    string `json:"nonce,omitempty"`
-	HostKey  string `json:"host_key,omitempty"`
-	Proof    string `json:"proof,omitempty"`
-	Conn     string `json:"conn,omitempty"`
-	Ticket   string `json:"ticket,omitempty"`
-	Code     string `json:"code,omitempty"`
+	Type             string `json:"type"`
+	RelayKey         string `json:"relay_key,omitempty"`
+	Nonce            string `json:"nonce,omitempty"`
+	RelayIdentityKey string `json:"relay_identity_key,omitempty"`
+	ChallengeSig     string `json:"challenge_sig,omitempty"`
+	HostKey          string `json:"host_key,omitempty"`
+	Proof            string `json:"proof,omitempty"`
+	Conn             string `json:"conn,omitempty"`
+	Ticket           string `json:"ticket,omitempty"`
+	Code             string `json:"code,omitempty"`
 	// Spares in the hello offers to hold a spare data socket, which a Relay
 	// that knows it then requests with "spare" messages.
 	Spares bool `json:"spares,omitempty"`
@@ -381,7 +467,10 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	if err != nil {
 		return err
 	}
-	dialer := relayDialer(link.publicOnly)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if err != nil {
+		return err
+	}
 	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
@@ -424,7 +513,7 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 		}()
 		return true
 	}
-	alive := func() { _ = conn.SetReadDeadline(deadline(60 * time.Second)) }
+	alive := func() { _ = conn.SetReadDeadline(deadline(relaySilenceTimeout)) }
 	alive()
 	conn.SetPingHandler(func(data string) error {
 		alive()
@@ -450,6 +539,12 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			if err1 != nil || err2 != nil || len(relayKey) != 32 || len(nonce) < 16 {
 				return errors.New("relay sent a malformed challenge")
 			}
+			// Verify the Relay's static Ed25519 identity signature BEFORE
+			// computing or sending the host proof so an unauthenticated MITM
+			// cannot harvest a valid host proof or hijack this host's slot.
+			if err := verifyRelayChallenge(endpoint, link.staticPublicKey, relayKey, nonce, message.RelayIdentityKey, message.ChallengeSig); err != nil {
+				return err
+			}
 			proof, err := relayProof(g.key.pair.Private, relayKey, nonce, g.key.pair.Public)
 			if err != nil {
 				return err
@@ -466,13 +561,13 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			link.ready.Store(true)
 			g.logger.Info("mobile.relay_connected", "relay", base, "host_id", g.HostID())
 		case "open":
-			_ = withSlot(func() { g.dialRelayData(ctx, base, link.publicOnly, message.Conn, message.Ticket) })
+			_ = withSlot(func() { g.dialRelayData(ctx, link, message.Conn, message.Ticket) })
 		case "spare":
 			// One spare at a time; a Relay asking for more is ignored.
 			if !spareHeld.CompareAndSwap(false, true) {
 				continue
 			}
-			if !withSlot(func() { g.holdRelaySpare(ctx, base, link.publicOnly, message.Conn, message.Ticket, &spareHeld) }) {
+			if !withSlot(func() { g.holdRelaySpare(ctx, link, message.Conn, message.Ticket, &spareHeld) }) {
 				spareHeld.Store(false)
 			}
 		case "error":
@@ -481,47 +576,63 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	}
 }
 
-func (g *Gateway) dialRelayData(ctx context.Context, base string, publicOnly bool, connID, ticket string) {
-	wire := g.dialRelaySocket(ctx, base, publicOnly, connID, ticket)
+func (g *Gateway) dialRelayData(ctx context.Context, link *relayLink, connID, ticket string) {
+	wire := g.dialRelaySocket(ctx, link, connID, ticket)
 	if wire == nil {
 		return
 	}
 	g.serve(ctx, wire, "relay")
 }
 
-// holdRelaySpare dials a data socket before any phone needs it and waits,
-// without a deadline, for the Relay to splice a phone onto it; the handshake
-// clock starts with the phone's first message. The Relay pings it while idle.
-func (g *Gateway) holdRelaySpare(ctx context.Context, base string, publicOnly bool, connID, ticket string, held *atomic.Bool) {
-	wire := g.dialRelaySocket(ctx, base, publicOnly, connID, ticket)
+// holdRelaySpare dials a data socket before any phone needs it and waits for
+// the Relay to splice a phone onto it; the handshake clock starts with the
+// phone's first message. The Relay pings it while idle, and a silent half-open
+// socket times out to release its held flag and data slot.
+func (g *Gateway) holdRelaySpare(ctx context.Context, link *relayLink, connID, ticket string, held *atomic.Bool) {
+	released := false
+	releaseHeld := func() {
+		if !released {
+			released = true
+			held.Store(false)
+		}
+	}
+	defer releaseHeld()
+
+	wire := g.dialRelaySocket(ctx, link, connID, ticket)
 	if wire == nil {
-		held.Store(false)
 		return
 	}
-	first, err := wire.Read(ctx)
-	held.Store(false)
+	first, err := wire.readWithIdleTimeout(ctx, g.relaySpareIdleTimeout())
+	releaseHeld()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && g.logger != nil {
+			g.logger.Warn("mobile.relay_spare_idle_timeout", "relay", link.url)
+		}
 		wire.Close(websocket.CloseGoingAway, "")
 		return
 	}
 	g.serve(ctx, &primedWire{wire: wire, first: first}, "relay")
 }
 
-func (g *Gateway) dialRelaySocket(ctx context.Context, base string, publicOnly bool, connID, ticket string) *wsWire {
+func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, ticket string) *wsWire {
 	if connID == "" || ticket == "" || strings.ContainsAny(connID, "/?#") {
 		return nil
 	}
-	endpoint, err := relayEndpoint(base, "/v1/host/data/"+url.PathEscape(connID)+"?ticket="+url.QueryEscape(ticket))
+	endpoint, err := relayEndpoint(link.url, "/v1/host/data/"+url.PathEscape(connID)+"?ticket="+url.QueryEscape(ticket))
 	if err != nil {
 		return nil
 	}
-	dialer := relayDialer(publicOnly)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if err != nil {
+		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
+		return nil
+	}
 	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		g.logger.Warn("mobile.relay_data_dial_failed", "relay", base, "error", err)
+		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
 		return nil
 	}
 	return newWSWire(conn)
@@ -535,14 +646,12 @@ const maxRelayDataSockets = 32
 // its policy.
 var errRelayAddress = errors.New("relay resolves to a disallowed address")
 
-// sharedAddressSpace is RFC 6598's 100.64.0.0/10 (carrier NAT / Tailscale).
-var sharedAddressSpace = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
-
 // relayDialer dials Relay nodes and checks the address actually dialed, after
 // DNS, so a node URL cannot aim the computer at cloud metadata or a link-local
 // device. When publicOnly is true (nodes added from a phone), loopback,
-// private and shared address space targets are also refused on every dial so
-// DNS rebinding cannot pivot into the computer's network.
+// private, shared address space, and non-public targets are also refused on
+// every dial so DNS rebinding cannot pivot into the computer's network. Proxy
+// stays nil so implicit environment proxies cannot bypass DialContext checks.
 func relayDialer(publicOnly bool) *websocket.Dialer {
 	dialer := &net.Dialer{
 		Timeout: handshakeTimeout,
@@ -550,7 +659,11 @@ func relayDialer(publicOnly bool) *websocket.Dialer {
 			return checkRelayDialAddress(address, publicOnly)
 		},
 	}
-	return &websocket.Dialer{HandshakeTimeout: handshakeTimeout, NetDialContext: dialer.DialContext}
+	return &websocket.Dialer{
+		HandshakeTimeout: handshakeTimeout,
+		NetDialContext:   dialer.DialContext,
+		Proxy:            nil,
+	}
 }
 
 func checkRelayDialAddress(address string, publicOnly bool) error {
@@ -558,12 +671,17 @@ func checkRelayDialAddress(address string, publicOnly bool) error {
 	if err != nil {
 		return err
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
+	if strings.Contains(host, "%") {
 		return errRelayAddress
 	}
-	if publicOnly && (ip.IsLoopback() || ip.IsPrivate() || sharedAddressSpace.Contains(ip)) {
+	addr, parseErr := netip.ParseAddr(host)
+	if parseErr != nil || !addr.IsValid() || addr.Zone() != "" {
+		return errRelayAddress
+	}
+	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
+		return errRelayAddress
+	}
+	if publicOnly && !netaddr.IsPublicIP(addr) {
 		return errRelayAddress
 	}
 	return nil

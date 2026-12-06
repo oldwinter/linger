@@ -432,6 +432,135 @@ describe("Settings surfaces", () => {
       expect(link).toHaveClass("shrink-0", "whitespace-nowrap");
     }
   });
+
+  it("renders mobile Settings navigation as a single-row horizontal scroll strip and scrolls the active link into view", async () => {
+    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    try {
+      const runtime = await testRuntime();
+      renderSettings(runtime, "/t/tenant-northstar/settings/language");
+
+      const aside = await screen.findByRole("complementary", {
+        name: "Settings navigation",
+      });
+      expect(aside).toHaveClass(
+        "flex-row",
+        "items-center",
+        "border-b",
+        "md:w-[228px]",
+        "md:flex-col",
+        "md:items-stretch",
+        "md:border-r",
+        "md:border-b-0",
+      );
+
+      const nav = within(aside).getByRole("navigation", {
+        name: "Settings sections",
+      });
+      expect(nav).toHaveClass(
+        "min-w-0",
+        "flex-nowrap",
+        "overflow-x-auto",
+        "scroll-px-6",
+        "pb-1",
+        "md:flex-col",
+        "md:overflow-x-visible",
+        "md:overflow-y-auto",
+        "md:scroll-px-0",
+        "md:pb-0",
+      );
+      expect(nav).not.toHaveClass("flex-wrap");
+
+      const activeLink = within(nav).getByRole("link", { name: "Language" });
+      expect(activeLink).toHaveAttribute("aria-current", "page");
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        block: "nearest",
+        inline: "nearest",
+      });
+
+      // Horizontal overflow updates edge fade masks smoothly across start, middle, and end scroll positions.
+      let scrollLeftValue = 0;
+      Object.defineProperty(nav, "clientWidth", {
+        configurable: true,
+        get: () => 280,
+      });
+      Object.defineProperty(nav, "scrollWidth", {
+        configurable: true,
+        get: () => 760,
+      });
+      Object.defineProperty(nav, "scrollLeft", {
+        configurable: true,
+        get: () => scrollLeftValue,
+        set: (value: number) => {
+          scrollLeftValue = value;
+        },
+      });
+
+      fireEvent.scroll(nav);
+      expect(nav).toHaveAttribute("data-scroll-fade", "right");
+      expect(nav.className).toContain("max-md:[mask-image:");
+
+      scrollLeftValue = 200;
+      fireEvent.scroll(nav);
+      expect(nav).toHaveAttribute("data-scroll-fade", "both");
+      expect(nav.className).toContain("max-md:[mask-image:");
+
+      scrollLeftValue = 480;
+      fireEvent.scroll(nav);
+      expect(nav).toHaveAttribute("data-scroll-fade", "left");
+      expect(nav.className).toContain("max-md:[mask-image:");
+    } finally {
+      scrollIntoView.mockRestore();
+    }
+  });
+
+  it("stacks Account credential rows on narrow screens and truncates email and password mask without colliding with actions", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const emailText = await screen.findByText("jenny@northstar.example");
+    const signInRow = emailText.closest<HTMLElement>(
+      '[data-account-credential-row="sign-in"]',
+    );
+    expect(signInRow).not.toBeNull();
+    expect(signInRow).toHaveClass(
+      "flex-col",
+      "sm:flex-row",
+      "sm:flex-wrap",
+      "sm:items-center",
+      "sm:justify-between",
+    );
+    expect(emailText).toHaveClass("min-w-0", "max-w-full", "truncate");
+    expect(signInRow!.firstElementChild).toHaveClass(
+      "min-w-0",
+      "flex-1",
+      "sm:min-w-[220px]",
+    );
+
+    const changePasswordButton = screen.getByRole("button", {
+      name: "Change password",
+    });
+    const passwordRow = changePasswordButton.closest<HTMLElement>(
+      '[data-account-credential-row="password"]',
+    );
+    expect(passwordRow).not.toBeNull();
+    expect(passwordRow).toHaveClass(
+      "flex-col",
+      "sm:flex-row",
+      "sm:flex-wrap",
+      "sm:items-center",
+      "sm:justify-between",
+    );
+    expect(passwordRow!.firstElementChild).toHaveClass(
+      "min-w-0",
+      "flex-1",
+      "sm:min-w-[220px]",
+    );
+    const passwordMask = passwordRow!.querySelector<HTMLElement>(
+      '[aria-hidden="true"]',
+    );
+    expect(passwordMask).not.toBeNull();
+    expect(passwordMask).toHaveClass("min-w-0", "truncate");
+  });
 });
 
 describe("Browser preferences", () => {
@@ -442,6 +571,7 @@ describe("Browser preferences", () => {
     "room-mention-mute.v1:account-a",
     "room-snooze.v1:account-a",
     "room-unread-filter.v1:account-a",
+    "room-sidebar-organization.v1:account-a",
     "desktop-notification-pause.v1:account-a",
     "global-search-recent.v2:tenant-a",
     "library-recent-documents.v1:account-a.tenant-a",
@@ -468,6 +598,7 @@ describe("Browser preferences", () => {
       "Room mention snoozes and mutes",
       "Snoozed Rooms",
       "Room list filter",
+      "Room list order and sections",
       "Desktop notification pause",
       "Recent searches",
       "Recently opened documents",
@@ -690,7 +821,10 @@ describe("Voice API keys", () => {
     const labGroup = within(expandedNav).getByRole("group", {
       name: "Local AI Lab",
     });
-    expect(within(labGroup).getAllByRole("link")).toHaveLength(5);
+    expect(within(labGroup).getAllByRole("link")).toHaveLength(4);
+    expect(
+      within(labGroup).queryByRole("link", { name: "Offline Voice" }),
+    ).toBeNull();
   });
 
   it("renders strictly one main landmark with no nested main on Voice and Arena & LoRA Forge settings pages", async () => {

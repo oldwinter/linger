@@ -257,9 +257,12 @@ func (s *Service) RemoveFromRoom(
 	var result RoomBindingResult
 	var tenantID, oldStatus string
 	result.DocumentID, result.RoomID, result.Status = input.DocumentID, input.RoomID, "suspended"
-	err = tx.QueryRow(ctx, `SELECT tenant_id,id,role,status,access_epoch
-		FROM document_context_bindings WHERE document_id=$1 AND binding_kind='room'
-		 AND room_id=$2 AND status='active' FOR UPDATE`, input.DocumentID, input.RoomID).Scan(
+	err = tx.QueryRow(ctx, `SELECT binding.tenant_id,binding.id,binding.role,binding.status,binding.access_epoch
+		FROM document_context_bindings binding
+		JOIN documents document ON document.id=binding.document_id AND document.tenant_id=binding.tenant_id
+		 AND document.status='active'
+		WHERE binding.document_id=$1 AND binding.binding_kind='room'
+		 AND binding.room_id=$2 AND binding.status='active' FOR UPDATE OF binding`, input.DocumentID, input.RoomID).Scan(
 		&tenantID, &result.BindingID, &result.Role, &oldStatus, &result.Version,
 	)
 	if err != nil {
@@ -269,6 +272,9 @@ func (s *Service) RemoveFromRoom(
 		return RoomBindingResult{}, err
 	}
 	access, err := resolveAccessV2(ctx, tx, input.AccountID, input.DocumentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RoomBindingResult{}, ErrNotFound
+	}
 	if err != nil || !canBindDocumentForAccess(access) {
 		if err != nil {
 			return RoomBindingResult{}, err

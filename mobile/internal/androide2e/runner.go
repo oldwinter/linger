@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,12 +17,14 @@ import (
 // Runner executes the full Android E2E verification suite against an attached
 // emulator or physical device.
 type Runner struct {
-	Cfg          Config
-	ADB          *ADB
-	Log          io.Writer
-	PollInterval time.Duration
-	SettleDelay  time.Duration
-	StartGateway func() (*Gateway, error)
+	Cfg            Config
+	ADB            *ADB
+	Log            io.Writer
+	PollInterval   time.Duration
+	SettleDelay    time.Duration
+	StartGateway   func() (*Gateway, error)
+	DialAutomation func(addr string, timeout time.Duration) (*AutomationClient, error)
+	ChatPingText   string
 }
 
 // NewRunner creates a Runner with sensible defaults.
@@ -31,12 +34,13 @@ func NewRunner(cfg Config, runner CommandRunner, logOut io.Writer) *Runner {
 		logOut = os.Stdout
 	}
 	return &Runner{
-		Cfg:          cfg,
-		ADB:          NewADB(cfg.ADBPath, cfg.Serial, runner),
-		Log:          logOut,
-		PollInterval: 500 * time.Millisecond,
-		SettleDelay:  750 * time.Millisecond,
-		StartGateway: StartGateway,
+		Cfg:            cfg,
+		ADB:            NewADB(cfg.ADBPath, cfg.Serial, runner),
+		Log:            logOut,
+		PollInterval:   500 * time.Millisecond,
+		SettleDelay:    750 * time.Millisecond,
+		StartGateway:   StartGateway,
+		DialAutomation: DialAutomationTCP,
 	}
 }
 
@@ -523,6 +527,19 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 	}
 
 	// Phase 5: End-to-end TLS 1.3 SPKI-pinned deep-link pairing via adb reverse.
+	// Keep the paired local gateway and adb reverse alive across Phase 6
+	// (tab_navigation) and Phase 7 (room_chat_e2e) when pairing succeeds so SSE
+	// stays healthy and live sidebar-organization / message POSTs hit the same gateway.
+	var (
+		activeGateway  *Gateway
+		cleanupGateway func()
+	)
+	defer func() {
+		if cleanupGateway != nil {
+			cleanupGateway()
+		}
+	}()
+
 	pairingOK := false
 	if coldLaunchOK {
 		if r.Cfg.SkipPairing {
@@ -533,16 +550,22 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				if err != nil {
 					return StepResult{}, err
 				}
-				defer gw.Close()
+				teardown := func() {
+					gw.Close()
+					cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = r.ADB.RemoveReverseTCP(cleanCtx, gw.Port())
+				}
+				keepAlive := false
+				defer func() {
+					if !keepAlive {
+						teardown()
+					}
+				}()
 
 				if err := r.ADB.ReverseTCP(ctx, gw.Port(), gw.Port()); err != nil {
 					return StepResult{}, fmt.Errorf("adb reverse tcp:%d: %w", gw.Port(), err)
 				}
-				defer func() {
-					cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					_ = r.ADB.RemoveReverseTCP(cleanCtx, gw.Port())
-				}()
 
 				if _, err := r.ADB.StartDeepLink(ctx, r.Cfg.Component(), gw.PairingURI()); err != nil {
 					return StepResult{}, fmt.Errorf("deliver pairing deep link: %w", err)
@@ -613,6 +636,10 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 					return StepResult{Artifacts: artifacts}, capErr
 				}
 
+				keepAlive = true
+				activeGateway = gw
+				cleanupGateway = teardown
+
 				return StepResult{
 					Detail:    fmt.Sprintf("TLS 1.3 SPKI pair + rooms + SSE verified via adb reverse tcp:%d (buckets=%d)", gw.Port(), stats.ColorBuckets),
 					Artifacts: artifacts,
@@ -634,6 +661,9 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 			rep.Steps = append(rep.Steps, StepResult{Name: "tab_navigation", Status: "skipped", Detail: "skipped by --skip-tabs"})
 		} else {
 			addStep("tab_navigation", func() (StepResult, error) {
+				autoClient, closeAuto := r.openAutomationClient(ctx)
+				defer closeAuto()
+
 				type tabCheck struct {
 					tabKey       string
 					artifactName string
@@ -665,35 +695,100 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				}
 
 				var artifacts []string
+				metrics := map[string]string{
+					"paired": fmt.Sprintf("%v", pairingOK),
+				}
+				if autoClient != nil {
+					metrics["automation_client_connected"] = "true"
+				}
 				visited := 0
+				totalEmptyPolls := 0
+				totalRetaps := 0
+				recoveredTabs := 0
+				lastRecoveryChannel := ""
+
+				tabTimeout := r.Cfg.StepTimeout
 				for _, tc := range checks {
 					if err := r.tapNavTab(ctx, tc.tabKey, screenH); err != nil {
-						return StepResult{Artifacts: artifacts}, fmt.Errorf("tap %s: %w", tc.tabKey, err)
+						return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tap %s: %w", tc.tabKey, err)
 					}
 					r.sleep(ctx, r.SettleDelay)
 					expectTexts := append(LocalizedLabels(tc.expectKeys...), tc.extraTexts...)
-					_, rawXML, err := r.waitForAnyNode(ctx, NodeQuery{ContainsTexts: expectTexts}, 12*time.Second)
-					if err != nil {
-						failArts, _ := r.captureArtifact(ctx, tc.artifactName+"-failed", rawXML)
-						artifacts = append(artifacts, failArts...)
-						return StepResult{Artifacts: artifacts}, fmt.Errorf("tab %s expected content %v not visible: %w", tc.tabKey, expectTexts, err)
+					waitRes, err := r.waitForTabContent(ctx, tc.tabKey, NodeQuery{ContainsTexts: expectTexts}, screenH, tabTimeout, autoClient)
+					totalEmptyPolls += waitRes.emptyTreePolls
+					totalRetaps += waitRes.retapCount
+					if waitRes.recoveryChannel != "" {
+						recoveredTabs++
+						lastRecoveryChannel = waitRes.recoveryChannel
 					}
-					arts, _, capErr := r.captureAndVerify(ctx, tc.artifactName, rawXML)
+					if totalEmptyPolls > 0 {
+						metrics["empty_tree_polls"] = fmt.Sprintf("%d", totalEmptyPolls)
+					}
+					if totalRetaps > 0 {
+						metrics["tab_retap_count"] = fmt.Sprintf("%d", totalRetaps)
+					}
+					if recoveredTabs > 0 {
+						metrics["uiautomator_empty_tree_recovered"] = "true"
+						metrics["recovery_channel"] = lastRecoveryChannel
+					}
+					if err != nil {
+						failArts, _ := r.captureArtifact(ctx, tc.artifactName+"-failed", waitRes.rawXML)
+						artifacts = append(artifacts, failArts...)
+						if len(waitRes.autoNodes) > 0 {
+							if p := r.writeAutomationTreeArtifact(tc.artifactName+"-failed", waitRes.autoNodes); p != "" {
+								artifacts = append(artifacts, p)
+							}
+						}
+						return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tab %s expected content %v not visible: %w", tc.tabKey, expectTexts, err)
+					}
+					if len(waitRes.autoNodes) > 0 {
+						if p := r.writeAutomationTreeArtifact(tc.artifactName, waitRes.autoNodes); p != "" {
+							artifacts = append(artifacts, p)
+						}
+					}
+					arts, _, capErr := r.captureAndVerify(ctx, tc.artifactName, waitRes.rawXML)
 					artifacts = append(artifacts, arts...)
 					if capErr != nil {
-						return StepResult{Artifacts: artifacts}, capErr
+						return StepResult{Artifacts: artifacts, Metrics: metrics}, capErr
 					}
 					visited++
+					metrics["tabs_visited"] = fmt.Sprintf("%d", visited)
+				}
+				detail := fmt.Sprintf("navigated and pixel-verified %d tabs (paired=%v)", visited, pairingOK)
+				if recoveredTabs > 0 {
+					detail += fmt.Sprintf(", recovered %d tab(s) from %d empty accessibility dump(s) via %s", recoveredTabs, totalEmptyPolls, lastRecoveryChannel)
 				}
 				return StepResult{
-					Detail:    fmt.Sprintf("navigated and pixel-verified %d tabs (paired=%v)", visited, pairingOK),
+					Detail:    detail,
 					Artifacts: artifacts,
+					Metrics:   metrics,
 				}, nil
 			})
 		}
 	}
 
-	// Phase 7: Logcat audit (always runs to archive diagnostics and catch crashes/panics/ANRs).
+	// Phase 7: End-to-end Rooms sort/organization toggle + Room Chat history & live message send/echo.
+	if coldLaunchOK {
+		switch {
+		case r.Cfg.SkipRoomChat:
+			rep.Steps = append(rep.Steps, StepResult{Name: "room_chat_e2e", Status: "skipped", Detail: "skipped by --skip-room-chat"})
+		case !pairingOK || activeGateway == nil:
+			rep.Steps = append(rep.Steps, StepResult{Name: "room_chat_e2e", Status: "skipped", Detail: "skipped (requires active paired gateway)"})
+		default:
+			addStep("room_chat_e2e", func() (StepResult, error) {
+				return r.runRoomChatStep(ctx, activeGateway, screenW, screenH, started)
+			})
+		}
+	}
+
+	// Tear down the paired mock gateway and adb reverse cleanly before logcat audit.
+	if cleanupGateway != nil {
+		cleanupGateway()
+		cleanupGateway = nil
+		activeGateway = nil
+	}
+
+	// Phase 8: Logcat audit (always runs to archive diagnostics and catch crashes/panics/ANRs).
 	addStep("logcat_audit", func() (StepResult, error) {
 		if pids, err := r.ADB.PIDOf(ctx, r.Cfg.PackageID); err == nil {
 			recordPIDs(pids)
@@ -859,12 +954,7 @@ func (r *Runner) findOrScrollToNode(ctx context.Context, q NodeQuery, screenW, s
 	return UINode{}, lastXML, fmt.Errorf("node %v not found after %d scrolls (visible: %v)", append(q.ExactTexts, q.ContainsTexts...), maxSwipes, VisibleLabels(lastNodes, 15))
 }
 
-func (r *Runner) tapNavTab(ctx context.Context, tabKey string, screenH int) error {
-	labels := LocalizedLabels(tabKey)
-	nodes, _, err := r.dumpNodes(ctx)
-	if err != nil {
-		return err
-	}
+func findNavTabNode(nodes []UINode, labels []string, screenH int) (UINode, bool) {
 	// Prefer bottom dock bar region on compact phones; fall back to full viewport for
 	// landscape tablets and unfolded foldables using the left Navigation Rail.
 	if n, ok := FindNode(nodes, NodeQuery{
@@ -872,18 +962,327 @@ func (r *Runner) tapNavTab(ctx context.Context, tabKey string, screenH int) erro
 		PreferClickable: true,
 		MinTopY:         screenH * 80 / 100,
 	}); ok {
-		cx, cy := n.Bounds.Center()
-		return r.ADB.Tap(ctx, cx, cy)
+		return n, true
 	}
-	if n, ok := FindNode(nodes, NodeQuery{
+	return FindNode(nodes, NodeQuery{
 		ExactTexts:      labels,
 		ContainsTexts:   labels,
 		PreferClickable: true,
-	}); ok {
-		cx, cy := n.Bounds.Center()
-		return r.ADB.Tap(ctx, cx, cy)
+	})
+}
+
+func (r *Runner) tapNavTab(ctx context.Context, tabKey string, screenH int) error {
+	labels := LocalizedLabels(tabKey)
+	waitBudget := r.Cfg.StepTimeout / 3
+	if waitBudget < 2*time.Second {
+		waitBudget = 2 * time.Second
 	}
-	return fmt.Errorf("navigation tab %s (%v) not found (visible: %v)", tabKey, labels, VisibleLabels(nodes, 15))
+	if waitBudget > 10*time.Second {
+		waitBudget = 10 * time.Second
+	}
+	deadline := time.Now().Add(waitBudget)
+	var lastNodes []UINode
+	var lastErr error
+
+	for {
+		nodes, _, err := r.dumpNodes(ctx)
+		if err == nil {
+			lastNodes = nodes
+			if IsANRDialogVisible(nodes) {
+				return fmt.Errorf("Android ANR dialog visible while locating navigation tab %s (visible: %v)", tabKey, VisibleLabels(nodes, 15))
+			}
+			if n, ok := findNavTabNode(nodes, labels, screenH); ok {
+				cx, cy := n.Bounds.Center()
+				return r.ADB.Tap(ctx, cx, cy)
+			}
+			// Retry transient empty accessibility trees (Null child dumps) before failing.
+			if HasVisibleContent(nodes) {
+				return fmt.Errorf("navigation tab %s (%v) not found (visible: %v)", tabKey, labels, VisibleLabels(nodes, 15))
+			}
+		} else {
+			lastErr = err
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		r.sleep(ctx, r.PollInterval)
+	}
+	if len(lastNodes) > 0 {
+		vis := VisibleLabels(lastNodes, 15)
+		if len(vis) == 0 {
+			return fmt.Errorf("navigation tab %s (%v) not found (visible: %v, packages: %v)", tabKey, labels, vis, VisiblePackages(lastNodes, 5))
+		}
+		return fmt.Errorf("navigation tab %s (%v) not found (visible: %v)", tabKey, labels, vis)
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("navigation tab %s (%v) not found", tabKey, labels)
+}
+
+type tabWaitResult struct {
+	nodes           []UINode
+	rawXML          string
+	emptyTreePolls  int
+	retapCount      int
+	recoveryChannel string // "", "uiautomator", "automation_client"
+	autoNodes       []AutomationNode
+}
+
+// waitForTabContent waits deterministically for a destination tab's expected UI
+// content while handling Android API 34 aosp_atd transient/sustained empty
+// accessibility trees (Null child / visible: []), dropped tab taps on shifting
+// layouts, ANR/crash fail-fast, and strict dual-channel verification via MyGo's
+// in-process AutomationClient when available. It never passes unconditionally on
+// an empty tree.
+func (r *Runner) waitForTabContent(
+	ctx context.Context,
+	tabKey string,
+	q NodeQuery,
+	screenH int,
+	timeout time.Duration,
+	autoClient *AutomationClient,
+) (tabWaitResult, error) {
+	if timeout <= 0 {
+		timeout = r.Cfg.StepTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	tabLabels := LocalizedLabels(tabKey)
+	emptyBackoff := r.PollInterval * 2
+	if emptyBackoff > 1500*time.Millisecond {
+		emptyBackoff = 1500 * time.Millisecond
+	}
+	if emptyBackoff <= 0 {
+		emptyBackoff = r.PollInterval
+	}
+
+	var (
+		res                     tabWaitResult
+		lastNodes               []UINode
+		lastErr                 error
+		consecutiveEmpty        int
+		nonMatchingVisiblePolls int
+		focusNudged             bool
+	)
+
+	checkProcessAlive := func() error {
+		pids, pidErr := r.ADB.PIDOf(ctx, r.Cfg.PackageID)
+		if pidErr != nil || len(pids) == 0 {
+			return fmt.Errorf("app process %s exited while navigating to %s", r.Cfg.PackageID, tabKey)
+		}
+		return nil
+	}
+
+	verifyViaAutomation := func() ([]UINode, []AutomationNode, bool) {
+		if autoClient == nil {
+			return nil, nil, false
+		}
+		aNodes, aErr := autoClient.Tree()
+		if aErr != nil || len(aNodes) == 0 {
+			return nil, nil, false
+		}
+		uiNodes := AutomationNodesToUINodes(aNodes, r.Cfg.PackageID)
+		_, matched := FindNode(uiNodes, q)
+		return uiNodes, aNodes, matched
+	}
+
+	for {
+		nodes, rawXML, err := r.dumpNodes(ctx)
+		if err == nil {
+			lastNodes = nodes
+			res.rawXML = rawXML
+
+			if IsANRDialogVisible(nodes) {
+				res.nodes = nodes
+				return res, fmt.Errorf("Android ANR dialog visible while waiting for %v (visible: %v)", append(q.ExactTexts, q.ContainsTexts...), VisibleLabels(nodes, 15))
+			}
+
+			if _, ok := FindNode(nodes, q); ok {
+				res.nodes = nodes
+				if res.emptyTreePolls > 0 {
+					res.recoveryChannel = "uiautomator"
+				}
+				return res, nil
+			}
+
+			if !HasPackage(nodes, r.Cfg.PackageID) {
+				if aliveErr := checkProcessAlive(); aliveErr != nil {
+					res.nodes = nodes
+					return res, aliveErr
+				}
+				if !focusNudged {
+					focusNudged = true
+					_, _ = r.ADB.StartMain(ctx, r.Cfg.Component(), r.Cfg.AutomationSocket)
+					r.sleep(ctx, r.SettleDelay)
+					if time.Now().Before(deadline) {
+						continue
+					}
+					break
+				}
+			}
+
+			if !HasVisibleContent(nodes) {
+				res.emptyTreePolls++
+				consecutiveEmpty++
+				nonMatchingVisiblePolls = 0
+
+				if consecutiveEmpty >= 2 {
+					if aliveErr := checkProcessAlive(); aliveErr != nil {
+						res.nodes = nodes
+						return res, aliveErr
+					}
+					if uiNodes, aNodes, matched := verifyViaAutomation(); len(aNodes) > 0 {
+						res.autoNodes = aNodes
+						if matched {
+							res.nodes = uiNodes
+							res.recoveryChannel = "automation_client"
+							return res, nil
+						}
+					}
+				}
+				if !time.Now().Before(deadline) {
+					break
+				}
+				r.sleep(ctx, emptyBackoff)
+				continue
+			}
+
+			// Tree is live and populated with app content, but expected tab content is not present yet.
+			consecutiveEmpty = 0
+			nonMatchingVisiblePolls++
+			if HasPackage(nodes, r.Cfg.PackageID) && nonMatchingVisiblePolls >= 2 && res.retapCount < 2 {
+				if tabNode, ok := findNavTabNode(nodes, tabLabels, screenH); ok {
+					res.retapCount++
+					nonMatchingVisiblePolls = 0
+					tx, ty := tabNode.Bounds.Center()
+					_ = r.ADB.Tap(ctx, tx, ty)
+					if !time.Now().Before(deadline) {
+						break
+					}
+					r.sleep(ctx, r.SettleDelay)
+					continue
+				}
+			}
+		} else {
+			lastErr = err
+			res.emptyTreePolls++
+			consecutiveEmpty++
+			nonMatchingVisiblePolls = 0
+
+			if consecutiveEmpty >= 2 {
+				if aliveErr := checkProcessAlive(); aliveErr != nil {
+					res.nodes = lastNodes
+					return res, aliveErr
+				}
+				if uiNodes, aNodes, matched := verifyViaAutomation(); len(aNodes) > 0 {
+					res.autoNodes = aNodes
+					if matched {
+						res.nodes = uiNodes
+						res.recoveryChannel = "automation_client"
+						return res, nil
+					}
+				}
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			r.sleep(ctx, emptyBackoff)
+			continue
+		}
+
+		if !time.Now().Before(deadline) {
+			break
+		}
+		r.sleep(ctx, r.PollInterval)
+	}
+
+	// Final strict check via AutomationClient if UIAutomator remained empty/errored.
+	if autoClient != nil && (len(lastNodes) == 0 || !HasVisibleContent(lastNodes)) {
+		if aliveErr := checkProcessAlive(); aliveErr != nil {
+			res.nodes = lastNodes
+			return res, aliveErr
+		}
+		if uiNodes, aNodes, matched := verifyViaAutomation(); len(aNodes) > 0 {
+			res.autoNodes = aNodes
+			if matched {
+				res.nodes = uiNodes
+				res.recoveryChannel = "automation_client"
+				return res, nil
+			}
+		}
+	}
+
+	res.nodes = lastNodes
+	wantTexts := append(append([]string(nil), q.ExactTexts...), q.ContainsTexts...)
+	if len(res.autoNodes) > 0 {
+		autoVis := VisibleLabels(AutomationNodesToUINodes(res.autoNodes, r.Cfg.PackageID), 15)
+		return res, fmt.Errorf("timed out waiting for %v (visible: %v, packages: %v, empty_tree_polls: %d, automation_visible: %v)",
+			wantTexts, VisibleLabels(lastNodes, 15), VisiblePackages(lastNodes, 5), res.emptyTreePolls, autoVis)
+	}
+	if len(lastNodes) > 0 {
+		vis := VisibleLabels(lastNodes, 15)
+		if len(vis) == 0 {
+			return res, fmt.Errorf("timed out waiting for %v (visible: %v, packages: %v, empty_tree_polls: %d)",
+				wantTexts, vis, VisiblePackages(lastNodes, 5), res.emptyTreePolls)
+		}
+		return res, fmt.Errorf("timed out waiting for %v (visible: %v)", wantTexts, vis)
+	}
+	if lastErr != nil {
+		return res, fmt.Errorf("timed out dumping UI hierarchy: %w", lastErr)
+	}
+	return res, fmt.Errorf("timed out waiting for UI elements")
+}
+
+func (r *Runner) openAutomationClient(ctx context.Context) (*AutomationClient, func()) {
+	sock := strings.TrimSpace(r.Cfg.AutomationSocket)
+	if sock == "" {
+		return nil, func() {}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, func() {}
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	if err := r.ADB.ForwardTCPToAbstract(ctx, port, sock); err != nil {
+		return nil, func() {}
+	}
+	removeForward := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = r.ADB.RemoveForwardTCP(cleanCtx, port)
+	}
+
+	dialFn := r.DialAutomation
+	if dialFn == nil {
+		dialFn = DialAutomationTCP
+	}
+	dialTimeout := r.Cfg.StepTimeout
+	if dialTimeout <= 0 || dialTimeout > 5*time.Second {
+		dialTimeout = 5 * time.Second
+	}
+	client, err := dialFn(fmt.Sprintf("127.0.0.1:%d", port), dialTimeout)
+	if err != nil {
+		removeForward()
+		return nil, func() {}
+	}
+	return client, func() {
+		client.Close()
+		removeForward()
+	}
+}
+
+func (r *Runner) writeAutomationTreeArtifact(name string, nodes []AutomationNode) string {
+	data, err := json.MarshalIndent(nodes, "", "  ")
+	if err != nil {
+		return ""
+	}
+	p := filepath.Join(r.Cfg.ArtifactsDir, name+"-automation-tree.json")
+	if err := os.WriteFile(p, append(data, '\n'), 0o600); err != nil {
+		return ""
+	}
+	return p
 }
 
 // ensureAppForeground verifies that the target app process is alive and its

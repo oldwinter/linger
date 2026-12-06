@@ -154,7 +154,7 @@ export function AppSetupDialog({
     >
       <div className="px-5 py-4">
         {choosable ? (
-          <div className="mb-4 inline-flex rounded-full bg-muted p-0.5">
+          <div className="mb-4 inline-flex max-w-full flex-wrap gap-0.5 rounded-2xl bg-muted p-1">
             {appOrder
               .filter((option) => appSupported(computer, option))
               .map((option) => (
@@ -183,7 +183,7 @@ export function AppSetupDialog({
               ))}
           </div>
         ) : null}
-        <ol className="grid grid-cols-3 gap-3">
+        <ol className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <VisualStep
             label={t(
               outdated
@@ -209,7 +209,7 @@ export function AppSetupDialog({
               <MiniTerminal command={login} />
               <MiniWindow>
                 <AppBrandIcon active app={app} size={14} />
-                <span className="rounded-md bg-primary px-2.5 py-0.5 text-[12px] font-medium text-primary-foreground">
+                <span className="whitespace-nowrap rounded-md bg-primary px-2.5 py-0.5 text-[12px] font-medium text-primary-foreground">
                   {t(computersMessages.signIn)}
                 </span>
               </MiniWindow>

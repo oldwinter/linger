@@ -141,15 +141,14 @@ func (s *Service) feishuAccountMailbox(ctx context.Context, queries *store.Queri
 	return feishu.NewMailbox(call, s.feishu.downloads), nil
 }
 
-// createFeishuLinkInTx records the upstream a lark-cli login fills. An owner
-// whose lark-cli already serves Feishu Mail needs no login: the link has no
-// page and the connection's first check activates it. Otherwise the Computer
-// starts a login named after the upstream, and its page is the link.
-func (s *Service) createFeishuLinkInTx(ctx context.Context, tx pgx.Tx, accountID string) (composio.Link, error) {
+// createFeishuLink starts the lark-cli login (when needed) outside any database
+// transaction. An owner whose lark-cli already serves Feishu Mail needs no
+// login: the link has no page and the connection's first check activates it.
+func (s *Service) createFeishuLink(ctx context.Context, accountID string) (composio.Link, error) {
 	if s.feishu == nil {
 		return composio.Link{}, ErrUnavailable
 	}
-	mailbox, err := s.feishuAccountMailbox(ctx, store.New(tx), accountID)
+	mailbox, err := s.feishuAccountMailbox(ctx, store.New(s.pool), accountID)
 	if err != nil {
 		return composio.Link{}, err
 	}
@@ -170,10 +169,12 @@ func (s *Service) createFeishuLinkInTx(ctx context.Context, tx pgx.Tx, accountID
 			link.ExpiresAt = login.ExpiresAt.UTC().Truncate(time.Second)
 		}
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO external_connection_upstreams(upstream_id,account_id,user_id,toolkit_slug,auth_config_id) VALUES($1,$2,$2,$3,$4)`, upstreamID, accountID, feishuToolkit, feishuAuthConfigID); err != nil {
-		return composio.Link{}, err
-	}
 	return link, nil
+}
+
+func (s *Service) recordFeishuUpstreamTx(ctx context.Context, tx pgx.Tx, accountID, upstreamID string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO external_connection_upstreams(upstream_id,account_id,user_id,toolkit_slug,auth_config_id) VALUES($1,$2,$2,$3,$4)`, upstreamID, accountID, feishuToolkit, feishuAuthConfigID)
+	return err
 }
 
 // feishuConnectBlocker reports what keeps the owner's Computer from
@@ -261,14 +262,23 @@ func (c feishuConnection) Revoke(context.Context, string) error { return nil }
 // isFeishuApp reports whether TeamHub runs appKey itself.
 func isFeishuApp(appKey string) bool { return appKey == FeishuMailAppKey }
 
-// createLinkInTx records the upstream a new authorization fills and returns
-// its consent page: a lark-cli login for Feishu, a Composio Connect Link
-// otherwise. managedConfigID is the Composio auth config, unused for Feishu.
-func (s *Service) createLinkInTx(ctx context.Context, tx pgx.Tx, accountID, appKey, managedConfigID string) (composio.Link, error) {
+// createLink creates the upstream authorization link outside any database
+// transaction: a lark-cli login for Feishu, a Composio Connect Link otherwise.
+// managedConfigID is the Composio auth config, unused for Feishu.
+func (s *Service) createLink(ctx context.Context, accountID, appKey, managedConfigID string) (composio.Link, error) {
 	if isFeishuApp(appKey) {
-		return s.createFeishuLinkInTx(ctx, tx, accountID)
+		return s.createFeishuLink(ctx, accountID)
 	}
-	return s.createManagedLinkInTx(ctx, tx, accountID, toolkitForApp(appKey), managedConfigID)
+	return s.createManagedLink(ctx, accountID, managedConfigID)
+}
+
+// recordUpstreamTx records the upstream binding for a previously created link
+// inside the short commit transaction.
+func (s *Service) recordUpstreamTx(ctx context.Context, tx pgx.Tx, accountID, appKey string, link composio.Link) error {
+	if isFeishuApp(appKey) {
+		return s.recordFeishuUpstreamTx(ctx, tx, accountID, link.ConnectedAccountID)
+	}
+	return s.recordManagedUpstreamTx(ctx, tx, accountID, toolkitForApp(appKey), link)
 }
 
 // feishuUpstreamGone reports a Feishu upstream that is already forgotten.

@@ -1356,4 +1356,154 @@ describe("native voice tools", () => {
       path.join(dir, "bin", "changed.bin"),
     );
   });
+
+  it("skips AppleDouble metadata files when extracting bundled or downloaded tarballs while keeping real extension files", async () => {
+    const root = await temp();
+    const input = path.join(root, "input");
+    const extDir = path.join(input, "share", "extension");
+    await mkdir(extDir, { recursive: true });
+    await writeFile(
+      path.join(extDir, "plpgsql.control"),
+      "default_version = '1.0'\n",
+    );
+    await writeFile(
+      path.join(extDir, "vector.control"),
+      "default_version = '0.8.6'\n",
+    );
+    await writeFile(
+      path.join(extDir, "._plpgsql.control"),
+      Buffer.from([0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00]),
+    );
+    const archive = path.join(root, "postgres.tar.gz");
+    await pack({ cwd: input, file: archive, gzip: true }, ["share"]);
+    const bytes = await readFile(archive);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+
+    // 1. Bundled streaming tar extraction
+    const bundledBase = path.join(root, "bundled-home");
+    const bundledDir = await acquireNativeArtifact(
+      bundledBase,
+      {
+        file: archive,
+        algorithm: "sha256",
+        digest,
+        maxBytes: bytes.length,
+        label: "PostgreSQL",
+      },
+      new AbortController().signal,
+    );
+    expect(
+      existsSync(path.join(bundledDir, "share/extension/plpgsql.control")),
+    ).toBe(true);
+    expect(
+      existsSync(path.join(bundledDir, "share/extension/vector.control")),
+    ).toBe(true);
+    expect(
+      existsSync(path.join(bundledDir, "share/extension/._plpgsql.control")),
+    ).toBe(false);
+    const bundledManifest = JSON.parse(
+      await readFile(path.join(bundledDir, ".simplex-files.json"), "utf8"),
+    ) as Record<string, string>;
+    expect(Object.keys(bundledManifest).sort()).toEqual([
+      "share/extension/plpgsql.control",
+      "share/extension/vector.control",
+    ]);
+
+    // 2. Downloaded tar extraction
+    const downloadBase = path.join(root, "download-home");
+    const fetcher = (async () =>
+      new Response(bytes, {
+        headers: { "content-length": String(bytes.length) },
+      })) as typeof fetch;
+    const downloadDir = await acquireNativeArtifact(
+      downloadBase,
+      {
+        url: "https://releases.example/postgres.tar.gz",
+        algorithm: "sha256",
+        digest,
+        maxBytes: bytes.length,
+        label: "PostgreSQL",
+      },
+      new AbortController().signal,
+      undefined,
+      fetcher,
+    );
+    expect(
+      existsSync(path.join(downloadDir, "share/extension/plpgsql.control")),
+    ).toBe(true);
+    expect(
+      existsSync(path.join(downloadDir, "share/extension/._plpgsql.control")),
+    ).toBe(false);
+  });
+
+  it("self-heals verified cached components that already contain AppleDouble files without weakening tamper checks", async () => {
+    const root = await temp();
+    const base = path.join(root, "components");
+    const digest = "b".repeat(64);
+    const cachedDir = path.join(base, digest);
+    const extDir = path.join(cachedDir, "share", "extension");
+    await mkdir(extDir, { recursive: true });
+    const controlBody = "default_version = '1.0'\n";
+    const vectorBody = "default_version = '0.8.6'\n";
+    const appleDoubleBytes = Buffer.from([
+      0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00,
+    ]);
+    await writeFile(path.join(extDir, "plpgsql.control"), controlBody);
+    await writeFile(path.join(extDir, "vector.control"), vectorBody);
+    await writeFile(path.join(extDir, "._plpgsql.control"), appleDoubleBytes);
+    const legacyManifest = {
+      "share/extension/plpgsql.control": createHash("sha256")
+        .update(controlBody)
+        .digest("hex"),
+      "share/extension/vector.control": createHash("sha256")
+        .update(vectorBody)
+        .digest("hex"),
+      "share/extension/._plpgsql.control": createHash("sha256")
+        .update(appleDoubleBytes)
+        .digest("hex"),
+    };
+    await writeFile(
+      path.join(cachedDir, ".simplex-files.json"),
+      JSON.stringify(legacyManifest),
+      { mode: 0o600 },
+    );
+
+    const artifact = {
+      url: "https://releases.example/postgres.tar.gz",
+      algorithm: "sha256" as const,
+      digest,
+      maxBytes: 1024,
+    };
+    const resolved = await acquireNativeArtifact(
+      base,
+      artifact,
+      new AbortController().signal,
+    );
+    expect(resolved).toBe(cachedDir);
+    expect(existsSync(path.join(extDir, "._plpgsql.control"))).toBe(false);
+    expect(await readFile(path.join(extDir, "plpgsql.control"), "utf8")).toBe(
+      controlBody,
+    );
+    expect(await readFile(path.join(extDir, "vector.control"), "utf8")).toBe(
+      vectorBody,
+    );
+    const updatedManifest = JSON.parse(
+      await readFile(path.join(cachedDir, ".simplex-files.json"), "utf8"),
+    ) as Record<string, string>;
+    expect(Object.keys(updatedManifest)).toEqual([
+      "share/extension/plpgsql.control",
+      "share/extension/vector.control",
+    ]);
+
+    // Subsequent acquisition succeeds cleanly with the healed manifest & stamps.
+    await expect(
+      acquireNativeArtifact(base, artifact, new AbortController().signal),
+    ).resolves.toBe(cachedDir);
+
+    // An unverified rogue ._ file dropped after verification still triggers tamper rejection.
+    await writeFile(path.join(extDir, "._rogue.control"), "rogue");
+    await expect(
+      acquireNativeArtifact(base, artifact, new AbortController().signal),
+    ).rejects.toThrow(/cache integrity mismatch/);
+  });
 });

@@ -123,22 +123,29 @@ export function LibraryFolderBreadcrumb({
       className="mb-3 flex flex-wrap items-center gap-1 text-sm"
     >
       <button
-        className="rounded-md px-1.5 py-0.5 text-app-muted hover:bg-app-hover hover:text-app-body"
+        className="rounded-md px-1.5 py-0.5 text-app-muted hover:bg-app-hover hover:text-app-body focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={() => onOpen(undefined)}
         type="button"
       >
         {rootLabel}
       </button>
       {trail.map((folder, index) => (
-        <span className="flex min-w-0 items-center gap-1" key={folder.id}>
-          <Icon className="text-app-muted" icon={ArrowRight01Icon} size={14} />
+        <span
+          className="flex max-w-full min-w-0 items-center gap-1"
+          key={folder.id}
+        >
+          <Icon
+            className="shrink-0 text-app-muted"
+            icon={ArrowRight01Icon}
+            size={14}
+          />
           {index === trail.length - 1 ? (
             <span aria-current="page" className="truncate px-1.5 font-medium">
               {folder.name}
             </span>
           ) : (
             <button
-              className="truncate rounded-md px-1.5 py-0.5 text-app-muted hover:bg-app-hover hover:text-app-body"
+              className="truncate rounded-md px-1.5 py-0.5 text-app-muted hover:bg-app-hover hover:text-app-body focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => onOpen(folder.id)}
               type="button"
             >
@@ -161,10 +168,12 @@ export interface LibraryFolderRowActions {
 export function LibraryFolderRow({
   actions,
   folder,
+  hasSelectionColumn = false,
   onOpen,
 }: {
   actions?: LibraryFolderRowActions;
   folder: LibraryFolder;
+  hasSelectionColumn?: boolean;
   onOpen: (folderId: string) => void;
 }) {
   const translation = useTranslation();
@@ -176,24 +185,38 @@ export function LibraryFolderRow({
         formatLocale(translation.language),
       )
     : undefined;
+  const openButton = (
+    <button
+      aria-label={t(m.openFolder, { name: folder.name })}
+      className="workspace-file-name min-w-0 flex-1 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={() => onOpen(folder.id)}
+      type="button"
+    >
+      <span className="workspace-file-icon bg-muted text-muted-foreground">
+        <Icon icon={Folder01Icon} size={18} />
+      </span>
+      <span className="min-w-0">
+        <strong>{folder.name}</strong>
+        <span className="workspace-file-context">{t(m.folder)}</span>
+      </span>
+    </button>
+  );
   return (
     <div className="workspace-file-row">
-      <button
-        aria-label={t(m.openFolder, { name: folder.name })}
-        className="workspace-file-name text-left"
-        onClick={() => onOpen(folder.id)}
-        type="button"
-      >
-        <span className="workspace-file-icon bg-muted text-muted-foreground">
-          <Icon icon={Folder01Icon} size={18} />
-        </span>
-        <span className="min-w-0">
-          <strong>{folder.name}</strong>
-          <span className="workspace-file-context">{t(m.folder)}</span>
-        </span>
-      </button>
+      {hasSelectionColumn ? (
+        <div className="flex min-w-0 items-center gap-3">
+          <span aria-hidden="true" className="size-4 shrink-0" />
+          {openButton}
+        </div>
+      ) : (
+        openButton
+      )}
       <div className="workspace-file-metadata">
-        <time dateTime={folder.updated_at} title={exactTitle}>
+        <time
+          className="col-start-2 tabular-nums"
+          dateTime={folder.updated_at}
+          title={exactTitle}
+        >
           {formatUpdatedAt(folder.updated_at, undefined, translation)}
         </time>
       </div>
@@ -256,7 +279,7 @@ export function LibraryUploadSummary({
             ? t(m.uploadingFile, { filename: current.filename })
             : t(m.preparingUpload)}
         </span>
-        <span className="shrink-0">
+        <span className="shrink-0 tabular-nums">
           {t(m.filesLeft, { count: uploads.length })}
         </span>
       </div>
@@ -340,7 +363,7 @@ export function NewFolderDialog({
             aria-label={t(m.folderName)}
             // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
             autoFocus
-            className="mt-1 h-9 w-full rounded-md border border-app-border bg-transparent px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mt-1 h-9 w-full rounded-md border border-app-border bg-transparent px-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             maxLength={255}
             onChange={(event) => setName(event.target.value)}
             onFocus={(event) => event.currentTarget.select()}
@@ -400,7 +423,9 @@ export function RenameFolderDialog({
           {t(m.folderName)}
           <input
             aria-label={t(m.folderName)}
-            className="mt-1 h-9 w-full rounded-md border border-app-border bg-transparent px-3 text-sm placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
+            autoFocus
+            className="mt-1 h-9 w-full rounded-md border border-app-border bg-transparent px-3 text-sm text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             maxLength={255}
             onChange={(event) => onChange(event.target.value)}
             onFocus={(event) => event.currentTarget.select()}

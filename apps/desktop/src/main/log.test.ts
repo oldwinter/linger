@@ -28,7 +28,7 @@ function readLines(file: string): Array<Record<string, unknown>> {
 }
 
 describe("fileLogger", () => {
-  it("writes JSONL records to desktop-YYYYMMDD.log and forwards to stderr when enabled", () => {
+  it("writes JSONL records asynchronously to desktop-YYYYMMDD.log without blocking the caller and forwards to stderr immediately", async () => {
     const dir = path.join(tempDirectory(), "logs");
     const stderrWrite = vi
       .spyOn(process.stderr, "write")
@@ -36,9 +36,15 @@ describe("fileLogger", () => {
     try {
       const clock = new Date("2026-04-14T10:20:30.000Z");
       const log = fileLogger(dir, { stderr: true, now: () => clock });
+      // Construction and hot-path logging must not synchronously create directories or block on disk.
+      expect(existsSync(dir)).toBe(false);
       log.info("desktop.started", { version: "0.17.0" });
       log.warn("window.load_failed", { code: -102 });
       log.error("desktop.start_failed", { error: "boom" });
+      expect(stderrWrite).toHaveBeenCalledTimes(3);
+      expect(existsSync(path.join(dir, "desktop-20260414.log"))).toBe(false);
+
+      await log.flush();
 
       const activeFile = path.join(dir, "desktop-20260414.log");
       expect(existsSync(activeFile)).toBe(true);
@@ -67,17 +73,39 @@ describe("fileLogger", () => {
           error: "boom",
         },
       ]);
-      expect(stderrWrite).toHaveBeenCalledTimes(3);
       expect(stderrWrite).toHaveBeenNthCalledWith(
         1,
         `${JSON.stringify(entries[0])}\n`,
       );
+      await log.close();
     } finally {
       stderrWrite.mockRestore();
     }
   });
 
-  it("rotates active logs by byte size and drops backups beyond maxRotations", () => {
+  it("flushes buffered records synchronously on exit via flushSync()", async () => {
+    const dir = path.join(tempDirectory(), "exit-logs");
+    const clock = new Date("2026-04-14T11:00:00.000Z");
+    const log = fileLogger(dir, { now: () => clock });
+    log.error("desktop.fatal", { reason: "exit-now" });
+    expect(existsSync(path.join(dir, "desktop-20260414.log"))).toBe(false);
+
+    log.flushSync();
+
+    const activeFile = path.join(dir, "desktop-20260414.log");
+    expect(existsSync(activeFile)).toBe(true);
+    expect(readLines(activeFile).map((e) => e.event)).toEqual([
+      "desktop.fatal",
+    ]);
+    // Subsequent async drain must not duplicate already-flushed lines.
+    await log.flush();
+    expect(readLines(activeFile).map((e) => e.event)).toEqual([
+      "desktop.fatal",
+    ]);
+    await log.close();
+  });
+
+  it("rotates active logs by byte size and drops backups beyond maxRotations", async () => {
     const dir = tempDirectory();
     const clock = new Date("2026-04-14T08:00:00.000Z");
     const sampleLine = `${JSON.stringify({
@@ -98,11 +126,13 @@ describe("fileLogger", () => {
       maxRotations: 2,
       now: () => clock,
     });
+    await log.flush();
     expect(existsSync(path.join(dir, "desktop-20260414.3.log"))).toBe(false);
 
     for (const seq of [1, 2, 3, 4]) {
       log.info(`evt.${seq}`, { pad: "x".repeat(20) });
     }
+    await log.flush();
 
     expect(readdirSync(dir).sort()).toEqual([
       "desktop-20260414.1.log",
@@ -118,6 +148,7 @@ describe("fileLogger", () => {
     expect(
       readLines(path.join(dir, "desktop-20260414.2.log")).map((e) => e.event),
     ).toEqual(["evt.2"]);
+    await log.close();
 
     // A restarted logger seeds currentBytes from disk and rotates immediately.
     const restarted = fileLogger(dir, {
@@ -126,6 +157,7 @@ describe("fileLogger", () => {
       now: () => clock,
     });
     restarted.info("evt.5", { pad: "x".repeat(20) });
+    await restarted.flush();
 
     expect(
       readLines(path.join(dir, "desktop-20260414.log")).map((e) => e.event),
@@ -136,9 +168,10 @@ describe("fileLogger", () => {
     expect(
       readLines(path.join(dir, "desktop-20260414.2.log")).map((e) => e.event),
     ).toEqual(["evt.3"]);
+    await restarted.close();
   });
 
-  it("writes an oversized single line once on an empty file and rotates on the next write", () => {
+  it("writes an oversized single line once on an empty file and rotates on the next write", async () => {
     const dir = tempDirectory();
     const clock = new Date("2026-04-14T09:00:00.000Z");
     const log = fileLogger(dir, {
@@ -148,12 +181,14 @@ describe("fileLogger", () => {
     });
 
     log.info("huge.entry", { body: "a".repeat(200) });
+    await log.flush();
     expect(readdirSync(dir).sort()).toEqual(["desktop-20260414.log"]);
     expect(
       readLines(path.join(dir, "desktop-20260414.log")).map((e) => e.event),
     ).toEqual(["huge.entry"]);
 
     log.info("next.entry");
+    await log.flush();
     expect(readdirSync(dir).sort()).toEqual([
       "desktop-20260414.1.log",
       "desktop-20260414.log",
@@ -164,9 +199,10 @@ describe("fileLogger", () => {
     expect(
       readLines(path.join(dir, "desktop-20260414.log")).map((e) => e.event),
     ).toEqual(["next.entry"]);
+    await log.close();
   });
 
-  it("replaces the active log without creating rotated files when maxRotations is 0", () => {
+  it("replaces the active log without creating rotated files when maxRotations is 0", async () => {
     const dir = tempDirectory();
     const clock = new Date("2026-04-14T09:00:00.000Z");
     writeFileSync(path.join(dir, "desktop-20260414.1.log"), "old-backup\n");
@@ -179,14 +215,16 @@ describe("fileLogger", () => {
 
     log.info("first.entry", { pad: "z".repeat(20) });
     log.info("second.entry", { pad: "z".repeat(20) });
+    await log.flush();
 
     expect(readdirSync(dir).sort()).toEqual(["desktop-20260414.log"]);
     expect(
       readLines(path.join(dir, "desktop-20260414.log")).map((e) => e.event),
     ).toEqual(["second.entry"]);
+    await log.close();
   });
 
-  it("prunes expired logs on startup and UTC midnight rollover while preserving unrelated files, symlinks, and subdirectories", () => {
+  it("prunes expired logs on startup and UTC midnight rollover while preserving unrelated files, symlinks, and subdirectories", async () => {
     const root = tempDirectory();
     const dir = path.join(root, "logs");
     mkdirSync(dir, { recursive: true });
@@ -217,6 +255,7 @@ describe("fileLogger", () => {
 
     let current = new Date("2026-04-14T23:59:59.000Z");
     const log = fileLogger(dir, { maxAgeDays: 14, now: () => current });
+    await log.flush();
 
     expect(existsSync(path.join(dir, "desktop-20260331.log"))).toBe(false);
     expect(existsSync(path.join(dir, "desktop-20260331.1.log"))).toBe(false);
@@ -238,6 +277,7 @@ describe("fileLogger", () => {
     // Advance across UTC midnight to 2026-04-15: 2026-04-01 expires, 2026-04-02 stays.
     current = new Date("2026-04-15T00:00:01.000Z");
     log.info("after.midnight");
+    await log.flush();
 
     expect(existsSync(path.join(dir, "desktop-20260401.log"))).toBe(false);
     expect(existsSync(path.join(dir, "desktop-20260401.2.log"))).toBe(false);
@@ -251,9 +291,10 @@ describe("fileLogger", () => {
     expect(
       lstatSync(path.join(dir, "desktop-20200101.log")).isDirectory(),
     ).toBe(true);
+    await log.close();
   });
 
-  it("never throws on write or rotation errors and still forwards to stderr", () => {
+  it("never throws on write or rotation errors and still forwards to stderr", async () => {
     const root = tempDirectory();
     const stderrWrite = vi
       .spyOn(process.stderr, "write")
@@ -268,6 +309,7 @@ describe("fileLogger", () => {
         now: () => clock,
       });
       expect(() => blockedLog.info("blocked.dir")).not.toThrow();
+      await blockedLog.flush();
       expect(stderrWrite).toHaveBeenCalledTimes(1);
 
       // Case 2: active log file path is occupied by a directory (EISDIR on append).
@@ -278,6 +320,7 @@ describe("fileLogger", () => {
         now: () => clock,
       });
       expect(() => activeBlocked.warn("blocked.active")).not.toThrow();
+      await activeBlocked.flush();
       expect(stderrWrite).toHaveBeenCalledTimes(2);
 
       // Case 3: rotation target is occupied by a non-empty directory.
@@ -298,6 +341,7 @@ describe("fileLogger", () => {
       expect(() => rotLog.info("rot.first")).not.toThrow();
       expect(() => rotLog.info("rot.second")).not.toThrow();
       expect(() => rotLog.info("rot.third")).not.toThrow();
+      await rotLog.flush();
       expect(stderrWrite).toHaveBeenCalledTimes(5);
       expect(
         readLines(path.join(rotDir, "desktop-20260414.log")).map(
@@ -318,7 +362,7 @@ describe("fileLogger", () => {
     }
   });
 
-  it("preserves surviving backups and appends logs when rotation is blocked, then rotates after unblocking and cooldown", () => {
+  it("preserves surviving backups and appends logs when rotation is blocked, then rotates after unblocking and cooldown", async () => {
     const dir = tempDirectory();
     let current = new Date("2026-04-14T12:00:00.000Z");
 
@@ -339,6 +383,7 @@ describe("fileLogger", () => {
     log.info("entry.2");
     current = new Date("2026-04-14T12:00:01.000Z");
     log.info("entry.3");
+    await log.flush();
 
     // Surviving .2.log was NOT wiped, and none of the writes were dropped.
     expect(readFileSync(backup2, "utf8")).toBe(
@@ -356,6 +401,7 @@ describe("fileLogger", () => {
     rmSync(blocker1, { recursive: true, force: true });
     current = new Date("2026-04-14T12:00:04.000Z");
     log.info("entry.4");
+    await log.flush();
     expect(existsSync(blocker1)).toBe(false);
     expect(
       readLines(path.join(dir, "desktop-20260414.log")).map((e) => e.event),
@@ -364,6 +410,7 @@ describe("fileLogger", () => {
     // Once cooldown elapses, the next write rotates cleanly.
     current = new Date("2026-04-14T12:00:06.000Z");
     log.info("entry.5");
+    await log.flush();
     expect(
       readLines(path.join(dir, "desktop-20260414.log")).map((e) => e.event),
     ).toEqual(["entry.5"]);
@@ -373,9 +420,10 @@ describe("fileLogger", () => {
     expect(readFileSync(backup2, "utf8")).toBe(
       '{"event":"surviving.backup"}\n',
     );
+    await log.close();
   });
 
-  it("ignores .0.log and cleans up stale staging files on startup", () => {
+  it("ignores .0.log and cleans up stale staging files on startup", async () => {
     const dir = tempDirectory();
     const clock = new Date("2026-04-14T10:00:00.000Z");
     const todayLog = path.join(dir, "desktop-20260414.log");
@@ -389,6 +437,7 @@ describe("fileLogger", () => {
     writeFileSync(expiredLog, "expired\n");
 
     const log = fileLogger(dir, { now: () => clock });
+    await log.flush();
 
     expect(existsSync(todayLog)).toBe(true);
     expect(existsSync(expiredLog)).toBe(false);
@@ -396,12 +445,43 @@ describe("fileLogger", () => {
     expect(existsSync(staleTmp)).toBe(false);
 
     log.info("after.start");
+    await log.flush();
     expect(existsSync(path.join(dir, "desktop-20260414.1.log"))).toBe(false);
     expect(readLines(todayLog).map((e) => e.event)).toEqual([
       "existing.today",
       "after.start",
     ]);
+    await log.close();
   });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses to append through or rotate a symlinked active log file",
+    async () => {
+      const root = tempDirectory();
+      const dir = path.join(root, "logs");
+      mkdirSync(dir, { recursive: true });
+      const outside = path.join(root, "outside.log");
+      writeFileSync(outside, "untouched\n");
+      const activeLink = path.join(dir, "desktop-20260414.log");
+      symlinkSync(outside, activeLink);
+
+      const clock = new Date("2026-04-14T10:00:00.000Z");
+      const log = fileLogger(dir, {
+        maxFileBytes: 16,
+        maxRotations: 2,
+        now: () => clock,
+      });
+      log.info("should.not.follow.symlink");
+      await log.flush();
+      log.info("should.not.rotate.symlink");
+      log.flushSync();
+      await log.close();
+
+      expect(lstatSync(activeLink).isSymbolicLink()).toBe(true);
+      expect(readFileSync(outside, "utf8")).toBe("untouched\n");
+      expect(existsSync(path.join(dir, "desktop-20260414.1.log"))).toBe(false);
+    },
+  );
 });
 
 async function writeChunk(stream: Writable, data: string): Promise<void> {

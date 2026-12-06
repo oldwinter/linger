@@ -47,10 +47,13 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 	dispatch := newCommandDispatcher(connectionCtx, stream, d.contextDispatchLimit)
 	d.dispatcher.Store(dispatch)
 	defer func() {
+		// Cancel connectionCtx before waiting on workers so both dispatched
+		// handlers and non-dispatcher goroutines exit immediately on disconnect.
 		// Shutdown closes the stream first: a background delivery may hold
 		// connectionMu while it waits on that stream. Workers end before the
 		// connection cleanup above, so no queued command of this connection can
 		// run or send after the connection returns.
+		cancelConnection()
 		dispatchErr := dispatch.shutdown()
 		d.dispatcher.CompareAndSwap(dispatch, nil)
 		if dispatchErr != nil {
@@ -196,7 +199,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return errors.New("Operation preparation uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
-			return d.handleOperationPrepare(connectionCtx, stream, command)
+			return d.handleOperationPrepare(dispatch.ctx, stream, command)
 		}); err != nil {
 			return err
 		}
@@ -205,7 +208,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return errors.New("Provider preparation uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
-			return d.handleProviderPrepare(connectionCtx, stream, command)
+			return d.handleProviderPrepare(dispatch.ctx, stream, command)
 		}); err != nil {
 			return err
 		}
@@ -214,7 +217,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return errors.New("Session compaction uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
-			return d.handleSessionCompact(connectionCtx, stream, command)
+			return d.handleSessionCompact(dispatch.ctx, stream, command)
 		}); err != nil {
 			return err
 		}
@@ -230,7 +233,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		if command.AgentID == ownerHerdrCoreAgentID && command.CommandID != "" {
 			command.ExecutionContextKey = "herdr-core:" + command.CommandID
 		}
-		dispatch.submit(command, func() error { return d.handleComputerTool(connectionCtx, stream, command) })
+		dispatch.submit(command, func() error { return d.handleComputerTool(dispatch.ctx, stream, command) })
 	case protocol.CommandModelInvoke:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Model invocation uses a stale connection epoch")
@@ -464,8 +467,6 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 		return errors.New("Runner Gateway welcome omitted connection epoch")
 	}
 	d.setConnectionWelcome(command.ConnectionEpoch, time.Now())
-	contentURL := command.ContextContentURL
-	d.contentURL.Store(&contentURL)
 	if d.selfUpdate != nil {
 		d.selfUpdate.WelcomeAccepted(ctx, command.TargetRelease)
 	}
@@ -486,10 +487,13 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localModelsCatalogV2.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsCatalogV2))
 	d.localModelsBestForTier.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsBestForTier))
 	d.localModelsDownloadSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsDownloadSource))
+	d.localModelsForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsForwardCompat))
+	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.localModelUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelUnavailable))
 	d.modelGatewayUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelGatewayUnavailable))
+	d.byokAuthenticationFailed.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokAuthenticationFailed))
 	d.runtimeFailureDetail.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeFailureDetail))
 	d.quotaLimitMetadata.Store(slices.Contains(command.ServiceFeatures, serviceFeatureQuotaLimitMetadata))
 	subscriptionPoolSync := slices.Contains(command.ServiceFeatures, serviceFeatureSubscriptionPoolSync)
@@ -501,6 +505,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.herdrCoreStream.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreStream))
 	d.herdrCoreStatusKind.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreStatusKind))
 	d.closeHerdrCoreStreams("connection_epoch_changed")
+	d.windowsGitBashFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureWindowsGitBash))
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
 	d.piUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePiUsageProvider))
@@ -513,6 +518,11 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	if err := d.activateStreamAndReplay(ctx, stream, command.ReconcileOperationIDs, localModels, helloRev); err != nil {
 		return err
 	}
+	// Publish contentURL only after welcome service_features and post-welcome
+	// diagnostics have been recorded and sent, so background prefix warm-up
+	// never observes a new contentURL with stale feature flags.
+	contentURL := command.ContextContentURL
+	d.contentURL.Store(&contentURL)
 	d.setLocalSpeechStream(stream, localVoiceAsr)
 	d.setLocalTtsStream(stream, localVoiceTts)
 	d.setSubscriptionPoolStream(stream, subscriptionPoolSync)
@@ -622,7 +632,8 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	if err := d.diagnosticsStream.Send(ctx, protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
-		Payload: payload,
+		WindowsGitBash: d.WindowsGitBashReport(),
+		Payload:        payload,
 	}); err != nil {
 		return err
 	}
@@ -723,6 +734,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.sentDiagnosticsRevision = 0
 		d.modelInvokeOutcomes.Store(false)
 		d.modelGatewayUnavailable.Store(false)
+		d.byokAuthenticationFailed.Store(false)
 		d.runtimeFailureDetail.Store(false)
 		d.quotaLimitMetadata.Store(false)
 		d.operationBackgroundWait.Store(false)
@@ -730,6 +742,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.herdrCoreV1.Store(false)
 		d.herdrCoreStream.Store(false)
 		d.herdrCoreStatusKind.Store(false)
+		d.windowsGitBashFeature.Store(false)
 		d.antigravityHistory.Store(false)
 		d.antigravityUsageProvider.Store(false)
 		d.piUsageProvider.Store(false)
@@ -750,10 +763,12 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localModelsCatalogV2.Store(false)
 		d.localModelsBestForTier.Store(false)
 		d.localModelsDownloadSource.Store(false)
+		d.localModelsForwardCompat.Store(false)
 		d.localModelUnavailable.Store(false)
 	}
 	if d.localSpeechStream == stream {
 		d.localSpeechStream = nil
+		d.localSpeechForwardCompat.Store(false)
 	}
 	if d.localTtsStream == stream {
 		d.localTtsStream = nil
@@ -871,8 +886,10 @@ func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stre
 		return err
 	}
 	usageFeatures := d.usageProviderFeatures()
+	allowByokAuthFailed := d.byokAuthenticationFailed.Load()
 	for _, event := range events {
 		event = downgradeUnsupportedUsageProviders(event, usageFeatures)
+		event = downgradeUnsupportedFailureCode(event, allowByokAuthFailed)
 		if err := stream.Send(ctx, event); err != nil {
 			return err
 		}
@@ -904,9 +921,10 @@ func (d *Daemon) setLocalTtsStream(stream transport.Stream, enabled bool) {
 
 // activateStreamAndReplay makes stream the live connection; localModels says
 // whether its Agent Service accepts runner.local_models. It publishes the
-// latest runtime diagnostics when inventory advanced after runner.hello or
-// when the Agent Service advertises dynamic_reasoning_efforts and runner.hello
-// filtered out non-legacy efforts.
+// latest runtime diagnostics when inventory advanced after runner.hello, when
+// the Agent Service advertises dynamic_reasoning_efforts and runner.hello
+// filtered out non-legacy efforts, or when a Windows Computer reports
+// negotiated windows_git_bash availability.
 func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.Stream, operationIDs []string, localModels bool, helloRev uint64) error {
 	d.connectionMu.Lock()
 	defer d.connectionMu.Unlock()
@@ -921,6 +939,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		return err
 	}
 	allowDynamicEfforts := d.dynamicReasoningEfforts.Load()
+	reportWindowsGitBash := d.WindowsGitBashReport()
 	// Lock order is strictly connectionMu -> inventoryMu; never invert.
 	d.inventoryMu.Lock()
 	latestRev := d.diagnosticsRevision
@@ -928,7 +947,8 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	_, filtered := filterLegacyReasoningEffortsJSON(d.runtimeDiagnostics)
 	needPublish := len(latestDiag) > 0 &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
-			(allowDynamicEfforts && filtered))
+			(allowDynamicEfforts && filtered) ||
+			reportWindowsGitBash != nil)
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
@@ -941,7 +961,8 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		if err := stream.Send(ctx, protocol.Event{
 			Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 			RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
-			Payload: latestDiag,
+			WindowsGitBash: reportWindowsGitBash,
+			Payload:        latestDiag,
 		}); err != nil {
 			return err
 		}
@@ -1013,6 +1034,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 		return connectionLockWait, 0
 	}
 	event = downgradeUnsupportedUsageProviders(event, d.usageProviderFeatures())
+	event = downgradeUnsupportedFailureCode(event, d.byokAuthenticationFailed.Load())
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)
 	return connectionLockWait, time.Since(sendStartedAt)

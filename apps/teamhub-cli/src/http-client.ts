@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { sleep as defaultSleep } from "@linger/service-kit";
 import createClient, { type Client } from "openapi-fetch";
 import type { paths } from "@linger/wire-contracts/teamhub-agent-api/types";
-import type { TeamHubConfig } from "./config.js";
+import { isRunToken, type TeamHubConfig } from "./config.js";
 import { CliError, type ErrorCode } from "./errors.js";
 import { mebibytes } from "./input-issues.js";
 import type { CliTiming, TimingFields } from "./timing.js";
@@ -97,12 +97,14 @@ export function createTeamHubClient(
       headers.set("x-teamhub-expected-tenant-id", config.identity.tenantId);
       headers.set("x-teamhub-expected-agent-id", config.identity.agentId);
     }
-    if (config.scope) {
-      headers.set("x-teamhub-context-kind", config.scope.kind);
-      headers.set("x-teamhub-context-id", config.scope.id);
+    if (!isRunToken(config.token)) {
+      if (config.scope) {
+        headers.set("x-teamhub-context-kind", config.scope.kind);
+        headers.set("x-teamhub-context-id", config.scope.id);
+      }
+      // The Run this CLI serves; TeamHub keeps it on a Message only after checking it.
+      if (config.runId) headers.set("x-teamhub-run-id", config.runId);
     }
-    // The Run this CLI serves; TeamHub keeps it on a Message only after checking it.
-    if (config.runId) headers.set("x-teamhub-run-id", config.runId);
     const operationId = headers.get("x-teamhub-operation-id");
     const operationTiming =
       operationId && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(operationId)

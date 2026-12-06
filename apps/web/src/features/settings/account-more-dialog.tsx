@@ -396,7 +396,10 @@ export function AccountMoreDialog({
         ) : null}
       </div>
       {displayError ? (
-        <p className="px-5 py-3 text-sm text-app-danger" role="alert">
+        <p
+          className="px-5 py-3 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {displayError}
         </p>
       ) : null}

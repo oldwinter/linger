@@ -267,6 +267,11 @@ func Load() (Config, error) {
 // sets no TEAMHUB_COMPOSIO_ENVIRONMENT_KEY.
 const DefaultComposioEnvironmentKey = "default"
 
+const (
+	defaultLiveKitAPIKey    = "devkey"
+	defaultLiveKitAPISecret = "devsecret-livekit-voice-local-only-32-bytes"
+)
+
 // applyLocalServiceDefaults points each configured service link at the
 // single-host default port when only its credential is set, so local and
 // single-machine deployments need no address settings. Split deployments
@@ -365,8 +370,8 @@ func Default() Config {
 			MediaEnabled:       true,
 			LocalSpeechEnabled: true,
 			LiveKitURL:         "ws://127.0.0.1:17880",
-			LiveKitAPIKey:      "devkey",
-			LiveKitAPISecret:   "devsecret-livekit-voice-local-only-32-bytes",
+			LiveKitAPIKey:      defaultLiveKitAPIKey,
+			LiveKitAPISecret:   defaultLiveKitAPISecret,
 		},
 		Mobile:       MobileConfig{LANAddress: "0.0.0.0:7787", PushServiceURL: "https://relay.heylinger.com"},
 		RoomDocument: defaultRoomDocumentConfig(),
@@ -453,6 +458,11 @@ func validate(cfg *Config) error {
 	liveKitAPIURL, err := url.Parse(cfg.Voice.LiveKitAPIURL)
 	if err != nil || liveKitAPIURL.Host == "" || liveKitAPIURL.User != nil || (liveKitAPIURL.Path != "" && liveKitAPIURL.Path != "/") || liveKitAPIURL.RawQuery != "" || liveKitAPIURL.Fragment != "" || (liveKitAPIURL.Scheme != "http" && liveKitAPIURL.Scheme != "https") {
 		return errors.New("LIVEKIT_API_URL must be an absolute http or https origin without credentials, path, query, or fragment")
+	}
+	if cfg.Voice.MediaEnabled && (!isLoopbackOrigin(cfg.PublicWebURL) || !isLoopbackOrigin(cfg.Voice.LiveKitURL)) {
+		if cfg.Voice.LiveKitAPIKey == defaultLiveKitAPIKey || cfg.Voice.LiveKitAPISecret == defaultLiveKitAPISecret {
+			return errors.New("LIVEKIT_API_KEY and LIVEKIT_API_SECRET must not use the public development defaults when WEB_PUBLIC_ORIGIN or LIVEKIT_URL is not loopback")
+		}
 	}
 	if cfg.ShutdownTimeout <= 0 || cfg.ShutdownHTTPTimeout <= 0 || cfg.ShutdownHTTPTimeout >= cfg.ShutdownTimeout {
 		return errors.New("shutdown timeout must exceed the positive HTTP timeout")

@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -10,6 +10,8 @@ import {
 } from "@/features/jump/jump-places";
 import { MeetingOutcomes } from "@/features/memory/meeting-overview-card";
 import type { WikiGraphNode } from "@/features/memory/wiki-graph-model";
+import { quietLabel, writeQuietUntil } from "@/features/rooms/another-me-quiet";
+import { QuietRemindersControl } from "@/features/rooms/another-me-quiet-control";
 import { roomDocumentTextCountLabel } from "@/features/rooms/documents/room-document-text-count";
 import {
   buildSearchPlaces,
@@ -22,6 +24,7 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { WikiCollectionCopyList } from "@/features/wiki/wiki-collection-copy-list";
 import { WikiCopyLink } from "@/features/wiki/wiki-copy-link";
 import { WikiReachNote } from "@/features/wiki/wiki-reach-note";
+import { workItemStateLabel } from "@/features/work-items/work-item-labels";
 import { setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -70,6 +73,8 @@ function makeWikiNode(id: string, title: string): WikiGraphNode {
 describe("zh-CN i18n polish regressions", () => {
   afterEach(async () => {
     vi.useRealTimers();
+    writeQuietUntil("account-zh-test", undefined);
+    globalThis.localStorage?.clear();
     await setLanguage("en");
   });
 
@@ -214,5 +219,52 @@ describe("zh-CN i18n polish regressions", () => {
     ).toBeVisible();
     // WikiReachNote uses the localized Chinese connector phrase instead of English prose.
     expect(screen.queryByText(/reaches this page through/i)).toBeNull();
+  });
+
+  it("localizes QuietRemindersControl and aligns WorkItem open state in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    vi.useFakeTimers();
+    const now = new Date(2026, 10, 14, 7, 30);
+    vi.setSystemTime(now);
+
+    render(
+      <>
+        <QuietRemindersControl accountId="account-zh-test" variant="settings" />
+        <QuietRemindersControl accountId="account-zh-test" variant="toolbar" />
+      </>,
+    );
+
+    expect(
+      screen.getByRole("button", { name: zhCN.roomList.quietReminders }),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.roomList.quietUntilMorning }),
+    );
+    const morningExpected = quietLabel(
+      new Date(2026, 10, 14, 8, 0).getTime(),
+      now,
+    );
+    expect(screen.getByText(morningExpected)).toBeVisible();
+    expect(screen.getByRole("button", { name: morningExpected })).toBeVisible();
+    expect(screen.queryByText(/Quiet until/i)).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.roomList.quietForHour }),
+    );
+    const hourExpected = quietLabel(
+      new Date(2026, 10, 14, 8, 30).getTime(),
+      now,
+    );
+    expect(screen.getByText(hourExpected)).toBeVisible();
+    expect(screen.getByRole("button", { name: hourExpected })).toBeVisible();
+    expect(screen.queryByText(/Quiet until/i)).toBeNull();
+
+    expect(workItemStateLabel({ state: "open" }, translate)).toBe(
+      zhCN.workItems.columnTodo,
+    );
+    expect(workItemStateLabel({ state: "open" }, translate)).toBe(
+      zhCN.workItemsView.statusTodo,
+    );
   });
 });

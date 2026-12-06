@@ -16,6 +16,7 @@ import { filePreviewMessages as m } from "./file-preview.messages";
 
 const kibibyte = 1024;
 const mebibyte = 1024 * 1024;
+let nextDataRequestId = 0;
 
 /** Why the preview failed: the worker's failure, a crashed worker or the time limit. */
 type ShownFailure =
@@ -88,8 +89,12 @@ export function DataPreviewAdapter({
   });
 
   useEffect(() => {
+    setError(undefined);
+    setResult(undefined);
     const worker = new Worker(dataPreviewWorkerUrl, { type: "module" });
-    const requestId = globalThis.crypto?.randomUUID?.() ?? `data-${Date.now()}`;
+    const requestId =
+      globalThis.crypto?.randomUUID?.() ??
+      `data-${Date.now()}-${++nextDataRequestId}`;
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
@@ -105,6 +110,7 @@ export function DataPreviewAdapter({
       if (event.data.kind === "failed") {
         reportError(event.data.failure);
       } else {
+        setError(undefined);
         setResult(event.data);
       }
     };

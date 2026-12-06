@@ -373,6 +373,17 @@ func (s *Service) Update(
 		}, nil
 	}
 	queries := store.New(tx)
+	if _, err := coordinatedTask(ctx, queries, authorization, input.TaskID); err != nil {
+		return UpdateResult{}, err
+	}
+	// Lock the Task row before reading mutable state/status/links so concurrent
+	// Send, Stop, or Update commits cannot produce lost updates or resolve a
+	// Task that just transitioned back to running.
+	if _, err := queries.LockTaskExecutionSnapshot(ctx, input.TaskID); errors.Is(err, pgx.ErrNoRows) {
+		return UpdateResult{}, ErrNotFound
+	} else if err != nil {
+		return UpdateResult{}, err
+	}
 	task, err := coordinatedTask(ctx, queries, authorization, input.TaskID)
 	if err != nil {
 		return UpdateResult{}, err
@@ -494,6 +505,12 @@ func (s *Service) SendSystemInput(ctx context.Context, agentManagementID, taskID
 	if s == nil || s.pool == nil {
 		return ChangeResult{}, ErrUnavailable
 	}
+	agentManagementID = strings.TrimSpace(agentManagementID)
+	taskID = strings.TrimSpace(taskID)
+	body = strings.TrimSpace(body)
+	if agentManagementID == "" || taskID == "" || body == "" {
+		return ChangeResult{}, ErrInvalid
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ChangeResult{}, err
@@ -507,7 +524,7 @@ func (s *Service) SendSystemInput(ctx context.Context, agentManagementID, taskID
 	} else if err != nil {
 		return ChangeResult{}, err
 	}
-	if runes := []rune(strings.TrimSpace(body)); len(runes) > taskexecution.MaxTaskInputRunes {
+	if runes := []rune(body); len(runes) > taskexecution.MaxTaskInputRunes {
 		body = string(runes[:taskexecution.MaxTaskInputRunes-len("\n[truncated]")]) + "\n[truncated]"
 	}
 	result, err := taskexecution.AppendTaskInput(ctx, queries, taskexecution.TaskInput{
@@ -547,10 +564,14 @@ func (s *Service) change(
 		}
 		lockedCallerActorID = preflight.AgentActorID
 		lockedAssigneeActorID = preflight.AgentActorID
-		if row, err := store.New(s.pool).GetDelegatedTaskForCoordinator(ctx, store.GetDelegatedTaskForCoordinatorParams{
+		row, err := store.New(s.pool).GetDelegatedTaskForCoordinator(ctx, store.GetDelegatedTaskForCoordinatorParams{
 			AgentActorID: preflight.AgentActorID, OriginRoomID: preflight.RoomID,
 			TaskID: taskID, TenantID: preflight.TenantID,
-		}); err == nil && row.AssigneeAgentID != "" {
+		})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return ChangeResult{}, err
+		}
+		if err == nil && row.AssigneeAgentID != "" {
 			lockedAssigneeActorID = row.AssigneeAgentID
 		}
 	}

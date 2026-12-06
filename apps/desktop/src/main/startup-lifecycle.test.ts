@@ -218,7 +218,7 @@ const mocks = vi.hoisted(() => {
     cookies: defaultSessionCookies,
     setPermissionRequestHandler: vi.fn(),
     setPermissionCheckHandler: vi.fn(),
-    webRequest: { onHeadersReceived: vi.fn() },
+    webRequest: { onBeforeRequest: vi.fn(), onHeadersReceived: vi.fn() },
   };
 
   const sessionForPartition = (partition: string) => {

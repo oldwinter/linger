@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -229,5 +229,201 @@ describe("sentinel collectors", () => {
     }
 
     collector.stop();
+  });
+
+  it("blocks symlinks and secret snippets in DownloadsWatcher, normalized/JWT/PEM secrets in ClipboardWatcher, and CJK private browser titles", () => {
+    // 1. DownloadsWatcher ignores symlinks pointing outside the downloads directory
+    //    and redacts secret-bearing text snippets.
+    const downloadsDir = tempDirectory();
+    const outsideDir = tempDirectory();
+    const outsideSecretFile = path.join(outsideDir, "secret.txt");
+    writeFileSync(outsideSecretFile, "TOP_SECRET_OUTSIDE_CONTENT");
+
+    const dlWatcher = new DownloadsWatcher({
+      directory: downloadsDir,
+      debounceMs: 50,
+    });
+    const dlEvents: SentinelEvent[] = [];
+    dlWatcher.start((event) => dlEvents.push(event));
+
+    symlinkSync(outsideSecretFile, path.join(downloadsDir, "evil-invoice.txt"));
+    const pemHeader = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+    writeFileSync(
+      path.join(downloadsDir, "config-notes.txt"),
+      `${pemHeader}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8=\n`,
+    );
+    dlWatcher.scanOnce();
+    dlWatcher.stop();
+
+    // Symlink MUST NOT emit any event.
+    expect(
+      dlEvents.some(
+        (ev) =>
+          ev.source === "downloads" &&
+          ev.payload.fileName === "evil-invoice.txt",
+      ),
+    ).toBe(false);
+    // Secret-bearing regular text file may emit metadata, but snippet MUST be withheld.
+    const cfgEvent = dlEvents.find(
+      (ev) =>
+        ev.source === "downloads" && ev.payload.fileName === "config-notes.txt",
+    );
+    expect(cfgEvent?.source).toBe("downloads");
+    if (cfgEvent?.source === "downloads") {
+      expect(cfgEvent.payload.snippet).toBeUndefined();
+    }
+
+    // 2. ClipboardWatcher blocks NFKC/CJK password managers, JWTs, and embedded multiline PEM keys.
+    vi.useFakeTimers();
+    let clipText = "initial";
+    let clipApp = "Notes";
+    const clipWatcher = new ClipboardWatcher({
+      reader: {
+        readText: () => clipText,
+        readActiveApp: () => clipApp,
+        hasConcealedFormat: () => false,
+      },
+      debounceMs: 100,
+      pollIntervalMs: 500,
+    });
+    const clipEvents: SentinelEvent[] = [];
+    clipWatcher.start((event) => clipEvents.push(event));
+
+    // Obfuscated and localized password managers (fullwidth, zh-Hans Keychain Access & Passwords).
+    for (const pmApp of [
+      "１Ｐａｓｓｗｏｒｄ",
+      "\u94a5\u5319\u4e32\u8bbf\u95ee",
+      "\u5bc6\u7801",
+    ]) {
+      clipApp = pmApp;
+      clipText = `vault entry from ${pmApp}`;
+      clipWatcher.pollOnce();
+      vi.advanceTimersByTime(200);
+    }
+
+    // Synthetic JWT & embedded multiline PEM key from regular app.
+    clipApp = "Terminal";
+    clipText =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.syntheticSignaturePayload1234567890";
+    clipWatcher.pollOnce();
+    vi.advanceTimersByTime(200);
+
+    clipText = `exported key:\n${pemHeader}\nabcdefgh12345678\n`;
+    clipWatcher.pollOnce();
+    vi.advanceTimersByTime(200);
+
+    expect(clipEvents).toHaveLength(0);
+    clipWatcher.stop();
+    vi.useRealTimers();
+
+    // 3. BrowserContextCollector drops CJK and obfuscated private window titles.
+    const browserCollector = new BrowserContextCollector();
+    const browserEvents: SentinelEvent[] = [];
+    browserCollector.start((event) => browserEvents.push(event));
+
+    for (const title of [
+      "\u65b0\u6807\u7b7e\u9875 - \u65e0\u75d5\u6d4f\u89c8", // zh-Hans: New Tab - Incognito
+      "Docs - In\u200bcognito",
+      "Research [Private]",
+      "Tor Browser - Start",
+    ]) {
+      expect(
+        browserCollector.pushContext({
+          title,
+          url: "https://example.org/private",
+        }),
+        title,
+      ).toBe(false);
+    }
+    expect(browserEvents).toHaveLength(0);
+    browserCollector.stop();
+  });
+
+  it("redacts terminal secrets, strips OAuth fragment tokens, blocks embedded Bearer/URI/JWT clipboard secrets, and ignores symlinked watch dirs", () => {
+    // 1. Browser URL fragment secrets are stripped.
+    const cleanFrag = sanitizeBrowserUrl(
+      "https://app.example.org/callback#access_token=frag_secret_123&token_type=bearer",
+    );
+    expect(cleanFrag?.sanitizedUrl).toBe("https://app.example.org/callback");
+
+    // 2. TerminalErrorCollector redacts CLI secret flags and Bearer tokens before emitting.
+    const termCollector = new TerminalErrorCollector();
+    const termEvents: SentinelEvent[] = [];
+    termCollector.start((ev) => termEvents.push(ev));
+    termCollector.handleTerminalUpdate({
+      address: "t-sec",
+      name: "deploy",
+      state: "finished",
+      cwd: "/workspace/linger",
+      argv: [
+        "curl",
+        "--api-key",
+        "term_cli_secret_777",
+        "https://api.example.com",
+      ],
+      labels: {},
+      cols: 120,
+      rows: 36,
+      created_ms: 1_000,
+      exit_code: 1,
+      status: {
+        state: "error",
+        msg: "HTTP 401 Authorization: Bearer term_bearer_secret_888",
+      },
+      status_ms: 2_000,
+    });
+    termCollector.stop();
+    expect(termEvents).toHaveLength(1);
+    const serializedTerm = JSON.stringify(termEvents[0]);
+    expect(serializedTerm).not.toContain("term_cli_secret_777");
+    expect(serializedTerm).not.toContain("term_bearer_secret_888");
+
+    // 3. ClipboardWatcher blocks embedded Bearer tokens, URI credentials, embedded JWTs, and PKCS8 PEM keys.
+    vi.useFakeTimers();
+    let clipText = "seed";
+    const clipWatcher = new ClipboardWatcher({
+      reader: {
+        readText: () => clipText,
+        readActiveApp: () => "Terminal",
+        hasConcealedFormat: () => false,
+      },
+      debounceMs: 50,
+    });
+    const clipEvents: SentinelEvent[] = [];
+    clipWatcher.start((ev) => clipEvents.push(ev));
+    const pkcs8Header = ["-----BEGIN ", "PKCS8 PRIVATE KEY-----"].join("");
+    const embeddedJwt = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiJ1c2VyLTEifQ",
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ].join(".");
+    for (const secretText of [
+      "Authorization: Bearer clip_bearer_secret_1234",
+      "postgres://admin:clip_db_pass_999@127.0.0.1:5432/app",
+      `token is ${embeddedJwt}`,
+      `${pkcs8Header}\nMIIBVQIBADANBgkqhkiG9w0=`,
+    ]) {
+      clipText = secretText;
+      clipWatcher.pollOnce();
+      vi.advanceTimersByTime(100);
+    }
+    expect(clipEvents).toHaveLength(0);
+    clipWatcher.stop();
+    vi.useRealTimers();
+
+    // 4. DownloadsWatcher refuses a symlinked watch directory cleanly.
+    if (process.platform !== "win32") {
+      const realDir = tempDirectory();
+      const linkParent = tempDirectory();
+      const symlinkDir = path.join(linkParent, "linked-downloads");
+      symlinkSync(realDir, symlinkDir);
+      const dlEvents: SentinelEvent[] = [];
+      const watcher = new DownloadsWatcher({ directory: symlinkDir });
+      watcher.start((ev) => dlEvents.push(ev));
+      writeFileSync(path.join(realDir, "invoice-2026.pdf"), "%PDF-1.7 test");
+      watcher.scanOnce();
+      watcher.stop();
+      expect(dlEvents).toHaveLength(0);
+    }
   });
 });

@@ -1,9 +1,13 @@
 export {
+  ArenaPayloadTooLargeError,
   assertLoopbackUrl,
   createLoopbackLlmCaller,
   estimateTokenCount,
   extractJsonObject,
   throwIfAborted,
+  validateArenaIdentifier,
+  validateLocalModelId,
+  wrapUntrustedData,
   type LocalLlmCaller,
   type LocalLlmMessage,
   type LocalLlmRequest,

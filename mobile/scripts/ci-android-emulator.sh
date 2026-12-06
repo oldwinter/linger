@@ -14,6 +14,12 @@ ABI="${ANDROID_E2E_ABI:-}"
 TAG="${ANDROID_E2E_TAG:-}"
 DEVICE_PROFILE="${ANDROID_E2E_DEVICE:-pixel_6}"
 BOOT_TIMEOUT="${ANDROID_E2E_BOOT_TIMEOUT:-300}"
+ADB_CMD_TIMEOUT="${ANDROID_E2E_ADB_TIMEOUT:-10}"
+ADB_START_SERVER_TIMEOUT="${ANDROID_E2E_ADB_START_SERVER_TIMEOUT:-15}"
+EMU_GRACEFUL_TIMEOUT="${ANDROID_E2E_EMU_GRACEFUL_TIMEOUT:-10}"
+EMU_KILL_GRACE_SECONDS="${ANDROID_E2E_EMU_KILL_GRACE_SECONDS:-5}"
+ADB_KILL_SERVER_TIMEOUT="${ANDROID_E2E_ADB_KILL_SERVER_TIMEOUT:-5}"
+SKIP_KVM_CHECK="${ANDROID_E2E_SKIP_KVM_CHECK:-0}"
 ARTIFACTS_DIR="${ANDROID_E2E_ARTIFACTS_DIR:-mobile/.artifacts/android-e2e}"
 DRY_RUN=false
 
@@ -109,6 +115,14 @@ if ! [[ "$BOOT_TIMEOUT" =~ ^[0-9]+$ ]] || ((BOOT_TIMEOUT <= 0)); then
   exit 2
 fi
 
+for timeout_var in ADB_CMD_TIMEOUT ADB_START_SERVER_TIMEOUT EMU_GRACEFUL_TIMEOUT EMU_KILL_GRACE_SECONDS ADB_KILL_SERVER_TIMEOUT; do
+  timeout_val="${!timeout_var}"
+  if ! [[ "$timeout_val" =~ ^[0-9]+$ ]] || ((timeout_val <= 0)); then
+    echo "ci-android-emulator.sh: ${timeout_var} must be a positive integer (got '${timeout_val}')" >&2
+    exit 2
+  fi
+done
+
 # Derive default tag and ABI from the system-image package id (system-images;<api>;<tag>;<abi>)
 # when not explicitly overridden, so switching between default and aosp_atd stays consistent.
 IFS=';' read -r _sys_prefix _sys_api _sys_tag _sys_abi <<<"$SYSTEM_IMAGE"
@@ -158,7 +172,7 @@ for bin in avdmanager emulator adb; do
   fi
 done
 
-if [[ "$(uname -s)" == "Linux" ]]; then
+if [[ "$(uname -s)" == "Linux" && "$SKIP_KVM_CHECK" != "1" ]]; then
   if [[ ! -e /dev/kvm ]]; then
     echo "ci-android-emulator.sh: /dev/kvm is unavailable on this Linux host; hardware acceleration is required for x86_64 emulator" >&2
     exit 1
@@ -230,20 +244,106 @@ ensure_avd_prop "${AVD_DIR}/config.ini" "skin.dynamic" "yes"
 echo "[ci-android-emulator] AVD config summary:"
 grep -E '^(hw\.(lcd|cpu|ram|gpu|camera)|skin\.|disk\.dataPartition|fastboot\.)' "${AVD_DIR}/config.ini" || true
 
+run_with_timeout() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 2s "${seconds}s" "$@"
+    return $?
+  fi
+  if command -v gtimeout >/dev/null 2>&1; then
+    gtimeout -k 2s "${seconds}s" "$@"
+    return $?
+  fi
+  "$@" &
+  local cmd_pid=$!
+  (
+    sleep "$seconds" &
+    local sleep_pid=$!
+    trap 'kill "$sleep_pid" >/dev/null 2>&1 || true; exit 0' TERM INT
+    wait "$sleep_pid" >/dev/null 2>&1 || true
+    kill -TERM "$cmd_pid" >/dev/null 2>&1 || true
+    sleep 1
+    kill -KILL "$cmd_pid" >/dev/null 2>&1 || true
+  ) >/dev/null 2>&1 </dev/null &
+  local watchdog_pid=$!
+  local status=0
+  wait "$cmd_pid" || status=$?
+  kill "$watchdog_pid" >/dev/null 2>&1 || true
+  wait "$watchdog_pid" >/dev/null 2>&1 || true
+  return "$status"
+}
+
+adb_timeout() {
+  local seconds="$ADB_CMD_TIMEOUT"
+  if [[ $# -ge 2 && "$1" == "--timeout" ]]; then
+    seconds="$2"
+    shift 2
+  fi
+  run_with_timeout "$seconds" adb "$@"
+}
+
+pid_is_alive() {
+  local pid="$1"
+  kill -0 "$pid" >/dev/null 2>&1 || return 1
+  if [[ -r "/proc/${pid}/stat" ]]; then
+    local stat_line stat_rest state
+    stat_line="$(<"/proc/${pid}/stat")"
+    stat_rest="${stat_line##*) }"
+    state="${stat_rest%% *}"
+    if [[ "$state" == "Z" ]]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 EMU_PID=""
+CLEANUP_DONE=false
 cleanup() {
   local rc=$?
-  echo "[ci-android-emulator] shutting down emulator..."
-  adb emu kill >/dev/null 2>&1 || true
-  if [[ -n "$EMU_PID" ]] && kill -0 "$EMU_PID" >/dev/null 2>&1; then
-    kill "$EMU_PID" >/dev/null 2>&1 || true
-    wait "$EMU_PID" >/dev/null 2>&1 || true
+  if [[ "$CLEANUP_DONE" == true ]]; then
+    exit "$rc"
   fi
+  CLEANUP_DONE=true
+  trap - EXIT INT TERM
+  echo "[ci-android-emulator] shutting down emulator..."
+  if [[ -n "$EMU_PID" ]]; then
+    adb_timeout --timeout "$EMU_GRACEFUL_TIMEOUT" emu kill >/dev/null 2>&1 || true
+    if pid_is_alive "$EMU_PID"; then
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -P "$EMU_PID" >/dev/null 2>&1 || true
+      fi
+      kill "$EMU_PID" >/dev/null 2>&1 || true
+      local kill_deadline=$((SECONDS + EMU_KILL_GRACE_SECONDS))
+      while pid_is_alive "$EMU_PID" && ((SECONDS < kill_deadline)); do
+        sleep 0.2 2>/dev/null || sleep 1
+      done
+      if pid_is_alive "$EMU_PID"; then
+        echo "[ci-android-emulator] emulator pid ${EMU_PID} did not exit within ${EMU_KILL_GRACE_SECONDS}s after SIGTERM; sending SIGKILL..." >&2
+        if command -v pkill >/dev/null 2>&1; then
+          pkill -KILL -P "$EMU_PID" >/dev/null 2>&1 || true
+        fi
+        kill -9 "$EMU_PID" >/dev/null 2>&1 || true
+        local reap_deadline=$((SECONDS + 2))
+        while pid_is_alive "$EMU_PID" && ((SECONDS < reap_deadline)); do
+          sleep 0.2 2>/dev/null || sleep 1
+        done
+      fi
+    fi
+    # Never issue an unbounded wait while the emulator process is still alive.
+    if ! pid_is_alive "$EMU_PID"; then
+      wait "$EMU_PID" >/dev/null 2>&1 || true
+    fi
+  fi
+  adb_timeout --timeout "$ADB_KILL_SERVER_TIMEOUT" kill-server >/dev/null 2>&1 || true
   exit "$rc"
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
-adb start-server
+adb_timeout --timeout "$ADB_START_SERVER_TIMEOUT" start-server
 echo "[ci-android-emulator] launching emulator (log: ${EMULATOR_LOG})"
 emulator "${EMULATOR_ARGS[@]}" >"$EMULATOR_LOG" 2>&1 &
 EMU_PID=$!
@@ -251,15 +351,15 @@ EMU_PID=$!
 deadline=$((SECONDS + BOOT_TIMEOUT))
 booted=false
 while ((SECONDS < deadline)); do
-  if ! kill -0 "$EMU_PID" >/dev/null 2>&1; then
+  if ! pid_is_alive "$EMU_PID"; then
     echo "ci-android-emulator.sh: emulator process exited prematurely:" >&2
     tail -n 60 "$EMULATOR_LOG" >&2 || true
     exit 1
   fi
-  if [[ "$(adb get-state 2>/dev/null || true)" == "device" ]]; then
-    boot_completed="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ "$(adb_timeout get-state 2>/dev/null || true)" == "device" ]]; then
+    boot_completed="$(adb_timeout shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
     if [[ "$boot_completed" == "1" ]]; then
-      if adb shell pm path android >/dev/null 2>&1; then
+      if adb_timeout shell pm path android >/dev/null 2>&1; then
         booted=true
         break
       fi
@@ -270,18 +370,18 @@ done
 
 if [[ "$booted" != true ]]; then
   echo "ci-android-emulator.sh: emulator failed to finish booting within ${BOOT_TIMEOUT}s" >&2
-  adb devices -l >&2 || true
+  adb_timeout devices -l >&2 || true
   tail -n 80 "$EMULATOR_LOG" >&2 || true
   exit 1
 fi
 
 echo "[ci-android-emulator] emulator booted cleanly"
-adb devices -l
-adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
-adb shell input keyevent 82 >/dev/null 2>&1 || true
-adb shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
-adb shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
-adb shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+adb_timeout devices -l || true
+adb_timeout shell wm dismiss-keyguard >/dev/null 2>&1 || true
+adb_timeout shell input keyevent 82 >/dev/null 2>&1 || true
+adb_timeout shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+adb_timeout shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
+adb_timeout shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
 
 # Wait for boot animation to stop and initial first-boot CPU/GPU burst (SystemUI,
 # fakesystemapp, PackageManager dexopt) to truly settle before launching the app.
@@ -291,8 +391,8 @@ adb shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
 settle_deadline=$((SECONDS + 45))
 quiet_streak=0
 while ((SECONDS < settle_deadline)); do
-  bootanim="$(adb shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r\n' || true)"
-  load_line="$(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r\n' || true)"
+  bootanim="$(adb_timeout shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r\n' || true)"
+  load_line="$(adb_timeout shell cat /proc/loadavg 2>/dev/null | tr -d '\r\n' || true)"
   load1="$(printf '%s\n' "$load_line" | awk '{print $1}')"
   runnable="$(printf '%s\n' "$load_line" | awk '{split($4, a, "/"); print a[1]}')"
   if [[ -z "$bootanim" || "$bootanim" == "stopped" ]]; then
@@ -310,19 +410,19 @@ while ((SECONDS < settle_deadline)); do
   fi
   sleep 2
 done
-echo "[ci-android-emulator] pre-test loadavg: $(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r\n' || true)"
+echo "[ci-android-emulator] pre-test loadavg: $(adb_timeout shell cat /proc/loadavg 2>/dev/null | tr -d '\r\n' || true)"
 
 echo "[ci-android-emulator] executing: $*"
 rc=0
 "$@" || rc=$?
 if ((rc != 0)); then
   # Capture ANR traces if any were recorded so CI artifacts include thread stacks.
-  anr_file="$(adb shell 'ls -1t /data/anr 2>/dev/null | head -n 1' 2>/dev/null | tr -d '\r\n' || true)"
+  anr_file="$(adb_timeout shell 'ls -1t /data/anr 2>/dev/null | head -n 1' 2>/dev/null | tr -d '\r\n' || true)"
   if [[ -n "$anr_file" ]]; then
-    adb shell "head -n 300 /data/anr/${anr_file}" >"${ARTIFACTS_DIR}/anr-trace.txt" 2>/dev/null || true
+    adb_timeout shell "head -n 300 /data/anr/${anr_file}" >"${ARTIFACTS_DIR}/anr-trace.txt" 2>/dev/null || true
   fi
   if [[ ! -s "${ARTIFACTS_DIR}/anr-trace.txt" ]]; then
-    adb shell "dumpsys dropbox --print data_app_anr" >"${ARTIFACTS_DIR}/anr-trace.txt" 2>/dev/null || true
+    adb_timeout shell "dumpsys dropbox --print data_app_anr" >"${ARTIFACTS_DIR}/anr-trace.txt" 2>/dev/null || true
   fi
 fi
 exit "$rc"

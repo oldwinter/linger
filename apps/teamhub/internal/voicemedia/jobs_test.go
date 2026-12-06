@@ -77,10 +77,12 @@ func TestDueWait(t *testing.T) {
 	}{
 		{math.Inf(1), JobDone},
 		{math.NaN(), JobDone},
+		{math.Inf(-1), jobRecheckWait},
 		{-3, jobRecheckWait},
 		{0.1, jobRecheckWait},
 		{2, 2 * time.Second},
 		{90, 90 * time.Second},
+		{1e20, maxDueWait},
 	} {
 		if got := dueWait(tc.seconds); got != tc.want {
 			t.Fatalf("dueWait(%v) = %v, want %v", tc.seconds, got, tc.want)
@@ -167,5 +169,31 @@ func TestVoiceRetryDelayBacksOffToCap(t *testing.T) {
 	}
 	if got := voiceRetryDelay(0); got != voiceRetryBase {
 		t.Fatalf("unclaimed delay=%s", got)
+	}
+}
+
+func TestStepWorkerRecoversPanicsAndHandlesNilLogger(t *testing.T) {
+	worker := &stepWorker[CaptureStopArgs]{
+		logger:  nil,
+		version: func(context.Context, int64) (string, error) { return "1", nil },
+		finish:  func(context.Context, *river.Job[CaptureStopArgs], string) (bool, error) { return true, nil },
+		step: func(context.Context, CaptureStopArgs) (time.Duration, error) {
+			panic("simulated worker bug")
+		},
+	}
+	err := worker.Work(t.Context(), &river.Job[CaptureStopArgs]{JobRow: &rivertype.JobRow{Kind: "voice_capture_stop"}})
+	var snooze *rivertype.JobSnoozeError
+	if !errors.As(err, &snooze) || snooze.Duration != jobErrorWait {
+		t.Fatalf("panicking step Work = %v, want snooze %v", err, jobErrorWait)
+	}
+}
+
+func TestUnsupportedMaterializerStepsReturnErrorWithoutPanicking(t *testing.T) {
+	service := &Service{}
+	if _, err := service.recoverTranscriptStep(t.Context(), "capture-1"); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("recoverTranscriptStep without recoveryAudioProvider = %v, want ErrProviderUnavailable", err)
+	}
+	if _, err := service.cleanStagingStep(t.Context(), "capture-1"); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("cleanStagingStep without stagingCleaner = %v, want ErrProviderUnavailable", err)
 	}
 }

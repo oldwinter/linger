@@ -140,6 +140,10 @@ func TestSemanticStatusContrastLightAndDark(t *testing.T) {
 				{"selected chip text", tc.th.Text, ex.MutedBg},
 				{"selected segment text", tc.th.Text, ex.ElevatedBg},
 				{"brand text on brand tint", ex.BrandText, compositeOver(ex.BrandTint, tc.th.Surface)},
+				{"section header muted label on background", tc.th.TextMuted, tc.th.Background},
+				{"section sort pill text on background tint", ex.BrandText, compositeOver(ex.BrandTint, tc.th.Background)},
+				{"collapsed running capsule on surface", tc.th.Success, tc.th.Surface},
+				{"collapsed approval capsule on surface", tc.th.Warning, tc.th.Surface},
 			}
 			for _, p := range pairs {
 				if ratio := contrastRatio(p.fg, p.bg); ratio < 4.5 {

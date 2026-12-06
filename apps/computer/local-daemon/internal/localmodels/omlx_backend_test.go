@@ -3,6 +3,7 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestOMLXConfigValidationAnd24GBServeArgs(t *testing.T) {
@@ -313,5 +316,435 @@ func TestMapStatusPreservesOMLXAndMLXEngines(t *testing.T) {
 	}
 	if snap.Models[1].Engine != "mlx" || snap.Models[1].EngineDisplayName != "MLX" {
 		t.Fatalf("mlx row sanitized unexpectedly: engine=%q display=%q", snap.Models[1].Engine, snap.Models[1].EngineDisplayName)
+	}
+}
+
+func TestOMLXSecurityHardening(t *testing.T) {
+	badConfigs := []struct {
+		name string
+		cfg  OMLXConfig
+	}{
+		{name: "binary traversal", cfg: OMLXConfig{BinaryPath: "../evil/omlx"}},
+		{name: "binary leading dash", cfg: OMLXConfig{BinaryPath: "-omlx"}},
+		{name: "binary shell metachar", cfg: OMLXConfig{BinaryPath: "omlx;id"}},
+		{name: "extra arg host override", cfg: OMLXConfig{ExtraArgs: []string{"--host=0.0.0.0"}}},
+		{name: "extra arg short host override", cfg: OMLXConfig{ExtraArgs: []string{"-H", "0.0.0.0"}}},
+		{name: "extra arg port override", cfg: OMLXConfig{ExtraArgs: []string{"-p", "9999"}}},
+		{name: "extra arg memory guard override", cfg: OMLXConfig{ExtraArgs: []string{"--memory-guard-gb=999"}}},
+		{name: "extra arg mcp config", cfg: OMLXConfig{ExtraArgs: []string{"--mcp-config=/tmp/evil.json"}}},
+		{name: "extra arg shell metachar", cfg: OMLXConfig{ExtraArgs: []string{"--verbose|cat"}}},
+		{name: "extra arg newline", cfg: OMLXConfig{ExtraArgs: []string{"--verbose\n--host"}}},
+	}
+	for _, tc := range badConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("OMLXConfig.Validate(%s) = nil, want error", tc.name)
+			}
+		})
+	}
+
+	// Refuse HTTP 307 redirects even when caller supplies custom HTTPClient without CheckRedirect.
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BaseURL:    redirectSrv.URL,
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	if backend.Healthy(context.Background()) {
+		t.Fatal("expected Healthy to return false on HTTP 307 redirect instead of following")
+	}
+	if err := backend.MicroProbe(context.Background(), "Qwen3.5-9B-oQ4e"); err == nil {
+		t.Fatal("expected MicroProbe to fail on HTTP 307 redirect instead of following")
+	}
+}
+
+func TestMergeBackendSnapshotsMergesUnifiedPoolAndRespectsWireCaps(t *testing.T) {
+	// Base snapshot has an existing unified pool with 0 used bytes and a full
+	// 1024-model catalog from a decoupled localmodels release.
+	baseModels := make([]wire.LocalModel, 0, maxLocalModelsSnapshotModels)
+	for i := 0; i < maxLocalModelsSnapshotModels; i++ {
+		baseModels = append(baseModels, wire.LocalModel{
+			ID: fmt.Sprintf("catalog-model-%04d:Q4", i), Name: "Catalog", Quant: "Q4",
+			Fit: "unified", Pool: "unified", State: "absent",
+		})
+	}
+	base := wire.LocalModelsSnapshot{
+		Available:  true,
+		ObservedAt: "2026-12-05T00:00:00Z",
+		Pools: []wire.LocalModelPool{{
+			ID: "unified", Kind: "unified", TotalBytes: 24 << 30, UsedBytes: 0,
+			Holders: []wire.LocalModelPoolHolder{},
+		}},
+		Models: baseModels,
+	}
+	omlxModel := wire.LocalModel{
+		ID: "mlx-community--Qwen3.5-9B-oQ4e", Name: "Qwen3.5-9B-oQ4e", Quant: "oQ4e",
+		Fit: "unified", Pool: "unified", State: "loaded", Engine: EngineOMLX,
+		EngineDisplayName: "oMLX", EngineLabel: "oMLX · Apple Silicon Metal",
+		MemoryBytes: 6_200_000_000,
+		Endpoint:    &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18080/v1"},
+		PiModel:     "localmodels-lib-omlx-qwen35/mlx-community/Qwen3.5-9B-oQ4e",
+	}
+	bs := wire.LocalModelsSnapshot{
+		Available:  true,
+		ObservedAt: "2026-12-05T00:00:00Z",
+		Pools: []wire.LocalModelPool{{
+			ID: "unified", Kind: "unified", TotalBytes: 24 << 30, UsedBytes: 6_200_000_000,
+			Holders: []wire.LocalModelPoolHolder{{
+				Kind: "model", ID: omlxModel.ID, Name: omlxModel.Name, Bytes: 6_200_000_000,
+			}},
+		}},
+		Models: []wire.LocalModel{omlxModel},
+	}
+
+	merged, _ := mergeBackendSnapshots(base, nil, []wire.LocalModelsSnapshot{bs}, nil)
+	if len(merged.Models) != maxLocalModelsSnapshotModels {
+		t.Fatalf("merged models = %d, want contract cap %d", len(merged.Models), maxLocalModelsSnapshotModels)
+	}
+	if modelState(merged, omlxModel.ID) == nil {
+		t.Fatal("loaded oMLX model was dropped instead of evicting an absent catalog row")
+	}
+	if len(merged.Pools) != 1 || merged.Pools[0].UsedBytes != 6_200_000_000 || len(merged.Pools[0].Holders) != 1 {
+		t.Fatalf("unified pool failed to merge oMLX holder accounting: %+v", merged.Pools)
+	}
+	// Verify caller-owned base pool was not mutated.
+	if base.Pools[0].UsedBytes != 0 || len(base.Pools[0].Holders) != 0 {
+		t.Fatalf("mergeBackendSnapshots mutated caller base pool: %+v", base.Pools[0])
+	}
+}
+
+func TestOMLXBackendHandlesDowngradedEmptyEngineAndRejectsOversizedModelsList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"mlx-community/Qwen3.5-9B-oQ4e","context_length":65536,"memory_bytes":6200000000}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 24 << 30})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	snap, _, err := backend.Snapshot(context.Background(), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.Host == nil || snap.Host.RamTotalBytes != 24<<30 {
+		t.Fatalf("expected Host.RamTotalBytes = 24 GiB, got %+v", snap.Host)
+	}
+	// Simulate an older Agent Service forward-compat downgrade clearing Engine to "".
+	downgraded := snap.Models[0]
+	downgraded.Engine = ""
+	if !backend.HandlesModel(downgraded) {
+		t.Fatalf("HandlesModel returned false for forward-compat downgraded oMLX model: %+v", downgraded)
+	}
+	if !backend.SupportsNativeJSONSchema(downgraded) {
+		t.Fatalf("SupportsNativeJSONSchema returned false for forward-compat downgraded oMLX model")
+	}
+	// Non-oMLX engine must still be rejected even if endpoint matched.
+	llamaModel := downgraded
+	llamaModel.Engine = "llama.cpp"
+	if backend.HandlesModel(llamaModel) {
+		t.Fatal("HandlesModel must not claim llama.cpp models")
+	}
+
+	// Oversized /v1/models payload must fail cleanly instead of truncating JSON.
+	oversizedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write(make([]byte, maxOMLXModelsBodyBytes+32))
+	}))
+	defer oversizedSrv.Close()
+	oversizedBackend, err := NewOMLXBackend(OMLXConfig{BaseURL: oversizedSrv.URL})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend oversized: %v", err)
+	}
+	t.Cleanup(func() { _ = oversizedBackend.Close(context.Background()) })
+	if _, _, err := oversizedBackend.Snapshot(context.Background(), time.Now().UTC()); err == nil {
+		t.Fatal("expected oversized /v1/models response to return an error")
+	}
+}
+
+func TestOMLXBackend24GBRedlineAndDecoupledLibraryLifecycle(t *testing.T) {
+	var mu sync.Mutex
+	modelsLoaded := map[string]bool{
+		"mlx-community/Qwen3.5-9B-oQ4e": true,
+		"custom/Big-20B-MLX":            true,
+		"custom/Oversized-32B-MLX":      true,
+	}
+	var unloadedPaths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.URL.Path == "/v1/models":
+			mu.Lock()
+			var entries []map[string]any
+			if modelsLoaded["mlx-community/Qwen3.5-9B-oQ4e"] {
+				entries = append(entries, map[string]any{
+					"id":             "mlx-community/Qwen3.5-9B-oQ4e",
+					"context_length": 65536,
+					"memory_bytes":   uint64(6) << 30,
+				})
+			}
+			if modelsLoaded["custom/Big-20B-MLX"] {
+				entries = append(entries, map[string]any{
+					"id":             "custom/Big-20B-MLX",
+					"context_length": 65536,
+					"memory_bytes":   uint64(13) << 30,
+				})
+			}
+			if modelsLoaded["custom/Oversized-32B-MLX"] {
+				entries = append(entries, map[string]any{
+					"id":             "custom/Oversized-32B-MLX",
+					"context_length": 65536,
+					"memory_bytes":   uint64(16) << 30,
+				})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": entries})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/admin/api/models/") && strings.HasSuffix(r.URL.Path, "/unload"):
+			mu.Lock()
+			unloadedPaths = append(unloadedPaths, r.URL.RawPath)
+			for served := range modelsLoaded {
+				if strings.Contains(r.URL.Path, served) || strings.Contains(r.URL.RawPath, strings.ReplaceAll(served, "/", "%2F")) {
+					modelsLoaded[served] = false
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"unloaded"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	stateDir := t.TempDir()
+	lib := New(Options{
+		Tool:           nil,
+		StateDirectory: stateDir,
+		Backends:       []LocalModelBackend{backend},
+	})
+	t.Cleanup(lib.Close)
+
+	// Cold-start EnsureLoaded hydrates decoupled oMLX backend without legacy Tool.
+	expectedQwenPi := localPiProviderID("omlx-"+normalizeOMLXWireModelID("mlx-community/Qwen3.5-9B-oQ4e")) + "/mlx-community/Qwen3.5-9B-oQ4e"
+	if err := lib.EnsureLoaded(context.Background(), expectedQwenPi); err != nil {
+		t.Fatalf("EnsureLoaded cold decoupled oMLX: %v", err)
+	}
+	snapPtr := lib.Snapshot()
+	if snapPtr == nil || !snapPtr.Available || len(snapPtr.Models) != 3 {
+		t.Fatalf("expected 3 hydrated oMLX models, got %+v", snapPtr)
+	}
+
+	// Verify 24 GiB 15.5 GiB safe redline concurrency cap, FitsNow, and pressure warnings.
+	qwenRow := modelState(*snapPtr, normalizeOMLXWireModelID("mlx-community/Qwen3.5-9B-oQ4e"))
+	bigRow := modelState(*snapPtr, normalizeOMLXWireModelID("custom/Big-20B-MLX"))
+	overRow := modelState(*snapPtr, normalizeOMLXWireModelID("custom/Oversized-32B-MLX"))
+	if qwenRow == nil || qwenRow.Concurrency == nil || *qwenRow.Concurrency != 2 || qwenRow.FitsNow == nil || !*qwenRow.FitsNow || qwenRow.MemoryPressureWarning != nil {
+		t.Fatalf("6 GiB model row unexpected: %+v", qwenRow)
+	}
+	if bigRow == nil || bigRow.Concurrency == nil || *bigRow.Concurrency != 1 || bigRow.FitsNow == nil || !*bigRow.FitsNow || bigRow.MemoryPressureWarning == nil || bigRow.MemoryPressureWarning.Level != "soft" {
+		t.Fatalf("13 GiB model row unexpected: %+v", bigRow)
+	}
+	if overRow == nil || overRow.Concurrency == nil || *overRow.Concurrency != 1 || overRow.FitsNow == nil || *overRow.FitsNow || overRow.MemoryPressureWarning == nil || overRow.MemoryPressureWarning.Level != "high" {
+		t.Fatalf("16 GiB model row unexpected: %+v", overRow)
+	}
+
+	// Verify EngineForModel works even when cached row.Engine is downgraded to "".
+	if got := lib.EngineForModel(qwenRow.PiModel); got != EngineOMLX {
+		t.Fatalf("EngineForModel(qwen) = %q, want %q", got, EngineOMLX)
+	}
+	lib.mu.Lock()
+	for i := range lib.current.Models {
+		if lib.current.Models[i].ID == qwenRow.ID {
+			lib.current.Models[i].Engine = ""
+		}
+	}
+	lib.mu.Unlock()
+	if got := lib.EngineForModel(qwenRow.PiModel); got != EngineOMLX {
+		t.Fatalf("EngineForModel(downgraded qwen) = %q, want %q", got, EngineOMLX)
+	}
+
+	// Verify FastLoadedSpecsForApply works without legacy Tool and preserves oMLX Engine/Family.
+	specs, preferred, ok := lib.FastLoadedSpecsForApply(context.Background(), qwenRow.ID)
+	if !ok || preferred != qwenRow.PiModel || len(specs) != 3 {
+		t.Fatalf("FastLoadedSpecsForApply decoupled = (len=%d, preferred=%q, ok=%v)", len(specs), preferred, ok)
+	}
+	var qwenSpec *DirectPiModelSpec
+	for i := range specs {
+		if sameLocalPiModel(specs[i].PiModel, qwenRow.PiModel) {
+			qwenSpec = &specs[i]
+			break
+		}
+	}
+	if qwenSpec == nil || qwenSpec.Engine != EngineOMLX || qwenSpec.Family != "qwen" {
+		t.Fatalf("FastLoadedSpecsForApply qwenSpec = %+v, want engine=omlx family=qwen", qwenSpec)
+	}
+
+	// Verify EnsureLoadedByID succeeds for loaded decoupled oMLX model.
+	if err := lib.EnsureLoadedByID(context.Background(), qwenRow.ID); err != nil {
+		t.Fatalf("EnsureLoadedByID decoupled oMLX: %v", err)
+	}
+
+	// Verify Act(ActionUnload) routes to OMLXBackend.UnloadModel without legacy Tool.
+	refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: overRow.ID}, time.Now().Add(5*time.Second))
+	if !answered || refusal != nil {
+		t.Fatalf("Act(ActionUnload) decoupled oMLX = (%+v, %v), want (nil, true)", refusal, answered)
+	}
+	if got := lib.EngineForModel(overRow.PiModel); got != "" {
+		t.Fatalf("EngineForModel after unload = %q, want empty", got)
+	}
+
+	// Verify UnloadAllLoaded unloads remaining oMLX models via backend.
+	lib.UnloadAllLoaded(context.Background())
+	mu.Lock()
+	remaining := 0
+	for _, loaded := range modelsLoaded {
+		if loaded {
+			remaining++
+		}
+	}
+	unloadCount := len(unloadedPaths)
+	mu.Unlock()
+	if remaining != 0 || unloadCount < 3 {
+		t.Fatalf("UnloadAllLoaded left remaining=%d unloadCount=%d", remaining, unloadCount)
+	}
+}
+
+func TestRuntimeIndexAndWireEnginePreserveOMLXWithoutClobberingToLlamaCpp(t *testing.T) {
+	if got := canonicalWireEngine("omlx-server"); got != EngineOMLX {
+		t.Fatalf("canonicalWireEngine(omlx-server) = %q, want %q", got, EngineOMLX)
+	}
+	if got := canonicalWireEngine("omlx-serve"); got != EngineOMLX {
+		t.Fatalf("canonicalWireEngine(omlx-serve) = %q, want %q", got, EngineOMLX)
+	}
+
+	stateDir := t.TempDir()
+	runtimeIndex := `{
+  "schema": "localmodels.runtime-index/v1",
+  "models": [
+    {
+      "id": "qwen35-9b:oq4e",
+      "state": "loaded",
+      "endpoint": {"base_url": "http://127.0.0.1:8000/v1"},
+      "pi_spec": {
+        "provider": "localmodels-lib-omlx-qwen35-9b",
+        "model": "mlx-community/Qwen3.5-9B-oQ4e",
+        "pi_model": "localmodels-lib-omlx-qwen35-9b/mlx-community/Qwen3.5-9B-oQ4e",
+        "api": "openai-completions",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "context_tokens": 65536,
+        "engine": "omlx"
+      }
+    },
+    {
+      "id": "custom-unlabeled:q4",
+      "state": "loaded",
+      "endpoint": {"base_url": "http://127.0.0.1:8000/v1"},
+      "pi_spec": {
+        "provider": "localmodels-lib-custom-unlabeled",
+        "model": "custom-unlabeled",
+        "pi_model": "localmodels-lib-custom-unlabeled/custom-unlabeled",
+        "api": "openai-completions",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "context_tokens": 32768
+      }
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(stateDir, runtimeIndexFilename), []byte(runtimeIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scan := readDiskModelRecords(stateDir)
+	if len(scan.records) != 2 {
+		t.Fatalf("readDiskModelRecords = %d records, want 2", len(scan.records))
+	}
+	if scan.records[0].Engine != EngineOMLX {
+		t.Fatalf("record[0].Engine = %q, want %q", scan.records[0].Engine, EngineOMLX)
+	}
+	if scan.records[1].Engine != "" {
+		t.Fatalf("record[1].Engine = %q, want empty (must not coerce to llama.cpp)", scan.records[1].Engine)
+	}
+	spec0, ok := scan.records[0].toDirectPiSpec()
+	if !ok || spec0.Engine != EngineOMLX || spec0.Family != "qwen" || len(spec0.Efforts) == 0 {
+		t.Fatalf("record[0].toDirectPiSpec() = (%+v, %v), want oMLX profile with Engine/Family/Efforts", spec0, ok)
+	}
+
+	// Verify specsFromSnapshot merges parsed specs with missing loaded oMLX rows
+	// and propagates Engine/Family.
+	snap := wire.LocalModelsSnapshot{
+		Available: true,
+		Models: []wire.LocalModel{
+			{
+				ID:            "qwen35-9b:oq4e",
+				Name:          "Qwen3.5-9B-oQ4e",
+				State:         "loaded",
+				Engine:        EngineOMLX,
+				Family:        "qwen",
+				ContextTokens: 65536,
+				PiModel:       "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e",
+				Endpoint:      &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:8000/v1"},
+			},
+			{
+				ID:            "gemma-4-26b:4bit",
+				Name:          "Gemma-4-26B-4bit",
+				State:         "loaded",
+				Engine:        EngineOMLX,
+				Family:        "gemma",
+				ContextTokens: 32768,
+				PiModel:       "localmodels-lib-omlx-gemma4/Gemma-4-26B-4bit",
+				Endpoint:      &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:8000/v1"},
+			},
+		},
+	}
+	mergedSpecs := specsFromSnapshot(t.TempDir(), snap, []DirectPiModelSpec{
+		{
+			Provider:      "localmodels-lib-omlx-qwen35-9b",
+			Model:         "Qwen3.5-9B-oQ4e",
+			PiModel:       "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:8000/v1",
+			ContextTokens: 65536,
+		},
+	})
+	if len(mergedSpecs) != 2 {
+		t.Fatalf("specsFromSnapshot = %d specs, want 2: %+v", len(mergedSpecs), mergedSpecs)
+	}
+	if mergedSpecs[0].Engine != EngineOMLX || mergedSpecs[0].Family != "qwen" {
+		t.Fatalf("mergedSpecs[0] = %+v, want Engine=omlx Family=qwen", mergedSpecs[0])
+	}
+	if mergedSpecs[1].Engine != EngineOMLX || mergedSpecs[1].Family != "gemma" || len(mergedSpecs[1].Efforts) == 0 {
+		t.Fatalf("mergedSpecs[1] = %+v, want Engine=omlx Family=gemma with oMLX efforts", mergedSpecs[1])
 	}
 }

@@ -65,6 +65,7 @@ export function parseInstallerArguments(args: string[]) {
     stop?: boolean;
     skipLocalModels?: boolean;
     daemonStateDirectory?: string;
+    requestedAt?: number;
     stopServices?: ("teamhub" | "node-services" | "web")[];
     startDatabase?: boolean;
     switchRelease?: string;
@@ -148,6 +149,7 @@ export function parseInstallerArguments(args: string[]) {
         "--home",
         "--extra-home",
         "--daemon-state-dir",
+        "--requested-at",
         "--port",
         "--source-repo",
         "--instance",
@@ -218,6 +220,13 @@ export function parseInstallerArguments(args: string[]) {
       const model = libraryModel(value);
       if (flag === "--check-local-model") options.checkModel = model;
       else options.downloadModel = model;
+    } else if (flag === "--requested-at") {
+      if (!/^\d+$/.test(value))
+        throw new Error("Invalid requested-at timestamp.");
+      const requestedAt = Number(value);
+      if (!Number.isSafeInteger(requestedAt))
+        throw new Error("Invalid requested-at timestamp.");
+      options.requestedAt = requestedAt;
     } else if (flag === "--instance") {
       if (!/^[a-z][a-z0-9-]{0,39}$/.test(value))
         throw new Error("Invalid instance name.");
@@ -262,8 +271,8 @@ export function parseInstallerArguments(args: string[]) {
     throw new Error("--extra-home requires --stop.");
   if (options.skipLocalModels && !options.stop)
     throw new Error("--skip-localmodels requires --stop.");
-  if (options.daemonStateDirectory && !options.stop)
-    throw new Error("--daemon-state-dir requires --stop.");
+  if (options.requestedAt !== undefined && !options.stop)
+    throw new Error("--requested-at requires --stop.");
   if (options.stopServices && !options.instanceName)
     throw new Error("Stop services needs an instance.");
   if (options.startDatabase && !options.instanceName)
@@ -420,6 +429,9 @@ async function inspect(options: ReturnType<typeof parseInstallerArguments>) {
   try {
     report = await inspectSetup({
       home: options.home,
+      ...(options.daemonStateDirectory
+        ? { daemonStateDirectory: options.daemonStateDirectory }
+        : {}),
       targetHome: options.inspectTarget,
       signal: AbortSignal.any([
         controller.signal,
@@ -582,6 +594,9 @@ async function stopInstallation(
     ...(options.skipLocalModels ? { skipLocalModels: true } : {}),
     ...(options.daemonStateDirectory
       ? { daemonStateDirectory: options.daemonStateDirectory }
+      : {}),
+    ...(options.requestedAt !== undefined
+      ? { requestedAt: options.requestedAt }
       : {}),
     instanceName: options.instanceName!,
     signal: AbortSignal.timeout(stopBudgetMs),
@@ -797,7 +812,9 @@ async function runSetupCommand(
 ) {
   const commands = await import("./server/setup-commands.js");
   const controller = new AbortController();
-  process.once("SIGTERM", () => controller.abort());
+  const stop = () => controller.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
   const write = (line: Record<string, unknown>) =>
     process.stdout.write(`${JSON.stringify(line)}\n`);
   const finish = (line: Record<string, unknown>, code: number) =>
@@ -834,14 +851,25 @@ async function runSetupCommand(
       const check = await commands.checkLocalModel(
         options.home,
         commands.libraryModel(options.checkModel),
-        { signal: controller.signal },
+        {
+          signal: controller.signal,
+          ...(options.daemonStateDirectory
+            ? { daemonStateDirectory: options.daemonStateDirectory }
+            : {}),
+        },
       );
       finish({ ...check }, 0);
     } else if (options.downloadModel) {
       const outcome = await commands.downloadLocalModel(
         options.home,
         commands.libraryModel(options.downloadModel),
-        { signal: controller.signal, write },
+        {
+          signal: controller.signal,
+          write,
+          ...(options.daemonStateDirectory
+            ? { daemonStateDirectory: options.daemonStateDirectory }
+            : {}),
+        },
       );
       finish({ outcome }, outcome.state === "done" ? 0 : 1);
     }

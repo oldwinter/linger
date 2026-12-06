@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -541,5 +543,246 @@ func TestAgentLookAroundLiveRunnerDispatchOfflineAndAutoDisable(t *testing.T) {
 	}
 	if runResp.Config.Enabled || runResp.Config.ConsecutiveFailures != 10 || runResp.Status != "auto_disabled" {
 		t.Fatalf("expected auto_disabled after 10 live runner failures, got %+v", runResp)
+	}
+}
+
+func TestAgentLookAroundProcessDueSweepsCancellationAndConcurrentRace(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	env, _, business, _ := newAgentCLIIdentity(t)
+	ctx := t.Context()
+
+	var agent1, sponsorActorID, computerID, workspaceGrantID string
+	if err := env.pool.QueryRow(ctx, `
+SELECT actor_id, created_by_actor_id, coalesce(computer_id, ''), coalesce(workspace_grant_id, '')
+FROM agent_registrations
+WHERE agent_management_id = $1`, business.AgentID).Scan(&agent1, &sponsorActorID, &computerID, &workspaceGrantID); err != nil {
+		t.Fatalf("load primary agent: %v", err)
+	}
+
+	// Seed two additional active agents in the same tenant so one ProcessDueSweeps
+	// batch claims multiple agents at once.
+	extraAgents := []string{"act_la_cancel_2", "act_la_cancel_3"}
+	for idx, actorID := range extraAgents {
+		handle := fmt.Sprintf("la_cancel_agent_%d", idx+2)
+		mgmtID := fmt.Sprintf("agt_la_cancel_%d", idx+2)
+		if _, err := env.pool.Exec(ctx, `
+INSERT INTO actors (id, tenant_id, kind, display_name, handle)
+VALUES ($1, $2, 'agent', $3, $4)`, actorID, acmeTenant, "LookAround Agent "+handle, handle); err != nil {
+			t.Fatalf("seed actor %s: %v", actorID, err)
+		}
+		if _, err := env.pool.Exec(ctx, `
+INSERT INTO agent_registrations (
+    actor_id, tenant_id, status, agent_type, instructions, runtime_model,
+    created_by_actor_id, agent_management_id, computer_id, local_runtime_type, workspace_grant_id
+) VALUES ($1, $2, 'active', 'general', 'Sweep instructions', 'gpt-5', $3, $4, $5, 'codex', $6)`,
+			actorID, acmeTenant, sponsorActorID, mgmtID, computerID, workspaceGrantID); err != nil {
+			t.Fatalf("seed registration %s: %v", actorID, err)
+		}
+	}
+
+	allAgents := []string{agent1, extraAgents[0], extraAgents[1]}
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	for i, actorID := range allAgents {
+		if _, err := env.pool.Exec(ctx, `
+INSERT INTO agent_look_around_configs (
+    agent_actor_id, tenant_id, enabled, next_run_at, last_status, consecutive_failures
+) VALUES ($1, $2, true, $3, 'idle', 0)
+ON CONFLICT (agent_actor_id) DO UPDATE SET
+    enabled = true, next_run_at = EXCLUDED.next_run_at, last_status = 'idle', consecutive_failures = 0`,
+			actorID, acmeTenant, baseNow.Add(-time.Duration(3-i)*time.Minute)); err != nil {
+			t.Fatalf("seed look-around config %s: %v", actorID, err)
+		}
+	}
+
+	// 1. Mid-batch context.Canceled must release both the interrupted sweep and
+	// every claimed-but-unstarted sweep so NO agent is left permanently stuck in
+	// last_status='running' or penalized with consecutive_failures.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	var seenOrder []string
+	var mu sync.Mutex
+	svc := lookaround.New(env.pool, nil, func(runCtx context.Context, req lookaround.SweepDispatchRequest) error {
+		mu.Lock()
+		seenOrder = append(seenOrder, req.AgentActorID)
+		step := len(seenOrder)
+		mu.Unlock()
+		if step == 1 {
+			return nil
+		}
+		cancel()
+		return runCtx.Err()
+	}, nil)
+	svc.SetClock(func() time.Time { return baseNow })
+
+	dispatched, err := svc.ProcessDueSweeps(cancelCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ProcessDueSweeps on cancel err = %v, want context.Canceled", err)
+	}
+	if dispatched != 2 {
+		t.Fatalf("dispatched before cancel = %d, want 2", dispatched)
+	}
+
+	checkConfig := func(actorID string) (status string, failures int) {
+		t.Helper()
+		if scanErr := env.pool.QueryRow(ctx, `
+SELECT last_status, consecutive_failures
+FROM agent_look_around_configs
+WHERE tenant_id = $1 AND agent_actor_id = $2`, acmeTenant, actorID).Scan(&status, &failures); scanErr != nil {
+			t.Fatalf("query config %s: %v", actorID, scanErr)
+		}
+		return status, failures
+	}
+
+	if st, f := checkConfig(allAgents[0]); st != "succeeded" || f != 0 {
+		t.Fatalf("agent 1 after cancel = (%q, %d), want (succeeded, 0)", st, f)
+	}
+	for _, actorID := range allAgents[1:] {
+		if st, f := checkConfig(actorID); st == "running" || f != 0 {
+			t.Fatalf("interrupted agent %s stuck or penalized: status=%q failures=%d", actorID, st, f)
+		}
+	}
+
+	// 2. Subsequent sweep immediately picks up the two released due agents and
+	// concurrent ProcessDueSweeps + SetClock calls stay race-free with SKIP LOCKED.
+	var runsByAgent sync.Map
+	var totalDispatched atomic.Int32
+	svc.SetRunner(func(_ context.Context, req lookaround.SweepDispatchRequest) error {
+		v, _ := runsByAgent.LoadOrStore(req.AgentActorID, new(atomic.Int32))
+		v.(*atomic.Int32).Add(1)
+		totalDispatched.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		return nil
+	})
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx == 0 {
+				svc.SetClock(func() time.Time { return baseNow.Add(time.Second) })
+			}
+			if _, runErr := svc.ProcessDueSweeps(ctx); runErr != nil {
+				errCh <- runErr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for runErr := range errCh {
+		t.Fatalf("concurrent ProcessDueSweeps error: %v", runErr)
+	}
+	if got := totalDispatched.Load(); got != 2 {
+		t.Fatalf("concurrent recovery dispatched = %d, want 2", got)
+	}
+	for _, actorID := range allAgents[1:] {
+		if st, f := checkConfig(actorID); st != "succeeded" || f != 0 {
+			t.Fatalf("recovered agent %s = (%q, %d), want (succeeded, 0)", actorID, st, f)
+		}
+	}
+
+	// 3. Caller DeadlineExceeded releases both the interrupted sweep and
+	// remaining unstarted agents without penalizing consecutive_failures,
+	// whereas a runner-internal timeout while caller ctx stays alive records a failure.
+	for i, actorID := range allAgents[:2] {
+		if _, err := env.pool.Exec(ctx, `
+UPDATE agent_look_around_configs
+SET next_run_at = $1, last_status = 'idle', consecutive_failures = 0
+WHERE tenant_id = $2 AND agent_actor_id = $3`, baseNow.Add(-time.Duration(2-i)*time.Minute), acmeTenant, actorID); err != nil {
+			t.Fatalf("reset agent %s for deadline test: %v", actorID, err)
+		}
+	}
+	deadlineCtx, deadlineCancel := context.WithDeadline(ctx, time.Now().Add(40*time.Millisecond))
+	defer deadlineCancel()
+	svc.SetRunner(func(runCtx context.Context, _ lookaround.SweepDispatchRequest) error {
+		<-runCtx.Done()
+		return runCtx.Err()
+	})
+	dispatched, err = svc.ProcessDueSweeps(deadlineCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ProcessDueSweeps on deadline err = %v, want context.DeadlineExceeded", err)
+	}
+	if dispatched != 1 {
+		t.Fatalf("dispatched on deadline = %d, want 1", dispatched)
+	}
+	if st, f := checkConfig(allAgents[0]); st != "idle" || f != 0 {
+		t.Fatalf("interrupted agent 1 on caller deadline = (%q, %d), want (idle, 0)", st, f)
+	}
+	if st, f := checkConfig(allAgents[1]); st != "idle" || f != 0 {
+		t.Fatalf("unstarted agent 2 = (%q, %d), want (idle, 0)", st, f)
+	}
+
+	// Runner-internal timeout (caller ctx alive) still increments consecutive_failures.
+	svc.SetRunner(func(_ context.Context, req lookaround.SweepDispatchRequest) error {
+		if req.AgentActorID == allAgents[0] {
+			return fmt.Errorf("sweep timed out: %w", context.DeadlineExceeded)
+		}
+		return nil
+	})
+	dispatched, err = svc.ProcessDueSweeps(ctx)
+	if err != nil {
+		t.Fatalf("ProcessDueSweeps on runner-internal timeout err = %v", err)
+	}
+	if dispatched != 2 {
+		t.Fatalf("dispatched on runner-internal timeout = %d, want 2", dispatched)
+	}
+	if st, f := checkConfig(allAgents[0]); st != "failed" || f != 1 {
+		t.Fatalf("runner-timeout agent 1 = (%q, %d), want (failed, 1)", st, f)
+	}
+	if st, f := checkConfig(allAgents[1]); st != "succeeded" || f != 0 {
+		t.Fatalf("healthy agent 2 = (%q, %d), want (succeeded, 0)", st, f)
+	}
+
+	// 4. Stale last_status='running' rows past max_duration_sec + RunningLeaseGrace
+	// are automatically reclaimed without incrementing consecutive_failures, and
+	// EnqueueDueSweeps + RunScheduledSweep + ResumeInterruptedRuns execute cleanly.
+	staleRunAt := baseNow.Add(-(time.Duration(lookaround.DefaultMaxDurationSec)*time.Second + lookaround.RunningLeaseGrace + time.Minute))
+	if _, err := env.pool.Exec(ctx, `
+UPDATE agent_look_around_configs
+SET next_run_at = $1, last_run_at = $2, last_status = 'running', consecutive_failures = 0
+WHERE tenant_id = $3 AND agent_actor_id = $4`, baseNow.Add(-time.Minute), staleRunAt, acmeTenant, allAgents[0]); err != nil {
+		t.Fatalf("seed stale running config: %v", err)
+	}
+	var executedByWorker atomic.Int32
+	svc.SetRunner(func(_ context.Context, _ lookaround.SweepDispatchRequest) error {
+		executedByWorker.Add(1)
+		return nil
+	})
+	svc.SetClock(func() time.Time { return baseNow })
+	enqueued, err := svc.EnqueueDueSweeps(ctx)
+	if err != nil {
+		t.Fatalf("EnqueueDueSweeps: %v", err)
+	}
+	if enqueued != 1 {
+		t.Fatalf("EnqueueDueSweeps enqueued = %d, want 1", enqueued)
+	}
+	if executedByWorker.Load() != 0 {
+		t.Fatalf("EnqueueDueSweeps must not execute runner synchronously, got %d", executedByWorker.Load())
+	}
+	if st, f := checkConfig(allAgents[0]); st != "queued" || f != 0 {
+		t.Fatalf("enqueued stale agent = (%q, %d), want (queued, 0)", st, f)
+	}
+	if err := svc.RunScheduledSweep(ctx, acmeTenant, allAgents[0]); err != nil {
+		t.Fatalf("RunScheduledSweep: %v", err)
+	}
+	if executedByWorker.Load() != 1 {
+		t.Fatalf("RunScheduledSweep executed = %d, want 1", executedByWorker.Load())
+	}
+	if st, f := checkConfig(allAgents[0]); st != "succeeded" || f != 0 {
+		t.Fatalf("completed scheduled agent = (%q, %d), want (succeeded, 0)", st, f)
+	}
+
+	if _, err := env.pool.Exec(ctx, `
+UPDATE agent_look_around_configs
+SET last_status = 'running', last_run_at = $1
+WHERE tenant_id = $2 AND agent_actor_id = $3`, baseNow, acmeTenant, allAgents[0]); err != nil {
+		t.Fatalf("seed interrupted running config: %v", err)
+	}
+	if err := svc.ResumeInterruptedRuns(ctx); err != nil {
+		t.Fatalf("ResumeInterruptedRuns: %v", err)
+	}
+	if st, f := checkConfig(allAgents[0]); st != "idle" || f != 0 {
+		t.Fatalf("resumed agent = (%q, %d), want (idle, 0)", st, f)
 	}
 }

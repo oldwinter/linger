@@ -16,6 +16,10 @@ import { TabRegistry } from "../src/tab-registry.js";
 class FakeEvent<TArgs extends unknown[]> implements ChromeEvent<TArgs> {
   readonly #listeners = new Set<(...args: TArgs) => void>();
 
+  get size(): number {
+    return this.#listeners.size;
+  }
+
   addListener(callback: (...args: TArgs) => void): void {
     this.#listeners.add(callback);
   }
@@ -1832,5 +1836,199 @@ describe("ConnectionBroker", () => {
       (g) => g.color === "purple",
     );
     expect(purpleGroups).toEqual([]);
+  });
+
+  it("never leaks zombie sessions, ChromeListeners, or keepalive timers when a RelayChannel closes before or during attach", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeChrome();
+      const getPlatformInfoSpy = vi.spyOn(fake.api.runtime, "getPlatformInfo");
+      const setTitleSpy = vi.spyOn(fake.api.action, "setTitle");
+      const listeners = new ChromeListeners();
+      const registry = new TabRegistry(fake.api, listeners);
+      const groups = new TabGroupManager(fake.api, registry, listeners);
+      await Promise.all([registry.ready, groups.ready]);
+
+      // 1. Pre-closed RelayChannel passed into connectDirect must reject
+      // cleanly with zero leaked sessions, tabs, listeners, or keepalive timers.
+      const preClosedChannel = new FakeChannel();
+      preClosedChannel.close();
+      const broker = new ConnectionBroker(
+        fake.api,
+        registry,
+        groups,
+        listeners,
+        async () => preClosedChannel,
+      );
+
+      await expect(
+        broker.connectDirect("ws://127.0.0.1:41030/extension/preclosed", {
+          grantId: "grant-preclosed",
+          clientName: "Zombie Agent",
+          background: true,
+        }),
+      ).rejects.toThrow(/closed before session attached/u);
+
+      expect(broker.status()).toEqual([]);
+      expect(fake.tabs.size).toBe(0);
+      expect(fake.onCreated.size).toBe(0);
+      expect(fake.onDebuggerEvent.size).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(getPlatformInfoSpy).not.toHaveBeenCalled();
+
+      // 1b. Pre-closed RelayChannel passed into connectFromTab must also reject
+      // cleanly with zero leaked sessions, reservations, or timers.
+      const connectTabId = 777;
+      fake.tabs.set(connectTabId, {
+        id: connectTabId,
+        windowId: 1,
+        url: "chrome-extension://ext/connect.html",
+      });
+      await expect(
+        broker.connectFromTab(
+          connectTabId,
+          "ws://127.0.0.1:41030/extension/preclosed-tab",
+          {
+            grantId: "grant-preclosed-tab",
+            clientName: "Zombie Tab Agent",
+            background: true,
+          },
+        ),
+      ).rejects.toThrow(/closed before session attached/u);
+      expect(broker.status()).toEqual([]);
+      expect(registry.isReserved(connectTabId)).toBe(false);
+      expect(fake.onCreated.size).toBe(0);
+      expect(fake.onDebuggerEvent.size).toBe(0);
+      fake.tabs.delete(connectTabId);
+
+      // 2. Channel that flips closed=true silently (without firing onClose)
+      // while acquireInitialTab is awaiting must still clean up #sessions,
+      // remove the created tab, disable listeners, reset badge, orphan groups,
+      // and stop the 20s keepalive timer.
+      const orphanSpy = vi.spyOn(groups, "orphan");
+      const silentChannel: RelayChannel = {
+        closed: false,
+        sendEvent: () => {},
+        close: () => {
+          (silentChannel as { closed: boolean }).closed = true;
+        },
+      };
+      const origCreate = fake.api.tabs.create;
+      (fake.api.tabs as { create: ChromeApi["tabs"]["create"] }).create =
+        async (props) => {
+          const tab = await origCreate(props);
+          // Mark channel closed without invoking onClose (emulating missed close).
+          (silentChannel as { closed: boolean }).closed = true;
+          return tab;
+        };
+
+      const broker2 = new ConnectionBroker(
+        fake.api,
+        registry,
+        groups,
+        listeners,
+        async () => silentChannel,
+      );
+      await expect(
+        broker2.connectDirect("ws://127.0.0.1:41031/extension/silent-close", {
+          grantId: "grant-silent",
+          clientName: "Silent Close Agent",
+          background: true,
+        }),
+      ).rejects.toThrow(/Session closed while opening initial tab/u);
+      (fake.api.tabs as { create: ChromeApi["tabs"]["create"] }).create =
+        origCreate;
+
+      expect(broker2.status()).toEqual([]);
+      expect(fake.tabs.size).toBe(0);
+      expect(fake.onCreated.size).toBe(0);
+      expect(fake.onDebuggerEvent.size).toBe(0);
+      expect(setTitleSpy).toHaveBeenLastCalledWith({ title: "Linger" });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(orphanSpy).toHaveBeenCalledOnce();
+      expect(getPlatformInfoSpy).not.toHaveBeenCalled();
+      orphanSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forwards OOPIF executionContextDestroyed and primary executionContextsCleared events to Playwright", async () => {
+    const fake = createFakeChrome();
+    const listeners = new ChromeListeners();
+    const registry = new TabRegistry(fake.api, listeners);
+    const groups = new TabGroupManager(fake.api, registry, listeners);
+    await Promise.all([registry.ready, groups.ready]);
+
+    const channels: FakeChannel[] = [];
+    const broker = new ConnectionBroker(
+      fake.api,
+      registry,
+      groups,
+      listeners,
+      async () => {
+        const ch = new FakeChannel();
+        channels.push(ch);
+        return ch;
+      },
+    );
+
+    await broker.connectDirect("ws://127.0.0.1:41032/extension/oopif", {
+      grantId: "grant-oopif",
+      clientName: "OOPIF Agent",
+      background: true,
+    });
+    const tabId = broker.status()[0]!.tabIds[0]!;
+    await channels[0]!.onCommand!("chrome.debugger.attach", [{ tabId }, "1.3"]);
+
+    // Overlay mounted with executionContextId 77 on the primary session.
+    // An OOPIF destroying its own context id 77 must be forwarded to Playwright.
+    const beforeOopif = channels[0]!.events.length;
+    fake.onDebuggerEvent.emit(
+      { tabId, sessionId: "oopif-stripe-1" },
+      "Runtime.executionContextDestroyed",
+      { executionContextId: 77 },
+    );
+    expect(channels[0]!.events.slice(beforeOopif)).toEqual([
+      {
+        method: "chrome.debugger.onEvent",
+        params: [
+          { tabId, sessionId: "oopif-stripe-1" },
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 77 },
+        ],
+      },
+    ]);
+
+    // Main document navigation emits Runtime.executionContextsCleared: it must
+    // be forwarded to Playwright AND purge stale overlay context id 77 so a
+    // subsequent page context destroy with id 77 is also forwarded.
+    const beforeCleared = channels[0]!.events.length;
+    fake.onDebuggerEvent.emit(
+      { tabId },
+      "Runtime.executionContextsCleared",
+      {},
+    );
+    fake.onDebuggerEvent.emit({ tabId }, "Runtime.executionContextDestroyed", {
+      executionContextId: 77,
+    });
+    expect(channels[0]!.events.slice(beforeCleared)).toEqual([
+      {
+        method: "chrome.debugger.onEvent",
+        params: [{ tabId }, "Runtime.executionContextsCleared", {}],
+      },
+      {
+        method: "chrome.debugger.onEvent",
+        params: [
+          { tabId },
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 77 },
+        ],
+      },
+    ]);
+
+    broker.disconnectAll("cleanup");
   });
 });

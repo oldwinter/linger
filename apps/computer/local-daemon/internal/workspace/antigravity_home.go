@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,62 @@ const (
 var antigravitySeedFiles = []string{
 	antigravityOAuthTokenFile,
 	antigravitySettingsFile,
+}
+
+// antigravitySettingsAllowedKeys defines the strict allowlist of non-security
+// UI, model, and auth preference keys projected from the user's host
+// settings.json into an isolated Antigravity RuntimeHome. Auto-approve, YOLO,
+// personal MCP server, hook-disable, and permission keys are stripped.
+var antigravitySettingsAllowedKeys = map[string]struct{}{
+	"theme":            {},
+	"locale":           {},
+	"language":         {},
+	"colorScheme":      {},
+	"fontSize":         {},
+	"model":            {},
+	"defaultModel":     {},
+	"selectedModel":    {},
+	"preferredModel":   {},
+	"selectedAuthType": {},
+	"authType":         {},
+	"thoughtLevel":     {},
+	"reasoningEffort":  {},
+	"thinkingLevel":    {},
+}
+
+// sanitizeAntigravitySettings parses source as a JSON object and projects only
+// allowlisted scalar UI/model/auth keys, stripping auto-approve, personal MCP,
+// hook-disable, and any unknown keys. Malformed or non-object JSON fails closed
+// to an empty JSON object.
+func sanitizeAntigravitySettings(source []byte) []byte {
+	var parsed map[string]any
+	if err := json.Unmarshal(source, &parsed); err != nil || parsed == nil {
+		return []byte("{}")
+	}
+	projected := make(map[string]any)
+	for key, value := range parsed {
+		if _, allowed := antigravitySettingsAllowedKeys[key]; !allowed {
+			continue
+		}
+		if !isSafeAntigravitySettingScalar(value) {
+			continue
+		}
+		projected[key] = value
+	}
+	encoded, err := json.Marshal(projected)
+	if err != nil {
+		return []byte("{}")
+	}
+	return encoded
+}
+
+func isSafeAntigravitySettingScalar(value any) bool {
+	switch value.(type) {
+	case string, bool, float64:
+		return true
+	default:
+		return false
+	}
 }
 
 // AntigravityGeminiDir returns the isolated Gemini directory passed to
@@ -191,6 +248,9 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 		}
 		if data == nil {
 			continue
+		}
+		if name == antigravitySettingsFile {
+			data = sanitizeAntigravitySettings(data)
 		}
 		if err := privatefs.WriteFile(filepath.Join(appDataDir, name), data, true); err != nil {
 			return err
@@ -359,13 +419,14 @@ func reconcileAntigravitySettings(homeRoot *os.Root, appDataRel string, source [
 		return removeProjectionFile(homeRoot, settingsRel)
 	}
 
-	if destExists && destInfo.Mode().IsRegular() && destInfo.Size() == int64(len(source)) {
-		if existing, err := homeRoot.ReadFile(settingsRel); err == nil && bytes.Equal(existing, source) {
+	sanitized := sanitizeAntigravitySettings(source)
+	if destExists && destInfo.Mode().IsRegular() && destInfo.Size() == int64(len(sanitized)) {
+		if existing, err := homeRoot.ReadFile(settingsRel); err == nil && bytes.Equal(existing, sanitized) {
 			return nil
 		}
 	}
 	if err := retireOnce(); err != nil {
 		return err
 	}
-	return replaceProjectionFile(homeRoot, settingsRel, source)
+	return replaceProjectionFile(homeRoot, settingsRel, sanitized)
 }

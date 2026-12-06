@@ -48,8 +48,8 @@ func TestGetThreadFiltersDeletedCommentsAndReturnsVisibleFields(t *testing.T) {
 	if result.Selection.QuotedText != "selected" || result.Selection.ContextBefore != "before" || result.Selection.ContextAfter != "after" {
 		t.Fatalf("selection = %#v", result.Selection)
 	}
-	if comments.agentID != "agent_1" || comments.threadID != "thread_1" {
-		t.Fatalf("comment lookup authority = (%q, %q)", comments.agentID, comments.threadID)
+	if comments.agentID != "agent_1" || comments.threadID != "thread_1" || comments.getCalls != 1 {
+		t.Fatalf("comment lookup authority = (%q, %q) calls=%d", comments.agentID, comments.threadID, comments.getCalls)
 	}
 }
 
@@ -155,6 +155,82 @@ func TestDocumentCommentWritesRejectNonCanonicalInvocationID(t *testing.T) {
 	}
 }
 
+func TestCommentToolSecurityBoundariesAndFailClosedChecks(t *testing.T) {
+	invocationID := "agent-invocation-sha256:" + strings.Repeat("e", 64)
+
+	// 1. Nil principal or non-document target or empty DocumentID fails closed without panicking.
+	for name, auth := range map[string]agentauth.Authorization{
+		"nil principal": {DocumentID: "document_1", Target: agentauth.Target{Kind: "document", ID: "document_1"}},
+		"non-document target": {
+			Principal:  &agentcredential.Principal{CredentialID: "c", AgentID: "a", AgentActorID: "act", TenantID: "t"},
+			DocumentID: "document_1", Target: agentauth.Target{Kind: "room", ID: "room_1"},
+		},
+		"empty document id": {
+			Principal: &agentcredential.Principal{CredentialID: "c", AgentID: "a", AgentActorID: "act", TenantID: "t"},
+			Target:    agentauth.Target{Kind: "document", ID: ""},
+		},
+	} {
+		svc := NewCommentTool(
+			&fakeContextAuthorizer{authorization: auth},
+			&fakeCommentService{thread: document.Thread{ID: "thread_1", DocumentID: "", AnchorStatus: "attached"}},
+			&fakeDocumentMutator{},
+		)
+		if _, err := svc.GetThread(context.Background(), "token", "thread_1"); !errors.Is(err, ErrCommentToolForbidden) {
+			t.Fatalf("GetThread(%s) err=%v, want ErrCommentToolForbidden", name, err)
+		}
+		if _, err := svc.Reply(context.Background(), "token", ReplyInput{
+			ThreadID: "thread_1", InvocationID: invocationID, Segments: []Segment{{Type: "text", Content: "hi"}},
+		}); !errors.Is(err, ErrCommentToolForbidden) {
+			t.Fatalf("Reply(%s) err=%v, want ErrCommentToolForbidden", name, err)
+		}
+		if _, err := svc.ReplaceText(context.Background(), "token", ReplaceInput{
+			ThreadID: "thread_1", InvocationID: invocationID, Replacement: "hi",
+		}); !errors.Is(err, ErrCommentToolForbidden) {
+			t.Fatalf("ReplaceText(%s) err=%v, want ErrCommentToolForbidden", name, err)
+		}
+	}
+
+	// 2. Invalid thread ID / parent comment ID rejected as invalid input (400), not dependency (503).
+	validSvc := NewCommentTool(
+		&fakeContextAuthorizer{authorization: documentAuthorization()},
+		&fakeCommentService{thread: document.Thread{ID: "thread_1", DocumentID: "document_1", AnchorStatus: "attached"}},
+		&fakeDocumentMutator{},
+	)
+	if _, err := validSvc.GetThread(context.Background(), "token", "../escape"); !errors.Is(err, document.ErrCommentInvalidInput) {
+		t.Fatalf("GetThread invalid id err=%v, want ErrCommentInvalidInput", err)
+	}
+	if _, err := validSvc.Reply(context.Background(), "token", ReplyInput{
+		ThreadID: "thread_1", ParentCommentID: "../bad", InvocationID: invocationID,
+		Segments: []Segment{{Type: "text", Content: "hi"}},
+	}); !errors.Is(err, document.ErrCommentInvalidInput) {
+		t.Fatalf("Reply invalid parent id err=%v, want ErrCommentInvalidInput", err)
+	}
+
+	// 3. Thread ID mismatch from backing service rejected for Reply and ReplaceText.
+	mismatchedSvc := NewCommentTool(
+		&fakeContextAuthorizer{authorization: documentAuthorization()},
+		&fakeCommentService{thread: document.Thread{ID: "thread_other", DocumentID: "document_1", AnchorStatus: "attached"}},
+		&fakeDocumentMutator{},
+	)
+	if _, err := mismatchedSvc.Reply(context.Background(), "token", ReplyInput{
+		ThreadID: "thread_1", InvocationID: invocationID, Segments: []Segment{{Type: "text", Content: "hi"}},
+	}); !errors.Is(err, ErrCommentToolForbidden) {
+		t.Fatalf("Reply mismatched thread err=%v, want ErrCommentToolForbidden", err)
+	}
+
+	// 4. Unknown/incomplete replacement status returns ErrCommentToolDependency.
+	badStatusSvc := NewCommentTool(
+		&fakeContextAuthorizer{authorization: documentAuthorization()},
+		&fakeCommentService{thread: document.Thread{ID: "thread_1", DocumentID: "document_1", AnchorStatus: "attached"}},
+		&fakeDocumentMutator{result: document.CommentTextReplacementResult{}},
+	)
+	if _, err := badStatusSvc.ReplaceText(context.Background(), "token", ReplaceInput{
+		ThreadID: "thread_1", InvocationID: invocationID, Replacement: "hi",
+	}); !errors.Is(err, ErrCommentToolDependency) {
+		t.Fatalf("ReplaceText unknown status err=%v, want ErrCommentToolDependency", err)
+	}
+}
+
 func documentAuthorization() agentauth.Authorization {
 	return agentauth.Authorization{
 		Principal:  &agentcredential.Principal{CredentialID: "credential_1", AgentID: "agent_1", AgentActorID: "actor_1", TenantID: "tenant_1"},
@@ -180,9 +256,11 @@ type fakeCommentService struct {
 	err        error
 	agentID    string
 	threadID   string
+	getCalls   int
 }
 
 func (f *fakeCommentService) GetThreadForAgent(_ context.Context, agentID, threadID string) (document.Thread, error) {
+	f.getCalls++
 	f.agentID, f.threadID = agentID, threadID
 	return f.thread, f.err
 }

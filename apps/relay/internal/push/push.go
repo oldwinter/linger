@@ -6,6 +6,7 @@ package push
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,9 +22,12 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -40,16 +44,42 @@ const (
 	// PerDevicePerDay bounds alerts per day for one device, however many grants
 	// name it.
 	PerDevicePerDay = 300
+	// LiveActivityPerDevicePerMinute bounds Live Activity updates per minute
+	// for one device in an isolated bucket separate from ordinary alerts.
+	LiveActivityPerDevicePerMinute = 20
+	// LiveActivityPerDevicePerDay bounds Live Activity updates per day for one
+	// device in an isolated bucket separate from ordinary alerts.
+	LiveActivityPerDevicePerDay = 600
 	// GrantsPerMinute bounds grant requests per client address.
 	GrantsPerMinute = 20
 
-	grantLabel               = "linger-push-grant/1"
-	maxBody                  = 8 << 10
-	maxProviderResponseBytes = 64 << 10
-	maxAPNsCollapseIDBytes   = 64
-	minFCMTokenBytes         = 8
-	maxFCMTokenBytes         = 4096
-	defaultHTTPTimeout       = 15 * time.Second
+	// KindLiveActivity is the push kind for iOS APNs Live Activities and
+	// Android FCM ongoing progress notifications.
+	KindLiveActivity = "liveactivity"
+	// DefaultLiveActivityAttributesType is the default iOS ActivityAttributes
+	// Swift type name when starting a Live Activity.
+	DefaultLiveActivityAttributesType = "PocketHandoffActivityAttributes"
+	// LiveActivityEventStart starts a Live Activity via APNs push-to-start or
+	// creates an Android ongoing progress notification.
+	LiveActivityEventStart = "start"
+	// LiveActivityEventUpdate updates an active Live Activity or Android
+	// ongoing progress notification.
+	LiveActivityEventUpdate = "update"
+	// LiveActivityEventEnd ends an active Live Activity or dismisses an
+	// Android ongoing progress notification.
+	LiveActivityEventEnd = "end"
+
+	grantLabel                = "linger-push-grant/1"
+	maxBody                   = 8 << 10
+	maxProviderResponseBytes  = 64 << 10
+	maxAPNsCollapseIDBytes    = 64
+	minFCMTokenBytes          = 8
+	maxFCMTokenBytes          = 4096
+	defaultHTTPTimeout        = 15 * time.Second
+	defaultMaxRateBuckets     = 16384
+	maxLiveActivityAgentCount = 99
+	maxLiveActivityProgress   = 10000
+	maxLiveActivityLabelRunes = 32
 )
 
 // Provider identifies which push delivery backend handles a sealed token.
@@ -82,12 +112,48 @@ var ErrBackendNotConfigured = errors.New("push backend is not configured")
 var errRedirectsDisabled = errors.New("redirects are disabled")
 
 var (
-	expoTokenRE = regexp.MustCompile(`^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{8,128}\]$`)
-	apnsHexRE   = regexp.MustCompile(`^[0-9a-fA-F]{64,256}$`)
-	fcmTokenRE  = regexp.MustCompile(`^[A-Za-z0-9_\-:.]+$`)
-	hostIDRE    = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	idRE        = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,128}$`)
+	expoTokenRE            = regexp.MustCompile(`^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{8,128}\]$`)
+	apnsHexRE              = regexp.MustCompile(`^[0-9a-fA-F]{64,256}$`)
+	fcmTokenRE             = regexp.MustCompile(`^[A-Za-z0-9_\-:.]+$`)
+	hostIDRE               = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	idRE                   = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,128}$`)
+	liveActivityAttrTypeRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+	avatarKeyRE            = regexp.MustCompile(`^[a-z0-9_-]{1,48}$`)
 )
+
+// LiveActivityHandle holds the opaque routing identifiers embedded in a
+// Live Activity content state.
+type LiveActivityHandle struct {
+	HostID     string `json:"host_id"`
+	RoomID     string `json:"room_id"`
+	EventID    string `json:"event_id"`
+	DecisionID string `json:"decision_id,omitempty"`
+}
+
+// LiveActivityContentState holds the sanitized, zero-secret dynamic state
+// delivered to iOS Live Activities and Android ongoing progress notifications.
+type LiveActivityContentState struct {
+	ActiveCount       int                `json:"active_count"`
+	PrimaryAgentLabel string             `json:"primary_agent_label"`
+	PrimaryAvatarKey  string             `json:"primary_avatar_key"`
+	State             string             `json:"state"`
+	ProgressCurrent   int                `json:"progress_current"`
+	ProgressTotal     int                `json:"progress_total"`
+	NeedsYouCount     int                `json:"needs_you_count"`
+	RiskTier          string             `json:"risk_tier"`
+	Handle            LiveActivityHandle `json:"handle"`
+}
+
+// LiveActivity holds a validated, zero-secret Live Activity delivery payload.
+type LiveActivity struct {
+	Event          string
+	Timestamp      int64
+	DismissalDate  int64
+	AttributesType string
+	HostName       string
+	Handle         LiveActivityHandle
+	ContentState   LiveActivityContentState
+}
 
 // Alert holds one content-free push notification ready for backend delivery.
 type Alert struct {
@@ -97,12 +163,14 @@ type Alert struct {
 	Title string
 	// Body is the localized content-free notification body.
 	Body string
-	// Kind is the event kind ("message", "decision", or "terminal_blocked").
+	// Kind is the event kind ("message", "decision", "terminal_blocked", or "liveactivity").
 	Kind string
 	// Level is the notification interruption level ("active" or "time-sensitive").
 	Level string
 	// Data holds the opaque handle fields routed back to the mobile app.
 	Data map[string]string
+	// LiveActivity carries the sanitized payload when Kind is KindLiveActivity.
+	LiveActivity *LiveActivity
 }
 
 type backend interface {
@@ -135,6 +203,28 @@ var alerts = map[string]struct {
 
 const alertTitle = "Linger"
 
+var liveActivityStartBodies = map[string]string{
+	"en":    "Linger agents are active on your Mac",
+	"zh-CN": "Linger \u667a\u80fd\u4f53\u6b63\u5728\u4f60\u7684 Mac \u4e0a\u8fd0\u884c",
+}
+
+var validLiveActivityStates = map[string]struct{}{
+	"idle":          {},
+	"working":       {},
+	"look_around":   {},
+	"needs_you":     {},
+	"error":         {},
+	"waiting_quota": {},
+	"done":          {},
+}
+
+var validLiveActivityRiskTiers = map[string]struct{}{
+	"none":   {},
+	"low":    {},
+	"medium": {},
+	"high":   {},
+}
+
 // alertBody is the kind's text in the grant's language, or in English.
 func alertBody(kind, language string) string {
 	if body, ok := alerts[kind].body[language]; ok {
@@ -143,9 +233,16 @@ func alertBody(kind, language string) string {
 	return alerts[kind].body["en"]
 }
 
+func liveActivityStartAlertBody(language string) string {
+	if body, ok := liveActivityStartBodies[language]; ok {
+		return body
+	}
+	return liveActivityStartBodies["en"]
+}
+
 // ParseToken validates a push token and optional platform hint, returning the
-// canonical sealed form (ExponentPushToken[...], apns:<hex>, or fcm:<token>),
-// its target Provider, and the backend-native raw token.
+// canonical sealed form (ExponentPushToken[...], apns:<hex>, apns-la:<hex>,
+// or fcm:<token>), its target Provider, and the backend-native raw token.
 func ParseToken(raw, platform string) (canonical string, provider Provider, target string, ok bool) {
 	input := strings.TrimSpace(raw)
 	if input == "" {
@@ -153,7 +250,7 @@ func ParseToken(raw, platform string) (canonical string, provider Provider, targ
 	}
 	plat := strings.ToLower(strings.TrimSpace(platform))
 	switch plat {
-	case "", "expo", "ios", "apns", "android", "fcm":
+	case "", "expo", "ios", "apns", "android", "fcm", "ios_liveactivity", "apns_liveactivity", "liveactivity":
 	default:
 		return "", "", "", false
 	}
@@ -163,6 +260,19 @@ func ParseToken(raw, platform string) (canonical string, provider Provider, targ
 			return "", "", "", false
 		}
 		return input, ProviderExpo, input, true
+	}
+	if strings.HasPrefix(input, "apns-la:") {
+		switch plat {
+		case "", "ios", "apns", "ios_liveactivity", "apns_liveactivity", "liveactivity":
+		default:
+			return "", "", "", false
+		}
+		hexTok := strings.TrimPrefix(input, "apns-la:")
+		if len(hexTok)%2 != 0 || !apnsHexRE.MatchString(hexTok) {
+			return "", "", "", false
+		}
+		norm := strings.ToLower(hexTok)
+		return "apns-la:" + norm, ProviderAPNs, norm, true
 	}
 	if strings.HasPrefix(input, "apns:") {
 		if plat != "" && plat != "ios" && plat != "apns" {
@@ -195,6 +305,12 @@ func ParseToken(raw, platform string) (canonical string, provider Provider, targ
 		}
 		norm := strings.ToLower(input)
 		return "apns:" + norm, ProviderAPNs, norm, true
+	case "ios_liveactivity", "apns_liveactivity", "liveactivity":
+		if len(input)%2 != 0 || !apnsHexRE.MatchString(input) {
+			return "", "", "", false
+		}
+		norm := strings.ToLower(input)
+		return "apns-la:" + norm, ProviderAPNs, norm, true
 	case "android", "fcm":
 		if !isValidFCMToken(input) {
 			return "", "", "", false
@@ -203,6 +319,24 @@ func ParseToken(raw, platform string) (canonical string, provider Provider, targ
 	default:
 		return "", "", "", false
 	}
+}
+
+func isLiveActivityToken(canonical string) bool {
+	return strings.HasPrefix(canonical, "apns-la:")
+}
+
+func isTokenAllowedForKind(canonical string, provider Provider, kind string) bool {
+	if kind == KindLiveActivity {
+		switch provider {
+		case ProviderAPNs:
+			return isLiveActivityToken(canonical)
+		case ProviderFCM:
+			return true
+		default:
+			return false
+		}
+	}
+	return !isLiveActivityToken(canonical)
 }
 
 func isValidFCMToken(tok string) bool {
@@ -235,6 +369,9 @@ type Options struct {
 	Logger *slog.Logger
 	// ClientAddress picks the rate-limit key of a request.
 	ClientAddress func(*http.Request) string
+	// MaxRateBuckets bounds distinct keys tracked per rate-limit table; zero
+	// defaults to 16384.
+	MaxRateBuckets int
 	// Now overrides the clock for tests.
 	Now func() time.Time
 }
@@ -244,9 +381,15 @@ type Service struct {
 	key      []byte
 	options  Options
 	backends map[Provider]backend
-	mu       sync.Mutex
-	counters map[string]*counter
-	grants   map[string]*counter
+	counters *rateTable
+	grants   *rateTable
+}
+
+type rateTable struct {
+	mu         sync.Mutex
+	maxBuckets int
+	entries    map[string]*counter
+	lastSweep  time.Time
 }
 
 type counter struct {
@@ -254,6 +397,17 @@ type counter struct {
 	minuteCount int
 	day         time.Time
 	dayCount    int
+	lastSeen    time.Time
+}
+
+func newRateTable(maxBuckets int) *rateTable {
+	if maxBuckets <= 0 {
+		maxBuckets = defaultMaxRateBuckets
+	}
+	return &rateTable{
+		maxBuckets: maxBuckets,
+		entries:    map[string]*counter{},
+	}
 }
 
 type sealedGrant struct {
@@ -333,8 +487,8 @@ func New(options Options) (*Service, error) {
 		key:      append([]byte(nil), options.SealKey...),
 		options:  options,
 		backends: backends,
-		counters: map[string]*counter{},
-		grants:   map[string]*counter{},
+		counters: newRateTable(options.MaxRateBuckets),
+		grants:   newRateTable(options.MaxRateBuckets),
 	}, nil
 }
 
@@ -411,14 +565,181 @@ func (s *Service) handleGrant(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"grant": grant, "expires_at": expires.Format(time.RFC3339)})
 }
 
+type sendHandle struct {
+	HostID     string `json:"host_id"`
+	RoomID     string `json:"room_id"`
+	EventID    string `json:"event_id"`
+	DecisionID string `json:"decision_id,omitempty"`
+}
+
+type liveActivityAttributesRequest struct {
+	HostID   string `json:"host_id"`
+	HostName string `json:"host_name"`
+}
+
+type liveActivityContentStateRequest struct {
+	ActiveCount       int    `json:"active_count"`
+	PrimaryAgentLabel string `json:"primary_agent_label"`
+	PrimaryAvatarKey  string `json:"primary_avatar_key"`
+	State             string `json:"state"`
+	ProgressCurrent   int    `json:"progress_current"`
+	ProgressTotal     int    `json:"progress_total"`
+	NeedsYouCount     int    `json:"needs_you_count"`
+	RiskTier          string `json:"risk_tier"`
+}
+
+type liveActivityRequest struct {
+	Event          string                          `json:"event"`
+	Timestamp      int64                           `json:"timestamp"`
+	DismissalDate  int64                           `json:"dismissal_date"`
+	AttributesType string                          `json:"attributes_type"`
+	Attributes     *liveActivityAttributesRequest  `json:"attributes"`
+	ContentState   liveActivityContentStateRequest `json:"content_state"`
+}
+
 type sendRequest struct {
-	Grant  string `json:"grant"`
-	Kind   string `json:"kind"`
-	Handle struct {
-		HostID  string `json:"host_id"`
-		RoomID  string `json:"room_id"`
-		EventID string `json:"event_id"`
-	} `json:"handle"`
+	Grant        string               `json:"grant"`
+	Kind         string               `json:"kind"`
+	Handle       sendHandle           `json:"handle"`
+	LiveActivity *liveActivityRequest `json:"live_activity,omitempty"`
+}
+
+var (
+	liveActivityURLRe  = regexp.MustCompile(`(?i)\b(?:https?|wss?|file)://\S+`)
+	liveActivityPathRe = regexp.MustCompile(`(?:~[/\\]\S+|(?:\b[A-Za-z]:\\[^\s"']+)|(?:/(?:Users|home|etc|var|tmp|private|opt|srv|root|Volumes|Library|System)\b[^\s"']*))`)
+)
+
+func isBidiControlRune(r rune) bool {
+	return r == '\u061C' || r == '\u200E' || r == '\u200F' ||
+		(r >= '\u202A' && r <= '\u202E') ||
+		(r >= '\u2066' && r <= '\u2069')
+}
+
+func sanitizeLiveActivityLabel(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	valid := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(valid))
+	for _, r := range valid {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || isBidiControlRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := liveActivityURLRe.ReplaceAllString(b.String(), " ")
+	cleaned = liveActivityPathRe.ReplaceAllString(cleaned, " ")
+	trimmed := strings.Join(strings.Fields(cleaned), " ")
+	if utf8.RuneCountInString(trimmed) <= maxLiveActivityLabelRunes {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	return strings.TrimSpace(string(runes[:maxLiveActivityLabelRunes]))
+}
+
+func validateAndSanitizeLiveActivity(req *liveActivityRequest, handle sendHandle, now time.Time) (*LiveActivity, bool) {
+	if req == nil {
+		return nil, false
+	}
+	switch req.Event {
+	case LiveActivityEventStart, LiveActivityEventUpdate, LiveActivityEventEnd:
+	default:
+		return nil, false
+	}
+	if req.DismissalDate < 0 {
+		return nil, false
+	}
+	ts := req.Timestamp
+	if ts <= 0 {
+		ts = now.Unix()
+	}
+	var dismissalDate int64
+	if req.Event == LiveActivityEventEnd && req.DismissalDate > 0 {
+		dismissalDate = req.DismissalDate
+	}
+
+	if req.AttributesType != "" && !liveActivityAttrTypeRE.MatchString(req.AttributesType) {
+		return nil, false
+	}
+	attrType := ""
+	if req.Event == LiveActivityEventStart {
+		attrType = req.AttributesType
+		if attrType == "" {
+			attrType = DefaultLiveActivityAttributesType
+		}
+	}
+
+	hostName := ""
+	if req.Attributes != nil {
+		if req.Attributes.HostID != "" &&
+			(!hostIDRE.MatchString(req.Attributes.HostID) || req.Attributes.HostID != handle.HostID) {
+			return nil, false
+		}
+		hostName = sanitizeLiveActivityLabel(req.Attributes.HostName)
+	}
+
+	cs := req.ContentState
+	if cs.ActiveCount < 0 || cs.ActiveCount > maxLiveActivityAgentCount ||
+		cs.NeedsYouCount < 0 || cs.NeedsYouCount > maxLiveActivityAgentCount ||
+		cs.ProgressCurrent < 0 || cs.ProgressCurrent > maxLiveActivityProgress ||
+		cs.ProgressTotal < 0 || cs.ProgressTotal > maxLiveActivityProgress {
+		return nil, false
+	}
+
+	state := cs.State
+	if state == "" {
+		state = "idle"
+	} else if _, ok := validLiveActivityStates[state]; !ok {
+		return nil, false
+	}
+
+	riskTier := cs.RiskTier
+	if riskTier == "" {
+		riskTier = "none"
+	} else if _, ok := validLiveActivityRiskTiers[riskTier]; !ok {
+		return nil, false
+	}
+
+	if cs.PrimaryAvatarKey != "" && !avatarKeyRE.MatchString(cs.PrimaryAvatarKey) {
+		return nil, false
+	}
+
+	laHandle := LiveActivityHandle{
+		HostID:     handle.HostID,
+		RoomID:     handle.RoomID,
+		EventID:    handle.EventID,
+		DecisionID: handle.DecisionID,
+	}
+	return &LiveActivity{
+		Event:          req.Event,
+		Timestamp:      ts,
+		DismissalDate:  dismissalDate,
+		AttributesType: attrType,
+		HostName:       hostName,
+		Handle:         laHandle,
+		ContentState: LiveActivityContentState{
+			ActiveCount:       cs.ActiveCount,
+			PrimaryAgentLabel: sanitizeLiveActivityLabel(cs.PrimaryAgentLabel),
+			PrimaryAvatarKey:  cs.PrimaryAvatarKey,
+			State:             state,
+			ProgressCurrent:   cs.ProgressCurrent,
+			ProgressTotal:     cs.ProgressTotal,
+			NeedsYouCount:     cs.NeedsYouCount,
+			RiskTier:          riskTier,
+			Handle:            laHandle,
+		},
+	}, true
+}
+
+func liveActivityHighPriority(la *LiveActivity) bool {
+	if la == nil {
+		return false
+	}
+	return la.Event == LiveActivityEventStart ||
+		la.Event == LiveActivityEventEnd ||
+		la.ContentState.NeedsYouCount > 0 ||
+		la.ContentState.State == "needs_you"
 }
 
 func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -427,17 +748,43 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-	alert, ok := alerts[request.Kind]
-	if !ok || !idRE.MatchString(request.Handle.RoomID) || !idRE.MatchString(request.Handle.EventID) {
+	if !idRE.MatchString(request.Handle.RoomID) || !idRE.MatchString(request.Handle.EventID) ||
+		(request.Handle.DecisionID != "" && !idRE.MatchString(request.Handle.DecisionID)) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
+
+	now := s.options.Now()
+	isLiveActivity := request.Kind == KindLiveActivity
+	var (
+		alert struct {
+			level string
+			body  map[string]string
+		}
+		liveActivity *LiveActivity
+	)
+	if isLiveActivity {
+		var ok bool
+		liveActivity, ok = validateAndSanitizeLiveActivity(request.LiveActivity, request.Handle, now)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
+			return
+		}
+	} else {
+		var ok bool
+		alert, ok = alerts[request.Kind]
+		if !ok {
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
+			return
+		}
+	}
+
 	grant, err := s.open(request.Grant)
 	if err != nil || grant.HostID != request.Handle.HostID {
 		writeError(w, http.StatusUnauthorized, "GRANT_INVALID")
 		return
 	}
-	if s.options.Now().Unix() > grant.ExpiresAt {
+	if now.Unix() > grant.ExpiresAt {
 		writeError(w, http.StatusGone, "GRANT_EXPIRED")
 		return
 	}
@@ -446,26 +793,65 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "GRANT_INVALID")
 		return
 	}
+	if !isTokenAllowedForKind(grant.Token, provider, request.Kind) {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
 	if !s.HasBackend(provider) {
 		s.options.Logger.Warn("push.backend_not_configured", "provider", provider)
 		writeError(w, http.StatusServiceUnavailable, "BACKEND_NOT_CONFIGURED")
 		return
 	}
+
 	digest := sha256.Sum256([]byte(grant.Token))
-	if !s.allow(s.grants, hex.EncodeToString(digest[:]), PerDevicePerMinute, PerDevicePerDay) {
+	digestHex := hex.EncodeToString(digest[:])
+	bucketKey := "alert:" + digestHex
+	perMinute, perDay := PerDevicePerMinute, PerDevicePerDay
+	if isLiveActivity {
+		bucketKey = "la:" + digestHex
+		perMinute, perDay = LiveActivityPerDevicePerMinute, LiveActivityPerDevicePerDay
+	}
+	if !s.allow(s.grants, bucketKey, perMinute, perDay) {
 		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED")
 		return
 	}
-	status, err := s.deliver(r.Context(), provider, Alert{
-		Token: target,
-		Title: alertTitle,
-		Body:  alertBody(request.Kind, grant.Language),
-		Kind:  request.Kind,
-		Level: alert.level,
-		Data: map[string]string{
-			"kind": request.Kind, "host_id": request.Handle.HostID, "room_id": request.Handle.RoomID, "event_id": request.Handle.EventID,
-		},
-	})
+
+	var msg Alert
+	if isLiveActivity {
+		title := ""
+		body := ""
+		if liveActivity.Event == LiveActivityEventStart {
+			title = alertTitle
+			body = liveActivityStartAlertBody(grant.Language)
+		}
+		msg = Alert{
+			Token:        target,
+			Title:        title,
+			Body:         body,
+			Kind:         KindLiveActivity,
+			LiveActivity: liveActivity,
+		}
+	} else {
+		data := map[string]string{
+			"kind":     request.Kind,
+			"host_id":  request.Handle.HostID,
+			"room_id":  request.Handle.RoomID,
+			"event_id": request.Handle.EventID,
+		}
+		if request.Handle.DecisionID != "" {
+			data["decision_id"] = request.Handle.DecisionID
+		}
+		msg = Alert{
+			Token: target,
+			Title: alertTitle,
+			Body:  alertBody(request.Kind, grant.Language),
+			Kind:  request.Kind,
+			Level: alert.level,
+			Data:  data,
+		}
+	}
+
+	status, err := s.deliver(r.Context(), provider, msg)
 	switch {
 	case errors.Is(err, ErrBackendNotConfigured):
 		s.options.Logger.Warn("push.backend_not_configured", "provider", provider)
@@ -476,7 +862,16 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 	case status == DeliveryGone:
 		writeError(w, http.StatusGone, "DEVICE_NOT_REGISTERED")
 	default:
-		s.options.Logger.Info("push.delivered", "provider", provider, "kind", request.Kind)
+		if liveActivity != nil {
+			s.options.Logger.Info("push.delivered",
+				"provider", provider,
+				"kind", request.Kind,
+				"event", liveActivity.Event,
+				"state", liveActivity.ContentState.State,
+			)
+		} else {
+			s.options.Logger.Info("push.delivered", "provider", provider, "kind", request.Kind)
+		}
 		w.WriteHeader(http.StatusAccepted)
 	}
 }
@@ -498,6 +893,9 @@ type expoBackend struct {
 // Deliver sends one alert through Expo Push Service and reports whether the
 // device token is gone.
 func (b *expoBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, error) {
+	if msg.Kind == KindLiveActivity {
+		return DeliveryOK, errors.New("expo backend does not support liveactivity pushes")
+	}
 	// One notification per Room and kind: a new one replaces the last on
 	// iOS (collapseId) and Android (tag), and a Room's alerts group together.
 	room := msg.Data["kind"] + ":" + msg.Data["room_id"]
@@ -583,22 +981,87 @@ func (s *Service) open(encoded string) (sealedGrant, error) {
 }
 
 // allow counts one event under key against a per-minute and, when perDay is
-// positive, a per-day limit. Memory stays proportional to keys seen today.
-func (s *Service) allow(counters map[string]*counter, key string, perMinute, perDay int) bool {
-	now := s.options.Now()
-	minute := now.Truncate(time.Minute)
-	day := now.Truncate(24 * time.Hour)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for k, c := range counters {
-		if c.day.Before(day) && c.minute.Before(minute) {
-			delete(counters, k)
+// positive, a per-day limit. Memory is strictly bounded by table.maxBuckets
+// with periodic expiration sweeps and oldest-first eviction under pressure.
+func (s *Service) allow(table *rateTable, key string, perMinute, perDay int) bool {
+	return table.allow(key, s.options.Now(), perMinute, perDay)
+}
+
+func (t *rateTable) sweepExpiredLocked(now, minute, day time.Time, hasDayLimit bool) {
+	for k, c := range t.entries {
+		if hasDayLimit {
+			if c.day.Before(day) && c.minute.Before(minute) {
+				delete(t.entries, k)
+			}
+		} else if c.minute.Before(minute) {
+			delete(t.entries, k)
 		}
 	}
-	c := counters[key]
+	t.lastSweep = now
+}
+
+func (t *rateTable) evictExcessLocked(minute time.Time, hasDayLimit bool) {
+	target := (t.maxBuckets * 3) / 4
+	if target >= t.maxBuckets {
+		target = t.maxBuckets - 1
+	}
+	if target < 0 {
+		target = 0
+	}
+	if hasDayLimit {
+		for k, c := range t.entries {
+			if len(t.entries) <= target {
+				return
+			}
+			if c.minute.Before(minute) && c.dayCount <= 1 {
+				delete(t.entries, k)
+			}
+		}
+	}
+	if len(t.entries) <= target {
+		return
+	}
+	type agedCounter struct {
+		key      string
+		lastSeen time.Time
+	}
+	aged := make([]agedCounter, 0, len(t.entries))
+	for k, c := range t.entries {
+		aged = append(aged, agedCounter{key: k, lastSeen: c.lastSeen})
+	}
+	slices.SortFunc(aged, func(a, b agedCounter) int {
+		return cmp.Compare(a.lastSeen.UnixNano(), b.lastSeen.UnixNano())
+	})
+	drop := len(t.entries) - target
+	for i := range drop {
+		delete(t.entries, aged[i].key)
+	}
+}
+
+func (t *rateTable) allow(key string, now time.Time, perMinute, perDay int) bool {
+	minute := now.Truncate(time.Minute)
+	day := now.Truncate(24 * time.Hour)
+	hasDayLimit := perDay > 0
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.lastSweep.IsZero() {
+		t.lastSweep = now
+	} else if now.Sub(t.lastSweep) >= time.Minute || now.Before(t.lastSweep) {
+		t.sweepExpiredLocked(now, minute, day, hasDayLimit)
+	}
+
+	c := t.entries[key]
 	if c == nil {
+		if len(t.entries) >= t.maxBuckets {
+			t.sweepExpiredLocked(now, minute, day, hasDayLimit)
+			if len(t.entries) >= t.maxBuckets {
+				t.evictExcessLocked(minute, hasDayLimit)
+			}
+		}
 		c = &counter{}
-		counters[key] = c
+		t.entries[key] = c
 	}
 	if !c.minute.Equal(minute) {
 		c.minute, c.minuteCount = minute, 0
@@ -606,12 +1069,19 @@ func (s *Service) allow(counters map[string]*counter, key string, perMinute, per
 	if !c.day.Equal(day) {
 		c.day, c.dayCount = day, 0
 	}
-	if c.minuteCount >= perMinute || (perDay > 0 && c.dayCount >= perDay) {
+	c.lastSeen = now
+	if c.minuteCount >= perMinute || (hasDayLimit && c.dayCount >= perDay) {
 		return false
 	}
 	c.minuteCount++
 	c.dayCount++
 	return true
+}
+
+func (t *rateTable) len() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.entries)
 }
 
 // hardenHTTPClient returns a cloned HTTP client with strict timeouts,

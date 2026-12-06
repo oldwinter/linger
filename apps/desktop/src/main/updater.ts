@@ -11,6 +11,7 @@ import {
   access,
   chmod,
   copyFile,
+  cp,
   lstat,
   mkdir,
   open,
@@ -19,6 +20,7 @@ import {
   realpath,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -87,7 +89,7 @@ export interface UpdaterOptions {
   readonly arch: string;
   // Without one (development) the updater asks no feed.
   readonly install: UpdateInstall | undefined;
-  // Downloads live here until they are installed.
+  // Downloads and macOS update stages and replaced bundles live here until cleaned up.
   readonly downloadDirectory: string;
   // Directory where Windows apply helper logs are preserved across restarts
   // (e.g. <userData>/logs for DiagnosticsModule).
@@ -100,6 +102,9 @@ export interface UpdaterOptions {
   // Stops modules and quits without relaunching: the setup program, already
   // running, replaces the files and starts the new version.
   readonly quit: () => Promise<void>;
+  // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
+  // Now") install so active runs do not block applying a staged update.
+  readonly stopTasksBeforeUpdate?: () => Promise<void>;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -111,8 +116,8 @@ export interface UpdaterOptions {
   ) => Promise<void>;
   // Defaults to updateFetch, not the global fetch.
   readonly fetch?: (url: URL) => Promise<Response>;
-  // Unpacks the archive into `directory`: on macOS the folder holding the
-  // app bundle, on Windows the staged app folder itself.
+  // Unpacks the archive into `directory`: on macOS the staging folder holding
+  // the app bundle, on Windows the staged app folder itself.
   readonly extract?: (archive: string, directory: string) => Promise<void>;
   // Verifies the macOS code signature and Team ID / signing authority of a
   // staged app bundle against the running app bundle. Defaults to running
@@ -166,6 +171,7 @@ type StagedUpdate =
       readonly installDir: string;
       readonly version: string;
       readonly pkg: UpdatePackage;
+      readonly helperSha256: string;
     }
   | {
       readonly mode: "windows-setup";
@@ -192,6 +198,12 @@ const MAX_INFO_PLIST_BYTES = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
 const HASH_CONCURRENCY = 8;
+const MAX_SYMLINK_HOPS = 40;
+const FORBIDDEN_MANIFEST_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 export class UpdateError extends Error {}
 
@@ -266,13 +278,13 @@ export async function verifyMacAppBundleSignature(
   runCodesign: CodesignRunner = defaultCodesignRunner,
 ): Promise<void> {
   try {
-    await runCodesign(["--verify", "--deep", "--strict", stagedApp]);
+    await runCodesign(["--verify", "--deep", "--strict", "--", stagedApp]);
   } catch {
     throw new UpdateError("Staged app bundle failed codesign verification");
   }
   let runningInfo: CodesignDetails | undefined;
   try {
-    const out = await runCodesign(["-dvv", runningApp]);
+    const out = await runCodesign(["-dvv", "--", runningApp]);
     runningInfo = parseCodesignDetails(`${out.stdout}\n${out.stderr}`);
   } catch {
     // Unsigned local development bundles have no signing identity to compare.
@@ -286,7 +298,7 @@ export async function verifyMacAppBundleSignature(
   }
   let stagedInfo: CodesignDetails;
   try {
-    const out = await runCodesign(["-dvv", stagedApp]);
+    const out = await runCodesign(["-dvv", "--", stagedApp]);
     stagedInfo = parseCodesignDetails(`${out.stdout}\n${out.stderr}`);
   } catch {
     throw new UpdateError(
@@ -301,13 +313,28 @@ export async function verifyMacAppBundleSignature(
       "Staged app bundle Team ID does not match the running app",
     );
   }
+  if (!runningInfo.adhoc && stagedInfo.adhoc) {
+    throw new UpdateError(
+      "Staged app bundle cannot downgrade to an ad-hoc signature",
+    );
+  }
   if (
     runningInfo.authorities.length > 0 &&
-    (stagedInfo.authorities.length === 0 ||
-      stagedInfo.authorities[0] !== runningInfo.authorities[0])
+    (stagedInfo.authorities.length !== runningInfo.authorities.length ||
+      runningInfo.authorities.some(
+        (authority, index) => stagedInfo.authorities[index] !== authority,
+      ))
   ) {
     throw new UpdateError(
       "Staged app bundle signing authority does not match the running app",
+    );
+  }
+  if (
+    runningInfo.identifier &&
+    stagedInfo.identifier !== runningInfo.identifier
+  ) {
+    throw new UpdateError(
+      "Staged app bundle identifier does not match the running app",
     );
   }
 }
@@ -386,6 +413,18 @@ async function readBundleExecutableName(
     ) {
       throw new UpdateError("Update package Contents/Info.plist is invalid");
     }
+    if (process.platform !== "win32") {
+      if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
+        throw new UpdateError(
+          "Update package Contents/Info.plist is not owned by the current user",
+        );
+      }
+      if ((fdInfo.mode & 0o6000) !== 0) {
+        throw new UpdateError(
+          "Update package Contents/Info.plist has unsafe permissions",
+        );
+      }
+    }
     bytes = await handle.readFile();
   } finally {
     await handle.close();
@@ -401,6 +440,7 @@ async function readBundleExecutableName(
           "raw",
           "-o",
           "-",
+          "--",
           infoPlistPath,
         ]);
         executableName = String(stdout ?? "").replace(/\r?\n$/, "");
@@ -492,14 +532,17 @@ async function sha256RegularFileNoFollow(
     if (!fdInfo.isFile()) {
       throw new UpdateError("Staged app bundle entry is not a regular file");
     }
-    if (
-      process.platform !== "win32" &&
-      expectedUid !== undefined &&
-      fdInfo.uid !== expectedUid
-    ) {
-      throw new UpdateError(
-        "Staged app bundle contains an entry owned by another user",
-      );
+    if (process.platform !== "win32") {
+      if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
+        throw new UpdateError(
+          "Staged app bundle contains an entry owned by another user",
+        );
+      }
+      if ((fdInfo.mode & 0o6000) !== 0) {
+        throw new UpdateError(
+          "Staged app bundle contains an entry with unsafe permissions",
+        );
+      }
     }
     const hash = createHash("sha256");
     let size = 0;
@@ -516,13 +559,69 @@ async function sha256RegularFileNoFollow(
   }
 }
 
+async function verifyDanglingSymlinkTargetInside(
+  dir: string,
+  rawTarget: string,
+  realAppRoot: string,
+  isInside: (candidate: string, root: string) => boolean,
+): Promise<void> {
+  let currentReal = await realpath(dir);
+  if (!isInside(currentReal, realAppRoot)) {
+    throw new UpdateError(
+      "Staged app bundle contains a symlink escaping the app bundle",
+    );
+  }
+  const remaining = rawTarget.split("/");
+  let hops = 0;
+  while (remaining.length > 0) {
+    const segment = remaining.shift()!;
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      currentReal = path.dirname(currentReal);
+      if (!isInside(currentReal, realAppRoot)) {
+        throw new UpdateError(
+          "Staged app bundle contains a symlink escaping the app bundle",
+        );
+      }
+      continue;
+    }
+    const nextPath = path.join(currentReal, segment);
+    if (!isInside(nextPath, realAppRoot)) {
+      throw new UpdateError(
+        "Staged app bundle contains a symlink escaping the app bundle",
+      );
+    }
+    const nextInfo = await lstat(nextPath).catch(() => undefined);
+    if (nextInfo?.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) {
+        throw new UpdateError("Staged app bundle contains a symlink loop");
+      }
+      const nextTarget = await readlink(nextPath);
+      if (!nextTarget || path.isAbsolute(nextTarget)) {
+        throw new UpdateError(
+          "Staged app bundle contains a symlink escaping the app bundle",
+        );
+      }
+      remaining.unshift(...nextTarget.split("/"));
+    } else {
+      currentReal = nextPath;
+    }
+  }
+  if (!isInside(currentReal, realAppRoot)) {
+    throw new UpdateError(
+      "Staged app bundle contains a symlink escaping the app bundle",
+    );
+  }
+}
+
 async function computeBundleTreeManifest(
   appDir: string,
   expectedUid: number | undefined,
 ): Promise<StagedBundleTreeManifest> {
   const appRoot = path.resolve(appDir);
   const realAppRoot = await realpath(appRoot);
-  const entries: Record<string, string> = {};
+  const entries = Object.create(null) as Record<string, string>;
   const regularFiles: {
     readonly relPosix: string;
     readonly fullPath: string;
@@ -537,14 +636,17 @@ async function computeBundleTreeManifest(
       const fullPath = path.join(dir, name);
       const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
       const info = await lstat(fullPath);
-      if (
-        process.platform !== "win32" &&
-        expectedUid !== undefined &&
-        info.uid !== expectedUid
-      ) {
-        throw new UpdateError(
-          "Staged app bundle contains an entry owned by another user",
-        );
+      if (process.platform !== "win32") {
+        if (expectedUid !== undefined && info.uid !== expectedUid) {
+          throw new UpdateError(
+            "Staged app bundle contains an entry owned by another user",
+          );
+        }
+        if (!info.isSymbolicLink() && (info.mode & 0o6000) !== 0) {
+          throw new UpdateError(
+            "Staged app bundle contains an entry with unsafe permissions",
+          );
+        }
       }
       if (info.isSymbolicLink()) {
         const rawTarget = await readlink(fullPath);
@@ -574,12 +676,12 @@ async function computeBundleTreeManifest(
               "Staged app bundle contains an invalid symlink",
             );
           }
-          const parentReal = await realpath(dir);
-          if (!isInside(parentReal, realAppRoot)) {
-            throw new UpdateError(
-              "Staged app bundle contains a symlink escaping the app bundle",
-            );
-          }
+          await verifyDanglingSymlinkTargetInside(
+            dir,
+            rawTarget,
+            realAppRoot,
+            isInside,
+          );
         }
         entries[relPosix] = `symlink:${rawTarget}`;
       } else if (info.isDirectory()) {
@@ -618,7 +720,7 @@ async function computeBundleTreeManifest(
     ),
   );
 
-  const sortedEntries: Record<string, string> = {};
+  const sortedEntries = Object.create(null) as Record<string, string>;
   for (const key of Object.keys(entries).sort()) {
     sortedEntries[key] = entries[key]!;
   }
@@ -653,8 +755,17 @@ function parseTreeManifest(
   const rawEntries = candidate.entries as Record<string, unknown>;
   const keys = Object.keys(rawEntries);
   if (keys.length === 0) return undefined;
-  const validated: Record<string, string> = {};
+  const validated = Object.create(null) as Record<string, string>;
   for (const key of keys.sort()) {
+    if (
+      !key ||
+      FORBIDDEN_MANIFEST_KEYS.has(key) ||
+      key.startsWith("/") ||
+      key.includes("\0") ||
+      key.split("/").includes("..")
+    ) {
+      return undefined;
+    }
     const entryVal = rawEntries[key];
     if (typeof entryVal !== "string") return undefined;
     validated[key] = entryVal;
@@ -678,7 +789,12 @@ function manifestsMatch(
   const actualKeys = Object.keys(actual.entries);
   if (expectedKeys.length !== actualKeys.length) return false;
   for (const key of expectedKeys) {
-    if (expected.entries[key] !== actual.entries[key]) return false;
+    if (
+      !Object.hasOwn(actual.entries, key) ||
+      expected.entries[key] !== actual.entries[key]
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -728,6 +844,12 @@ async function readStagedBundleMetadata(
     ) {
       throw new UpdateError("Staged update metadata is invalid");
     }
+    verifyPosixOwnerAndMode(
+      fdInfo,
+      expectedUid,
+      0o077,
+      "Staged update metadata",
+    );
     text = await handle.readFile("utf8");
   } finally {
     await handle.close();
@@ -806,10 +928,32 @@ async function readBoundedResponseBytes(
   return Buffer.concat(chunks, total);
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeTarRelativeSegments(normalizedPath: string): string[] {
+  const rawSegments = normalizedPath.split("/");
+  const segments: string[] = [];
+  for (const segment of rawSegments) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      throw new UpdateError("Update archive contains an unsafe entry path");
+    }
+    segments.push(segment);
+  }
+  return segments;
+}
+
 /**
  * Inspects `tar -tvzf` verbose output before extraction and rejects archive
- * entries that use absolute paths, `..` traversal segments, or symlink/hardlink
- * targets escaping `destinationDir`.
+ * entries that use absolute paths, `..` traversal segments, SUID/SGID bits,
+ * ambiguous link delimiters, entries traversing through declared symlinks, or
+ * direct/chained symlink or hardlink targets escaping `destinationDir`.
  */
 export function validateTarListing(
   listing: string,
@@ -828,6 +972,18 @@ export function validateTarListing(
     /^[bcdlhps-][rwxstST-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\d+\s+\S+\s+(.+)$/;
   const gnuTarRe =
     /^[bcdlhps-][rwxstST-]{9}[.+@]?\s+\S+\/\S+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/;
+  const declaredSymlinks = new Map<string, string>();
+  const assertNoSymlinkAncestor = (segments: readonly string[]): void => {
+    let prefix = "";
+    for (let i = 0; i < segments.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segments[i]}` : segments[i]!;
+      if (declaredSymlinks.has(prefix)) {
+        throw new UpdateError(
+          "Update archive entry traverses through a symlink",
+        );
+      }
+    }
+  };
   for (const rawLine of listing.split(/\r?\n/)) {
     const line = rawLine.trimEnd();
     if (!line) continue;
@@ -842,6 +998,12 @@ export function validateTarListing(
         `Update archive contains an unsupported entry type (${typeChar})`,
       );
     }
+    const modeBits = line.slice(1, 10);
+    if (/[sS]/.test(modeBits)) {
+      throw new UpdateError(
+        "Update archive contains an entry with SUID/SGID permissions",
+      );
+    }
     const match = bsdTarRe.exec(line) ?? gnuTarRe.exec(line);
     if (!match?.[1]) {
       throw new UpdateError("Update archive contains an unreadable entry");
@@ -851,7 +1013,7 @@ export function validateTarListing(
     let linkTarget: string | undefined;
     if (typeChar === "l") {
       const arrow = rest.indexOf(" -> ");
-      if (arrow < 0) {
+      if (arrow < 0 || arrow !== rest.lastIndexOf(" -> ")) {
         throw new UpdateError(
           "Update archive contains an invalid symlink entry",
         );
@@ -860,7 +1022,7 @@ export function validateTarListing(
       linkTarget = rest.slice(arrow + 4);
     } else if (typeChar === "h") {
       const marker = rest.indexOf(" link to ");
-      if (marker < 0) {
+      if (marker < 0 || marker !== rest.lastIndexOf(" link to ")) {
         throw new UpdateError(
           "Update archive contains an invalid hardlink entry",
         );
@@ -871,13 +1033,15 @@ export function validateTarListing(
     const normalizedPath = entryPath.replace(/\\/g, "/");
     if (
       !normalizedPath ||
-      normalizedPath.includes("\0") ||
+      hasControlChar(normalizedPath) ||
       normalizedPath.startsWith("/") ||
       /^[A-Za-z]:/.test(normalizedPath) ||
       normalizedPath.split("/").includes("..")
     ) {
       throw new UpdateError("Update archive contains an unsafe entry path");
     }
+    const entrySegments = normalizeTarRelativeSegments(normalizedPath);
+    assertNoSymlinkAncestor(entrySegments);
     const entryTarget = path.resolve(resolvedDest, normalizedPath);
     if (!isInside(entryTarget)) {
       throw new UpdateError("Update archive entry escapes staging directory");
@@ -886,11 +1050,15 @@ export function validateTarListing(
       const normalizedLink = linkTarget.replace(/\\/g, "/");
       if (
         !normalizedLink ||
-        normalizedLink.includes("\0") ||
+        hasControlChar(normalizedLink) ||
         normalizedLink.startsWith("/") ||
         /^[A-Za-z]:/.test(normalizedLink)
       ) {
         throw new UpdateError("Update archive contains an unsafe link target");
+      }
+      if (typeChar === "h") {
+        const hardlinkSegments = normalizeTarRelativeSegments(normalizedLink);
+        assertNoSymlinkAncestor(hardlinkSegments);
       }
       const resolvedLink =
         typeChar === "l"
@@ -899,22 +1067,65 @@ export function validateTarListing(
       if (!isInside(resolvedLink)) {
         throw new UpdateError("Update archive link escapes staging directory");
       }
+      if (typeChar === "l" && entrySegments.length > 0) {
+        declaredSymlinks.set(entrySegments.join("/"), normalizedLink);
+      }
+    }
+  }
+
+  // Pass 2: virtually resolve every declared symlink against the complete map
+  // of declared symlinks so multi-hop symlink chains (including forward
+  // references) cannot resolve outside `destinationDir`.
+  for (const [linkKey, initialTarget] of declaredSymlinks) {
+    const stack = linkKey.split("/").slice(0, -1);
+    const remaining = initialTarget.split("/");
+    let hops = 0;
+    while (remaining.length > 0) {
+      const segment = remaining.shift()!;
+      if (!segment || segment === ".") continue;
+      if (segment === "..") {
+        if (stack.length === 0) {
+          throw new UpdateError(
+            "Update archive link escapes staging directory",
+          );
+        }
+        stack.pop();
+        continue;
+      }
+      stack.push(segment);
+      const currentKey = stack.join("/");
+      const chainedTarget = declaredSymlinks.get(currentKey);
+      if (chainedTarget !== undefined) {
+        hops += 1;
+        if (hops > MAX_SYMLINK_HOPS) {
+          throw new UpdateError("Update archive contains a symlink loop");
+        }
+        stack.pop();
+        remaining.unshift(...chainedTarget.split("/"));
+      }
     }
   }
 }
 
 // /usr/bin/tar keeps the symlinks and code signatures inside the bundle.
 const untar = async (archive: string, directory: string): Promise<void> => {
-  const { stdout } = await run("/usr/bin/tar", ["-tvzf", archive], {
+  const resolvedArchive = path.resolve(archive);
+  const resolvedDirectory = path.resolve(directory);
+  const archiveInfo = await lstat(resolvedArchive).catch(() => undefined);
+  if (!archiveInfo || archiveInfo.isSymbolicLink() || !archiveInfo.isFile()) {
+    throw new UpdateError("Update archive is missing or not a regular file");
+  }
+  const { stdout } = await run("/usr/bin/tar", ["-tvzf", resolvedArchive], {
     maxBuffer: 32 * 1024 * 1024,
   });
-  validateTarListing(String(stdout ?? ""), directory);
+  validateTarListing(String(stdout ?? ""), resolvedDirectory);
   await run("/usr/bin/tar", [
     "--no-same-owner",
+    "--no-same-permissions",
     "-xzf",
-    archive,
+    resolvedArchive,
     "-C",
-    directory,
+    resolvedDirectory,
   ]);
 };
 
@@ -929,7 +1140,9 @@ const unpackWindowsApp = (
     platform: platform as NodeJS.Platform,
   });
 
-const verifyStagedWindowsApp = async (appDir: string): Promise<void> => {
+const verifyStagedWindowsApp = async (
+  appDir: string,
+): Promise<{ readonly helperSha256: string }> => {
   const resourcesDir = path.join(appDir, "resources");
   const computerDir = path.join(resourcesDir, "computer");
   const exePath = path.join(appDir, "LingerX.exe");
@@ -941,16 +1154,35 @@ const verifyStagedWindowsApp = async (appDir: string): Promise<void> => {
     lstat(exePath).catch(() => undefined),
     lstat(helperPath).catch(() => undefined),
   ]);
-  if (!appStat?.isDirectory())
+  if (!appStat?.isDirectory() || appStat.isSymbolicLink())
     throw new UpdateError("Update package has no LingerX folder");
-  if (!resStat?.isDirectory() || !compStat?.isDirectory())
+  if (
+    !resStat?.isDirectory() ||
+    resStat.isSymbolicLink() ||
+    !compStat?.isDirectory() ||
+    compStat.isSymbolicLink()
+  )
     throw new UpdateError("Update package has an invalid helper directory");
-  if (!exeStat?.isFile())
+  if (!exeStat?.isFile() || exeStat.isSymbolicLink() || exeStat.size <= 0)
     throw new UpdateError("Update package has no LingerX.exe");
-  if (!helperStat?.isFile())
+  if (
+    !helperStat?.isFile() ||
+    helperStat.isSymbolicLink() ||
+    helperStat.size <= 0
+  )
     throw new UpdateError("Update package has no update helper");
+  const hashed = await sha256RegularFileNoFollow(helperPath, undefined);
+  return { helperSha256: hashed.sha256 };
 };
 
+function isExdev(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "EXDEV";
+}
+
+function isPermissionDenied(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EACCES" || code === "EPERM";
+}
 // Self-update without Squirrel: a signed manifest in the newest GitHub
 // Release (or a feed with the same layout), a sha256-checked package from
 // that same release, and an install that waits for running tasks. Sign-in and
@@ -967,6 +1199,7 @@ export class UpdaterModule implements Module {
   #timer: NodeJS.Timeout | undefined;
   #cleanupTimer: NodeJS.Timeout | undefined;
   #cleanupOnce: Promise<void> | undefined;
+  #cleanupRunning = false;
   #checking: Promise<void> | undefined;
   #checkAbort: AbortController | undefined;
   #prepareAbort: AbortController | undefined;
@@ -977,8 +1210,10 @@ export class UpdaterModule implements Module {
   #suppressedCheckFailures = 0;
   #allowPreserveStaged = true;
   #preservedStaged = false;
+  readonly #activePaths = new Set<string>();
   readonly #announced = new Set<string>();
   readonly #unsubscribe: (() => void)[] = [];
+  #waitOff: (() => void) | undefined;
 
   constructor(options: UpdaterOptions) {
     this.#options = options;
@@ -999,6 +1234,7 @@ export class UpdaterModule implements Module {
     this.#cleanupTimer = undefined;
     this.#allowPreserveStaged = true;
     this.#preservedStaged = false;
+    if (!this.#cleanupRunning) this.#cleanupOnce = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
     if (!this.#options.install) return;
     const fallbackDelay = Math.max(
@@ -1050,7 +1286,25 @@ export class UpdaterModule implements Module {
     this.#prepareAbort?.abort();
     this.#prepareAbort = undefined;
     this.#checking = undefined;
+    this.#clearWaitListener();
     for (const off of this.#unsubscribe.splice(0)) off();
+  }
+
+  #clearWaitListener(): void {
+    const off = this.#waitOff;
+    if (!off) return;
+    this.#waitOff = undefined;
+    off();
+    const index = this.#unsubscribe.indexOf(off);
+    if (index >= 0) this.#unsubscribe.splice(index, 1);
+  }
+
+  // Cancels a deferred "waiting for tasks" update and returns to "ready" so
+  // the user can choose to update later or force-install immediately.
+  cancelWait(): void {
+    if (this.#stopped || this.#state.kind !== "waiting") return;
+    this.#clearWaitListener();
+    this.#setState({ kind: "ready", version: this.#state.version });
   }
 
   state(): UpdateState {
@@ -1096,28 +1350,48 @@ export class UpdaterModule implements Module {
   }
 
   // "Restart to Update" or "Download". With tasks running, the restart
-  // waits for them.
-  async install(): Promise<void> {
+  // waits for them unless `options.force` is set, in which case running tasks
+  // are stopped first and the update installs immediately.
+  async install(options?: { readonly force?: boolean }): Promise<void> {
+    if (this.#stopped || !this.#ctx) return;
     const state = this.#state;
     if (state.kind === "available") {
       await this.#options.openExternal(state.url);
       return;
     }
     if (state.kind !== "ready" && state.kind !== "waiting") return;
-    const runtime = this.#ctx!.get<ComputerDaemonModule>("ComputerDaemon");
-    if (runtime.running() > 0) {
+    const force = options?.force === true;
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    if (runtime.running() > 0 && !force) {
       if (state.kind === "waiting") return;
       this.#setState({ kind: "waiting", version: state.version });
-      const off = this.#ctx!.bus.on("runtime.activity", (running) => {
+      const off = this.#ctx.bus.on("runtime.activity", (running) => {
         if (running !== 0) return;
-        off();
+        this.#clearWaitListener();
         void this.install();
       });
+      this.#waitOff = off;
       this.#unsubscribe.push(off);
       return;
     }
+    this.#clearWaitListener();
     this.#setState({ kind: "installing", version: state.version });
-    this.#ctx!.log.info("update.installing", { version: state.version });
+    this.#ctx.log.info("update.installing", {
+      version: state.version,
+      ...(force ? { forced: true } : {}),
+    });
+    if (force && runtime.running() > 0 && this.#options.stopTasksBeforeUpdate) {
+      this.#ctx.log.info("update.stopping_tasks_for_force_install", {
+        version: state.version,
+        running: runtime.running(),
+      });
+      await this.#options.stopTasksBeforeUpdate().catch((error) => {
+        this.#ctx?.log.warn("update.stop_tasks_before_update_failed", {
+          error: String(error),
+        });
+      });
+      if (this.#stopped) return;
+    }
     try {
       if (this.#staged?.mode === "windows-archive") {
         await this.#runWindowsArchiveApply();
@@ -1203,91 +1477,112 @@ export class UpdaterModule implements Module {
         return;
       }
       if (this.#generation !== generation) return;
-      let staged: StagedUpdate | undefined;
       if (install.kind === "app-bundle") {
-        const reusedPath = await this.#findReusableStagedAppBundle(
-          install.appBundle,
-          version,
-          selectedPkg,
-        );
+        await access(path.dirname(install.appBundle), fsConstants.W_OK);
         if (this.#generation !== generation) return;
-        if (reusedPath) {
-          await this.#cleanupWithOptions({
-            keepStagedName: `${STAGED_PREFIX}${version}`,
-            preserveVerifiedNewer: false,
-          });
-          if (this.#generation !== generation) return;
-          ctx.log.info("update.reused_staged", { version });
-          staged = {
-            mode: "app-bundle",
-            path: reusedPath,
-            version,
-            pkg: selectedPkg,
-          };
-        }
       }
-      if (!staged) {
-        this.#setState({ kind: "downloading", version });
-        await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-        if (this.#generation !== generation) return;
-        const file = path.join(
-          this.#options.downloadDirectory,
-          selectedPkg.file,
-        );
-        await this.#download(
-          packageUrl(feed, version, selectedPkg.file),
-          file,
-          selectedPkg,
-          signal,
-        );
-        if (this.#generation !== generation || signal?.aborted) {
-          await rm(file, this.#rmOptions()).catch(() => undefined);
-          return;
-        }
+      const checkActiveUntrackers: (() => void)[] = [];
+      const trackCheckPath = (target: string): void => {
+        checkActiveUntrackers.push(this.#trackActivePath(target));
+      };
+      let staged: StagedUpdate | undefined;
+      try {
         if (install.kind === "app-bundle") {
-          let stagedPath: string;
-          try {
-            stagedPath = await this.#extract(file, version, selectedPkg);
-          } finally {
-            await rm(file, { force: true });
-          }
-          staged = {
-            mode: "app-bundle",
-            path: stagedPath,
+          const reusedPath = await this.#findReusableStagedAppBundle(
+            install.appBundle,
             version,
-            pkg: selectedPkg,
-          };
-        } else if (archivePkg && install.installDir) {
-          let stagedPath: string;
-          try {
-            stagedPath = await this.#extractWindowsArchive(
-              file,
+            selectedPkg,
+          );
+          if (this.#generation !== generation) return;
+          if (reusedPath) {
+            trackCheckPath(path.dirname(reusedPath));
+            await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+            if (this.#generation !== generation) return;
+            ctx.log.info("update.reused_staged", { version });
+            staged = {
+              mode: "app-bundle",
+              path: reusedPath,
               version,
-              install.installDir,
-            );
-          } finally {
-            await rm(file, this.#rmOptions()).catch((error) => {
-              ctx.log.warn("update.cleanup_failed", { error: String(error) });
-            });
+              pkg: selectedPkg,
+            };
           }
-          staged = {
-            mode: "windows-archive",
-            path: stagedPath,
-            installDir: install.installDir,
-            version,
-            pkg: selectedPkg,
-          };
-        } else {
-          staged = {
-            mode: "windows-setup",
-            path: file,
-            version,
-            pkg: selectedPkg,
-          };
         }
+        if (!staged) {
+          this.#setState({ kind: "downloading", version });
+          await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+          if (this.#generation !== generation) return;
+          const file = path.join(
+            this.#options.downloadDirectory,
+            selectedPkg.file,
+          );
+          trackCheckPath(file);
+          await this.#download(
+            packageUrl(feed, version, selectedPkg.file),
+            file,
+            selectedPkg,
+            signal,
+          );
+          if (this.#generation !== generation || signal?.aborted) {
+            await rm(file, this.#rmOptions()).catch(() => undefined);
+            return;
+          }
+          if (install.kind === "app-bundle") {
+            let stagedPath: string;
+            try {
+              stagedPath = await this.#extract(
+                file,
+                version,
+                selectedPkg,
+                trackCheckPath,
+              );
+            } finally {
+              await rm(file, { force: true });
+            }
+            staged = {
+              mode: "app-bundle",
+              path: stagedPath,
+              version,
+              pkg: selectedPkg,
+            };
+          } else if (archivePkg && install.installDir) {
+            let extractedWin: {
+              readonly path: string;
+              readonly helperSha256: string;
+            };
+            try {
+              extractedWin = await this.#extractWindowsArchive(
+                file,
+                version,
+                install.installDir,
+                trackCheckPath,
+              );
+            } finally {
+              await rm(file, this.#rmOptions()).catch((error) => {
+                ctx.log.warn("update.cleanup_failed", { error: String(error) });
+              });
+            }
+            staged = {
+              mode: "windows-archive",
+              path: extractedWin.path,
+              installDir: install.installDir,
+              version,
+              pkg: selectedPkg,
+              helperSha256: extractedWin.helperSha256,
+            };
+          } else {
+            staged = {
+              mode: "windows-setup",
+              path: file,
+              version,
+              pkg: selectedPkg,
+            };
+          }
+        }
+        if (this.#generation !== generation) return;
+        this.#staged = staged;
+      } finally {
+        for (const untrack of checkActiveUntrackers) untrack();
       }
-      if (this.#generation !== generation) return;
-      this.#staged = staged;
       if (
         (staged.mode === "app-bundle" || staged.mode === "windows-archive") &&
         this.#options.prepareUpdate &&
@@ -1354,14 +1649,49 @@ export class UpdaterModule implements Module {
     return readBoundedResponseBytes(response, maxBytes, url.pathname, signal);
   }
 
-  // Streams to disk while hashing; a mismatch deletes the file.
+  async #ensureSafeDownloadDirectory(): Promise<void> {
+    const dir = this.#options.downloadDirectory;
+    const existing = await lstat(dir).catch(() => undefined);
+    if (existing) {
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new UpdateError(
+          "Update download directory is not a regular directory",
+        );
+      }
+      if (process.platform !== "win32") {
+        const uid = this.#expectedUid();
+        if (uid !== undefined && existing.uid !== uid) {
+          throw new UpdateError(
+            "Update download directory is not owned by the current user",
+          );
+        }
+        if ((existing.mode & 0o077) !== 0) {
+          await chmod(dir, 0o700);
+        }
+      }
+      return;
+    }
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const created = await lstat(dir);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new UpdateError(
+        "Update download directory is not a regular directory",
+      );
+    }
+    if (process.platform !== "win32") {
+      await chmod(dir, 0o700);
+    }
+  }
+
+  // Streams to an exclusive temporary file while hashing, then atomically
+  // renames into place; a mismatch deletes the partial file without ever
+  // following a symlink at `file`.
   async #download(
     url: URL,
     file: string,
     pkg: UpdatePackage,
     signal?: AbortSignal,
   ): Promise<void> {
-    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     const response = this.#options.fetch
       ? await this.#options.fetch(url)
       : await updateFetch(url, signal ? { signal } : undefined);
@@ -1369,22 +1699,38 @@ export class UpdaterModule implements Module {
       await response.body?.cancel().catch(() => undefined);
       throw new UpdateError(`${url.pathname} returned ${response.status}`);
     }
-    const sink = createWriteStream(file, { mode: 0o600 });
     try {
+      await this.#ensureSafeDownloadDirectory();
+    } catch (error) {
+      await response.body.cancel().catch(() => undefined);
+      throw error;
+    }
+    const partFile = `${file}.${randomUUID()}.part`;
+    const untrackPart = this.#trackActivePath(partFile);
+    let sink: ReturnType<typeof createWriteStream> | undefined;
+    try {
+      sink = createWriteStream(partFile, { flags: "wx", mode: 0o600 });
       await this.#verify(
         Readable.fromWeb(response.body as never),
         pkg,
         sink,
         signal,
       );
+      await rename(partFile, file);
     } catch (error) {
       // A body that fails early can do so before the file has even opened;
       // removed before it closes, the file would be created again behind
       // the removal and left half-written.
-      if (!sink.destroyed) sink.destroy();
-      if (!sink.closed) await once(sink, "close").catch(() => {});
-      await rm(file, this.#rmOptions()).catch(() => undefined);
+      if (sink) {
+        if (!sink.destroyed) sink.destroy();
+        if (!sink.closed) await once(sink, "close").catch(() => {});
+      } else {
+        await response.body.cancel().catch(() => undefined);
+      }
+      await rm(partFile, this.#rmOptions()).catch(() => undefined);
       throw error;
+    } finally {
+      untrackPart();
     }
   }
 
@@ -1417,6 +1763,10 @@ export class UpdaterModule implements Module {
   async #runSetup(): Promise<void> {
     const staged = this.#staged;
     if (!staged) throw new UpdateError("No update is ready");
+    const setupInfo = await lstat(staged.path).catch(() => undefined);
+    if (!setupInfo || setupInfo.isSymbolicLink() || !setupInfo.isFile()) {
+      throw new UpdateError("Staged setup program is missing or invalid");
+    }
     await this.#verify(createReadStream(staged.path), staged.pkg);
     const launch = resolveIsolatedExecutableSpawn({
       platform: this.#options.platform as NodeJS.Platform,
@@ -1468,14 +1818,28 @@ export class UpdaterModule implements Module {
       logDirectory,
       `update-apply-${staged.version}.log`,
     );
-    await mkdir(this.#options.downloadDirectory, {
-      recursive: true,
-      mode: 0o700,
-    });
-    await mkdir(logDirectory, { recursive: true, mode: 0o700 });
+    const untrackHelper = this.#trackActivePath(helperPath);
+    const untrackConfig = this.#trackActivePath(configPath);
+    let spawned = false;
     try {
-      await verifyStagedWindowsApp(staged.path);
-      await copyFile(sourceHelper, helperPath);
+      await this.#ensureSafeDownloadDirectory();
+      await mkdir(logDirectory, { recursive: true, mode: 0o700 });
+      const verified = await verifyStagedWindowsApp(staged.path);
+      if (verified.helperSha256 !== staged.helperSha256) {
+        throw new UpdateError(
+          "Staged Windows update helper does not match its verified checksum",
+        );
+      }
+      await copyFile(sourceHelper, helperPath, fsConstants.COPYFILE_EXCL);
+      const copiedDigest = await sha256RegularFileNoFollow(
+        helperPath,
+        undefined,
+      );
+      if (copiedDigest.sha256 !== staged.helperSha256) {
+        throw new UpdateError(
+          "Copied Windows update helper failed checksum verification",
+        );
+      }
       await writeFile(
         configPath,
         JSON.stringify({
@@ -1485,7 +1849,7 @@ export class UpdaterModule implements Module {
           version: staged.version,
           logPath,
         }),
-        { mode: 0o600 },
+        { mode: 0o600, flag: "wx" },
       );
       const spawnFn: SpawnSetup = this.#options.spawn ?? spawnProcess;
       const retryDelayMs =
@@ -1525,10 +1889,14 @@ export class UpdaterModule implements Module {
         }
       }
       child!.unref();
-    } catch (error) {
-      await rm(helperPath, this.#rmOptions()).catch(() => undefined);
-      await rm(configPath, this.#rmOptions()).catch(() => undefined);
-      throw error;
+      spawned = true;
+    } finally {
+      if (!spawned) {
+        await rm(helperPath, this.#rmOptions()).catch(() => undefined);
+        await rm(configPath, this.#rmOptions()).catch(() => undefined);
+        untrackHelper();
+        untrackConfig();
+      }
     }
     this.#staged = undefined;
   }
@@ -1539,17 +1907,19 @@ export class UpdaterModule implements Module {
     archive: string,
     version: string,
     installDir: string,
-  ): Promise<string> {
+    trackPath: (target: string) => void,
+  ): Promise<{ readonly path: string; readonly helperSha256: string }> {
     const parent = path.dirname(installDir);
     const stagedParent = path.join(parent, `${STAGED_PREFIX}${version}`);
+    trackPath(stagedParent);
     await rm(stagedParent, this.#rmOptions(true));
     await mkdir(stagedParent, { recursive: true });
     try {
       const app = path.join(stagedParent, "Linger");
       if (this.#options.extract) await this.#options.extract(archive, app);
       else await unpackWindowsApp(archive, app, this.#options.platform);
-      await verifyStagedWindowsApp(app);
-      return app;
+      const { helperSha256 } = await verifyStagedWindowsApp(app);
+      return { path: app, helperSha256 };
     } catch (error) {
       await rm(stagedParent, this.#rmOptions(true)).catch((cleanupError) => {
         this.#ctx?.log.warn("update.cleanup_failed", {
@@ -1648,16 +2018,32 @@ export class UpdaterModule implements Module {
     return app;
   }
 
-  // Unpacks next to the installed bundle so the swap is two renames on one
-  // volume.
+  async #macosStagingParent(appBundle: string): Promise<string> {
+    const bundleParent = path.dirname(appBundle);
+    await access(bundleParent, fsConstants.W_OK);
+    await this.#ensureSafeDownloadDirectory();
+    const [downloadStat, bundleParentStat] = await Promise.all([
+      stat(this.#options.downloadDirectory),
+      stat(bundleParent),
+    ]);
+    return downloadStat.dev === bundleParentStat.dev
+      ? this.#options.downloadDirectory
+      : bundleParent;
+  }
+
+  // Unpacks in downloadDirectory when it shares a volume with the installed
+  // bundle so /Applications stays clean, falling back to the bundle's parent
+  // directory when the two live on different filesystems.
   async #extract(
     archive: string,
     version: string,
     pkg: UpdatePackage,
+    trackPath: (target: string) => void,
   ): Promise<string> {
     const appBundle = this.#appBundle();
-    const parent = path.dirname(appBundle);
+    const parent = await this.#macosStagingParent(appBundle);
     const staged = path.join(parent, `${STAGED_PREFIX}${version}`);
+    trackPath(staged);
     const uid = this.#expectedUid();
     await this.#discardInvalidStage(staged);
     await mkdir(staged, { recursive: true, mode: 0o700 });
@@ -1721,25 +2107,35 @@ export class UpdaterModule implements Module {
     version: string,
     pkg: UpdatePackage,
   ): Promise<string | undefined> {
-    const stagedDir = path.join(
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const parent of [
+      this.#options.downloadDirectory,
       path.dirname(appBundle),
-      `${STAGED_PREFIX}${version}`,
-    );
-    const exists = await lstat(stagedDir).catch(() => undefined);
-    if (!exists) return undefined;
-    try {
-      return await this.#verifyStagedAppBundleOrThrow(stagedDir, appBundle, {
-        version,
-        pkg,
-      });
-    } catch (error) {
-      this.#ctx?.log.warn("update.staged_invalid", {
-        version,
-        reason: error instanceof Error ? error.message : String(error),
-      });
-      await this.#discardInvalidStage(stagedDir);
-      return undefined;
+    ]) {
+      const stagedDir = path.join(parent, `${STAGED_PREFIX}${version}`);
+      const key = path.resolve(stagedDir);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(stagedDir);
     }
+    for (const stagedDir of candidates) {
+      const exists = await lstat(stagedDir).catch(() => undefined);
+      if (!exists) continue;
+      try {
+        return await this.#verifyStagedAppBundleOrThrow(stagedDir, appBundle, {
+          version,
+          pkg,
+        });
+      } catch (error) {
+        this.#ctx?.log.warn("update.staged_invalid", {
+          version,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        await this.#discardInvalidStage(stagedDir);
+      }
+    }
+    return undefined;
   }
 
   async #isPreservableStartupStage(
@@ -1784,33 +2180,161 @@ export class UpdaterModule implements Module {
   }
 
   // The running process keeps its open files, so the bundle can be renamed
-  // under it. A failed second rename puts the old bundle back.
+  // under it. On standard macOS APFS layouts, downloadDirectory and
+  // /Applications share one data volume so both renames stay outside
+  // /Applications; root- or admin-owned bundles whose cross-directory move
+  // returns EACCES/EPERM fall back to a same-directory backup, cross-volume
+  // mounts fall back to staging and swapping inside the bundle's parent
+  // directory, and a failed second rename always restores the replaced bundle.
   async #swap(): Promise<void> {
     const bundle = this.#appBundle();
     const staged = this.#staged;
     if (staged?.mode !== "app-bundle")
       throw new UpdateError("No update is ready");
-    const stagedDir = path.dirname(staged.path);
+    const bundleStat = await lstat(bundle).catch(() => undefined);
+    if (
+      !bundleStat ||
+      bundleStat.isSymbolicLink() ||
+      !bundleStat.isDirectory()
+    ) {
+      throw new UpdateError("Installed app bundle is missing or not a folder");
+    }
+    const bundleParent = path.dirname(bundle);
+    const stagedWrapper = path.dirname(staged.path);
+    const [wrapperStat, stagedStat] = await Promise.all([
+      path.resolve(stagedWrapper) !== path.resolve(bundleParent)
+        ? lstat(stagedWrapper).catch(() => undefined)
+        : Promise.resolve({
+            isDirectory: () => true,
+            isSymbolicLink: () => false,
+          }),
+      lstat(staged.path).catch(() => undefined),
+    ]);
+    if (
+      !wrapperStat ||
+      wrapperStat.isSymbolicLink() ||
+      !wrapperStat.isDirectory() ||
+      !stagedStat ||
+      stagedStat.isSymbolicLink() ||
+      !stagedStat.isDirectory()
+    ) {
+      this.#staged = undefined;
+      throw new UpdateError(
+        "Staged update is missing; check for updates again.",
+      );
+    }
     try {
-      await this.#verifyStagedAppBundleOrThrow(stagedDir, bundle, {
+      await this.#verifyStagedAppBundleOrThrow(stagedWrapper, bundle, {
         version: staged.version,
         pkg: staged.pkg,
       });
     } catch (error) {
-      await this.#discardInvalidStage(stagedDir);
+      await this.#discardInvalidStage(stagedWrapper);
       this.#staged = undefined;
       throw error;
     }
-    const old = path.join(path.dirname(bundle), `${OLD_PREFIX}${Date.now()}`);
-    await rename(bundle, old);
-    try {
-      await rename(staged.path, bundle);
-    } catch (error) {
-      await rename(old, bundle);
-      throw error;
+    const stagedInBundleParent =
+      path.resolve(path.dirname(stagedWrapper)) === path.resolve(bundleParent);
+    if (stagedInBundleParent) {
+      await this.#swapInDirectory(bundle, staged.path, bundleParent);
+    } else {
+      await this.#ensureSafeDownloadDirectory();
+      try {
+        await this.#swapInDirectory(
+          bundle,
+          staged.path,
+          this.#options.downloadDirectory,
+          bundleParent,
+        );
+      } catch (error) {
+        if (!isExdev(error)) throw error;
+        await this.#swapCrossVolume(bundle, staged.path, staged.version);
+      }
     }
     this.#staged = undefined;
-    await this.#discardInvalidStage(stagedDir);
+    await this.#discardInvalidStage(stagedWrapper);
+  }
+
+  async #swapInDirectory(
+    bundle: string,
+    stagedApp: string,
+    backupDir: string,
+    fallbackBackupDir?: string,
+  ): Promise<void> {
+    const makeOldPath = (dir: string): string =>
+      path.join(dir, `${OLD_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`);
+    let old = makeOldPath(backupDir);
+    let untrackOld = this.#trackActivePath(old);
+    try {
+      await rename(bundle, old);
+    } catch (error) {
+      untrackOld();
+      if (!fallbackBackupDir || !isPermissionDenied(error)) throw error;
+      old = makeOldPath(fallbackBackupDir);
+      untrackOld = this.#trackActivePath(old);
+      try {
+        await rename(bundle, old);
+      } catch (fallbackError) {
+        untrackOld();
+        throw fallbackError;
+      }
+    }
+    try {
+      await rename(stagedApp, bundle);
+    } catch (error) {
+      try {
+        await rename(old, bundle);
+        untrackOld();
+      } catch (restoreError) {
+        this.#ctx?.log.error("update.swap_restore_failed", {
+          swap_error: String(error),
+          restore_error: String(restoreError),
+          backup_path: old,
+        });
+        throw new UpdateError(
+          `Couldn't complete the update swap (${String(error)}) and couldn't restore the previous bundle (${String(restoreError)})`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  async #swapCrossVolume(
+    bundle: string,
+    stagedApp: string,
+    version: string,
+  ): Promise<void> {
+    const bundleParent = path.dirname(bundle);
+    const fallbackWrapper = path.join(
+      bundleParent,
+      `${STAGED_PREFIX}${version}-${randomUUID()}`,
+    );
+    const untrackFallback = this.#trackActivePath(fallbackWrapper);
+    try {
+      await mkdir(fallbackWrapper, { mode: 0o700 });
+      if (process.platform !== "win32") {
+        await chmod(fallbackWrapper, 0o700);
+      }
+      const fallbackApp = path.join(fallbackWrapper, path.basename(bundle));
+      if (
+        this.#options.platform === "darwin" &&
+        process.platform === "darwin" &&
+        !this.#options.extract
+      ) {
+        await run("/usr/bin/ditto", ["--", stagedApp, fallbackApp]);
+      } else {
+        await cp(stagedApp, fallbackApp, {
+          recursive: true,
+          verbatimSymlinks: true,
+        });
+      }
+      await this.#swapInDirectory(bundle, fallbackApp, bundleParent);
+    } finally {
+      await rm(fallbackWrapper, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+      untrackFallback();
+    }
   }
 
   #appBundle(): string {
@@ -1818,6 +2342,55 @@ export class UpdaterModule implements Module {
     if (install?.kind !== "app-bundle")
       throw new UpdateError("This installation has no app bundle");
     return install.appBundle;
+  }
+
+  #normalizeCleanupPath(target: string): string {
+    const resolved = path.resolve(target);
+    return this.#options.platform === "win32"
+      ? resolved.toLowerCase()
+      : resolved;
+  }
+
+  #trackActivePath(target: string): () => void {
+    const normalized = this.#normalizeCleanupPath(target);
+    this.#activePaths.add(normalized);
+    return () => {
+      this.#activePaths.delete(normalized);
+    };
+  }
+
+  #protectedCleanupPaths(): Set<string> {
+    const protectedPaths = new Set<string>(this.#activePaths);
+    const staged = this.#staged;
+    if (staged) {
+      protectedPaths.add(this.#normalizeCleanupPath(staged.path));
+      if (staged.mode === "app-bundle" || staged.mode === "windows-archive") {
+        protectedPaths.add(
+          this.#normalizeCleanupPath(path.dirname(staged.path)),
+        );
+      }
+    }
+    return protectedPaths;
+  }
+
+  #isProtectedCleanupPath(candidate: string): boolean {
+    const normalized = this.#normalizeCleanupPath(candidate);
+    const prefixSlash = normalized.endsWith("/")
+      ? normalized
+      : `${normalized}/`;
+    const prefixBackslash = normalized.endsWith("\\")
+      ? normalized
+      : `${normalized}\\`;
+    for (const protectedPath of this.#protectedCleanupPaths()) {
+      if (
+        protectedPath === normalized ||
+        protectedPath.startsWith(prefixSlash) ||
+        protectedPath.startsWith(prefixBackslash)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   #scheduleCleanup(generation: number, delayMs: number): void {
@@ -1835,25 +2408,41 @@ export class UpdaterModule implements Module {
   #runCleanupOnce(): Promise<void> {
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
-    return (this.#cleanupOnce ??= this.#cleanup({
-      preserveVerifiedNewer: this.#allowPreserveStaged,
-    }));
+    if (!this.#cleanupOnce) {
+      this.#cleanupRunning = true;
+      this.#cleanupOnce = this.#cleanup({
+        preserveVerifiedNewer: this.#allowPreserveStaged,
+      }).finally(() => {
+        this.#cleanupRunning = false;
+      });
+    }
+    return this.#cleanupOnce;
   }
 
   async #cleanupWithOptions(options: {
-    readonly keepStagedName?: string;
     readonly preserveVerifiedNewer: boolean;
   }): Promise<void> {
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
     if (!this.#cleanupOnce) {
-      const pending = this.#cleanup(options);
+      this.#cleanupRunning = true;
+      const pending = this.#cleanup(options).finally(() => {
+        this.#cleanupRunning = false;
+      });
       this.#cleanupOnce = pending;
       await pending;
       return;
     }
     await this.#cleanupOnce;
-    await this.#cleanup(options);
+    if (!options.preserveVerifiedNewer && this.#preservedStaged) {
+      this.#preservedStaged = false;
+      this.#cleanupRunning = true;
+      try {
+        await this.#cleanup(options);
+      } finally {
+        this.#cleanupRunning = false;
+      }
+    }
   }
 
   #rmOptions(recursive = false): {
@@ -1870,24 +2459,61 @@ export class UpdaterModule implements Module {
   }
 
   // Leftovers from an earlier update: downloads, the replaced bundle and
-  // unused stages (including legacy .Linger-* prefixes).
+  // unused stages in downloadDirectory as well as legacy .LingerX-old-* /
+  // .Linger-old-* and .LingerX-update-* / .Linger-update-* entries beside the
+  // installed app. Active downloads and any currently staged update stay
+  // untouched.
   async #cleanup(options?: {
-    readonly keepStagedName?: string;
     readonly preserveVerifiedNewer?: boolean;
   }): Promise<void> {
     const preserveVerifiedNewer =
       options?.preserveVerifiedNewer ?? this.#allowPreserveStaged;
+    const seen = new Set<string>();
     const leftovers: string[] = [];
+    const collect = (candidate: string): void => {
+      const normalized = this.#normalizeCleanupPath(candidate);
+      if (seen.has(normalized) || this.#isProtectedCleanupPath(candidate)) {
+        return;
+      }
+      seen.add(normalized);
+      leftovers.push(candidate);
+    };
+    const install = this.#options.install;
+    const isWindows = this.#options.platform === "win32";
+    const normalize = (value: string): string =>
+      isWindows ? value.toLowerCase() : value;
+    const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
+    const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
     try {
-      for (const name of await readdir(this.#options.downloadDirectory)) {
-        leftovers.push(path.join(this.#options.downloadDirectory, name));
+      const downloadInfo = await lstat(this.#options.downloadDirectory);
+      if (downloadInfo.isSymbolicLink() || !downloadInfo.isDirectory()) {
+        this.#ctx?.log.warn("update.cleanup_failed", {
+          error: "Update download directory is not a regular directory",
+        });
+      } else {
+        for (const name of await readdir(this.#options.downloadDirectory)) {
+          const normalized = normalize(name);
+          if (
+            preserveVerifiedNewer &&
+            install &&
+            stagedPrefixes.some((prefix) => normalized.startsWith(prefix)) &&
+            (await this.#isPreservableStartupStage(
+              this.#options.downloadDirectory,
+              name,
+              install,
+            ))
+          ) {
+            this.#preservedStaged = true;
+            continue;
+          }
+          collect(path.join(this.#options.downloadDirectory, name));
+        }
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
     }
     try {
-      const install = this.#options.install;
       const swapParent =
         install?.kind === "app-bundle"
           ? path.dirname(install.appBundle)
@@ -1895,21 +2521,10 @@ export class UpdaterModule implements Module {
             ? path.dirname(install.installDir)
             : undefined;
       if (swapParent) {
-        const isWindows = this.#options.platform === "win32";
-        const normalize = (value: string): string =>
-          isWindows ? value.toLowerCase() : value;
-        const keepNormalized = options?.keepStagedName
-          ? normalize(options.keepStagedName)
-          : undefined;
-        const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
-        const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(
-          normalize,
-        );
         for (const name of await readdir(swapParent)) {
           const normalized = normalize(name);
-          if (keepNormalized && normalized === keepNormalized) continue;
           if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
-            leftovers.push(path.join(swapParent, name));
+            collect(path.join(swapParent, name));
           } else if (
             stagedPrefixes.some((prefix) => normalized.startsWith(prefix))
           ) {
@@ -1921,26 +2536,28 @@ export class UpdaterModule implements Module {
               this.#preservedStaged = true;
               continue;
             }
-            leftovers.push(path.join(swapParent, name));
+            collect(path.join(swapParent, name));
           }
-        }
-      }
-      for (const leftover of leftovers) {
-        try {
-          const info = await lstat(leftover).catch(() => undefined);
-          if (info?.isSymbolicLink()) {
-            await rm(leftover, { force: true });
-          } else {
-            await rm(leftover, this.#rmOptions(true));
-          }
-        } catch (error) {
-          this.#ctx?.log.warn("update.cleanup_failed", {
-            error: String(error),
-          });
         }
       }
     } catch (error) {
-      this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
+    }
+    for (const leftover of leftovers) {
+      if (this.#isProtectedCleanupPath(leftover)) continue;
+      try {
+        const info = await lstat(leftover).catch(() => undefined);
+        if (info?.isSymbolicLink()) {
+          await rm(leftover, { force: true });
+        } else {
+          await rm(leftover, this.#rmOptions(true));
+        }
+      } catch (error) {
+        this.#ctx?.log.warn("update.cleanup_failed", {
+          error: String(error),
+        });
+      }
     }
   }
 

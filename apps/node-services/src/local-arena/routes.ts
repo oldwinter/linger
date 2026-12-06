@@ -1,4 +1,4 @@
-import { errorMessage, isRecord } from "@linger/service-kit";
+import { isRecord } from "@linger/service-kit";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
@@ -20,11 +20,19 @@ import {
   type SelfRefineProposalStatus,
   type SelfRefineRunner,
 } from "./self-refine.js";
+import {
+  ArenaPayloadTooLargeError,
+  MAX_ARENA_HTTP_BODY_BYTES,
+  readBoundedArenaJson,
+  readBoundedArenaText,
+  sanitizeArenaErrorMessage,
+} from "./types.js";
 
 export interface LocalArenaRouteServices {
   readonly debateOrchestrator: CyberDebateOrchestrator;
   readonly blindBattle: BlindBattleManager;
   readonly selfRefine: SelfRefineRunner;
+  readonly shutdownSignal?: AbortSignal;
   readonly loadSelfRefineDocuments?: () => Promise<
     readonly SelfRefineDocument[]
   >;
@@ -56,17 +64,67 @@ const VALID_VOTES = new Set<BattleVote>([
   "both_bad",
 ]);
 
+const VALID_PROPOSAL_STATUSES = new Set<SelfRefineProposalStatus>([
+  "pending",
+  "accepted",
+  "dismissed",
+]);
+
 function jsonError(
   status: ContentfulStatusCode,
   code: string,
   message: string,
 ): Response {
-  return Response.json({ error: { code, message } }, { status });
+  return Response.json(
+    { error: { code, message: sanitizeArenaErrorMessage(message) } },
+    { status },
+  );
+}
+
+async function parseJsonBody(
+  request: Request,
+): Promise<
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly response: Response }
+> {
+  try {
+    const data = await readBoundedArenaJson(request, MAX_ARENA_HTTP_BODY_BYTES);
+    return { ok: true, data };
+  } catch (error) {
+    if (error instanceof ArenaPayloadTooLargeError) {
+      return {
+        ok: false,
+        response: jsonError(413, "payload_too_large", error.message),
+      };
+    }
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_json",
+        "Request body must be valid JSON",
+      ),
+    };
+  }
+}
+
+function readOptionalFiniteNumber(
+  value: unknown,
+  label: string,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`${label} must be a finite number`);
+  }
+  return value;
 }
 
 function parsePersonasInput(raw: unknown): DebatePersona[] {
   if (!Array.isArray(raw)) {
     throw new Error("personas must be an array");
+  }
+  if (raw.length > 8) {
+    throw new Error("personas accepts at most 8 participants");
   }
   const personas: DebatePersona[] = [];
   for (const item of raw) {
@@ -110,18 +168,26 @@ export function createLocalArenaApp(
 ): Hono {
   const prefix = basePrefix.replace(/\/+$/u, "");
   const app = new Hono();
+  const requestSignal = (request: Request): AbortSignal =>
+    services.shutdownSignal
+      ? AbortSignal.any([request.signal, services.shutdownSignal])
+      : request.signal;
 
   app.get(`${prefix}/personas`, (context) => {
     return context.json({ presets: listBuiltInPersonaPresets() });
   });
 
   app.post(`${prefix}/debates`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local Arena is shutting down",
+      );
     }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (!isRecord(body)) {
       return jsonError(
         400,
@@ -132,42 +198,63 @@ export function createLocalArenaApp(
 
     try {
       const personas = parsePersonasInput(body.personas);
+      if (body.context !== undefined && typeof body.context !== "string") {
+        return jsonError(400, "invalid_request", "context must be a string");
+      }
+      if (
+        body.moderatorModelId !== undefined &&
+        typeof body.moderatorModelId !== "string"
+      ) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "moderatorModelId must be a string",
+        );
+      }
+      const rounds = readOptionalFiniteNumber(body.rounds, "rounds");
+      const maxConcurrency = readOptionalFiniteNumber(
+        body.maxConcurrency,
+        "maxConcurrency",
+      );
+      const maxTokensPerTurn = readOptionalFiniteNumber(
+        body.maxTokensPerTurn,
+        "maxTokensPerTurn",
+      );
+      const maxTotalTokens = readOptionalFiniteNumber(
+        body.maxTotalTokens,
+        "maxTotalTokens",
+      );
       const result = await services.debateOrchestrator.runDebate({
         topic: typeof body.topic === "string" ? body.topic : "",
         context: typeof body.context === "string" ? body.context : undefined,
         personas,
-        rounds: typeof body.rounds === "number" ? body.rounds : undefined,
+        rounds,
         moderatorModelId:
           typeof body.moderatorModelId === "string"
             ? body.moderatorModelId
             : undefined,
-        maxConcurrency:
-          typeof body.maxConcurrency === "number"
-            ? body.maxConcurrency
-            : undefined,
-        maxTokensPerTurn:
-          typeof body.maxTokensPerTurn === "number"
-            ? body.maxTokensPerTurn
-            : undefined,
-        maxTotalTokens:
-          typeof body.maxTotalTokens === "number"
-            ? body.maxTotalTokens
-            : undefined,
-        signal: context.req.raw.signal,
+        maxConcurrency,
+        maxTokensPerTurn,
+        maxTotalTokens,
+        signal: requestSignal(context.req.raw),
       });
       return context.json(result, 200);
     } catch (error) {
-      return jsonError(400, "debate_failed", errorMessage(error));
+      return jsonError(400, "debate_failed", sanitizeArenaErrorMessage(error));
     }
   });
 
   app.post(`${prefix}/battles`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local Arena is shutting down",
+      );
     }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (!isRecord(body)) {
       return jsonError(
         400,
@@ -199,31 +286,38 @@ export function createLocalArenaApp(
         "category must be one of coding, writing, reasoning, general",
       );
     }
+    if (
+      body.systemPrompt !== undefined &&
+      typeof body.systemPrompt !== "string"
+    ) {
+      return jsonError(400, "invalid_request", "systemPrompt must be a string");
+    }
 
     try {
+      const maxTokens = readOptionalFiniteNumber(body.maxTokens, "maxTokens");
       const battle = await services.blindBattle.startBattle({
         prompt: typeof body.prompt === "string" ? body.prompt : "",
         systemPrompt:
           typeof body.systemPrompt === "string" ? body.systemPrompt : undefined,
         category: rawCategory as BattleCategory,
         modelIds: [rawModels[0], rawModels[1]],
-        maxTokens:
-          typeof body.maxTokens === "number" ? body.maxTokens : undefined,
-        signal: context.req.raw.signal,
+        maxTokens,
+        signal: requestSignal(context.req.raw),
       });
       return context.json(battle, 201);
     } catch (error) {
-      return jsonError(400, "battle_start_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "battle_start_failed",
+        sanitizeArenaErrorMessage(error),
+      );
     }
   });
 
   app.post(`${prefix}/battles/:battleId/vote`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
-    }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (
       !isRecord(body) ||
       typeof body.vote !== "string" ||
@@ -242,7 +336,11 @@ export function createLocalArenaApp(
       );
       return context.json(revealed, 200);
     } catch (error) {
-      return jsonError(400, "battle_vote_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "battle_vote_failed",
+        sanitizeArenaErrorMessage(error),
+      );
     }
   });
 
@@ -260,8 +358,16 @@ export function createLocalArenaApp(
       );
     }
     const category = (rawCategory ?? "overall") as BattleCategory | "overall";
-    const scoreboard = await services.blindBattle.getScoreboard(category);
-    return context.json(scoreboard);
+    try {
+      const scoreboard = await services.blindBattle.getScoreboard(category);
+      return context.json(scoreboard);
+    } catch (error) {
+      return jsonError(
+        500,
+        "scoreboard_failed",
+        sanitizeArenaErrorMessage(error),
+      );
+    }
   });
 
   app.get(`${prefix}/preference-pairs`, async (context) => {
@@ -269,62 +375,89 @@ export function createLocalArenaApp(
     if (rawCategory && !VALID_CATEGORIES.has(rawCategory as BattleCategory)) {
       return jsonError(400, "invalid_category", "Unsupported category filter");
     }
-    const pairs = await services.blindBattle.exportPreferencePairs(
-      rawCategory ? { category: rawCategory as BattleCategory } : undefined,
-    );
-    return context.json({ pairs });
+    try {
+      const pairs = await services.blindBattle.exportPreferencePairs(
+        rawCategory ? { category: rawCategory as BattleCategory } : undefined,
+      );
+      return context.json({ pairs });
+    } catch (error) {
+      return jsonError(
+        500,
+        "preference_pairs_failed",
+        sanitizeArenaErrorMessage(error),
+      );
+    }
   });
 
   app.get(`${prefix}/self-refine/proposals`, async (context) => {
     const rawStatus = context.req.query("status");
-    const status: SelfRefineProposalStatus | undefined =
-      rawStatus === "pending" ||
-      rawStatus === "accepted" ||
-      rawStatus === "dismissed"
-        ? rawStatus
+    if (
+      rawStatus !== undefined &&
+      rawStatus !== "" &&
+      !VALID_PROPOSAL_STATUSES.has(rawStatus as SelfRefineProposalStatus)
+    ) {
+      return jsonError(
+        400,
+        "invalid_status",
+        "status must be pending, accepted, or dismissed",
+      );
+    }
+    const status =
+      rawStatus &&
+      VALID_PROPOSAL_STATUSES.has(rawStatus as SelfRefineProposalStatus)
+        ? (rawStatus as SelfRefineProposalStatus)
         : undefined;
-    const proposals = await services.selfRefine.listProposals(status);
-    return context.json({ proposals });
+    try {
+      const proposals = await services.selfRefine.listProposals(status);
+      return context.json({ proposals });
+    } catch (error) {
+      return jsonError(
+        500,
+        "self_refine_list_failed",
+        sanitizeArenaErrorMessage(error),
+      );
+    }
   });
 
   app.post(`${prefix}/self-refine/run`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local Arena is shutting down",
+      );
     }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (!isRecord(body) || typeof body.modelId !== "string") {
       return jsonError(400, "invalid_request", "modelId is required");
     }
-    const documents = services.loadSelfRefineDocuments
-      ? await services.loadSelfRefineDocuments()
-      : [];
     try {
+      const documents = services.loadSelfRefineDocuments
+        ? await services.loadSelfRefineDocuments()
+        : [];
       const summary = await services.selfRefine.runReviewPass({
         documents,
         modelId: body.modelId,
-        signal: context.req.raw.signal,
+        signal: requestSignal(context.req.raw),
       });
       return context.json(summary, 200);
     } catch (error) {
-      return jsonError(400, "self_refine_failed", errorMessage(error));
+      return jsonError(
+        400,
+        "self_refine_failed",
+        sanitizeArenaErrorMessage(error),
+      );
     }
   });
 
   app.post(
     `${prefix}/self-refine/proposals/:proposalId/accept`,
     async (context) => {
-      let body: unknown;
-      try {
-        body = await context.req.json();
-      } catch {
-        return jsonError(
-          400,
-          "invalid_json",
-          "Request body must be valid JSON",
-        );
-      }
+      const parsed = await parseJsonBody(context.req.raw);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.data;
       if (!isRecord(body) || typeof body.variantId !== "string") {
         return jsonError(400, "invalid_request", "variantId is required");
       }
@@ -336,7 +469,11 @@ export function createLocalArenaApp(
         );
         return context.json(proposal, 200);
       } catch (error) {
-        return jsonError(400, "self_refine_accept_failed", errorMessage(error));
+        return jsonError(
+          400,
+          "self_refine_accept_failed",
+          sanitizeArenaErrorMessage(error),
+        );
       }
     },
   );
@@ -346,21 +483,31 @@ export function createLocalArenaApp(
     async (context) => {
       let body: unknown = {};
       try {
-        const text = await context.req.text();
+        const text = await readBoundedArenaText(
+          context.req.raw,
+          MAX_ARENA_HTTP_BODY_BYTES,
+        );
         if (text.trim().length > 0) {
           body = JSON.parse(text);
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof ArenaPayloadTooLargeError) {
+          return jsonError(413, "payload_too_large", error.message);
+        }
         return jsonError(
           400,
           "invalid_json",
           "Request body must be valid JSON",
         );
       }
-      const reason =
-        isRecord(body) && typeof body.reason === "string"
-          ? body.reason
-          : undefined;
+      if (!isRecord(body)) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "Request body must be an object",
+        );
+      }
+      const reason = typeof body.reason === "string" ? body.reason : undefined;
       try {
         const proposal = await services.selfRefine.dismissProposal(
           context.req.param("proposalId"),
@@ -371,7 +518,7 @@ export function createLocalArenaApp(
         return jsonError(
           400,
           "self_refine_dismiss_failed",
-          errorMessage(error),
+          sanitizeArenaErrorMessage(error),
         );
       }
     },

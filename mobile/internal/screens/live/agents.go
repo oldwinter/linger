@@ -77,9 +77,9 @@ func (ctl *Controller) viewAgents(c *ui.Context, snap state.Snapshot) {
 				}
 				row.Children(func() {
 					components.AvatarBadge(c, ag.Actor.DisplayName, 42)
-					ui.Column(c).Grow(1).Basis(0).Gap(3).Children(func() {
+					ui.Column(c).Grow(1).Basis(0).Clip().Gap(3).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
-							ui.Text(c, ag.Actor.DisplayName).FontSize(15).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
+							ui.Text(c, ag.Actor.DisplayName).FontSize(15).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
 							components.StatusDotPill(c, i18n.StatusLabel(statusText), statusTone)
 						})
 						if ag.Description != "" {
@@ -166,8 +166,9 @@ func (ctl *Controller) viewAgentDetailSheet(c *ui.Context, snap state.Snapshot) 
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(10, 16, 24, 16).Gap(12).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-					ui.Text(c, ag.Actor.DisplayName).FontSize(18).Bold().TextColor(t.Text)
+					ui.Text(c, ag.Actor.DisplayName).FontSize(18).Bold().TextColor(t.Text).Grow(1).Basis(0).MaxLines(2)
 					dmBtn := components.PrimaryTouchButton(c, i18n.T("rooms.direct_chat_title"), busy)
+					dmBtn.Shrink(0)
 					if dmBtn.Clicked() {
 						ctl.agentSheetOpen = false
 						ctl.openDirectAgentChat(ag.Actor.ID)

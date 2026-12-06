@@ -10,8 +10,17 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+)
+
+const (
+	defaultNormalizerTimeout          = 3 * time.Minute
+	normalizerMaxResponseHeaderBytes  = 64 << 10
+	maxNormalizerHeaderMetadataLength = 255
+	maxNormalizerErrorCodeRunes       = 128
 )
 
 // Status values persisted in document_texts.status.
@@ -55,19 +64,33 @@ type NormalizerClient struct {
 // normalization contract, for example http://localhost:4319.
 func NewNormalizerClient(baseURL, token string, httpClient *http.Client) (*NormalizerClient, error) {
 	parsed, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Opaque != "" || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("normalizer base URL %q is invalid", baseURL)
 	}
-	if strings.TrimSpace(token) == "" {
+	if strings.TrimSpace(token) == "" || strings.TrimSpace(token) != token || strings.ContainsFunc(token, unicode.IsControl) {
 		return nil, errors.New("normalizer service token is required")
 	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	var client *http.Client
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxResponseHeaderBytes = normalizerMaxResponseHeaderBytes
+		client = &http.Client{
+			Timeout:       defaultNormalizerTimeout,
+			Transport:     tr,
+			CheckRedirect: noRedirect,
+		}
+	} else {
+		cloned := *httpClient
+		cloned.CheckRedirect = noRedirect
+		client = &cloned
 	}
 	parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/v0/document-normalizations"
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
-	return &NormalizerClient{endpoint: parsed.String(), token: token, httpClient: httpClient}, nil
+	return &NormalizerClient{endpoint: parsed.String(), token: token, httpClient: client}, nil
 }
 
 // Normalize converts one immutable source. Outcomes that the same bytes would
@@ -76,17 +99,26 @@ func NewNormalizerClient(baseURL, token string, httpClient *http.Client) (*Norma
 // normalizer, another 5xx and a transport failure return an error for River
 // to retry.
 func (c *NormalizerClient) Normalize(ctx context.Context, source NormalizationSource) (NormalizedDocument, error) {
+	if c == nil || c.httpClient == nil {
+		return NormalizedDocument{}, errors.New("document normalizer client is not configured")
+	}
+	if len(source.Bytes) > maxSourceBytes {
+		return NormalizedDocument{Status: StatusTooLarge}, nil
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(source.Bytes))
 	if err != nil {
 		return NormalizedDocument{}, err
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Content-Type", "application/octet-stream")
-	request.Header.Set("X-Source-Media-Type", source.MediaType)
+	request.Header.Set("X-Source-Media-Type", sanitizeHeaderMetadata(source.MediaType))
 	request.Header.Set("X-Source-Filename", url.PathEscape(document.SafeSourceFilename(source.Filename)))
-	request.Header.Set("X-Source-Representation-Format", source.RepresentationFormat)
+	request.Header.Set("X-Source-Representation-Format", sanitizeHeaderMetadata(source.RepresentationFormat))
 	response, err := c.httpClient.Do(request)
 	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return NormalizedDocument{}, fmt.Errorf("call document normalizer: %w", err)
 	}
 	defer response.Body.Close()
@@ -115,6 +147,22 @@ func (c *NormalizerClient) Normalize(ctx context.Context, source NormalizationSo
 	}
 }
 
+func sanitizeHeaderMetadata(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(trimmed) && b.Len() < maxNormalizerHeaderMetadataLength; i++ {
+		ch := trimmed[i]
+		if ch < 0x20 || ch == 0x7f {
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func readErrorCode(body io.Reader) string {
 	var payload struct {
 		Error struct {
@@ -124,5 +172,17 @@ func readErrorCode(body io.Reader) string {
 	if err := json.NewDecoder(io.LimitReader(body, 64*1024)).Decode(&payload); err != nil {
 		return ""
 	}
-	return payload.Error.Code
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(payload.Error.Code) {
+		if count >= maxNormalizerErrorCodeRunes {
+			break
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
 }

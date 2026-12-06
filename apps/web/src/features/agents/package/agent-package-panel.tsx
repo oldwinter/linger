@@ -55,16 +55,22 @@ export function AgentPackagePanel({
       className="space-y-3 px-4 py-3"
       data-testid={`agent-package-${mode}-panel`}
     >
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-semibold text-foreground">
+      <div className="flex flex-wrap items-start justify-between gap-2 sm:flex-nowrap">
+        <div className="min-w-0 flex-1">
+          <h3 className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">
             {t(mode === "export" ? m.exportHeading : m.importHeading)}
           </h3>
           <p className="mt-0.5 text-xs text-muted-foreground">
             {t(mode === "export" ? m.exportSubtitle : m.importSubtitle)}
           </p>
         </div>
-        <Button onClick={onBack} size="compact" tone="ghost" type="button">
+        <Button
+          className="shrink-0"
+          onClick={onBack}
+          size="compact"
+          tone="ghost"
+          type="button"
+        >
           <Icon icon={ArrowLeft01Icon} size={13} />
           {t(m.backToTemplates)}
         </Button>
@@ -162,7 +168,7 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
   if (agentsQuery.isError) {
     return (
       <div
-        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-app-danger/30 bg-app-danger/8 p-3 text-xs text-app-danger"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
         role="alert"
       >
         <span>{t(m.loadAgentsError)}</span>
@@ -221,12 +227,12 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
           ] as const
         ).map(([checked, setter, label]) => (
           <label
-            className="flex cursor-pointer items-center gap-2 text-foreground"
+            className="flex cursor-pointer items-start gap-2 text-foreground"
             key={label.id}
           >
             <input
               checked={checked}
-              className="size-3.5 rounded border-border"
+              className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => setter(event.target.checked)}
               type="checkbox"
             />
@@ -241,7 +247,7 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
 
       {successFilename ? (
         <p
-          className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 [overflow-wrap:anywhere] dark:text-emerald-300"
+          className="flex items-center gap-1.5 rounded-xl border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-3 py-2 text-xs text-[var(--app-status-success-text)] [overflow-wrap:anywhere]"
           role="status"
         >
           <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={14} />
@@ -250,7 +256,10 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
       ) : null}
 
       {errorMessage ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p
+          className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {errorMessage}
         </p>
       ) : null}
@@ -388,9 +397,17 @@ function AgentPackageImportSection({
           {t(m.nameOverrideLabel)}
         </span>
         <input
-          className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           maxLength={120}
           onChange={(event) => setNameOverride(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === "Escape" && nameOverride) {
+              event.preventDefault();
+              event.stopPropagation();
+              setNameOverride("");
+            }
+          }}
           placeholder={t(m.nameOverridePlaceholder)}
           type="text"
           value={nameOverride}
@@ -398,19 +415,19 @@ function AgentPackageImportSection({
       </label>
 
       <div className="space-y-1.5 text-xs">
-        <label className="flex cursor-pointer items-center gap-2 text-foreground">
+        <label className="flex cursor-pointer items-start gap-2 text-foreground">
           <input
             checked={importMemory}
-            className="size-3.5 rounded border-border"
+            className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onChange={(event) => setImportMemory(event.target.checked)}
             type="checkbox"
           />
           <span>{t(m.importMemoryOption)}</span>
         </label>
-        <label className="flex cursor-pointer items-center gap-2 text-foreground">
+        <label className="flex cursor-pointer items-start gap-2 text-foreground">
           <input
             checked={importMcp}
-            className="size-3.5 rounded border-border"
+            className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onChange={(event) => setImportMcp(event.target.checked)}
             type="checkbox"
           />
@@ -432,10 +449,10 @@ function AgentPackageImportSection({
           data-testid="agent-package-import-plan"
         >
           <div>
-            <p className="font-semibold text-foreground">
+            <p className="font-semibold text-foreground [overflow-wrap:anywhere]">
               {preview.manifest.name}
             </p>
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-[11px] tabular-nums text-muted-foreground">
               {t(m.planMetaSummary, {
                 version: preview.manifest.schema_version,
                 skills: preview.manifest.skills.length,
@@ -452,7 +469,10 @@ function AgentPackageImportSection({
               </p>
               <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
                 {preview.plan.comes.map((item, idx) => (
-                  <li key={`${item.kind}-${item.name}-${idx}`}>
+                  <li
+                    className="[overflow-wrap:anywhere]"
+                    key={`${item.kind}-${item.name}-${idx}`}
+                  >
                     <span className="font-medium text-foreground">
                       {item.name}
                     </span>
@@ -470,7 +490,10 @@ function AgentPackageImportSection({
               </p>
               <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
                 {preview.plan.stripped.map((item, idx) => (
-                  <li key={`${item.kind}-${item.name}-${idx}`}>
+                  <li
+                    className="[overflow-wrap:anywhere]"
+                    key={`${item.kind}-${item.name}-${idx}`}
+                  >
                     <span className="font-medium text-foreground">
                       {item.name}
                     </span>
@@ -489,7 +512,7 @@ function AgentPackageImportSection({
               <div className="mt-1 flex flex-wrap gap-1">
                 {preview.plan.required_connectors.map((conn) => (
                   <span
-                    className="rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px]"
+                    className="max-w-full break-all rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px]"
                     key={conn}
                   >
                     {conn}
@@ -504,9 +527,14 @@ function AgentPackageImportSection({
               <p className="font-medium text-foreground">
                 {t(m.planWarningsHeading)}
               </p>
-              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-700 dark:text-amber-300">
+              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-(--app-status-warning-text)">
                 {preview.plan.warnings.map((warning, idx) => (
-                  <li key={`${warning}-${idx}`}>{warning}</li>
+                  <li
+                    className="[overflow-wrap:anywhere]"
+                    key={`${warning}-${idx}`}
+                  >
+                    {warning}
+                  </li>
                 ))}
               </ul>
             </div>
@@ -516,16 +544,19 @@ function AgentPackageImportSection({
 
       {importedName ? (
         <p
-          className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          className="flex items-center gap-1.5 rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2 text-xs text-(--app-status-success-text) [overflow-wrap:anywhere]"
           role="status"
         >
-          <Icon icon={CheckmarkCircle02Icon} size={14} />
-          {t(m.importSuccess, { name: importedName })}
+          <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={14} />
+          <span>{t(m.importSuccess, { name: importedName })}</span>
         </p>
       ) : null}
 
       {errorMessage ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p
+          className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {errorMessage}
         </p>
       ) : null}

@@ -23,6 +23,8 @@ import {
 } from "./html-fragment-host";
 
 const minFragmentHeight = 48;
+export const maxFragmentHeight = 8000;
+const maxFragmentWidth = 4000;
 
 function downloadFragmentFile(title: string, html: string) {
   const isSvg = /^\s*<svg[\s>]/i.test(html);
@@ -115,14 +117,22 @@ export function HtmlFragmentFrame({
       if (
         !event.data ||
         event.data.type !== htmlFragmentSizeMessageType ||
-        typeof event.data.height !== "number"
+        typeof event.data.height !== "number" ||
+        !Number.isFinite(event.data.height)
       ) {
         return;
       }
-      setHeight(Math.max(minFragmentHeight, Math.ceil(event.data.height)));
+      setHeight(
+        Math.min(
+          maxFragmentHeight,
+          Math.max(minFragmentHeight, Math.ceil(event.data.height)),
+        ),
+      );
       const width = event.data.width;
       setContentWidth(
-        typeof width === "number" && width > 0 ? Math.ceil(width) : null,
+        typeof width === "number" && Number.isFinite(width) && width > 0
+          ? Math.min(maxFragmentWidth, Math.ceil(width))
+          : null,
       );
     };
     window.addEventListener("message", onMessage);

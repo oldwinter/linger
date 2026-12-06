@@ -730,3 +730,103 @@ func TestClaudePrimaryModelAndMultiModelCompactSummaryPreserveSessionModel(t *te
 		t.Fatalf("aux-only summary = (%q, %+v), want model %q", modelOnlyAux, byModelAux, mainModel)
 	}
 }
+
+func TestClaudeReadOnlySweepPreToolUseAndCanUseTool(t *testing.T) {
+	workspace := t.TempDir()
+	policy := &ClaudeToolPolicy{
+		ReadOnlySweep:     true,
+		ReviewPermissions: true,
+		Workspace:         workspace,
+		SkillNames:        []string{"bound-skill"},
+		MCPToolNames:      []string{"mcp__linger__send_message"},
+	}
+
+	hookCases := []struct {
+		tool, input, wantDecision string
+	}{
+		{"Read", `{"file_path":"README.md"}`, "allow"},
+		{"Glob", `{"pattern":"*.go"}`, "allow"},
+		{"Grep", `{"pattern":"TODO"}`, "allow"},
+		{"Bash", `{"command":"git status"}`, "ask"},
+		{"Bash", `{"command":"teamhub message send --content hi"}`, "deny"},
+		{"Write", `{"file_path":"x.txt","content":"hi"}`, "deny"},
+		{"Edit", `{"file_path":"x.txt","old_string":"a","new_string":"b"}`, "deny"},
+		{"Skill", `{"skill":"bound-skill"}`, "deny"},
+		{"Agent", `{"prompt":"subagent"}`, "deny"},
+		{"WebSearch", `{"query":"test"}`, "deny"},
+		{"WebFetch", `{"url":"https://example.com"}`, "deny"},
+		{"mcp__linger__send_message", `{}`, "deny"},
+		{"AskUserQuestion", `{}`, "deny"},
+	}
+	for _, tc := range hookCases {
+		hook := `{"subtype":"hook_callback","callback_id":"hook_0","input":{"hook_event_name":"PreToolUse","tool_name":"` + tc.tool + `","tool_input":` + tc.input + `}}`
+		payload, err := claudeAuthorizeInline(policy, "req", json.RawMessage(hook))
+		if err != nil {
+			t.Fatalf("PreToolUse %s: %v", tc.tool, err)
+		}
+		output := payload.(map[string]any)["hookSpecificOutput"].(map[string]any)
+		decision, _ := output["permissionDecision"].(string)
+		if decision != tc.wantDecision {
+			t.Fatalf("PreToolUse %s %s decision = %q, want %q", tc.tool, tc.input, decision, tc.wantDecision)
+		}
+	}
+
+	// Inline can_use_tool path enforces read-only sweep on Bash and non-read tools.
+	canUseCases := []struct {
+		tool, input string
+		allow       bool
+	}{
+		{"Read", `{"file_path":"README.md"}`, true},
+		{"Bash", `{"command":"git status"}`, true},
+		{"Bash", `{"command":"teamhub message send --content hi"}`, false},
+		{"Bash", `{"command":"touch leaked.txt"}`, false},
+		{"Write", `{"file_path":"x.txt","content":"hi"}`, false},
+		{"Edit", `{"file_path":"x.txt","old_string":"a","new_string":"b"}`, false},
+		{"Skill", `{"skill":"bound-skill"}`, false},
+		{"Agent", `{"prompt":"subagent"}`, false},
+		{"mcp__linger__send_message", `{}`, false},
+	}
+	for _, tc := range canUseCases {
+		req := `{"subtype":"can_use_tool","tool_name":"` + tc.tool + `","input":` + tc.input + `,"tool_use_id":"tool-1"}`
+		payload, err := claudeAuthorizeInline(policy, "req", json.RawMessage(req))
+		if err != nil {
+			t.Fatalf("can_use_tool %s: %v", tc.tool, err)
+		}
+		encoded, _ := json.Marshal(payload)
+		if tc.allow != strings.Contains(string(encoded), `"behavior":"allow"`) {
+			t.Fatalf("can_use_tool %s %s = %s, want allow=%v", tc.tool, tc.input, encoded, tc.allow)
+		}
+	}
+
+	// Reviewed can_use_tool path enforces PolicyModeReadOnlySweep locally without hitting Requester.
+	bridge, requests := claudeReviewBridge()
+	reviewer := &permission.Reviewer{
+		Requester:   bridge,
+		Timeout:     time.Minute,
+		Mode:        permission.PolicyModeReadOnlySweep,
+		Environment: permission.Environment{Workspace: workspace, PolicyMode: permission.PolicyModeReadOnlySweep},
+	}
+	turn, wire := claudeHarness(t, RunSpec{
+		Dir:                workspace,
+		ClaudePolicy:       policy,
+		PermissionReviewer: reviewer,
+	})
+	canUse := func(id, tool, input string) string {
+		return `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"can_use_tool","tool_name":"` + tool + `","input":` + input + `,"tool_use_id":"tool-1"}}`
+	}
+	claudeFeed(turn, canUse("s1", "Bash", `{"command":"git status"}`))
+	if line := wire.await(t, 1)[0]; !strings.Contains(line, `"request_id":"s1"`) || !strings.Contains(line, `"behavior":"allow"`) {
+		t.Fatalf("read-only Bash = %s", line)
+	}
+	claudeFeed(turn, canUse("s2", "Bash", `{"command":"teamhub message send --content hi"}`))
+	if line := wire.await(t, 2)[1]; !strings.Contains(line, `"request_id":"s2"`) || !strings.Contains(line, `"behavior":"deny"`) {
+		t.Fatalf("write Bash = %s", line)
+	}
+	claudeFeed(turn, canUse("s3", "Write", `{"file_path":"x.txt","content":"hi"}`))
+	if line := wire.await(t, 3)[2]; !strings.Contains(line, `"request_id":"s3"`) || !strings.Contains(line, `"behavior":"deny"`) {
+		t.Fatalf("Write = %s", line)
+	}
+	if len(requests) != 0 {
+		t.Fatalf("read_only_sweep unexpectedly escalated %d request(s) to bridge", len(requests))
+	}
+}

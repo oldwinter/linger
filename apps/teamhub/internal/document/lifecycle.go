@@ -140,6 +140,9 @@ func lockTrashRequester(ctx context.Context, tx pgx.Tx, accountID, documentID st
         JOIN actors actor ON actor.tenant_id=document.tenant_id AND actor.account_id=$2 AND actor.kind='human'
         LEFT JOIN LATERAL resolve_human_document_access_v2($2,document.id) access ON true
         WHERE document.id=$1 AND (document.owner_actor_id=actor.id OR access.content_role IN ('owner','manager'))
+          AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
+            WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
+              AND page.binding_kind='wiki_page')
         FOR UPDATE OF document`, documentID, accountID).Scan(&tenantID, &actorID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound

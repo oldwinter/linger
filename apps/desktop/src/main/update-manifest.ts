@@ -28,12 +28,32 @@ export function isValidVersion(version: string): boolean {
 }
 const SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_HASH_ID = /^(?:sha256:)?[A-Za-z0-9._-]{1,128}$/;
+const FORBIDDEN_OBJECT_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const SAFE_RECORD_KEY = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((value) => !FORBIDDEN_OBJECT_KEYS.has(value), {
+    message: "Forbidden manifest key",
+  });
 const SAFE_PACKAGE_FILE = z
   .string()
-  .regex(/^[A-Za-z0-9._-]+$/)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/)
   .refine((value) => value !== "." && value !== "..", {
     message: "Package file must be a bare filename",
   });
+const SAFE_NATIVE_DEPS_HASH = z
+  .string()
+  .regex(SAFE_HASH_ID, "Native deps hash contains unsafe characters")
+  .refine((value) => !value.includes(".."), {
+    message: "Native deps hash must not contain traversal segments",
+  });
+const ED25519_SIG_BASE64_RE = /^[A-Za-z0-9+/]{85}[AQgw](?:==)?$/;
 const HTTPS_URL = z
   .string()
   .url()
@@ -81,7 +101,7 @@ const updateManifest = z.object({
   version: z.string().regex(VERSION),
   // Keyed by `${platform}-${arch}` (e.g. darwin-arm64) or
   // `${platform}-${arch}-archive` (e.g. win32-x64-archive).
-  packages: z.record(z.string(), updatePackage),
+  packages: z.record(SAFE_RECORD_KEY, updatePackage),
 });
 export type UpdateManifest = z.infer<typeof updateManifest>;
 
@@ -129,7 +149,7 @@ const noarchBundleEntry = z.object({
   arch: z.literal("noarch"),
   originAppVersion: z.string().regex(VERSION),
   inputHash: z.string().regex(SHA256),
-  nativeDepsHash: z.string().min(1).optional(),
+  nativeDepsHash: SAFE_NATIVE_DEPS_HASH.optional(),
   artifact: artifactRef,
 });
 export type NoarchBundleEntry = z.infer<typeof noarchBundleEntry>;
@@ -138,8 +158,8 @@ const platformBundleEntry = z.object({
   arch: z.literal("per-target"),
   originAppVersion: z.string().regex(VERSION),
   inputHash: z.string().regex(SHA256),
-  nativeDepsHash: z.string().min(1).optional(),
-  targets: z.record(z.string(), artifactRef),
+  nativeDepsHash: SAFE_NATIVE_DEPS_HASH.optional(),
+  targets: z.record(SAFE_RECORD_KEY, artifactRef),
 });
 export type PlatformBundleEntry = z.infer<typeof platformBundleEntry>;
 
@@ -173,7 +193,7 @@ const appManifestV3 = z.object({
   compat: z.object({
     minShellVersion: z.string().regex(VERSION),
     maxShellVersion: z.string().regex(VERSION).optional(),
-    minNativeDepsHash: z.string().min(1),
+    minNativeDepsHash: SAFE_NATIVE_DEPS_HASH,
     runnerGatewayProtocol: z.number().int().positive(),
     dbSchemaEpoch: z.number().int().nonnegative(),
     rollbackSafe: z.boolean(),
@@ -182,7 +202,7 @@ const appManifestV3 = z.object({
   shell: z
     .object({
       version: z.string().regex(VERSION),
-      packages: z.record(z.string(), shellPackageV3),
+      packages: z.record(SAFE_RECORD_KEY, shellPackageV3),
     })
     .optional(),
   bundles: z.object({
@@ -228,6 +248,91 @@ export function feedUrls(feed: string): FeedUrls {
 }
 
 const LOOPBACK_FEED_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function parseIpv4Octets(hostname: string): number[] | undefined {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return undefined;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return undefined;
+    const n = Number(part);
+    if (n < 0 || n > 255) return undefined;
+    octets.push(n);
+  }
+  return octets;
+}
+
+function isRestrictedIpv4Octets(octets: readonly number[]): boolean {
+  const [a = -1, b = -1] = octets;
+  // 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local/IMDS),
+  // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (RFC1918), 100.64.0.0/10 (CGNAT).
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+/**
+ * Returns true for loopback, unspecified, link-local, cloud-metadata, or
+ * private-network host literals (including IPv4-mapped IPv6 forms produced by
+ * WHATWG URL normalization). Used to reject SSRF redirects from public hosts.
+ */
+export function isRestrictedNetworkHost(hostname: string): boolean {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!normalized) return true;
+  if (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "::1" ||
+    normalized === "::" ||
+    normalized === "0:0:0:0:0:0:0:1" ||
+    normalized === "0:0:0:0:0:0:0:0" ||
+    normalized === "fd00:ec2::254"
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4Octets(normalized);
+  if (v4) return isRestrictedIpv4Octets(v4);
+  if (normalized.includes(":")) {
+    // Link-local (fe80::/10) and unique local (fc00::/7).
+    const firstHextet = normalized.split(":")[0] ?? "";
+    if (/^[0-9a-f]{1,4}$/.test(firstHextet)) {
+      const value = Number.parseInt(firstHextet, 16);
+      if ((value & 0xffc0) === 0xfe80 || (value & 0xfe00) === 0xfc00) {
+        return true;
+      }
+    }
+    // IPv4-mapped IPv6 in dotted form (::ffff:127.0.0.1) or normalized hex form (::ffff:7f00:1).
+    const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
+    if (mappedDotted?.[1]) {
+      const mapped = parseIpv4Octets(mappedDotted[1]);
+      if (mapped) return isRestrictedIpv4Octets(mapped);
+    }
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
+      normalized,
+    );
+    if (mappedHex?.[1] && mappedHex?.[2]) {
+      const hi = Number.parseInt(mappedHex[1], 16);
+      const lo = Number.parseInt(mappedHex[2], 16);
+      return isRestrictedIpv4Octets([
+        (hi >> 8) & 0xff,
+        hi & 0xff,
+        (lo >> 8) & 0xff,
+        lo & 0xff,
+      ]);
+    }
+  }
+  return false;
+}
 
 /**
  * Enforces HTTPS for update manifests, bundle artifacts, and changelog feeds,
@@ -315,7 +420,19 @@ export function packageUrl(feed: string, version: string, file: string): URL {
  */
 export function resolveArtifactUrl(feed: string, candidate: string): URL {
   if (/^https:\/\//i.test(candidate)) {
-    return new URL(candidate);
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password) {
+      throw new ManifestError("Artifact URL must not contain credentials");
+    }
+    return parsed;
+  }
+  if (
+    candidate.startsWith("/") ||
+    candidate.includes("..") ||
+    candidate.includes("\\") ||
+    /^[A-Za-z][A-Za-z0-9+.-]*:/.test(candidate)
+  ) {
+    throw new ManifestError("Artifact URL must be https or feed-relative");
   }
   return new URL(candidate, releases(feed));
 }
@@ -328,23 +445,58 @@ export function releasePageUrl(feed: string, version: string): string {
   ).toString();
 }
 
+function decodeCanonicalEd25519Signature(signature: string): Buffer {
+  const trimmed = signature.trim();
+  if (!ED25519_SIG_BASE64_RE.test(trimmed)) {
+    throw new ManifestError("Update signature does not match");
+  }
+  const decoded = Buffer.from(trimmed, "base64");
+  if (decoded.length !== 64) {
+    throw new ManifestError("Update signature does not match");
+  }
+  const canonical = decoded.toString("base64");
+  if (trimmed !== canonical && trimmed !== canonical.replace(/=+$/, "")) {
+    throw new ManifestError("Update signature does not match");
+  }
+  return decoded;
+}
+
+function assertNoForbiddenJsonKeys(value: unknown): void {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoForbiddenJsonKeys(item);
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      throw new ManifestError("Update manifest is invalid");
+    }
+    assertNoForbiddenJsonKeys(obj[key]);
+  }
+}
+
 function verifySignatureAndParseJson(
   bytes: Buffer,
   signature: string,
   publicKey: string,
 ): unknown {
-  const valid = verify(
-    null,
-    bytes,
-    createPublicKey(publicKey),
-    Buffer.from(signature.trim(), "base64"),
-  );
-  if (!valid) throw new ManifestError("Update signature does not match");
+  const sigBytes = decodeCanonicalEd25519Signature(signature);
+  let valid: boolean;
   try {
-    return JSON.parse(bytes.toString("utf8")) as unknown;
+    valid = verify(null, bytes, createPublicKey(publicKey), sigBytes);
+  } catch {
+    valid = false;
+  }
+  if (!valid) throw new ManifestError("Update signature does not match");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8")) as unknown;
   } catch {
     throw new ManifestError("Update manifest is not JSON");
   }
+  assertNoForbiddenJsonKeys(parsed);
+  return parsed;
 }
 
 // Returns the manifest only when the signature matches the built-in key.
@@ -448,15 +600,24 @@ export function evaluateShellCompatibility(
   return { status: "shell-upgrade-required", minShellVersion };
 }
 
+function compareNumericSegments(a: string, b: string): number {
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+    const ba = BigInt(a);
+    const bb = BigInt(b);
+    return ba < bb ? -1 : ba > bb ? 1 : 0;
+  }
+  return Number(a) - Number(b);
+}
+
 // Positive when a is newer than b, by semantic version precedence: x.y.z
 // numerically, then a prerelease (0.17.0-rc.1) before its release.
 export function compareVersions(a: string, b: string): number {
   const [coreA, preA] = splitVersion(a);
   const [coreB, preB] = splitVersion(b);
-  const pa = coreA.split(".").map(Number);
-  const pb = coreB.split(".").map(Number);
+  const pa = coreA.split(".");
+  const pb = coreB.split(".");
   for (let i = 0; i < 3; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    const diff = compareNumericSegments(pa[i] ?? "0", pb[i] ?? "0");
     if (diff !== 0) return diff;
   }
   if (preA === undefined || preB === undefined)
@@ -470,7 +631,7 @@ export function compareVersions(a: string, b: string): number {
     if (x === y) continue;
     const nx = /^\d+$/.test(x);
     const ny = /^\d+$/.test(y);
-    if (nx && ny) return Number(x) - Number(y);
+    if (nx && ny) return compareNumericSegments(x, y);
     if (nx !== ny) return nx ? -1 : 1;
     return x < y ? -1 : 1;
   }
@@ -489,7 +650,10 @@ export function packageFor(
   platform: string,
   arch: string,
 ): UpdatePackage | undefined {
-  return manifest.packages[`${platform}-${arch}`];
+  const key = `${platform}-${arch}`;
+  return Object.hasOwn(manifest.packages, key)
+    ? manifest.packages[key]
+    : undefined;
 }
 
 export function archivePackageFor(
@@ -497,5 +661,8 @@ export function archivePackageFor(
   platform: string,
   arch: string,
 ): UpdatePackage | undefined {
-  return manifest.packages[`${platform}-${arch}-archive`];
+  const key = `${platform}-${arch}-archive`;
+  return Object.hasOwn(manifest.packages, key)
+    ? manifest.packages[key]
+    : undefined;
 }

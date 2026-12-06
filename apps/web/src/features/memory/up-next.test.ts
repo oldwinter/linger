@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { chooseUpNext, countdownPhrase, describeUpNext } from "./up-next";
 
@@ -56,5 +58,26 @@ describe("up next", () => {
       "The clock is clear.",
     );
     expect(countdownPhrase(30_000)).toBe("It starts now.");
+  });
+
+  it("localizes up-next headlines and countdown phrases in Chinese", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const words = zhCN.memorySubpages;
+    const afternoon = new Date(2026, 9, 1, 16, 0, 0);
+    const next = chooseUpNext(entries, afternoon);
+    expect(next?.label).toContain(
+      words.meetingHeading.replace("{when}", "").trim(),
+    );
+    const duration = `${words.countdownHours.other.replace("{count}", "1")} ${words.countdownMinutes.other.replace("{count}", "42")}`;
+    expect(describeUpNext(next, afternoon)).toMatchObject({
+      detail: words.startsInDuration.replace("{duration}", duration),
+      headline: words.meetingNext.replace("{label}", next!.label),
+    });
+    expect(describeUpNext(undefined, afternoon)).toMatchObject({
+      detail: words.noMeetingComingUp,
+      headline: words.clockClear,
+    });
+    expect(countdownPhrase(30_000)).toBe(words.startsNow);
   });
 });

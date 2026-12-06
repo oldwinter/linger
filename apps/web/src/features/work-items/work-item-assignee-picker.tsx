@@ -184,6 +184,7 @@ export function WorkItemAssigneePicker({
           aria-label={t(m.assignSomeone)}
           className="app-floating-enter fixed inset-auto z-[100] m-0 flex flex-col overflow-hidden rounded-md bg-popover p-1 text-foreground shadow-md"
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();
@@ -220,6 +221,15 @@ export function WorkItemAssigneePicker({
               className="min-h-9 w-full shrink-0 rounded-md bg-transparent px-2 text-sm outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => setSearch(event.target.value)}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                  return;
+                }
+                if (event.key === "Escape" && search) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSearch("");
+                  return;
+                }
                 if (event.key === "Enter") event.preventDefault();
               }}
               placeholder={t(m.searchPeopleAndAgentsPlaceholder)}
@@ -235,12 +245,15 @@ export function WorkItemAssigneePicker({
               </p>
             ) : null}
             {actors.isError ? (
-              <p className="p-2 text-xs text-app-danger" role="alert">
+              <p
+                className="p-2 text-xs text-(--app-status-danger-text)"
+                role="alert"
+              >
                 {t(m.peopleAndAgentsLoadFailed)}
               </p>
             ) : null}
             {actors.isSuccess && !matches.length ? (
-              <p className="p-2 text-xs text-muted-foreground">
+              <p className="p-2 text-xs text-muted-foreground" role="status">
                 {needle
                   ? t(m.noPeopleOrAgentsMatch)
                   : t(m.noOneAvailableToAssign)}
@@ -289,7 +302,10 @@ export function WorkItemAssigneePicker({
               </p>
             ) : null}
             {assign.error ? (
-              <p className="p-2 text-xs text-app-danger" role="alert">
+              <p
+                className="p-2 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+                role="alert"
+              >
                 {updateFailureMessage(assign.error)}
               </p>
             ) : null}

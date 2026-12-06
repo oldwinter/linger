@@ -24,6 +24,9 @@ const (
 	// sonioxRealtimeModel is the realtime model the Voice Runtime transcribes
 	// with; the probe opens its stream with the same start request shape.
 	sonioxRealtimeModel = "stt-rt-v6"
+	// maxSonioxProbeMessages bounds frames read during a realtime probe so an
+	// unresponsive peer streaming empty messages cannot spin until deadline.
+	maxSonioxProbeMessages = 64
 )
 
 // HTTPChecker checks a key with one authenticated read: Soniox lists one
@@ -67,6 +70,18 @@ func (c *HTTPChecker) Check(ctx context.Context, provider Provider, key string) 
 	return c.probeSonioxRealtime(ctx, key)
 }
 
+func (c *HTTPChecker) httpClient() *http.Client {
+	if c.Client != nil {
+		return c.Client
+	}
+	return &http.Client{
+		Timeout: checkTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func (c *HTTPChecker) read(ctx context.Context, provider Provider, endpoint, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
@@ -76,7 +91,7 @@ func (c *HTTPChecker) read(ctx context.Context, provider Provider, endpoint, key
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Accept", "application/json")
-	response, err := c.Client.Do(request)
+	response, err := c.httpClient().Do(request)
 	if err != nil {
 		return ErrProviderUnavailable
 	}
@@ -108,11 +123,15 @@ func (c *HTTPChecker) read(ctx context.Context, provider Provider, endpoint, key
 func (c *HTTPChecker) probeSonioxRealtime(ctx context.Context, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, realtimeProbeTimeout)
 	defer cancel()
-	dialer := websocket.Dialer{Proxy: http.ProxyFromEnvironment}
+	dialer := websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: realtimeProbeTimeout,
+	}
 	// The key goes with the connection; Soniox deprecates it in the start
 	// request.
 	conn, response, err := dialer.DialContext(ctx, c.SonioxRealtimeURL, http.Header{"Authorization": {"Bearer " + key}})
-	if response != nil {
+	if response != nil && response.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		_ = response.Body.Close()
 	}
 	if err != nil {
@@ -122,6 +141,10 @@ func (c *HTTPChecker) probeSonioxRealtime(ctx context.Context, key string) error
 		return sonioxRefusal(response.StatusCode)
 	}
 	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetReadDeadline(deadline)
+		_ = conn.SetWriteDeadline(deadline)
+	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	conn.SetReadLimit(64 << 10)
@@ -130,7 +153,7 @@ func (c *HTTPChecker) probeSonioxRealtime(ctx context.Context, key string) error
 	if conn.WriteJSON(start) != nil || conn.WriteMessage(websocket.TextMessage, nil) != nil {
 		return ErrProviderUnavailable
 	}
-	for {
+	for range maxSonioxProbeMessages {
 		var reply struct {
 			ErrorCode *int `json:"error_code"`
 			Finished  bool `json:"finished"`
@@ -151,6 +174,7 @@ func (c *HTTPChecker) probeSonioxRealtime(ctx context.Context, key string) error
 			return nil
 		}
 	}
+	return ErrProviderUnavailable
 }
 
 // sonioxRefusal maps the HTTP status Soniox gives an error to the reason a

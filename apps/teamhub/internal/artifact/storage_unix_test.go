@@ -32,16 +32,20 @@ func TestLocalStoreRejectsSymlinkAndFIFOObjectPaths(t *testing.T) {
 	if err := os.Symlink(secretPath, filepath.Join(root, symlinkKey)); err != nil {
 		t.Fatal(err)
 	}
-	if file, err := store.Open(t.Context(), symlinkKey); err == nil {
-		_ = file.Close()
-		t.Fatal("Open followed symlink outside storage root")
+	if file, err := store.Open(t.Context(), symlinkKey); !errors.Is(err, ErrInvalidObjectKey) {
+		if file != nil {
+			_ = file.Close()
+		}
+		t.Fatalf("Open(symlink) err=%v, want ErrInvalidObjectKey", err)
 	}
-	if file, err := store.OpenRange(t.Context(), symlinkKey, 0, 4); err == nil {
-		_ = file.Close()
-		t.Fatal("OpenRange followed symlink outside storage root")
+	if file, err := store.OpenRange(t.Context(), symlinkKey, 0, 4); !errors.Is(err, ErrInvalidObjectKey) {
+		if file != nil {
+			_ = file.Close()
+		}
+		t.Fatalf("OpenRange(symlink) err=%v, want ErrInvalidObjectKey", err)
 	}
-	if _, err := store.Head(t.Context(), symlinkKey); err == nil {
-		t.Fatal("Head followed symlink outside storage root")
+	if _, err := store.Head(t.Context(), symlinkKey); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("Head(symlink) err=%v, want ErrInvalidObjectKey", err)
 	}
 	if _, _, err := store.PutIfAbsent(t.Context(), symlinkKey, bytes.NewReader(secretContent), int64(len(secretContent)), sha256.Sum256(secretContent)); !errors.Is(err, ErrInvalidObjectKey) {
 		t.Fatalf("PutIfAbsent on symlink err=%v, want ErrInvalidObjectKey", err)

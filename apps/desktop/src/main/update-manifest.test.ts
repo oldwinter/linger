@@ -9,6 +9,7 @@ import {
   compareVersions,
   feedUrls,
   isAllowedUpdateFeedUrl,
+  isRestrictedNetworkHost,
   packageFor,
   packageUrl,
   releasePageUrl,
@@ -108,7 +109,13 @@ describe("update manifest", () => {
 
   it("rejects package paths outside the release", () => {
     const { privateKey, publicPem } = keys();
-    for (const file of ["../Linger.tar.gz", ".", ".."]) {
+    for (const file of [
+      "../Linger.tar.gz",
+      ".",
+      "..",
+      "-option.tar.gz",
+      ".hidden.tar.gz",
+    ]) {
       const bad = structuredClone(manifest);
       bad.packages["darwin-arm64"].file = file;
       const { bytes, signature } = signed(bad, privateKey);
@@ -116,6 +123,71 @@ describe("update manifest", () => {
         "Update manifest is invalid",
       );
     }
+  });
+
+  it("rejects non-canonical Ed25519 signatures and prototype-pollution manifest keys", () => {
+    const { privateKey, publicPem } = keys();
+    const { bytes, signature } = signed(manifest, privateKey);
+    // Trailing non-base64 garbage or internal whitespace must be rejected.
+    expect(() => verifyManifest(bytes, `${signature}!@#`, publicPem)).toThrow(
+      ManifestError,
+    );
+    expect(() =>
+      verifyManifest(
+        bytes,
+        `${signature.slice(0, 10)} ${signature.slice(10)}`,
+        publicPem,
+      ),
+    ).toThrow(ManifestError);
+    // Wrong decoded length or malformed public key throws ManifestError.
+    expect(() =>
+      verifyManifest(bytes, Buffer.alloc(32).toString("base64"), publicPem),
+    ).toThrow(ManifestError);
+    expect(() => verifyManifest(bytes, signature, "not-a-valid-pem")).toThrow(
+      ManifestError,
+    );
+
+    // Prototype-pollution keys in packages are rejected.
+    const protoRaw = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.16.1",
+        packages: JSON.parse(
+          `{"__proto__":{"file":"Linger.tar.gz","sha256":"${"a".repeat(64)}","size":10}}`,
+        ),
+      }),
+    );
+    const protoSig = sign(null, protoRaw, privateKey).toString("base64");
+    expect(() => verifyManifest(protoRaw, protoSig, publicPem)).toThrow(
+      ManifestError,
+    );
+
+    // packageFor / archivePackageFor ignore Object.prototype properties.
+    const parsed = verifyManifest(bytes, signature, publicPem);
+    expect(packageFor(parsed, "toString", "")).toBeUndefined();
+    expect(archivePackageFor(parsed, "constructor", "")).toBeUndefined();
+  });
+
+  it("compares arbitrarily large numeric version segments accurately and classifies restricted network hosts", () => {
+    expect(
+      compareVersions("9007199254740993.0.0", "9007199254740992.0.0"),
+    ).toBeGreaterThan(0);
+    expect(isRestrictedNetworkHost("127.0.0.1")).toBe(true);
+    expect(isRestrictedNetworkHost("localhost")).toBe(true);
+    expect(isRestrictedNetworkHost("sub.localhost")).toBe(true);
+    expect(isRestrictedNetworkHost("[::1]")).toBe(true);
+    expect(isRestrictedNetworkHost("0.0.0.0")).toBe(true);
+    expect(isRestrictedNetworkHost("169.254.169.254")).toBe(true);
+    expect(isRestrictedNetworkHost("[fe80::1]")).toBe(true);
+    expect(isRestrictedNetworkHost("[fd00:ec2::254]")).toBe(true);
+    expect(isRestrictedNetworkHost("10.0.0.1")).toBe(true);
+    expect(isRestrictedNetworkHost("172.16.0.1")).toBe(true);
+    expect(isRestrictedNetworkHost("192.168.1.1")).toBe(true);
+    expect(isRestrictedNetworkHost("100.64.0.1")).toBe(true);
+    expect(isRestrictedNetworkHost("[::ffff:7f00:1]")).toBe(true);
+    expect(isRestrictedNetworkHost("[::ffff:a9fe:a9fe]")).toBe(true);
+    expect(isRestrictedNetworkHost("github.com")).toBe(false);
+    expect(isRestrictedNetworkHost("1.1.1.1")).toBe(false);
   });
 
   it("rejects embedded credentials in update feed URLs", () => {

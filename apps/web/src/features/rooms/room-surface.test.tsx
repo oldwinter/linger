@@ -40,6 +40,7 @@ import { chatMessages } from "./chat/chat.messages";
 import type { SearchRoomScope } from "@/features/search/room-search-scope";
 
 import { RoomChat } from "./chat/room-chat";
+import { HandOffPage } from "./hand-off-page";
 import {
   roomDocumentsQueryOptions,
   roomMembersQueryOptions,
@@ -292,7 +293,7 @@ describe("RoomSurface command availability", () => {
       openRoomSearch,
     );
 
-    await screen.findByRole("region", { name: "Room all" });
+    await screen.findByRole("main", { name: "Room all" });
 
     // fireEvent reports whether the event was left default-prevented.
     expect(fireEvent.keyDown(window, { key: "f", ctrlKey: true })).toBe(false);
@@ -317,7 +318,7 @@ describe("RoomSurface command availability", () => {
     );
     const field = document.createElement("input");
     document.body.append(field);
-    await screen.findByRole("region", { name: "Room all" });
+    await screen.findByRole("main", { name: "Room all" });
     try {
       expect(fireEvent.keyDown(field, { key: "f", ctrlKey: true })).toBe(true);
       expect(openRoomSearch).not.toHaveBeenCalled();
@@ -336,7 +337,7 @@ describe("RoomSurface command availability", () => {
       openRoomSearch,
     );
 
-    await screen.findByRole("region", { name: "Room all" });
+    await screen.findByRole("main", { name: "Room all" });
 
     expect(
       fireEvent.keyDown(window, { key: "f", ctrlKey: true, isComposing: true }),
@@ -355,7 +356,7 @@ describe("RoomSurface command availability", () => {
     );
     const takeKey = (event: KeyboardEvent) => event.preventDefault();
     document.body.addEventListener("keydown", takeKey);
-    await screen.findByRole("region", { name: "Room all" });
+    await screen.findByRole("main", { name: "Room all" });
     try {
       fireEvent.keyDown(document.body, { key: "f", ctrlKey: true });
       expect(openRoomSearch).not.toHaveBeenCalled();
@@ -1315,7 +1316,7 @@ describe("RoomSurface command availability", () => {
       name: "Panel sidebar",
     });
     const profile = await within(sidebar).findByTestId("panel-tab-agent-info");
-    const room = screen.getByRole("region", { name: "Room all" });
+    const room = screen.getByRole("main", { name: "Room all" });
     expect(
       within(sidebar).getByRole("tab", { name: "Agent · Codex" }),
     ).toBeVisible();
@@ -1380,7 +1381,7 @@ describe("RoomSurface command availability", () => {
       screen.queryByRole("complementary", { name: "Panel sidebar" }),
     ).not.toBeInTheDocument();
     // Room metadata resolves behind Suspense; this checks availability, not a 1s SLA.
-    const chat = await screen.findByRole("region", { name: "Room all" });
+    const chat = await screen.findByRole("main", { name: "Room all" });
     expect(chat).toHaveClass("flex", "min-w-0");
     expect(chat).not.toHaveClass("min-w-[640px]");
     expect(chat.parentElement).toHaveClass("min-w-0");
@@ -1407,7 +1408,7 @@ describe("RoomSurface command availability", () => {
       within(chat).queryByRole("button", { name: "Show sidebar" }),
     ).not.toBeInTheDocument();
     expect(
-      within(screen.getByRole("region", { name: "Room all" })).queryByRole(
+      within(screen.getByRole("main", { name: "Room all" })).queryByRole(
         "button",
         { name: "Hide sidebar" },
       ),
@@ -1826,6 +1827,30 @@ describe("RoomSurface command availability", () => {
     );
     expect(sidebar).toHaveAttribute("data-open", "false");
   });
+
+  it("exposes a single top-level main landmark on Room Chat and nested Room sub-pages", async () => {
+    await renderRoomSurface("room-all", "", surfaceRuntime(), <RoomChat />);
+
+    const chatMain = await screen.findByRole("main", { name: "Room all" });
+    expect(chatMain).toBeVisible();
+    expect(document.querySelectorAll("main")).toHaveLength(1);
+    expect(document.querySelectorAll("main main")).toHaveLength(0);
+  });
+
+  it("avoids nested main landmarks when rendering HandOffPage inside RoomSurface", async () => {
+    await renderRoomSurface(
+      "room-gtm-launch",
+      "",
+      surfaceRuntime(),
+      <HandOffPage />,
+    );
+
+    const main = await screen.findByRole("main", { name: "Room gtm-launch" });
+    expect(main).toBeVisible();
+    expect(await screen.findByLabelText("What needs doing")).toBeVisible();
+    expect(document.querySelectorAll("main")).toHaveLength(1);
+    expect(document.querySelectorAll("main main")).toHaveLength(0);
+  });
 });
 
 function mockRoomHeaderWidth(width: number) {
@@ -1840,7 +1865,7 @@ function mockRoomHeaderWidth(width: number) {
 }
 
 async function openPanelLauncher() {
-  const room = await screen.findByRole("region", { name: "Room all" });
+  const room = await screen.findByRole("main", { name: "Room all" });
   fireEvent.click(within(room).getByRole("button", { name: "Show sidebar" }));
   return screen.findByRole("complementary", { name: "Panel sidebar" });
 }

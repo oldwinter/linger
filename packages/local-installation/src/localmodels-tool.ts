@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type KeyObject } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, readdir, readFile, rm, chmod } from "node:fs/promises";
 import os from "node:os";
@@ -24,12 +24,10 @@ import {
   type Instance,
 } from "./instance.js";
 import { runProcess, type ProcessOptions } from "./process.js";
-import {
-  validatePublishedServiceSource,
-  type PublishedServiceSource,
-} from "./published-source.js";
+import { validatePublishedServiceSource } from "./published-source.js";
 import type { InstallerEvent, ProgressSubject } from "./events.js";
 import { renameRetrying } from "./fs-retry.js";
+import { preserveKitBytecode } from "./kit-bytecode.js";
 import {
   ensureStableBundledPi,
   resolveBundledPi,
@@ -42,11 +40,18 @@ import {
   windowsProcesses,
   type WindowsProcess,
 } from "./native-process-identity.js";
-export type LocalmodelsToolSource = PublishedServiceSource & {
-  sourceCommit: string;
-  manifestSha256: string;
-  runtimeBaselines?: Partial<Record<"codex" | "claude" | "pi", string>>;
-};
+import {
+  MAX_TOOL_MANIFEST_BYTES,
+  resolveEffectiveToolSource,
+  type LocalmodelsToolSource,
+} from "./localmodels-active.js";
+import {
+  readBoundedOwnedRegularFile,
+  readPrivateFile,
+} from "./private-files.js";
+const TOOL_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+
+export type { LocalmodelsToolSource };
 interface ToolManifest {
   schemaVersion: number;
   platform: string;
@@ -69,6 +74,16 @@ type Options = ProcessOptions & {
 export function validateToolSource(value: unknown): LocalmodelsToolSource {
   const source = validatePublishedServiceSource(value);
   const extra = value as LocalmodelsToolSource;
+  let version: string | undefined;
+  if (extra.version !== undefined) {
+    if (
+      typeof extra.version !== "string" ||
+      !TOOL_VERSION_PATTERN.test(extra.version)
+    ) {
+      throw new Error("Upstream tool distribution version is invalid.");
+    }
+    version = extra.version;
+  }
   if (
     !/^[a-f0-9]{40}$/.test(extra.sourceCommit ?? "") ||
     !/^[a-f0-9]{64}$/.test(extra.manifestSha256 ?? "")
@@ -96,6 +111,7 @@ export function validateToolSource(value: unknown): LocalmodelsToolSource {
   }
   return {
     ...source,
+    ...(version ? { version } : {}),
     sourceCommit: extra.sourceCommit,
     manifestSha256: extra.manifestSha256,
     ...(runtimeBaselines ? { runtimeBaselines } : {}),
@@ -107,17 +123,18 @@ function safeRelative(name: string): boolean {
     !name.startsWith("/") &&
     !name.includes("\\") &&
     !name.includes(":") &&
-    !name
-      .split("/")
-      .some(
-        (p) =>
-          p === ".." ||
-          p === "." ||
-          !p ||
-          [...p].some((c) => c.charCodeAt(0) < 32) ||
-          /[. ]$/.test(p) ||
-          isWindowsReservedName(p),
-      )
+    !name.split("/").some(
+      (p) =>
+        p === ".." ||
+        p === "." ||
+        !p ||
+        [...p].some((c) => {
+          const code = c.charCodeAt(0);
+          return code < 32 || code === 127;
+        }) ||
+        /[. ]$/.test(p) ||
+        isWindowsReservedName(p),
+    )
   );
 }
 async function verifyDirectory(
@@ -126,14 +143,14 @@ async function verifyDirectory(
 ) {
   if (!checkedDirs) {
     const s = await lstat(directory);
-    if (s.isSymbolicLink())
+    if (s.isSymbolicLink() || !s.isDirectory())
       throw new Error("Linked upstream tool paths are forbidden.");
     return;
   }
   let pending = checkedDirs.get(directory);
   if (!pending) {
     pending = lstat(directory).then((s) => {
-      if (s.isSymbolicLink())
+      if (s.isSymbolicLink() || !s.isDirectory())
         throw new Error("Linked upstream tool paths are forbidden.");
     });
     checkedDirs.set(directory, pending);
@@ -165,21 +182,49 @@ async function regular(
 // has ~4.7k files, and hashing them all made every Windows check of this
 // computer take over a minute.
 type Stamps = Record<string, [size: number, mtimeMs: number]>;
+const MAX_STAMPS_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_TOOL_ARCHIVE_ENTRIES = 100_000;
+const MAX_TOOL_EXTRACTED_BYTES = 1024 ** 3;
 const stampsFile = (directory: string) => `${directory}.verified.json`;
 async function readStamps(
   directory: string,
   source: LocalmodelsToolSource,
 ): Promise<Stamps | undefined> {
   try {
-    const value = JSON.parse(await readFile(stampsFile(directory), "utf8")) as {
+    const raw = await readPrivateFile(stampsFile(directory), {
+      maxBytes: MAX_STAMPS_FILE_BYTES,
+      invalidMessage: "Verified stamps must be a private owned regular file.",
+    });
+    const value = JSON.parse(raw) as {
       manifestSha256?: unknown;
-      stamps?: Stamps;
+      stamps?: unknown;
     };
-    return value.manifestSha256 === source.manifestSha256 &&
-      value.stamps &&
-      typeof value.stamps === "object"
-      ? value.stamps
-      : undefined;
+    if (
+      !value ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      value.manifestSha256 !== source.manifestSha256 ||
+      !value.stamps ||
+      typeof value.stamps !== "object" ||
+      Array.isArray(value.stamps)
+    ) {
+      return undefined;
+    }
+    const sanitized: Stamps = Object.create(null);
+    for (const [key, entry] of Object.entries(value.stamps)) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== "number" ||
+        typeof entry[1] !== "number" ||
+        !Number.isFinite(entry[0]) ||
+        !Number.isFinite(entry[1])
+      ) {
+        return undefined;
+      }
+      sanitized[key] = [entry[0], entry[1]];
+    }
+    return sanitized;
   } catch {
     return undefined;
   }
@@ -216,37 +261,56 @@ async function verify(
     "tool.json",
     checkedDirs,
   );
-  const body = await readFile(manifestFile);
+  const body = await readBoundedOwnedRegularFile(manifestFile, {
+    maxBytes: MAX_TOOL_MANIFEST_BYTES,
+    invalidMessage: "Upstream tool manifest is invalid or oversized.",
+    forbidGroupWorldWrite: true,
+  });
   if (createHash("sha256").update(body).digest("hex") !== source.manifestSha256)
     throw new Error("Upstream tool manifest checksum mismatch.");
   const m = JSON.parse(body.toString()) as ToolManifest;
   if (
+    !m ||
+    typeof m !== "object" ||
+    Array.isArray(m) ||
     m.schemaVersion !== 1 ||
     m.platform !== process.platform ||
     m.arch !== process.arch ||
     m.sourceCommit !== source.sourceCommit ||
     !m.assets ||
-    !m.assets[m.python] ||
+    typeof m.assets !== "object" ||
+    Array.isArray(m.assets) ||
+    typeof m.python !== "string" ||
+    !Object.prototype.hasOwnProperty.call(m.assets, m.python) ||
+    typeof m.assets[m.python] !== "string" ||
+    typeof m.moduleDir !== "string" ||
     !safeRelative(m.moduleDir)
   )
     throw new Error(
       "Upstream tool distribution target or source does not match.",
     );
+  let moduleCurrent = directory;
+  for (const part of m.moduleDir.split("/")) {
+    moduleCurrent = path.join(moduleCurrent, part);
+    await verifyDirectory(moduleCurrent, checkedDirs);
+  }
   const assets = Object.entries(m.assets);
   const writable: string[] = [];
   if (process.platform === "win32" && manifestInfo.mode & 0o200)
     writable.push(manifestFile);
-  const stamps: Stamps = {};
+  const stamps: Stamps = Object.create(null);
   let hashed = 0;
   // Recovery may move or remove this kit, so wait for all active reads even
   // when one worker has already found a mismatched asset.
   await runBounded(assets, CONCURRENCY, async ([name, expected]) => {
-    if (!/^[a-f0-9]{64}$/.test(expected))
+    if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected))
       throw new Error("Upstream tool payload checksum mismatch.");
     const { file, info } = await regular(directory, name, checkedDirs);
     if (process.platform === "win32" && info.mode & 0o200) writable.push(file);
     const stamp: [number, number] = [info.size, info.mtimeMs];
-    const seen = known[name];
+    const seen = Object.prototype.hasOwnProperty.call(known, name)
+      ? known[name]
+      : undefined;
     if (!seen || seen[0] !== stamp[0] || seen[1] !== stamp[1]) {
       const precomputed = precomputedHashes?.get(name);
       if (precomputed && precomputed.bytes === info.size) {
@@ -281,6 +345,11 @@ async function unpack(
   directory: string,
 ): Promise<Map<string, StreamedToolFileHash>> {
   let size = 0;
+  let streamedBytes = 0;
+  let entryCount = 0;
+  const seenFiles = new Set<string>();
+  const caseInsensitive =
+    process.platform === "win32" || process.platform === "darwin";
   // tar calls the filter from a stream event, so an error thrown there would
   // escape as an uncaught exception and leave extract() pending forever.
   // Record the first refusal, skip every later member, and throw afterwards,
@@ -297,6 +366,7 @@ async function unpack(
     strict: true,
     preservePaths: false,
     noMtime: true,
+    ...(process.platform !== "win32" ? { dmode: 0o700 } : {}),
     filter: (name, entry) => {
       const type =
         "type" in entry
@@ -307,12 +377,32 @@ async function unpack(
               ? "File"
               : "Unsupported";
       if (refused) return false;
+      entryCount += 1;
+      if (entryCount > MAX_TOOL_ARCHIVE_ENTRIES)
+        return refuse("Upstream tool archive exceeds its entry limit.");
       const relative = name.replace(/^\.\//, "").replace(/\/$/, "");
       if (!relative) return type === "Directory";
       if (!safeRelative(relative) || !["File", "Directory"].includes(type))
         return refuse("Unsafe upstream tool archive.");
-      size += entry.size;
-      if (size > 1024 ** 3)
+      if (type === "File") {
+        const dedupeKey = caseInsensitive ? relative.toLowerCase() : relative;
+        if (seenFiles.has(dedupeKey))
+          return refuse("Unsafe duplicate entry in upstream tool archive.");
+        seenFiles.add(dedupeKey);
+      }
+      if (process.platform !== "win32") {
+        entry.mode =
+          type === "Directory" || (entry.mode ?? 0) & 0o111 ? 0o700 : 0o600;
+      }
+      const entrySize = entry.size;
+      if (
+        typeof entrySize !== "number" ||
+        !Number.isFinite(entrySize) ||
+        entrySize < 0
+      )
+        return refuse("Unsafe upstream tool archive.");
+      size += entrySize;
+      if (size > MAX_TOOL_EXTRACTED_BYTES)
         return refuse(
           "Upstream tool archive exceeds its extracted size limit.",
         );
@@ -325,6 +415,15 @@ async function unpack(
       const tx = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           bytes += chunk.length;
+          streamedBytes += chunk.length;
+          if (streamedBytes > MAX_TOOL_EXTRACTED_BYTES) {
+            const err = new Error(
+              "Upstream tool archive exceeds its extracted size limit.",
+            );
+            refused ??= err;
+            callback(err);
+            return;
+          }
           hash.update(chunk);
           callback(null, chunk);
         },
@@ -339,26 +438,89 @@ async function unpack(
   if (refused) throw refused;
   return streamedHashes;
 }
-/**
- * Verified kits are sealed read-only: upstream children that run the kit's
- * Python without -B would otherwise rewrite verified bytecode, and every later
- * verification would fail.
- */
-async function setKitMode(directory: string, sealed: boolean) {
+const publishedDirectoryMode = process.platform === "linux" ? 0o700 : 0o500;
+async function setKitMode(directory: string, purpose: "publish" | "remove") {
   if (process.platform === "win32") return;
-  if (!sealed) await chmod(directory, 0o700);
+  const dirInfo = await lstat(directory);
+  if (
+    dirInfo.isSymbolicLink() ||
+    !dirInfo.isDirectory() ||
+    dirInfo.uid !== process.getuid?.()
+  )
+    return;
+  if (purpose === "remove") await chmod(directory, 0o700);
   const subdirs: string[] = [];
   const files: string[] = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const file = path.join(directory, entry.name);
     if (entry.isDirectory()) subdirs.push(file);
-    else if (sealed && entry.isFile()) files.push(file);
+    else if (purpose === "publish" && entry.isFile()) files.push(file);
   }
   await runBounded(files, CONCURRENCY, async (file) => {
-    await chmod(file, (await lstat(file)).mode & 0o500);
+    const info = await lstat(file);
+    // A retained kit may contain user-added links. Never chmod another inode outside it.
+    if (
+      info.isSymbolicLink() ||
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.uid !== process.getuid?.()
+    )
+      return;
+    if (process.platform === "linux") {
+      const mode = info.mode & 0o111 ? 0o700 : 0o600;
+      if ((info.mode & 0o7777) !== mode) await chmod(file, mode);
+      if (file.endsWith(".pyc")) await preserveKitBytecode(file);
+    } else {
+      await chmod(file, info.mode & 0o500);
+    }
   });
-  for (const subdir of subdirs) await setKitMode(subdir, sealed);
-  await chmod(directory, sealed ? 0o500 : 0o700);
+  for (const subdir of subdirs) await setKitMode(subdir, purpose);
+  // The root changes last: an interrupted repair still looks like a sealed kit.
+  await chmod(
+    directory,
+    purpose === "publish" ? publishedDirectoryMode : 0o700,
+  );
+}
+
+async function ownedLinuxKitMode(directory: string) {
+  const info = await lstat(directory).catch(() => undefined);
+  return info?.isDirectory() && info.uid === process.getuid?.()
+    ? info.mode & 0o7777
+    : undefined;
+}
+
+async function linuxKitsNeedingRepair(current: string) {
+  const kits: string[] = [];
+  if (process.platform !== "linux") return kits;
+  const base = path.dirname(current);
+  if ((await ownedLinuxKitMode(base)) === undefined) return kits;
+  for (const entry of await readdir(base, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
+    const directory = path.join(base, entry.name);
+    const mode = await ownedLinuxKitMode(directory);
+    if (
+      mode === 0o500 ||
+      (directory === current &&
+        mode !== undefined &&
+        mode !== publishedDirectoryMode)
+    )
+      kits.push(directory);
+  }
+  return kits;
+}
+
+/** Called under the publication lock; verification handles the current kit separately. */
+async function restoreRetainedKits(kits: string[], current: string) {
+  for (const directory of kits) {
+    if (directory === current || (await ownedLinuxKitMode(directory)) !== 0o500)
+      continue;
+    try {
+      await rm(stampsFile(directory), { force: true });
+      await setKitMode(directory, "publish");
+    } catch {
+      // A damaged or inaccessible older deployment must not block the active one.
+    }
+  }
 }
 /** The Windows read-only attribute prevents CPython from replacing a verified cache file. */
 async function sealWindowsFiles(writable: string[]) {
@@ -369,7 +531,11 @@ async function sealWindowsFiles(writable: string[]) {
         .map((file) => chmod(file, 0o400)),
     );
 }
-async function installedKit(directory: string, source: LocalmodelsToolSource) {
+async function installedKit(
+  directory: string,
+  source: LocalmodelsToolSource,
+  access: "ready" | "repair" | "inspect" = "ready",
+) {
   let info;
   try {
     info = await lstat(directory);
@@ -384,13 +550,25 @@ async function installedKit(directory: string, source: LocalmodelsToolSource) {
   )
     throw new Error("Upstream tool kit must be an owned directory.");
   if (process.platform === "win32") await privateDirectory(directory);
+  const needsMode =
+    process.platform !== "win32" &&
+    (info.mode & 0o7777) !== publishedDirectoryMode;
+  if (process.platform === "linux" && needsMode && access === "ready")
+    return undefined;
   const tool = await verify(
     directory,
     source,
     await readStamps(directory, source),
   );
-  if (process.platform !== "win32" && (info.mode & 0o777) !== 0o500)
-    await setKitMode(directory, true);
+  if (process.platform === "linux" && access === "inspect")
+    return location(tool);
+  if (needsMode) {
+    // Restoring Python source mtimes invalidates both saved and just-verified stamps.
+    if (process.platform === "linux")
+      await rm(stampsFile(directory), { force: true });
+    await setKitMode(directory, "publish");
+    if (process.platform === "linux") return location(tool);
+  }
   await sealWindowsFiles(tool.writable);
   if (tool.hashed > 0) await writeStamps(directory, source, tool.stamps);
   return location(tool);
@@ -448,35 +626,61 @@ async function verifyBundledToolArchive(
 
 export interface ToolPrepareDependencies {
   source?: LocalmodelsToolSource;
+  origin?: "active" | "bundled";
   bundledArchivePath?: string | null;
   fetcher?: typeof fetch;
   lockPollMs?: number;
   lockWaitMs?: number;
+  publicKeys?: Readonly<Record<string, KeyObject | string>>;
 }
 const KIT_LOCK_POLL_MS = 250;
 const KIT_LOCK_WAIT_MS = 10 * 60_000;
+
+async function resolveToolForPrepare(
+  home: string,
+  dependencies: ToolPrepareDependencies,
+): Promise<{ source: LocalmodelsToolSource; origin: "active" | "bundled" }> {
+  if (dependencies.source !== undefined && dependencies.origin !== undefined) {
+    return {
+      source: validateToolSource(dependencies.source),
+      origin: dependencies.origin,
+    };
+  }
+  const baseline = dependencies.source ?? pinnedToolSource();
+  const resolved = await resolveEffectiveToolSource(home, baseline, {
+    retireStale: true,
+    ...(dependencies.publicKeys ? { publicKeys: dependencies.publicKeys } : {}),
+  });
+  if (!resolved.source) {
+    throw new Error(
+      "Upstream tool distribution metadata is unavailable. Download the current Linger installer.",
+    );
+  }
+  return {
+    source: validateToolSource(resolved.source),
+    origin: resolved.origin,
+  };
+}
+
 async function prepareLocalmodelsTool(
   home: string,
   options: Options = {},
   dependencies: ToolPrepareDependencies = {},
+  resolved?: { source: LocalmodelsToolSource; origin: "active" | "bundled" },
 ) {
-  const pinned = dependencies.source ?? pinnedToolSource();
-  if (!pinned)
-    throw new Error(
-      "Upstream tool distribution metadata is unavailable. Download the current Linger installer.",
-    );
-  const source = validateToolSource(pinned);
+  const { source, origin: effectiveOrigin } =
+    resolved ?? (await resolveToolForPrepare(home, dependencies));
   const directory = kitDirectory(home, source);
   const base = path.dirname(directory);
   await privateDirectory(base);
-  // Published kits are immutable and renamed into place only after validation.
-  // Readers must not compete for the cross-process installation lock.
-  try {
-    const tool = await installedKit(directory, source);
-    if (tool) return tool;
-  } catch {
-    // An altered kit is replaced below, under the publication lock.
-  }
+  const kits = await linuxKitsNeedingRepair(directory);
+  // A healthy installation can be read even while a different kit is being published.
+  const ready = async () =>
+    kits.length
+      ? undefined
+      : installedKit(directory, source).catch(() => undefined);
+  const tool = await ready();
+  if (tool) return tool;
   const signal = options.signal ?? new AbortController().signal;
   const lock = path.join(base, "lock");
   await privateDirectory(lock);
@@ -486,19 +690,16 @@ async function prepareLocalmodelsTool(
   let waited = false;
   for (;;) {
     signal.throwIfAborted();
-    try {
-      const tool = await installedKit(directory, source);
-      if (tool) return tool;
-    } catch {
-      // An altered kit is replaced below, under the publication lock.
-    }
+    const published = await ready();
+    if (published) return published;
     let acquired = false;
     try {
       return await withInstanceLock({ root: lock } as Instance, async () => {
         acquired = true;
+        await restoreRetainedKits(kits, directory);
         let damaged = false;
         try {
-          const tool = await installedKit(directory, source);
+          const tool = await installedKit(directory, source, "repair");
           if (tool) return tool;
         } catch (error) {
           if (/owned directory/.test((error as Error).message)) throw error;
@@ -514,7 +715,7 @@ async function prepareLocalmodelsTool(
           // before quarantine, then reopen descendants at the quarantined path.
           if (process.platform !== "win32") await chmod(directory, 0o700);
           await renameRetrying(directory, invalid, { signal });
-          await setKitMode(invalid, false);
+          await setKitMode(invalid, "remove");
           await rm(invalid, { recursive: true, force: true });
         }
         const stage = path.join(base, `pending-${randomUUID()}`);
@@ -532,12 +733,16 @@ async function prepareLocalmodelsTool(
               : "Preparing the model and Harness installation tool…",
           });
           const downloadStartedAt = Date.now();
+          // The Shell-bundled archive only matches the Shell's bundled baseline,
+          // never an independently upgraded active kit.
           const bundledArchive =
-            dependencies.bundledArchivePath !== undefined
-              ? (dependencies.bundledArchivePath ?? undefined)
-              : dependencies.source === undefined
-                ? bundledToolArchivePath()
-                : undefined;
+            effectiveOrigin === "bundled"
+              ? dependencies.bundledArchivePath !== undefined
+                ? (dependencies.bundledArchivePath ?? undefined)
+                : dependencies.source === undefined
+                  ? bundledToolArchivePath()
+                  : undefined
+              : undefined;
           if (
             bundledArchive &&
             (await verifyBundledToolArchive(bundledArchive, source))
@@ -604,6 +809,7 @@ async function prepareLocalmodelsTool(
             }
           }
           const verifyStartedAt = Date.now();
+          if (process.platform === "linux") await setKitMode(kit, "publish");
           const tool = await verify(kit, source, undefined, kitHashes);
           const verifiedAt = Date.now();
           if (process.platform !== "win32") await chmod(tool.python, 0o700);
@@ -629,7 +835,8 @@ async function prepareLocalmodelsTool(
             directory,
             tool.pythonRel,
           );
-          await setKitMode(directory, true);
+          if (process.platform !== "linux")
+            await setKitMode(directory, "publish");
           await writeStamps(directory, source, tool.stamps);
           const seconds = (ms: number) => (ms / 1000).toFixed(1);
           options.onEvent?.({
@@ -743,7 +950,8 @@ export async function ensureLocalmodelsTool(
       dependencies.source.url.startsWith("https://dev.invalid/"))
   )
     return devTool;
-  const key = `${path.resolve(home)}:${JSON.stringify(dependencies.source ?? pinnedToolSource())}`;
+  const resolved = await resolveToolForPrepare(home, dependencies);
+  const key = `${path.resolve(home)}:${resolved.origin}:${JSON.stringify(resolved.source)}`;
   const sessionCache = verifiedToolSession.getStore();
   const cached = sessionCache?.get(key);
   if (cached && existsSync(cached.python)) return cached;
@@ -769,6 +977,7 @@ export async function ensureLocalmodelsTool(
           },
         },
         dependencies,
+        resolved,
       ),
       controller,
       waiters: 0,
@@ -1008,22 +1217,20 @@ export function legacyLocalmodelsToolsDirectory(): string {
 // rather than 0600, so this checks for a regular owned file of bounded size.
 async function readOwnedJson(file: string): Promise<object | undefined> {
   try {
-    const info = await lstat(file);
-    if (
-      !info.isFile() ||
-      info.isSymbolicLink() ||
-      info.size > MAX_OWNED_MANIFEST_BYTES ||
-      (process.platform !== "win32" && info.uid !== process.getuid?.())
-    )
-      return undefined;
-    const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
+    const raw = await readBoundedOwnedRegularFile(file, {
+      maxBytes: MAX_OWNED_MANIFEST_BYTES,
+      invalidMessage: "Invalid owned JSON manifest.",
+    });
+    const parsed: unknown = JSON.parse(raw.toString("utf8"));
     return parsed && typeof parsed === "object" ? parsed : undefined;
   } catch {
     return undefined;
   }
 }
 function field(value: unknown, key: string): unknown {
-  return value && typeof value === "object" && key in value
+  return value &&
+    typeof value === "object" &&
+    Object.prototype.hasOwnProperty.call(value, key)
     ? (value as Record<string, unknown>)[key]
     : undefined;
 }
@@ -2062,19 +2269,54 @@ async function hasPinnedTool(home: string): Promise<boolean> {
 export async function installedPinnedTool(
   home: string,
   pinnedSource?: LocalmodelsToolSource,
+  options: {
+    lingerVersion?: string;
+    platform?: NodeJS.Platform;
+    arch?: string;
+    publicKeys?: Readonly<Record<string, KeyObject | string>>;
+  } = {},
 ): Promise<LocalmodelsToolLocation | undefined> {
   const devTool = configuredDevTool();
   if (devTool) return devTool;
-  const source = pinnedSource ?? pinnedToolSource();
-  if (!source) return;
-  return installedKit(kitDirectory(home, source), source).catch(
-    (cause: unknown) => {
-      throw new Error(
-        "Cannot stop local models: the installed tool kit could not be verified. Start Linger to repair the kit, then try again.",
-        { cause },
-      );
+  const resolved = await resolveEffectiveToolSource(
+    home,
+    pinnedSource ?? pinnedToolSource(),
+    {
+      retireStale: false,
+      ...(options.lingerVersion !== undefined
+        ? { lingerVersion: options.lingerVersion }
+        : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.arch ? { arch: options.arch } : {}),
+      ...(options.publicKeys ? { publicKeys: options.publicKeys } : {}),
     },
   );
+  const source = resolved.source;
+  if (!source) return;
+  const directory = kitDirectory(home, source);
+  try {
+    const kits = await linuxKitsNeedingRepair(directory);
+    if (kits.length) {
+      const lock = path.join(path.dirname(directory), "lock");
+      await privateDirectory(lock);
+      try {
+        return await withInstanceLock({ root: lock } as Instance, async () => {
+          await restoreRetainedKits(kits, directory);
+          return installedKit(directory, source, "repair");
+        });
+      } catch (error) {
+        if ((error as { code?: unknown })?.code !== INSTANCE_BUSY) throw error;
+        // Setup owns the repair. Quit can still verify and use the pinned kit.
+        return await installedKit(directory, source, "inspect");
+      }
+    }
+    return await installedKit(directory, source);
+  } catch (cause) {
+    throw new Error(
+      "Cannot stop local models: the installed tool kit could not be verified. Start Linger to repair the kit, then try again.",
+      { cause },
+    );
+  }
 }
 /**
  * The kit this release pins, from the installer's published metadata

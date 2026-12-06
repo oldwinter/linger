@@ -12,6 +12,9 @@ import (
 // AnotherMe one listener Routine, so its new events reach proactive
 // judgement.
 func (s *Service) SweepListeners(ctx context.Context) error {
+	if s == nil || s.pool == nil {
+		return errors.New("proactive service pool is unavailable")
+	}
 	missing, err := store.New(s.pool).ListAnotherMeConnectionsWithoutListener(ctx, store.ListAnotherMeConnectionsWithoutListenerParams{
 		Providers: ListenerProviders(), RoutineKeyPrefix: ListenerRoutineKey + ":",
 	})
@@ -20,6 +23,9 @@ func (s *Service) SweepListeners(ctx context.Context) error {
 	}
 	var failed error
 	for _, row := range missing {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failed, err)
+		}
 		if err := SweepInstallListener(ctx, s.pool, row); err != nil {
 			failed = errors.Join(failed, fmt.Errorf("AnotherMe %s connection %s: %w", row.AgentActorID, row.ConnectionID, err))
 		}

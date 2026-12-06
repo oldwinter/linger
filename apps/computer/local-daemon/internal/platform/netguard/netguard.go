@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 var (
@@ -22,45 +24,45 @@ var (
 	ErrDisallowedIP = errors.New("link-local, multicast, metadata and unspecified addresses are not allowed")
 	// ErrPlainHTTPPublic indicates a plain HTTP request targeted a non-private address.
 	ErrPlainHTTPPublic = errors.New("plain HTTP is allowed only for localhost and private network endpoints")
-
-	tailscalePrefix      = netip.MustParsePrefix("100.64.0.0/10")
-	thisNetworkPrefix    = netip.MustParsePrefix("0.0.0.0/8")
-	limitedBroadcastAddr = netip.MustParseAddr("255.255.255.255")
-	alibabaIMDSAddr      = netip.MustParseAddr("100.100.100.200")
-	awsIPv6IMDSAddr      = netip.MustParseAddr("fd00:ec2::254")
 )
 
 // IsDisallowedIP reports whether addr must never be dialed by outbound Daemon
-// probes or proxies (link-local, multicast, unspecified, 0.0.0.0/8, broadcast,
-// Alibaba IMDS, or AWS IPv6 IMDS).
+// probes or proxies (invalid, IPv6 zone-scoped, link-local, multicast,
+// unspecified, 0.0.0.0/8, benchmarking, reserved/broadcast, translated/tunneled
+// IPv6 such as NAT64/6to4/Teredo, Alibaba IMDS, or AWS IPv6 IMDS).
 func IsDisallowedIP(addr netip.Addr) bool {
-	ip := addr.Unmap()
-	return ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified() ||
-		thisNetworkPrefix.Contains(ip) ||
-		ip == limitedBroadcastAddr ||
-		ip == alibabaIMDSAddr ||
-		ip == awsIPv6IMDSAddr
+	return netaddr.IsDisallowedMetadataOrSpecial(addr)
 }
 
 // IsPrivateIP reports whether addr is an allowed loopback, RFC1918/ULA private,
-// or Tailscale/CGNAT address (excluding disallowed IMDS/link-local addresses).
+// or Tailscale/CGNAT address (excluding disallowed IMDS/link-local/zoned addresses).
 func IsPrivateIP(addr netip.Addr) bool {
-	ip := addr.Unmap()
-	if IsDisallowedIP(ip) {
-		return false
-	}
-	return ip.IsLoopback() || ip.IsPrivate() || tailscalePrefix.Contains(ip)
+	return netaddr.IsPrivateIP(addr)
+}
+
+// IsPublicIP reports whether addr is a globally routable public unicast IP
+// address, rejecting zoned, private, loopback, CGNAT, link-local, multicast,
+// IMDS, translated/tunneled, documentation, and reserved ranges.
+func IsPublicIP(addr netip.Addr) bool {
+	return netaddr.IsPublicIP(addr)
+}
+
+// IsAlternativeIPv4Host reports whether host uses non-canonical numeric IPv4
+// notation (dotless decimal/octal/hex integers such as 2852039166 or
+// 0xa9fea9fe, or 2-4 part octal/hex dotted forms such as 0177.0.0.1).
+func IsAlternativeIPv4Host(host string) bool {
+	return netaddr.IsNonCanonicalNumericHost(host)
 }
 
 // ClassifyHost validates hostname against metadata/disallowed-IP rules and
 // reports whether the hostname targets localhost or a private network.
 func ClassifyHost(hostname string) (private bool, err error) {
-	lowered := strings.TrimRight(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	lowered := netaddr.NormalizeHost(hostname)
 	if lowered == "" {
 		return false, ErrEmptyHost
+	}
+	if strings.Contains(lowered, "%") {
+		return false, ErrDisallowedIP
 	}
 	if addr, parseErr := netip.ParseAddr(lowered); parseErr == nil {
 		if IsDisallowedIP(addr) {
@@ -68,8 +70,10 @@ func ClassifyHost(hostname string) (private bool, err error) {
 		}
 		return IsPrivateIP(addr), nil
 	}
-	switch lowered {
-	case "metadata.google.internal", "metadata.goog", "instance-data.ec2.internal":
+	if IsAlternativeIPv4Host(lowered) {
+		return false, ErrDisallowedIP
+	}
+	if netaddr.IsMetadataHostname(lowered) {
 		return false, ErrMetadataHost
 	}
 	return lowered == "localhost" || strings.HasSuffix(lowered, ".local") || !strings.Contains(lowered, "."), nil
@@ -111,25 +115,6 @@ func FilterDialAddrs(ips []netip.Addr, requirePrivate bool) ([]netip.Addr, error
 	return allowed, nil
 }
 
-// preferIPv4 orders IPv4 addresses ahead of IPv6 addresses while preserving the
-// resolver order within each family. On Windows, localhost resolves to ::1
-// before 127.0.0.1, so trying IPv4 first avoids the ~2s TCP RST stall against
-// IPv4-only local servers (Ollama, LM Studio, local proxies).
-func preferIPv4(addrs []netip.Addr) []netip.Addr {
-	ordered := make([]netip.Addr, 0, len(addrs))
-	for _, addr := range addrs {
-		if addr.Is4() {
-			ordered = append(ordered, addr)
-		}
-	}
-	for _, addr := range addrs {
-		if !addr.Is4() {
-			ordered = append(ordered, addr)
-		}
-	}
-	return ordered
-}
-
 // DialContext returns a net.Dialer.DialContext wrapper that resolves hostnames
 // and enforces ValidateDialAddr / FilterDialAddrs at connect time to prevent
 // DNS rebinding and SSRF.
@@ -143,11 +128,24 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 		if err != nil {
 			return nil, err
 		}
-		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		cleanHost := netaddr.NormalizeHost(host)
+		if cleanHost == "" {
+			return nil, ErrEmptyHost
+		}
+		if strings.Contains(cleanHost, "%") {
+			return nil, ErrDisallowedIP
+		}
+		if ip, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
 			if err := ValidateDialAddr(ip, requirePrivate); err != nil {
 				return nil, err
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		if IsAlternativeIPv4Host(cleanHost) {
+			return nil, ErrDisallowedIP
+		}
+		if netaddr.IsMetadataHostname(cleanHost) {
+			return nil, ErrMetadataHost
 		}
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil {
@@ -172,14 +170,18 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 	}
 }
 
+func preferIPv4(ips []netip.Addr) []netip.Addr {
+	return netaddr.PreferIPv4(ips)
+}
+
 // NewHTTPClient builds an outbound HTTP client with redirects disabled,
-// private-host proxy bypass, and connect-time SSRF / plain-HTTP validation.
-// Callers using ephemeral clients must call client.CloseIdleConnections().
-func NewHTTPClient(private, requirePrivate bool, timeout time.Duration) *http.Client {
+// implicit environment proxy disabled (preventing HTTP_PROXY/HTTPS_PROXY
+// bypass of DialContext SSRF checks), and connect-time SSRF / plain-HTTP
+// validation. Callers using ephemeral clients must call
+// client.CloseIdleConnections().
+func NewHTTPClient(_, requirePrivate bool, timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if private {
-		transport.Proxy = nil
-	}
+	transport.Proxy = nil
 	dialTimeout := timeout
 	if dialTimeout <= 0 {
 		dialTimeout = 30 * time.Second

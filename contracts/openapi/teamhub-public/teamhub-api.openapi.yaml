@@ -253,6 +253,10 @@ paths:
     $ref: '../paths/teamhub-public-mobile-phones.yaml#/phoneApproval'
   /v0/me/phone/push-grant:
     $ref: '../paths/teamhub-public-mobile-phones.yaml#/phonePushGrant'
+  /v0/me/phone/live-activity-grant:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/phoneLiveActivityGrant'
+  /v0/me/desktop/handoff-state:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/desktopHandoffState'
   /v0/me/phone/push-preferences:
     $ref: '../paths/teamhub-public-mobile-phones.yaml#/phonePushPreferences'
   /v0/mobile/relays:
@@ -2052,6 +2056,49 @@ paths:
     $ref: '../paths/teamhub-public-needs-you-inbox.yaml#/needsYouInboxUnsnooze'
   /v0/tenants/{tenantId}/room-activity:
     $ref: '../paths/room-run-control.yaml#/tenantRoomActivity'
+  /v0/tenants/{tenantId}/sidebar-organization:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Rooms]
+      operationId: getRoomSidebarOrganization
+      summary: Read the caller's sidebar room ordering and custom sections in one Tenant.
+      responses:
+        '200':
+          description: Current sidebar organization preferences (default empty layout with updated_at omitted before first save).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/domain.yaml#/components/schemas/RoomSidebarOrganizationState'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    put:
+      tags: [Rooms]
+      operationId: putRoomSidebarOrganization
+      summary: Replace and normalize the caller's sidebar room ordering and custom sections in one Tenant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/domain.yaml#/components/schemas/UpdateRoomSidebarOrganizationRequest'
+      responses:
+        '200':
+          description: Normalized sidebar organization preferences after persistence.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/domain.yaml#/components/schemas/RoomSidebarOrganizationState'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '413':
+          $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
   /v0/rooms/{roomId}/background-tasks:
     $ref: '../paths/room-run-control.yaml#/backgroundTasks'
   /v0/rooms/{roomId}/background-tasks/{taskId}/cancel:
@@ -6249,6 +6296,12 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionBriefingGenerate'
   /v1/voice-companion/briefings/{briefingId}/playback:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionBriefingPlayback'
+  /v1/voice-companion/briefings/{briefingId}/chapters/{chapterIndex}/audio:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionBriefingChapterAudio'
+  /v1/voice-companion/audio/transcribe:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionAudioTranscribe'
+  /v1/voice-companion/dj/speak:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionDjSpeak'
   /v1/voice-companion/meeting-coach/state:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionCoachState'
   /v1/voice-companion/meeting-coach/quiet-mode:
@@ -6297,6 +6350,16 @@ paths:
     $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationLeave'
   /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/context:
     $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationContext'
+  /v0/tenants/{tenantId}/voice-companion/briefing-context:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionBriefingContext'
+  /v0/tenants/{tenantId}/voice-companion/barge-in:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionBargeIn'
+  /v0/tenants/{tenantId}/studio/snapshot:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/liveStudioSnapshot'
+  /v0/tenants/{tenantId}/studio/timelapse:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/liveStudioTimelapse'
+  /v0/tenants/{tenantId}/quick-ask:
+    $ref: '../paths/teamhub-public-top3-experiences.yaml#/tenantQuickAsk'
 components:
   schemas:
     VoiceLiveClientEvent:

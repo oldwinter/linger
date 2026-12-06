@@ -54,6 +54,9 @@ type RuntimeDiscoveryRequest struct {
 	// RequireAbsolutePaths rejects relative paths in ConfiguredPaths and ignores
 	// relative LINGER_<TYPE>_PATH values.
 	RequireAbsolutePaths bool
+	// EnvPassthrough lists explicit non-control-plane environment variables to
+	// retain alongside the minimal base allowlist.
+	EnvPassthrough []string
 }
 
 // RuntimeDiscoveryOptions resolves explicit and LINGER_<TYPE>_PATH overrides,
@@ -85,10 +88,16 @@ func RuntimeDiscoveryOptions(request RuntimeDiscoveryRequest) (provider.Discover
 			}
 		}
 	}
+	filteredEnv := RuntimeEnvironment(request.Environment, "")
+	if len(request.Runtimes) == 1 {
+		filteredEnv = RuntimeEnvironmentForRuntime(request.Environment, "", request.Runtimes[0], request.EnvPassthrough)
+	} else if len(request.EnvPassthrough) > 0 {
+		filteredEnv = RuntimeEnvironmentForRuntime(request.Environment, "", "", request.EnvPassthrough)
+	}
 	return provider.DiscoveryOptions{
 		ConfiguredPaths:  selected,
 		BundledPaths:     request.BundledPaths,
-		Environment:      RuntimeEnvironment(request.Environment, ""),
+		Environment:      filteredEnv,
 		Runtimes:         request.Runtimes,
 		SkipModelCatalog: request.SkipModelCatalog,
 		Timeout:          request.Timeout,

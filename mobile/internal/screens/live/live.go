@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -38,7 +39,7 @@ const (
 	InboxFilterSnoozed  = 3
 )
 
-// NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, Workspaces, and Settings.
+// NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, Workspaces, Briefing, and Settings.
 type NavigationHooks struct {
 	OnOpenConnect     func()
 	OnOpenRoom        func(roomID string)
@@ -46,6 +47,9 @@ type NavigationHooks struct {
 	OnOpenSettingsKey func(kind, key string)
 	OnOpenTerminals   func(computerID string)
 	OnOpenWorkspaces  func(preferredCwd string)
+	OnOpenBriefing    func()
+	OnAuthenticate    func(ctx context.Context, reason string) error
+	ShowToast         func(msg string)
 }
 
 // Controller manages Tab 2 Live Ops state, sheets, busy locks, and sub-segments.
@@ -85,20 +89,23 @@ type Controller struct {
 	newAgentModel   string
 
 	// Confirmation ActionSheets for destructive/disruptive Live Ops actions
-	stopRunConfirmOpen   bool
-	stopRunTarget        api.RoomRunStatus
-	stopRunRoomName      string
-	makeRoomConfirmOpen  bool
-	makeRoomComputerID   string
-	makeRoomModelID      string
-	makeRoomModelName    string
-	makeRoomUnloadIDs    []string
-	makeRoomUnloadNames  []string
-	forceLoadConfirmOpen bool
-	forceLoadComputerID  string
-	forceLoadModelID     string
-	forceLoadModelName   string
-	forceLoadShortfall   int64
+	stopRunConfirmOpen    bool
+	stopRunTarget         api.RoomRunStatus
+	stopRunRoomName       string
+	stopBgTaskConfirmOpen bool
+	stopBgTaskTarget      api.TenantRunningTask
+	stopBgTaskRoomName    string
+	makeRoomConfirmOpen   bool
+	makeRoomComputerID    string
+	makeRoomModelID       string
+	makeRoomModelName     string
+	makeRoomUnloadIDs     []string
+	makeRoomUnloadNames   []string
+	forceLoadConfirmOpen  bool
+	forceLoadComputerID   string
+	forceLoadModelID      string
+	forceLoadModelName    string
+	forceLoadShortfall    int64
 
 	// Compute / Local Models / Permissions / Browser / BYOK state
 	selectedComputerID string
@@ -167,11 +174,67 @@ type Controller struct {
 	speechRemoveConfirm bool
 	speechRemoveID      string
 	speechRemoveName    string
+
+	// Background lifecycle management for async tasks (Approval Focus, etc.)
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+	closed   bool
+
+	// Deep-linked Pocket Handoff Approval Focus sheet & High-Risk Biometric Guard state
+	approvalFocusOpen        bool
+	approvalFocusWasOpen     bool
+	approvalFocusSheetOpen   bool // UI-thread-only pointer for mobile.Sheet identity
+	focusHighRiskConfirmOpen bool // UI-thread-only pointer for 2-step ActionSheet when biometrics unsupported
+	focusDecisionID          string
+	focusRoomID              string
+	focusRefreshGen          uint64
+	focusRefreshActiveGen    uint64
+	focusRefreshTried        bool
+	focusTriageKey           string
+	focusTriageEnrichKey     string
+	focusTriage              *edgemodel.DecisionTriageResult
+	focusTriageCancel        context.CancelFunc
+	focusDetailsInspected    bool
+	focusAuthBusy            bool
+	focusBusyAction          string
+	focusErr                 string
+	focusHighRiskTarget      state.PendingDecisionItem
 }
 
-// Close releases any active background telemetry SSE stream owned by the Live controller.
+func (ctl *Controller) launchBg(fn func(ctx context.Context)) {
+	ctl.mu.Lock()
+	if ctl.closed {
+		ctl.mu.Unlock()
+		return
+	}
+	parent := ctl.bgCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctl.bgWG.Add(1)
+	ctl.mu.Unlock()
+	go func() {
+		defer ctl.bgWG.Done()
+		fn(parent)
+	}()
+}
+
+func (ctl *Controller) isFocusRefreshingLocked() bool {
+	return ctl.focusRefreshActiveGen != 0 && ctl.focusRefreshActiveGen == ctl.focusRefreshGen
+}
+
+// Close releases active background telemetry streams and cancels/waits for async tasks.
 func (ctl *Controller) Close() {
+	ctl.mu.Lock()
+	ctl.closed = true
+	cancel := ctl.bgCancel
+	ctl.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	ctl.stopTelemetryStream()
+	ctl.bgWG.Wait()
 }
 
 // StopTelemetry cancels any active live system telemetry SSE stream and clears live state.
@@ -206,13 +269,37 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.browserNotice = ""
 	ctl.inboxBusyKeys = map[string]bool{}
 	ctl.termReplyDrafts = map[string]*string{}
+	ctl.stopBgTaskTarget = api.TenantRunningTask{}
+	ctl.stopBgTaskRoomName = ""
+	ctl.approvalFocusOpen = false
+	ctl.approvalFocusWasOpen = false
+	ctl.focusDecisionID = ""
+	ctl.focusRoomID = ""
+	ctl.focusRefreshGen++
+	ctl.focusRefreshActiveGen = 0
+	ctl.focusRefreshTried = false
+	ctl.focusTriageKey = ""
+	ctl.focusTriageEnrichKey = ""
+	ctl.focusTriage = nil
+	triageCancel := ctl.focusTriageCancel
+	ctl.focusTriageCancel = nil
+	ctl.focusDetailsInspected = false
+	ctl.focusAuthBusy = false
+	ctl.focusBusyAction = ""
+	ctl.focusErr = ""
 	ctl.mu.Unlock()
+	if triageCancel != nil {
+		triageCancel()
+	}
 	ctl.store.EnqueueUI(func() {
 		ctl.telemetrySheetOpen = false
 		ctl.speechSheetOpen = false
 		ctl.speechRemoveConfirm = false
 		ctl.permSheetOpen = false
 		ctl.browserSheetOpen = false
+		ctl.stopBgTaskConfirmOpen = false
+		ctl.approvalFocusSheetOpen = false
+		ctl.focusHighRiskConfirmOpen = false
 	})
 }
 
@@ -252,18 +339,42 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.browserNotice = ""
 	ctl.inboxBusyKeys = map[string]bool{}
 	ctl.termReplyDrafts = map[string]*string{}
+	ctl.stopBgTaskTarget = api.TenantRunningTask{}
+	ctl.stopBgTaskRoomName = ""
+	ctl.approvalFocusOpen = false
+	ctl.approvalFocusWasOpen = false
+	ctl.focusDecisionID = ""
+	ctl.focusRoomID = ""
+	ctl.focusRefreshGen++
+	ctl.focusRefreshActiveGen = 0
+	ctl.focusRefreshTried = false
+	ctl.focusTriageKey = ""
+	ctl.focusTriageEnrichKey = ""
+	ctl.focusTriage = nil
+	triageCancel := ctl.focusTriageCancel
+	ctl.focusTriageCancel = nil
+	ctl.focusDetailsInspected = false
+	ctl.focusAuthBusy = false
+	ctl.focusBusyAction = ""
+	ctl.focusErr = ""
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if triageCancel != nil {
+		triageCancel()
 	}
 	return true
 }
 
 // NewController constructs a Tab 2 Live Ops controller.
 func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Controller{
 		store:           store,
 		nav:             nav,
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
 		decisionStates:  map[string]*components.DecisionCardState{},
 		swipeStates:     map[string]*mobile.SwipeState{},
 		modelBusy:       map[string]string{},
@@ -330,13 +441,16 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 		ctl.speechRemoveConfirm = false
 		ctl.permSheetOpen = false
 		ctl.browserSheetOpen = false
+		ctl.stopBgTaskConfirmOpen = false
+		ctl.approvalFocusSheetOpen = false
+		ctl.focusHighRiskConfirmOpen = false
 	}
 	ctl.mu.Lock()
 	seg := ctl.segment
 	notice := ctl.inlineNotice
 	ctl.mu.Unlock()
 
-	activeCount := 0
+	activeCount := len(snap.RunningTasks)
 	for _, run := range snap.ActiveRuns {
 		if run.Status == "active" {
 			activeCount++
@@ -378,7 +492,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 			})
 		})
 
-		if snap.ActiveHost == nil && len(snap.ActiveRuns) == 0 && len(snap.PendingDecisions) == 0 &&
+		if snap.ActiveHost == nil && len(snap.ActiveRuns) == 0 && len(snap.RunningTasks) == 0 && len(snap.PendingDecisions) == 0 &&
 			len(snap.BlockedTerminals) == 0 && len(snap.WaitingWorkItems) == 0 &&
 			len(snap.SnoozedDecisions) == 0 && len(snap.SnoozedWorkItems) == 0 &&
 			len(snap.SnoozedTerminals) == 0 && len(snap.Agents) == 0 {
@@ -423,6 +537,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	// Modal sheets across Live segments.
 	ctl.viewZoomLightbox(c)
 	ctl.viewStopRunConfirm(c)
+	ctl.viewStopBgTaskConfirm(c)
 	ctl.viewMakeRoomConfirm(c)
 	ctl.viewForceLoadConfirm(c)
 	ctl.viewAgentDetailSheet(c, snap)
@@ -434,10 +549,45 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.viewBYOKSheet(c, snap)
 	ctl.viewTelemetrySheet(c, snap)
 	ctl.viewSpeechSheet(c, snap)
+	ctl.viewApprovalFocusSheet(c, snap)
+}
+
+func (ctl *Controller) viewBriefingEntryCard(c *ui.Context) {
+	if ctl.nav.OnOpenBriefing == nil {
+		return
+	}
+	t := c.Theme()
+	ex := theme.Extra(t)
+	title := i18n.T("briefing.title")
+	sub := i18n.T("briefing.live_entry_subtitle")
+
+	card := ui.Row(c.Key("live_open_briefing")).FillWidth().MinHeight(56).Padding(10, 14).Gap(12).
+		Radius(18).Background(t.Surface).AlignItems(ui.Center).
+		Role(ui.RoleButton).Label(title)
+	components.ApplyCardElevation(card, t)
+	if card.Pressed() {
+		card.Background(t.SurfacePressed).Scale(0.99, 0.99)
+	}
+	card.Children(func() {
+		ui.Row(c).Size(36, 36).Radius(18).Background(ex.BrandTint).
+			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+			theme.IconBox(c, 18, ex.BrandText, theme.IconHeadphones)
+		})
+		ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+			ui.Text(c, title).FontSize(14.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+			ui.Text(c, sub).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
+		})
+		theme.IconBox(c, 16, ex.TextSubtle, theme.IconChevronRight)
+	})
+	if card.Clicked() {
+		components.HapticLight()
+		ctl.nav.OnOpenBriefing()
+	}
 }
 
 func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
-	if len(snap.ActiveRuns) == 0 {
+	ctl.viewBriefingEntryCard(c)
+	if len(snap.ActiveRuns) == 0 && len(snap.RunningTasks) == 0 {
 		components.EmptyState(c, theme.IconLive, i18n.T("live.runs_idle_title"),
 			i18n.T("live.runs_idle_body"),
 			i18n.T("common.refresh"), func() {
@@ -452,7 +602,7 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 	}
 	delegatedByRoom := delegatedTasksByWorkRoom(snap.WorkItems)
 
-	// Filter & search bar across active/completed/aborted runs.
+	// Filter & search bar across active/completed/aborted runs and running background tasks.
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		ui.TextInput(c.Key("live_runs_search"), &ctl.runSearch).FillWidth().MinHeight(theme.TouchTarget).
 			Placeholder(i18n.T("live.runs.search_placeholder")).
@@ -467,7 +617,31 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 	})
 
 	needle := strings.ToLower(strings.TrimSpace(ctl.runSearch))
-	filtered := make([]api.RoomRunStatus, 0, len(snap.ActiveRuns))
+	var filteredTasks []api.TenantRunningTask
+	if ctl.runFilter == 0 || ctl.runFilter == 1 {
+		for _, task := range snap.RunningTasks {
+			if needle != "" {
+				hay := strings.ToLower(strings.Join([]string{
+					task.Title,
+					task.AssigneeName,
+					task.AssigneeAgentID,
+					roomNames[task.OriginRoomID],
+					roomNames[task.AssigneeRoomID],
+					task.OriginRoomID,
+					task.LatestSummary,
+					task.TaskID,
+					task.WorkItemID,
+					task.Status,
+				}, " "))
+				if !strings.Contains(hay, needle) {
+					continue
+				}
+			}
+			filteredTasks = append(filteredTasks, task)
+		}
+	}
+
+	filteredRuns := make([]api.RoomRunStatus, 0, len(snap.ActiveRuns))
 	for _, run := range snap.ActiveRuns {
 		switch ctl.runFilter {
 		case 1:
@@ -497,10 +671,10 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 				continue
 			}
 		}
-		filtered = append(filtered, run)
+		filteredRuns = append(filteredRuns, run)
 	}
 
-	if len(filtered) == 0 {
+	if len(filteredTasks) == 0 && len(filteredRuns) == 0 {
 		components.EmptyState(c, theme.IconSearch, i18n.T("live.runs.filter_empty_title"),
 			i18n.T("live.runs.filter_empty_body"),
 			i18n.T("live.runs.filter_reset"), func() {
@@ -510,12 +684,146 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 		return
 	}
 
+	ctl.renderRunsAndBackgroundTasks(c, filteredTasks, filteredRuns, roomNames, delegatedByRoom)
+}
+
+func (ctl *Controller) renderRunsAndBackgroundTasks(
+	c *ui.Context,
+	runningTasks []api.TenantRunningTask,
+	runs []api.RoomRunStatus,
+	roomNames map[string]string,
+	delegatedByRoom map[string]api.WorkItem,
+) {
 	cols := 1
 	if layout.Of(c).Class == layout.ClassExpanded {
 		cols = 2
 	}
-	layout.TwoColumnCards(c, cols, 10, len(filtered), func(i int) {
-		ctl.renderRunCard(c, filtered[i], roomNames, delegatedByRoom)
+	if len(runningTasks) > 0 {
+		components.SectionEyebrow(c, i18n.Tf("live.bg_tasks.section_title", map[string]any{"count": len(runningTasks)}), nil)
+		layout.TwoColumnCards(c, cols, 10, len(runningTasks), func(i int) {
+			ctl.renderBackgroundTaskCard(c, runningTasks[i], roomNames)
+		})
+	}
+	if len(runs) > 0 {
+		if len(runningTasks) > 0 {
+			components.SectionEyebrow(c, i18n.Tf("live.runs.section_title", map[string]any{"count": len(runs)}), nil)
+		}
+		layout.TwoColumnCards(c, cols, 10, len(runs), func(i int) {
+			ctl.renderRunCard(c, runs[i], roomNames, delegatedByRoom)
+		})
+	}
+}
+
+func (ctl *Controller) renderBackgroundTaskCard(c *ui.Context, task api.TenantRunningTask, roomNames map[string]string) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+
+	title := nonEmptyOr(strings.TrimSpace(task.Title), task.TaskID)
+	agentName := nonEmptyOr(strings.TrimSpace(task.AssigneeName), nonEmptyOr(strings.TrimSpace(task.AssigneeAgentID), i18n.T("role.agent")))
+	originRoomName := strings.TrimSpace(roomNames[task.OriginRoomID])
+	if originRoomName == "" {
+		originRoomName = nonEmptyOr(strings.TrimSpace(task.OriginRoomID), i18n.T("rooms.title.room_fallback"))
+	}
+	targetRoomID := strings.TrimSpace(task.OriginRoomID)
+	if targetRoomID == "" {
+		targetRoomID = strings.TrimSpace(task.AssigneeRoomID)
+	}
+
+	statusTone := components.ToneSuccess
+	statusLabel := i18n.T("live.bg_tasks.running_status")
+	if task.IsWaitingForApproval() {
+		statusTone = components.ToneWarning
+		statusLabel = i18n.T("live.bg_tasks.waiting_approval")
+	}
+
+	metaLine := i18n.Tf("live.bg_tasks.origin_room", map[string]any{"room": originRoomName})
+	if !task.StartedAt.IsZero() {
+		metaLine = i18n.Tf("live.bg_tasks.meta", map[string]any{
+			"room":    originRoomName,
+			"elapsed": formatElapsedSince(task.StartedAt),
+		})
+	}
+
+	busyKey := "bg_stop:" + task.TaskID
+	stopping := ctl.isInboxBusy(busyKey)
+
+	card := ui.Column(c.Key("bg_task_"+task.TaskID)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
+	components.ApplyCardElevation(card, t)
+	card.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			components.AvatarBadge(c, agentName, 36)
+			ui.Column(c).Grow(1).Basis(0).Clip().Gap(2).Children(func() {
+				ui.Text(c, agentName).FontSize(13.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+				ui.Text(c, metaLine).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+			})
+			components.StatusDotPill(c, statusLabel, statusTone)
+		})
+
+		ui.Text(c, title).FontSize(15.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(2)
+
+		if summary := strings.TrimSpace(task.LatestSummary); summary != "" {
+			ui.Box(c).FillWidth().Padding(9, 12).Radius(12).Background(ex.MutedBg).Children(func() {
+				ui.Text(c, summary).FontSize(12.5).LineHeight(1.38).TextColor(t.Text).MaxLines(3)
+			})
+		}
+
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			canOpen := targetRoomID != "" && ctl.nav.OnOpenRoom != nil
+			openBtn := components.PrimaryTouchButton(c, i18n.T("live.inbox.open_room_btn"), !canOpen)
+			openBtn.Grow(1).Basis(0).Label(i18n.Tf("live.bg_tasks.open_room_a11y", map[string]any{"room": originRoomName}))
+			if openBtn.Clicked() && canOpen {
+				components.HapticLight()
+				ctl.nav.OnOpenRoom(targetRoomID)
+			}
+
+			stopLbl := i18n.T("live.stop_btn")
+			if stopping {
+				stopLbl = i18n.T("live.bg_tasks.stopping_btn")
+			}
+			canStop := !stopping && strings.TrimSpace(task.OriginRoomID) != "" && strings.TrimSpace(task.TaskID) != ""
+			stopBtn := components.DangerTouchButton(c, stopLbl, !canStop)
+			stopBtn.Shrink(0).Label(i18n.Tf("live.bg_tasks.stop_a11y", map[string]any{"title": title}))
+			if stopBtn.Clicked() && canStop {
+				ctl.mu.Lock()
+				ctl.stopBgTaskTarget = task
+				ctl.stopBgTaskRoomName = originRoomName
+				ctl.stopBgTaskConfirmOpen = true
+				ctl.mu.Unlock()
+			}
+		})
+	})
+}
+
+func (ctl *Controller) viewStopBgTaskConfirm(c *ui.Context) {
+	ctl.mu.Lock()
+	task := ctl.stopBgTaskTarget
+	roomName := ctl.stopBgTaskRoomName
+	ctl.mu.Unlock()
+	if strings.TrimSpace(task.TaskID) == "" {
+		ctl.stopBgTaskConfirmOpen = false
+		return
+	}
+	title := nonEmptyOr(strings.TrimSpace(task.Title), task.TaskID)
+	components.ActionSheet(c, &ctl.stopBgTaskConfirmOpen, mobile.ActionSheetOptions{
+		Title:   i18n.T("run.bg_cancel_title"),
+		Message: i18n.Tf("live.bg_tasks.stop_confirm_body", map[string]any{"title": title, "room": roomName}),
+		Cancel:  i18n.T("run.bg_keep_running"),
+	}, mobile.Action{
+		Label:       i18n.T("run.bg_cancel_confirm"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			busyKey := "bg_stop:" + task.TaskID
+			ctl.setInboxBusy(busyKey, true)
+			ctl.store.Notify()
+			ctl.launchBg(func(parent context.Context) {
+				defer func() {
+					ctl.setInboxBusy(busyKey, false)
+					ctl.store.Notify()
+				}()
+				_ = ctl.store.CancelBackgroundTask(parent, task.OriginRoomID, task.TaskID)
+			})
+		},
 	})
 }
 
@@ -544,7 +852,7 @@ func (ctl *Controller) renderRunCard(c *ui.Context, run api.RoomRunStatus, roomN
 	card.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
 			components.AvatarBadge(c, run.Agent.DisplayName, 40)
-			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).Clip().Gap(2).Children(func() {
 				ui.Text(c, run.Agent.DisplayName).FontSize(15.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
 				ui.Text(c, i18n.Tf("live.run_meta", map[string]any{"room": rName, "elapsed": elapsed})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 			})
@@ -555,7 +863,7 @@ func (ctl *Controller) renderRunCard(c *ui.Context, run api.RoomRunStatus, roomN
 				renderDelegatedTaskBadge(c, delegatedTask, *specialist)
 			}
 		}
-		ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{"ordinal": run.EventOrdinal, "id": run.RunID})).FontSize(12).TextColor(theme.Extra(t).TextSubtle)
+		ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{"ordinal": run.EventOrdinal, "id": run.RunID})).FontSize(12).TextColor(theme.Extra(t).TextSubtle).MaxLines(1)
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			watchLabel := i18n.T("chat.view_run")
 			if run.Status == "active" {
@@ -598,7 +906,9 @@ func (ctl *Controller) viewStopRunConfirm(c *ui.Context) {
 		Destructive: true,
 		OnTap: func() {
 			components.HapticWarning()
-			go func() { _ = ctl.store.CancelRun(context.Background(), run.RoomID, run.RunID) }()
+			ctl.launchBg(func(parent context.Context) {
+				_ = ctl.store.CancelRun(parent, run.RoomID, run.RunID)
+			})
 		},
 	})
 }

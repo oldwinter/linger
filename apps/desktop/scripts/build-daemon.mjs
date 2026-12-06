@@ -71,43 +71,43 @@ export const buildDaemon = async (targets) => {
     recursive: true,
     force: true,
   });
-  await Promise.all(
-    targets.map(async (target) => {
-      const go = DAEMON_TARGETS[target];
-      if (!go) throw new Error(`Unknown daemon target ${target}`);
-      const output = path.join(
-        desktop,
-        "dist/computer",
-        target,
-        daemonFileName(target),
-      );
-      await run(
-        "go",
-        [
-          "build",
-          "-trimpath",
-          "-ldflags",
-          `-s -w -X github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport.ReleaseVersion=${version}`,
-          "-o",
-          output,
-          "./cmd/linger-computer-daemon",
-        ],
-        {
-          cwd: localDaemon,
-          env: {
-            ...process.env,
-            CGO_ENABLED: "0",
-            GOOS: go.goos,
-            GOARCH: go.goarch,
-          },
+  // Build targets sequentially so each Go invocation uses its own parallelism
+  // budget without multiplying concurrent compilers and linkers across targets.
+  for (const target of targets) {
+    const go = DAEMON_TARGETS[target];
+    if (!go) throw new Error(`Unknown daemon target ${target}`);
+    const output = path.join(
+      desktop,
+      "dist/computer",
+      target,
+      daemonFileName(target),
+    );
+    await run(
+      "go",
+      [
+        "build",
+        "-trimpath",
+        "-ldflags",
+        `-s -w -X github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport.ReleaseVersion=${version}`,
+        "-o",
+        output,
+        "./cmd/linger-computer-daemon",
+      ],
+      {
+        cwd: localDaemon,
+        env: {
+          ...process.env,
+          CGO_ENABLED: "0",
+          GOOS: go.goos,
+          GOARCH: go.goarch,
         },
-      ).catch((error) => {
-        if (error?.code === "ENOENT") throw error;
-        throw new Error(`Go build of the daemon for ${target} failed`);
-      });
-      await stageWindowShareHelper(target, go, version);
-    }),
-  );
+      },
+    ).catch((error) => {
+      if (error?.code === "ENOENT") throw error;
+      throw new Error(`Go build of the daemon for ${target} failed`);
+    });
+    await stageWindowShareHelper(target, go, version);
+  }
 };
 
 function windowShareInfoPlist(version) {

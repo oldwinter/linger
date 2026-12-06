@@ -1,0 +1,427 @@
+voiceCompanionBriefingContext:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local AI Lab]
+    operationId: getVoiceCompanionBriefingContext
+    summary: Aggregate real server-side commute briefing inputs for the signed-in Human.
+    description: >-
+      Collects unread room activity, upcoming calendar events, open meeting
+      follow-ups, pocket notes, and highlights in the Tenant so Web and Mobile
+      clients can hydrate daily commute briefings with live product state.
+    responses:
+      "200":
+        description: Aggregated commute briefing context and category counts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/VoiceCompanionBriefingContextResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+voiceCompanionBargeIn:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: submitVoiceCompanionBargeIn
+    summary: Hand off an interactive commute briefing barge-in utterance to Another Me.
+    description: >-
+      Routes a spoken interruption from an active commute briefing into the
+      appropriate Room or Another Me thread and returns a restrained
+      negative-persona verbal acknowledgement (plus optional short WAV audio)
+      before the client rewinds two seconds and resumes playback.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/top3-experiences.yaml#/components/schemas/VoiceCompanionBargeInRequest"
+    responses:
+      "200":
+        description: Barge-in handoff committed and verbal acknowledgement returned.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/VoiceCompanionBargeInResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionBriefingChapterAudio:
+  parameters:
+    - name: briefingId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    - name: chapterIndex
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+  get:
+    tags: [Local AI Lab]
+    operationId: getVoiceCompanionBriefingChapterAudio
+    summary: Stream synthesized WAV audio for one commute briefing chapter.
+    description: >-
+      Streams binary audio/wav bytes for a single chapter of a generated
+      briefing and supports RFC 9110 single byte Range requests so Web and
+      Mobile players can seek and stream without downloading multi-megabyte
+      base64 JSON payloads.
+    parameters:
+      - name: Range
+        in: header
+        required: false
+        description: Optional single RFC 9110 byte range.
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Full WAV audio stream for the requested chapter.
+        headers:
+          Accept-Ranges:
+            schema:
+              type: string
+              enum: [bytes]
+          Content-Length:
+            schema:
+              type: integer
+              format: int64
+        content:
+          audio/wav:
+            schema:
+              type: string
+              format: binary
+      "206":
+        description: Partial WAV audio stream for the requested byte range.
+        headers:
+          Accept-Ranges:
+            schema:
+              type: string
+              enum: [bytes]
+          Content-Length:
+            schema:
+              type: integer
+              format: int64
+          Content-Range:
+            schema:
+              type: string
+        content:
+          audio/wav:
+            schema:
+              type: string
+              format: binary
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "416":
+        description: The requested byte range is malformed or outside the chapter audio stream.
+        headers:
+          Accept-Ranges:
+            schema:
+              type: string
+              enum: [bytes]
+          Content-Range:
+            schema:
+              type: string
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionAudioTranscribe:
+  post:
+    tags: [Local AI Lab]
+    operationId: transcribeVoiceCompanionAudio
+    summary: Transcribe a short local audio clip via direct loopback ASR.
+    description: >-
+      Accepts a short WAV audio clip (up to 60 seconds) and transcribes it
+      directly through the local loopback ASR service without LiveKit room
+      setup latency. Shared by Bot FM barge-in and Action Button quick-ask.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/top3-experiences.yaml#/components/schemas/VoiceCompanionAudioTranscribeRequest"
+    responses:
+      "200":
+        description: Local transcription result.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/VoiceCompanionAudioTranscribeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionDjSpeak:
+  post:
+    tags: [Local AI Lab]
+    operationId: speakVoiceCompanionDjDrop
+    summary: Synthesize a restrained negative-persona Bot FM DJ drop.
+    description: >-
+      Generates a brief, understated verbal drop for Bot FM Track 3 status and
+      milestone announcements using local loopback TTS. Exposed to web and
+      desktop clients only.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/top3-experiences.yaml#/components/schemas/VoiceCompanionDjSpeakRequest"
+    responses:
+      "200":
+        description: Synthesized or intentionally skipped DJ drop payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/VoiceCompanionDjSpeakResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+liveStudioSnapshot:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: getLiveStudioSnapshot
+    summary: Read the unified seven-state Live Studio snapshot for this Tenant.
+    description: >-
+      Returns current studio lighting, optional quota reset timestamp, each
+      Agent's unified StudioAgentState, and protocol or recent handoff edges.
+    responses:
+      "200":
+        description: Current Live Studio snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/LiveStudioSnapshotResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+liveStudioTimelapse:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: getLiveStudioTimelapse
+    summary: Read a zero-LLM overnight timelapse timeline for Live Studio.
+    description: >-
+      Aggregates structured activity events and summary counters across the
+      requested RFC 3339 window. Every event natively carries both its normal
+      label and a privacy-safe redacted_label.
+    parameters:
+      - name: from
+        in: query
+        required: false
+        description: Inclusive RFC 3339 start timestamp for the timelapse window.
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Timestamp"
+      - name: to
+        in: query
+        required: false
+        description: Inclusive RFC 3339 end timestamp for the timelapse window.
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Timestamp"
+      - name: redact
+        in: query
+        required: false
+        description: When true (default), marks the response for privacy-redacted presentation.
+        schema:
+          type: boolean
+          default: true
+    responses:
+      "200":
+        description: Structured overnight timelapse summary and ordered events.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/LiveStudioTimelapseResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+phoneLiveActivityGrant:
+  put:
+    tags: [Mobile]
+    operationId: putPhoneLiveActivityGrant
+    summary: Register the calling phone's Live Activity grant for Pocket Handoff.
+    description: >-
+      Only a paired phone may call this endpoint through its device Session;
+      other callers receive 403 PHONE_ONLY. Stores a Relay-sealed apns-la:<hex>
+      Live Activity push-to-start or activity-update grant (or Android progress
+      fallback grant). Answers 503 MOBILE_NOT_AVAILABLE when
+      TEAMHUB_MOBILE_ENABLED is off.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/top3-experiences.yaml#/components/schemas/PhoneLiveActivityGrantRequest"
+    responses:
+      "204":
+        description: Live Activity grant saved.
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "503":
+        description: Mobile support is disabled on this deployment.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+  delete:
+    tags: [Mobile]
+    operationId: deletePhoneLiveActivityGrant
+    summary: Clear the calling phone's Live Activity grant.
+    description: >-
+      Clears either the specified token_kind grant or all Live Activity grants
+      for the calling paired phone. Answers 503 MOBILE_NOT_AVAILABLE when
+      TEAMHUB_MOBILE_ENABLED is off.
+    parameters:
+      - name: token_kind
+        in: query
+        required: false
+        description: Optional token kind to clear; omits all Live Activity grants when absent.
+        schema:
+          $ref: "../components/top3-experiences.yaml#/components/schemas/LiveActivityTokenKind"
+    responses:
+      "204":
+        description: Live Activity grant cleared.
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "503":
+        description: Mobile support is disabled on this deployment.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+desktopHandoffState:
+  post:
+    tags: [Mobile]
+    operationId: reportDesktopHandoffState
+    summary: Report desktop lock or unlock state to drive Pocket Handoff Live Activities.
+    description: >-
+      Desktop-only endpoint called when the host screen locks or unlocks.
+      Contract semantics: state=locked triggers action=start only when
+      active_count > 0 || needs_you_count > 0; state=unlocked triggers
+      action=end. Emitted LiveActivityContentState payloads are strictly
+      content-free and never carry raw chat, terminal, or diff text.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/top3-experiences.yaml#/components/schemas/DesktopHandoffStateRequest"
+    responses:
+      "200":
+        description: Handoff evaluation result and optional content-free Live Activity state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/DesktopHandoffStateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantQuickAsk:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: submitTenantQuickAsk
+    summary: Send a low-latency Quick-Ask utterance to Another Me from Action Button, Desktop HUD, or Mobile.
+    description: >-
+      Commits a short Quick-Ask prompt to the Human's Another Me thread and
+      waits up to timeout_ms for a fast reply (with optional audio synthesis),
+      returning status=queued with a friendly_status_message if execution
+      continues in the background.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/top3-experiences.yaml#/components/schemas/TenantQuickAskRequest"
+    responses:
+      "200":
+        description: Quick-Ask answered immediately or queued for background completion.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/top3-experiences.yaml#/components/schemas/TenantQuickAskResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

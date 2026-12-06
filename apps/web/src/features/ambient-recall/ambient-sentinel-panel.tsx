@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import {
   SettingsGroup,
@@ -26,10 +27,13 @@ import {
   SettingsRowText,
 } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
-import { useT } from "@/i18n/use-translation";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale, type Language } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { ambientRecallStrings as m } from "./ambient-recall.messages";
+import { AmbientToggleSwitch } from "./ambient-toggle-switch";
 import type { AmbientRecallApi } from "./api";
 import {
   useAddSentinelRule,
@@ -57,43 +61,6 @@ export interface AmbientSentinelPanelProps {
   ) => void | Promise<void>;
 }
 
-interface SwitchControlProps {
-  readonly checked: boolean;
-  readonly disabled?: boolean;
-  readonly label: string;
-  readonly onCheckedChange: (checked: boolean) => void;
-}
-
-function ToggleSwitch({
-  checked,
-  disabled = false,
-  label,
-  onCheckedChange,
-}: SwitchControlProps) {
-  return (
-    <button
-      aria-checked={checked}
-      aria-label={label}
-      className={cn(
-        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-        checked ? "bg-primary" : "bg-muted",
-      )}
-      disabled={disabled}
-      onClick={() => onCheckedChange(!checked)}
-      role="switch"
-      type="button"
-    >
-      <span
-        aria-hidden="true"
-        className={cn(
-          "inline-block size-4 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none",
-          checked ? "translate-x-4" : "translate-x-0.5",
-        )}
-      />
-    </button>
-  );
-}
-
 function sourceIcon(source: SentinelSourceKind): IconSvgElement {
   switch (source) {
     case "clipboard":
@@ -107,10 +74,13 @@ function sourceIcon(source: SentinelSourceKind): IconSvgElement {
   }
 }
 
-function formatShortTime(iso: string): string {
+function formatShortTime(iso: string, language: Language): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleTimeString(formatLocale(language), {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 function summarizeRuleTokens(rule: CompiledRule): readonly string[] {
@@ -138,7 +108,8 @@ export function AmbientSentinelPanel({
   snapshot,
   onQuickAction,
 }: AmbientSentinelPanelProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const updateConfig = useUpdateSentinelConfig(api);
   const addRule = useAddSentinelRule(api);
   const toggleRule = useToggleSentinelRule(api);
@@ -152,10 +123,23 @@ export function AmbientSentinelPanel({
   const [preferredAction, setPreferredAction] =
     useState<SentinelDecisionAction>("quick_note_prompt");
   const [formError, setFormError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [pendingRemoveRule, setPendingRemoveRule] =
+    useState<CompiledRule | null>(null);
+  const [confirmRemoveError, setConfirmRemoveError] = useState<string | null>(
+    null,
+  );
   const [triggerActionError, setTriggerActionError] = useState<string | null>(
     null,
   );
-  const [pendingTriggerId, setPendingTriggerId] = useState<string | null>(null);
+  const [pendingTriggerAction, setPendingTriggerAction] = useState<{
+    readonly id: string;
+    readonly action: SentinelDecisionAction | "dismiss";
+  } | null>(null);
+
+  function reportMutationError(error: unknown) {
+    setMutationError(errorMessage(error) || t(m.actionFailed));
+  }
 
   const { config, stats, rules, recentTriggers, paused, running } = snapshot;
 
@@ -204,6 +188,7 @@ export function AmbientSentinelPanel({
       return;
     }
     setFormError(null);
+    setMutationError(null);
     const id = `rule-${Date.now().toString(36)}`;
     addRule.mutate(
       {
@@ -214,6 +199,7 @@ export function AmbientSentinelPanel({
         enabled: true,
       },
       {
+        onError: reportMutationError,
         onSuccess: () => {
           setRuleName("");
           setRuleCondition("");
@@ -231,7 +217,7 @@ export function AmbientSentinelPanel({
       setTriggerActionError(t(m.triggerActionUnavailable));
       return;
     }
-    setPendingTriggerId(trigger.id);
+    setPendingTriggerAction({ id: trigger.id, action });
     try {
       await onQuickAction(trigger, action);
       await updateTriggerStatus.mutateAsync({
@@ -241,14 +227,18 @@ export function AmbientSentinelPanel({
     } catch (error) {
       setTriggerActionError(errorMessage(error) || t(m.triggerActionFailed));
     } finally {
-      setPendingTriggerId((current) =>
-        current === trigger.id ? null : current,
+      setPendingTriggerAction((current) =>
+        current?.id === trigger.id ? null : current,
       );
     }
   }
 
   return (
     <div className="space-y-5" data-ambient-sentinel-panel>
+      {mutationError ? (
+        <FormFeedback tone="danger">{mutationError}</FormFeedback>
+      ) : null}
+
       {/* Header & Master Opt-In Card */}
       <section className="rounded-xl border border-border bg-card p-4 shadow-outline">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -276,29 +266,43 @@ export function AmbientSentinelPanel({
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2.5">
             {config.enabled ? (
               <Button
+                aria-pressed={paused}
                 loading={pauseSentinel.isPending || resumeSentinel.isPending}
                 onClick={() => {
+                  setMutationError(null);
                   if (paused) {
-                    resumeSentinel.mutate();
+                    resumeSentinel.mutate(undefined, {
+                      onError: reportMutationError,
+                    });
                   } else {
-                    pauseSentinel.mutate(undefined);
+                    pauseSentinel.mutate(undefined, {
+                      onError: reportMutationError,
+                    });
                   }
                 }}
                 size="compact"
                 tone="secondary"
               >
-                <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+                {pauseSentinel.isPending || resumeSentinel.isPending ? null : (
+                  <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+                )}
                 {paused ? t(m.sentinelResume) : t(m.sentinelPause)}
               </Button>
             ) : null}
-            <ToggleSwitch
+            <AmbientToggleSwitch
               checked={config.enabled}
               disabled={updateConfig.isPending}
               label={t(m.sentinelMasterLabel)}
-              onCheckedChange={(enabled) => updateConfig.mutate({ enabled })}
+              onCheckedChange={(enabled) => {
+                setMutationError(null);
+                updateConfig.mutate(
+                  { enabled },
+                  { onError: reportMutationError },
+                );
+              }}
             />
           </div>
         </div>
@@ -328,26 +332,30 @@ export function AmbientSentinelPanel({
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
           <MetricTile
             label={t(m.metricEventsSeen)}
-            value={stats.eventsSeen.toLocaleString()}
+            value={stats.eventsSeen.toLocaleString(locale)}
           />
           <MetricTile
             label={t(m.metricSilentlyDropped)}
-            value={stats.silentlyDropped.toLocaleString()}
+            value={stats.silentlyDropped.toLocaleString(locale)}
           />
           <MetricTile
             label={t(m.metricTriggered)}
-            value={stats.triggered.toLocaleString()}
+            value={stats.triggered.toLocaleString(locale)}
           />
           <MetricTile
             emphasis
             label={t(m.metricCloudAvoided)}
-            value={stats.cloudCallsAvoided.toLocaleString()}
+            value={stats.cloudCallsAvoided.toLocaleString(locale)}
           />
         </div>
 
         <div
-          aria-hidden="true"
+          aria-label={t(m.efficiencyHeading)}
+          aria-valuemax={100}
+          aria-valuemin={0}
+          aria-valuenow={Math.min(100, Math.max(0, dropPct))}
           className="mt-3 flex h-2 w-full overflow-hidden rounded-full bg-muted"
+          role="progressbar"
         >
           <div
             className="h-full bg-app-success transition-all duration-300 motion-reduce:transition-none"
@@ -371,13 +379,17 @@ export function AmbientSentinelPanel({
             key={row.key}
           >
             <SettingsRowText description={row.description} title={row.title} />
-            <ToggleSwitch
+            <AmbientToggleSwitch
               checked={config.sources[row.key]}
               disabled={!config.enabled || updateConfig.isPending}
               label={row.title}
-              onCheckedChange={(checked) =>
-                updateConfig.mutate({ sources: { [row.key]: checked } })
-              }
+              onCheckedChange={(checked) => {
+                setMutationError(null);
+                updateConfig.mutate(
+                  { sources: { [row.key]: checked } },
+                  { onError: reportMutationError },
+                );
+              }}
             />
           </SettingsRow>
         ))}
@@ -451,14 +463,14 @@ export function AmbientSentinelPanel({
                           </span>
                         ) : null}
                       </div>
-                      <p className="text-xs text-muted-foreground">
+                      <p className="break-words text-xs text-muted-foreground">
                         {rule.naturalCondition}
                       </p>
                       {chips.length > 0 ? (
                         <div className="flex flex-wrap gap-1 pt-1">
                           {chips.map((chip) => (
                             <span
-                              className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                              className="max-w-full break-all rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
                               key={chip}
                             >
                               {chip}
@@ -468,20 +480,27 @@ export function AmbientSentinelPanel({
                       ) : null}
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <ToggleSwitch
+                    <div className="flex shrink-0 items-center gap-2.5">
+                      <AmbientToggleSwitch
                         checked={rule.enabled}
                         disabled={toggleRule.isPending}
                         label={t(m.ruleToggleLabel, { name: rule.name })}
-                        onCheckedChange={(enabled) =>
-                          toggleRule.mutate({ ruleId: rule.id, enabled })
-                        }
+                        onCheckedChange={(enabled) => {
+                          setMutationError(null);
+                          toggleRule.mutate(
+                            { ruleId: rule.id, enabled },
+                            { onError: reportMutationError },
+                          );
+                        }}
                       />
                       <Button
                         aria-label={`${t(m.ruleRemove)} ${rule.name}`}
                         data-voice-risk="never"
                         disabled={removeRule.isPending}
-                        onClick={() => removeRule.mutate(rule.id)}
+                        onClick={() => {
+                          setConfirmRemoveError(null);
+                          setPendingRemoveRule(rule);
+                        }}
                         size="compactIcon"
                         tone="ghost"
                       >
@@ -550,7 +569,9 @@ export function AmbientSentinelPanel({
               tone="primary"
               type="submit"
             >
-              <Icon icon={PlusSignIcon} size={14} />
+              {addRule.isPending ? null : (
+                <Icon icon={PlusSignIcon} size={14} />
+              )}
               {t(m.ruleAddButton)}
             </Button>
           </div>
@@ -599,8 +620,8 @@ export function AmbientSentinelPanel({
                       <p className="truncate text-sm font-medium text-foreground">
                         {trigger.ruleName}
                       </p>
-                      <p className="text-xs text-muted-foreground">
-                        {formatShortTime(trigger.createdAt)} ·{" "}
+                      <p className="text-xs tabular-nums text-muted-foreground">
+                        {formatShortTime(trigger.createdAt, language)} ·{" "}
                         {t(m.triggerConfidence, {
                           pct: String(Math.round(trigger.confidence * 100)),
                         })}
@@ -624,10 +645,10 @@ export function AmbientSentinelPanel({
                   </StatusPill>
                 </div>
 
-                <p className="mt-2 text-sm text-foreground">
+                <p className="mt-2 break-words text-sm text-foreground">
                   {trigger.summary}
                 </p>
-                <p className="mt-1 text-xs text-muted-foreground">
+                <p className="mt-1 break-words text-xs text-muted-foreground">
                   {trigger.suggestedAction}
                 </p>
 
@@ -635,46 +656,82 @@ export function AmbientSentinelPanel({
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     <Button
                       disabled={
-                        pendingTriggerId === trigger.id ||
+                        pendingTriggerAction?.id === trigger.id ||
                         updateTriggerStatus.isPending
                       }
-                      loading={pendingTriggerId === trigger.id}
+                      loading={
+                        pendingTriggerAction?.id === trigger.id &&
+                        pendingTriggerAction.action === "quick_note_prompt"
+                      }
                       onClick={() => {
                         void handleTriggerAction(trigger, "quick_note_prompt");
                       }}
                       size="compact"
                       tone="subtle"
                     >
-                      <Icon icon={SparklesIcon} size={13} />
+                      {pendingTriggerAction?.id === trigger.id &&
+                      pendingTriggerAction.action ===
+                        "quick_note_prompt" ? null : (
+                        <Icon icon={SparklesIcon} size={13} />
+                      )}
                       {t(m.triggerSaveQuickNote)}
                     </Button>
                     <Button
                       disabled={
-                        pendingTriggerId === trigger.id ||
+                        pendingTriggerAction?.id === trigger.id ||
                         updateTriggerStatus.isPending
                       }
-                      loading={pendingTriggerId === trigger.id}
+                      loading={
+                        pendingTriggerAction?.id === trigger.id &&
+                        pendingTriggerAction.action === "wake_another_me"
+                      }
                       onClick={() => {
                         void handleTriggerAction(trigger, "wake_another_me");
                       }}
                       size="compact"
                       tone="secondary"
                     >
-                      <Icon icon={FlashIcon} size={13} />
+                      {pendingTriggerAction?.id === trigger.id &&
+                      pendingTriggerAction.action ===
+                        "wake_another_me" ? null : (
+                        <Icon icon={FlashIcon} size={13} />
+                      )}
                       {t(m.triggerWakeAnotherMe)}
                     </Button>
                     <Button
                       data-voice-close
                       disabled={
-                        pendingTriggerId === trigger.id ||
+                        pendingTriggerAction?.id === trigger.id ||
                         updateTriggerStatus.isPending
+                      }
+                      loading={
+                        pendingTriggerAction?.id === trigger.id &&
+                        pendingTriggerAction.action === "dismiss"
                       }
                       onClick={() => {
                         setTriggerActionError(null);
-                        updateTriggerStatus.mutate({
-                          triggerId: trigger.id,
-                          status: "dismissed",
+                        setPendingTriggerAction({
+                          id: trigger.id,
+                          action: "dismiss",
                         });
+                        updateTriggerStatus.mutate(
+                          {
+                            triggerId: trigger.id,
+                            status: "dismissed",
+                          },
+                          {
+                            onError: (error) => {
+                              setTriggerActionError(
+                                errorMessage(error) || t(m.triggerActionFailed),
+                              );
+                            },
+                            onSettled: () => {
+                              setPendingTriggerAction((current) =>
+                                current?.id === trigger.id ? null : current,
+                              );
+                            },
+                          },
+                        );
                       }}
                       size="compact"
                       tone="ghost"
@@ -688,6 +745,67 @@ export function AmbientSentinelPanel({
           </ul>
         )}
       </section>
+
+      {pendingRemoveRule ? (
+        <ModalDialog
+          closeOnBackdrop={!removeRule.isPending}
+          description={t(m.ruleRemoveConfirmDescription, {
+            name: pendingRemoveRule.name,
+          })}
+          footer={
+            <>
+              <Button
+                disabled={removeRule.isPending}
+                onClick={() => {
+                  setPendingRemoveRule(null);
+                  setConfirmRemoveError(null);
+                }}
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                loading={removeRule.isPending}
+                onClick={() => {
+                  const ruleId = pendingRemoveRule.id;
+                  setConfirmRemoveError(null);
+                  setMutationError(null);
+                  removeRule.mutate(ruleId, {
+                    onError: (error) => {
+                      setConfirmRemoveError(
+                        errorMessage(error) || t(m.actionFailed),
+                      );
+                    },
+                    onSuccess: () => {
+                      setPendingRemoveRule((current) =>
+                        current?.id === ruleId ? null : current,
+                      );
+                    },
+                  });
+                }}
+                tone="danger"
+              >
+                {t(m.ruleRemoveConfirmAction)}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (!removeRule.isPending) {
+              setPendingRemoveRule(null);
+              setConfirmRemoveError(null);
+            }
+          }}
+          size="sm"
+          title={t(m.ruleRemoveConfirmTitle)}
+        >
+          {confirmRemoveError ? (
+            <div className="px-5 py-3">
+              <FormFeedback tone="danger">{confirmRemoveError}</FormFeedback>
+            </div>
+          ) : null}
+        </ModalDialog>
+      ) : null}
     </div>
   );
 }

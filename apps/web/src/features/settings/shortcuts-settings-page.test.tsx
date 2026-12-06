@@ -72,6 +72,11 @@ describe("Shortcuts settings page", () => {
       screen.queryByRole("heading", { level: 2, name: "Global" }),
     ).toBeNull();
 
+    fireEvent.keyDown(searchbox, { isComposing: true, key: "Escape" });
+    expect(searchbox).toHaveValue("recording");
+    fireEvent.keyDown(searchbox, { key: "Escape", keyCode: 229 });
+    expect(searchbox).toHaveValue("recording");
+
     fireEvent.keyDown(searchbox, { key: "Escape" });
     expect(searchbox).toHaveValue("");
     expect(
@@ -79,7 +84,9 @@ describe("Shortcuts settings page", () => {
     ).toBeVisible();
 
     fireEvent.change(searchbox, { target: { value: "no-such-shortcut" } });
-    expect(screen.getByText("No shortcuts match that filter.")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No shortcuts match that filter.",
+    );
     fireEvent.click(
       screen.getByRole("button", { name: "Clear shortcuts filter" }),
     );

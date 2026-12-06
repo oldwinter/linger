@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 
 import type { WikiGraphNode } from "@/features/memory/wiki-graph-model";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
@@ -10,7 +10,8 @@ import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { WikiConnectionsPanel } from "./wiki-connections-panel";
 import { wikiMessages as m } from "./wiki.messages";
@@ -262,4 +263,22 @@ it("says how the page you left reaches this one", async () => {
     "href",
     "/t/tenant-northstar/documents/doc-maya",
   );
+});
+
+it("localizes the Connections summary label in Chinese", async () => {
+  await setLanguage("zh-CN");
+  onTestFinished(() => resetLanguageForTest());
+  const runtime = createTestTeamHubRuntime();
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [pageDocument("contact-bob", "people/bob.md")],
+    page: { has_more: false },
+  });
+  serveGraph(runtime, [
+    graphNode("projects/alpha", "Alpha", ["people/bob"]),
+    graphNode("people/bob", "Bob"),
+  ]);
+  renderPanel(runtime, "projects/alpha");
+
+  expect(await screen.findByText(zhCN.wiki.connections)).toBeVisible();
+  expect(screen.queryByText("Connections")).toBeNull();
 });

@@ -428,3 +428,124 @@ func TestReviewerDeniesSystemPrivacyUIViaHerdrCore(t *testing.T) {
 		t.Fatal("protected privacy UI command reached review")
 	}
 }
+
+func TestTeamHubComputerHerdrCoreRequiresReviewAndExtractsDelegations(t *testing.T) {
+	workspace, _ := shellWorkspace(t)
+	// Even if a stale manifest mistakenly marked mutating computer hc commands as
+	// allowed, Shell must still return ShellReview while allowing read-only queries.
+	commandsWithStaleManifest := append(append([]TeamHubCommand(nil), shellCommands...),
+		TeamHubCommand{Path: []string{"computer", "hc", "status"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "ls"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "exec"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "run"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "file-write"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "file-edit"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "send"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "keys"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "kill"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "rm"}},
+		TeamHubCommand{Path: []string{"computer", "hc", "interrupt"}},
+	)
+
+	for _, cmd := range []string{
+		`teamhub computer hc status`,
+		`teamhub computer hc ls --all`,
+	} {
+		if decision, _ := Shell(cmd, workspace, workspace, commandsWithStaleManifest); decision != ShellAllow {
+			t.Fatalf("%q: decision=%d, want ShellAllow", cmd, decision)
+		}
+	}
+
+	for _, cmd := range []string{
+		`teamhub computer hc exec --line 'id'`,
+		`teamhub computer hc run --line 'cargo test'`,
+		`teamhub computer hc send t7 --text 'deploy now'`,
+		`teamhub computer hc keys t7 --key Down --key Enter`,
+		`teamhub computer hc interrupt t7`,
+		`teamhub computer hc kill t7`,
+		`teamhub computer hc rm t7`,
+		`teamhub computer hc file-write /tmp/a.txt --content 'hello'`,
+		`teamhub computer hc file-edit /tmp/a.txt --old a --new b`,
+	} {
+		if decision, _ := Shell(cmd, workspace, workspace, commandsWithStaleManifest); decision != ShellReview {
+			t.Fatalf("%q: decision=%d, want ShellReview", cmd, decision)
+		}
+	}
+
+	// Verify structured Delegation extraction for `teamhub computer hc` subcommands.
+	for _, tc := range []struct {
+		command string
+		want    []Delegation
+		unread  bool
+	}{
+		{
+			command: `teamhub computer hc exec --on vps --line 'git push origin main'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "vps", Text: "git push origin main"}},
+		},
+		{
+			command: `teamhub computer hc exec --argv '["id","-u"]'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "local", Text: "id -u"}},
+		},
+		{
+			command: `teamhub computer hc run --on vps --name deploy --line 'cargo test'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "vps/deploy", Text: "cargo test"}},
+		},
+		{
+			command: `teamhub computer hc send vps/t7 --text 'deploy now'`,
+			want:    []Delegation{{Kind: DelegationTerminalInput, Target: "vps/t7", Text: "deploy now"}},
+		},
+		{
+			command: `teamhub computer hc keys vps/t7 --key Down --key Enter`,
+			want:    []Delegation{{Kind: DelegationTerminalInput, Target: "vps/t7", Text: "Down Enter"}},
+		},
+		{
+			command: `teamhub computer hc file-write /srv/app/x.txt --on vps --content 'secret'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "vps:/srv/app/x.txt", Text: "file write /srv/app/x.txt"}},
+		},
+		{
+			command: `teamhub computer hc file-edit /srv/app/x.txt --on vps --old 'a' --new 'b'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "vps:/srv/app/x.txt", Text: "file edit /srv/app/x.txt --old a --new b"}},
+		},
+		{
+			command: `teamhub computer hc kill t7 && teamhub computer hc rm t7`,
+			want: []Delegation{
+				{Kind: DelegationTerminalInput, Target: "t7", Text: "kill"},
+				{Kind: DelegationTerminalInput, Target: "t7", Text: "rm"},
+			},
+		},
+		{
+			command: `teamhub computer hc exec --line "$(cat cmd)"`,
+			want:    nil,
+			unread:  true,
+		},
+		{
+			command: `teamhub computer hc ls --all`,
+			want:    nil,
+			unread:  false,
+		},
+	} {
+		delegations, unread := HerdrCoreDelegations(tc.command)
+		if !reflect.DeepEqual(delegations, tc.want) || unread != tc.unread {
+			t.Errorf("%q:\n  got  delegations=%+v unread=%v\n  want delegations=%+v unread=%v", tc.command, delegations, unread, tc.want, tc.unread)
+		}
+	}
+
+	// Verify Reviewer denies SystemPrivacyUI commands routed via `teamhub computer hc`
+	// (including --argv JSON arrays and shell-quoted tccutil).
+	requester := newFakeRequester()
+	reviewer := &Reviewer{Requester: requester, TeamHubCommands: commandsWithStaleManifest, Environment: Environment{Workspace: workspace}}
+	for _, cmd := range []string{
+		`teamhub computer hc exec --line 'tcc''util reset ScreenCapture'`,
+		`teamhub computer hc exec --argv '["tccutil","reset","All"]'`,
+		`teamhub computer hc run --line 'osascript -e '"'"'tell application "System Settings" to activate'"'"''`,
+		`teamhub computer hc send t7 --text 'tcc''util reset Accessibility'`,
+	} {
+		verdict := reviewer.Review(context.Background(), Request{Action: Action{Tool: "Bash", Command: cmd}})
+		if verdict.Decision != Deny || verdict.Message != SystemPrivacyUIMessage {
+			t.Fatalf("%q: verdict=%+v, want Deny with SystemPrivacyUIMessage", cmd, verdict)
+		}
+	}
+	if len(requester.requests) != 0 {
+		t.Fatal("protected privacy UI command via teamhub computer hc reached review")
+	}
+}

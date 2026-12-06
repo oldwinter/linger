@@ -32,11 +32,7 @@ func TestWave2CreateWorkItemWithAssigneeAndSourceRoom(t *testing.T) {
 	if err := tt.Click(i18n.T("work.issues.new_short")); err != nil {
 		t.Fatalf("click + New: %v", err)
 	}
-	for range 6 {
-		tt.Frame()
-		tt.Advance(250 * time.Millisecond)
-		tt.Frame()
-	}
+	testutil.SettleAnimations(tt)
 
 	if !tt.HasText(i18n.T("work.issues.assignees_optional")) || !tt.HasText(i18n.T("work.issues.source_room_optional")) {
 		t.Fatalf("expected optional Assignees and Source Room selectors in Create Work Item sheet, texts=%v", tt.Texts())
@@ -51,8 +47,8 @@ func TestWave2CreateWorkItemWithAssigneeAndSourceRoom(t *testing.T) {
 	clickOrScroll(t, tt, "Product Launch")
 	clickOrScroll(t, tt, i18n.T("work.issues.create_btn"))
 
-	waitUntil(t, 3*time.Second, func() bool {
-		settle(tt)
+	waitUntil(t, 5*time.Second, func() bool {
+		testutil.SettleAnimations(tt)
 		return !tt.HasText(i18n.T("work.issues.create_title")) && tt.HasText("Verify Wave 2 release checklist")
 	})
 

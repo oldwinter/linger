@@ -7,6 +7,7 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   refreshAction: "Refresh",
   tabRouting: "Hybrid routing",
   tabPrivacy: "Privacy airlock",
+  loading: "Loading privacy router telemetry",
   loadErrorTitle: "Unable to load privacy router telemetry.",
   retryAction: "Try again",
   noComputerTitle: "No local computer connected",
@@ -39,6 +40,10 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   policyModeStrict: "Strict (Block high-risk credentials & keys)",
   policyModePermissive: "Permissive (Pseudonymize all findings)",
   policyModeOff: "Off (Allow direct passthrough)",
+  policyModeBadgeStandard: "Standard",
+  policyModeBadgeStrict: "Strict",
+  policyModeBadgePermissive: "Permissive",
+  policyModeBadgeOff: "Off",
   shieldPendingTitle: "Decision required",
   shieldPendingDescription:
     "Outbound cloud request paused due to high-risk entities.",
@@ -87,8 +92,13 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   thresholdsHeading: "Escalation thresholds",
   thresholdsToggle: "Thresholds",
   latencyBudgetLabel: "Latency budget (ms)",
+  latencyBudgetError: "Enter a whole number of at least 500 ms.",
   minConfidenceLabel: "Min confidence (%)",
+  minConfidenceError: "Enter a number between 0 and 100.",
   maxToolErrorsLabel: "Max consecutive tool errors",
+  maxToolErrorsError: "Enter a whole number of at least 1.",
+  thresholdsValidationSummary:
+    "Fix the highlighted escalation threshold values before saving.",
   saveThresholdsAction: "Save thresholds",
 
   // Workload Names & Descriptions
@@ -139,4 +149,5 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   savingsColCalls: "Local / Cloud",
   savingsColTokens: "Local tokens",
   savingsColSaved: "Est. saved",
+  tokenUnit: "tokens",
 });

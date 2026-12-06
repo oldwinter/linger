@@ -6,6 +6,7 @@ package relay
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -62,12 +63,17 @@ type Options struct {
 	Logger *slog.Logger
 	// TrustedProxies lists the networks whose X-Forwarded-For is believed.
 	TrustedProxies []netip.Prefix
+	// IdentityKey is the optional persistent Ed25519 static private key used
+	// to sign host control-link challenges.
+	IdentityKey ed25519.PrivateKey
 }
 
 // Server is the Relay's HTTP and WebSocket handler.
 type Server struct {
 	logger         *slog.Logger
 	trustedProxies []netip.Prefix
+	identityKey    ed25519.PrivateKey
+	identityPub    ed25519.PublicKey
 	phoneDials     *limiter
 	hostDials      *limiter
 	upgrader       websocket.Upgrader
@@ -110,14 +116,16 @@ type pendingLink struct {
 }
 
 type controlMessage struct {
-	Type     string `json:"type"`
-	RelayKey string `json:"relay_key,omitempty"`
-	Nonce    string `json:"nonce,omitempty"`
-	HostKey  string `json:"host_key,omitempty"`
-	Proof    string `json:"proof,omitempty"`
-	Conn     string `json:"conn,omitempty"`
-	Ticket   string `json:"ticket,omitempty"`
-	Code     string `json:"code,omitempty"`
+	Type             string `json:"type"`
+	RelayKey         string `json:"relay_key,omitempty"`
+	Nonce            string `json:"nonce,omitempty"`
+	RelayIdentityKey string `json:"relay_identity_key,omitempty"`
+	ChallengeSig     string `json:"challenge_sig,omitempty"`
+	HostKey          string `json:"host_key,omitempty"`
+	Proof            string `json:"proof,omitempty"`
+	Conn             string `json:"conn,omitempty"`
+	Ticket           string `json:"ticket,omitempty"`
+	Code             string `json:"code,omitempty"`
 	// Spares in a hello says the host keeps a spare data socket when the
 	// Relay offers one; a Relay that does not know it ignores it.
 	Spares bool `json:"spares,omitempty"`
@@ -129,9 +137,19 @@ func New(options Options) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var idKey ed25519.PrivateKey
+	var idPub ed25519.PublicKey
+	if len(options.IdentityKey) == ed25519.PrivateKeySize {
+		idKey = append(ed25519.PrivateKey(nil), options.IdentityKey...)
+		if pub, ok := idKey.Public().(ed25519.PublicKey); ok {
+			idPub = append(ed25519.PublicKey(nil), pub...)
+		}
+	}
 	return &Server{
 		logger:         logger,
 		trustedProxies: options.TrustedProxies,
+		identityKey:    idKey,
+		identityPub:    idPub,
 		phoneDials:     newLimiter(PhoneDialsPerMinute),
 		hostDials:      newLimiter(HostDialsPerMinute),
 		upgrader: websocket.Upgrader{
@@ -153,6 +171,15 @@ func New(options Options) *Server {
 	}
 }
 
+// IdentityPublicKey returns a copy of the Relay's static Ed25519 public key,
+// or nil when no static identity key is configured.
+func (s *Server) IdentityPublicKey() ed25519.PublicKey {
+	if len(s.identityPub) == 0 {
+		return nil
+	}
+	return append(ed25519.PublicKey(nil), s.identityPub...)
+}
+
 // Handler routes the Relay's endpoints.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -166,8 +193,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 // Shutdown closes every open socket with going away and waits for them to
-// finish or for ctx to end. Call it after http.Server.Shutdown, which does not
-// track upgraded connections.
+// finish or for ctx to end. It is safe to call concurrently with or after
+// http.Server.Shutdown, which does not track upgraded connections.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.shuttingDown = true
@@ -217,6 +244,16 @@ func (s *Server) untrack(k *socket) {
 }
 
 func (s *Server) accept(w http.ResponseWriter, r *http.Request, limit int) *socket {
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		http.Error(w, "relay shutting down", http.StatusServiceUnavailable)
+		return nil
+	}
+	s.open.Add(1)
+	s.mu.Unlock()
+	defer s.open.Done()
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return nil
@@ -252,11 +289,17 @@ func (s *Server) handleHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nonce := randomBytes(24)
-	if err := control.writeJSON(controlMessage{
+	challenge := controlMessage{
 		Type:     "challenge",
 		RelayKey: base64.RawURLEncoding.EncodeToString(relayPublic),
 		Nonce:    base64.RawURLEncoding.EncodeToString(nonce),
-	}); err != nil {
+	}
+	if len(s.identityKey) == ed25519.PrivateKeySize && len(s.identityPub) == ed25519.PublicKeySize {
+		sig := signChallenge(s.identityKey, relayPublic, nonce, challengeHostEndpoint(r))
+		challenge.RelayIdentityKey = base64.RawURLEncoding.EncodeToString(s.identityPub)
+		challenge.ChallengeSig = base64.RawURLEncoding.EncodeToString(sig)
+	}
+	if err := control.writeJSON(challenge); err != nil {
 		control.close(websocket.CloseGoingAway)
 		return
 	}

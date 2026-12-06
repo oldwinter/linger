@@ -2,17 +2,24 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 func newLocalAiLabTestApp(nodeServicesURL, token string) *App {
@@ -27,7 +34,54 @@ func newLocalAiLabTestApp(nodeServicesURL, token string) *App {
 	}
 }
 
-func localAiTestContext(method, path string, body any, params gin.Params) (*gin.Context, *httptest.ResponseRecorder) {
+func stubLocalAiLabAccess(
+	t *testing.T,
+	computers map[string]agentruntimestate.LocalComputer,
+	ownerAccountID string,
+) {
+	t.Helper()
+	prevComp := lookupLocalAiComputer
+	prevOwner := lookupLocalAiHostOwnerAccount
+	lookupLocalAiComputer = func(_ context.Context, _ *App, computerID string) (agentruntimestate.LocalComputer, error) {
+		if computers == nil {
+			return agentruntimestate.LocalComputer{}, errLocalAiComputersUnavailable
+		}
+		comp, ok := computers[computerID]
+		if !ok {
+			return agentruntimestate.LocalComputer{}, agentruntimestate.ErrNotFound
+		}
+		return comp, nil
+	}
+	lookupLocalAiHostOwnerAccount = func(_ context.Context, _ *App) (string, error) {
+		if ownerAccountID == "" {
+			return "", errLocalAiHostOwnerUnavailable
+		}
+		return ownerAccountID, nil
+	}
+	t.Cleanup(func() {
+		lookupLocalAiComputer = prevComp
+		lookupLocalAiHostOwnerAccount = prevOwner
+	})
+}
+
+func localAiTestSessionFor(accountID, actorID, tenantID string) store.GetActiveSessionRow {
+	return store.GetActiveSessionRow{
+		ID:               "session_" + actorID,
+		AccountID:        accountID,
+		Email:            actorID + "@example.com",
+		AccountCreatedAt: pgtype.Timestamptz{Time: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), Valid: true},
+		HumanActorID:     actorID,
+		HumanTenantID:    tenantID,
+		HumanDisplayName: actorID,
+	}
+}
+
+func localAiTestContextWithSession(
+	method, path string,
+	body any,
+	params gin.Params,
+	session store.GetActiveSessionRow,
+) (*gin.Context, *httptest.ResponseRecorder) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	var reader io.Reader
@@ -42,8 +96,12 @@ func localAiTestContext(method, path string, body any, params gin.Params) (*gin.
 	c.Request = req
 	c.Params = params
 	c.Set("request_id", "local-ai-lab-test")
-	c.Set(principalKey, principal{Session: spaceTestSession()})
+	c.Set(principalKey, principal{Session: session})
 	return c, recorder
+}
+
+func localAiTestContext(method, path string, body any, params gin.Params) (*gin.Context, *httptest.ResponseRecorder) {
+	return localAiTestContextWithSession(method, path, body, params, spaceTestSession())
 }
 
 func TestLocalAiLabBenchmarkHandlersRoundTrip(t *testing.T) {
@@ -141,6 +199,13 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 	defer upstream.Close()
 
 	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_1": {
+			ComputerID: "comp_1",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
 
 	// Compute mesh game mode toggles persist across requests even when daemon is offline.
 	meshParams := gin.Params{{Key: "computerId", Value: "comp_1"}}
@@ -264,6 +329,7 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 	defer upstream.Close()
 
 	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
 
 	cases := []struct {
 		name         string
@@ -295,6 +361,29 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 			expectedPath: "/v1/voice-companion/meeting-coach/state?sessionId=s1",
 			handler:      application.proxyVoiceCompanionRoute,
 		},
+		{
+			name:         "voice-companion latest briefing without audio",
+			method:       http.MethodGet,
+			publicPath:   "/v1/voice-companion/briefings/latest?includeAudio=false",
+			expectedPath: "/v1/voice-companion/briefings/latest?includeAudio=false",
+			handler:      application.proxyVoiceCompanionRoute,
+		},
+		{
+			name:         "voice-companion audio transcribe",
+			method:       http.MethodPost,
+			publicPath:   "/v1/voice-companion/audio/transcribe",
+			expectedPath: "/v1/voice-companion/audio/transcribe",
+			body:         map[string]any{"audio_wav_base64": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA="},
+			handler:      application.proxyVoiceCompanionRoute,
+		},
+		{
+			name:         "voice-companion dj speak",
+			method:       http.MethodPost,
+			publicPath:   "/v1/voice-companion/dj/speak",
+			expectedPath: "/v1/voice-companion/dj/speak",
+			body:         map[string]any{"event_kind": "done", "summary": "Build finished"},
+			handler:      application.proxyVoiceCompanionRoute,
+		},
 	}
 
 	for _, tc := range cases {
@@ -322,5 +411,334 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 	unconfigured.proxyLocalArenaRoute(c)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unconfigured status=%d want 503", rec.Code)
+	}
+}
+
+func TestVoiceCompanionProxyStreamsBinaryWavWithRangeHeaders(t *testing.T) {
+	// Include arbitrary binary bytes (0x00, 0x80, 0xff) to verify zero payload corruption.
+	fullAudio := []byte{
+		'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00,
+		'W', 'A', 'V', 'E', 0x00, 0x7f, 0x80, 0xff,
+		0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04,
+	}
+
+	var seenRange, seenIfRange, seenPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.RequestURI()
+		seenRange = r.Header.Get("Range")
+		seenIfRange = r.Header.Get("If-Range")
+		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Accept-Ranges", "bytes")
+		if seenRange == "bytes=8-19" {
+			slice := fullAudio[8:20]
+			w.Header().Set("Content-Range", "bytes 8-19/24")
+			w.Header().Set("Content-Length", "12")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
+		w.Header().Set("Content-Length", "24")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(fullAudio)
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	// Full 200 audio/wav stream.
+	c, rec := localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/brief_42/chapters/0/audio", nil, nil)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("full audio status=%d want 200", rec.Code)
+	}
+	if seenPath != "/v1/voice-companion/briefings/brief_42/chapters/0/audio" {
+		t.Fatalf("upstream path=%q", seenPath)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "audio/wav" {
+		t.Fatalf("Content-Type=%q want audio/wav", got)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges=%q want bytes", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), fullAudio) {
+		t.Fatalf("full binary payload mismatch: got %x want %x", rec.Body.Bytes(), fullAudio)
+	}
+
+	// Partial 206 Range request with If-Range.
+	c, rec = localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/brief_42/chapters/2/audio", nil, nil)
+	c.Request.Header.Set("Range", "bytes=8-19")
+	c.Request.Header.Set("If-Range", `"etag-v1"`)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("partial audio status=%d want 206", rec.Code)
+	}
+	if seenRange != "bytes=8-19" || seenIfRange != `"etag-v1"` {
+		t.Fatalf("forwarded Range=%q If-Range=%q", seenRange, seenIfRange)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 8-19/24" {
+		t.Fatalf("Content-Range=%q want bytes 8-19/24", got)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges=%q want bytes", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), fullAudio[8:20]) {
+		t.Fatalf("partial binary payload mismatch: got %x want %x", rec.Body.Bytes(), fullAudio[8:20])
+	}
+}
+
+func TestLocalAiLabRejectsCrossUserIDORAndNonHostOwnerProxies(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	aliceSession := spaceTestSession()
+	bobSession := localAiTestSessionFor("account_bob", "actor_bob", "tenant_space")
+	otherTenantSession := localAiTestSessionFor("account_carol", "actor_carol", "tenant_other")
+
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_alice": {
+			ComputerID: "comp_alice",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+		"comp_bob": {
+			ComputerID: "comp_bob",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_bob"},
+		},
+	}, "account_alice")
+
+	// Alice seeds her computer's compute mesh and privacy router state.
+	meshAlice := gin.Params{{Key: "computerId", Value: "comp_alice"}}
+	c, rec := localAiTestContextWithSession(http.MethodPut, "/v0/local-computers/comp_alice/compute-mesh/game-mode", map[string]any{"enabled": true}, meshAlice, aliceSession)
+	application.setLocalComputerComputeMeshGameMode(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice set game mode status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	prAlice := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_alice"}}
+	c, rec = localAiTestContextWithSession(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/policy", map[string]any{"mode": "strict"}, prAlice, aliceSession)
+	application.updatePrivacyRouterPolicy(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice update policy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	c, rec = localAiTestContextWithSession(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/glossary", map[string]any{
+		"entries": []map[string]any{{"term": "TopSecretCodename", "category": "PROJECT_CODENAME", "placeholder": "[CODENAME]"}},
+	}, prAlice, aliceSession)
+	application.updatePrivacyRouterGlossary(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice update glossary status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Bob (same tenant, different owner) must get 403 on all of Alice's computer routes
+	// and must not read Alice's glossary or overwrite Alice's Airlock policy.
+	idorCases := []struct {
+		name    string
+		method  string
+		path    string
+		body    any
+		params  gin.Params
+		handler func(*gin.Context)
+	}{
+		{"compute mesh get", http.MethodGet, "/v0/local-computers/comp_alice/compute-mesh", nil, meshAlice, application.getLocalComputerComputeMesh},
+		{"compute mesh game mode", http.MethodPut, "/v0/local-computers/comp_alice/compute-mesh/game-mode", map[string]any{"enabled": false}, meshAlice, application.setLocalComputerComputeMeshGameMode},
+		{"privacy router overview", http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router", nil, prAlice, application.getPrivacyRouterOverview},
+		{"privacy router policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/policy", map[string]any{"mode": "off"}, prAlice, application.updatePrivacyRouterPolicy},
+		{"privacy router glossary", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/glossary", map[string]any{"entries": []any{}}, prAlice, application.updatePrivacyRouterGlossary},
+		{"privacy router purge vault", http.MethodDelete, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/sessions/s1/vault", nil, append(gin.Params{}, append(prAlice, gin.Param{Key: "sessionId", Value: "s1"})...), application.purgePrivacyRouterSessionVault},
+		{"privacy router submit decision", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/decisions/d1", map[string]any{"choice": "allow"}, append(gin.Params{}, append(prAlice, gin.Param{Key: "decisionId", Value: "d1"})...), application.submitPrivacyRouterDecision},
+		{"hybrid routing policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/routing/meeting_notes", map[string]any{"tier": "cloud_only"}, append(gin.Params{}, append(prAlice, gin.Param{Key: "taskKind", Value: "meeting_notes"})...), application.updateHybridRoutingPolicy},
+		{"savings reference model", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/savings/reference-model", map[string]any{"model_id": "gpt-5"}, prAlice, application.setSavingsReferenceModel},
+	}
+	for _, tc := range idorCases {
+		t.Run("idor_"+tc.name, func(t *testing.T) {
+			c, rec := localAiTestContextWithSession(tc.method, tc.path, tc.body, tc.params, bobSession)
+			tc.handler(c)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("bob %s status=%d want 403 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Cross-tenant access to comp_alice returns 404.
+	c, rec = localAiTestContextWithSession(http.MethodGet, "/v0/local-computers/comp_alice/compute-mesh", nil, meshAlice, otherTenantSession)
+	application.getLocalComputerComputeMesh(c)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant compute mesh status=%d want 404", rec.Code)
+	}
+
+	// Verify Alice's policy and glossary were never overwritten by Bob.
+	c, rec = localAiTestContextWithSession(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router", nil, prAlice, aliceSession)
+	application.getPrivacyRouterOverview(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte("TopSecretCodename")) || !bytes.Contains(rec.Body.Bytes(), []byte(`"mode":"strict"`)) {
+		t.Fatalf("alice privacy router config was unexpectedly modified: %s", rec.Body.String())
+	}
+
+	// Reset counter after Alice's authorized overview call, then verify non-host-owner Bob
+	// cannot invoke deployment-global proxies or global Hybrid Router writes with internal token.
+	upstreamHits.Store(0)
+	prBob := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_bob"}}
+	globalCases := []struct {
+		name    string
+		method  string
+		path    string
+		body    any
+		params  gin.Params
+		handler func(*gin.Context)
+	}{
+		{"local-arena proxy", http.MethodPost, "/v0/local-arena/debates", map[string]any{"prompt": "hi"}, nil, application.proxyLocalArenaRoute},
+		{"lora-forge proxy", http.MethodPost, "/v0/lora-forge/jobs", map[string]any{"baseModel": "qwen"}, nil, application.proxyLoraForgeRoute},
+		{"voice-companion proxy", http.MethodGet, "/v1/voice-companion/voices", nil, nil, application.proxyVoiceCompanionRoute},
+		{"hybrid routing global write", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_bob/privacy-router/routing/meeting_notes", map[string]any{"tier": "local_only"}, append(gin.Params{}, append(prBob, gin.Param{Key: "taskKind", Value: "meeting_notes"})...), application.updateHybridRoutingPolicy},
+		{"savings reference global write", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_bob/privacy-router/savings/reference-model", map[string]any{"model_id": "gpt-5"}, prBob, application.setSavingsReferenceModel},
+	}
+	for _, tc := range globalCases {
+		t.Run("non_host_"+tc.name, func(t *testing.T) {
+			c, rec := localAiTestContextWithSession(tc.method, tc.path, tc.body, tc.params, bobSession)
+			tc.handler(c)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("non-host %s status=%d want 403 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("non-host requests reached node-services %d times, want 0", hits)
+	}
+}
+
+func TestLocalAiLabProxyBlocksPathInjectionAndRedirects(t *testing.T) {
+	var redirectTargetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if r.URL.Path == "/internal/v1/local-arena/scoreboard" {
+			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	injected := []struct {
+		name    string
+		method  string
+		rawURL  string
+		handler func(*gin.Context)
+	}{
+		{"encoded query in lora jobId", http.MethodPost, "/v0/lora-forge/jobs/job1%3Fadmin=true/cancel", application.proxyLoraForgeRoute},
+		{"encoded fragment in lora jobId", http.MethodPost, "/v0/lora-forge/jobs/job1%23frag/cancel", application.proxyLoraForgeRoute},
+		{"encoded slash traversal in lora jobId", http.MethodPost, "/v0/lora-forge/jobs/..%2F..%2Finternal/cancel", application.proxyLoraForgeRoute},
+		{"dotdot traversal in arena path", http.MethodPost, "/v0/local-arena/battles/../admin/vote", application.proxyLocalArenaRoute},
+		{"encoded backslash in voice companion", http.MethodDelete, "/v1/voice-companion/voices/bad%5cpath", application.proxyVoiceCompanionRoute},
+		{"encoded dot in voice companion", http.MethodDelete, "/v1/voice-companion/voices/%2e%2e", application.proxyVoiceCompanionRoute},
+	}
+	for _, tc := range injected {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec := localAiTestContext(tc.method, tc.rawURL, nil, nil)
+			tc.handler(c)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status=%d want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("injected proxy paths reached upstream %d times, want 0", hits)
+	}
+
+	// Upstream 3xx redirect must be refused and never followed to another host.
+	c, rec := localAiTestContext(http.MethodGet, "/v0/local-arena/scoreboard", nil, nil)
+	application.proxyLocalArenaRoute(c)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("redirecting upstream status=%d want 503 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if hits := redirectTargetHits.Load(); hits != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", hits)
+	}
+}
+
+func TestLocalAiLabHostOwnerLookupFailsClosedWithoutSessionsService(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	if _, err := lookupLocalAiHostOwnerAccount(context.Background(), application); !errors.Is(err, errLocalAiHostOwnerUnavailable) {
+		t.Fatalf("lookupLocalAiHostOwnerAccount err=%v want %v", err, errLocalAiHostOwnerUnavailable)
+	}
+
+	c, rec := localAiTestContext(http.MethodPost, "/v0/local-arena/debates", map[string]any{"prompt": "hi"}, nil)
+	application.proxyLocalArenaRoute(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("proxy without sessions service status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("upstream received %d requests when sessions service is nil, want 0", hits)
+	}
+}
+
+func TestLocalAiLabAudioProxySetsNoSniffAndCapsResponseSize(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/voice-companion/briefings/b1/chapters/0/audio":
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("RIFFmockwav"))
+		case "/v1/voice-companion/briefings/b1/chapters/1/audio":
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Length", "33554432") // 32 MiB > 24 MiB cap
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	// Normal audio stream sets X-Content-Type-Options: nosniff and Cache-Control: no-store.
+	c, rec := localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/b1/chapters/0/audio", nil, nil)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("audio proxy status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("X-Content-Type-Options=%q want nosniff", rec.Header().Get("X-Content-Type-Options"))
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control=%q want no-store", rec.Header().Get("Cache-Control"))
+	}
+	if rec.Body.String() != "RIFFmockwav" {
+		t.Fatalf("unexpected audio body: %q", rec.Body.String())
+	}
+
+	// Upstream declaring > 24 MiB audio payload is rejected with 502.
+	cHuge, recHuge := localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/b1/chapters/1/audio", nil, nil)
+	application.proxyVoiceCompanionRoute(cHuge)
+	if recHuge.Code != http.StatusBadGateway {
+		t.Fatalf("oversized audio proxy status=%d want 502 (body=%s)", recHuge.Code, recHuge.Body.String())
 	}
 }

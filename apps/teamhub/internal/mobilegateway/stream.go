@@ -55,7 +55,7 @@ func (st *stream) deliver(kind frameType, payload []byte) error {
 	if st.err != nil || st.inputDone || st.inputClosed {
 		return nil
 	}
-	if st.queued+len(payload) > streamWindow {
+	if len(st.queue) >= maxStreamQueuedFrames || st.queued+len(payload) > streamWindow {
 		return errFlowControl
 	}
 	st.queue = append(st.queue, inbound{kind: kind, data: append([]byte(nil), payload...)})

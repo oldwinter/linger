@@ -174,8 +174,8 @@ export function AccountProfileHero({
       </div>
 
       {/* Identity header: overlapping avatar + display name + modal edit button */}
-      <div className="flex flex-wrap items-end justify-between gap-4 bg-card px-6 pb-[22px]">
-        <div className="flex min-w-0 flex-1 items-end gap-4">
+      <div className="flex flex-col items-stretch gap-3 bg-card px-4 pb-5 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between sm:gap-4 sm:px-6 sm:pb-[22px]">
+        <div className="flex min-w-0 flex-1 items-end gap-3.5 sm:gap-4">
           <div className="relative -mt-8 shrink-0 rounded-[17px] bg-card p-1 shadow-[0_1px_4px_rgba(26,25,23,0.07),0_0_0_1px_rgba(26,25,23,0.04)]">
             <AvatarEditButton
               disabled={busy}
@@ -220,7 +220,7 @@ export function AccountProfileHero({
           </div>
         </div>
 
-        <div className="shrink-0 pb-1">
+        <div className="flex shrink-0 justify-end sm:pb-1">
           <Button disabled={busy} onClick={onEditNameClick}>
             {t(accountSettingsMessages.editName)}
           </Button>
@@ -228,14 +228,17 @@ export function AccountProfileHero({
       </div>
 
       {processing || imageError || update.error ? (
-        <div className="bg-card px-6 pb-3">
+        <div className="bg-card px-4 pb-3 sm:px-6">
           {processing ? (
             <p className="text-xs text-muted-foreground" role="status">
               {t(accountSettingsMessages.savingProfile)}
             </p>
           ) : null}
           {imageError || update.error ? (
-            <p className="text-sm text-app-danger" role="alert">
+            <p
+              className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+              role="alert"
+            >
               {imageError || update.error?.message}
             </p>
           ) : null}
@@ -244,14 +247,17 @@ export function AccountProfileHero({
 
       {/* Lower credential plate inside the same unified User Card */}
       <div className="border-t border-border bg-muted/35">
-        <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-3.5">
-          <div className="flex min-w-0 flex-1 items-center gap-4">
+        <div
+          className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4 sm:px-6"
+          data-account-credential-row="sign-in"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-3 sm:min-w-[220px] sm:gap-4">
             <span className="w-[72px] shrink-0 text-[13px] font-[470] text-muted-foreground">
               {t(accountSettingsMessages.loginAccount)}
             </span>
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
               <span
-                className="truncate font-mono text-[13.5px] font-[470] tracking-[-0.01em] text-foreground"
+                className="min-w-0 max-w-full truncate font-mono text-[13.5px] font-[470] tracking-[-0.01em] text-foreground"
                 title={account.email}
               >
                 {account.email}
@@ -261,7 +267,7 @@ export function AccountProfileHero({
               ) : null}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
             {account.email ? (
               <Button
                 aria-label={t(accountSettingsMessages.copySignInAccount)}
@@ -286,19 +292,22 @@ export function AccountProfileHero({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border px-6 py-3.5">
-          <div className="flex min-w-0 flex-1 items-center gap-4">
+        <div
+          className="flex flex-col gap-3 border-t border-border px-4 py-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4 sm:px-6"
+          data-account-credential-row="password"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-3 sm:min-w-[220px] sm:gap-4">
             <span className="w-[72px] shrink-0 text-[13px] font-[470] text-muted-foreground">
               {t(accountSettingsMessages.password)}
             </span>
             <span
               aria-hidden="true"
-              className="select-none font-mono text-[13px] tracking-[0.14em] text-muted-foreground"
+              className="min-w-0 truncate select-none font-mono text-[13px] tracking-[0.14em] text-muted-foreground"
             >
               ••••••••••••
             </span>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
             <Button className="bg-card" onClick={onChangePasswordClick}>
               {t(accountSettingsMessages.changePassword)}
             </Button>

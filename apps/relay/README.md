@@ -25,7 +25,7 @@ make build
 As a container:
 
 ```sh
-docker build -t linger-relay apps/relay
+docker build -t linger-relay -f apps/relay/Dockerfile .
 docker run -d --name linger-relay -p 127.0.0.1:8090:8090 linger-relay
 ```
 
@@ -33,10 +33,13 @@ docker run -d --name linger-relay -p 127.0.0.1:8090:8090 linger-relay
 
 ## Configuration
 
-| Variable                | Default        | Meaning                                                                                                                                                             |
-| ----------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RELAY_HTTP_ADDRESS`    | `0.0.0.0:8090` | Address the plain HTTP server listens on.                                                                                                                           |
-| `RELAY_TRUSTED_PROXIES` | empty          | Comma-separated CIDR prefixes or IP addresses of your reverse proxies. The Relay reads `X-Forwarded-For` only from these, to rate-limit by the real client address. |
+| Variable                  | Default        | Meaning                                                                                                                                                                      |
+| ------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RELAY_HTTP_ADDRESS`      | `0.0.0.0:8090` | Address the HTTP/HTTPS server listens on.                                                                                                                                    |
+| `RELAY_TRUSTED_PROXIES`   | empty          | Comma-separated CIDR prefixes or IP addresses of your reverse proxies. The Relay reads `X-Forwarded-For` only from these, to rate-limit by the real client address.          |
+| `RELAY_TLS_CERT_FILE`     | empty          | Path to PEM-encoded TLS certificate chain for native TLS 1.2+ termination on `RELAY_HTTP_ADDRESS`. Must be paired with `RELAY_TLS_KEY_FILE`.                                 |
+| `RELAY_TLS_KEY_FILE`      | empty          | Path to PEM-encoded TLS private key for native TLS 1.2+ termination on `RELAY_HTTP_ADDRESS`. Must be paired with `RELAY_TLS_CERT_FILE`.                                      |
+| `RELAY_IDENTITY_KEY_FILE` | empty          | Path to a `0600`/`0400` persistent Ed25519 private key (PKCS#8 PEM, base64url/base64, or hex) used to sign `/v1/host` challenges against MITM forwarding and slot hijacking. |
 
 Logs are JSON lines on standard output.
 
@@ -97,13 +100,12 @@ public inbound ports on the user's machine).
 
 ## TLS
 
-The Relay itself speaks plain HTTP. Everything it forwards is already
-end-to-end encrypted and the phone pins the computer's key, so a node on an IP
-address may serve plain `ws://` (the official mainland node does, because a
-mainland domain needs a filing). Plain `ws://` still shows connection timing
-to the networks in between; with a domain, put a TLS-terminating reverse
-proxy in front and use `wss://`. With Caddy, which obtains certificates
-automatically:
+The Relay supports both **native TLS 1.2+ termination** (`RELAY_TLS_CERT_FILE`
+and `RELAY_TLS_KEY_FILE`) and termination behind a reverse proxy. Official
+nodes always serve `wss://` (never plaintext `ws://` on the public internet),
+and can additionally configure `RELAY_IDENTITY_KEY_FILE` (mode `0600`) so host
+control-link challenges are signed with a persistent Ed25519 static identity
+key. With a domain behind Caddy, which obtains certificates automatically:
 
 ```caddyfile
 relay.example.com {
@@ -112,7 +114,10 @@ relay.example.com {
 ```
 
 Caddy forwards WebSocket upgrades without extra settings. Start the Relay with
-`RELAY_TRUSTED_PROXIES=127.0.0.1` so rate limits use the address Caddy reports.
+`RELAY_HTTP_ADDRESS=127.0.0.1:8090` and `RELAY_TRUSTED_PROXIES=127.0.0.1` so
+rate limits use the address Caddy reports. For an IP-only host without a filed
+domain, configure `RELAY_TLS_CERT_FILE` and `RELAY_TLS_KEY_FILE` with an IP-SAN
+certificate and pin its DER `SubjectPublicKeyInfo` SHA-256 digests on clients.
 If you use another proxy, make sure it passes `Upgrade` and `Connection`
 headers and does not time out idle WebSockets in under 90 seconds; the Relay
 pings every 20 seconds.

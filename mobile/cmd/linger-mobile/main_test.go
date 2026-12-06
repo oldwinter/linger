@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/state"
 )
 
 // TestLaunchConfigLeavesBackgroundToPlatform only guards the configuration: a
@@ -41,5 +44,29 @@ func TestLaunchConfigLeavesBackgroundToPlatform(t *testing.T) {
 	}
 	if cfg.Android.Splash != nil {
 		t.Fatalf("android.splash must stay unset so Theme.MyGo.DayNight supplies the launch background, got %q", *cfg.Android.Splash)
+	}
+}
+
+func TestRouteIncomingDeepLink(t *testing.T) {
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	appStore := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer appStore.Disconnect()
+
+	routeIncomingDeepLink(appStore, "lingerx://pair?code=PAIR99")
+	if got := appStore.ConsumePendingPairURI(); got != "lingerx://pair?code=PAIR99" {
+		t.Fatalf("expected pair URI queued on PendingPairURI, got %q", got)
+	}
+
+	routeIncomingDeepLink(appStore, "lingerx://approval/dec_12?room_id=room_1")
+	if got := appStore.ConsumePendingDeepLink(); got != "lingerx://approval/dec_12?room_id=room_1" {
+		t.Fatalf("expected approval URI queued on PendingDeepLink, got %q", got)
+	}
+
+	routeIncomingDeepLink(appStore, "https://evil.example/approval/dec_12")
+	if got := appStore.ConsumePendingDeepLink(); got != "" {
+		t.Fatalf("expected unsupported scheme ignored, got %q", got)
 	}
 }
