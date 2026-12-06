@@ -1,23 +1,26 @@
 package webhook
 
 import (
+	"bytes"
 	"encoding/json"
-	"fmt"
 	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	maxWhereRules     = 32
-	maxPickPaths      = 64
-	maxPathDepth      = 8
-	maxPathLength     = 128
-	maxSubjectRunes   = 256
-	maxWhereValuesLen = 64
+	maxWhereRules       = 32
+	maxPickPaths        = 64
+	maxPathDepth        = 8
+	maxPathLength       = 128
+	maxSubjectRunes     = 256
+	maxWhereValuesLen   = 64
+	maxWhereValueRunes  = 512
+	maxPayloadJSONDepth = 64
 )
 
 var pathSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -50,9 +53,16 @@ func NormalizeFilterConfig(cfg FilterConfig) (FilterConfig, error) {
 				if rule.Value != nil || len(rule.Values) == 0 || len(rule.Values) > maxWhereValuesLen {
 					return FilterConfig{}, ErrInvalid
 				}
-				normalized.Values = slices.Clone(rule.Values)
+				vals := make([]any, 0, len(rule.Values))
+				for _, item := range rule.Values {
+					if !validWhereScalar(item) {
+						return FilterConfig{}, ErrInvalid
+					}
+					vals = append(vals, item)
+				}
+				normalized.Values = vals
 			case "eq", "neq", "contains":
-				if rule.Value == nil || len(rule.Values) > 0 {
+				if rule.Value == nil || len(rule.Values) > 0 || !validWhereScalar(rule.Value) {
 					return FilterConfig{}, ErrInvalid
 				}
 				normalized.Value = rule.Value
@@ -121,11 +131,18 @@ func normalizeWhereOp(raw string) (string, error) {
 // LookupPath traverses a decoded JSON object using a dot-separated path.
 // Numeric path segments also index into JSON arrays.
 func LookupPath(doc map[string]any, path string) (any, bool) {
-	if doc == nil || path == "" {
+	if doc == nil || path == "" || len(path) > maxPathLength {
+		return nil, false
+	}
+	segments := strings.Split(path, ".")
+	if len(segments) > maxPathDepth {
 		return nil, false
 	}
 	var current any = doc
-	for _, segment := range strings.Split(path, ".") {
+	for _, segment := range segments {
+		if segment == "" {
+			return nil, false
+		}
 		switch node := current.(type) {
 		case map[string]any:
 			next, ok := node[segment]
@@ -257,7 +274,21 @@ func scalarEqual(a, b any) bool {
 		bs, bok := b.(string)
 		return bok && as == bs
 	}
-	return fmt.Sprint(a) == fmt.Sprint(b)
+	// Fail closed for non-scalar objects/arrays to avoid expensive fmt.Sprint
+	// formatting DoS and string-collision type confusion.
+	return false
+}
+
+func validWhereScalar(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return utf8.ValidString(x) && utf8.RuneCountInString(x) <= maxWhereValueRunes
+	case bool:
+		return true
+	default:
+		_, ok := asFloat(v)
+		return ok
+	}
 }
 
 func valueContains(target, needle any) bool {
@@ -281,23 +312,31 @@ func valueContains(target, needle any) bool {
 }
 
 func asFloat(v any) (float64, bool) {
+	var f float64
 	switch n := v.(type) {
 	case float64:
-		return n, true
+		f = n
 	case float32:
-		return float64(n), true
+		f = float64(n)
 	case int:
-		return float64(n), true
+		f = float64(n)
 	case int64:
-		return float64(n), true
+		f = float64(n)
 	case int32:
-		return float64(n), true
+		f = float64(n)
 	case json.Number:
-		f, err := n.Float64()
-		return f, err == nil
+		parsed, err := n.Float64()
+		if err != nil {
+			return 0, false
+		}
+		f = parsed
 	default:
 		return 0, false
 	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
 }
 
 func scalarToString(v any) string {
@@ -337,7 +376,8 @@ func trimMap(m map[string]any, depth int) map[string]any {
 			out["_omitted_keys"] = len(keys) - i
 			break
 		}
-		out[k] = trimValue(m[k], depth+1)
+		cleanKey := strings.ReplaceAll(k, "\x00", "")
+		out[cleanKey] = trimValue(m[k], depth+1)
 	}
 	return out
 }
@@ -346,11 +386,12 @@ func trimValue(v any, depth int) any {
 	switch x := v.(type) {
 	case string:
 		const maxStr = 512
-		runes := []rune(x)
+		cleaned := strings.ReplaceAll(x, "\x00", "")
+		runes := []rune(cleaned)
 		if len(runes) > maxStr {
 			return string(runes[:maxStr]) + "..."
 		}
-		return x
+		return cleaned
 	case map[string]any:
 		return trimMap(x, depth)
 	case []any:
@@ -369,6 +410,9 @@ func trimValue(v any, depth int) any {
 }
 
 func boundSummaryMap(m map[string]any, maxBytes int) map[string]any {
+	if maxBytes <= 0 {
+		return map[string]any{}
+	}
 	if encoded, err := json.Marshal(m); err == nil && len(encoded) <= maxBytes {
 		return m
 	}
@@ -377,15 +421,71 @@ func boundSummaryMap(m map[string]any, maxBytes int) map[string]any {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	budget := max(maxBytes-64, 0)
 	bounded := make(map[string]any, len(keys))
 	for _, k := range keys {
 		bounded[k] = m[k]
 		encoded, err := json.Marshal(bounded)
-		if err != nil || len(encoded) > maxBytes-64 {
+		if err != nil || len(encoded) > budget {
 			delete(bounded, k)
 			bounded["_truncated"] = true
 			break
 		}
 	}
+	if encoded, err := json.Marshal(bounded); err != nil || len(encoded) > maxBytes {
+		return map[string]any{}
+	}
 	return bounded
+}
+
+// decodeWebhookObject decodes a top-level JSON object after enforcing a strict
+// maximum nesting depth in O(n) to prevent deeply nested JSON stack/CPU DoS.
+func decodeWebhookObject(raw []byte) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, ErrPayloadInvalid
+	}
+	if !withinJSONDepth(trimmed, maxPayloadJSONDepth) {
+		return nil, ErrPayloadInvalid
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(trimmed, &doc); err != nil || doc == nil {
+		return nil, ErrPayloadInvalid
+	}
+	return doc, nil
+}
+
+func withinJSONDepth(raw []byte, maxDepth int) bool {
+	depth := 0
+	inString := false
+	escaped := false
+	for _, b := range raw {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return false
+			}
+		case '}', ']':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return !inString && depth == 0
 }

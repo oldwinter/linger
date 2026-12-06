@@ -70,6 +70,10 @@ func IsListenerProvider(provider string) bool {
 // the caller's transaction: off deletes its listener Routines, on installs the
 // missing ones for every AnotherMe granted the connection.
 func SyncConnectionListenersTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, connectionID string, enabled bool) error {
+	connectionID = strings.TrimSpace(connectionID)
+	if connectionID == "" {
+		return errors.New("connection id is required")
+	}
 	if !enabled {
 		return reminder.DeleteTemplateRoutinesTx(ctx, queries, ListenerRoutineKey+":"+connectionID)
 	}
@@ -158,6 +162,9 @@ func InstallListenerTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, t
 // RouteListenerEvents turns an app listener's new events into proactive events
 // for the AnotherMe's own Human, in the poll transaction.
 func RouteListenerEvents(ctx context.Context, tx pgx.Tx, record store.RoomReminder, events []reminder.ListenerEvent) error {
+	if !record.MentionActorID.Valid || strings.TrimSpace(record.MentionActorID.String) == "" {
+		return errors.New("listener routine missing mention actor")
+	}
 	humanID, err := store.New(tx).GetAnotherMeHuman(ctx, store.GetAnotherMeHumanParams{
 		AgentActorID: record.MentionActorID.String, TenantID: record.TenantID,
 	})
@@ -212,23 +219,32 @@ func EventFromListener(listened reminder.ListenerEvent) (Event, bool) {
 		event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Thread ID", listened.ThreadID}, {"Labels", strings.Join(listened.LabelIDs, ", ")}},
 			[2]string{"From", listened.From}, [2]string{"To", listened.To}, [2]string{"Subject", listened.Subject}, [2]string{"Body", listened.Snippet})
 	case reminder.ListenerGCal, reminder.ListenerOutlookCalendar:
-		event.Kind = "calendar_" + listened.EventKind
+		eventKind := strings.TrimSpace(listened.EventKind)
+		if eventKind == "" {
+			return Event{}, false
+		}
+		event.Kind = "calendar_" + eventKind
 		event.ExternalID = firstNonEmpty(listened.MessageID, listened.EventID)
-		event.Summary = summaryLines([2]string{"Change", listened.EventKind}, [2]string{"Event ID", listened.MessageID}, [2]string{"Event", listened.Summary}, [2]string{"Start", calendarText(listened.Start)}, [2]string{"End", calendarText(listened.End)}, [2]string{"Location", listened.Location}, [2]string{"Organizer", listened.Organizer}, [2]string{"Description", listened.Description})
+		event.Summary = summaryLines([2]string{"Change", eventKind}, [2]string{"Event ID", listened.MessageID}, [2]string{"Event", listened.Summary}, [2]string{"Start", calendarText(listened.Start)}, [2]string{"End", calendarText(listened.End)}, [2]string{"Location", listened.Location}, [2]string{"Organizer", listened.Organizer}, [2]string{"Description", listened.Description})
 		// Dedup the evidence, not only the start time or a provider timestamp:
 		// place/instruction changes matter, an otherwise identical revision does not.
 		digest := sha256.Sum256([]byte(event.Summary))
 		event.State = hex.EncodeToString(digest[:])
 		event.OccursAt, event.AllDay = calendarTime(listened.Start)
 	case reminder.ListenerSlack:
+		channelID := strings.TrimSpace(listened.ChannelID)
+		threadOrMsg := strings.TrimSpace(firstNonEmpty(listened.ThreadID, listened.MessageID))
+		if channelID == "" || threadOrMsg == "" {
+			return Event{}, false
+		}
 		event.Kind = "mention"
-		event.ExternalID = listened.ChannelID + ":" + firstNonEmpty(listened.ThreadID, listened.MessageID)
+		event.ExternalID = channelID + ":" + threadOrMsg
 		event.State = firstNonEmpty(listened.MessageID, listened.EventID)
 		channel := ""
 		if listened.Channel != "" {
 			channel = "#" + listened.Channel
 		}
-		event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Channel", channel}, {"Channel ID", listened.ChannelID}, {"Thread ID", listened.ThreadID}},
+		event.Summary = lookupSummary([][2]string{{"Message ID", listened.MessageID}, {"Channel", channel}, {"Channel ID", channelID}, {"Thread ID", listened.ThreadID}},
 			[2]string{"Sender", listened.Sender}, [2]string{"Content", listened.Text})
 	default:
 		return Event{}, false

@@ -3,6 +3,7 @@ package webhook
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/webhookverify"
@@ -13,6 +14,9 @@ import (
 // configured adapter. All digest comparisons use constant-time hmac.Equal
 // through the shared secguard-go/webhookverify primitive.
 func VerifySignature(adapter Adapter, secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
+	if strings.TrimSpace(secret) == "" {
+		return ErrSignatureInvalid
+	}
 	if replayWindow <= 0 {
 		replayWindow = DefaultReplayWindow
 	}
@@ -33,7 +37,8 @@ func VerifySignature(adapter Adapter, secret string, headers http.Header, rawBod
 	default:
 		return ErrSignatureInvalid
 	}
-	err := webhookverify.VerifySignature(provider, secret, headers, rawBody, now, replayWindow)
+	normalizedHeaders := canonicalizeHeaders(headers)
+	err := webhookverify.VerifySignature(provider, secret, normalizedHeaders, rawBody, now, replayWindow)
 	if err == nil {
 		return nil
 	}
@@ -41,4 +46,20 @@ func VerifySignature(adapter Adapter, secret string, headers http.Header, rawBod
 		return ErrTimestampReplay
 	}
 	return ErrSignatureInvalid
+}
+
+// canonicalizeHeaders copies headers using canonical MIME keys so mixed-case
+// programmatic callers resolve consistently and smuggled duplicate headers with
+// different casing collapse into one key and fail SingleHeaderValue checks.
+func canonicalizeHeaders(headers http.Header) http.Header {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make(http.Header, len(headers))
+	for name, values := range headers {
+		for _, v := range values {
+			out.Add(name, v)
+		}
+	}
+	return out
 }

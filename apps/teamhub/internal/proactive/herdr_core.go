@@ -115,12 +115,16 @@ func (c *HerdrCoreRuleCondition) Normalize() (*HerdrCoreRuleCondition, error) {
 	if c == nil {
 		return nil, nil
 	}
-	machine := strings.TrimSpace(c.Machine)
-	cwd := strings.TrimSpace(c.Cwd)
-	app := strings.TrimSpace(c.App)
+	const maxHerdrCoreWildcards = 16
+	machine := collapseWildcards(strings.TrimSpace(c.Machine))
+	cwd := collapseWildcards(strings.TrimSpace(c.Cwd))
+	app := collapseWildcards(strings.TrimSpace(c.App))
 	if utf8.RuneCountInString(machine) > 128 ||
 		utf8.RuneCountInString(cwd) > 4096 ||
 		utf8.RuneCountInString(app) > 120 ||
+		strings.Count(machine, "*") > maxHerdrCoreWildcards ||
+		strings.Count(cwd, "*") > maxHerdrCoreWildcards ||
+		strings.Count(app, "*") > maxHerdrCoreWildcards ||
 		len(c.Labels) > 32 {
 		return nil, ErrInvalidRule
 	}
@@ -129,8 +133,9 @@ func (c *HerdrCoreRuleCondition) Normalize() (*HerdrCoreRuleCondition, error) {
 		labels = make(map[string]string, len(c.Labels))
 		for rawKey, rawValue := range c.Labels {
 			key := strings.TrimSpace(rawKey)
-			value := strings.TrimSpace(rawValue)
-			if key == "" || utf8.RuneCountInString(key) > 128 || value == "" || utf8.RuneCountInString(value) > 256 {
+			value := collapseWildcards(strings.TrimSpace(rawValue))
+			if key == "" || utf8.RuneCountInString(key) > 128 || value == "" || utf8.RuneCountInString(value) > 256 ||
+				strings.Count(value, "*") > maxHerdrCoreWildcards {
 				return nil, ErrInvalidRule
 			}
 			labels[key] = value
@@ -177,9 +182,10 @@ func MatchHerdrCoreCondition(cond *HerdrCoreRuleCondition, ref HerdrCoreTerminal
 			cleanCond := strings.TrimRight(path.Clean(cwd), "/")
 			cleanActual := strings.TrimRight(path.Clean(actualCwd), "/")
 			if cleanCond == "" {
-				cleanCond = "/"
-			}
-			if cleanActual != cleanCond && !strings.HasPrefix(cleanActual, cleanCond+"/") {
+				if !strings.HasPrefix(cleanActual, "/") {
+					return false
+				}
+			} else if cleanActual != cleanCond && !strings.HasPrefix(cleanActual, cleanCond+"/") {
 				return false
 			}
 		}
@@ -202,9 +208,31 @@ func MatchHerdrCoreCondition(cond *HerdrCoreRuleCondition, ref HerdrCoreTerminal
 	return true
 }
 
+func collapseWildcards(pattern string) string {
+	if !strings.Contains(pattern, "**") {
+		return pattern
+	}
+	var b strings.Builder
+	b.Grow(len(pattern))
+	prevStar := false
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == '*' {
+			if prevStar {
+				continue
+			}
+			prevStar = true
+		} else {
+			prevStar = false
+		}
+		b.WriteByte(pattern[i])
+	}
+	return b.String()
+}
+
 // matchWildcard performs simple '*' wildcard matching across arbitrary strings
 // (including paths containing '/').
 func matchWildcard(pattern, value string) bool {
+	pattern = collapseWildcards(pattern)
 	if pattern == "*" {
 		return true
 	}
@@ -243,13 +271,28 @@ type BlockedTerminalPushEnqueuer func(ctx context.Context, tx pgx.Tx, args mobil
 // enqueuer used when a herdr-core terminal transitions into blocked state.
 // Leaving it nil disables blocked-terminal mobile push notifications.
 func (s *Service) SetBlockedTerminalPushEnqueuer(enqueuer BlockedTerminalPushEnqueuer) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
 	s.blockedTerminalPushEnqueuer = enqueuer
+	s.mu.Unlock()
+}
+
+func (s *Service) blockedPushEnqueuer() BlockedTerminalPushEnqueuer {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	enqueuer := s.blockedTerminalPushEnqueuer
+	s.mu.RUnlock()
+	return enqueuer
 }
 
 // HasBlockedTerminalPushEnqueuer reports whether blocked-terminal mobile push
 // notifications are enabled on this Service.
 func (s *Service) HasBlockedTerminalPushEnqueuer() bool {
-	return s != nil && s.blockedTerminalPushEnqueuer != nil
+	return s.blockedPushEnqueuer() != nil
 }
 
 // HerdrCoreBlockedPushArgs builds the mobilepush.TerminalBlockedArgs payload
@@ -303,9 +346,11 @@ func EnqueueBlockedTerminalPushTx(ctx context.Context, tx pgx.Tx, args mobilepus
 // agent_error transitions are also queued for proactive judgment, and fresh
 // transitions into blocked state enqueue a mobile push job when configured.
 func (s *Service) EnqueueHerdrCoreEvent(ctx context.Context, report HerdrCoreReport) error {
-	if !validHerdrCoreEventKind(report.Kind) || strings.TrimSpace(report.Address) == "" || report.Turn < 0 || report.StatusMs < 0 {
+	address, validAddress := validHerdrTargetToken(report.Address)
+	if !validHerdrCoreEventKind(report.Kind) || !validAddress || report.Turn < 0 || report.StatusMs < 0 {
 		return ErrInvalidEvent
 	}
+	report.Address = address
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -323,8 +368,8 @@ func (s *Service) EnqueueHerdrCoreEvent(ctx context.Context, report HerdrCoreRep
 	if err != nil {
 		return err
 	}
-	if enteredBlocked && s.blockedTerminalPushEnqueuer != nil {
-		if err := s.blockedTerminalPushEnqueuer(ctx, tx, HerdrCoreBlockedPushArgs(computer.OwnerTenantID, report)); err != nil {
+	if enqueuer := s.blockedPushEnqueuer(); enteredBlocked && enqueuer != nil {
+		if err := enqueuer(ctx, tx, HerdrCoreBlockedPushArgs(computer.OwnerTenantID, report)); err != nil {
 			return err
 		}
 	}
@@ -440,11 +485,41 @@ func truncateTailRunes(value string, limit int) string {
 	return string(runes[len(runes)-limit:])
 }
 
+const maxHerdrCoreEventLabels = 64
+
+func boundHerdrCoreLabels(labels map[string]string) map[string]string {
+	if len(labels) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	limit := min(len(keys), maxHerdrCoreEventLabels)
+	out := make(map[string]string, limit)
+	for _, rawKey := range keys {
+		if len(out) >= maxHerdrCoreEventLabels {
+			break
+		}
+		key := truncateRunes(strings.TrimSpace(rawKey), 128)
+		if key == "" {
+			continue
+		}
+		out[key] = truncateRunes(strings.TrimSpace(labels[rawKey]), 256)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // HerdrCoreEvent builds the proactive Event for a herdr-core report. Each
 // (address, turn, status_ms) tuple names one terminal state so repeated reports
 // are deduplicated while subsequent turns or status transitions are judged
 // independently.
 func HerdrCoreEvent(tenantID, ownerActorID string, report HerdrCoreReport) Event {
+	address := truncateRunes(strings.TrimSpace(report.Address), 256)
 	what := "A coding agent is waiting for an answer"
 	switch report.Kind {
 	case HerdrCoreAgentFinished:
@@ -452,19 +527,20 @@ func HerdrCoreEvent(tenantID, ownerActorID string, report HerdrCoreReport) Event
 	case HerdrCoreAgentError:
 		what = "A coding agent reported an error"
 	}
-	machineLabel := strings.TrimSpace(report.Machine)
+	machine := truncateRunes(strings.TrimSpace(report.Machine), 128)
+	machineLabel := machine
 	if machineLabel == "" {
 		machineLabel = "local"
 	}
-	app := report.App()
+	app := truncateRunes(report.App(), 120)
 	statusLine := ""
 	blockKind := ""
 	blockReason := ""
 	if report.Status != nil {
-		statusLine = strings.TrimSpace(report.Status.State)
-		msg := strings.TrimSpace(report.Status.Msg)
+		statusLine = truncateRunes(strings.TrimSpace(report.Status.State), 120)
+		msg := truncateRunes(strings.TrimSpace(report.Status.Msg), 2000)
 		if report.Kind == HerdrCoreAgentBlocked {
-			blockKind = strings.TrimSpace(report.Status.Kind)
+			blockKind = truncateRunes(strings.TrimSpace(report.Status.Kind), 120)
 			blockReason = msg
 		} else if msg != "" {
 			if statusLine != "" {
@@ -474,48 +550,43 @@ func HerdrCoreEvent(tenantID, ownerActorID string, report HerdrCoreReport) Event
 			}
 		}
 	}
-	labelSummary := formatHerdrCoreLabels(report.Labels)
+	copiedLabels := boundHerdrCoreLabels(report.Labels)
+	labelSummary := truncateRunes(formatHerdrCoreLabels(copiedLabels), 1500)
+	cwd := truncateRunes(strings.TrimSpace(report.Cwd), 2048)
 	summary := summaryLines(
 		[2]string{"What", what},
 		[2]string{"Machine", machineLabel},
-		[2]string{"Terminal", report.Address},
+		[2]string{"Terminal", address},
 		[2]string{"App", app},
-		[2]string{"Agent name", report.Name},
-		[2]string{"Template", report.Template},
-		[2]string{"Parent", report.Parent},
-		[2]string{"Directory", report.Cwd},
-		[2]string{"Title", report.Title},
+		[2]string{"Agent name", truncateRunes(strings.TrimSpace(report.Name), 200)},
+		[2]string{"Template", truncateRunes(strings.TrimSpace(report.Template), 120)},
+		[2]string{"Parent", truncateRunes(strings.TrimSpace(report.Parent), 256)},
+		[2]string{"Directory", cwd},
+		[2]string{"Title", truncateRunes(strings.TrimSpace(report.Title), 500)},
 		[2]string{"Status", statusLine},
 		[2]string{"Block kind", blockKind},
 		[2]string{"Block reason", blockReason},
 		[2]string{"Labels", labelSummary},
-		[2]string{"Last lines of the terminal", report.Tail},
+		[2]string{"Last lines of the terminal", truncateTailRunes(report.Tail, 6000)},
 	)
 	state := herdrCoreStateKey(report.Turn, report.StatusMs)
-	var copiedLabels map[string]string
-	if len(report.Labels) > 0 {
-		copiedLabels = make(map[string]string, len(report.Labels))
-		for k, v := range report.Labels {
-			copiedLabels[k] = v
-		}
-	}
 	return Event{
 		ComputerID:   report.ComputerID,
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
 		Source:       SourceHerdrCore,
 		Kind:         report.Kind,
-		ExternalID:   herdrCoreExternalID(report.ComputerID, report.Address, report.Turn, report.StatusMs),
+		ExternalID:   herdrCoreExternalID(report.ComputerID, address, report.Turn, report.StatusMs),
 		State:        state,
 		Summary:      summary,
 		Actor:        &EventActor{Kind: EventActorSystem, DisplayName: app},
 		HerdrCore: &HerdrCoreTerminalRef{
-			Address:     report.Address,
-			Machine:     strings.TrimSpace(report.Machine),
+			Address:     address,
+			Machine:     machine,
 			Turn:        report.Turn,
 			StatusMs:    report.StatusMs,
 			App:         app,
-			Cwd:         strings.TrimSpace(report.Cwd),
+			Cwd:         cwd,
 			Labels:      copiedLabels,
 			BlockKind:   blockKind,
 			BlockReason: blockReason,
@@ -553,7 +624,7 @@ func (s *Service) HerdrCoreAskable(ctx context.Context, owner Owner, computerID,
 	state := herdrCoreStateKey(turn, statusMs)
 	matter := eventMatter(SourceHerdrCore, herdrCoreExternalID(computerID, address, turn, statusMs), state)
 	queries := store.New(s.pool)
-	now := s.now()
+	now := s.clockNow()
 	for _, day := range []time.Time{Day(now), Day(now.Add(-24 * time.Hour))} {
 		reminded, err := queries.GetProactiveSignalReminded(ctx, store.GetProactiveSignalRemindedParams{
 			TenantID: owner.TenantID, OwnerActorID: owner.ActorID, Source: "event", SourceKey: SourceKey("event", matter, day),

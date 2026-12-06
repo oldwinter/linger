@@ -296,7 +296,7 @@ func (s *Service) EditRuleWithCondition(
 	clearHerdrCore bool,
 ) (RuleBook, error) {
 	text = strings.TrimSpace(text)
-	if text == "" || utf8.RuneCountInString(text) > maxRuleRunes {
+	if text == "" || !utf8.ValidString(text) || strings.ContainsRune(text, 0) || utf8.RuneCountInString(text) > maxRuleRunes {
 		return RuleBook{}, ErrInvalidRule
 	}
 	var normalized *HerdrCoreRuleCondition
@@ -406,7 +406,7 @@ func (s *Service) appendGuideline(ctx context.Context, owner Owner, ruleID, note
 	if err != nil {
 		return err
 	}
-	if err := change(&guideline, index, s.now().UTC()); err != nil {
+	if err := change(&guideline, index, s.clockNow().UTC()); err != nil {
 		return err
 	}
 	rules, err := json.Marshal(guideline.Rules)

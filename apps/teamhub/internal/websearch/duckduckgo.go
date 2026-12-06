@@ -30,7 +30,11 @@ func (p *providers) duckDuckGoSearch(ctx context.Context, request Request) (Outc
 	}
 	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
-	call, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoints.DuckDuckGo+"/html/", strings.NewReader(form.Encode()))
+	endpoint := p.endpoints.DuckDuckGo + "/html/"
+	if !p.validateEndpointURL(endpoint) {
+		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
+	}
+	call, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
 	}
@@ -41,8 +45,8 @@ func (p *providers) duckDuckGoSearch(ctx context.Context, request Request) (Outc
 		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody))
-	if err != nil {
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1))
+	if err != nil || len(body) > maxResponseBody {
 		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
 	}
 	switch {
@@ -80,6 +84,9 @@ func duckDuckGoResults(page []byte) (results []Result, challenged bool, err erro
 		if node.Data != "div" || !slices.Contains(classes, "result") || slices.Contains(classes, "result--ad") {
 			continue
 		}
+		if len(results) >= MaxLimit {
+			continue
+		}
 		var title, link, snippet string
 		for inner := range node.Descendants() {
 			if inner.Type != html.ElementNode || inner.Data != "a" {
@@ -103,7 +110,8 @@ func duckDuckGoLink(href string) string {
 	if err != nil {
 		return ""
 	}
-	if strings.HasSuffix(parsed.Host, "duckduckgo.com") && parsed.Path == "/l/" {
+	host := strings.ToLower(parsed.Hostname())
+	if (host == "duckduckgo.com" || strings.HasSuffix(host, ".duckduckgo.com")) && parsed.Path == "/l/" {
 		return parsed.Query().Get("uddg")
 	}
 	return href

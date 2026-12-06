@@ -14,8 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	xhtml "golang.org/x/net/html"
 )
 
@@ -34,10 +36,15 @@ const (
 // Call budgets. A page read waits longer because the provider fetches and
 // renders the page first.
 const (
-	searchTimeout   = 20 * time.Second
-	openTimeout     = 45 * time.Second
-	checkTimeout    = 10 * time.Second
-	maxResponseBody = 8 << 20
+	searchTimeout          = 20 * time.Second
+	openTimeout            = 45 * time.Second
+	checkTimeout           = 10 * time.Second
+	maxResponseBody        = 8 << 20
+	maxResponseHeaderBytes = 64 << 10
+	maxRetryAfterSeconds   = 86400
+	maxBraveResetSeconds   = 366 * 86400
+	maxErrorDrainBytes     = 64 << 10
+	maxMCPSessionIDBytes   = 512
 )
 
 // Endpoints are the provider base URLs; an empty field uses the provider's
@@ -49,9 +56,12 @@ type Endpoints struct {
 }
 
 type providers struct {
-	endpoints Endpoints
-	client    *http.Client
+	endpoints    Endpoints
+	client       *http.Client
+	requireHTTPS bool
 }
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func newProviders(endpoints Endpoints) *providers {
 	for _, field := range []struct {
@@ -68,11 +78,54 @@ func newProviders(endpoints Endpoints) *providers {
 		}
 		*field.value = strings.TrimRight(*field.value, "/")
 	}
-	client := endpoints.Client
-	if client == nil {
-		client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var (
+		client       *http.Client
+		requireHTTPS bool
+	)
+	if endpoints.Client == nil {
+		requireHTTPS = true
+		client = netaddr.NewHTTPClient(netaddr.ClientOptions{
+			Policy:        netaddr.PolicyPublicOnly,
+			Timeout:       openTimeout,
+			CheckRedirect: noRedirect,
+		})
+		if transport, ok := client.Transport.(*http.Transport); ok {
+			transport.TLSHandshakeTimeout = 10 * time.Second
+			transport.ResponseHeaderTimeout = openTimeout
+			transport.MaxResponseHeaderBytes = maxResponseHeaderBytes
+			transport.MaxIdleConns = 64
+			transport.IdleConnTimeout = 30 * time.Second
+		}
+	} else {
+		// Always clone caller-supplied clients and disable 3xx redirects so
+		// API keys (including custom X-API-Key / X-Subscription-Token headers)
+		// can never be forwarded to another host or redirected into private IPs.
+		cloned := *endpoints.Client
+		cloned.CheckRedirect = noRedirect
+		if cloned.Timeout <= 0 {
+			cloned.Timeout = openTimeout
+		}
+		client = &cloned
 	}
-	return &providers{endpoints: endpoints, client: client}
+	return &providers{endpoints: endpoints, client: client, requireHTTPS: requireHTTPS}
+}
+
+func (p *providers) validateEndpointURL(endpoint string) bool {
+	if endpoint == "" || !utf8.ValidString(endpoint) ||
+		strings.IndexFunc(endpoint, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return false
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Hostname() == "" {
+		return false
+	}
+	if p.requireHTTPS {
+		if parsed.Scheme != "https" {
+			return false
+		}
+		return netaddr.ValidatePublicHostSyntax(parsed.Hostname()) == nil
+	}
+	return parsed.Scheme == "http" || parsed.Scheme == "https"
 }
 
 // answer is one provider response.
@@ -85,6 +138,9 @@ type answer struct {
 // call sends one request. A transport failure is CodeProviderUnavailable;
 // the error never carries the URL, which may hold the query.
 func (p *providers) call(ctx context.Context, method, endpoint string, header map[string]string, body any) (answer, error) {
+	if !p.validateEndpointURL(endpoint) {
+		return answer{}, &Failure{Code: CodeProviderUnavailable}
+	}
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -109,8 +165,8 @@ func (p *providers) call(ctx context.Context, method, endpoint string, header ma
 		return answer{}, &Failure{Code: CodeProviderUnavailable}
 	}
 	defer response.Body.Close()
-	read, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody))
-	if err != nil {
+	read, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1))
+	if err != nil || len(read) > maxResponseBody {
 		return answer{}, &Failure{Code: CodeProviderUnavailable}
 	}
 	return answer{status: response.StatusCode, header: response.Header, body: read}, nil
@@ -161,9 +217,12 @@ func retryAfter(header http.Header) time.Duration {
 		// Brave reports the reset of each window, the per-second one first.
 		value, _, _ = strings.Cut(header.Get("X-RateLimit-Reset"), ",")
 	}
-	seconds, err := strconv.Atoi(strings.TrimSpace(value))
+	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 	if err != nil || seconds < 0 {
 		return 0
+	}
+	if seconds > maxRetryAfterSeconds {
+		seconds = maxRetryAfterSeconds
 	}
 	return time.Duration(seconds) * time.Second
 }
@@ -242,11 +301,14 @@ func (p *providers) tavilySearch(ctx context.Context, key string, request Reques
 	if json.Unmarshal(a.body, &decoded) != nil {
 		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
 	}
-	results := make([]Result, 0, len(decoded.Results))
+	results := make([]Result, 0, min(len(decoded.Results), request.Limit))
 	for _, item := range decoded.Results {
+		if len(results) >= request.Limit {
+			break
+		}
 		results = appendResult(results, item.Title, item.URL, item.Content, item.PublishedDate)
 	}
-	return Outcome{Results: limitResults(results, request.Limit)}, nil
+	return Outcome{Results: results}, nil
 }
 
 func (p *providers) tavilyExtract(ctx context.Context, key, pageURL string) (Outcome, error) {
@@ -306,15 +368,18 @@ func (p *providers) braveSearch(ctx context.Context, key string, request Request
 	if json.Unmarshal(a.body, &decoded) != nil {
 		return Outcome{}, observed, &Failure{Code: CodeProviderUnavailable}
 	}
-	results := make([]Result, 0, len(decoded.Web.Results))
+	results := make([]Result, 0, min(len(decoded.Web.Results), request.Limit))
 	for _, item := range decoded.Web.Results {
+		if len(results) >= request.Limit {
+			break
+		}
 		published := item.PageAge
 		if published == "" {
 			published = item.Age
 		}
 		results = appendResult(results, item.Title, item.URL, item.Description, published)
 	}
-	return Outcome{Results: limitResults(results, request.Limit)}, observed, nil
+	return Outcome{Results: results}, observed, nil
 }
 
 // braveQuota reads the monthly window of Brave's rate-limit headers, which
@@ -323,7 +388,7 @@ func braveQuota(header http.Header, now time.Time) *Quota {
 	last := func(name string) (float64, bool) {
 		values := strings.Split(header.Get(name), ",")
 		value, err := strconv.ParseFloat(strings.TrimSpace(values[len(values)-1]), 64)
-		return value, err == nil && value >= 0 && !math.IsInf(value, 0) && len(values) > 1
+		return value, err == nil && value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0) && len(values) > 1
 	}
 	remaining, ok := last("X-RateLimit-Remaining")
 	if !ok {
@@ -333,7 +398,7 @@ func braveQuota(header http.Header, now time.Time) *Quota {
 	if limit, ok := last("X-RateLimit-Limit"); ok {
 		quota.Limit = &limit
 	}
-	if reset, ok := last("X-RateLimit-Reset"); ok {
+	if reset, ok := last("X-RateLimit-Reset"); ok && reset <= maxBraveResetSeconds {
 		resets := now.Add(time.Duration(reset) * time.Second).Truncate(time.Second)
 		quota.ResetsAt = &resets
 	}
@@ -364,11 +429,14 @@ func (p *providers) firecrawlSearch(ctx context.Context, key string, request Req
 	if json.Unmarshal(a.body, &decoded) != nil {
 		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
 	}
-	results := make([]Result, 0, len(decoded.Data.Web))
+	results := make([]Result, 0, min(len(decoded.Data.Web), request.Limit))
 	for _, item := range decoded.Data.Web {
+		if len(results) >= request.Limit {
+			break
+		}
 		results = appendResult(results, item.Title, item.URL, item.Description, "")
 	}
-	return Outcome{Results: limitResults(results, request.Limit)}, nil
+	return Outcome{Results: results}, nil
 }
 
 func (p *providers) firecrawlScrape(ctx context.Context, key, pageURL string) (Outcome, error) {
@@ -416,15 +484,18 @@ type youWebResults struct {
 }
 
 func (r youWebResults) outcome(limit int) Outcome {
-	results := make([]Result, 0, len(r.Results.Web))
+	results := make([]Result, 0, min(len(r.Results.Web), max(limit, 0)))
 	for _, item := range r.Results.Web {
+		if len(results) >= limit {
+			break
+		}
 		snippet := item.Description
 		if snippet == "" && len(item.Snippets) > 0 {
 			snippet = item.Snippets[0]
 		}
 		results = appendResult(results, item.Title, item.URL, snippet, item.PageAge)
 	}
-	return Outcome{Results: limitResults(results, limit)}
+	return Outcome{Results: results}
 }
 
 func youSearchBody(request Request) map[string]any {
@@ -549,12 +620,15 @@ func parseQuota(b Backend, body []byte, now time.Time) Quota {
 				PlanLimit   *float64 `json:"plan_limit"`
 			} `json:"account"`
 		}
-		if json.Unmarshal(body, &decoded) != nil || decoded.Account.PlanLimit == nil || decoded.Account.PlanUsage == nil {
+		if json.Unmarshal(body, &decoded) != nil || decoded.Account.PlanLimit == nil || decoded.Account.PlanUsage == nil ||
+			*decoded.Account.PlanLimit < 0 || *decoded.Account.PlanUsage < 0 {
 			return unreported
 		}
 		remaining, limit := math.Max(0, *decoded.Account.PlanLimit-*decoded.Account.PlanUsage), *decoded.Account.PlanLimit
 		// A per-key cap below the plan's remainder binds first.
-		if decoded.Key.Limit != nil && decoded.Key.Usage != nil && *decoded.Key.Limit-*decoded.Key.Usage < remaining {
+		if decoded.Key.Limit != nil && decoded.Key.Usage != nil &&
+			*decoded.Key.Limit >= 0 && *decoded.Key.Usage >= 0 &&
+			*decoded.Key.Limit-*decoded.Key.Usage < remaining {
 			remaining, limit = math.Max(0, *decoded.Key.Limit-*decoded.Key.Usage), *decoded.Key.Limit
 		}
 		quota.Remaining, quota.Limit, quota.Unit = &remaining, &limit, "credits"
@@ -615,7 +689,7 @@ func plainText(value string, limit int) string {
 		text.Write(tokens.Raw())
 		value = text.String()
 	}
-	value = html.UnescapeString(value)
+	value = strings.ReplaceAll(html.UnescapeString(value), "\x00", "")
 	return truncateRunes(strings.TrimSpace(whitespace.ReplaceAllString(value, " ")), limit)
 }
 
@@ -648,7 +722,7 @@ func limitResults(results []Result, limit int) []Result {
 // pageOutcome cuts a page at MaxMarkdown characters; an empty page is
 // unreadable.
 func pageOutcome(requested, final, title, markdown string) (Outcome, error) {
-	markdown = strings.TrimSpace(markdown)
+	markdown = strings.TrimSpace(strings.ReplaceAll(markdown, "\x00", ""))
 	if markdown == "" {
 		return Outcome{}, &Failure{Code: CodePageUnreadable}
 	}
@@ -662,18 +736,33 @@ func pageOutcome(requested, final, title, markdown string) (Outcome, error) {
 	return Outcome{Page: page}, nil
 }
 
-// webURL accepts an absolute http or https URL within the contract's bound.
+// webURL accepts an absolute http or https URL within the contract's bound,
+// rejecting control/whitespace characters, credentials, invalid ports, and
+// loopback/private/link-local/metadata/non-canonical SSRF targets.
 func webURL(value string) bool {
-	if value == "" || len(value) > MaxURLBytes {
+	if value == "" || len(value) > MaxURLBytes || !utf8.ValidString(value) {
+		return false
+	}
+	if strings.IndexFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
 		return false
 	}
 	parsed, err := url.Parse(value)
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" && parsed.User == nil
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Opaque != "" || parsed.User != nil || parsed.Hostname() == "" {
+		return false
+	}
+	if port := parsed.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return netaddr.ValidatePublicHostSyntax(parsed.Hostname()) == nil
 }
 
 var hostPattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// validHost accepts a lowercase hostname with at least one dot.
+// validHost accepts a lowercase publicly routable hostname with at least one dot.
 func validHost(value string) bool {
-	return len(value) >= 3 && len(value) <= 253 && hostPattern.MatchString(value)
+	return len(value) >= 3 && len(value) <= 253 && hostPattern.MatchString(value) && netaddr.ValidatePublicHostSyntax(value) == nil
 }
