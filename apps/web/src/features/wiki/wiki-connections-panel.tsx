@@ -1,5 +1,5 @@
 import { ArrowRight01Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -23,6 +23,7 @@ import { wikiMessages as m } from "./wiki.messages";
 
 /** Connections shown per direction before "Show all" reveals the rest. */
 const VISIBLE_CONNECTIONS = 6;
+const EMPTY_CONNECTIONS: WikiConnection[] = [];
 
 interface WikiConnection {
   href: string;
@@ -54,17 +55,33 @@ export function WikiConnectionsPanel({
     return subscribeRecentWikiPages(refresh);
   }, [accountId, tenantId]);
   const node = nodes.get(pageKey);
+  const { linksTo, linkedFrom, partner, path } = useMemo(() => {
+    if (!node) {
+      return {
+        linksTo: EMPTY_CONNECTIONS,
+        linkedFrom: EMPTY_CONNECTIONS,
+        partner: undefined,
+        path: undefined,
+      };
+    }
+    const nextLinksTo = wikiConnections(node.links, nodes, hrefs);
+    const nextLinkedFrom = wikiConnections(node.backlinks, nodes, hrefs);
+    const nextPartner = mutualPage(pageKey, nodes);
+    const earlierKey = recent
+      .map((entry) => pageKeyForHref(hrefs, entry.path))
+      .find((key) => key && key !== pageKey);
+    const nextPath =
+      earlierKey && earlierKey !== pageKey
+        ? wikiReach(nodes, earlierKey, pageKey)
+        : undefined;
+    return {
+      linksTo: nextLinksTo,
+      linkedFrom: nextLinkedFrom,
+      partner: nextPartner,
+      path: nextPath,
+    };
+  }, [hrefs, node, nodes, pageKey, recent]);
   if (!node) return null;
-  const linksTo = wikiConnections(node.links, nodes, hrefs);
-  const linkedFrom = wikiConnections(node.backlinks, nodes, hrefs);
-  const partner = mutualPage(pageKey, nodes);
-  const earlierKey = recent
-    .map((entry) => pageKeyForHref(hrefs, entry.path))
-    .find((key) => key && key !== pageKey);
-  const path =
-    earlierKey && earlierKey !== pageKey
-      ? wikiReach(nodes, earlierKey, pageKey)
-      : undefined;
   if (!linksTo.length && !linkedFrom.length && !partner && !path) return null;
   const connections = linksTo.length > 0 || linkedFrom.length > 0;
   return (

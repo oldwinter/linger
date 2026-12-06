@@ -209,6 +209,13 @@ export function useRoomChatTimelineActions(
       ),
     prefetchDocumentSurface,
   );
+  const { fetchNextPage, hasNextPage, isFetchingNextPage } = messages;
+  const {
+    cancelOlderMessagesIfUnchanged,
+    initialScrollReady,
+    prepareForOlderMessages,
+    timelineElement: timelineViewport,
+  } = timeline;
   const chatActions = createRoomChatMessageActions({
     delivery,
     messages,
@@ -216,17 +223,29 @@ export function useRoomChatTimelineActions(
     selectedContextMessages: interactions.selectedContextMessages,
     timeline,
   });
-  const { loadOlderMessages } = chatActions;
+  const loadOlderMessages = useCallback(async () => {
+    prepareForOlderMessages();
+    const result = await fetchNextPage();
+    const nextFirstMessageId = result.data?.pages
+      .slice()
+      .reverse()
+      .flatMap((page) => page.items)[0]?.id;
+    cancelOlderMessagesIfUnchanged(nextFirstMessageId);
+  }, [cancelOlderMessagesIfUnchanged, fetchNextPage, prepareForOlderMessages]);
   // Scrolling near the top, or a timeline too short to scroll, loads the
   // previous page; the scroll hook keeps the reader's place as it prepends.
-  const loadOlderNearTop = (viewport: HTMLElement) => {
-    if (
-      messages.hasNextPage &&
-      !messages.isFetchingNextPage &&
-      viewport.scrollTop <= OLDER_MESSAGES_SCROLL_THRESHOLD_PX
-    )
-      void loadOlderMessages();
-  };
+  const loadOlderNearTop = useCallback(
+    (viewport: HTMLElement) => {
+      if (
+        hasNextPage &&
+        !isFetchingNextPage &&
+        viewport.scrollTop <= OLDER_MESSAGES_SCROLL_THRESHOLD_PX
+      ) {
+        void loadOlderMessages();
+      }
+    },
+    [hasNextPage, isFetchingNextPage, loadOlderMessages],
+  );
   // Trim only while the reader follows the newest Message. A linked Message
   // or a reader scrolled into history keeps every loaded page until the next
   // Message count change finds them following again. A timeline shorter than
@@ -235,25 +254,33 @@ export function useRoomChatTimelineActions(
   useRoomMessageWindowTrim({
     canTrim: () =>
       !linkedMessageId &&
-      timeline.initialScrollReady &&
+      initialScrollReady &&
       timeline.isFollowingLatest() &&
-      !!timeline.timelineElement &&
-      timeline.timelineElement.scrollHeight >
-        5 * timeline.timelineElement.clientHeight,
+      !!timelineViewport &&
+      timelineViewport.scrollHeight > 5 * timelineViewport.clientHeight,
     messageCount: orderedMessages.length,
     queryClient,
     queryKey: messagesQuery.queryKey,
   });
-  const timelineViewport = timeline.timelineElement;
   useEffect(() => {
     if (
-      timeline.initialScrollReady &&
+      initialScrollReady &&
+      hasNextPage &&
+      !isFetchingNextPage &&
       timelineViewport &&
       timelineViewport.clientHeight > 0 &&
       timelineViewport.scrollHeight <= timelineViewport.clientHeight
-    )
+    ) {
       loadOlderNearTop(timelineViewport);
-  });
+    }
+  }, [
+    hasNextPage,
+    initialScrollReady,
+    isFetchingNextPage,
+    loadOlderNearTop,
+    orderedMessages.length,
+    timelineViewport,
+  ]);
   async function sendMessage(value: MessageComposition) {
     const contextIds = (
       value.contextMessages ?? interactions.selectedContextMessages

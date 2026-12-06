@@ -120,21 +120,53 @@ export function createRoomDocumentCursorRenderer(): {
   renderCursor(user: unknown): HTMLElement;
   setNames(names: ReadonlyMap<string, string>): void;
 } {
-  const cursors = new Set<HTMLElement>();
+  const cursors = new Set<WeakRef<HTMLElement>>();
+  const registry =
+    typeof FinalizationRegistry === "function"
+      ? new FinalizationRegistry<WeakRef<HTMLElement>>((ref) => {
+          cursors.delete(ref);
+        })
+      : null;
   let namesByActorId: ReadonlyMap<string, string> = new Map();
+
+  const removeRef = (ref: WeakRef<HTMLElement>) => {
+    cursors.delete(ref);
+    registry?.unregister(ref);
+  };
 
   return {
     destroy() {
+      for (const ref of cursors) {
+        registry?.unregister(ref);
+      }
       cursors.clear();
     },
     renderCursor(user) {
       const cursor = createRoomDocumentCursor(user, namesByActorId);
-      cursors.add(cursor);
+      const actorId = cursor.dataset.actorId ?? "";
+      for (const ref of [...cursors]) {
+        const existing = ref.deref();
+        if (
+          !existing ||
+          (!existing.isConnected &&
+            (existing.dataset.actorId ?? "") === actorId)
+        ) {
+          removeRef(ref);
+        }
+      }
+      const ref = new WeakRef(cursor);
+      cursors.add(ref);
+      registry?.register(cursor, ref, ref);
       return cursor;
     },
     setNames(names) {
       namesByActorId = names;
-      for (const cursor of cursors) {
+      for (const ref of [...cursors]) {
+        const cursor = ref.deref();
+        if (!cursor) {
+          removeRef(ref);
+          continue;
+        }
         refreshRoomDocumentCursorName(cursor, names);
       }
     },

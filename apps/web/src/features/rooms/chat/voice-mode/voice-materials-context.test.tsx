@@ -1,4 +1,5 @@
 import { act, render } from "@testing-library/react";
+import { memo } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
@@ -68,6 +69,50 @@ describe("remote voice material collection", () => {
     expect(readRoomComposerDraft(voiceRoom).voiceMaterials).toEqual([
       expect.objectContaining({ messageId: "message-7", quote: "Ship Friday" }),
     ]);
+  });
+
+  it("keeps context identity stable across parent re-renders with equivalent scope objects", () => {
+    const observedValues: Array<ReturnType<typeof useOptionalVoiceMaterials>> =
+      [];
+    let childRenders = 0;
+    const MemoConsumer = memo(function MemoConsumer() {
+      childRenders += 1;
+      observedValues.push(useOptionalVoiceMaterials());
+      return null;
+    });
+
+    const view = render(
+      <VoiceMaterialsProvider
+        enabled
+        scope={{
+          accountId: "account-1",
+          roomId: "room-voice",
+          tenantId: "tenant-1",
+        }}
+      >
+        <MemoConsumer />
+      </VoiceMaterialsProvider>,
+    );
+    expect(childRenders).toBe(1);
+
+    // Re-render with fresh scope object literals carrying identical primitive fields.
+    for (let tick = 0; tick < 5; tick += 1) {
+      view.rerender(
+        <VoiceMaterialsProvider
+          enabled
+          scope={{
+            accountId: "account-1",
+            roomId: "room-voice",
+            tenantId: "tenant-1",
+          }}
+        >
+          <MemoConsumer />
+        </VoiceMaterialsProvider>,
+      );
+    }
+
+    expect(childRenders).toBe(1);
+    expect(observedValues).toHaveLength(1);
   });
 });
 

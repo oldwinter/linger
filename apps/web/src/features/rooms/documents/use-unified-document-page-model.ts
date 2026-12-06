@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router";
 
+import { documentHeadingsEqual } from "@/components/document-headings";
 import { myDocumentTreeQueryKey } from "@/features/library/library-queries";
 import { useWorkspaceTree } from "@/features/library/workspace-tree";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -186,7 +187,12 @@ function useUnifiedDocumentPanels() {
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [commentsPortalTarget, setCommentsPortalTarget] =
     useState<HTMLDivElement | null>(null);
-  const [headings, setHeadings] = useState<RoomDocumentHeading[]>([]);
+  const [headings, setHeadingsState] = useState<RoomDocumentHeading[]>([]);
+  const setHeadings = useCallback((next: RoomDocumentHeading[]) => {
+    setHeadingsState((previous) =>
+      documentHeadingsEqual(previous, next) ? previous : next,
+    );
+  }, []);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [editingOverride, setIsEditing] = useState<boolean>();
   const { open: treeOpen, setOpen: setTreeOpen } = useWorkspaceTree();

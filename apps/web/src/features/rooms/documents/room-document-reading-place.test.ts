@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { readingPlace, readingPlaceDelta } from "./room-document-reading-place";
+import {
+  bindRemoteReadingPlace,
+  readingPlace,
+  readingPlaceDelta,
+} from "./room-document-reading-place";
 
 function rect(top: number): DOMRect {
   return {
@@ -88,6 +92,110 @@ describe("readingPlaceDelta", () => {
     } finally {
       if (css) Object.defineProperty(globalThis, "CSS", css);
       else delete (globalThis as { CSS?: unknown }).CSS;
+    }
+  });
+});
+
+describe("bindRemoteReadingPlace", () => {
+  it("coalesces rapid scroll events via requestAnimationFrame and cancels on cleanup", () => {
+    const { block, scrollport } = scrollportWith(40, 200);
+    const portRectSpy = vi.spyOn(scrollport, "getBoundingClientRect");
+    const blockRectSpy = vi.spyOn(block, "getBoundingClientRect");
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((callback) => {
+        const id = nextFrameId++;
+        frames.set(id, callback);
+        return id;
+      });
+    const cancelSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frames.delete(id);
+      });
+
+    try {
+      const dispose = bindRemoteReadingPlace(
+        { onChange: () => () => undefined },
+        scrollport,
+      );
+      portRectSpy.mockClear();
+      blockRectSpy.mockClear();
+      rafSpy.mockClear();
+
+      for (let index = 0; index < 10; index += 1) {
+        scrollport.dispatchEvent(new Event("scroll"));
+      }
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+      expect(portRectSpy).not.toHaveBeenCalled();
+      expect(blockRectSpy).not.toHaveBeenCalled();
+
+      const scheduled = [...frames.values()];
+      frames.clear();
+      for (const callback of scheduled) callback(16);
+
+      expect(portRectSpy).toHaveBeenCalledTimes(1);
+      expect(blockRectSpy).toHaveBeenCalledTimes(1);
+
+      // A pending frame scheduled right before unmount is canceled cleanly.
+      portRectSpy.mockClear();
+      scrollport.dispatchEvent(new Event("scroll"));
+      expect(frames.size).toBe(1);
+      dispose();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(frames.size).toBe(0);
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("skips DOM measurements on local edits while compensating scrollTop on yjs-remote edits", () => {
+    let currentBlockTop = 40;
+    const { block, scrollport } = scrollportWith(currentBlockTop, 200);
+    block.getBoundingClientRect = () => rect(currentBlockTop);
+    const portRectSpy = vi.spyOn(scrollport, "getBoundingClientRect");
+    const blockRectSpy = vi.spyOn(block, "getBoundingClientRect");
+    let listener:
+      | ((
+          editor: unknown,
+          context: { getChanges: () => Array<{ source: { type: string } }> },
+        ) => void)
+      | undefined;
+
+    const dispose = bindRemoteReadingPlace(
+      {
+        onChange: (callback) => {
+          listener = callback;
+          return () => {
+            listener = undefined;
+          };
+        },
+      },
+      scrollport,
+    );
+
+    try {
+      portRectSpy.mockClear();
+      blockRectSpy.mockClear();
+
+      for (let index = 0; index < 5; index += 1) {
+        listener?.({}, { getChanges: () => [{ source: { type: "local" } }] });
+      }
+      expect(portRectSpy).not.toHaveBeenCalled();
+      expect(blockRectSpy).not.toHaveBeenCalled();
+      expect(scrollport.scrollTop).toBe(200);
+
+      currentBlockTop = 120;
+      listener?.(
+        {},
+        { getChanges: () => [{ source: { type: "yjs-remote" } }] },
+      );
+      expect(scrollport.scrollTop).toBe(280);
+    } finally {
+      dispose();
     }
   });
 });

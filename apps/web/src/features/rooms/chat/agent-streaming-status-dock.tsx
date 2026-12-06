@@ -113,14 +113,18 @@ export function buildRuntimeTimelineViews({
   for (const runStatus of runStatuses) {
     const records = runtimePresentationEventsByRunStatusId[runStatus.id];
     const cached = cache?.get(runStatus.id);
-    const view =
-      cached?.runStatus === runStatus &&
+    const cacheHit =
+      cached !== undefined &&
+      cached.runStatus === runStatus &&
       cached.records === records &&
-      cached.t === t
-        ? cached.view
-        : runtimeTimelineView(runStatus, records, t);
+      cached.t === t;
+    const view = cacheHit
+      ? cached.view
+      : runtimeTimelineView(runStatus, records, t);
     listed.add(runStatus.id);
-    cache?.set(runStatus.id, { records, runStatus, t, view });
+    if (!cacheHit) {
+      cache?.set(runStatus.id, { records, runStatus, t, view });
+    }
     if (view) runtimeStatusViews.push(view);
   }
   for (const runStatusId of cache?.keys() ?? []) {
@@ -672,6 +676,7 @@ export const EMPTY_AGENT_RUNTIME_UPDATED_AT: Readonly<Record<string, string>> =
 
 export function hasAgentStreamingStatusDockEntries({
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  cache,
   runStatuses = EMPTY_RUN_STATUSES,
   runtimePresentationEventsByRunStatusId = EMPTY_RUNTIME_EVENTS,
   t,
@@ -679,6 +684,7 @@ export function hasAgentStreamingStatusDockEntries({
   waitingDecisionSince,
 }: {
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
+  cache?: RuntimeTimelineViewCache;
   runStatuses?: readonly TeamHubRunStatus[];
   runtimePresentationEventsByRunStatusId?: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
@@ -692,7 +698,7 @@ export function hasAgentStreamingStatusDockEntries({
     dockRuntimeStatuses(
       runStatuses,
       runtimePresentationEventsByRunStatusId,
-      undefined,
+      cache,
       t,
       agentRuntimeUpdatedAtByActorId,
       waitingDecisionSince,
@@ -828,6 +834,7 @@ export function TerminalRunNoticeRows({
 
 export function AgentStreamingStatusDock({
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  cache,
   cancelRoomRun,
   liveRunControls,
   runStatuses = EMPTY_RUN_STATUSES,
@@ -839,6 +846,7 @@ export function AgentStreamingStatusDock({
 }: {
   /** Timestamp when each Agent's runtime config changed; stale Failed/Stopped dock entries older than this are omitted. */
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
+  cache?: RuntimeTimelineViewCache;
   cancelRoomRun?: (
     runId: string,
     requestId: string,
@@ -871,18 +879,22 @@ export function AgentStreamingStatusDock({
   waitingDecisionSince?: ReadonlyMap<string, string>;
 }) {
   const t = useT();
-  const runtimeViewCache = useRef<RuntimeTimelineViewCache>(new Map());
+  const [fallbackRuntimeViewCache] = useState<RuntimeTimelineViewCache>(
+    () => new Map(),
+  );
+  const activeRuntimeViewCache = cache ?? fallbackRuntimeViewCache;
   const runtimeStatuses = useMemo(
     () =>
       dockRuntimeStatuses(
         runStatuses,
         runtimePresentationEventsByRunStatusId,
-        runtimeViewCache.current,
+        activeRuntimeViewCache,
         t,
         agentRuntimeUpdatedAtByActorId,
         waitingDecisionSince,
       ),
     [
+      activeRuntimeViewCache,
       agentRuntimeUpdatedAtByActorId,
       runStatuses,
       runtimePresentationEventsByRunStatusId,

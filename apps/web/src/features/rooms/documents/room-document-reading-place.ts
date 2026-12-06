@@ -71,12 +71,18 @@ export function readingPlace(
     ".bn-block-outer[data-id]",
   );
   let block: HTMLElement | undefined;
+  let blockTop = 0;
   for (const candidate of blocks) {
     const top = candidate.getBoundingClientRect().top;
-    if (top <= portTop + 8) block = candidate;
-    else {
+    if (top <= portTop + 8) {
+      block = candidate;
+      blockTop = top;
+    } else {
       // Padding can leave the first visible block a little below the edge.
-      if (!block) block = candidate;
+      if (!block) {
+        block = candidate;
+        blockTop = top;
+      }
       break;
     }
   }
@@ -84,7 +90,7 @@ export function readingPlace(
   if (!block || !blockId) return;
   return {
     blockId,
-    offset: block.getBoundingClientRect().top - portTop,
+    offset: blockTop - portTop,
   };
 }
 
@@ -124,21 +130,39 @@ export function bindRemoteReadingPlace(
   scrollport: HTMLElement,
 ) {
   let place = readingPlace(scrollport);
+  let disposed = false;
+  let scrollFrame: number | null = null;
   const remember = () => {
-    place = readingPlace(scrollport);
+    if (typeof requestAnimationFrame !== "function") {
+      place = readingPlace(scrollport);
+      return;
+    }
+    if (scrollFrame !== null) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = null;
+      if (!disposed) {
+        place = readingPlace(scrollport);
+      }
+    });
   };
   scrollport.addEventListener("scroll", remember, { passive: true });
   const unsubscribe = editor.onChange((_editor, context) => {
     const remote = context
       .getChanges()
       .some((change) => change.source.type === "yjs-remote");
-    if (remote && place) {
+    if (!remote) return;
+    if (place) {
       const delta = readingPlaceDelta(scrollport, place);
       if (delta) scrollport.scrollTop += delta;
     }
     place = readingPlace(scrollport);
   });
   return () => {
+    disposed = true;
+    if (scrollFrame !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(scrollFrame);
+      scrollFrame = null;
+    }
     scrollport.removeEventListener("scroll", remember);
     unsubscribe();
   };
