@@ -17,9 +17,39 @@ import cairosvg
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 INK = '#141414'
+TILE_BG = '#102A54'
+GLACIER = '#F5F8FF'
+ACCENT = '#38BDF8'
 IVORY = '#f6f5f1'
 NS = 'http://www.w3.org/2000/svg'
 ET.register_namespace('', NS)
+
+
+def is_tile_background(child):
+    tag = child.tag.rsplit('}', 1)[-1]
+    fill = child.attrib.get('fill', '').lower()
+    return tag == 'defs' or fill in {INK, TILE_BG.lower()} or fill.startswith('url(')
+
+
+def build_full_bleed_svg(mark_svg):
+    root = ET.fromstring(mark_svg)
+    for idx, child in enumerate(list(root)):
+        tag = child.tag.rsplit('}', 1)[-1]
+        fill = child.attrib.get('fill', '').lower()
+        if tag != 'defs' and (fill in {INK, TILE_BG.lower()} or fill.startswith('url(')):
+            rect = ET.Element(f'{{{NS}}}rect', width='1024', height='1024', fill=child.attrib['fill'])
+            root.remove(child)
+            root.insert(idx, rect)
+            break
+    return ET.tostring(root, encoding='unicode')
+
+
+def build_foreground_svg(mark_svg):
+    root = ET.fromstring(mark_svg)
+    for child in list(root):
+        if is_tile_background(child):
+            root.remove(child)
+    return ET.tostring(root, encoding='unicode')
 
 
 def write(name, text):
@@ -46,10 +76,13 @@ def fit(image, size, fraction=1, background=(0, 0, 0, 0)):
     return result
 
 
-source = Image.open(ROOT/'source/linger.png').convert('RGBA')
 mark = (ROOT/'source/linger.svg').read_text()
+source = raster(mark, 1024, 1024)
+save('source/linger.png', source)
+full_bleed = raster(build_full_bleed_svg(mark), 1024, 1024)
+foreground = raster(build_foreground_svg(mark), 1024, 1024)
 dark_word = (ROOT/'source/wordmark.svg').read_text()
-horizontal = dark_word.replace('#F6F5F1', '#141414')
+horizontal = dark_word.replace(GLACIER, INK)
 word_box = list(map(float, ET.fromstring(dark_word).attrib['viewBox'].split()))
 horizontal_width = round(word_box[2] * 72 / word_box[3])
 for name, svg in [('logo-mark', mark), ('logo-wordmark', horizontal), ('logo-horizontal', horizontal), ('logo-horizontal-dark', dark_word)]:
@@ -62,11 +95,12 @@ for size in [16,32,48,64]:
     save(f'web/favicon-{size}.png',fit(source,size))
 save('web/favicon.png',fit(source,512))
 write('web/favicon.svg',mark)
-save('web/apple-touch-icon.png',fit(source,180,background=INK))
+# Render full-bleed diagonal gradient so Apple touch icons have no corner seams.
+save('web/apple-touch-icon.png',fit(full_bleed,180,background=TILE_BG))
 for size in [192,512]:
     save(f'web/icon-{size}.png',fit(source,size))
-    # The entire tile fits inside the maskable icon's central safe circle.
-    save(f'web/icon-maskable-{size}.png',fit(source,size,0.56,INK))
+    # The entire mark fits inside the maskable icon's central safe circle on solid cobalt.
+    save(f'web/icon-maskable-{size}.png',fit(foreground,size,0.56,TILE_BG))
 (ROOT/'windows').mkdir(exist_ok=True)
 fit(source,256).save(ROOT/'windows/linger.ico',sizes=[(s,s) for s in [16,24,32,48,64,128,256]])
 fit(source,64).save(ROOT/'web/favicon.ico',sizes=[(s,s) for s in [16,32,48,64]])
@@ -79,10 +113,10 @@ for size in [16,32,128,256,512]:
         suffix='@2x' if scale==2 else ''
         tile.resize((size*scale,size*scale),Image.Resampling.LANCZOS).save(iconset/f'icon_{size}x{size}{suffix}.png')
 tile.save(ROOT/'macos/linger.icns',format='ICNS')
-# Template artwork contains only the L and dot, never the dark app tile.
+# Template artwork contains only the L and dot, never the app tile or gradient defs.
 template_root=ET.fromstring(mark)
 for child in list(template_root):
-    if child.attrib.get('fill','').lower()==INK:
+    if is_tile_background(child):
         template_root.remove(child)
     else:
         child.set('fill','#000000')
@@ -114,7 +148,7 @@ preview.alpha_composite(raster(horizontal,600),(550,140))
 for i,size in enumerate([16,32,48,64,128]):
     preview.alpha_composite(fit(source,size),(560+i*115,460))
 preview.convert('RGB').save(ROOT/'preview.jpg',quality=95)
-dark_preview = Image.new('RGBA', (1440, 600), INK)
+dark_preview = Image.new('RGBA', (1440, 600), TILE_BG)
 word_image = raster(dark_word, 1200)
 dark_preview.alpha_composite(word_image, (120, (600-word_image.height)//2))
 dark_preview.convert('RGB').save(ROOT/'preview-dark.jpg', quality=95)
@@ -127,8 +161,8 @@ lockup_width = 44 * word_box[2] / word_box[3]
 lockup.attrib.update(x=f'{(640-lockup_width)/2:.2f}', y='50', width=f'{lockup_width:.2f}', height='44')
 background.append(lockup)
 for i, x in enumerate(range(262, 372, 11)):
-    ET.SubElement(background, f'{{{NS}}}circle', cx=str(x), cy='196', r='2', fill='#FDA946', opacity=f'{0.3+0.07*i:.2f}')
-ET.SubElement(background, f'{{{NS}}}path', d='M372 186 382 196 372 206', fill='none', stroke='#FDA946',
+    ET.SubElement(background, f'{{{NS}}}circle', cx=str(x), cy='196', r='2', fill=ACCENT, opacity=f'{0.3+0.07*i:.2f}')
+ET.SubElement(background, f'{{{NS}}}path', d='M372 186 382 196 372 206', fill='none', stroke=ACCENT,
               **{'stroke-width': '3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round'})
 background_svg = ET.tostring(background, encoding='unicode')
 # A 72 dpi and a 144 dpi frame, so Finder shows the sharp one on Retina displays.
