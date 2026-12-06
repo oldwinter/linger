@@ -7,7 +7,13 @@
 // .linger-runtime/live-audio/; only aggregated metrics are printed.
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { JobContext } from "@livekit/agents";
@@ -141,14 +147,22 @@ const only = env.LIVE_AUDIO_ONLY ?? "";
 const sessionId = "voice_session_audio";
 const publisher = { identity: `publisher-${sessionId}` };
 
-const ttsDir = mkdtempSync(join(tmpdir(), "live-audio-"));
+let ttsDir: string | undefined;
+const ensureTtsDir = () =>
+  (ttsDir ??= mkdtempSync(join(tmpdir(), "live-audio-")));
+afterAll(() => {
+  if (ttsDir) {
+    rmSync(ttsDir, { recursive: true, force: true });
+    ttsDir = undefined;
+  }
+});
 const ttsCache = new Map<string, Int16Array>();
 /** The words as 24 kHz mono PCM, the rate the worker reads the track at. */
 function speech(text: string, voice = "Samantha") {
   const key = voice + ":" + text;
   let pcm = ttsCache.get(key);
   if (!pcm) {
-    const aiff = join(ttsDir, `${ttsCache.size}.aiff`);
+    const aiff = join(ensureTtsDir(), `${ttsCache.size}.aiff`);
     execFileSync("say", ["-v", voice, "-o", aiff, text]);
     const raw = execFileSync(
       "ffmpeg",
@@ -197,7 +211,7 @@ function distantSpeech(text: string, belowDb: number) {
   const key = `${belowDb}:${text}`;
   let pcm = distantCache.get(key);
   if (!pcm) {
-    const aiff = join(ttsDir, `distant-${distantCache.size}.aiff`);
+    const aiff = join(ensureTtsDir(), `distant-${distantCache.size}.aiff`);
     execFileSync("say", ["-v", "Daniel", "-o", aiff, text]);
     const raw = execFileSync(
       "ffmpeg",

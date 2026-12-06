@@ -1,13 +1,26 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { fileURLToPath } from "node:url";
 import { loadPublishedSources } from "./main.js";
 
+const tempDirs: string[] = [];
+const createTempDir = (prefix: string) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const distribution = (value: object) => {
   const file = path.join(
-    mkdtempSync(path.join(os.tmpdir(), "installer-distribution-")),
+    createTempDir("installer-distribution-"),
     "distribution.json",
   );
   writeFileSync(file, JSON.stringify(value));
@@ -171,7 +184,7 @@ it("saves keys in the instance's user.env without echoing their values", async (
   expect(() => parseInstallerArguments(["--user-keys"])).toThrow(
     "Keys need an instance.",
   );
-  const home = mkdtempSync(path.join(os.tmpdir(), "installer-keys-"));
+  const home = createTempDir("installer-keys-");
   const options = parseInstallerArguments([
     "--home",
     home,
@@ -517,7 +530,7 @@ it("writes null on stdout when --inspect fails without a Windows private path re
 });
 
 it("includes resumeTimings in the --resume stdout JSON line alongside runtime fields", async () => {
-  const home = mkdtempSync(path.join(os.tmpdir(), "installer-resume-home-"));
+  const home = createTempDir("installer-resume-home-");
   const migrate = vi.fn().mockResolvedValue([]);
   const resumeTimings = {
     path: "warm" as const,

@@ -1,6 +1,7 @@
 package permission
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,8 +18,56 @@ func TestScriptEvidenceAttachesTheScriptACommandRuns(t *testing.T) {
 		len(evidence.Script.SHA256) != 64 || len(evidence.Missing) != 0 {
 		t.Fatalf("evidence = %+v", evidence)
 	}
-	if evidence := ScriptEvidence("python3 "+filepath.Join(workspace, "send.py"), workspace); evidence == nil || evidence.Script == nil {
+	if evidence := ScriptEvidence(fmt.Sprintf(`python3 "%s"`, filepath.Join(workspace, "send.py")), workspace); evidence == nil || evidence.Script == nil {
 		t.Fatalf("absolute path inside the workspace: %+v", evidence)
+	}
+}
+
+func TestScriptEvidenceHandlesPathsWithSpaces(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "Application Support", "linger workspace")
+	subDir := filepath.Join(workspace, "sub dir")
+	outside := filepath.Join(base, "outside space")
+	for _, dir := range []string{subDir, outside} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scriptPath := filepath.Join(workspace, "send.py")
+	if err := os.WriteFile(scriptPath, []byte("import smtplib\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subScript := filepath.Join(subDir, "nested.py")
+	if err := os.WriteFile(subScript, []byte("print('nested')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideScript := filepath.Join(outside, "secret.py")
+	if err := os.WriteFile(outsideScript, []byte("print('secret')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		command  string
+		wantBody string
+	}{
+		{name: "double-quoted absolute path", command: fmt.Sprintf(`python3 "%s"`, scriptPath), wantBody: "import smtplib\n"},
+		{name: "single-quoted absolute path", command: fmt.Sprintf("python3 '%s'", scriptPath), wantBody: "import smtplib\n"},
+		{name: "double-quoted relative path with space", command: `python3 -u "sub dir/nested.py" --dry-run`, wantBody: "print('nested')\n"},
+	} {
+		evidence := ScriptEvidence(tc.command, workspace)
+		if evidence == nil || evidence.Script == nil || evidence.Script.Body != tc.wantBody || len(evidence.Missing) != 0 {
+			t.Fatalf("%s: got %+v", tc.name, evidence)
+		}
+	}
+
+	outsideEvidence := ScriptEvidence(fmt.Sprintf(`python3 "%s"`, outsideScript), workspace)
+	if outsideEvidence == nil || outsideEvidence.Script != nil || len(outsideEvidence.Missing) != 1 || !strings.Contains(outsideEvidence.Missing[0], outsideScript) {
+		t.Fatalf("outside quoted path with space: got %+v", outsideEvidence)
+	}
+
+	if evidence := ScriptEvidence(fmt.Sprintf(`python3 "%s`, scriptPath), workspace); evidence != nil {
+		t.Fatalf("unterminated quote attached %+v", evidence)
 	}
 }
 
@@ -34,7 +83,7 @@ func TestScriptEvidenceReportsWhatItCouldNotRead(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workspace, "long.py"), []byte(strings.Repeat("x", maxScriptBytes+10)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"python3 missing.py", "python3 ../secret.py", "python3 " + filepath.Join(outside, "secret.py"), "python3 " + filepath.Join("linked", "secret.py")} {
+	for _, command := range []string{"python3 missing.py", "python3 ../secret.py", fmt.Sprintf(`python3 "%s"`, filepath.Join(outside, "secret.py")), "python3 " + filepath.Join("linked", "secret.py")} {
 		if evidence := ScriptEvidence(command, workspace); evidence == nil || evidence.Script != nil || len(evidence.Missing) != 1 {
 			t.Errorf("%s: %+v", command, evidence)
 		}

@@ -2,24 +2,35 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rm,
   utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createModelCallLog, workOf } from "../src/model-call-log.js";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 
+const tempDirs: string[] = [];
+const createTempDir = async () => {
+  const dir = await mkdtemp(join(tmpdir(), "model-calls-"));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
 describe("model call log", () => {
   it("writes each work's calls to one JSONL file", async () => {
-    const directory = join(
-      await mkdtemp(join(tmpdir(), "model-calls-")),
-      "calls",
-    );
+    const directory = join(await createTempDir(), "calls");
     const log = createModelCallLog({ directory });
     log.started({
       kind: "wiki",
@@ -73,7 +84,7 @@ describe("model call log", () => {
   });
 
   it("removes records not written for three days", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "model-calls-"));
+    const directory = await createTempDir();
     const old = join(directory, "wiki_old.jsonl");
     await writeFile(old, "{}\n");
     const fourDaysAgo = new Date(Date.now() - 4 * 24 * 60 * 60_000);
@@ -94,7 +105,7 @@ describe("model call log", () => {
   });
 
   it("reports a failed write once and never throws", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "model-calls-"));
+    const directory = await createTempDir();
     const blocked = join(directory, "file");
     await writeFile(blocked, "");
     const logger = { log: vi.fn() };

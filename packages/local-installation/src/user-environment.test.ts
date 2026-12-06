@@ -3,13 +3,14 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { Instance } from "./instance.js";
 import {
   adoptUserEnvironment,
@@ -19,7 +20,19 @@ import {
   userEnvironmentPending,
 } from "./user-environment.js";
 
-const root = () => mkdtemp(path.join(tmpdir(), "linger-user-env-"));
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
+const root = async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "linger-user-env-"));
+  tempDirs.push(dir);
+  return dir;
+};
 
 describe("readUserEnvironment", () => {
   it("creates a private commented template once and never rewrites it", async () => {
