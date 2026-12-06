@@ -430,18 +430,28 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
     expect(screen.queryByRole("link", { name: "Open full view" })).toBeNull();
 
     // Mute and pause controls update state cleanly; paused active session stays resumable until dismissed.
-    fireEvent.click(screen.getByRole("button", { name: "Mute Bot FM" }));
+    const miniBar = screen.getByTestId("bot-fm-mini-bar");
+    expect(miniBar).toHaveClass("min-h-11");
+
+    const pauseButton = screen.getByRole("button", { name: "Pause Bot FM" });
+    const muteButton = screen.getByRole("button", { name: "Mute Bot FM" });
+    expect(pauseButton).toHaveClass("size-9");
+    expect(muteButton).toHaveClass("size-9");
+
+    fireEvent.click(muteButton);
     expect(getBotFmState().muted).toBe(true);
     expect(getBotFmState().audioStatus).toBe("muted");
 
-    fireEvent.click(screen.getByRole("button", { name: "Pause Bot FM" }));
+    fireEvent.click(pauseButton);
     expect(getBotFmState().enabled).toBe(false);
     expect(getBotFmState().hasActiveSession).toBe(true);
     expect(mockEngine.stop).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("bot-fm-mini-bar")).toBeVisible();
 
     // Dismissing the paused bar hides it cleanly.
-    fireEvent.click(screen.getByRole("button", { name: "Hide Bot FM bar" }));
+    const hideButton = screen.getByRole("button", { name: "Hide Bot FM bar" });
+    expect(hideButton).toHaveClass("size-9");
+    fireEvent.click(hideButton);
     expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
   });
 

@@ -16,11 +16,19 @@ import {
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { Suspense, useEffect, useRef, type ReactNode } from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import {
   isLocalAiLabPath,
@@ -30,6 +38,27 @@ import {
 import { SaveDiagnosticsButton } from "./save-diagnostics-button";
 import { settingsMessages } from "./settings.messages";
 
+type NavScrollFade = "none" | "left" | "right" | "both";
+
+const NAV_SCROLL_FADE_CLASS: Record<NavScrollFade, string> = {
+  none: "",
+  left: "max-md:[mask-image:linear-gradient(to_right,transparent_0,black_24px,black_100%)]",
+  right:
+    "max-md:[mask-image:linear-gradient(to_right,black_0,black_calc(100%-24px),transparent_100%)]",
+  both: "max-md:[mask-image:linear-gradient(to_right,transparent_0,black_24px,black_calc(100%-24px),transparent_100%)]",
+};
+
+function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
+  const maxScrollLeft = nav.scrollWidth - nav.clientWidth;
+  if (maxScrollLeft <= 1) return "none";
+  const canScrollLeft = nav.scrollLeft > 1;
+  const canScrollRight = nav.scrollLeft < maxScrollLeft - 1;
+  if (canScrollLeft && canScrollRight) return "both";
+  if (canScrollLeft) return "left";
+  if (canScrollRight) return "right";
+  return "none";
+}
+
 /** Settings is a page in the Space shell: its own sections beside the rail. */
 export function SettingsLayout() {
   const { pathname } = useLocation();
@@ -38,6 +67,14 @@ export function SettingsLayout() {
   const onLabRoute = isLocalAiLabPath(pathname);
   const showLocalAiLab = labOptedIn || onLabRoute;
   const navRef = useRef<HTMLElement>(null);
+  const [navScrollFade, setNavScrollFade] = useState<NavScrollFade>("none");
+
+  const syncNavScrollFade = useCallback(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const next = computeNavScrollFade(nav);
+    setNavScrollFade((prev) => (prev === next ? prev : next));
+  }, []);
 
   useEffect(() => {
     const activeLink = navRef.current?.querySelector<HTMLElement>(
@@ -46,7 +83,29 @@ export function SettingsLayout() {
     if (activeLink && typeof activeLink.scrollIntoView === "function") {
       activeLink.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
-  }, [pathname]);
+    if (typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(syncNavScrollFade);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [pathname, showLocalAiLab, syncNavScrollFade]);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(syncNavScrollFade);
+    const observer =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(syncNavScrollFade)
+        : null;
+    observer?.observe(nav);
+    window.addEventListener("resize", syncNavScrollFade);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener("resize", syncNavScrollFade);
+    };
+  }, [syncNavScrollFade]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -61,7 +120,12 @@ export function SettingsLayout() {
         </div>
         <nav
           aria-label={t(settingsMessages.sections)}
-          className="workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:pb-0"
+          className={cn(
+            "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:pb-0",
+            NAV_SCROLL_FADE_CLASS[navScrollFade],
+          )}
+          data-scroll-fade={navScrollFade}
+          onScroll={syncNavScrollFade}
           ref={navRef}
         >
           <SettingsLink

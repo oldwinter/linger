@@ -1098,4 +1098,29 @@ describe("ModelArenaForgePage", () => {
     expect(checksGrid.className).toContain("2xl:grid-cols-5");
     expect(checksGrid.className).not.toContain("lg:grid-cols-5");
   });
+
+  it("gives cyber debate persona toggle buttons accessible touch targets and aligns LoRA My Rules copy in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    const personaButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>("button[data-persona-chip]"),
+    );
+    expect(personaButtons.length).toBeGreaterThanOrEqual(4);
+    for (const button of personaButtons) {
+      expect(button).toHaveClass("inline-flex", "min-h-9", "md:min-h-8");
+    }
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.forgeSourceRules),
+    ).toBeVisible();
+    expect(zhCN.modelArenaForge.forgeSourceRules).toContain(
+      zhCN.settings.myRules,
+    );
+    expect(zhCN.modelArenaForge.forgeSourceRules).not.toContain("My Rules");
+  });
 });

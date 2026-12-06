@@ -27,6 +27,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { ambientRecallStrings as m } from "./ambient-recall.messages";
+import { AmbientToggleSwitch } from "./ambient-toggle-switch";
 import type { AmbientRecallApi } from "./api";
 import {
   screenRecallSearchQueryOptions,
@@ -283,36 +284,18 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             </p>
           </div>
 
-          <button
-            aria-checked={config.enabled}
-            aria-label={t(m.recallMasterLabel)}
-            className={cn(
-              "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-              config.enabled
-                ? "border-transparent bg-primary"
-                : "border-border-hover bg-muted",
-            )}
+          <AmbientToggleSwitch
+            checked={config.enabled}
             disabled={updateConfig.isPending}
-            onClick={() => {
+            label={t(m.recallMasterLabel)}
+            onCheckedChange={(enabled) => {
               setMutationError(null);
               updateConfig.mutate(
-                { enabled: !config.enabled },
+                { enabled },
                 { onError: reportMutationError },
               );
             }}
-            role="switch"
-            type="button"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "inline-block size-3.5 rounded-full shadow-sm transition-transform duration-150 motion-reduce:transition-none",
-                config.enabled
-                  ? "translate-x-4 bg-primary-foreground"
-                  : "translate-x-0.5 bg-foreground/75",
-              )}
-            />
-          </button>
+          />
         </div>
 
         <p className="mt-2 text-xs text-muted-foreground">
