@@ -7,12 +7,16 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { defineGlobalProperty } from "@/test/global-properties";
 
+import {
+  tenantRoomActivityQueryKey,
+  tenantRoomsQueryKey,
+} from "../room-queries";
 import { DirectRoomWorkItemsPanel } from "./direct-room-work-items-panel";
 import { workItemStatusBadgeClassName } from "./direct-room-work-item-inspector";
 import { createRoomProjection } from "./room-projection";
@@ -163,7 +167,7 @@ describe("Direct Room assigned background Work Items", () => {
     expect(partitioned.other.map((item) => item.id)).toEqual(["wi-open"]);
   });
 
-  it("renders the top live task bar in a Direct Room with messages and opens task inspection on click", async () => {
+  it("retires the top task bar in non-empty Direct Rooms and surfaces deduplicated running/waiting tasks in the unified bottom dock", async () => {
     const fixture = createTestTeamHubRuntime();
     const runningTask = makeWorkItem({
       id: "workitem-live-1",
@@ -171,23 +175,42 @@ describe("Direct Room assigned background Work Items", () => {
       origin_room_name: "Release War Room",
       title: "Ship release candidate checks",
     });
-    const secondTask = makeWorkItem({
-      id: "workitem-live-2",
-      origin_room_id: "room-dm-another-me",
-      origin_room_name: "Another Me",
-      state: "waiting",
-      task_execution: {
-        ...runningTask.task_execution!,
-        status: "waiting_for_approval",
-      },
-      title: "Verify production migration",
-    });
+    const workItemsFetch = vi.fn(() => ({
+      items: [runningTask],
+      page: { has_more: false },
+    }));
 
     fixture.server
-      .on("GET", "/v0/rooms/{roomId}/work-items", ({ params }) => ({
-        items:
-          params.roomId === "room-dm-codex" ? [runningTask, secondTask] : [],
-        page: { has_more: false },
+      .on("GET", "/v0/rooms/{roomId}/work-items", workItemsFetch)
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+        failed_room_ids: [],
+        running_room_ids: [],
+        running_tasks: [
+          {
+            assignee_agent_id: "actor-codex",
+            assignee_name: "Codex",
+            assignee_room_id: "room-dm-codex",
+            latest_summary: "Checking release gates…",
+            origin_room_id: "room-all",
+            started_at: "2026-12-05T03:45:00Z",
+            status: "running",
+            task_id: runningTask.id,
+            title: runningTask.title,
+            work_item_id: runningTask.id,
+          },
+          {
+            assignee_agent_id: "actor-codex",
+            assignee_name: "Codex",
+            assignee_room_id: "room-dm-codex",
+            latest_summary: "Waiting for migration sign-off",
+            origin_room_id: "room-dm-codex",
+            started_at: "2026-12-05T03:50:00Z",
+            status: "waiting_for_approval",
+            task_id: "workitem-live-2",
+            title: "Verify production migration",
+            work_item_id: "workitem-live-2",
+          },
+        ],
       }))
       .on("GET", "/v0/work-items/{workItemId}", () => runningTask)
       .on("GET", "/v0/tasks/{taskId}/execution", () => ({
@@ -225,28 +248,48 @@ describe("Direct Room assigned background Work Items", () => {
         history_items: [],
       }));
 
+    const queryClient = testQueryClient();
+    queryClient.setQueryData(tenantRoomsQueryKey("tenant-northstar"), {
+      items: [
+        {
+          id: "room-all",
+          kind: "room",
+          name: "Release War Room",
+        },
+      ],
+      page: { has_more: false },
+    });
+
     await renderRoomChat(
       fixture,
-      testQueryClient(),
+      queryClient,
       "/t/tenant-northstar/rooms/room-dm-codex/chat",
     );
 
-    const bar = await screen.findByTestId("direct-room-active-work-items-bar");
-    expect(bar).toHaveTextContent("2 active background tasks");
-    expect(bar).toHaveTextContent("Ship release candidate checks");
-    expect(bar).toHaveTextContent("From Release War Room");
-    expect(bar).toHaveTextContent("Running");
+    const warningRow = await screen.findByTestId("room-execution-warning-row");
+    expect(warningRow).toHaveTextContent("1 waiting for approval · 2 tasks");
+    expect(
+      screen.queryByTestId("direct-room-active-work-items-bar"),
+    ).not.toBeInTheDocument();
+    // Non-empty Direct Rooms do not run the redundant 10s useRoomWorkItems poll.
+    expect(workItemsFetch).not.toHaveBeenCalled();
 
-    // Expanding reveals the second active task.
-    fireEvent.click(screen.getByRole("button", { name: "Show all (2)" }));
-    expect(bar).toHaveTextContent("Verify production migration");
-    expect(bar).toHaveTextContent("From Another Me");
-    expect(bar).toHaveTextContent("Waiting for approval");
-
-    // Clicking an active managed task opens the lazy-loaded TaskConversationDialog.
+    // Opening the popover shows waiting approval pinned first and resolves cross-room origin name.
     fireEvent.click(
       screen.getByRole("button", {
-        name: "Inspect Ship release candidate checks",
+        name: "Review background tasks waiting for approval",
+      }),
+    );
+    const popover = screen.getByTestId("background-tasks-popover");
+    expect(popover).toHaveTextContent("Verify production migration");
+    expect(popover).toHaveTextContent("Waiting for approval");
+    expect(popover).toHaveTextContent("Ship release candidate checks");
+    expect(popover).toHaveTextContent("From Release War Room");
+
+    // Clicking a task opens the lazy-loaded TaskConversationDialog.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Open task Ship release candidate checks",
       }),
     );
     expect(
@@ -415,10 +458,16 @@ describe("Direct Room assigned background Work Items", () => {
     ).toBeVisible();
   });
 
-  it("refreshes the Room Work Items query when a work_item.changed Room Event arrives", async () => {
+  it("refreshes the Room Work Items and Tenant Room Activity queries when a work_item.changed Room Event arrives", async () => {
     const queryClient = testQueryClient();
     const key = roomWorkItemsQueryKey("tenant-northstar", "room-dm-codex");
+    const activityKey = tenantRoomActivityQueryKey("tenant-northstar");
     queryClient.setQueryData(key, { items: [], page: { has_more: false } });
+    queryClient.setQueryData(activityKey, {
+      failed_room_ids: [],
+      running_room_ids: [],
+      running_tasks: [],
+    });
 
     const projection = createRoomProjection({
       initialRoomSeq: 1,
@@ -448,6 +497,7 @@ describe("Direct Room assigned background Work Items", () => {
     });
 
     expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(activityKey)?.isInvalidated).toBe(true);
   });
 
   it("classifies stopped, failed, and legacy idle managed tasks as recently completed and paginates them", async () => {

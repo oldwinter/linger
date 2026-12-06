@@ -14,6 +14,7 @@ import { cn } from "@/lib/cn";
 
 import { projectRuntimeChatPresentation } from "../runtime-status/runtime-presentation-events";
 import { roomRuntimePresentationEventsQueryOptions } from "../runtime-status/runtime-presentation-events-query";
+import { runtimeStatusMessages } from "../runtime-status/runtime-status.messages";
 import { latestPlan, type SteerPlanStep } from "../steer-run";
 import { steerRunMessages } from "../steer-run.messages";
 import type { MessageComposition } from "./message-composer";
@@ -22,9 +23,12 @@ import { liveRunCapsuleMessages as m } from "./live-run-capsule.messages";
 export interface LiveRunDetailsPanelProps {
   client: TeamHubClient;
   onSendSteer: (composition: MessageComposition) => Promise<void> | void;
+  onViewActivity?: () => void;
   roomId: string;
   roomKind?: "direct" | "room" | "thread";
   run: TeamHubRunStatus;
+  /** Surfaces the Activity button inside the panel header on narrow containers. */
+  showNarrowActivityAction?: boolean;
   streamedEvents?: readonly TeamHubRuntimePresentationEventRecord[];
   tenantId: string;
 }
@@ -39,9 +43,11 @@ const EMPTY_EVENTS: readonly TeamHubRuntimePresentationEventRecord[] = [];
 export function LiveRunDetailsPanel({
   client,
   onSendSteer,
+  onViewActivity,
   roomId,
   roomKind = "room",
   run,
+  showNarrowActivityAction = false,
   streamedEvents = EMPTY_EVENTS,
   tenantId,
 }: LiveRunDetailsPanelProps) {
@@ -133,6 +139,23 @@ export function LiveRunDetailsPanel({
       className="mt-1 space-y-2.5 rounded-xl border border-border bg-app-surface-soft/50 px-3 py-2.5"
       data-testid="live-run-details-panel"
     >
+      {showNarrowActivityAction && onViewActivity ? (
+        <div className="hidden items-center justify-between gap-2 @max-[520px]:flex">
+          <span className="truncate text-xs font-medium text-foreground">
+            {run.agent.display_name}
+          </span>
+          <button
+            className="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+            onClick={onViewActivity}
+            title={t(runtimeStatusMessages.openAgentActivity, {
+              name: run.agent.display_name,
+            })}
+            type="button"
+          >
+            {t(runtimeStatusMessages.activity)}
+          </button>
+        </div>
+      ) : null}
       {steps.length > 0 ? (
         <ol
           aria-label={t(steerRunMessages.runPlan)}

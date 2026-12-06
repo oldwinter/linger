@@ -11,8 +11,7 @@ import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer } from "./message-composer";
 import type { MessageDocumentOption } from "./message-composer-references";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
-import { BackgroundTasksIndicator } from "./background-tasks-indicator";
-import { AgentStreamingStatusDock } from "./message-timeline";
+import { RoomExecutionDock } from "./message-timeline";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { RoomComposerDock } from "./room-composer-dock";
 import { composerMessages } from "./composer.messages";
@@ -98,6 +97,7 @@ export function RoomChatComposerSection({
     interactions,
     mentionOptions,
     reserveDockSlot,
+    roomNamesById,
     skillOptions,
     updateVoiceLiveDraft,
   } = state;
@@ -203,9 +203,21 @@ export function RoomChatComposerSection({
     shareableDocuments.isError &&
     dismissedDocsErrorKey !== shareableDocuments.errorUpdatedAt;
 
+  const backgroundTaskControls = useMemo(
+    () => ({
+      client,
+      roomId,
+      roomNamesById,
+      tenantId,
+    }),
+    [client, roomId, roomNamesById, tenantId],
+  );
+
   const statusDock = (
-    <AgentStreamingStatusDock
+    <RoomExecutionDock
       {...dock}
+      backgroundTaskControls={backgroundTaskControls}
+      backgroundTasks={backgroundTasks}
       liveRunControls={{
         client,
         onSendSteer: sendMessage,
@@ -218,15 +230,6 @@ export function RoomChatComposerSection({
 
   return room.participation === "left" ? null : (
     <RoomComposerDock
-      floatingHeader={
-        <BackgroundTasksIndicator
-          client={client}
-          dockVisible={dockVisible || reserveDockSlot}
-          roomId={roomId}
-          tasks={backgroundTasks}
-          tenantId={tenantId}
-        />
-      }
       onRetry={() => void agentDirectory.refetch()}
       outboxError={delivery.outboxError}
       state={directPeerState}
@@ -284,14 +287,15 @@ export function RoomChatComposerSection({
         onDocumentQueryChange={onDocumentQueryChange}
         onLoadMoreDocuments={onLoadMoreDocuments}
         roomMemberIds={roomMemberIds}
-        onDraftStateChange={(draft) =>
+        onDraftStateChange={(draft) => {
+          const stored = readRoomComposerDraft(draftScope);
           writeRoomComposerDraft(draftScope, {
             ...draft,
-            // Material selection owns this field. A late ASR drain must
-            // not restore excerpts removed/replaced while it was pending.
-            voiceMaterials: readRoomComposerDraft(draftScope).voiceMaterials,
-          })
-        }
+            // Reply context and material selection own their own fields.
+            contextMessages: stored.contextMessages,
+            voiceMaterials: stored.voiceMaterials,
+          });
+        }}
         onVoiceModePresentation={updateVoiceLiveDraft}
         onCancelAttachment={delivery.cancelAttachment}
         onOpenDocumentContext={navigation.openDocumentContext}

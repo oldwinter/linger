@@ -546,9 +546,14 @@ function ThreadPanelContent({
           initialValue={initialDraft.body}
           mentionOptions={mentionOptions}
           onCancelAttachment={conversation.delivery.cancelAttachment}
-          onDraftStateChange={(draft) =>
-            writeRoomComposerDraft(draftScope, draft)
-          }
+          onDraftStateChange={(draft) => {
+            const stored = readRoomComposerDraft(draftScope);
+            writeRoomComposerDraft(draftScope, {
+              ...draft,
+              contextMessages: stored.contextMessages,
+              voiceMaterials: stored.voiceMaterials,
+            });
+          }}
           onSend={sendReply}
           onStageAttachment={conversation.delivery.stageAttachment}
           placeholder={

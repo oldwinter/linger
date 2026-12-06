@@ -304,6 +304,95 @@ describe("Room drafts", () => {
       ),
     ).toBeNull();
   });
+
+  it("persists reply-to contextMessages without requiring body text, bounds huge excerpts, and isolates by scope", () => {
+    const quoted = contextMessageFixture({
+      id: "msg-reply-1",
+      raw_message: "Ship the dock refactor first.",
+    });
+
+    writeRoomComposerDraft(firstRoom, {
+      ...textDraft(""),
+      contextMessages: [quoted],
+    });
+
+    expect(readRoomComposerDraft(firstRoom).contextMessages).toEqual([quoted]);
+    expect(
+      readRoomComposerDraft({ ...firstRoom, roomId: "room-2" }).contextMessages,
+    ).toBeUndefined();
+    expect(
+      readRoomComposerDraft({ ...firstRoom, threadId: "thread-1" })
+        .contextMessages,
+    ).toBeUndefined();
+
+    // Clearing contextMessages when body is empty removes the storage entry.
+    writeRoomComposerDraft(firstRoom, {
+      ...textDraft(""),
+      contextMessages: [],
+    });
+    expect(
+      window.localStorage.getItem(
+        "linger.room-composer-draft:account-1:tenant-1:room-1",
+      ),
+    ).toBeNull();
+
+    // Very large quoted messages are bounded to protect localStorage quota.
+    const huge = contextMessageFixture({
+      id: "msg-huge",
+      raw_message: "x".repeat(10_000),
+    });
+    writeRoomComposerDraft(firstRoom, {
+      ...textDraft("Follow up"),
+      contextMessages: [huge],
+    });
+    const restored = readRoomComposerDraft(firstRoom);
+    expect(restored.body).toBe("Follow up");
+    expect(restored.contextMessages).toHaveLength(1);
+    expect(restored.contextMessages?.[0]?.id).toBe("msg-huge");
+    expect(restored.contextMessages?.[0]?.raw_message.length).toBe(4_000);
+  });
+
+  it("parses legacy v3 payloads without contextMessages and discards malformed contextMessages", () => {
+    window.localStorage.setItem(
+      "linger.room-composer-draft:account-1:tenant-1:room-1",
+      JSON.stringify({
+        body: "Legacy v3 draft",
+        documentContexts: [],
+        documentReferences: [],
+        format: "linger-composer-draft-v3",
+        mentions: [],
+        skillReferences: [],
+      }),
+    );
+
+    const legacy = readRoomComposerDraft(firstRoom);
+    expect(legacy.body).toBe("Legacy v3 draft");
+    expect(legacy.contextMessages).toBeUndefined();
+
+    window.localStorage.setItem(
+      "linger.room-composer-draft:account-1:tenant-1:room-1",
+      JSON.stringify({
+        body: "Malformed context",
+        contextMessages: [
+          { id: "broken-missing-author" },
+          contextMessageFixture({
+            id: "msg-valid",
+            raw_message: "Valid quote",
+          }),
+        ],
+        documentContexts: [],
+        documentReferences: [],
+        format: "linger-composer-draft-v3",
+        mentions: [],
+        skillReferences: [],
+      }),
+    );
+
+    const cleaned = readRoomComposerDraft(firstRoom);
+    expect(cleaned.contextMessages?.map((message) => message.id)).toEqual([
+      "msg-valid",
+    ]);
+  });
 });
 
 describe("roomsWithDrafts", () => {
@@ -388,6 +477,25 @@ function textDraft(body: string) {
 
 function historyEntry(body: string) {
   return { body, documentReferences: [], mentions: [], skillReferences: [] };
+}
+
+function contextMessageFixture(overrides: { id: string; raw_message: string }) {
+  return {
+    attachments: [],
+    author: {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: "tenant-1",
+    },
+    created_at: "2026-12-06T10:00:00Z",
+    id: overrides.id,
+    message_kind: "conversation" as const,
+    raw_message: overrides.raw_message,
+    room_id: "room-1",
+    segments: [{ content: overrides.raw_message, type: "text" as const }],
+    tenant_id: "tenant-1",
+  };
 }
 
 function createTestStorage(): Storage {

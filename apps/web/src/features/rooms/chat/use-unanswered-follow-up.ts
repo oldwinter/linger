@@ -104,7 +104,12 @@ export function useUnansweredFollowUp({
         mentionOptions: options,
       } = live.current;
       const draft = readRoomComposerDraft(scope);
-      if (draft.body.trim() || draft.voiceMaterials?.length) return;
+      if (
+        draft.body.trim() ||
+        draft.voiceMaterials?.length ||
+        draft.contextMessages?.length
+      )
+        return;
       if (live.current.selectedContextMessages.length > 0) return;
       const actor = options.find((item) => item.id === naming.actorId);
       if (!actor) return;

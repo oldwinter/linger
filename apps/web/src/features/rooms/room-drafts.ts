@@ -2,7 +2,10 @@ import type {
   TeamHubMessageDocumentReference,
   TeamHubMessageSkillReference,
 } from "@/features/teamhub/teamhub-message-content";
-import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubActorRef,
+  TeamHubMessage,
+} from "@/features/teamhub/teamhub-types";
 import { isRecord } from "@linger/service-kit";
 
 const roomComposerDraftPrefix = "linger.room-composer-draft:";
@@ -13,6 +16,8 @@ const composerHistoryLimit = 50;
 // Pasted logs and documents stay out of history, so a scope holds at most
 // about 100K characters and history cannot crowd drafts out of storage.
 const composerHistoryEntryMaxLength = 2_000;
+const draftContextMessagesLimit = 10;
+const draftContextMessageBodyMaxLength = 4_000;
 
 export interface RoomDraftScope {
   accountId: string;
@@ -22,6 +27,7 @@ export interface RoomDraftScope {
 }
 
 export interface RoomComposerDraft {
+  contextMessages?: TeamHubMessage[];
   voiceMaterials?: VoiceDocumentSelection[];
   documentContexts: RoomComposerDocumentContext[];
   body: string;
@@ -95,16 +101,27 @@ export function writeRoomComposerDraft(
 ) {
   try {
     const storage = resolveLocalStorage();
+    const contextMessages = draft.contextMessages
+      ?.filter(isDraftContextMessage)
+      .slice(0, draftContextMessagesLimit)
+      .map(sanitizeDraftContextMessage);
     if (
       !draft.body &&
       draft.documentContexts.length === 0 &&
-      !draft.voiceMaterials?.length
+      !draft.voiceMaterials?.length &&
+      !contextMessages?.length
     ) {
       storage?.removeItem(roomComposerDraftKey(scope));
     } else {
+      const { contextMessages: _discarded, ...rest } = draft;
+      void _discarded;
       storage?.setItem(
         roomComposerDraftKey(scope),
-        JSON.stringify({ ...draft, format: composerDraftFormat }),
+        JSON.stringify({
+          ...rest,
+          ...(contextMessages?.length ? { contextMessages } : {}),
+          format: composerDraftFormat,
+        }),
       );
     }
   } catch {
@@ -284,6 +301,14 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
       return emptyComposerDraft();
     }
     return {
+      ...(Array.isArray(candidate.contextMessages)
+        ? {
+            contextMessages: candidate.contextMessages
+              .filter(isDraftContextMessage)
+              .slice(0, draftContextMessagesLimit)
+              .map(sanitizeDraftContextMessage),
+          }
+        : {}),
       ...(Array.isArray(candidate.voiceMaterials)
         ? {
             voiceMaterials: candidate.voiceMaterials
@@ -392,4 +417,48 @@ function isSkillReference(
     typeof value.target === "string" &&
     typeof value.token === "string"
   );
+}
+
+function isDraftContextMessage(value: unknown): value is TeamHubMessage {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    value.id.length > 0 &&
+    typeof value.tenant_id === "string" &&
+    value.tenant_id.length > 0 &&
+    typeof value.room_id === "string" &&
+    value.room_id.length > 0 &&
+    isActorReference(value.author) &&
+    (value.message_kind === "conversation" ||
+      value.message_kind === "room_notice" ||
+      value.message_kind === "agent_runtime") &&
+    typeof value.raw_message === "string" &&
+    typeof value.created_at === "string"
+  );
+}
+
+function sanitizeDraftContextMessage(message: TeamHubMessage): TeamHubMessage {
+  const rawMessage =
+    message.raw_message.length > draftContextMessageBodyMaxLength
+      ? message.raw_message.slice(0, draftContextMessageBodyMaxLength)
+      : message.raw_message;
+  return {
+    attachments: [],
+    author: {
+      display_name: message.author.display_name,
+      id: message.author.id,
+      kind: message.author.kind,
+      tenant_id: message.author.tenant_id,
+    },
+    created_at: message.created_at,
+    id: message.id,
+    message_kind: message.message_kind,
+    raw_message: rawMessage,
+    room_id: message.room_id,
+    ...(typeof message.room_seq === "number"
+      ? { room_seq: message.room_seq }
+      : {}),
+    segments: [{ content: rawMessage, type: "text" }],
+    tenant_id: message.tenant_id,
+  };
 }
