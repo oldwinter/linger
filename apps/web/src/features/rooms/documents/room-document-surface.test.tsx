@@ -61,6 +61,7 @@ import { meetingsMessages } from "@/features/memory/meetings.messages";
 import { libraryMessages } from "@/features/library/library.messages";
 import { workItemsMessages } from "@/features/work-items/work-items.messages";
 import { commonMessages } from "@/i18n/common.messages";
+import { wikiLivingMessages } from "@/features/wiki/wiki-living.messages";
 import { wikiMessages } from "@/features/wiki/wiki.messages";
 
 // PDF canvas rendering belongs to its adapter tests, not Document controls.
@@ -482,6 +483,15 @@ describe("Unified Document legacy convergence", () => {
     ) as HTMLElement;
     expect(within(actions).getAllByRole("button")).toEqual([
       screen.getByRole("button", { name: "Table of contents" }),
+      screen.getByRole("button", {
+        name: translate(wikiLivingMessages.askAboutPage),
+      }),
+      screen.getByRole("button", {
+        name: translate(wikiLivingMessages.dispatchToAgent),
+      }),
+      screen.getByRole("button", {
+        name: translate(wikiLivingMessages.evolutionTimeline),
+      }),
       screen.getByRole("button", { name: "Copy link" }),
       screen.getByRole("button", {
         name: translate(meetingsMessages.sendToRoom),
@@ -527,6 +537,15 @@ describe("Unified Document legacy convergence", () => {
     ) as HTMLElement;
     expect(within(actions).getAllByRole("button")).toEqual([
       screen.getByRole("button", { name: "Table of contents" }),
+      screen.getByRole("button", {
+        name: translate(wikiLivingMessages.askAboutPage),
+      }),
+      screen.getByRole("button", {
+        name: translate(wikiLivingMessages.dispatchToAgent),
+      }),
+      screen.getByRole("button", {
+        name: translate(wikiLivingMessages.evolutionTimeline),
+      }),
       screen.getByRole("button", { name: "Copy link" }),
       screen.getByRole("button", {
         name: translate(meetingsMessages.sendToRoom),
