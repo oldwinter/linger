@@ -13,6 +13,7 @@ WITH candidate AS (
           WHERE effect.task_id=work_items.id
             AND effect.generation=work_items.task_execution_generation
             AND effect.operation='cleanup_runtime'
+            AND effect.status IN ('pending','dispatching')
             AND (
               effect.status='pending'
               OR (effect.status='dispatching' AND effect.lease_expires_at<=clock_timestamp())
@@ -44,20 +45,26 @@ SELECT ceil(GREATEST(0, EXTRACT(EPOCH FROM (min(ready.ready_at)-clock_timestamp(
 FROM (
   SELECT GREATEST(
            item.task_next_reconcile_at,
-           COALESCE(item.task_lease_expires_at,'-infinity'::timestamptz),
-           CASE WHEN item.task_execution_status='running' THEN '-infinity'::timestamptz ELSE cleanup.ready_at END
+           COALESCE(item.task_lease_expires_at,'-infinity'::timestamptz)
          ) AS ready_at
   FROM work_items item
-  LEFT JOIN LATERAL (
-    SELECT min(CASE WHEN effect.status='pending' THEN '-infinity'::timestamptz ELSE effect.lease_expires_at END) AS ready_at
-    FROM task_effects effect
-    WHERE effect.task_id=item.id
-      AND effect.generation=item.task_execution_generation
-      AND effect.operation='cleanup_runtime'
-      AND (effect.status='pending' OR (effect.status='dispatching' AND effect.lease_expires_at IS NOT NULL))
-  ) cleanup ON true
   WHERE item.task_execution_generation IS NOT NULL
-    AND (item.task_execution_status='running' OR cleanup.ready_at IS NOT NULL)
+    AND item.task_execution_status='running'
+  UNION ALL
+  SELECT GREATEST(
+           item.task_next_reconcile_at,
+           COALESCE(item.task_lease_expires_at,'-infinity'::timestamptz),
+           CASE WHEN effect.status='pending' THEN '-infinity'::timestamptz ELSE effect.lease_expires_at END
+         ) AS ready_at
+  FROM task_effects effect
+  JOIN work_items item
+    ON item.id=effect.task_id
+   AND item.task_execution_generation=effect.generation
+  WHERE effect.operation='cleanup_runtime'
+    AND effect.status IN ('pending','dispatching')
+    AND (effect.status='pending' OR effect.lease_expires_at IS NOT NULL)
+    AND item.task_execution_generation IS NOT NULL
+    AND item.task_execution_status<>'running'
 ) ready
 HAVING min(ready.ready_at) IS NOT NULL;
 

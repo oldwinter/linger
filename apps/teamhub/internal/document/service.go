@@ -241,11 +241,11 @@ func (s *Service) List(ctx context.Context, input ListInput) (Page[Document], er
 		page.HasMore = true
 		listed = listed[:input.Limit]
 	}
-	for _, item := range listed {
-		value, getErr := get(ctx, tx, input.AccountID, item.ID)
-		if getErr != nil {
-			return Page[Document]{}, getErr
-		}
+	hydrated, err := getMany(ctx, tx, input.AccountID, listedDocumentIDs(listed))
+	if err != nil {
+		return Page[Document]{}, err
+	}
+	for _, value := range hydrated {
 		if input.View != ViewShareable || canBindDocumentForAccess(value.AccessV2) {
 			page.Items = append(page.Items, value)
 		}
@@ -305,13 +305,11 @@ func (s *Service) ListRoom(ctx context.Context, input ListRoomInput) (Page[Docum
 		page.HasMore = true
 		listed = listed[:input.Limit]
 	}
-	for _, item := range listed {
-		value, getErr := get(ctx, tx, input.AccountID, item.ID)
-		if getErr != nil {
-			return Page[Document]{}, getErr
-		}
-		page.Items = append(page.Items, value)
+	hydrated, err := getMany(ctx, tx, input.AccountID, listedDocumentIDs(listed))
+	if err != nil {
+		return Page[Document]{}, err
 	}
+	page.Items = hydrated
 	if page.HasMore {
 		last := listed[len(listed)-1]
 		page.NextCursor, err = encodeCursor(cursorState{
@@ -366,13 +364,11 @@ func (s *Service) ListPersonalWiki(ctx context.Context, input ListPersonalWikiIn
 		page.HasMore = true
 		listed = listed[:input.Limit]
 	}
-	for _, item := range listed {
-		value, getErr := get(ctx, tx, input.AccountID, item.ID)
-		if getErr != nil {
-			return Page[Document]{}, getErr
-		}
-		page.Items = append(page.Items, value)
+	hydrated, err := getMany(ctx, tx, input.AccountID, listedDocumentIDs(listed))
+	if err != nil {
+		return Page[Document]{}, err
 	}
+	page.Items = hydrated
 	if page.HasMore {
 		last := listed[len(listed)-1]
 		page.NextCursor, err = encodeCursor(cursorState{
@@ -458,16 +454,21 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (Page[Document]
 		page.HasMore = true
 		hits = hits[:input.Limit]
 	}
-	for _, hit := range hits {
-		// The Human reads every active Document and the page query and get share
-		// one snapshot, so every hit is readable.
-		value, getErr := get(ctx, tx, input.AccountID, hit.ID)
-		if getErr != nil {
-			return Page[Document]{}, getErr
-		}
-		value.SearchMatch = &hit.Match
-		page.Items = append(page.Items, value)
+	hitIDs := make([]string, len(hits))
+	for i, hit := range hits {
+		hitIDs[i] = hit.ID
 	}
+	// The Human reads every active Document and the page query and getMany share
+	// one snapshot, so every hit is readable.
+	hydrated, err := getMany(ctx, tx, input.AccountID, hitIDs)
+	if err != nil {
+		return Page[Document]{}, err
+	}
+	for i := range hydrated {
+		match := hits[i].Match
+		hydrated[i].SearchMatch = &match
+	}
+	page.Items = hydrated
 	if page.HasMore {
 		last := hits[len(hits)-1]
 		page.NextCursor, err = encodeCursor(cursorState{
@@ -482,6 +483,14 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (Page[Document]
 		return Page[Document]{}, err
 	}
 	return page, nil
+}
+
+func listedDocumentIDs(listed []listedDocument) []string {
+	ids := make([]string, len(listed))
+	for i, item := range listed {
+		ids[i] = item.ID
+	}
+	return ids
 }
 
 func searchFilterKey(input SearchInput) (string, error) {
