@@ -446,6 +446,7 @@ func (l *Library) Close() {
 	l.closed = true
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
+		l.progressTimer = nil
 	}
 	l.cancelAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
@@ -2401,6 +2402,12 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	l.reconcileProbes(&snapshot)
 	l.publishMu.Lock()
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		l.publishMu.Unlock()
+		l.refreshMu.Unlock()
+		return
+	}
 	key := loadedKey(snapshot)
 	changed := l.loaded != nil && *l.loaded != key
 	l.loaded = &key
@@ -2409,14 +2416,19 @@ func (l *Library) phaseStarted(event libraryEvent) {
 		l.postSettleSnapshot = true
 	}
 	l.signalLocked()
+	var toPublish *wire.LocalModelsSnapshot
 	if event.Phase == "load" {
-		l.publishProgressLocked()
+		published := l.prepareProgressPublishLocked()
+		toPublish = &published
 	} else {
-		l.publishThrottledLocked()
+		toPublish = l.prepareThrottledPublishLocked()
 	}
 	l.mu.Unlock()
-	l.publishMu.Unlock()
 	l.refreshMu.Unlock()
+	if toPublish != nil {
+		l.publish(*toPublish)
+	}
+	l.publishMu.Unlock()
 	// A model unloaded first leaves Pi's catalog.
 	if changed {
 		l.runtimeChanged()
@@ -2434,53 +2446,65 @@ func (l *Library) applyProgressEvent(event libraryEvent, immediate bool) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.current == nil || !applyProgress(l.current, event) {
+	if l.closed || l.current == nil || !applyProgress(l.current, event) {
+		l.mu.Unlock()
 		return
 	}
 	l.signalLocked()
+	var toPublish *wire.LocalModelsSnapshot
 	if immediate {
-		l.publishProgressLocked()
-		return
+		published := l.prepareProgressPublishLocked()
+		toPublish = &published
+	} else {
+		toPublish = l.prepareThrottledPublishLocked()
 	}
-	l.publishThrottledLocked()
+	l.mu.Unlock()
+	if toPublish != nil {
+		l.publish(*toPublish)
+	}
 }
 
-// publishThrottledLocked publishes current now, or when the progress
-// interval since the last publish ends. It runs with publishMu and mu held.
-func (l *Library) publishThrottledLocked() {
+// prepareThrottledPublishLocked returns a cloned snapshot to publish now if
+// the progress interval since the last publish has elapsed, or schedules a
+// flush timer and returns nil. It runs with publishMu and mu held; the caller
+// invokes l.publish outside mu.
+func (l *Library) prepareThrottledPublishLocked() *wire.LocalModelsSnapshot {
 	wait := l.progressInterval - l.now().Sub(l.lastProgress)
 	if wait <= 0 {
-		l.publishProgressLocked()
-		return
+		snapshot := l.prepareProgressPublishLocked()
+		return &snapshot
 	}
-	if l.progressTimer == nil {
+	if l.progressTimer == nil && !l.closed {
 		l.progressTimerID++
 		id := l.progressTimerID
 		l.progressTimer = time.AfterFunc(wait, func() { l.flushProgress(id) })
 	}
+	return nil
 }
 
 func (l *Library) flushProgress(id uint64) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.ctx.Err() != nil || l.current == nil || l.progressTimer == nil || l.progressTimerID != id {
+	if l.closed || l.ctx.Err() != nil || l.current == nil || l.progressTimer == nil || l.progressTimerID != id {
+		l.mu.Unlock()
 		return
 	}
-	l.publishProgressLocked()
+	published := l.prepareProgressPublishLocked()
+	l.mu.Unlock()
+	l.publish(published)
 }
 
-// publishProgressLocked runs with publishMu and mu held.
-func (l *Library) publishProgressLocked() {
+// prepareProgressPublishLocked clears the pending progress timer, updates
+// lastProgress, and clones current for publication after mu is released.
+// It runs with publishMu and mu held.
+func (l *Library) prepareProgressPublishLocked() wire.LocalModelsSnapshot {
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
 		l.progressTimer = nil
 	}
 	l.lastProgress = l.now()
-	snapshot := cloneSnapshot(*l.current)
-	l.publish(snapshot)
+	return cloneSnapshot(*l.current)
 }
 
 // applyProgress moves the progress line's model into downloading or
@@ -2631,8 +2655,8 @@ func (l *Library) applyDiskAdoptedJobs(jobs []diskLibraryJob) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed || l.current == nil || !l.current.Available {
+		l.mu.Unlock()
 		return
 	}
 	changed := false
@@ -2653,15 +2677,22 @@ func (l *Library) applyDiskAdoptedJobs(jobs []diskLibraryJob) {
 		}
 	}
 	if !changed {
+		l.mu.Unlock()
 		return
 	}
 	l.current.ObservedAt = l.now().UTC().Format(time.RFC3339Nano)
 	l.signalLocked()
+	var toPublish *wire.LocalModelsSnapshot
 	if immediate {
-		l.publishProgressLocked()
-		return
+		published := l.prepareProgressPublishLocked()
+		toPublish = &published
+	} else {
+		toPublish = l.prepareThrottledPublishLocked()
 	}
-	l.publishThrottledLocked()
+	l.mu.Unlock()
+	if toPublish != nil {
+		l.publish(*toPublish)
+	}
 }
 
 func applyDiskLibraryJob(snapshot *wire.LocalModelsSnapshot, job diskLibraryJob) (changed, immediate bool) {

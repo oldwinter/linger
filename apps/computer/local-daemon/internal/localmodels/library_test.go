@@ -1137,8 +1137,9 @@ func TestLoadPhaseStartedPublishesImmediatelyDespiteProgressThrottle(t *testing.
 	// publish would be delayed until after the fast failure below finishes.
 	library.publishMu.Lock()
 	library.mu.Lock()
-	library.publishProgressLocked()
+	seeded := library.prepareProgressPublishLocked()
 	library.mu.Unlock()
+	library.publish(seeded)
 	library.publishMu.Unlock()
 
 	failed := model(testModel, "failed")
@@ -1417,4 +1418,312 @@ func TestEngineForModelColdStartDiskFastPath(t *testing.T) {
 	if got := library.EngineForModel(strataModel); got != "polystrata" {
 		t.Fatalf("cold-start EngineForModel(strata) = %q, want polystrata", got)
 	}
+}
+
+// Regression test for DN-06: progress publish paths must release l.mu (and
+// l.refreshMu in phaseStarted) before invoking the potentially blocking Publish
+// callback so concurrent Snapshot() and Close() never deadlock or freeze.
+func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
+	assertCompletes := func(t *testing.T, what string, fn func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s blocked while Publish callback was in flight", what)
+		}
+	}
+
+	t.Run("applyProgressEvent", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "absent")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Second,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		progressDone := make(chan struct{})
+		go func() {
+			defer close(progressDone)
+			lib.applyProgressEvent(libraryEvent{
+				Event: "progress",
+				Phase: "download",
+				Model: json.RawMessage(`"` + testModel + `"`),
+				Done:  512,
+				Total: 1024,
+			}, true)
+		}()
+
+		select {
+		case <-publishCalled:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for applyProgressEvent to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during applyProgressEvent", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		assertCompletes(t, "Close during applyProgressEvent", func() {
+			lib.Close()
+		})
+
+		close(release)
+		select {
+		case <-progressDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("applyProgressEvent did not return after Publish unblocked")
+		}
+	})
+
+	t.Run("phaseStarted", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "absent")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Second,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		phaseDone := make(chan struct{})
+		go func() {
+			defer close(phaseDone)
+			lib.phaseStarted(libraryEvent{
+				Event: "phase",
+				Phase: "load",
+				Model: json.RawMessage(`"` + testModel + `"`),
+			})
+		}()
+
+		select {
+		case <-publishCalled:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for phaseStarted to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during phaseStarted", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		// Verify refreshMu was released before Publish by checking Refresh
+		// does not block waiting on phaseStarted's Publish (using a canceled ctx
+		// which acquires and immediately releases refreshMu).
+		assertCompletes(t, "Refresh lock acquisition during phaseStarted", func() {
+			lib.refreshMu.Lock()
+			lib.refreshMu.Unlock()
+		})
+		assertCompletes(t, "Close during phaseStarted", func() {
+			lib.Close()
+		})
+
+		close(release)
+		select {
+		case <-phaseDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("phaseStarted did not return after Publish unblocked")
+		}
+	})
+
+	t.Run("applyDiskAdoptedJobs", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "downloading")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Second,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		adoptDone := make(chan struct{})
+		go func() {
+			defer close(adoptDone)
+			lib.applyDiskAdoptedJobs([]diskLibraryJob{{
+				Model: testModel,
+				Kind:  "load",
+				Phase: "load",
+			}})
+		}()
+
+		select {
+		case <-publishCalled:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for applyDiskAdoptedJobs to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during applyDiskAdoptedJobs", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		assertCompletes(t, "Close during applyDiskAdoptedJobs", func() {
+			lib.Close()
+		})
+
+		close(release)
+		select {
+		case <-adoptDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("applyDiskAdoptedJobs did not return after Publish unblocked")
+		}
+	})
+
+	t.Run("flushProgress", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "absent")))
+
+		var (
+			blockMu       sync.Mutex
+			blockNext     bool
+			publishCalled = make(chan struct{}, 1)
+			release       = make(chan struct{})
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: 20 * time.Millisecond,
+			Publish: func(wire.LocalModelsSnapshot) {
+				blockMu.Lock()
+				shouldBlock := blockNext
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case publishCalled <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			},
+		})
+
+		lib.Refresh(context.Background())
+		// Seed lastProgress so the next throttled progress schedules flushProgress.
+		lib.publishMu.Lock()
+		lib.mu.Lock()
+		seeded := lib.prepareProgressPublishLocked()
+		lib.mu.Unlock()
+		lib.publish(seeded)
+		lib.publishMu.Unlock()
+
+		blockMu.Lock()
+		blockNext = true
+		blockMu.Unlock()
+
+		lib.applyProgressEvent(libraryEvent{
+			Event: "progress",
+			Phase: "download",
+			Model: json.RawMessage(`"` + testModel + `"`),
+			Done:  256,
+			Total: 1024,
+		}, false)
+
+		select {
+		case <-publishCalled:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for flushProgress timer to reach Publish")
+		}
+
+		assertCompletes(t, "Snapshot during flushProgress", func() {
+			snap := lib.Snapshot()
+			if snap == nil {
+				t.Error("Snapshot returned nil")
+			}
+		})
+		assertCompletes(t, "Close during flushProgress", func() {
+			lib.Close()
+		})
+
+		close(release)
+	})
 }
