@@ -84,8 +84,12 @@ function parse(snapshot: DocumentFileSnapshot) {
     new TextDecoder("utf-8", { fatal: true }).decode(snapshot.content),
   );
 }
+interface ResolvedImages {
+  nodes: ImageNode[];
+  expandedReferenceNodes: Set<ImageNode>;
+}
 // Resolve reference-style images before changing URLs. Preserve ordinary links and code.
-function images(tree: Tree): ImageNode[] {
+function images(tree: Tree): ResolvedImages {
   const definitions = new Map<string, { url: string; title?: string | null }>();
   for (const node of markdownNodes(tree)) {
     if (node.type !== "definition") continue;
@@ -93,21 +97,24 @@ function images(tree: Tree): ImageNode[] {
     if (!definitions.has(key))
       definitions.set(key, { url: node.url!, title: node.title });
   }
-  const result: ImageNode[] = [];
+  const nodes: ImageNode[] = [];
+  const expandedReferenceNodes = new Set<ImageNode>();
   for (const node of markdownNodes(tree)) {
     if (node.type === "imageReference") {
       const definition = definitions.get(node.identifier!.toUpperCase());
-      if (definition)
+      if (definition) {
         Object.assign(node, {
           type: "image",
           url: definition.url,
           title: definition.title,
         });
+        expandedReferenceNodes.add(node as ImageNode);
+      }
     }
-    if (node.type === "image") result.push(node as ImageNode);
-    if (result.length > 4096) throw invalid();
+    if (node.type === "image") nodes.push(node as ImageNode);
+    if (nodes.length > 4096) throw invalid();
   }
-  return result;
+  return { nodes, expandedReferenceNodes };
 }
 function removeImageDefinitions(tree: Tree): void {
   const linked = new Set<string>();
@@ -165,6 +172,42 @@ function encodeMarkdownUrlSegment(value: string): string {
     character === "(" ? "%28" : "%29",
   );
 }
+interface DecodedDataImage {
+  bytes: Buffer;
+  mediaType: string;
+  sha256?: string;
+}
+function createDataImageDecoder() {
+  const cache = new Map<string, DecodedDataImage>();
+  return {
+    decode(uri: string): DecodedDataImage {
+      let decoded = cache.get(uri);
+      if (decoded === undefined) {
+        decoded = decode(uri);
+        cache.set(uri, decoded);
+      }
+      return decoded;
+    },
+    decodeWithHash(uri: string): DecodedDataImage & { sha256: string } {
+      const decoded = this.decode(uri);
+      decoded.sha256 ??= hash(decoded.bytes);
+      return decoded as DecodedDataImage & { sha256: string };
+    },
+  };
+}
+function checkImageBytesWithinLimit(
+  nodes: readonly ImageNode[],
+  limitBytes: number,
+  onExceeded: () => never,
+): void {
+  let minimumBytes = 0;
+  for (const node of nodes) {
+    minimumBytes +=
+      Buffer.byteLength(node.url) +
+      (node.title ? Buffer.byteLength(node.title) : 0);
+    if (minimumBytes > limitBytes) onExceeded();
+  }
+}
 export function prepareDocumentSource(snapshot: DocumentFileSnapshot) {
   const source = playgroundFilePathSchema.parse(
     snapshot.filePath.startsWith("./playground/")
@@ -172,16 +215,25 @@ export function prepareDocumentSource(snapshot: DocumentFileSnapshot) {
       : "./playground/" + snapshot.filePath,
   );
   const tree = parse(snapshot);
+  const { nodes } = images(tree);
+  const decoder = createDataImageDecoder();
   let imageCount = 0;
   const sourceHash = hash(snapshot.content);
-  for (const node of images(tree)) {
+  const encodedSource = encodeURIComponent(source);
+  for (const node of nodes) {
     if (!/^data:/iu.test(node.url)) continue;
-    const { bytes } = decode(node.url);
-    node.url = `document-image:${hash(bytes)}?source=${encodeURIComponent(source)}&sha256=${sourceHash}`;
+    const { sha256 } = decoder.decodeWithHash(node.url);
+    node.url = `document-image:${sha256}?source=${encodedSource}&sha256=${sourceHash}`;
     imageCount++;
   }
   // Drop payloads used only by converted images, but preserve ordinary links.
   removeImageDefinitions(tree);
+  checkImageBytesWithinLimit(nodes, MAX_TEXT_BYTES, () => {
+    throw new DocumentImageError(
+      "document_text_too_large",
+      "Text after image extraction exceeds 1 MiB. Organize or split the text, not the images.",
+    );
+  });
   const markdown = processor.stringify(tree);
   const textBytes = Buffer.byteLength(markdown);
   if (textBytes > MAX_TEXT_BYTES)
@@ -201,18 +253,26 @@ export function prepareDocumentSource(snapshot: DocumentFileSnapshot) {
 // Callers install immutable image files before replacing the editable body.
 export function extractDocumentImages(snapshot: DocumentFileSnapshot) {
   const tree = parse(snapshot);
+  const { nodes } = images(tree);
+  const decoder = createDataImageDecoder();
   const files = new Map<string, Uint8Array>();
   const prefix = `${Array.from(path.posix.basename(snapshot.filePath)).slice(0, 20).join("")}.image-`;
-  for (const node of images(tree)) {
+  for (const node of nodes) {
     if (!/^data:/iu.test(node.url)) continue;
-    const { bytes, mediaType } = decode(node.url);
+    const { bytes, mediaType, sha256 } = decoder.decodeWithHash(node.url);
     const extension = mediaType === "image/jpeg" ? "jpg" : mediaType.slice(6);
-    const filename = `${prefix}${hash(bytes)}.${extension}`;
+    const filename = `${prefix}${sha256}.${extension}`;
     files.set(filename, bytes);
     node.url = encodeMarkdownUrlSegment(filename);
   }
   if (!files.size) return { content: snapshot.content, files };
   removeImageDefinitions(tree);
+  checkImageBytesWithinLimit(nodes, MAX_TEXT_BYTES, () => {
+    throw new DocumentImageError(
+      "document_text_too_large",
+      "Text after image extraction exceeds 1 MiB; organize the text, not the images.",
+    );
+  });
   const content = Buffer.from(processor.stringify(tree));
   if (content.length > MAX_TEXT_BYTES)
     throw new DocumentImageError(
@@ -232,7 +292,9 @@ export async function bundleDocumentImages<T extends DocumentFileSnapshot>(
 ): Promise<T> {
   if (!/\.(?:md|markdown)$/iu.test(snapshot.filePath)) return snapshot;
   const tree = parse(snapshot);
-  const nodes = images(tree);
+  const { nodes, expandedReferenceNodes } = images(tree);
+  const decoder = createDataImageDecoder();
+  const replacedNodes = new Set<ImageNode>();
   const sources = new Map<string, Promise<Map<string, string>>>();
   const locals = new Map<string, Promise<string>>();
   let changed = false;
@@ -242,6 +304,7 @@ export async function bundleDocumentImages<T extends DocumentFileSnapshot>(
     expandedBytes += Buffer.byteLength(uri);
     if (expandedBytes > MAX_BYTES) throw invalid();
     node.url = uri;
+    replacedNodes.add(node);
     changed = true;
   }
   async function read(filePath: string) {
@@ -257,7 +320,7 @@ export async function bundleDocumentImages<T extends DocumentFileSnapshot>(
   await concurrentImages(nodes, async (node) => {
     signal.throwIfAborted();
     if (node.url.startsWith("/") || /^file:/iu.test(node.url)) throw invalid();
-    if (/^data:/iu.test(node.url)) decode(node.url);
+    if (/^data:/iu.test(node.url)) decoder.decode(node.url);
     if (/^document-image:/iu.test(node.url)) {
       const match =
         /^document-image:([a-f0-9]{64})\?source=([^&]+)&sha256=([a-f0-9]{64})$/u.exec(
@@ -274,10 +337,10 @@ export async function bundleDocumentImages<T extends DocumentFileSnapshot>(
           const source = await read(sourcePath);
           if (hash(source.content) !== match[3]) throw invalid();
           const found = new Map<string, string>();
-          for (const image of images(parse(source)))
+          for (const image of images(parse(source)).nodes)
             if (/^data:/iu.test(image.url)) {
-              const decoded = decode(image.url);
-              found.set(hash(decoded.bytes), image.url);
+              const { sha256 } = decoder.decodeWithHash(image.url);
+              found.set(sha256, image.url);
             }
           return found;
         })();
@@ -316,6 +379,15 @@ export async function bundleDocumentImages<T extends DocumentFileSnapshot>(
     }
   });
   if (!changed) return snapshot;
+  for (const node of expandedReferenceNodes) {
+    if (!replacedNodes.has(node)) {
+      expandedBytes += Buffer.byteLength(node.url);
+    }
+    if (node.title) {
+      expandedBytes += Buffer.byteLength(node.title);
+    }
+    if (expandedBytes > MAX_BYTES) throw invalid();
+  }
   const content = Buffer.from(processor.stringify(tree));
   if (content.length > MAX_BYTES) throw invalid();
   return {

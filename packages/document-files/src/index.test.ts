@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   DocumentImageError,
   extractDocumentImages,
@@ -463,4 +463,126 @@ it("preserves single-tilde ranges without turning them into double-tilde striket
     expect(markdown).not.toContain("~~23℃");
     expect(markdown).toContain("~~deprecated~~");
   }
+});
+
+it("memoizes repeated data URI definitions across 1,000 references and bounds pre-stringify expansion", async () => {
+  const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const payload = Buffer.concat([pngHeader, Buffer.alloc(45 * 1024, 0x41)]);
+  const dataUri = `data:image/png;base64,${payload.toString("base64")}`;
+  const refs = Array.from(
+    { length: 1_000 },
+    (_, i) => `![img-${i}][shared]`,
+  ).join("\n");
+  const content = Buffer.from(`${refs}\n\n[shared]: ${dataUri}\n`);
+  const snapshot = {
+    filePath: "repeated.md",
+    content,
+    sizeBytes: content.length,
+    sha256: "",
+  };
+
+  const toStringSpy = vi.spyOn(Buffer.prototype, "toString");
+  const base64EncodeCalls = () =>
+    toStringSpy.mock.calls.filter(([encoding]) => encoding === "base64").length;
+  try {
+    toStringSpy.mockClear();
+    const prepared = prepareDocumentSource(snapshot);
+    expect(prepared.image_count).toBe(1_000);
+    expect(prepared.markdown).not.toContain("data:image/png");
+    expect(base64EncodeCalls()).toBe(1);
+
+    toStringSpy.mockClear();
+    const extracted = extractDocumentImages(snapshot);
+    expect(extracted.files.size).toBe(1);
+    expect(
+      Buffer.from(extracted.content)
+        .toString("utf8")
+        .match(/repeated\.md\.image-/gu),
+    ).toHaveLength(1_000);
+    expect(base64EncodeCalls()).toBe(1);
+
+    toStringSpy.mockClear();
+    const unchanged = await bundleDocumentImages(
+      snapshot,
+      async () => {
+        throw new Error("unexpected read");
+      },
+      new AbortController().signal,
+    );
+    expect(unchanged).toBe(snapshot);
+    expect(base64EncodeCalls()).toBe(1);
+
+    // Resolving a document-image reference against a source with 1,000 shared refs
+    // also decodes the source's data URI only once.
+    const singleRefMarkdown = prepared.markdown.split("\n")[0]!;
+    toStringSpy.mockClear();
+    const resolvedFromSource = await bundleDocumentImages(
+      {
+        filePath: "consumer.md",
+        content: Buffer.from(`${singleRefMarkdown}\n`),
+        sizeBytes: Buffer.byteLength(singleRefMarkdown) + 1,
+        sha256: "",
+      },
+      async () => snapshot,
+      new AbortController().signal,
+    );
+    expect(Buffer.from(resolvedFromSource.content).toString("utf8")).toContain(
+      dataUri,
+    );
+    expect(base64EncodeCalls()).toBe(1);
+  } finally {
+    toStringSpy.mockRestore();
+  }
+
+  // 1,000 references to a ~600 KiB data URI (~600 MiB if stringified, above V8's max
+  // string length) plus one local image must fail with DocumentImageError before stringify.
+  const hugePayload = Buffer.concat([
+    pngHeader,
+    Buffer.alloc(450 * 1024, 0x42),
+  ]);
+  const hugeDataUri = `data:image/png;base64,${hugePayload.toString("base64")}`;
+  const hugeContent = Buffer.from(
+    `${refs}\n![tiny](tiny.gif)\n\n[shared]: ${hugeDataUri}\n`,
+  );
+  const error = await bundleDocumentImages(
+    {
+      filePath: "amplified.md",
+      content: hugeContent,
+      sizeBytes: hugeContent.length,
+      sha256: "",
+    },
+    async (filePath) => ({
+      filePath,
+      content: Buffer.from("GIF89a"),
+      sizeBytes: 6,
+      sha256: "",
+    }),
+    new AbortController().signal,
+  ).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(DocumentImageError);
+  expect(error).toMatchObject({
+    name: "DocumentImageError",
+    code: "invalid_document_images",
+  });
+
+  // 1,000 references to an oversized non-data URL definition must also be rejected
+  // before stringify in prepareDocumentSource.
+  const longUrl = `https://example.test/${"a".repeat(2_048)}`;
+  const longUrlContent = Buffer.from(`${refs}\n\n[shared]: ${longUrl}\n`);
+  let textError: unknown;
+  try {
+    prepareDocumentSource({
+      filePath: "huge-links.md",
+      content: longUrlContent,
+      sizeBytes: longUrlContent.length,
+      sha256: "",
+    });
+  } catch (caught) {
+    textError = caught;
+  }
+  expect(textError).toBeInstanceOf(DocumentImageError);
+  expect(textError).toMatchObject({
+    name: "DocumentImageError",
+    code: "document_text_too_large",
+  });
 });

@@ -1,7 +1,7 @@
 import { BlockNoteEditor, type PartialBlock } from "@blocknote/core";
 import { blocksToYXmlFragment } from "@blocknote/core/yjs";
 import * as Y from "yjs";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   applyRoomDocumentSemanticMutation,
   exportRoomDocumentRevision,
@@ -205,3 +205,143 @@ it("keeps image references and properties when another paragraph changes", () =>
   expect(result.completeReferences.documentAssetIds).toEqual(["asset_chart"]);
   expect(readRoomDocumentBlocks(result.stateBytes)[0]).toEqual(before[0]);
 });
+
+it("reconciles 2,000 blocks with edits, prepends, deletes, and full reversals without O(N^2) blowup or editor churn", () => {
+  const total = 2_000;
+  const initialBlocks: PartialBlock[] = Array.from(
+    { length: total },
+    (_, index) => ({
+      id: `block_${String(index).padStart(4, "0")}`,
+      type: "paragraph",
+      content: `Paragraph ${index}`,
+    }),
+  );
+  const doc = new Y.Doc({ gc: true });
+  const initEditor = BlockNoteEditor.create({ initialContent: initialBlocks });
+  try {
+    blocksToYXmlFragment(
+      initEditor,
+      initEditor.document,
+      doc.getXmlFragment("prosemirror"),
+    );
+  } finally {
+    initEditor.unmount();
+  }
+
+  // Anchor a comment on block_1000 to verify relative anchor stability under large shifts.
+  const rootGroup = doc.getXmlFragment("prosemirror").get(0) as Y.XmlElement;
+  const commentedParagraph = (rootGroup.get(1_000) as Y.XmlElement).get(
+    0,
+  ) as Y.XmlElement;
+  const commentedText = commentedParagraph.get(0) as Y.XmlText;
+  commentedText.format(0, 9, {
+    comment: { threadId: "thread_large", orphan: false },
+  });
+  const anchor = Y.createRelativePositionFromTypeIndex(commentedText, 4);
+
+  // Warm up shared BlockNote schema so we can assert zero editor creation during save.
+  inspectRoomDocumentState(Y.encodeStateAsUpdate(doc));
+
+  const createSpy = vi.spyOn(BlockNoteEditor, "create");
+  try {
+    const prepended: PartialBlock[] = Array.from({ length: 100 }, (_, i) => ({
+      id: `prepended_${String(i).padStart(3, "0")}`,
+      type: "paragraph",
+      content: `Prepended ${i}`,
+    }));
+    const kept: PartialBlock[] = initialBlocks
+      .slice(100)
+      .map(
+        (block): PartialBlock =>
+          block.id === "block_0500"
+            ? { id: "block_0500", type: "paragraph", content: "Edited 500" }
+            : block,
+      );
+    const shifted: PartialBlock[] = [...prepended, ...kept];
+    const shiftedResult = save(doc, shifted);
+    expect(shiftedResult.status).toBe("applied");
+    if (shiftedResult.status !== "applied") throw new Error("conflict");
+    expect(shiftedResult.completeReferences.documentThreadIds).toEqual([
+      "thread_large",
+    ]);
+
+    const before = Y.createAbsolutePositionFromRelativePosition(anchor, doc)!;
+    Y.applyUpdate(doc, shiftedResult.update);
+    const after = Y.createAbsolutePositionFromRelativePosition(anchor, doc)!;
+    expect(after.type).toBe(before.type);
+    expect(after.index).toBe(before.index);
+
+    const afterShiftedBlocks = readRoomDocumentBlocks(shiftedResult.stateBytes);
+    expect(afterShiftedBlocks).toHaveLength(total);
+    expect(afterShiftedBlocks[0]?.id).toBe("prepended_000");
+    expect(afterShiftedBlocks[500]).toMatchObject({
+      id: "block_0500",
+      content: [{ text: "Edited 500" }],
+    });
+    expect(afterShiftedBlocks[1_000]?.id).toBe("block_1000");
+
+    // Deleting the commented block in a 2,000-block doc must still be rejected.
+    expect(() =>
+      applyRoomDocumentSemanticMutation({
+        mutationId: "reject-commented-delete",
+        schemaVersion: "blocknote-semantic-v1",
+        currentTitle: "T",
+        stateBytes: shiftedResult.stateBytes,
+        allowedDocumentAssetIds: [],
+        operations: [
+          {
+            kind: "replace_body_blocks",
+            blocks: shifted.filter((b) => b.id !== "block_1000"),
+          },
+        ],
+      }),
+    ).toThrow(/comment/i);
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Worst-case permutation: reverse all 2,000 blocks and interleave 200 new blocks.
+    const cleanDoc = new Y.Doc({ gc: true });
+    createSpy.mockRestore();
+    const cleanEditor = BlockNoteEditor.create({
+      initialContent: initialBlocks,
+    });
+    try {
+      blocksToYXmlFragment(
+        cleanEditor,
+        cleanEditor.document,
+        cleanDoc.getXmlFragment("prosemirror"),
+      );
+    } finally {
+      cleanEditor.unmount();
+    }
+
+    const reverseSpy = vi.spyOn(BlockNoteEditor, "create");
+    try {
+      const reversedWithInserts: PartialBlock[] = [];
+      for (let i = total - 1; i >= 0; i -= 1) {
+        reversedWithInserts.push(initialBlocks[i]!);
+        if (i % 10 === 0) {
+          reversedWithInserts.push({
+            id: `inserted_${String(i).padStart(4, "0")}`,
+            type: "paragraph",
+            content: `Inserted ${i}`,
+          });
+        }
+      }
+      const reverseResult = save(cleanDoc, reversedWithInserts);
+      expect(reverseResult.status).toBe("applied");
+      if (reverseResult.status !== "applied") throw new Error("conflict");
+      expect(save(cleanDoc, reversedWithInserts)).toEqual(reverseResult);
+      const resultBlocks = readRoomDocumentBlocks(reverseResult.stateBytes);
+      expect(resultBlocks.map((b) => b.id)).toEqual(
+        reversedWithInserts.map((b) => b.id),
+      );
+      expect(reverseSpy).not.toHaveBeenCalled();
+    } finally {
+      reverseSpy.mockRestore();
+      cleanDoc.destroy();
+    }
+  } finally {
+    createSpy.mockRestore();
+    doc.destroy();
+  }
+}, 15_000);
