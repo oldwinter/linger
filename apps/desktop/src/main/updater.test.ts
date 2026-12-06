@@ -3498,7 +3498,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
           if (args[0] === "--verify") return { stdout: "", stderr: "" };
           return {
             stdout: "",
-            stderr: args[1] === "/Apps/LingerX.app" ? devIdA : devIdB,
+            stderr: args.at(-1) === "/Apps/LingerX.app" ? devIdA : devIdB,
           };
         },
       ),
@@ -3513,7 +3513,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
           if (args[0] === "--verify") return { stdout: "", stderr: "" };
           return {
             stdout: "",
-            stderr: args[1] === "/Apps/LingerX.app" ? devIdA : adhoc,
+            stderr: args.at(-1) === "/Apps/LingerX.app" ? devIdA : adhoc,
           };
         },
       ),
@@ -3529,7 +3529,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
           return {
             stdout: "",
             stderr:
-              args[1] === "/Apps/LingerX.app"
+              args.at(-1) === "/Apps/LingerX.app"
                 ? "Authority=Trusted Signer A\nTeamIdentifier=not set\n"
                 : "Authority=Untrusted Signer B\nTeamIdentifier=not set\n",
           };
@@ -3544,7 +3544,8 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         "/Apps/LingerX.app",
         async (args) => {
           if (args[0] === "--verify") return { stdout: "", stderr: "" };
-          if (args[1] === "/Apps/LingerX.app") throw new Error("not signed");
+          if (args.at(-1) === "/Apps/LingerX.app")
+            throw new Error("not signed");
           return { stdout: "", stderr: devIdA };
         },
       ),
@@ -3723,6 +3724,288 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     ]) {
       expect(() => validateTarListing(badLine, dest)).toThrow();
     }
+
+    // Chained symlink-pivot Tar-Slip (multi-hop relative symlinks) is rejected.
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 a/",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 a/link1 -> ..",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 a/link1/link2 -> ..",
+          "-rw-r--r-- 0 user staff 5 Dec 5 04:00 a/link1/link2/pwned",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/traverses through a symlink|escapes staging directory/i);
+
+    // Forward-referenced chained symlinks resolving outside dest are rejected.
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 a/",
+          "drwxr-xr-x 0 user staff 0 Dec 5 04:00 b/",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 b/link2 -> ../a/link1/../outside",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 a/link1 -> ..",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/escapes staging directory/i);
+
+    // Symlink loops, SUID/SGID mode bits, and ambiguous delimiters are rejected.
+    expect(() =>
+      validateTarListing(
+        [
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 a -> b",
+          "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 b -> a",
+        ].join("\n"),
+        dest,
+      ),
+    ).toThrow(/symlink loop/i);
+    expect(() =>
+      validateTarListing(
+        "-rwsr-xr-x 0 user staff 10 Dec 5 04:00 LingerX.app/Contents/MacOS/LingerX",
+        dest,
+      ),
+    ).toThrow(/SUID\/SGID/i);
+    expect(() =>
+      validateTarListing(
+        "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 LingerX.app/foo -> bar -> /etc/passwd",
+        dest,
+      ),
+    ).toThrow(/invalid symlink/i);
+  });
+
+  it("enforces bundle Identifier, full Authority chain, and option terminator in verifyMacAppBundleSignature", async () => {
+    const devIdA = [
+      "Identifier=ai.lingerx.desktop",
+      "Authority=Developer ID Application: Linger Labs (TEAM123456)",
+      "Authority=Developer ID Certification Authority",
+      "Authority=Apple Root CA",
+      "TeamIdentifier=TEAM123456",
+    ].join("\n");
+    const wrongBundleId = devIdA.replace(
+      "Identifier=ai.lingerx.desktop",
+      "Identifier=ai.other.app",
+    );
+    const forgedChain = devIdA.replace(
+      "Authority=Apple Root CA",
+      "Authority=Untrusted Root CA",
+    );
+
+    const seenArgs: (readonly string[])[] = [];
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          seenArgs.push(args);
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return { stdout: "", stderr: devIdA };
+        },
+      ),
+    ).resolves.toBeUndefined();
+    expect(seenArgs.every((args) => args.includes("--"))).toBe(true);
+
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr:
+              args.at(-1) === "/Apps/LingerX.app" ? devIdA : wrongBundleId,
+          };
+        },
+      ),
+    ).rejects.toThrow(/identifier does not match/i);
+
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr: args.at(-1) === "/Apps/LingerX.app" ? devIdA : forgedChain,
+          };
+        },
+      ),
+    ).rejects.toThrow(/signing authority does not match/i);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects dangling chained symlink escape inside staged bundle, symlinked LingerX.app on swap, and symlinked downloadDirectory",
+    async () => {
+      // 1. Dangling chained symlink escape inside staged bundle is caught.
+      const chainFeed = release("0.17.2");
+      const chainRun = await setup(chainFeed, {
+        extract: async (archive, directory) => {
+          const app = path.join(directory, "LingerX.app");
+          writeValidMacApp(app, readFileSync(archive));
+          mkdirSync(path.join(app, "a"), { recursive: true });
+          mkdirSync(path.join(app, "b"), { recursive: true });
+          symlinkSync("..", path.join(app, "a", "link1"));
+          symlinkSync(
+            "../a/link1/../outside-missing",
+            path.join(app, "b", "link2"),
+          );
+        },
+      });
+      try {
+        await chainRun.updater.check();
+        expect(chainRun.updater.state()).toMatchObject({
+          kind: "failed",
+          error: expect.stringMatching(/symlink escaping/i),
+        });
+      } finally {
+        await chainRun.host.stop("quit");
+      }
+
+      // 2. Symlinked target LingerX.app is rejected before rename in #swap().
+      const swapFeed = release("0.17.3");
+      const swapRun = await setup(swapFeed);
+      try {
+        await swapRun.updater.check();
+        expect(swapRun.updater.state()).toEqual({
+          kind: "ready",
+          version: "0.17.3",
+        });
+        const realTarget = path.join(tempDirectory(), "real-target.app");
+        mkdirSync(realTarget, { recursive: true });
+        rmSync(swapRun.bundle, { recursive: true, force: true });
+        symlinkSync(realTarget, swapRun.bundle);
+        await swapRun.updater.install();
+        expect(swapRun.updater.state()).toMatchObject({
+          kind: "failed",
+          error: expect.stringMatching(/missing or not a folder/i),
+        });
+        expect(swapRun.restarts()).toBe(0);
+      } finally {
+        await swapRun.host.stop("quit");
+      }
+
+      // 3. Symlinked downloadDirectory is rejected without deleting its target.
+      const dlFeed = release("0.17.4");
+      const decoy = path.join(tempDirectory(), "decoy-dl");
+      mkdirSync(decoy, { recursive: true });
+      writeFileSync(path.join(decoy, "important.txt"), "keep");
+      const root = tempDirectory();
+      const applications = path.join(root, "Applications");
+      const bundle = path.join(applications, "LingerX.app");
+      writeValidMacApp(bundle, "0.16.7");
+      const downloadsLink = path.join(root, "updates-link");
+      symlinkSync(decoy, downloadsLink);
+      const updater = new UpdaterModule({
+        version: "0.16.7",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: bundle },
+        downloadDirectory: downloadsLink,
+        logDirectory: path.join(root, "logs"),
+        fetch: dlFeed.fetch,
+        verifyMacAppSignature: async () => {},
+        publicKey: dlFeed.publicKey,
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+        checkDelayMs: 60 * 60_000,
+        cleanupDelayMs: 0,
+      });
+      const host = testHost([
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        updater,
+      ]);
+      await host.start();
+      try {
+        await updater.check();
+        expect(updater.state()).toMatchObject({
+          kind: "failed",
+          error: expect.stringMatching(/not a regular directory/i),
+        });
+        expect(readFileSync(path.join(decoy, "important.txt"), "utf8")).toBe(
+          "keep",
+        );
+      } finally {
+        await host.stop("quit");
+      }
+    },
+  );
+
+  it("rejects Windows archive install if the staged update helper binary changed after extraction and ignores install() after stop()", async () => {
+    const feed = release("0.17.5", {
+      target: "win32-x64-archive",
+      file: "Linger-0.17.5-windows-x64-portable.zip",
+    });
+    const root = tempDirectory();
+    const programs = path.join(root, "Programs");
+    const installDir = path.join(programs, "Linger");
+    mkdirSync(installDir, { recursive: true });
+    let spawned = 0;
+    const updater = new UpdaterModule({
+      version: "0.16.7",
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup", installDir },
+      downloadDirectory: path.join(root, "updates"),
+      logDirectory: path.join(root, "logs"),
+      fetch: feed.fetch,
+      extract: async (_archive, app) => {
+        const comp = path.join(app, "resources", "computer");
+        mkdirSync(comp, { recursive: true });
+        writeFileSync(path.join(app, "LingerX.exe"), "MZ-app");
+        writeFileSync(
+          path.join(comp, "linger-computer-daemon.exe"),
+          "MZ-original-helper",
+        );
+      },
+      spawn: () => {
+        spawned += 1;
+        const child = Object.assign(new EventEmitter(), { unref: () => {} });
+        queueMicrotask(() => child.emit("spawn"));
+        return child;
+      },
+      publicKey: feed.publicKey,
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 60 * 60_000,
+    });
+    const host = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      updater,
+    ]);
+    await host.start();
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.5" });
+
+    // Tamper staged helper binary after extraction.
+    writeFileSync(
+      path.join(
+        programs,
+        ".LingerX-update-0.17.5",
+        "Linger",
+        "resources",
+        "computer",
+        "linger-computer-daemon.exe",
+      ),
+      "MZ-tampered-helper",
+    );
+    await updater.install();
+    expect(updater.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/verified checksum/i),
+    });
+    expect(spawned).toBe(0);
+
+    // install() after stop() is a clean no-op.
+    await host.stop("quit");
+    await expect(updater.install()).resolves.toBeUndefined();
   });
 
   it("caps manifest/signature response sizes and validates openDownloadPage inputs", async () => {

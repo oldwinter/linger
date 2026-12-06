@@ -1,4 +1,5 @@
-import { chmod, mkdir, readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import path from "node:path";
 
 import { atomicPrivate } from "@linger/local-installation/private-files";
@@ -8,6 +9,11 @@ import { redactServiceLogText } from "./v2-service-logs.js";
 
 export const ROLLBACK_HISTORY_FILENAME = "rollback-history.jsonl";
 export const MAX_ROLLBACK_HISTORY_ENTRIES = 50;
+const MAX_ALLOWED_HISTORY_ENTRIES = 500;
+const MAX_ROLLBACK_HISTORY_BYTES = 2 * 1024 * 1024;
+const VALID_STAGES = new Set(["migrate", "healthcheck", "crash-watchdog"]);
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const appendQueues = new Map<string, Promise<void>>();
 
 export interface RollbackHistoryEntry {
   readonly timestamp: string;
@@ -34,10 +40,9 @@ function sanitizeHistoryEntry(
 ): RollbackHistoryEntry {
   const sanitizedTails = entry.serviceLogTails
     ? Object.fromEntries(
-        Object.entries(entry.serviceLogTails).map(([svc, tail]) => [
-          svc,
-          redactServiceLogText(tail),
-        ]),
+        Object.entries(entry.serviceLogTails)
+          .filter(([svc]) => !FORBIDDEN_KEYS.has(svc))
+          .map(([svc, tail]) => [svc, redactServiceLogText(tail)]),
       )
     : undefined;
   return {
@@ -57,12 +62,37 @@ export async function readRollbackHistory(
   home: string,
   limit = MAX_ROLLBACK_HISTORY_ENTRIES,
 ): Promise<RollbackHistoryEntry[]> {
-  let raw: string;
-  try {
-    raw = await readFile(rollbackHistoryPath(home), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  const filePath = rollbackHistoryPath(home);
+  const stateDir = path.dirname(filePath);
+  const dirInfo = await lstat(stateDir).catch(() => undefined);
+  if (dirInfo && (dirInfo.isSymbolicLink() || !dirInfo.isDirectory())) {
+    throw new Error("Rollback history state directory is not a regular folder");
+  }
+  const fileInfo = await lstat(filePath).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
+  });
+  if (!fileInfo) return [];
+  if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
+    throw new Error("Rollback history file is a symlink or not a regular file");
+  }
+  if (fileInfo.size > MAX_ROLLBACK_HISTORY_BYTES) {
+    throw new Error("Rollback history file exceeds maximum allowed size");
+  }
+
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  let raw: string;
+  const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
+  try {
+    const fdInfo = await handle.stat();
+    if (!fdInfo.isFile() || fdInfo.size > MAX_ROLLBACK_HISTORY_BYTES) {
+      throw new Error("Rollback history file is invalid or too large");
+    }
+    raw = await handle.readFile("utf8");
+  } finally {
+    await handle.close();
   }
 
   const parsed: RollbackHistoryEntry[] = [];
@@ -74,10 +104,12 @@ export async function readRollbackHistory(
       if (
         item &&
         typeof item === "object" &&
+        !Array.isArray(item) &&
         typeof item.timestamp === "string" &&
         typeof item.failedVersion === "string" &&
         typeof item.restoredVersion === "string" &&
         typeof item.stage === "string" &&
+        VALID_STAGES.has(item.stage) &&
         typeof item.reason === "string"
       ) {
         parsed.push(item as RollbackHistoryEntry);
@@ -86,7 +118,8 @@ export async function readRollbackHistory(
       // Ignore malformed/truncated JSONL lines so diagnostics never fail.
     }
   }
-  return limit > 0 ? parsed.slice(-limit) : parsed;
+  const boundedLimit = Math.floor(limit);
+  return parsed.slice(-boundedLimit);
 }
 
 /**
@@ -102,22 +135,68 @@ export async function appendRollbackHistory(
     readonly platform?: NodeJS.Platform;
   } = {},
 ): Promise<void> {
-  const maxEntries = options.maxEntries ?? MAX_ROLLBACK_HISTORY_ENTRIES;
+  const rawMax = options.maxEntries ?? MAX_ROLLBACK_HISTORY_ENTRIES;
+  const maxEntries = Number.isFinite(rawMax)
+    ? Math.max(1, Math.min(Math.floor(rawMax), MAX_ALLOWED_HISTORY_ENTRIES))
+    : MAX_ROLLBACK_HISTORY_ENTRIES;
   const platform = options.platform ?? process.platform;
   const filePath = rollbackHistoryPath(home);
   const stateDir = path.dirname(filePath);
 
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  if (platform !== "win32") {
-    await chmod(stateDir, 0o700);
-  }
+  const runAppend = async (): Promise<void> => {
+    const existingDir = await lstat(stateDir).catch(() => undefined);
+    if (
+      existingDir &&
+      (existingDir.isSymbolicLink() || !existingDir.isDirectory())
+    ) {
+      throw new Error(
+        "Rollback history state directory is not a regular folder",
+      );
+    }
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    const createdDir = await lstat(stateDir);
+    if (createdDir.isSymbolicLink() || !createdDir.isDirectory()) {
+      throw new Error(
+        "Rollback history state directory is not a regular folder",
+      );
+    }
+    if (platform !== "win32") {
+      await chmod(stateDir, 0o700);
+    }
+    const existingFile = await lstat(filePath).catch(() => undefined);
+    if (
+      existingFile &&
+      (existingFile.isSymbolicLink() || !existingFile.isFile())
+    ) {
+      throw new Error(
+        "Rollback history file is a symlink or not a regular file",
+      );
+    }
 
-  const existing = await readRollbackHistory(home, maxEntries).catch(() => []);
-  const next = [...existing, sanitizeHistoryEntry(entry)].slice(-maxEntries);
-  const payload = `${next.map((item) => JSON.stringify(item)).join("\n")}\n`;
+    const existing = await readRollbackHistory(home, maxEntries).catch(
+      () => [],
+    );
+    const next = [...existing, sanitizeHistoryEntry(entry)].slice(-maxEntries);
+    const payload = `${next.map((item) => JSON.stringify(item)).join("\n")}\n`;
 
-  await atomicPrivate(filePath, payload);
-  if (platform !== "win32") {
-    await chmod(filePath, 0o600);
+    await atomicPrivate(filePath, payload);
+    if (platform !== "win32") {
+      const writtenInfo = await lstat(filePath);
+      if (writtenInfo.isSymbolicLink() || !writtenInfo.isFile()) {
+        throw new Error("Rollback history output is not a regular file");
+      }
+      await chmod(filePath, 0o600);
+    }
+  };
+
+  const prev = appendQueues.get(filePath) ?? Promise.resolve();
+  const nextOp = prev.catch(() => undefined).then(runAppend);
+  appendQueues.set(filePath, nextOp);
+  try {
+    await nextOp;
+  } finally {
+    if (appendQueues.get(filePath) === nextOp) {
+      appendQueues.delete(filePath);
+    }
   }
 }

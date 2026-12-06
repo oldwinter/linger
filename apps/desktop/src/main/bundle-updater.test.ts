@@ -1170,4 +1170,236 @@ describe("BundleUpdaterModule", () => {
     expect(leftovers.filter((name) => name.includes(".part"))).toEqual([]);
     await host3.stop("quit");
   });
+
+  it("blocks cross-channel manifest replay, SSRF redirects to restricted hosts, and mismatched compatIndex fallbacks", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const dummyRef = {
+      artifactId: "x-111111111111",
+      format: "tar.zst" as const,
+      url: "https://cdn.example.com/x.tar.zst",
+      sha256: "a".repeat(64),
+      size: 10,
+    };
+    const makeManifest = (
+      overrides: Partial<AppManifestV3> = {},
+    ): AppManifestV3 => ({
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.3.0",
+      appVersion: "0.3.0",
+      publishedAt: "2026-12-05T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 1,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.3.0",
+          inputHash: "1".repeat(64),
+          artifact: dummyRef,
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.3.0",
+          inputHash: "2".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+      },
+      ...overrides,
+    });
+
+    // 1. Cross-channel replay: canary manifest served on stable channel is rejected.
+    const home1 = await makeTempDir("linger-updater-chan-");
+    const canarySigned = makeSignedPayload(
+      makeManifest({ channel: "canary" }),
+      privateKey,
+    );
+    const updater1 = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        return u.endsWith(".sig")
+          ? new Response(canarySigned.sig, { status: 200 })
+          : new Response(new Uint8Array(canarySigned.bytes), { status: 200 });
+      },
+    });
+    const host1 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        new BundleStoreModule({ home: home1, target: "darwin-arm64" }),
+        updater1,
+      ],
+      {
+        config: new ConfigStore(path.join(home1, "config.json"), {
+          updateFeedUrl: "https://cdn.example.com/linger",
+          updateChannel: "stable",
+          installId: "chan-test",
+        }),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host1.start();
+    await updater1.check();
+    expect(updater1.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/channel mismatch/i),
+    });
+    await host1.stop("quit");
+
+    // 2. SSRF redirect to cloud metadata IP is rejected.
+    const home2 = await makeTempDir("linger-updater-ssrf-");
+    const updater2 = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://169.254.169.254/latest/meta-data/" },
+        }),
+    });
+    const host2 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        new BundleStoreModule({ home: home2, target: "darwin-arm64" }),
+        updater2,
+      ],
+      {
+        config: new ConfigStore(path.join(home2, "config.json"), {
+          updateFeedUrl: "https://cdn.example.com/linger",
+          updateChannel: "stable",
+          installId: "ssrf-test",
+        }),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host2.start();
+    await updater2.check();
+    expect(updater2.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/restricted host/i),
+    });
+    await host2.stop("quit");
+
+    // 3. Mismatched compatIndex fallback appVersion is rejected.
+    const home3 = await makeTempDir("linger-updater-compat-");
+    const rootSigned = makeSignedPayload(
+      makeManifest({
+        appVersion: "0.4.0",
+        compat: {
+          minShellVersion: "0.4.0",
+          minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+          runnerGatewayProtocol: 1,
+          dbSchemaEpoch: 1,
+          rollbackSafe: true,
+        },
+        compatIndex: [
+          {
+            maxShellVersion: "0.3.9",
+            appVersion: "0.2.18",
+            manifestUrl:
+              "https://cdn.example.com/linger/fallback/app-manifest.json",
+            signatureUrl:
+              "https://cdn.example.com/linger/fallback/app-manifest.json.sig",
+          },
+        ],
+      }),
+      privateKey,
+    );
+    const mismatchedFallback = makeSignedPayload(
+      makeManifest({ appVersion: "0.2.10" }),
+      privateKey,
+    );
+    const updater3 = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (u.includes("/fallback/")) {
+          return u.endsWith(".sig")
+            ? new Response(mismatchedFallback.sig, { status: 200 })
+            : new Response(new Uint8Array(mismatchedFallback.bytes), {
+                status: 200,
+              });
+        }
+        return u.endsWith(".sig")
+          ? new Response(rootSigned.sig, { status: 200 })
+          : new Response(new Uint8Array(rootSigned.bytes), { status: 200 });
+      },
+    });
+    const host3 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        new BundleStoreModule({ home: home3, target: "darwin-arm64" }),
+        updater3,
+      ],
+      {
+        config: new ConfigStore(path.join(home3, "config.json"), {
+          updateFeedUrl: "https://cdn.example.com/linger",
+          updateChannel: "stable",
+          installId: "compat-test",
+        }),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host3.start();
+    await updater3.check();
+    expect(updater3.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/compatIndex/i),
+    });
+    await host3.stop("quit");
+  });
 });

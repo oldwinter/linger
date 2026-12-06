@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -261,6 +261,56 @@ describe("v2-rollback-history", () => {
       expect(rolledBackLogs[1]?.fields.dbRestored).toBe(false);
     } finally {
       await host.stop("quit");
+    }
+  });
+
+  it("rejects symlinks, handles limit/maxEntries <= 0 safely, filters prototype keys, and serializes concurrent appends", async () => {
+    const home = await makeTempDir("linger-rbhist-sec-");
+    const makeEntry = (i: number) => ({
+      timestamp: `2026-12-06T00:00:${String(i).padStart(2, "0")}Z`,
+      failedVersion: `0.3.${i}`,
+      restoredVersion: `0.3.${i - 1}`,
+      stage: "healthcheck" as const,
+      changedModules: ["backend" as const],
+      failedServices: ["teamhub"],
+      reason: `failure ${i}`,
+      serviceLogTails: JSON.parse(
+        `{"__proto__":"polluted","teamhub":"err ${i}"}`,
+      ) as Record<string, string>,
+      rollbackSafe: true,
+      dbRestored: false,
+      manualRecoveryRequired: false,
+      denylisted: true,
+    });
+
+    // Concurrent appends must not lose entries.
+    await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        appendRollbackHistory(home, makeEntry(idx + 1)),
+      ),
+    );
+    const all = await readRollbackHistory(home);
+    expect(all).toHaveLength(10);
+    expect(Object.hasOwn(all[0]?.serviceLogTails ?? {}, "__proto__")).toBe(
+      false,
+    );
+    expect(await readRollbackHistory(home, 0)).toEqual([]);
+    expect(await readRollbackHistory(home, -5)).toEqual([]);
+
+    // maxEntries <= 0 clamps to 1 rather than returning unbounded slice(-0).
+    await appendRollbackHistory(home, makeEntry(11), { maxEntries: 0 });
+    expect(await readRollbackHistory(home)).toHaveLength(1);
+
+    if (process.platform !== "win32") {
+      const linkHome = await makeTempDir("linger-rbhist-link-");
+      const extDir = await makeTempDir("linger-rbhist-ext-");
+      await symlink(extDir, path.join(linkHome, "state"));
+      await expect(
+        appendRollbackHistory(linkHome, makeEntry(1)),
+      ).rejects.toThrow(/not a regular folder/i);
+      await expect(readRollbackHistory(linkHome)).rejects.toThrow(
+        /not a regular folder/i,
+      );
     }
   });
 });
