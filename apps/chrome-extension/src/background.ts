@@ -21,9 +21,29 @@ import { TabGroupManager } from "./tab-group-manager.js";
 import { TabRegistry } from "./tab-registry.js";
 
 const NATIVE_DISCOVERY_STALE_MS = 5_000;
+const MANAGE_STATE_REFRESH_TIMEOUT_MS = 1_500;
 const MAX_ID_LENGTH = 512;
 const MAX_TICKET_LENGTH = 2_048;
 const MAX_RELAY_URL_LENGTH = 4_096;
+
+async function waitWithTimeout(
+  promise: Promise<void>,
+  timeoutMs: number,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 function readSafeMessageString(
   value: unknown,
@@ -105,7 +125,8 @@ export class LingerExtensionController {
     api.alarms.onAlarm.addListener((alarm) => {
       if (alarm.name === NATIVE_RECONNECT_ALARM) {
         // Avoid spawning a native host process every 30s when the persistent
-        // subscription port is healthy and there are no offline revocations.
+        // subscription port is healthy, the daemon is reachable, and there are
+        // no offline revocations.
         void this.#syncWithDaemon(false, false);
       }
     });
@@ -168,6 +189,7 @@ export class LingerExtensionController {
       !forceHello &&
       !openPendingPairing &&
       wasConnected &&
+      this.#daemonReachable &&
       pendingRevocations.length === 0
     ) {
       return;
@@ -297,6 +319,7 @@ export class LingerExtensionController {
   async #handleNativePush(event: NativePushEvent): Promise<void> {
     await this.#ready;
     this.#daemonReachable = true;
+    this.#lastNativeDiscoveryAt = Date.now();
     switch (event.event) {
       case "open_pairing":
         this.#pendingPairing = event.pairing;
@@ -659,15 +682,19 @@ export class LingerExtensionController {
 
       case "getManageState": {
         this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
+        const isStale =
+          this.#lastNativeDiscoveryAt === 0 ||
+          Date.now() - this.#lastNativeDiscoveryAt >= NATIVE_DISCOVERY_STALE_MS;
+        if (isStale) {
+          const refresh = this.#refreshNativeDiscovery(false).catch(() => {});
+          if (this.#broker.status().length === 0) {
+            await waitWithTimeout(refresh, MANAGE_STATE_REFRESH_TIMEOUT_MS);
+          }
+        }
         const [grants, fileAccess] = await Promise.all([
           this.#store.listGrants(),
           this.#fileAccessAllowed(),
         ]);
-        const isStale =
-          Date.now() - this.#lastNativeDiscoveryAt >= NATIVE_DISCOVERY_STALE_MS;
-        if (isStale) {
-          void this.#refreshNativeDiscovery(false);
-        }
         const pendingPairing = this.#activePendingPairing();
         const sessions = this.#broker.status();
         return {

@@ -862,4 +862,216 @@ describe("LingerExtensionController & popup", () => {
     });
     port.disconnect();
   });
+
+  it("awaits stale native discovery on cold-start getManageState with a bounded timeout and retries hello on alarm while daemon is unreachable", async () => {
+    vi.useFakeTimers();
+    try {
+      const onMessage = new TestEvent<
+        [unknown, ChromeMessageSender, (response?: unknown) => void]
+      >();
+      const onAlarm = new TestEvent<[{ name: string }]>();
+      const portOnDisconnect = new TestEvent<[ChromePort]>();
+      const port: ChromePort = {
+        name: "com.heylinger.computer",
+        postMessage: vi.fn(),
+        disconnect: () => portOnDisconnect.emit(port),
+        onMessage: new TestEvent<[unknown]>(),
+        onDisconnect: portOnDisconnect,
+      };
+      const localData = new Map<string, unknown>([
+        ["lingerInstallationId", "inst-sw-resume"],
+      ]);
+
+      let helloMode: "delayed-online" | "offline" | "online" | "hang" =
+        "delayed-online";
+      const helloCalls: Array<Record<string, unknown>> = [];
+
+      const api: ChromeApi = {
+        runtime: {
+          id: "dlcekmdooeiimphejbclfcgfcgdamaee",
+          getURL: (p) =>
+            `chrome-extension://dlcekmdooeiimphejbclfcgfcgdamaee/${p}`,
+          getManifest: () => ({ version: "0.1.0", name: "Linger" }),
+          getPlatformInfo: async () => ({ os: "mac" }),
+          sendMessage: async () => ({}),
+          sendNativeMessage: (_app, message, callback) => {
+            const req = message as Record<string, unknown>;
+            if (req["type"] === "hello") {
+              helloCalls.push(req);
+              if (helloMode === "delayed-online") {
+                setTimeout(() => {
+                  callback({
+                    ok: true,
+                    pending_pairing: {
+                      request_id: "req-cold-start",
+                      code: "123456",
+                      computer_id: "comp-1",
+                      computer_name: "Studio Mac",
+                      expires_at: new Date(Date.now() + 60_000).toISOString(),
+                    },
+                  });
+                }, 40);
+                return;
+              }
+              if (helloMode === "offline") {
+                callback({ ok: false, error: "daemon offline" });
+                return;
+              }
+              if (helloMode === "online") {
+                callback({ ok: true });
+                return;
+              }
+              // "hang": intentionally never invoke callback.
+              return;
+            }
+            callback({ ok: true });
+          },
+          connectNative: () => port,
+          onInstalled: new TestEvent<[{ reason: string }]>(),
+          onStartup: new TestEvent<[]>(),
+          onMessage,
+        },
+        extension: { isAllowedFileSchemeAccess: async () => true },
+        action: {
+          setIcon: async () => {},
+          setBadgeText: async () => {},
+          setBadgeBackgroundColor: async () => {},
+          setTitle: async () => {},
+          onClicked: new TestEvent<[ChromeTab]>(),
+        },
+        tabs: {
+          create: async (props) => ({
+            id: 101,
+            windowId: 1,
+            url: props.url ?? "about:blank",
+            active: false,
+          }),
+          get: async (id) => ({ id, windowId: 1, url: "about:blank" }),
+          query: async () => [],
+          update: async (id, props) => ({ id, windowId: 1, ...props }),
+          remove: async () => {},
+          group: async () => 1,
+          ungroup: async () => {},
+          onCreated: new TestEvent<[ChromeTab]>(),
+          onRemoved: new TestEvent(),
+          onUpdated: new TestEvent(),
+        },
+        tabGroups: {
+          query: async () => [],
+          update: async (id) => ({ id, color: "purple", windowId: 1 }),
+          onRemoved: new TestEvent(),
+        },
+        windows: {
+          get: async (id) => ({ id, type: "normal", state: "normal" }),
+          getCurrent: async () => ({ id: 1, type: "normal", state: "normal" }),
+          getLastFocused: async () => ({
+            id: 1,
+            type: "normal",
+            state: "normal",
+          }),
+          getAll: async () => [{ id: 1, type: "normal", state: "normal" }],
+          update: async (id) => ({ id, type: "normal", state: "normal" }),
+        },
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          sendCommand: async () => ({}),
+          getTargets: async () => [],
+          onEvent: new TestEvent(),
+          onDetach: new TestEvent(),
+        },
+        storage: {
+          local: {
+            get: async (key) =>
+              typeof key === "string" ? { [key]: localData.get(key) } : {},
+            set: async (items) => {
+              for (const [k, v] of Object.entries(items)) localData.set(k, v);
+            },
+            remove: async () => {},
+          },
+          session: {
+            get: async () => ({}),
+            set: async () => {},
+            remove: async () => {},
+          },
+        },
+        alarms: {
+          create: async () => {},
+          clear: async () => true,
+          onAlarm,
+        },
+      };
+
+      const sendGetManageState = (): Promise<Record<string, unknown>> =>
+        new Promise((resolve) => {
+          onMessage.emit(
+            { type: "getManageState" },
+            { id: api.runtime.id, url: api.runtime.getURL("popup.html") },
+            (reply) => resolve(reply as Record<string, unknown>),
+          );
+        });
+
+      // 1. Cold-start SW: getManageState arrives while initial hello is still
+      // in flight; it awaits the refresh (40ms) and reports online immediately.
+      new LingerExtensionController(api, async () => new StubChannel());
+      const coldStatePromise = sendGetManageState();
+      await vi.advanceTimersByTimeAsync(50);
+      const coldState = await coldStatePromise;
+      expect(coldState["ok"]).toBe(true);
+      expect(coldState["daemonReachable"]).toBe(true);
+      expect(
+        (coldState["pendingPairing"] as { request_id?: string } | undefined)
+          ?.request_id,
+      ).toBe("req-cold-start");
+
+      // 2. Daemon goes offline and stale window elapses -> getManageState
+      // refreshes and reports daemonReachable: false while native port stays up.
+      helloMode = "offline";
+      await vi.advanceTimersByTimeAsync(6_000);
+      const offlineState = await sendGetManageState();
+      expect(offlineState["ok"]).toBe(true);
+      expect(offlineState["daemonReachable"]).toBe(false);
+      expect(offlineState["nativeSubscribed"]).toBe(true);
+
+      // 3. Daemon starts up later while native port was already connected:
+      // the 30s reconnect alarm MUST still retry hello because !daemonReachable.
+      helloMode = "online";
+      const hellosBeforeAlarm = helloCalls.length;
+      onAlarm.emit({ name: "linger-native-reconnect" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(helloCalls.length).toBe(hellosBeforeAlarm + 1);
+
+      const recoveredState = await sendGetManageState();
+      expect(recoveredState["ok"]).toBe(true);
+      expect(recoveredState["daemonReachable"]).toBe(true);
+
+      // 4. Once both nativeSubscribed and daemonReachable are true (and no
+      // pending revocations), subsequent reconnect alarms skip redundant hello.
+      const hellosWhileHealthy = helloCalls.length;
+      onAlarm.emit({ name: "linger-native-reconnect" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(helloCalls.length).toBe(hellosWhileHealthy);
+
+      // 5. If native hello hangs on a stale idle refresh, getManageState does
+      // not hang for the full 10s native timeout; it resolves after the 1.5s cap.
+      helloMode = "hang";
+      await vi.advanceTimersByTimeAsync(6_000);
+      let settled = false;
+      const hungPromise = sendGetManageState().then((res) => {
+        settled = true;
+        return res;
+      });
+      await vi.advanceTimersByTimeAsync(1_400);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      const hungState = await hungPromise;
+      expect(settled).toBe(true);
+      expect(hungState["ok"]).toBe(true);
+
+      // Clean up the native bridge keepalive timer before restoring real timers.
+      portOnDisconnect.emit(port);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

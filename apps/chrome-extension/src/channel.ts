@@ -58,6 +58,9 @@ export class WebSocketChannel implements RelayChannel {
           OPEN_TIMEOUT_MS,
         );
       });
+      if (ws.readyState >= WebSocket.CLOSING) {
+        throw new Error("WebSocket closed before open");
+      }
     } catch (error) {
       ws.onopen = null;
       ws.onerror = null;
@@ -82,6 +85,10 @@ export class WebSocketChannel implements RelayChannel {
 
   constructor(ws: WebSocket) {
     this.#ws = ws;
+    if (ws.readyState >= WebSocket.CLOSING) {
+      this.#didClose();
+      return;
+    }
     this.#ws.onmessage = (event) => {
       if (typeof event.data !== "string") {
         this.close("Unsupported binary relay frame");
