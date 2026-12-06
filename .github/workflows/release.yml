@@ -298,12 +298,21 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      - id: mobile-go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: actions/cache@v6
+      - id: mobile-gradle-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.gradle/caches
@@ -388,6 +397,20 @@ jobs:
         run: |
           rm -f .release-keystore.p12
           git checkout -- mygo.json
+      - uses: actions/cache/save@v6
+        if: success() && github.ref == 'refs/heads/main' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: success() && github.ref == 'refs/heads/main' && steps.mobile-gradle-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.mobile-gradle-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.RELEASE_VERSION }}-android-arm64.apk
@@ -539,3 +562,36 @@ jobs:
                   '.workflow_runs[]? | select((.id | tostring) != $run_id) | .id'
             ) || true
           )
+
+  prune-caches:
+    needs: [build, build-linux, build-win32, build-android]
+    if: ${{ always() && !cancelled() && (needs.build.result != 'skipped' || needs.build-linux.result != 'skipped' || needs.build-win32.result != 'skipped' || needs.build-android.result != 'skipped') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prune superseded Release Actions caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          node scripts/ci/prune-actions-caches.mjs \
+            --ref refs/heads/main \
+            --keep 1 \
+            --keep-latest desktop-gobuild-darwin-arm64- \
+            --keep-latest desktop-gobuild-linux-x64- \
+            --keep-latest desktop-gobuild-win32-x64- \
+            --keep-latest desktop-downloads-darwin-arm64- \
+            --keep-latest desktop-downloads-linux-x64- \
+            --keep-latest desktop-downloads-win32-x64- \
+            --keep-latest mobile-go-Linux-X64- \
+            --keep-latest mobile-gradle-Linux- \
+            --keep-latest mygo-Linux-X64- \
+            --drop-prefix setup-go-Linux-x64-ubuntu26- \
+            --drop-if-present node-cache-Linux-x64-pnpm-:node-modules-Linux-X64- \
+            --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \
+            --prune-tag-caches \
+            --current-ref "$CURRENT_REF"

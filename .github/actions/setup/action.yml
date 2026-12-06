@@ -11,8 +11,11 @@ inputs:
   go:
     description: Set up Go. Checks that build or run no Go pass false.
     default: "true"
+  go-version-file:
+    description: Path to the go.mod file whose Go toolchain version setup-go installs and caches.
+    default: "apps/teamhub/go.mod"
   save-node-modules:
-    description: Save the installed node_modules when no entry matched. Only one job passes true, so the other jobs never upload the same tree.
+    description: Save the installed node_modules when no entry matched. Only one job per OS passes true, so other jobs on that OS never upload the same tree.
     default: "false"
 
 runs:
@@ -39,14 +42,29 @@ runs:
     # only the pinned release, so their keys are the versions.
     - id: versions
       shell: bash
+      env:
+        GO_VERSION_FILE: ${{ inputs.go-version-file }}
       run: |
         echo "node=$(tr -d '[:space:]' <.node-version)" >>"$GITHUB_OUTPUT"
         # setup-go@v7 installs the go.mod `toolchain` directive first (falling
         # back to `go` when absent) and sets GOTOOLCHAIN=local. Match that here
         # so the restored toolcache directory matches what setup-go looks for.
-        go_ver=$(sed -n 's/^toolchain go//p' apps/teamhub/go.mod | head -n 1)
-        [ -n "$go_ver" ] || go_ver=$(sed -n 's/^go //p' apps/teamhub/go.mod | head -n 1)
+        go_ver=$(sed -n 's/^toolchain go//p' "$GO_VERSION_FILE" | head -n 1 | tr -d '[:space:]')
+        [ -n "$go_ver" ] || go_ver=$(sed -n 's/^go //p' "$GO_VERSION_FILE" | head -n 1 | tr -d '[:space:]')
         echo "go=$go_ver" >>"$GITHUB_OUTPUT"
+        # On GitHub-hosted Windows runners with a D: drive, actions/setup-go
+        # installs Go under D:\hostedtoolcache\... and creates junctions/links
+        # under C:\hostedtoolcache\... (RUNNER_TOOL_CACHE). Caching the C: path
+        # archives only dangling links that cause EEXIST on the next run; cache
+        # the real D: directory instead.
+        go_toolcache_root="$RUNNER_TOOL_CACHE"
+        if [ "$RUNNER_OS" = Windows ] && [ -d /d ]; then
+          case "$RUNNER_TOOL_CACHE" in
+            [Cc]:*) go_toolcache_root="D:${RUNNER_TOOL_CACHE#?:}" ;;
+          esac
+        fi
+        echo "go-toolcache-root=$go_toolcache_root" >>"$GITHUB_OUTPUT"
+        echo "go-toolcache-path=$go_toolcache_root/go/$go_ver" >>"$GITHUB_OUTPUT"
         if [ -n "${XDG_CACHE_HOME:-}" ]; then
           pnpm_cache_dir="$XDG_CACHE_HOME/pnpm"
         elif [ "$RUNNER_OS" = macOS ]; then
@@ -66,11 +84,40 @@ runs:
       with:
         path: ${{ runner.tool_cache }}/node/${{ steps.versions.outputs.node }}
         key: toolcache-node-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.node }}
-    - uses: actions/cache@v6
+    - id: go-toolcache
+      uses: actions/cache@v6
       if: inputs.go == 'true'
       with:
-        path: ${{ runner.tool_cache }}/go/${{ steps.versions.outputs.go }}
+        path: ${{ steps.versions.outputs.go-toolcache-path }}
         key: toolcache-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.go }}
+    - id: link-windows-go-toolcache
+      if: inputs.go == 'true' && runner.os == 'Windows'
+      shell: bash
+      env:
+        GO_VERSION: ${{ steps.versions.outputs.go }}
+        GO_TOOLCACHE_ROOT: ${{ steps.versions.outputs.go-toolcache-root }}
+        GO_TOOLCACHE_PATH: ${{ steps.versions.outputs.go-toolcache-path }}
+      run: |
+        set -euo pipefail
+        if [ "$GO_TOOLCACHE_ROOT" = "$RUNNER_TOOL_CACHE" ]; then
+          exit 0
+        fi
+        arch_dir=$(printf '%s' "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
+        probe_dir=$(cygpath -u "$GO_TOOLCACHE_PATH")
+        if [ ! -f "$probe_dir/$arch_dir.complete" ] || [ ! -x "$probe_dir/$arch_dir/bin/go.exe" ]; then
+          exit 0
+        fi
+        # GitHub Actions overrides RUNNER_TOOL_CACHE back to C:\hostedtoolcache
+        # for JS actions, so expose the restored D: Go directory under C: via an
+        # NTFS junction + .complete marker so setup-go hits the toolcache directly.
+        parent_dir=$(cygpath -u "$RUNNER_TOOL_CACHE/go/$GO_VERSION")
+        mkdir -p "$parent_dir"
+        rm -rf "$parent_dir/$arch_dir" "$parent_dir/$arch_dir.complete"
+        WIN_LINK=$(cygpath -w "$parent_dir/$arch_dir") \
+          WIN_TARGET=$(cygpath -w "$probe_dir/$arch_dir") \
+          powershell.exe -NoProfile -NonInteractive -Command \
+          'New-Item -ItemType Junction -Path $env:WIN_LINK -Target $env:WIN_TARGET -Force | Out-Null'
+        cp "$probe_dir/$arch_dir.complete" "$parent_dir/$arch_dir.complete"
     # The installed tree, keyed on everything that decides its contents. Only an
     # exact match is restored: a partial tree would make the install below
     # fetch without the pnpm store. The paths match pnpm-workspace.yaml's
@@ -112,7 +159,7 @@ runs:
     - uses: actions/setup-go@v7
       if: inputs.go == 'true'
       with:
-        go-version-file: apps/teamhub/go.mod
+        go-version-file: ${{ inputs.go-version-file }}
         cache: false
     # No install scripts: none of the checks that run here loads a native addon.
     # On a restored tree this only verifies it against the lockfile; generous
