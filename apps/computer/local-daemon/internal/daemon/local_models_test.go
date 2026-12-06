@@ -1047,3 +1047,71 @@ func TestPublishLocalModelsOMLXForwardCompatAndMultimodalArbiterPreservation(t *
 		t.Fatalf("expected Wan2.1 exclusive lease to unload oMLX, got strategy=%s unloads=%d", vidLease.Strategy, unloadHits.Load())
 	}
 }
+
+type blockingSendStream struct {
+	mu           sync.Mutex
+	seenDeadline time.Time
+	hasDeadline  bool
+	block        bool
+	sendStarted  chan struct{}
+}
+
+func (s *blockingSendStream) Receive(context.Context) (protocol.Command, error) {
+	return protocol.Command{}, io.EOF
+}
+
+func (s *blockingSendStream) Send(ctx context.Context, _ protocol.Event) error {
+	deadline, ok := ctx.Deadline()
+	s.mu.Lock()
+	s.seenDeadline = deadline
+	s.hasDeadline = ok
+	block := s.block
+	started := s.sendStarted
+	s.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (s *blockingSendStream) Close() error { return nil }
+
+func TestPublishLocalModelsUsesBoundedSendTimeout(t *testing.T) {
+	stream := &blockingSendStream{}
+	d := &Daemon{
+		computerID:        "computer-1",
+		protocolVersion:   protocol.Version,
+		localModelsStream: stream,
+	}
+	before := time.Now()
+	d.PublishLocalModels(wire.LocalModelsSnapshot{Available: true})
+
+	stream.mu.Lock()
+	hasDeadline := stream.hasDeadline
+	deadline := stream.seenDeadline
+	stream.mu.Unlock()
+	if !hasDeadline {
+		t.Fatal("PublishLocalModels passed a context without a deadline to stream.Send")
+	}
+	remaining := deadline.Sub(before)
+	if remaining <= 0 || remaining > defaultLocalModelsPublishTimeout+500*time.Millisecond {
+		t.Fatalf("PublishLocalModels send deadline = %v, want bounded within %v", remaining, defaultLocalModelsPublishTimeout)
+	}
+
+	// Verify a stalled stream times out promptly instead of holding localModelsMu indefinitely.
+	stalled := &blockingSendStream{block: true, sendStarted: make(chan struct{}, 1)}
+	d.localModelsStream = stalled
+	d.localModelsPublishTimeout = 50 * time.Millisecond
+	startedAt := time.Now()
+	d.PublishLocalModels(wire.LocalModelsSnapshot{Available: true})
+	if elapsed := time.Since(startedAt); elapsed >= time.Second {
+		t.Fatalf("PublishLocalModels blocked %v on stalled stream, want timeout near 50ms", elapsed)
+	}
+}

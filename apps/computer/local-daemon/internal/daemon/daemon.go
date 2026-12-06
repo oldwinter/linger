@@ -336,8 +336,9 @@ type Daemon struct {
 	// after a failed model call; nil dials for real.
 	dialNetwork func(ctx context.Context, network, address string) error
 	// localModelsMu orders runner.local_models sends with their revision.
-	localModelsMu       sync.Mutex
-	localModelsRevision uint64
+	localModelsMu             sync.Mutex
+	localModelsRevision       uint64
+	localModelsPublishTimeout time.Duration
 	// localSpeechMu orders runner.local_speech sends with their revision.
 	localSpeechMu       sync.Mutex
 	localSpeechRevision uint64

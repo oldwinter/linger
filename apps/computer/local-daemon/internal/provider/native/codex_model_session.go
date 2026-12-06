@@ -10,8 +10,10 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -23,9 +25,10 @@ const (
 	codexModelSessionIdle = 10 * time.Minute
 	// codexModelSessionMaxInput retires a thread once one turn's prompt
 	// reaches it, so a session's history never crowds the context window.
-	codexModelSessionMaxInput  int64 = 150_000
-	codexModelSessionStartup         = 30 * time.Second
-	codexModelSessionStopGrace       = 3 * time.Second
+	codexModelSessionMaxInput   int64 = 150_000
+	codexModelSessionMaxThreads       = 64
+	codexModelSessionStartup          = 30 * time.Second
+	codexModelSessionStopGrace        = 3 * time.Second
 )
 
 // ErrCodexModelSessionBusy reports that the session's thread is answering
@@ -101,28 +104,49 @@ type CodexModelAnswer struct {
 // serves the unchanged prompt prefix from its cache. The process starts with
 // the first call and exits after Idle without one.
 type CodexModelSessions struct {
-	// Idle stops the process after this long without a call; zero uses ten
-	// minutes.
+	// Idle stops the process and retires unused threads after this long without
+	// a call; zero uses ten minutes.
 	Idle time.Duration
 	// MaxInputTokens retires a thread once a turn's prompt reaches it; zero
 	// uses 150,000.
 	MaxInputTokens int64
+	// MaxThreads caps resident threads kept on the app-server; zero uses 64.
+	MaxThreads int
 
 	// start launches the app-server; nil starts the Runtime's executable.
 	start func(ctx context.Context, runtime CodexModelRuntime) (*codexModelServer, error)
+	// now returns the current time; nil uses time.Now.
+	now func() time.Time
 
-	mu       sync.Mutex
+	mu          sync.Mutex
+	server      *codexModelServer
+	starting    *codexModelServerStart
+	threads     map[string]*codexModelThread
+	threadSeq   uint64
+	activeCalls int
+	stopping    map[chan struct{}]struct{}
+	idle        *time.Timer
+	idleTurn    int
+}
+
+type codexModelServerStart struct {
+	identity string
+	cancel   context.CancelFunc
+	done     chan struct{}
 	server   *codexModelServer
-	threads  map[string]*codexModelThread
-	idle     *time.Timer
-	idleTurn int
+	err      error
+	waiters  int
+	retired  bool
 }
 
 type codexModelThread struct {
-	server *codexModelServer
-	id     string
-	model  string
-	busy   bool
+	key        string
+	server     *codexModelServer
+	id         string
+	model      string
+	busy       bool
+	lastUsed   time.Time
+	lastUseSeq uint64
 }
 
 // Run answers one call in its session's thread, starting the process and the
@@ -130,47 +154,111 @@ type codexModelThread struct {
 // session starts a new one.
 func (s *CodexModelSessions) Run(ctx context.Context, runtime CodexModelRuntime, call CodexModelCall) (CodexModelAnswer, error) {
 	key := codexModelThreadKey(call)
+	identity := codexModelServerIdentity(runtime)
+
 	s.mu.Lock()
-	thread := s.threads[key]
-	if thread != nil && thread.busy {
+	if thread := s.threads[key]; thread != nil && thread.busy {
 		s.mu.Unlock()
 		return CodexModelAnswer{}, ErrCodexModelSessionBusy
 	}
+	s.activeCalls++
 	s.stopIdleLocked()
-	server, err := s.serverLocked(ctx, runtime)
-	if err != nil {
+	s.mu.Unlock()
+
+	releaseCall := func() {
+		s.mu.Lock()
+		s.activeCalls--
 		s.armIdleLocked()
 		s.mu.Unlock()
+	}
+
+	server, err := s.acquireServer(ctx, runtime, identity)
+	if err != nil {
+		releaseCall()
 		return CodexModelAnswer{}, err
 	}
+
+	var evicted []*codexModelThread
+	s.mu.Lock()
+	if s.server != server || server.gone() {
+		s.activeCalls--
+		s.armIdleLocked()
+		s.mu.Unlock()
+		if ctx.Err() != nil {
+			return CodexModelAnswer{}, context.Cause(ctx)
+		}
+		return CodexModelAnswer{}, errCodexChildGone
+	}
+	now := s.currentTime()
+	evicted = append(evicted, s.evictExpiredThreadsLocked(now)...)
+	thread := s.threads[key]
+	if thread != nil && thread.busy {
+		s.activeCalls--
+		s.armIdleLocked()
+		s.mu.Unlock()
+		unsubscribeThreads(evicted)
+		return CodexModelAnswer{}, ErrCodexModelSessionBusy
+	}
 	if thread == nil || thread.server != server {
-		thread = &codexModelThread{server: server}
+		evicted = append(evicted, s.evictLRUThreadsLocked(s.maxThreads()-1)...)
+		thread = &codexModelThread{key: key, server: server}
+		if s.threads == nil {
+			s.threads = map[string]*codexModelThread{}
+		}
 		s.threads[key] = thread
 	}
 	thread.busy = true
+	s.touchThreadLocked(thread, now)
 	s.mu.Unlock()
+	unsubscribeThreads(evicted)
 
 	answer, err := thread.answer(ctx, runtime.Dir, call)
 
+	var postEvicted []*codexModelThread
 	s.mu.Lock()
+	now = s.currentTime()
 	thread.busy = false
+	s.touchThreadLocked(thread, now)
 	if (err != nil || answer.Input >= s.maxInput()) && s.threads[key] == thread {
 		delete(s.threads, key)
-		if thread.id != "" && !server.gone() {
-			go server.unsubscribe(thread.id)
-		}
+		postEvicted = append(postEvicted, thread)
 	}
+	if s.server == server {
+		postEvicted = append(postEvicted, s.evictExpiredThreadsLocked(now)...)
+		postEvicted = append(postEvicted, s.evictLRUThreadsLocked(s.maxThreads())...)
+	}
+	s.activeCalls--
 	s.armIdleLocked()
 	s.mu.Unlock()
+	unsubscribeThreads(postEvicted)
 	return answer, err
 }
 
-// Close stops the process. A later call starts a new one.
+// Close stops the process and cancels any in-flight startup. A later call
+// starts a new one.
 func (s *CodexModelSessions) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.stopIdleLocked()
-	s.retireLocked()
+	server := s.detachServerLocked()
+	starting := s.starting
+	if starting != nil {
+		starting.retired = true
+		s.starting = nil
+	}
+	waits := make([]chan struct{}, 0, len(s.stopping))
+	for done := range s.stopping {
+		waits = append(waits, done)
+	}
+	s.mu.Unlock()
+	if starting != nil {
+		starting.cancel()
+	}
+	if server != nil {
+		server.stop()
+	}
+	for _, done := range waits {
+		<-done
+	}
 }
 
 func (s *CodexModelSessions) maxInput() int64 {
@@ -178,6 +266,31 @@ func (s *CodexModelSessions) maxInput() int64 {
 		return s.MaxInputTokens
 	}
 	return codexModelSessionMaxInput
+}
+
+func (s *CodexModelSessions) maxThreads() int {
+	if s.MaxThreads > 0 {
+		return s.MaxThreads
+	}
+	return codexModelSessionMaxThreads
+}
+
+func (s *CodexModelSessions) idleDuration() time.Duration {
+	if s.Idle > 0 {
+		return s.Idle
+	}
+	return codexModelSessionIdle
+}
+
+func (s *CodexModelSessions) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func codexModelServerIdentity(runtime CodexModelRuntime) string {
+	return strings.Join([]string{runtime.Executable, runtime.Version, runtime.Environment["CODEX_HOME"], runtime.Model}, "\x00")
 }
 
 // codexModelThreadKey separates sessions, and calls of one session whose
@@ -190,37 +303,221 @@ func codexModelThreadKey(call CodexModelCall) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
-// serverLocked returns the running process for runtime, replacing one that
-// exited or runs another Codex, home, or model.
-func (s *CodexModelSessions) serverLocked(ctx context.Context, runtime CodexModelRuntime) (*codexModelServer, error) {
-	identity := strings.Join([]string{runtime.Executable, runtime.Version, runtime.Environment["CODEX_HOME"], runtime.Model}, "\x00")
-	if s.server != nil && (s.server.identity != identity || s.server.gone()) {
-		s.retireLocked()
-	}
-	if s.server != nil {
-		return s.server, nil
-	}
-	start := s.start
-	if start == nil {
-		start = startCodexModelServer
-	}
-	server, err := start(ctx, runtime)
-	if err != nil {
-		return nil, err
-	}
-	server.identity = identity
-	s.server, s.threads = server, map[string]*codexModelThread{}
-	return server, nil
+func (s *CodexModelSessions) touchThreadLocked(thread *codexModelThread, now time.Time) {
+	s.threadSeq++
+	thread.lastUsed = now
+	thread.lastUseSeq = s.threadSeq
 }
 
-// retireLocked stops the process; a turn still running on it fails.
-func (s *CodexModelSessions) retireLocked() {
-	if s.server == nil {
-		return
+func (s *CodexModelSessions) evictExpiredThreadsLocked(now time.Time) []*codexModelThread {
+	if len(s.threads) == 0 {
+		return nil
 	}
+	idle := s.idleDuration()
+	var evicted []*codexModelThread
+	for key, thread := range s.threads {
+		if thread.busy || thread.lastUsed.IsZero() {
+			continue
+		}
+		if now.Sub(thread.lastUsed) >= idle {
+			delete(s.threads, key)
+			evicted = append(evicted, thread)
+		}
+	}
+	return evicted
+}
+
+func (s *CodexModelSessions) evictLRUThreadsLocked(maxKeep int) []*codexModelThread {
+	if maxKeep < 0 {
+		maxKeep = 0
+	}
+	var evicted []*codexModelThread
+	for len(s.threads) > maxKeep {
+		var victim *codexModelThread
+		for _, thread := range s.threads {
+			if thread.busy {
+				continue
+			}
+			if victim == nil || thread.lastUseSeq < victim.lastUseSeq {
+				victim = thread
+			}
+		}
+		if victim == nil {
+			break
+		}
+		delete(s.threads, victim.key)
+		evicted = append(evicted, victim)
+	}
+	return evicted
+}
+
+func unsubscribeThreads(threads []*codexModelThread) {
+	for _, thread := range threads {
+		if thread != nil && thread.id != "" && thread.server != nil && !thread.server.gone() {
+			go thread.server.unsubscribe(thread.id)
+		}
+	}
+}
+
+func (s *CodexModelSessions) trackBackgroundLocked() chan struct{} {
+	done := make(chan struct{})
+	if s.stopping == nil {
+		s.stopping = map[chan struct{}]struct{}{}
+	}
+	s.stopping[done] = struct{}{}
+	return done
+}
+
+func (s *CodexModelSessions) finishBackground(done chan struct{}) {
+	s.mu.Lock()
+	delete(s.stopping, done)
+	s.mu.Unlock()
+	close(done)
+}
+
+func (s *CodexModelSessions) detachServerLocked() *codexModelServer {
 	server := s.server
 	s.server, s.threads = nil, nil
-	server.stop()
+	return server
+}
+
+func (s *CodexModelSessions) stopServerAsyncLocked(server *codexModelServer) {
+	if server == nil {
+		return
+	}
+	done := s.trackBackgroundLocked()
+	go func() {
+		defer s.finishBackground(done)
+		server.stop()
+	}()
+}
+
+// acquireServer returns the running process for runtime, replacing one that
+// exited or runs another Codex, home, or model. Process shutdown and startup
+// handshakes run without holding s.mu, and waiting callers honor ctx.Done().
+func (s *CodexModelSessions) acquireServer(ctx context.Context, runtime CodexModelRuntime, identity string) (*codexModelServer, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, context.Cause(ctx)
+		}
+		s.mu.Lock()
+		if s.server != nil {
+			if s.server.identity == identity && !s.server.gone() {
+				server := s.server
+				s.mu.Unlock()
+				return server, nil
+			}
+			oldServer := s.detachServerLocked()
+			s.stopServerAsyncLocked(oldServer)
+			s.mu.Unlock()
+			select {
+			case <-oldServer.exited:
+				continue
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
+			}
+		}
+		if s.starting != nil {
+			attempt := s.starting
+			if attempt.identity != identity || attempt.waiters == 0 {
+				waitDone := attempt.done
+				s.mu.Unlock()
+				select {
+				case <-waitDone:
+					continue
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				}
+			}
+			attempt.waiters++
+			s.mu.Unlock()
+			server, retry, err := s.waitStartAttempt(ctx, attempt)
+			if retry {
+				continue
+			}
+			return server, err
+		}
+		startCtx, cancel := context.WithCancel(context.Background())
+		attempt := &codexModelServerStart{
+			identity: identity,
+			cancel:   cancel,
+			done:     make(chan struct{}),
+			waiters:  1,
+		}
+		s.starting = attempt
+		startFn := s.start
+		if startFn == nil {
+			startFn = startCodexModelServer
+		}
+		bgDone := s.trackBackgroundLocked()
+		s.mu.Unlock()
+
+		go func() {
+			defer s.finishBackground(bgDone)
+			defer cancel()
+			server, err := startFn(startCtx, runtime)
+			var orphan *codexModelServer
+			s.mu.Lock()
+			if err == nil {
+				server.identity = identity
+				if s.starting == attempt && !attempt.retired && attempt.waiters > 0 {
+					s.server = server
+					s.threads = map[string]*codexModelThread{}
+					attempt.server = server
+				} else {
+					orphan = server
+					attempt.err = context.Canceled
+				}
+			} else {
+				attempt.err = err
+			}
+			if s.starting == attempt {
+				s.starting = nil
+			}
+			close(attempt.done)
+			s.mu.Unlock()
+			if orphan != nil {
+				orphan.stop()
+			}
+		}()
+
+		server, retry, err := s.waitStartAttempt(ctx, attempt)
+		if retry {
+			continue
+		}
+		return server, err
+	}
+}
+
+func (s *CodexModelSessions) waitStartAttempt(ctx context.Context, attempt *codexModelServerStart) (server *codexModelServer, retry bool, err error) {
+	select {
+	case <-attempt.done:
+		s.mu.Lock()
+		attempt.waiters--
+		srv := attempt.server
+		startErr := attempt.err
+		retired := attempt.retired
+		s.mu.Unlock()
+		if ctx.Err() != nil {
+			return nil, false, context.Cause(ctx)
+		}
+		if startErr != nil {
+			if errors.Is(startErr, context.Canceled) && !retired {
+				return nil, true, nil
+			}
+			return nil, false, startErr
+		}
+		return srv, false, nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		attempt.waiters--
+		shouldCancel := attempt.waiters == 0
+		s.mu.Unlock()
+		if shouldCancel {
+			attempt.cancel()
+		}
+		return nil, false, context.Cause(ctx)
+	}
 }
 
 func (s *CodexModelSessions) stopIdleLocked() {
@@ -231,29 +528,30 @@ func (s *CodexModelSessions) stopIdleLocked() {
 	}
 }
 
-// armIdleLocked schedules the idle stop once no thread is busy. A timer that
+// armIdleLocked schedules the idle stop once no call is active. A timer that
 // fired while a call held the lock sees a newer turn and does nothing.
 func (s *CodexModelSessions) armIdleLocked() {
-	if s.server == nil {
+	if s.server == nil || s.activeCalls > 0 || s.starting != nil {
 		return
 	}
-	for _, thread := range s.threads {
-		if thread.busy {
-			return
-		}
-	}
-	idle := s.Idle
-	if idle <= 0 {
-		idle = codexModelSessionIdle
-	}
+	idle := s.idleDuration()
 	s.idleTurn++
 	turn := s.idleTurn
 	s.idle = time.AfterFunc(idle, func() {
 		s.mu.Lock()
-		defer s.mu.Unlock()
+		var server *codexModelServer
+		var bgDone chan struct{}
 		if s.idleTurn == turn {
 			s.idle = nil
-			s.retireLocked()
+			server = s.detachServerLocked()
+			if server != nil {
+				bgDone = s.trackBackgroundLocked()
+			}
+		}
+		s.mu.Unlock()
+		if server != nil {
+			defer s.finishBackground(bgDone)
+			server.stop()
 		}
 	})
 }
@@ -276,10 +574,13 @@ func (t *codexModelThread) answer(ctx context.Context, dir string, call CodexMod
 // calls.
 type codexModelServer struct {
 	identity  string
+	cmd       *exec.Cmd
 	cancel    context.CancelFunc
 	transport *codexTransport
 	stderr    *errorTail
 	exited    chan struct{}
+	// stopGrace overrides codexModelSessionStopGrace when > 0 (tests).
+	stopGrace time.Duration
 	// onTurnStarted is an optional test hook invoked after turn/start returns.
 	onTurnStarted func()
 
@@ -287,7 +588,17 @@ type codexModelServer struct {
 	turns map[string]*codexModelTurn
 }
 
+func (s *codexModelServer) grace() time.Duration {
+	if s.stopGrace > 0 {
+		return s.stopGrace
+	}
+	return codexModelSessionStopGrace
+}
+
 func startCodexModelServer(ctx context.Context, runtime CodexModelRuntime) (*codexModelServer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	procCtx, cancel := context.WithCancel(context.Background())
 	cmd := ownedCommand(procCtx, profileInvocation(runtime.Executable, nil, runtime.Environment), CodexAppServerArgs(runtime.Args...)...)
 	cmd.Dir = runtime.Dir
@@ -300,6 +611,7 @@ func startCodexModelServer(ctx context.Context, runtime CodexModelRuntime) (*cod
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		cancel()
+		_ = stdin.Close()
 		return nil, fmt.Errorf("start Codex: %w", err)
 	}
 	stderr := newErrorTail(nil, defaultStderrTail)
@@ -308,10 +620,12 @@ func startCodexModelServer(ctx context.Context, runtime CodexModelRuntime) (*cod
 	_ = stdoutW.Close()
 	if err != nil {
 		cancel()
+		_ = stdin.Close()
 		_ = stdoutR.Close()
 		return nil, fmt.Errorf("start Codex: %w", ExplainExecError(err))
 	}
 	server := newCodexModelServer(newCodexTransport(stdin), cancel, stderr)
+	server.cmd = cmd
 	go server.serve(cmd.Wait, stdoutR)
 	if err := server.initialize(ctx); err != nil {
 		server.stop()
@@ -333,6 +647,12 @@ func newCodexModelServer(transport *codexTransport, cancel context.CancelFunc, s
 // serve reads the process until it exits. A descendant holding stdout must
 // not keep the transport alive past the leader.
 func (s *codexModelServer) serve(wait func() error, stdout io.ReadCloser) {
+	defer close(s.exited)
+	defer func() {
+		if s.cmd != nil {
+			process.Release(s.cmd)
+		}
+	}()
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
@@ -340,13 +660,29 @@ func (s *codexModelServer) serve(wait func() error, stdout io.ReadCloser) {
 		_ = stdout.Close()
 	}()
 	_ = wait()
+	grace := s.grace()
 	select {
 	case <-read:
-	case <-time.After(codexModelSessionStopGrace):
+	case <-time.After(grace):
 		s.transport.fail(errCodexChildGone)
+		if s.cmd != nil {
+			_ = process.Signal(s.cmd, syscall.SIGKILL)
+		}
+		_ = stdout.Close()
+		if s.cmd != nil {
+			_ = process.WaitEmpty(s.cmd, grace)
+		}
+		select {
+		case <-read:
+		case <-time.After(grace):
+		}
 	}
+	s.transport.fail(errCodexChildGone)
 	s.cancel()
-	close(s.exited)
+	if s.cmd != nil && !process.WaitEmpty(s.cmd, min(grace, 100*time.Millisecond)) {
+		_ = process.Signal(s.cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(s.cmd, grace)
+	}
 }
 
 func (s *codexModelServer) gone() bool {
@@ -364,8 +700,11 @@ func (s *codexModelServer) stop() {
 	s.transport.closeInput()
 	select {
 	case <-s.exited:
-	case <-time.After(codexModelSessionStopGrace):
+	case <-time.After(s.grace()):
 		s.cancel()
+		if s.cmd != nil {
+			_ = process.Signal(s.cmd, syscall.SIGKILL)
+		}
 		<-s.exited
 	}
 }

@@ -8,10 +8,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // modelSessionFake is an in-process app-server: it records every request
@@ -724,5 +728,303 @@ func TestCodexModelSessionsPreserveUsageAcrossFailuresAndFallbacks(t *testing.T)
 			Output:      70,
 			Reasoning:   18,
 		})
+	})
+}
+
+// Regression test for DN-05 (1) & (2): codexModelServer must always release its
+// process.launches ownership / Windows Job handle on exit, and when a
+// descendant holds stdout open past leader exit it must SIGKILL the process
+// tree, close stdout so readLoop exits, and still release process ownership.
+func TestCodexModelServerReleasesProcessOwnershipAndKillsLingeringStdout(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("normal stop releases process.launches ownership", func(t *testing.T) {
+		rt := CodexModelRuntime{
+			Executable: exe,
+			Dir:        t.TempDir(),
+			Environment: map[string]string{
+				fixtureEnvKey: "codex-model-session",
+			},
+		}
+		server, err := startCodexModelServer(context.Background(), rt)
+		if err != nil {
+			t.Fatalf("startCodexModelServer: %v", err)
+		}
+		cmd := server.cmd
+		if cmd == nil {
+			t.Fatal("expected server.cmd to be recorded")
+		}
+		server.stop()
+		// process.WaitEmpty returns false once process.Release has removed cmd
+		// from the global process.launches map.
+		if process.WaitEmpty(cmd, 50*time.Millisecond) {
+			t.Fatal("process.WaitEmpty returned true after stop; process.Release was not called")
+		}
+	})
+
+	t.Run("descendant holding stdout is killed and ownership released", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		rt := CodexModelRuntime{
+			Executable: exe,
+			Dir:        t.TempDir(),
+			Environment: map[string]string{
+				fixtureEnvKey:            "codex-model-session",
+				"FIXTURE_HOLD_STDOUT":    "1",
+				"FIXTURE_CHILD_PID_FILE": pidFile,
+			},
+		}
+		server, err := startCodexModelServer(context.Background(), rt)
+		if err != nil {
+			t.Fatalf("startCodexModelServer: %v", err)
+		}
+		server.stopGrace = 80 * time.Millisecond
+		cmd := server.cmd
+
+		// Wait until the descendant holding stdout has actually started.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(pidFile); statErr == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, statErr := os.Stat(pidFile); statErr != nil {
+			server.stop()
+			t.Fatalf("descendant did not write pid file: %v", statErr)
+		}
+
+		stopStart := time.Now()
+		server.stop()
+		if elapsed := time.Since(stopStart); elapsed >= 2*time.Second {
+			t.Fatalf("server.stop() took %v with descendant holding stdout, want prompt SIGKILL + stdout close", elapsed)
+		}
+		if process.WaitEmpty(cmd, 50*time.Millisecond) {
+			t.Fatal("process.WaitEmpty returned true after stop; process.Release was not called")
+		}
+	})
+}
+
+// Regression test for DN-05 (3): slow app-server startup must not hold s.mu,
+// allowing concurrent callers to cancel promptly and Close() to abort startup.
+func TestCodexModelSessionsSlowStartHonorsConcurrentCancelAndClose(t *testing.T) {
+	t.Run("concurrent waiter cancels immediately while starter succeeds", func(t *testing.T) {
+		fake := newModelSessionFake()
+		startEntered := make(chan struct{}, 1)
+		releaseStart := make(chan struct{})
+		sessions := &CodexModelSessions{
+			start: func(ctx context.Context, rt CodexModelRuntime) (*codexModelServer, error) {
+				select {
+				case startEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseStart:
+					return fake.start(ctx, rt)
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+		defer sessions.Close()
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("session-1"))
+			firstDone <- err
+		}()
+
+		select {
+		case <-startEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for slow start to begin")
+		}
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := sessions.Run(ctx2, CodexModelRuntime{}, modelSessionCall("session-2"))
+			secondDone <- err
+		}()
+		// Give the second goroutine a brief moment to join the in-flight start.
+		time.Sleep(20 * time.Millisecond)
+		cancelAt := time.Now()
+		cancel2()
+
+		select {
+		case err := <-secondDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+			}
+			if elapsed := time.Since(cancelAt); elapsed >= 500*time.Millisecond {
+				t.Fatalf("canceled waiter blocked %v during slow start", elapsed)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("concurrent Run did not return immediately on context cancellation during slow start")
+		}
+
+		// Unblocking start lets the first caller complete cleanly.
+		close(releaseStart)
+		select {
+		case err := <-firstDone:
+			if err != nil {
+				t.Fatalf("first caller failed after second canceled: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("first caller did not finish after start unblocked")
+		}
+	})
+
+	t.Run("Close cancels in-flight slow start promptly", func(t *testing.T) {
+		startEntered := make(chan struct{}, 1)
+		startCanceled := make(chan struct{}, 1)
+		sessions := &CodexModelSessions{
+			start: func(ctx context.Context, _ CodexModelRuntime) (*codexModelServer, error) {
+				select {
+				case startEntered <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				select {
+				case startCanceled <- struct{}{}:
+				default:
+				}
+				return nil, ctx.Err()
+			},
+		}
+
+		runDone := make(chan error, 1)
+		go func() {
+			_, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("session-close"))
+			runDone <- err
+		}()
+
+		select {
+		case <-startEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for slow start")
+		}
+
+		closeAt := time.Now()
+		sessions.Close()
+		if elapsed := time.Since(closeAt); elapsed >= 500*time.Millisecond {
+			t.Fatalf("Close() took %v during slow start, want immediate cancel", elapsed)
+		}
+		select {
+		case <-startCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("Close() did not cancel in-flight start context")
+		}
+		select {
+		case err := <-runDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run err after Close = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Run did not exit after Close")
+		}
+	})
+}
+
+// Regression test for DN-05 (4): s.threads must be bounded by MaxThreads (LRU
+// eviction) and per-thread idle TTL, asynchronously unsubscribing evicted threads.
+func TestCodexModelSessionsEvictThreadsByLRUAndTTL(t *testing.T) {
+	t.Run("LRU eviction caps resident threads and unsubscribes victim", func(t *testing.T) {
+		fake := newModelSessionFake()
+		sessions := newTestModelSessions(fake)
+		sessions.MaxThreads = 2
+		defer sessions.Close()
+
+		// Populate thread-1 (session-a) and thread-2 (session-b).
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("session-a")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("session-b")); err != nil {
+			t.Fatal(err)
+		}
+		// Touch session-a so session-b becomes least recently used.
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("session-a")); err != nil {
+			t.Fatal(err)
+		}
+		// Adding session-c must evict session-b (thread-2) and unsubscribe it.
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("session-c")); err != nil {
+			t.Fatal(err)
+		}
+
+		sessions.mu.Lock()
+		residentCount := len(sessions.threads)
+		sessions.mu.Unlock()
+		if residentCount != 2 {
+			t.Fatalf("resident thread count = %d, want 2", residentCount)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for len(fake.methods("thread/unsubscribe")) < 1 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		unsubs := fake.methods("thread/unsubscribe")
+		if len(unsubs) != 1 {
+			t.Fatalf("thread/unsubscribe count = %d, want 1", len(unsubs))
+		}
+		if gotID := unsubs[0]["params"].(map[string]any)["threadId"]; gotID != "thread-2" {
+			t.Fatalf("evicted threadId = %v, want thread-2 (LRU victim)", gotID)
+		}
+
+		// session-a is still cached (no new thread/start).
+		startsBefore := len(fake.methods("thread/start"))
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("session-a")); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(fake.methods("thread/start")); got != startsBefore {
+			t.Fatalf("session-a should have been retained in cache; thread/start went from %d to %d", startsBefore, got)
+		}
+	})
+
+	t.Run("TTL eviction retires idle threads while another session stays active", func(t *testing.T) {
+		fake := newModelSessionFake()
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		sessions := newTestModelSessions(fake)
+		sessions.Idle = 5 * time.Minute
+		sessions.MaxThreads = 10
+		sessions.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		defer sessions.Close()
+
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("stale-session")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("active-session")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Advance clock past Idle so stale-session expires while active-session runs.
+		clockMu.Lock()
+		now = now.Add(6 * time.Minute)
+		clockMu.Unlock()
+
+		if _, err := sessions.Run(context.Background(), CodexModelRuntime{}, modelSessionCall("active-session")); err != nil {
+			t.Fatal(err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for len(fake.methods("thread/unsubscribe")) < 1 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		unsubs := fake.methods("thread/unsubscribe")
+		if len(unsubs) == 0 {
+			t.Fatal("expected expired idle thread to be unsubscribed")
+		}
+		sessions.mu.Lock()
+		residentCount := len(sessions.threads)
+		sessions.mu.Unlock()
+		if residentCount != 1 {
+			t.Fatalf("resident thread count after TTL sweep = %d, want 1", residentCount)
+		}
 	})
 }

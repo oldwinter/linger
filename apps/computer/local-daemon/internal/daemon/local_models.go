@@ -518,6 +518,15 @@ func (d *Daemon) cancelWelcomeBootstrap() {
 	}
 }
 
+const defaultLocalModelsPublishTimeout = 3 * time.Second
+
+func (d *Daemon) localModelsSendTimeout() time.Duration {
+	if d.localModelsPublishTimeout > 0 {
+		return d.localModelsPublishTimeout
+	}
+	return defaultLocalModelsPublishTimeout
+}
+
 // PublishLocalModels sends one runner.local_models snapshot on the live
 // connection when its Agent Service accepts them. Otherwise it does nothing:
 // every connection starts with a fresh read.
@@ -568,7 +577,9 @@ func (d *Daemon) PublishLocalModels(snapshot wire.LocalModelsSnapshot) {
 	}
 	payload, err := json.Marshal(frame)
 	if err == nil {
-		err = stream.Send(context.Background(), protocol.Event{
+		sendCtx, cancel := context.WithTimeout(context.Background(), d.localModelsSendTimeout())
+		defer cancel()
+		err = stream.Send(sendCtx, protocol.Event{
 			Type: protocol.EventLocalModels, ProtocolVersion: d.protocolVersion, RunnerID: d.computerID,
 			Revision: d.localModelsRevision, SentAt: sentAt, Payload: payload,
 		})

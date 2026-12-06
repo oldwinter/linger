@@ -47,10 +47,13 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 	dispatch := newCommandDispatcher(connectionCtx, stream, d.contextDispatchLimit)
 	d.dispatcher.Store(dispatch)
 	defer func() {
+		// Cancel connectionCtx before waiting on workers so both dispatched
+		// handlers and non-dispatcher goroutines exit immediately on disconnect.
 		// Shutdown closes the stream first: a background delivery may hold
 		// connectionMu while it waits on that stream. Workers end before the
 		// connection cleanup above, so no queued command of this connection can
 		// run or send after the connection returns.
+		cancelConnection()
 		dispatchErr := dispatch.shutdown()
 		d.dispatcher.CompareAndSwap(dispatch, nil)
 		if dispatchErr != nil {
@@ -196,7 +199,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return errors.New("Operation preparation uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
-			return d.handleOperationPrepare(connectionCtx, stream, command)
+			return d.handleOperationPrepare(dispatch.ctx, stream, command)
 		}); err != nil {
 			return err
 		}
@@ -205,7 +208,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return errors.New("Provider preparation uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
-			return d.handleProviderPrepare(connectionCtx, stream, command)
+			return d.handleProviderPrepare(dispatch.ctx, stream, command)
 		}); err != nil {
 			return err
 		}
@@ -214,7 +217,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return errors.New("Session compaction uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
-			return d.handleSessionCompact(connectionCtx, stream, command)
+			return d.handleSessionCompact(dispatch.ctx, stream, command)
 		}); err != nil {
 			return err
 		}
@@ -230,7 +233,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		if command.AgentID == ownerHerdrCoreAgentID && command.CommandID != "" {
 			command.ExecutionContextKey = "herdr-core:" + command.CommandID
 		}
-		dispatch.submit(command, func() error { return d.handleComputerTool(connectionCtx, stream, command) })
+		dispatch.submit(command, func() error { return d.handleComputerTool(dispatch.ctx, stream, command) })
 	case protocol.CommandModelInvoke:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Model invocation uses a stale connection epoch")
