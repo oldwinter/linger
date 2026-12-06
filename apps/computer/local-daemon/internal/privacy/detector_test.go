@@ -3,9 +3,12 @@ package privacy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -131,6 +134,9 @@ func TestHybridDetectorWithLocalClassifierAndGracefulDegradation(t *testing.T) {
 			if r.URL.Path != "/v1/chat/completions" {
 				t.Errorf("unexpected path %s", r.URL.Path)
 			}
+			if got := r.Header.Get(HeaderOMLXCacheStore); got != "off" {
+				t.Errorf("header %s = %q, want %q", HeaderOMLXCacheStore, got, "off")
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{
@@ -220,4 +226,205 @@ func TestHybridDetectorWithLocalClassifierAndGracefulDegradation(t *testing.T) {
 			t.Fatalf("expected deterministic IP finding after timeout, got %+v", res.Findings)
 		}
 	})
+}
+
+func TestLocalClassifierHardeningHeadersRedirectsProxyAndDNSRebinding(t *testing.T) {
+	t.Run("default timeout is 1500ms and transport disables ambient proxy", func(t *testing.T) {
+		if DefaultClassifierTimeout != 1500*time.Millisecond {
+			t.Fatalf("DefaultClassifierTimeout = %v, want 1500ms", DefaultClassifierTimeout)
+		}
+		var sawCacheStore string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawCacheStore = r.Header.Get(HeaderOMLXCacheStore)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"entities":[]}`}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		// Poison ambient HTTP_PROXY with an unreachable address; default transport must ignore it.
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+		t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+		classifier, err := NewLocalClassifierClient(LocalClassifierConfig{
+			BaseURL: srv.URL,
+			Model:   "omlx-local",
+		})
+		if err != nil {
+			t.Fatalf("NewLocalClassifierClient: %v", err)
+		}
+		tr, ok := classifier.client.Transport.(*http.Transport)
+		if !ok || tr.Proxy != nil {
+			t.Fatalf("expected default transport with Proxy == nil")
+		}
+		if _, err := classifier.Classify(context.Background(), "hello world"); err != nil {
+			t.Fatalf("Classify with poisoned HTTP_PROXY failed: %v", err)
+		}
+		if sawCacheStore != "off" {
+			t.Fatalf("X-oMLX-Cache-Store = %q, want off", sawCacheStore)
+		}
+	})
+
+	t.Run("rejects 3xx redirect without following", func(t *testing.T) {
+		var targetHit bool
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHit = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/v1/chat/completions", http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		classifier, err := NewLocalClassifierClient(LocalClassifierConfig{
+			BaseURL: redirector.URL,
+			Timeout: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewLocalClassifierClient: %v", err)
+		}
+		if _, err := classifier.Classify(context.Background(), "secret payload"); err == nil {
+			t.Fatal("expected error when classifier endpoint returns 302 redirect")
+		}
+		if targetHit {
+			t.Fatal("classifier followed HTTP redirect target")
+		}
+	})
+
+	t.Run("rejects oversized classifier response over 256 KiB", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("A", defaultMaxClassifierBody+1024) + `"}}]}`))
+		}))
+		defer srv.Close()
+
+		classifier, err := NewLocalClassifierClient(LocalClassifierConfig{
+			BaseURL: srv.URL,
+			Timeout: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewLocalClassifierClient: %v", err)
+		}
+		if _, err := classifier.Classify(context.Background(), "hello"); err == nil {
+			t.Fatal("expected error for oversized classifier response body")
+		}
+	})
+
+	t.Run("loopbackOnlyDialContext blocks DNS rebinding to non-loopback IPs", func(t *testing.T) {
+		dialCalls := 0
+		fakeDial := func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialCalls++
+			return nil, errors.New("dialed:" + addr)
+		}
+
+		// Case 1: Host resolves to cloud metadata IP.
+		reboundDial := newLoopbackOnlyDialContext(
+			func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
+			},
+			fakeDial,
+		)
+		if _, err := reboundDial(context.Background(), "tcp", "localhost:8000"); !errors.Is(err, ErrNonLoopbackClassifier) {
+			t.Fatalf("rebound metadata err = %v, want ErrNonLoopbackClassifier", err)
+		}
+		if dialCalls != 0 {
+			t.Fatalf("expected 0 dial calls on metadata IP, got %d", dialCalls)
+		}
+
+		// Case 2: Mixed loopback + non-loopback response must still fail closed.
+		mixedDial := newLoopbackOnlyDialContext(
+			func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				return []net.IPAddr{
+					{IP: net.ParseIP("127.0.0.1")},
+					{IP: net.ParseIP("10.0.0.5")},
+				}, nil
+			},
+			fakeDial,
+		)
+		if _, err := mixedDial(context.Background(), "tcp", "localhost:8000"); !errors.Is(err, ErrNonLoopbackClassifier) {
+			t.Fatalf("mixed DNS response err = %v, want ErrNonLoopbackClassifier", err)
+		}
+		if dialCalls != 0 {
+			t.Fatalf("expected 0 dial calls on mixed non-loopback DNS response, got %d", dialCalls)
+		}
+
+		// Case 3: Literal non-loopback IP rejected directly.
+		if _, err := mixedDial(context.Background(), "tcp", "192.168.1.50:8000"); !errors.Is(err, ErrNonLoopbackClassifier) {
+			t.Fatalf("literal non-loopback IP err = %v, want ErrNonLoopbackClassifier", err)
+		}
+
+		// Case 4: Pure loopback dual-stack falls back from ::1 to 127.0.0.1.
+		var tried []string
+		dualDial := newLoopbackOnlyDialContext(
+			func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				return []net.IPAddr{
+					{IP: net.ParseIP("::1")},
+					{IP: net.ParseIP("127.0.0.1")},
+				}, nil
+			},
+			func(_ context.Context, _, addr string) (net.Conn, error) {
+				tried = append(tried, addr)
+				if strings.HasPrefix(addr, "127.0.0.1:") {
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				}
+				return nil, errors.New("ipv6 refused")
+			},
+		)
+		conn, err := dualDial(context.Background(), "tcp", "localhost:8000")
+		if err != nil {
+			t.Fatalf("dual-stack loopback dial failed: %v", err)
+		}
+		_ = conn.Close()
+		if len(tried) != 2 || tried[0] != "[::1]:8000" || tried[1] != "127.0.0.1:8000" {
+			t.Fatalf("unexpected dial sequence: %v", tried)
+		}
+	})
+}
+
+type stubLocalClassifier struct {
+	findings []Finding
+}
+
+func (s stubLocalClassifier) Classify(_ context.Context, _ string) ([]Finding, error) {
+	return s.findings, nil
+}
+
+func TestHybridDetectorConcurrentGlossaryAndClassifierUpdates(t *testing.T) {
+	t.Parallel()
+
+	detector := NewHybridDetector(DetectorConfig{EnableHighEntropy: true})
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			detector.SetGlossary([]GlossaryEntry{
+				{Term: "Project Aurora", Category: CategoryCustomTerm},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			if i%2 == 0 {
+				detector.SetLocalClassifier(stubLocalClassifier{})
+			} else {
+				detector.SetLocalClassifier(nil)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = detector.Detect(context.Background(), "Contact ops@acme.internal regarding Project Aurora")
+		}
+	}()
+	wg.Wait()
 }

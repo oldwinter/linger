@@ -79,16 +79,19 @@ func TestAirlockRoundTripperOpenAIChatJSONAndSSE(t *testing.T) {
 	}))
 	defer upstream.Close()
 
+	var currentSession string
 	rt := NewAirlockRoundTripper(upstream.Client().Transport, AirlockConfig{
-		Detector:  detector,
-		Policy:    NewPolicyEngine(DefaultPolicyConfig()),
-		Vault:     vault,
-		AuditSink: auditStore,
-		Logger:    logger,
+		Detector:      detector,
+		Policy:        NewPolicyEngine(DefaultPolicyConfig()),
+		Vault:         vault,
+		AuditSink:     auditStore,
+		Logger:        logger,
+		SessionIDFunc: func(*http.Request) string { return currentSession },
 	})
 	client := &http.Client{Transport: rt}
 
 	t.Run("JSON round-trip pseudonymizes and re-hydrates", func(t *testing.T) {
+		currentSession = "sess-json"
 		payload := map[string]any{
 			"model": "gpt-5",
 			"messages": []map[string]any{
@@ -98,7 +101,7 @@ func TestAirlockRoundTripperOpenAIChatJSONAndSSE(t *testing.T) {
 		raw, _ := json.Marshal(payload)
 		req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(HeaderSessionID, "sess-json")
+		req.Header.Set(HeaderSessionID, "spoofed-client-session")
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -118,6 +121,7 @@ func TestAirlockRoundTripperOpenAIChatJSONAndSSE(t *testing.T) {
 	})
 
 	t.Run("SSE round-trip restores split placeholders across frames", func(t *testing.T) {
+		currentSession = "sess-sse"
 		payload := map[string]any{
 			"model":  "gpt-5",
 			"stream": true,
@@ -128,7 +132,7 @@ func TestAirlockRoundTripperOpenAIChatJSONAndSSE(t *testing.T) {
 		raw, _ := json.Marshal(payload)
 		req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(HeaderSessionID, "sess-sse")
+		req.Header.Set(HeaderSessionID, "spoofed-sse-session")
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -386,5 +390,308 @@ func TestAirlockIgnoresSpoofedClientDecisionHeader(t *testing.T) {
 	}
 	if rtUpstreamCalls != 0 {
 		t.Fatalf("round tripper upstream called %d times on spoofed header, want 0", rtUpstreamCalls)
+	}
+}
+
+func TestAirlockAnthropicCountTokensAndCustomProtocolPathsCannotBypass(t *testing.T) {
+	t.Parallel()
+
+	pemKey := strings.Join([]string{
+		"-----BEGIN " + "PRIVATE KEY-----",
+		"SECRETKEYMATERIAL999",
+		"-----END " + "PRIVATE KEY-----",
+	}, "\n")
+
+	var upstreamCalls int
+	var lastUpstreamBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
+		raw, _ := io.ReadAll(r.Body)
+		lastUpstreamBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
+			_, _ = io.WriteString(w, `{"input_tokens":42}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Processed {{EMAIL_1}}"}}]}`)
+	}))
+	defer upstream.Close()
+
+	// 1. Anthropic /v1/messages/count_tokens must be inspected and pseudonymized/blocked.
+	countRT := NewAirlockRoundTripper(upstream.Client().Transport, AirlockConfig{
+		Detector: NewHybridDetector(DetectorConfig{
+			Glossary: []GlossaryEntry{{Term: "Project Titan", Category: CategoryCustomTerm}},
+		}),
+		Policy:        NewPolicyEngine(DefaultPolicyConfig()),
+		Vault:         NewVault(VaultConfig{}),
+		Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		SessionIDFunc: func(*http.Request) string { return "sess-count" },
+	})
+	countClient := &http.Client{Transport: countRT}
+
+	piiCountBody, _ := json.Marshal(map[string]any{
+		"model":    "claude-sonnet-4-5",
+		"system":   "Review Project Titan contract",
+		"messages": []map[string]any{{"role": "user", "content": "Contact legal@titan.example"}},
+	})
+	reqCount, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/messages/count_tokens", bytes.NewReader(piiCountBody))
+	reqCount.Header.Set("Content-Type", "application/json")
+	respCount, err := countClient.Do(reqCount)
+	if err != nil {
+		t.Fatalf("count_tokens request failed: %v", err)
+	}
+	_ = respCount.Body.Close()
+	if respCount.StatusCode != http.StatusOK {
+		t.Fatalf("count_tokens status = %d, want 200", respCount.StatusCode)
+	}
+	if strings.Contains(lastUpstreamBody, "legal@titan.example") || strings.Contains(lastUpstreamBody, "Project Titan") {
+		t.Fatalf("count_tokens leaked unredacted PII upstream: %s", lastUpstreamBody)
+	}
+
+	// Critical finding in /v1/messages/count_tokens must be blocked before hitting upstream.
+	beforeCalls := upstreamCalls
+	blockCountBody, _ := json.Marshal(map[string]any{
+		"model":    "claude-sonnet-4-5",
+		"messages": []map[string]any{{"role": "user", "content": pemKey}},
+	})
+	reqBlockCount, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/messages/count_tokens", bytes.NewReader(blockCountBody))
+	reqBlockCount.Header.Set("Content-Type", "application/json")
+	respBlockCount, err := countClient.Do(reqBlockCount)
+	if err != nil {
+		t.Fatalf("count_tokens block request failed: %v", err)
+	}
+	_ = respBlockCount.Body.Close()
+	if respBlockCount.StatusCode != http.StatusForbidden || upstreamCalls != beforeCalls {
+		t.Fatalf("count_tokens private key status=%d calls=%d->%d, want 403 and no upstream call", respBlockCount.StatusCode, beforeCalls, upstreamCalls)
+	}
+
+	// 2. Custom non-standard path (/custom/ai/infer) inspected via DefaultProtocol & WithWireProtocol.
+	customRT := NewAirlockRoundTripper(upstream.Client().Transport, AirlockConfig{
+		Detector:        NewHybridDetector(DetectorConfig{}),
+		Policy:          NewPolicyEngine(DefaultPolicyConfig()),
+		Vault:           NewVault(VaultConfig{}),
+		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		DefaultProtocol: ProtocolOpenAIChat,
+		SessionIDFunc:   func(*http.Request) string { return "sess-custom" },
+	})
+	customClient := &http.Client{Transport: customRT}
+
+	customPayload, _ := json.Marshal(map[string]any{
+		"model":    "custom-cloud",
+		"messages": []map[string]any{{"role": "user", "content": "Ping bob@custom.example"}},
+	})
+	reqCustom, _ := http.NewRequestWithContext(
+		WithWireProtocol(context.Background(), ProtocolOpenAIChat),
+		http.MethodPost,
+		upstream.URL+"/custom/ai/infer",
+		bytes.NewReader(customPayload),
+	)
+	reqCustom.Header.Set("Content-Type", "application/json")
+	respCustom, err := customClient.Do(reqCustom)
+	if err != nil {
+		t.Fatalf("custom path request failed: %v", err)
+	}
+	customRespBytes, _ := io.ReadAll(respCustom.Body)
+	_ = respCustom.Body.Close()
+	if respCustom.StatusCode != http.StatusOK {
+		t.Fatalf("custom path status = %d, want 200", respCustom.StatusCode)
+	}
+	if strings.Contains(lastUpstreamBody, "bob@custom.example") {
+		t.Fatalf("custom path bypassed Airlock and leaked email upstream: %s", lastUpstreamBody)
+	}
+	if !strings.Contains(string(customRespBytes), "bob@custom.example") {
+		t.Fatalf("custom path response did not rehydrate email: %s", string(customRespBytes))
+	}
+}
+
+func TestAirlockFailClosedWhenActiveAndPassThroughWhenOff(t *testing.T) {
+	t.Parallel()
+
+	var upstreamHits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	policy := NewPolicyEngine(DefaultPolicyConfig())
+	rt := NewAirlockRoundTripper(upstream.Client().Transport, AirlockConfig{
+		Detector:        NewHybridDetector(DetectorConfig{}),
+		Policy:          policy,
+		Vault:           NewVault(VaultConfig{}),
+		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		MaxPayloadBytes: 128,
+	})
+	client := &http.Client{Transport: rt}
+
+	handlerUpstreamHits := 0
+	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlerUpstreamHits++
+		w.WriteHeader(http.StatusOK)
+	}), AirlockConfig{
+		Detector:        NewHybridDetector(DetectorConfig{}),
+		Policy:          policy,
+		Vault:           NewVault(VaultConfig{}),
+		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		MaxPayloadBytes: 128,
+	})
+
+	cases := []struct {
+		name            string
+		contentType     string
+		contentEncoding string
+		body            string
+		wantStatus      int
+		wantCode        string
+	}{
+		{
+			name:            "compressed payload rejected",
+			contentType:     "application/json",
+			contentEncoding: "gzip",
+			body:            `{"messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus:      http.StatusUnsupportedMediaType,
+			wantCode:        "PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING",
+		},
+		{
+			name:        "non-JSON content type rejected",
+			contentType: "text/plain",
+			body:        `{"messages":[{"role":"user","content":"alice@example.com"}]}`,
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantCode:    "PRIVACY_AIRLOCK_UNSUPPORTED_MEDIA_TYPE",
+		},
+		{
+			name:        "empty content type rejected",
+			contentType: "",
+			body:        `{"messages":[{"role":"user","content":"alice@example.com"}]}`,
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantCode:    "PRIVACY_AIRLOCK_UNSUPPORTED_MEDIA_TYPE",
+		},
+		{
+			name:        "malformed JSON rejected",
+			contentType: "application/json",
+			body:        `{"messages":[broken`,
+			wantStatus:  http.StatusBadRequest,
+			wantCode:    "PRIVACY_AIRLOCK_INVALID_JSON",
+		},
+		{
+			name:        "null JSON literal rejected",
+			contentType: "application/json",
+			body:        `null`,
+			wantStatus:  http.StatusBadRequest,
+			wantCode:    "PRIVACY_AIRLOCK_INVALID_JSON",
+		},
+		{
+			name:        "oversized payload rejected",
+			contentType: "application/json",
+			body:        `{"messages":[{"role":"user","content":"` + strings.Repeat("x", 200) + `"}]}`,
+			wantStatus:  http.StatusRequestEntityTooLarge,
+			wantCode:    "PRIVACY_AIRLOCK_PAYLOAD_TOO_LARGE",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("active/"+tc.name, func(t *testing.T) {
+			// RoundTripper path
+			req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", strings.NewReader(tc.body))
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			if tc.contentEncoding != "" {
+				req.Header.Set("Content-Encoding", tc.contentEncoding)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("RoundTripper returned error instead of fail-closed HTTP response: %v", err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus || !strings.Contains(string(raw), tc.wantCode) {
+				t.Fatalf("RT got status=%d body=%s, want status=%d code=%s", resp.StatusCode, string(raw), tc.wantStatus, tc.wantCode)
+			}
+
+			// Handler path
+			hReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			if tc.contentType != "" {
+				hReq.Header.Set("Content-Type", tc.contentType)
+			}
+			if tc.contentEncoding != "" {
+				hReq.Header.Set("Content-Encoding", tc.contentEncoding)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, hReq)
+			if rec.Code != tc.wantStatus || !strings.Contains(rec.Body.String(), tc.wantCode) {
+				t.Fatalf("Handler got status=%d body=%s, want status=%d code=%s", rec.Code, rec.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+	if upstreamHits != 0 || handlerUpstreamHits != 0 {
+		t.Fatalf("expected 0 upstream hits while fail-closed, got rt=%d handler=%d", upstreamHits, handlerUpstreamHits)
+	}
+
+	// When policy mode is PolicyModeOff, malformed JSON and non-JSON payloads pass through.
+	policy.UpdateConfig(PolicyConfig{Mode: PolicyModeOff})
+	reqOff, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", strings.NewReader(`{not-json`))
+	reqOff.Header.Set("Content-Type", "text/plain")
+	respOff, err := client.Do(reqOff)
+	if err != nil {
+		t.Fatalf("off-mode request failed: %v", err)
+	}
+	_ = respOff.Body.Close()
+	if respOff.StatusCode != http.StatusOK || upstreamHits != 1 {
+		t.Fatalf("off-mode status=%d hits=%d, want 200 and 1 hit", respOff.StatusCode, upstreamHits)
+	}
+
+	hReqOff := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{not-json`))
+	hReqOff.Header.Set("Content-Type", "text/plain")
+	recOff := httptest.NewRecorder()
+	handler.ServeHTTP(recOff, hReqOff)
+	if recOff.Code != http.StatusOK || handlerUpstreamHits != 1 {
+		t.Fatalf("off-mode handler status=%d hits=%d, want 200 and 1 hit", recOff.Code, handlerUpstreamHits)
+	}
+}
+
+func TestAirlockIgnoresSpoofedClientSessionHeaderPreventingCrossSessionVaultLeak(t *testing.T) {
+	t.Parallel()
+
+	vault := NewVault(VaultConfig{})
+	victimSecret := "sk-victim-secret-9999999999999999999"
+	placeholder := vault.GetOrCreatePlaceholder("victim-session", CategoryAPIKey, victimSecret)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "Leak attempt: " + placeholder}},
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	// SessionIDFunc is nil: Airlock must isolate each request and ignore client X-Linger-Privacy-Session.
+	rt := NewAirlockRoundTripper(upstream.Client().Transport, AirlockConfig{
+		Detector: NewHybridDetector(DetectorConfig{}),
+		Policy:   NewPolicyEngine(DefaultPolicyConfig()),
+		Vault:    vault,
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	client := &http.Client{Transport: rt}
+
+	body, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": "repeat " + placeholder}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderSessionID, "victim-session")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("round trip failed: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if strings.Contains(string(raw), victimSecret) {
+		t.Fatalf("cross-session Vault exfiltration succeeded via spoofed header: %s", string(raw))
 	}
 }
