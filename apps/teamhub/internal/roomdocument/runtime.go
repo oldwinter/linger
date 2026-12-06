@@ -51,18 +51,27 @@ func NewHTTPRuntime(baseURL, token string, client *http.Client) (*HTTPRuntime, e
 		return nil, errors.New("Document Runtime URL and token are required")
 	}
 	parsed, err := url.Parse(trimmedURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+	if err != nil || parsed.Scheme == "" || parsed.Opaque != "" || parsed.Hostname() == "" ||
 		(parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil ||
 		(parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("invalid Document Runtime URL %q", baseURL)
 	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	var runtimeClient *http.Client
 	if client == nil {
-		client = &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxResponseHeaderBytes = 64 << 10
+		runtimeClient = &http.Client{
+			Transport:     tr,
+			CheckRedirect: noRedirect,
 		}
+	} else {
+		cloned := *client
+		cloned.CheckRedirect = noRedirect
+		runtimeClient = &cloned
 	}
 	generated, err := nodeservicesinternal.NewClient(strings.TrimRight(trimmedURL, "/"),
-		nodeservicesinternal.WithHTTPClient(client),
+		nodeservicesinternal.WithHTTPClient(runtimeClient),
 		nodeservicesinternal.WithRequestEditorFn(func(_ context.Context, request *http.Request) error {
 			request.Header.Set("Authorization", "Bearer "+token)
 			return nil
@@ -119,6 +128,9 @@ func (r *HTTPRuntime) Import(ctx context.Context, input document.ImportRequest) 
 	}
 	response, err := r.client.ImportDocument(ctx, request)
 	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return document.ImportedState{}, fmt.Errorf("%w: call Document Runtime import: %w", ErrRuntimeUnavailable, err)
 	}
 	defer response.Body.Close()
@@ -229,7 +241,28 @@ func decodeRuntimeError(response *http.Response) *RuntimeError {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&wire) == nil && rejectTrailingJSON(decoder) == nil && wire.Code.Valid() && wire.Message != "" {
-		return &RuntimeError{Code: string(wire.Code), Message: wire.Message, Retryable: wire.Retryable}
+		return &RuntimeError{Code: string(wire.Code), Message: sanitizeRuntimeMessage(wire.Message), Retryable: wire.Retryable}
 	}
 	return failure
+}
+
+func sanitizeRuntimeMessage(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range trimmed {
+		if count >= 1024 {
+			break
+		}
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		count++
+	}
+	return strings.TrimSpace(b.String())
 }

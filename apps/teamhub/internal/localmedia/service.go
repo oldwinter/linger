@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,13 +18,18 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 const (
@@ -259,13 +265,14 @@ type ownedArtifactBinding struct {
 // Service relays authenticated Agent API local media operations to the
 // co-located Local Computer Daemon loopback gateway.
 type Service struct {
-	cfg            Config
-	requestTimeout time.Duration
-	controlTimeout time.Duration
-	ownershipTTL   time.Duration
-	client         *http.Client
-	inFlight       chan struct{}
-	now            func() time.Time
+	cfg              Config
+	requestTimeout   time.Duration
+	controlTimeout   time.Duration
+	ownershipTTL     time.Duration
+	client           *http.Client
+	inFlight         chan struct{}
+	downloadInFlight chan struct{}
+	now              func() time.Time
 
 	mu            sync.Mutex
 	jobs          map[string]ownedJobBinding
@@ -297,16 +304,21 @@ func NewService(cfg Config) *Service {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	maxConcurrentDownloads := maxConcurrent
+	if maxConcurrentDownloads < DefaultMaxConcurrentRequests {
+		maxConcurrentDownloads = DefaultMaxConcurrentRequests
+	}
 	return &Service{
-		cfg:            cfg,
-		requestTimeout: reqTimeout,
-		controlTimeout: ctrlTimeout,
-		ownershipTTL:   ownTTL,
-		client:         client,
-		inFlight:       make(chan struct{}, maxConcurrent),
-		now:            nowFn,
-		jobs:           make(map[string]ownedJobBinding),
-		artifacts:      make(map[string]ownedArtifactBinding),
+		cfg:              cfg,
+		requestTimeout:   reqTimeout,
+		controlTimeout:   ctrlTimeout,
+		ownershipTTL:     ownTTL,
+		client:           client,
+		inFlight:         make(chan struct{}, maxConcurrent),
+		downloadInFlight: make(chan struct{}, maxConcurrentDownloads),
+		now:              nowFn,
+		jobs:             make(map[string]ownedJobBinding),
+		artifacts:        make(map[string]ownedArtifactBinding),
 	}
 }
 
@@ -550,7 +562,8 @@ func (s *Service) ListModelsByType(ctx context.Context, outputType, modelFilter 
 // GenerateImage validates req, forwards it to the loopback daemon gateway, and
 // binds the resulting job and artifact IDs strictly to scope.
 func (s *Service) GenerateImage(ctx context.Context, scope OwnerScope, req GenerateImageRequest) (JobResponse, error) {
-	if err := validateOwnerScope(scope); err != nil {
+	scope, err := normalizeOwnerScope(scope)
+	if err != nil {
 		return JobResponse{}, err
 	}
 	normalized, err := validateGenerateRequest(req)
@@ -614,6 +627,7 @@ func (s *Service) GenerateImage(ctx context.Context, scope OwnerScope, req Gener
 	out := daemonJob
 	out.RequestID = teamhubJobID
 	out.ArtifactID = teamhubArtifactID
+	out.ArtifactPath = ""
 	if teamhubArtifactID != "" {
 		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + teamhubArtifactID
 	}
@@ -624,7 +638,8 @@ func (s *Service) GenerateImage(ctx context.Context, scope OwnerScope, req Gener
 // Wan2.1-T2V-1.3B job to the loopback daemon gateway, and binds the opaque
 // TeamHub job ID strictly to scope.
 func (s *Service) GenerateVideo(ctx context.Context, scope OwnerScope, req GenerateVideoRequest) (JobResponse, error) {
-	if err := validateOwnerScope(scope); err != nil {
+	scope, err := normalizeOwnerScope(scope)
+	if err != nil {
 		return JobResponse{}, err
 	}
 	normalized, err := validateGenerateVideoRequest(req)
@@ -688,6 +703,7 @@ func (s *Service) GenerateVideo(ctx context.Context, scope OwnerScope, req Gener
 	out := daemonJob
 	out.RequestID = teamhubJobID
 	out.ArtifactID = teamhubArtifactID
+	out.ArtifactPath = ""
 	if teamhubArtifactID != "" {
 		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + teamhubArtifactID
 	}
@@ -699,7 +715,8 @@ func (s *Service) GenerateVideo(ctx context.Context, scope OwnerScope, req Gener
 // a daemon artifact ID for the first time, GetJob lazily binds an opaque
 // TeamHub artifact ID owned by scope.
 func (s *Service) GetJob(ctx context.Context, scope OwnerScope, jobID string) (JobResponse, error) {
-	if err := validateOwnerScope(scope); err != nil {
+	scope, err := normalizeOwnerScope(scope)
+	if err != nil {
 		return JobResponse{}, err
 	}
 	if !idPattern.MatchString(jobID) {
@@ -756,6 +773,7 @@ func (s *Service) GetJob(ctx context.Context, scope OwnerScope, jobID string) (J
 	out := daemonJob
 	out.RequestID = jobID
 	out.ArtifactID = teamhubArtifactID
+	out.ArtifactPath = ""
 	if teamhubArtifactID != "" {
 		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + teamhubArtifactID
 	}
@@ -765,7 +783,8 @@ func (s *Service) GetJob(ctx context.Context, scope OwnerScope, jobID string) (J
 // DownloadArtifact fetches a verified image or video artifact bound to scope from
 // the daemon loopback gateway under strict byte and MIME magic-byte bounds.
 func (s *Service) DownloadArtifact(ctx context.Context, scope OwnerScope, artifactID string) (ArtifactPayload, error) {
-	if err := validateOwnerScope(scope); err != nil {
+	scope, err := normalizeOwnerScope(scope)
+	if err != nil {
 		return ArtifactPayload{}, err
 	}
 	if !idPattern.MatchString(artifactID) {
@@ -775,6 +794,11 @@ func (s *Service) DownloadArtifact(ctx context.Context, scope OwnerScope, artifa
 	if !ok {
 		return ArtifactPayload{}, ErrNotFound
 	}
+	releaseDownload, err := s.acquireDownloadSlot()
+	if err != nil {
+		return ArtifactPayload{}, err
+	}
+	defer releaseDownload()
 	endpoint, token, err := s.resolveGateway()
 	if err != nil {
 		return ArtifactPayload{}, err
@@ -840,7 +864,7 @@ func (s *Service) resolveGateway() (string, string, error) {
 			}
 		}
 		tok := strings.TrimSpace(s.cfg.GatewayToken)
-		if tok == "" {
+		if !validGatewayToken(tok) {
 			return "", "", &UpstreamError{
 				Sentinel: ErrUnavailable,
 				Code:     "LOCAL_MEDIA_UNAVAILABLE",
@@ -883,7 +907,7 @@ func (s *Service) resolveGateway() (string, string, error) {
 	}
 	validated := validatedLoopbackURL(desc.URL)
 	tok := strings.TrimSpace(desc.Token)
-	if validated == "" || tok == "" {
+	if validated == "" || !validGatewayToken(tok) {
 		return "", "", &UpstreamError{
 			Sentinel: ErrUnavailable,
 			Code:     "LOCAL_MEDIA_GATEWAY_INVALID",
@@ -891,6 +915,18 @@ func (s *Service) resolveGateway() (string, string, error) {
 		}
 	}
 	return validated, tok, nil
+}
+
+func validGatewayToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] <= 0x20 || tok[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) recordOwnership(scope OwnerScope, teamhubJobID, daemonJobID, teamhubArtifactID, daemonArtifactID string) {
@@ -940,7 +976,9 @@ func (s *Service) ensureJobArtifactBinding(scope OwnerScope, teamhubJobID, daemo
 		return "", ErrNotFound
 	}
 	if b.teamhubArtifact != "" {
-		return b.teamhubArtifact, nil
+		if existing, exists := s.artifacts[b.teamhubArtifact]; exists && existing.scope == scope {
+			return b.teamhubArtifact, nil
+		}
 	}
 	artID, err := randomID("lmart_")
 	if err != nil {
@@ -1012,11 +1050,16 @@ func (s *Service) pruneOwnershipLocked(now time.Time) {
 	s.artifactOrder = keptArts
 }
 
-func validateOwnerScope(scope OwnerScope) error {
-	if strings.TrimSpace(scope.TenantID) == "" || strings.TrimSpace(scope.AgentID) == "" {
-		return fmt.Errorf("%w: tenant and agent identity are required", ErrInvalidInput)
+func normalizeOwnerScope(scope OwnerScope) (OwnerScope, error) {
+	normalized := OwnerScope{
+		TenantID:   strings.TrimSpace(scope.TenantID),
+		AgentID:    strings.TrimSpace(scope.AgentID),
+		ComputerID: strings.TrimSpace(scope.ComputerID),
 	}
-	return nil
+	if normalized.TenantID == "" || normalized.AgentID == "" {
+		return OwnerScope{}, fmt.Errorf("%w: tenant and agent identity are required", ErrInvalidInput)
+	}
+	return normalized, nil
 }
 
 func validateGenerateRequest(req GenerateImageRequest) (GenerateImageRequest, error) {
@@ -1111,12 +1154,24 @@ func buildDaemonGenerateRequest(ctx context.Context, endpoint, token string, req
 		if req.Seed != nil {
 			fields["seed"] = strconv.FormatInt(*req.Seed, 10)
 		}
+		if req.DisallowSoftYield {
+			fields["disallow_soft_yield"] = "true"
+		}
 		for k, v := range fields {
 			if err := writer.WriteField(k, v); err != nil {
 				return nil, err
 			}
 		}
-		part, err := writer.CreateFormFile("image", "reference.png")
+		filename := "reference.png"
+		if mimeType, ok := detectImageMimeType(req.ReferenceImageBytes); ok {
+			switch mimeType {
+			case "image/jpeg":
+				filename = "reference.jpg"
+			case "image/webp":
+				filename = "reference.webp"
+			}
+		}
+		part, err := writer.CreateFormFile("image", filename)
 		if err != nil {
 			return nil, err
 		}
@@ -1177,7 +1232,7 @@ func parseDaemonError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	_ = json.Unmarshal(body, &envelope)
 	code := strings.TrimSpace(envelope.Error.Code)
-	msg := strings.TrimSpace(envelope.Error.Message)
+	msg := sanitizeUpstreamMessage(envelope.Error.Message)
 	if msg == "" {
 		msg = fmt.Sprintf("Local media gateway returned HTTP %d.", resp.StatusCode)
 	}
@@ -1203,31 +1258,54 @@ func parseDaemonError(resp *http.Response) error {
 	}
 }
 
+func sanitizeUpstreamMessage(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range trimmed {
+		if count >= 1024 {
+			break
+		}
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func validatedLoopbackURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || parsed.Scheme != "http" || parsed.Opaque != "" || parsed.User != nil ||
+		(parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return ""
 	}
 	host := parsed.Hostname()
 	port := parsed.Port()
-	if host == "" || port == "" {
+	if host == "" || port == "" || strings.Contains(host, "%") {
 		return ""
 	}
 	portNum, portErr := strconv.Atoi(port)
 	if portErr != nil || portNum < 1 || portNum > 65535 {
 		return ""
 	}
-	if !strings.EqualFold(host, "localhost") {
-		ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["))
-		if ip == nil || !ip.IsLoopback() {
+	normalizedHost := netaddr.NormalizeHost(host)
+	if normalizedHost != "localhost" {
+		addr, parseErr := netip.ParseAddr(normalizedHost)
+		if parseErr != nil || addr.Zone() != "" || !addr.Unmap().IsLoopback() {
 			return ""
 		}
 	}
-	return strings.TrimRight(parsed.Scheme+"://"+parsed.Host+parsed.Path, "/")
+	return parsed.Scheme + "://" + parsed.Host
 }
 
 func (s *Service) acquireGenerationSlot() (func(), error) {
@@ -1243,33 +1321,71 @@ func (s *Service) acquireGenerationSlot() (func(), error) {
 	}
 }
 
+func (s *Service) acquireDownloadSlot() (func(), error) {
+	select {
+	case s.downloadInFlight <- struct{}{}:
+		return func() { <-s.downloadInFlight }, nil
+	default:
+		return nil, &UpstreamError{
+			Sentinel: ErrTooManyRequests,
+			Code:     "LOCAL_MEDIA_BUSY",
+			Message:  "Too many concurrent local media artifact downloads are already in flight; retry shortly.",
+		}
+	}
+}
+
 func dialLoopbackOnly(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	if dialer == nil {
-		dialer = &net.Dialer{Timeout: 5 * time.Second}
+	base := &net.Dialer{Timeout: 5 * time.Second}
+	if dialer != nil {
+		copied := *dialer
+		base = &copied
+	}
+	base.Control = func(_, address string, _ syscall.RawConn) error {
+		addrPort, err := netip.ParseAddrPort(address)
+		if err != nil || addrPort.Addr().Zone() != "" || !addrPort.Addr().Unmap().IsLoopback() {
+			return fmt.Errorf("refusing non-loopback local media socket connection to %q", address)
+		}
+		return nil
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid local media address %q: %w", addr, err)
 		}
-		if ip := net.ParseIP(host); ip != nil {
-			if !ip.IsLoopback() {
+		if strings.Contains(host, "%") {
+			return nil, fmt.Errorf("refusing zoned local media host %q", host)
+		}
+		normalized := netaddr.NormalizeHost(host)
+		if ip, parseErr := netip.ParseAddr(normalized); parseErr == nil {
+			if ip.Zone() != "" || !ip.Unmap().IsLoopback() {
 				return nil, fmt.Errorf("refusing non-loopback local media connection to %s", ip.String())
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			return base.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("resolve local media host %q: %w", host, err)
 		}
+		allowed := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
-			if !ip.IP.IsLoopback() {
-				return nil, fmt.Errorf("refusing non-loopback resolution %s for local media host %q", ip.IP.String(), host)
+			if ip.Zone() != "" || !ip.Unmap().IsLoopback() {
+				return nil, fmt.Errorf("refusing non-loopback resolution %s for local media host %q", ip.String(), host)
 			}
+			allowed = append(allowed, ip.Unmap())
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		var lastErr error
+		for _, ip := range netaddr.PreferIPv4(allowed) {
+			conn, dialErr := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
 	}
 }
+
+const localMediaMaxResponseHeaderBytes = 64 << 10
 
 func wrapLoopbackHTTPClient(base *http.Client, reqTimeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
@@ -1277,9 +1393,11 @@ func wrapLoopbackHTTPClient(base *http.Client, reqTimeout time.Duration) *http.C
 		return &http.Client{
 			Timeout: reqTimeout,
 			Transport: &http.Transport{
-				Proxy:                 nil,
-				DialContext:           dialLoopbackOnly(dialer),
-				ResponseHeaderTimeout: reqTimeout,
+				Proxy:                  nil,
+				DialContext:            dialLoopbackOnly(dialer),
+				ResponseHeaderTimeout:  reqTimeout,
+				MaxResponseHeaderBytes: localMediaMaxResponseHeaderBytes,
+				MaxIdleConns:           16,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -1293,14 +1411,20 @@ func wrapLoopbackHTTPClient(base *http.Client, reqTimeout time.Duration) *http.C
 	switch tr := base.Transport.(type) {
 	case nil:
 		cloned.Transport = &http.Transport{
-			Proxy:                 nil,
-			DialContext:           dialLoopbackOnly(dialer),
-			ResponseHeaderTimeout: reqTimeout,
+			Proxy:                  nil,
+			DialContext:            dialLoopbackOnly(dialer),
+			ResponseHeaderTimeout:  reqTimeout,
+			MaxResponseHeaderBytes: localMediaMaxResponseHeaderBytes,
+			MaxIdleConns:           16,
 		}
 	case *http.Transport:
 		trCopy := tr.Clone()
 		trCopy.Proxy = nil
 		trCopy.DialContext = dialLoopbackOnly(dialer)
+		trCopy.MaxResponseHeaderBytes = localMediaMaxResponseHeaderBytes
+		if trCopy.MaxIdleConns == 0 || trCopy.MaxIdleConns > 16 {
+			trCopy.MaxIdleConns = 16
+		}
 		cloned.Transport = trCopy
 	}
 	return &cloned
@@ -1455,13 +1579,25 @@ func buildDaemonGenerateVideoRequest(ctx context.Context, endpoint, token string
 
 func detectVideoMimeType(data []byte) (string, bool) {
 	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
-		return "video/mp4", true
+		boxSize := binary.BigEndian.Uint32(data[0:4])
+		if boxSize >= 12 && boxSize%4 == 0 && int(boxSize) <= len(data) && isAllowedMP4Brand(string(data[8:12])) {
+			return "video/mp4", true
+		}
 	}
 	if len(data) >= 4 &&
 		data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 {
 		return "video/webm", true
 	}
 	return "", false
+}
+
+func isAllowedMP4Brand(brand string) bool {
+	switch brand {
+	case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "M4V ", "avc1", "qt  ", "MSNV", "dash", "f4v ":
+		return true
+	default:
+		return false
+	}
 }
 
 // DetectImageMimeType inspects magic bytes and returns image/png, image/jpeg,

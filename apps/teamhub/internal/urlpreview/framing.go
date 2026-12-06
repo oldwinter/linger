@@ -15,6 +15,7 @@ import (
 // matching the page's scheme allows the frame; 'self' and named hosts never
 // name the Linger server.
 func refusesFraming(header http.Header, pageScheme string) bool {
+	pageScheme = strings.ToLower(strings.TrimSpace(pageScheme))
 	found := false
 	for _, value := range header.Values("Content-Security-Policy") {
 		// One header value may carry several policies separated by commas;
@@ -77,9 +78,25 @@ func allowsOtherSites(sources []string, pageScheme string) bool {
 		if !ok || !matches(scheme) {
 			continue
 		}
-		if rest == "" || rest == "//*" || strings.HasPrefix(rest, "//*:") || strings.HasPrefix(rest, "//*/") {
+		if allowsWildcardHostRest(scheme, rest) {
 			return true
 		}
 	}
 	return false
+}
+
+// allowsWildcardHostRest reports whether the part of a CSP source after
+// "<scheme>:" matches any host on the standard or wildcard port with no
+// path restriction.
+func allowsWildcardHostRest(scheme, rest string) bool {
+	switch rest {
+	case "", "//*", "//*/", "//*:*", "//*:*/":
+		return true
+	case "//*:80", "//*:80/":
+		return scheme == "http"
+	case "//*:443", "//*:443/":
+		return scheme == "https"
+	default:
+		return false
+	}
 }

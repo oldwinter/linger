@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -188,6 +190,7 @@ func TestNewHTTPRuntimeRejectsNonOriginURL(t *testing.T) {
 		"https://runtime.example.test/internal",
 		"https://runtime.example.test?target=other",
 		"https://user:secret@runtime.example.test",
+		"http://:8080",
 	} {
 		if _, err := NewHTTPRuntime(baseURL, "runtime-secret", nil); err == nil {
 			t.Fatalf("NewHTTPRuntime accepted %q", baseURL)
@@ -265,5 +268,84 @@ func TestHTTPRuntimeApplyReportsUnavailableRuntimeAndTypedResults(t *testing.T) 
 				t.Fatalf("Apply result=%+v error=%v", result, err)
 			}
 		})
+	}
+}
+
+func TestNewHTTPRuntimeDisablesRedirectsForCustomClientAndBoundsApplyInputs(t *testing.T) {
+	// 1. Custom http.Client must still block redirects so Bearer tokens are never forwarded.
+	var redirectTargetHit atomic.Bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	rt, err := NewHTTPRuntime(redirectSrv.URL, "runtime-secret", &http.Client{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Import(context.Background(), document.ImportRequest{
+		OperationID: "op_redirect", SourceKind: "blank",
+	}); !errors.Is(err, ErrRuntimeUnavailable) {
+		t.Fatalf("Import on redirect err=%v, want ErrRuntimeUnavailable", err)
+	}
+	if redirectTargetHit.Load() {
+		t.Fatal("custom http.Client followed redirect and contacted redirect target")
+	}
+
+	// 2. Apply rejects invalid semantic metadata and oversized/NUL comment anchor fields before RPC.
+	noCallClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected transport call for invalid apply input: %s", request.URL.Path)
+		return nil, nil
+	})}
+	noCallRT, err := NewHTTPRuntime("https://runtime.example.test", "runtime-secret", noCallClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, req := range map[string]document.ApplyRequest{
+		"empty schema version": {
+			DocumentID: "doc_1", OperationID: "op_1", ActorID: "actor_1",
+			Semantic: &document.SemanticChange{
+				SchemaVersion: "", CurrentTitle: "Valid", AllowedAssetIDs: []string{},
+				Operations: []byte(`[{"kind":"set_title","title":"After"}]`),
+			},
+		},
+		"invalid current title": {
+			DocumentID: "doc_1", OperationID: "op_1", ActorID: "actor_1",
+			Semantic: &document.SemanticChange{
+				SchemaVersion: "blocknote-semantic-v1", CurrentTitle: strings.Repeat("a", 256), AllowedAssetIDs: []string{},
+				Operations: []byte(`[{"kind":"set_title","title":"After"}]`),
+			},
+		},
+		"nul byte in comment anchor": {
+			DocumentID: "doc_1", OperationID: "op_1", ActorID: "actor_1",
+			CommentAnchor: &document.CommentAnchorChange{ThreadID: "thread_1", QuotedText: "hello\x00world"},
+		},
+		"oversized comment anchor context": {
+			DocumentID: "doc_1", OperationID: "op_1", ActorID: "actor_1",
+			CommentAnchor: &document.CommentAnchorChange{
+				ThreadID: "thread_1", QuotedText: "hello", ContextBefore: strings.Repeat("x", maxCommentAnchorContextRunes+1),
+			},
+		},
+	} {
+		if _, err := noCallRT.Apply(context.Background(), req); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("Apply(%s) err=%v, want ErrInvalidState", name, err)
+		}
+	}
+
+	// 3. decodeRuntimeError sanitizes control characters and caps error message length.
+	resp := &http.Response{
+		StatusCode: http.StatusUnprocessableEntity,
+		Body: io.NopCloser(strings.NewReader(
+			`{"code":"validation_failed","message":"bad\r\nline ` + strings.Repeat("x", 1500) + `","retryable":false}`,
+		)),
+	}
+	decoded := decodeRuntimeError(resp)
+	if strings.ContainsAny(decoded.Message, "\r\n") || len([]rune(decoded.Message)) > 1024 {
+		t.Fatalf("unsanitized runtime error message: len=%d msg=%q", len([]rune(decoded.Message)), decoded.Message)
 	}
 }

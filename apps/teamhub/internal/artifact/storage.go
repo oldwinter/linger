@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -60,6 +61,15 @@ func DeleteDetached(parent context.Context, store ObjectStore, key string) error
 }
 
 func DeleteDetachedWithTimeout(parent context.Context, store ObjectStore, key string, timeout time.Duration) error {
+	if store == nil {
+		return errors.New("artifact object store is required")
+	}
+	if timeout <= 0 {
+		timeout = detachedDeleteTimeout
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
 	defer cancel()
 	return store.Delete(ctx, key)
@@ -95,6 +105,9 @@ func NewLocalStore(root string, maxBytes int64) (*LocalStore, error) {
 func (s *LocalStore) Put(ctx context.Context, source io.Reader) (Object, error) {
 	if source == nil {
 		return Object{}, errors.New("artifact source reader is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return Object{}, err
 	}
 	// The temporary file is in the same directory as the final object; it is published via rename only after the content is flushed and closed.
 	// This boundary is not atomic with the PostgreSQL transaction and does not promise cross-platform power-loss durability.
@@ -160,6 +173,9 @@ func (s *LocalStore) PutIfAbsent(
 ) (Object, bool, error) {
 	if source == nil {
 		return Object{}, false, errors.New("artifact source reader is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return Object{}, false, err
 	}
 	path, err := s.objectPath(key)
 	if err != nil {
@@ -339,15 +355,31 @@ func (s *LocalStore) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	var deleteErr error
+	if info, lstatErr := os.Lstat(path); lstatErr == nil && info.IsDir() {
+		return ErrInvalidObjectKey
+	} else if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
+		deleteErr = errors.Join(deleteErr, lstatErr)
+	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		deleteErr = errors.Join(deleteErr, err)
 	}
-	stagingPaths, err := filepath.Glob(filepath.Join(s.root, ".stable-upload-"+key+"-*"))
+	// Match staging files via ReadDir rather than filepath.Glob so glob
+	// metacharacters in s.root (such as "[1]", "*", or "?") cannot fail Delete
+	// or match files in sibling directories.
+	entries, err := os.ReadDir(s.root)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return deleteErr
+		}
 		return errors.Join(deleteErr, err)
 	}
-	for _, stagingPath := range stagingPaths {
-		if err := os.Remove(stagingPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	stagingPrefix := ".stable-upload-" + key + "-"
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, stagingPrefix) || filepath.Base(name) != name {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			deleteErr = errors.Join(deleteErr, err)
 		}
 	}

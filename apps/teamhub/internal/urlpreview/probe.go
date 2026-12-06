@@ -84,6 +84,9 @@ func New() *Prober {
 }
 
 func newProber(s settings) *Prober {
+	if s.names == nil {
+		s.names = net.DefaultResolver
+	}
 	guarded := &net.Dialer{
 		Timeout: probeTimeout,
 		Control: func(_, address string, _ syscall.RawConn) error {
@@ -93,6 +96,61 @@ func newProber(s settings) *Prober {
 			}
 			return nil
 		},
+	}
+	// Resolve hostnames up front and fail closed if any resolved address is
+	// disallowed, then dial the verified IP literal through guarded so DNS
+	// rebinding and mixed public/private records cannot bypass SSRF checks.
+	directDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, errNotProbed
+		}
+		if err := checkHostSyntaxWithPolicy(host, s.allowed); err != nil {
+			return nil, err
+		}
+		normalized := netaddr.NormalizeHost(host)
+		if addr, err := netip.ParseAddr(normalized); err == nil {
+			if addr.Zone() != "" || !s.allowed(addr.Unmap()) {
+				return nil, errNotProbed
+			}
+			return guarded.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+		}
+		addrs, err := s.names.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) == 0 {
+			return nil, errNotProbed
+		}
+		allowedAddrs := make([]netip.Addr, 0, len(addrs))
+		for _, addr := range addrs {
+			if addr.Zone() != "" || !s.allowed(addr.Unmap()) {
+				return nil, errNotProbed
+			}
+			allowedAddrs = append(allowedAddrs, addr.Unmap())
+		}
+		var lastErr error
+		for _, addr := range netaddr.PreferIPv4(allowedAddrs) {
+			conn, dialErr := guarded.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errNotProbed
+	}
+	strictProxy := func(req *http.Request) (*url.URL, error) {
+		if s.proxy == nil {
+			return nil, errNotProbed
+		}
+		proxyURL, err := s.proxy(req)
+		if err != nil || proxyURL == nil {
+			return nil, errNotProbed
+		}
+		return proxyURL, nil
 	}
 	// Redirects are followed by Probe so each hop is checked.
 	lastResponse := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -111,9 +169,9 @@ func newProber(s settings) *Prober {
 	return &Prober{
 		settings: s,
 		slots:    make(chan struct{}, maxConcurrentProbes),
-		direct:   &http.Client{Transport: transport(nil, guarded.DialContext), CheckRedirect: lastResponse},
+		direct:   &http.Client{Transport: transport(nil, directDial), CheckRedirect: lastResponse},
 		proxied: &http.Client{
-			Transport:     transport(s.proxy, (&net.Dialer{Timeout: probeTimeout}).DialContext),
+			Transport:     transport(strictProxy, (&net.Dialer{Timeout: probeTimeout}).DialContext),
 			CheckRedirect: lastResponse,
 		},
 	}
@@ -150,9 +208,15 @@ func (p *Prober) Probe(ctx context.Context, rawURL, pageScheme string) (Framing,
 		if err != nil {
 			return Unknown, nil
 		}
-		if target, err = checkPage(next); err != nil {
+		checked, err := checkPage(next)
+		if err != nil {
 			return Unknown, nil
 		}
+		// Never downgrade an HTTPS target to plaintext HTTP across redirects.
+		if target.Scheme == "https" && checked.Scheme == "http" {
+			return Unknown, nil
+		}
+		target = checked
 	}
 	return Unknown, nil
 }
@@ -169,6 +233,9 @@ func (p *Prober) headers(ctx context.Context, target *url.URL) (http.Header, str
 		response, err = p.send(ctx, http.MethodGet, target)
 	}
 	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return nil, "", err
 	}
 	// The body is never read; closing it ends the request.
@@ -216,21 +283,29 @@ var ipv4Loopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 // checkHostSyntax rejects non-canonical IPv4 shorthand literals (such as hex,
 // octal, or integer addresses) that proxy resolvers may interpret differently
-// from netip, zoned IPs, cloud metadata hostnames, and local-only hostnames
-// when loopback is disallowed.
+// from netip, zoned IPs, control/whitespace characters, cloud metadata
+// hostnames, and single-label or local-only hostnames when loopback is
+// disallowed.
 func (p *Prober) checkHostSyntax(host string) error {
+	return checkHostSyntaxWithPolicy(host, p.allowed)
+}
+
+func checkHostSyntaxWithPolicy(host string, allowed func(netip.Addr) bool) error {
+	if hasASCIIControlOrSpace(host) {
+		return errNotProbed
+	}
 	trimmed := netaddr.NormalizeHost(host)
 	if trimmed == "" || strings.Contains(host, "%") {
 		return errNotProbed
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
+		if addr.Zone() != "" || !allowed(addr.Unmap()) {
 			return errNotProbed
 		}
 		return nil
 	}
 	if addr, err := netip.ParseAddr(trimmed); err == nil {
-		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
+		if addr.Zone() != "" || !allowed(addr.Unmap()) {
 			return errNotProbed
 		}
 		return nil
@@ -238,10 +313,19 @@ func (p *Prober) checkHostSyntax(host string) error {
 	if netaddr.IsNonCanonicalNumericHost(trimmed) || netaddr.IsMetadataHostname(trimmed) {
 		return errNotProbed
 	}
-	if !p.allowed(ipv4Loopback) && netaddr.IsLocalOrInternalHostname(trimmed) {
+	if !allowed(ipv4Loopback) && (netaddr.IsLocalOrInternalHostname(trimmed) || !strings.Contains(trimmed, ".")) {
 		return errNotProbed
 	}
 	return nil
+}
+
+func hasASCIIControlOrSpace(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] <= 0x20 || value[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // checkName requires every address of host to be public. The proxy resolves
@@ -251,7 +335,7 @@ func (p *Prober) checkName(ctx context.Context, host string) error {
 	if err := p.checkHostSyntax(host); err != nil {
 		return err
 	}
-	trimmed := strings.TrimSuffix(host, ".")
+	trimmed := netaddr.NormalizeHost(host)
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
 			return errNotProbed

@@ -108,17 +108,15 @@ func (s *CommentTool) GetThread(
 	token string,
 	threadID string,
 ) (ThreadResult, error) {
-	authorization, err := s.authorize(ctx, token, "get_document_comment_thread", threadID)
+	if s == nil || s.contexts == nil || s.comments == nil {
+		return ThreadResult{}, ErrCommentToolDependency
+	}
+	if !validAuthorityID(threadID) {
+		return ThreadResult{}, document.ErrCommentInvalidInput
+	}
+	_, thread, err := s.authorize(ctx, token, "get_document_comment_thread", threadID)
 	if err != nil {
 		return ThreadResult{}, err
-	}
-	thread, err := s.comments.GetThreadForAgent(ctx, authorization.AgentID, threadID)
-	if err != nil {
-		return ThreadResult{}, err
-	}
-	if thread.ID != threadID || thread.DocumentID != authorization.DocumentID ||
-		thread.AnchorStatus != "attached" || thread.Resolved {
-		return ThreadResult{}, ErrCommentToolForbidden
 	}
 	comments := make([]Comment, 0, len(thread.Comments))
 	for _, source := range thread.Comments {
@@ -154,10 +152,16 @@ func (s *CommentTool) Reply(
 	token string,
 	input ReplyInput,
 ) (ReplyResult, error) {
-	if s == nil || s.comments == nil || !validInvocationID(input.InvocationID) || len(input.Segments) == 0 {
+	if s == nil || s.contexts == nil || s.comments == nil {
+		return ReplyResult{}, ErrCommentToolDependency
+	}
+	if !validAuthorityID(input.ThreadID) ||
+		(input.ParentCommentID != "" && !validAuthorityID(input.ParentCommentID)) ||
+		!validInvocationID(input.InvocationID) ||
+		len(input.Segments) == 0 || len(input.Segments) > 1000 {
 		return ReplyResult{}, document.ErrCommentInvalidInput
 	}
-	authorization, err := s.authorize(ctx, token, "reply_document_comment", input.ThreadID)
+	authorization, _, err := s.authorize(ctx, token, "reply_document_comment", input.ThreadID)
 	if err != nil {
 		return ReplyResult{}, err
 	}
@@ -180,6 +184,9 @@ func (s *CommentTool) Reply(
 	if err != nil {
 		return ReplyResult{}, err
 	}
+	if result.Comment.ID == "" {
+		return ReplyResult{}, ErrCommentToolDependency
+	}
 	return ReplyResult{
 		ThreadID: input.ThreadID, CommentID: result.Comment.ID, Replayed: result.Replay,
 	}, nil
@@ -191,11 +198,14 @@ func (s *CommentTool) ReplaceText(
 	token string,
 	input ReplaceInput,
 ) (ReplaceResult, error) {
-	if s == nil || s.documents == nil || !validInvocationID(input.InvocationID) ||
+	if s == nil || s.contexts == nil || s.comments == nil || s.documents == nil {
+		return ReplaceResult{}, ErrCommentToolDependency
+	}
+	if !validAuthorityID(input.ThreadID) || !validInvocationID(input.InvocationID) ||
 		!document.ValidCommentReplacement(input.Replacement) {
 		return ReplaceResult{}, document.ErrInvalidInput
 	}
-	authorization, err := s.authorize(ctx, token, "replace_document_comment_text", input.ThreadID)
+	authorization, _, err := s.authorize(ctx, token, "replace_document_comment_text", input.ThreadID)
 	if err != nil {
 		return ReplaceResult{}, err
 	}
@@ -208,6 +218,9 @@ func (s *CommentTool) ReplaceText(
 	})
 	if err != nil {
 		return ReplaceResult{}, err
+	}
+	if !validCommentReplacementResult(mutation) {
+		return ReplaceResult{}, ErrCommentToolDependency
 	}
 	result := ReplaceResult{
 		ThreadID: input.ThreadID, Status: string(mutation.Status), Replayed: mutation.Replayed,
@@ -224,6 +237,17 @@ func (s *CommentTool) ReplaceText(
 	return result, nil
 }
 
+func validCommentReplacementResult(result document.CommentTextReplacementResult) bool {
+	switch result.Status {
+	case document.SemanticMutationApplied:
+		return result.RevisionID != "" && result.HistoryEntryID != "" && result.ConflictReason == ""
+	case document.SemanticMutationConflicted:
+		return result.RevisionID == "" && result.HistoryEntryID == "" && result.ConflictReason != ""
+	default:
+		return false
+	}
+}
+
 func documentCommentOperationID(localRunID, operation, invocationID string) string {
 	digest := sha256.Sum256([]byte(localRunID + "\x00" + operation + "\x00" + invocationID))
 	return "document-comment-invocation-sha256:" + hex.EncodeToString(digest[:])
@@ -233,24 +257,29 @@ func (s *CommentTool) authorize(
 	ctx context.Context,
 	token string,
 	toolName, threadID string,
-) (agentauth.Authorization, error) {
-	if s == nil || s.contexts == nil || s.comments == nil || threadID == "" {
-		return agentauth.Authorization{}, ErrCommentToolDependency
+) (agentauth.Authorization, document.Thread, error) {
+	if s == nil || s.contexts == nil || s.comments == nil {
+		return agentauth.Authorization{}, document.Thread{}, ErrCommentToolDependency
 	}
 	authorization, err := s.contexts.Authorize(ctx, token, toolName)
 	if err != nil {
-		return agentauth.Authorization{}, err
+		return agentauth.Authorization{}, document.Thread{}, err
+	}
+	if authorization.Principal == nil || authorization.AgentID == "" ||
+		authorization.AgentActorID == "" || authorization.TenantID == "" ||
+		authorization.Target.Kind != "document" || authorization.DocumentID == "" {
+		return agentauth.Authorization{}, document.Thread{}, ErrCommentToolForbidden
 	}
 
 	thread, err := s.comments.GetThreadForAgent(ctx, authorization.AgentID, threadID)
 	if err != nil {
-		return agentauth.Authorization{}, err
+		return agentauth.Authorization{}, document.Thread{}, err
 	}
-	if thread.DocumentID != authorization.DocumentID || thread.AnchorStatus != "attached" || thread.Resolved {
-		return agentauth.Authorization{}, ErrCommentToolForbidden
+	if thread.ID != threadID || thread.DocumentID != authorization.DocumentID ||
+		thread.AnchorStatus != "attached" || thread.Resolved {
+		return agentauth.Authorization{}, document.Thread{}, ErrCommentToolForbidden
 	}
-	return authorization, nil
-
+	return authorization, thread, nil
 }
 
 func commentOperationScope(a agentauth.Authorization, threadID string) string {

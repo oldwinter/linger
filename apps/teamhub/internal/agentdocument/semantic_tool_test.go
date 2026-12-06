@@ -175,3 +175,70 @@ func TestApplyStableAgentHasNoExecutionPrerequisite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestApplyIgnoresSpoofedContextTargetRejectsInvalidJSONAndFailsClosed(t *testing.T) {
+	invocationID := "agent-invocation-sha256:" + strings.Repeat("b", 64)
+	var gotInput document.ApplySemanticMutationInput
+	service := NewSemanticTool(fakeAuthorizer{authorize: func(context.Context, string, string) (agentauth.Authorization, error) {
+		return agentauth.Authorization{
+			Principal:  &agentcredential.Principal{CredentialID: "cred_1", AgentID: "agent_1", AgentActorID: "actor_1", TenantID: "tenant_1"},
+			DocumentID: "doc_authorized",
+			Target:     agentauth.Target{Kind: "document", ID: "doc_authorized"},
+		}, nil
+	}}, fakeMutator{apply: func(_ context.Context, input document.ApplySemanticMutationInput) (document.SemanticMutationResult, error) {
+		gotInput = input
+		return document.SemanticMutationResult{
+			SemanticMutationID: "mut_1", Status: document.SemanticMutationApplied,
+			RevisionID: "rev_1", HistoryEntryID: "hist_1",
+		}, nil
+	}})
+
+	spoofedCtx := agentauth.WithTarget(context.Background(), "room", "room_spoofed")
+	if _, err := service.Apply(spoofedCtx, "th_run_token", SemanticInput{
+		DocumentID:     "doc_authorized",
+		InvocationID:   invocationID,
+		SchemaVersion:  "blocknote-semantic-v1",
+		SemanticChange: json.RawMessage(`[{"kind":"set_title","title":"OK"}]`),
+	}); err != nil {
+		t.Fatalf("Apply returned error: %v", err)
+	}
+	if gotInput.TargetKind != "document" || gotInput.TargetID != "doc_authorized" {
+		t.Fatalf("Apply forwarded target=(%q, %q), want (document, doc_authorized)", gotInput.TargetKind, gotInput.TargetID)
+	}
+
+	// Cross-document mutation attempt must be rejected even if DocumentID differs.
+	if _, err := service.Apply(spoofedCtx, "th_run_token", SemanticInput{
+		DocumentID:     "doc_other",
+		InvocationID:   invocationID,
+		SchemaVersion:  "blocknote-semantic-v1",
+		SemanticChange: json.RawMessage(`[{"kind":"set_title","title":"Hijack"}]`),
+	}); !errors.Is(err, ErrSemanticForbidden) {
+		t.Fatalf("cross-document Apply err=%v, want ErrSemanticForbidden", err)
+	}
+
+	// Invalid JSON payload must be rejected before authorization.
+	if _, err := service.Apply(context.Background(), "token", SemanticInput{
+		DocumentID:     "doc_authorized",
+		InvocationID:   invocationID,
+		SchemaVersion:  "blocknote-semantic-v1",
+		SemanticChange: json.RawMessage(`not-json`),
+	}); !errors.Is(err, document.ErrInvalidInput) {
+		t.Fatalf("invalid JSON err=%v, want ErrInvalidInput", err)
+	}
+
+	// Nil principal must fail closed without panicking.
+	nilPrincipalTool := NewSemanticTool(fakeAuthorizer{authorize: func(context.Context, string, string) (agentauth.Authorization, error) {
+		return agentauth.Authorization{Target: agentauth.Target{Kind: "room", ID: "room_1"}}, nil
+	}}, fakeMutator{apply: func(context.Context, document.ApplySemanticMutationInput) (document.SemanticMutationResult, error) {
+		t.Fatal("mutator should not be called when principal is nil")
+		return document.SemanticMutationResult{}, nil
+	}})
+	if _, err := nilPrincipalTool.Apply(context.Background(), "token", SemanticInput{
+		DocumentID:     "doc_authorized",
+		InvocationID:   invocationID,
+		SchemaVersion:  "blocknote-semantic-v1",
+		SemanticChange: json.RawMessage(`[{"kind":"set_title","title":"OK"}]`),
+	}); !errors.Is(err, ErrSemanticForbidden) {
+		t.Fatalf("nil principal err=%v, want ErrSemanticForbidden", err)
+	}
+}

@@ -116,3 +116,47 @@ func TestCreateAcceptsATitleOf255Characters(t *testing.T) {
 		t.Fatalf("creator called %d times, want 1", created)
 	}
 }
+
+func TestCreateIgnoresSpoofedContextTargetAndEnforcesAuthorizedTarget(t *testing.T) {
+	invocationID := "agent-invocation-sha256:" + strings.Repeat("e", 64)
+	var gotInput document.CreateAgentDocumentInput
+	service := NewCreateTool(fakeAuthorizer{authorize: func(context.Context, string, string) (agentauth.Authorization, error) {
+		return agentauth.Authorization{
+			Principal: &agentcredential.Principal{CredentialID: "cred_1", AgentID: "agent_1", AgentActorID: "actor_1", TenantID: "tenant_1"},
+			RoomID:    "room_authorized",
+			Target:    agentauth.Target{Kind: "room", ID: "room_authorized"},
+		}, nil
+	}}, fakeCreator{create: func(_ context.Context, input document.CreateAgentDocumentInput) (document.CreateAgentDocumentResult, error) {
+		gotInput = input
+		return document.CreateAgentDocumentResult{DocumentID: "doc_1", RevisionID: "rev_1"}, nil
+	}})
+
+	// Caller supplies spoofed room_other in request context headers; Create must bind room_authorized.
+	spoofedCtx := agentauth.WithTarget(context.Background(), "room", "room_other")
+	if _, err := service.Create(spoofedCtx, "th_run_token", CreateInput{
+		InvocationID: invocationID, Title: "Scoped", Markdown: "# Body",
+	}); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if gotInput.TargetKind != "room" || gotInput.TargetID != "room_authorized" {
+		t.Fatalf("Create forwarded target=(%q, %q), want (room, room_authorized)", gotInput.TargetKind, gotInput.TargetID)
+	}
+
+	// Reject NUL byte in Markdown and fail closed on nil Principal.
+	if _, err := service.Create(context.Background(), "token", CreateInput{
+		InvocationID: invocationID, Title: "Nul", Markdown: "a\x00b",
+	}); !errors.Is(err, document.ErrInvalidInput) {
+		t.Fatalf("NUL markdown err=%v, want ErrInvalidInput", err)
+	}
+	nilPrincipalTool := NewCreateTool(fakeAuthorizer{authorize: func(context.Context, string, string) (agentauth.Authorization, error) {
+		return agentauth.Authorization{Target: agentauth.Target{Kind: "room", ID: "room_1"}}, nil
+	}}, fakeCreator{create: func(context.Context, document.CreateAgentDocumentInput) (document.CreateAgentDocumentResult, error) {
+		t.Fatal("creator should not be called when principal is nil")
+		return document.CreateAgentDocumentResult{}, nil
+	}})
+	if _, err := nilPrincipalTool.Create(context.Background(), "token", CreateInput{
+		InvocationID: invocationID, Title: "Title", Markdown: "body",
+	}); !errors.Is(err, ErrCreateForbidden) {
+		t.Fatalf("nil principal err=%v, want ErrCreateForbidden", err)
+	}
+}

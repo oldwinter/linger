@@ -3,6 +3,7 @@
 package artifact
 
 import (
+	"errors"
 	"math"
 	"math/bits"
 	"os"
@@ -31,6 +32,9 @@ func availableBytes(root string) (uint64, error) {
 func openObject(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, ErrInvalidObjectKey
+		}
 		return nil, err
 	}
 	info, err := file.Stat()

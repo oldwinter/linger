@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
@@ -142,7 +143,8 @@ func TestWorkerSyncsNativeAndFileDocuments(t *testing.T) {
 		t.Fatalf("native upsert = %+v", got)
 	}
 	if got := byDocument["doc_file"]; got.Status != StatusReady || got.SourceID != "ver_1" ||
-		got.SearchText != "Invoice total: 1,200 USD item qty widget 3 room_id C:\\temp" || !got.MarkdownSha256.Valid {
+		got.SearchText != "Invoice total: 1,200 USD item qty widget 3 room_id C:\\temp" || !got.MarkdownSha256.Valid ||
+		strings.ContainsRune(got.Markdown, '\x00') || !utf8.ValidString(got.Markdown) {
 		t.Fatalf("file upsert = %+v", got)
 	}
 	if got := byDocument["doc_scan"]; got.Status != StatusNoText || got.SearchText != "" || got.Markdown != "" || got.MarkdownSha256.Valid {
@@ -217,5 +219,71 @@ func TestWorkerSkipsDocumentWithoutCurrentSource(t *testing.T) {
 	}
 	if len(queries.upserts) != 0 {
 		t.Fatalf("upserts=%+v", queries.upserts)
+	}
+}
+
+func TestWorkerHardensStorageSanitizationTypedNilNormalizerAndObjectIntegrity(t *testing.T) {
+	t.Parallel()
+
+	// 1. Typed-nil *NormalizerClient snoozes file_version jobs instead of panicking.
+	var typedNilNormalizer *NormalizerClient
+	snoozeQueries := &fakeQueries{rows: 1, sources: map[string]store.GetCurrentDocumentTextSourceRow{
+		"doc_file": {TenantID: "tenant_a", SourceKind: "file_version", SourceID: "ver_1"},
+	}}
+	snoozeWorker := NewWorker(snoozeQueries, fakeDocuments{}, fakeObjects{}, typedNilNormalizer, nil)
+	var snooze *rivertype.JobSnoozeError
+	if err := snoozeWorker.Work(context.Background(), syncJob("doc_file", 1)); !errors.As(err, &snooze) {
+		t.Fatalf("typed-nil normalizer err = %v, want JobSnoozeError", err)
+	}
+
+	// 2. Native projection with NUL byte and invalid UTF-8 is sanitized before PostgreSQL upsert.
+	nativeQueries := &fakeQueries{rows: 1, sources: map[string]store.GetCurrentDocumentTextSourceRow{
+		"doc_dirty": {TenantID: "tenant_a", SourceKind: "native_body", SourceID: "1"},
+	}}
+	nativeDocs := fakeDocuments{markdown: map[string][]byte{
+		"doc_dirty": {'a', 0x00, 'b', 0xff, 'c'},
+	}}
+	nativeWorker := NewWorker(nativeQueries, nativeDocs, fakeObjects{}, nil, nil)
+	if err := nativeWorker.Work(context.Background(), syncJob("doc_dirty", 1)); err != nil {
+		t.Fatalf("dirty native sync err = %v", err)
+	}
+	if len(nativeQueries.upserts) != 1 || nativeQueries.upserts[0].Status != StatusReady ||
+		strings.ContainsRune(nativeQueries.upserts[0].Markdown, '\x00') ||
+		!utf8.ValidString(nativeQueries.upserts[0].Markdown) {
+		t.Fatalf("dirty native upsert not sanitized: %+v", nativeQueries.upserts)
+	}
+
+	// 3. File Version SHA-256 mismatch, negative size, and cross-document mismatch fail closed.
+	normalizer := newTestNormalizer(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("normalizer must not be called when Version integrity fails")
+		w.WriteHeader(http.StatusOK)
+	})
+	for name, version := range map[string]document.Version{
+		"sha256 mismatch": {
+			ID: "ver_bad", DocumentID: "doc_file", MediaType: "application/pdf",
+			SizeBytes: 4, SHA256: strings.Repeat("0", 64),
+		},
+		"negative size": {
+			ID: "ver_bad", DocumentID: "doc_file", MediaType: "application/pdf",
+			SizeBytes: -1,
+		},
+		"cross document mismatch": {
+			ID: "ver_bad", DocumentID: "doc_other", MediaType: "application/pdf",
+			SizeBytes: 4,
+		},
+	} {
+		q := &fakeQueries{rows: 1, sources: map[string]store.GetCurrentDocumentTextSourceRow{
+			"doc_file": {TenantID: "tenant_a", SourceKind: "file_version", SourceID: "ver_bad"},
+		}}
+		docs := fakeDocuments{versions: map[string]document.VersionContent{
+			"ver_bad": {Version: version, ObjectKey: "obj_1"},
+		}}
+		w := NewWorker(q, docs, fakeObjects{"obj_1": "%PDF"}, normalizer, nil)
+		if err := w.Work(context.Background(), syncJob("doc_file", 1)); err == nil {
+			t.Fatalf("%s: expected error on integrity violation, got nil", name)
+		}
+		if len(q.upserts) != 1 || q.upserts[0].Status != StatusFailed {
+			t.Fatalf("%s: upserts = %+v, want single StatusFailed", name, q.upserts)
+		}
 	}
 }
