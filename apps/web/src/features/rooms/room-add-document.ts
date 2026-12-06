@@ -14,9 +14,10 @@ export function roomAddDocumentPath(tenantId: string, roomId: string) {
 }
 
 export function canAddDocumentToRoom(document: TeamHubDocument) {
+  const from = Array.isArray(document.from) ? document.from : [];
   return (
     document.capabilities.manage ||
-    document.from.length === 0 ||
-    document.from.some((binding) => !wikiBindingKinds.has(binding.binding_kind))
+    from.length === 0 ||
+    from.some((binding) => !wikiBindingKinds.has(binding.binding_kind))
   );
 }

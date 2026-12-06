@@ -68,9 +68,10 @@ export function LibraryLayout() {
   const holdsWikiPage =
     /\/wiki-preview$/.test(location.pathname) ||
     (documentId !== undefined &&
-      openDocument.data?.from.some(
+      Array.isArray(openDocument.data?.from) &&
+      openDocument.data.from.some(
         (source) => source.binding_kind === "wiki_page",
-      ) === true);
+      ));
   const sharedTree = useQuery({
     enabled: hasList && !holdsWikiPage && documentId !== undefined,
     queryFn: () =>

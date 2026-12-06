@@ -73,6 +73,7 @@ import {
 } from "./action-center-summary";
 import {
   needsYouInboxQueryKey,
+  normalizeNeedsYouInbox,
   type SnoozePresetId,
   useNeedsYouInbox,
 } from "./use-needs-you-inbox";
@@ -331,7 +332,7 @@ export function ActionCenterDrawer({
     () =>
       computeActionCenterSummary({
         failedRoomIds,
-        inbox: inbox.data,
+        inbox: normalizeNeedsYouInbox(inbox.data),
         rooms,
         runningRoomIds,
         runningTasks,

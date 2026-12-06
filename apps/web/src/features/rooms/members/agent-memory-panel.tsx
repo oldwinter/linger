@@ -93,6 +93,19 @@ const SOURCE_LABELS: Record<
   import: agentMemoryMessages.sourceImport,
 };
 
+function formatRevisionSourceLabel(
+  source: unknown,
+  t: (message: Message<string>) => string,
+): string | null {
+  if (typeof source !== "string") return null;
+  const trimmed = source.trim();
+  if (!trimmed) return null;
+  if (Object.prototype.hasOwnProperty.call(SOURCE_LABELS, trimmed)) {
+    return t(SOURCE_LABELS[trimmed as TeamHubAgentMemoryRevisionSource]);
+  }
+  return trimmed;
+}
+
 interface DiffLine {
   id: string;
   kind: "added" | "removed" | "context";
@@ -397,7 +410,15 @@ export function AgentMemoryPanel({
 
   if (!serverState) return null;
 
-  const journals = serverState.journal_months ?? [];
+  const journals = Array.isArray(serverState.journal_months)
+    ? serverState.journal_months
+    : [];
+  const historyItems = Array.isArray(historyQuery.data?.items)
+    ? historyQuery.data.items.filter(
+        (item): item is TeamHubAgentMemoryRevision =>
+          typeof item === "object" && item !== null && !Array.isArray(item),
+      )
+    : [];
 
   return (
     <div className="space-y-3 px-3">
@@ -636,17 +657,25 @@ export function AgentMemoryPanel({
                 {t(agentMemoryMessages.retry)}
               </Button>
             </div>
-          ) : (historyQuery.data?.items.length ?? 0) === 0 ? (
+          ) : historyItems.length === 0 ? (
             <p className="rounded-lg border border-border bg-muted/30 px-3 py-4 text-center text-xs text-muted-foreground">
               {t(agentMemoryMessages.historyEmpty)}
             </p>
           ) : (
             <ul className="space-y-2">
-              {historyQuery.data.items.map((rev) => {
+              {historyItems.map((rev) => {
                 const expanded = expandedRevisionId === rev.id;
                 const revDiff = expanded
-                  ? computeLineDiff(rev.before_memory, rev.after_memory)
+                  ? computeLineDiff(
+                      typeof rev.before_memory === "string"
+                        ? rev.before_memory
+                        : "",
+                      typeof rev.after_memory === "string"
+                        ? rev.after_memory
+                        : "",
+                    )
                   : [];
+                const sourceLabel = formatRevisionSourceLabel(rev.source, t);
                 return (
                   <li
                     className="rounded-xl border border-border bg-background p-2.5 text-xs"
@@ -659,13 +688,15 @@ export function AgentMemoryPanel({
                             revision: rev.revision,
                           })}
                         </span>
-                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                          {t(SOURCE_LABELS[rev.source])}
-                        </span>
+                        {sourceLabel ? (
+                          <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                            {sourceLabel}
+                          </span>
+                        ) : null}
                         <span className="font-mono text-[11px] text-muted-foreground">
                           {t(agentMemoryMessages.diffStats, {
-                            added: rev.added_lines,
-                            removed: rev.removed_lines,
+                            added: rev.added_lines ?? 0,
+                            removed: rev.removed_lines ?? 0,
                           })}
                         </span>
                       </div>

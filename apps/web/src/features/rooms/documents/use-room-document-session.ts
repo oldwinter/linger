@@ -60,11 +60,12 @@ export function useRoomDocumentSession({
       ? documentQueryKey(tenantId, documentId ?? "")
       : roomDocumentQueryKey(tenantId, roomId, documentId ?? "");
   function validateDocument(document: TeamHubDocument) {
+    const sources = Array.isArray(document.from) ? document.from : [];
     if (
       document.id !== documentId ||
       document.tenant_id !== tenantId ||
       (roomId !== undefined &&
-        !document.from.some(
+        !sources.some(
           (source) =>
             source.binding_kind === "room" && source.context_id === roomId,
         ))
@@ -187,10 +188,11 @@ export function useRoomDocumentSession({
   const activeDocumentId = document?.id;
   const documentMatchesExpectedRoom =
     roomId === undefined ||
-    document?.from.some(
-      (source) =>
-        source.binding_kind === "room" && source.context_id === roomId,
-    ) === true;
+    (Array.isArray(document?.from) &&
+      document.from.some(
+        (source) =>
+          source.binding_kind === "room" && source.context_id === roomId,
+      ));
   const documentSchemaVersion =
     document?.format === "blocknote" &&
     document.representation_format !== "html"

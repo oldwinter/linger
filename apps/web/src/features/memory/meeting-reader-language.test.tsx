@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { LibraryLayout } from "@/features/library/library-layout";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -11,6 +12,7 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { MeetingPage } from "./meeting-page";
+import { formatMeetingArtifactError } from "./meeting-reader";
 
 const extras = zhCN.meetingsExtras;
 const meetings = zhCN.meetings;
@@ -121,5 +123,46 @@ describe("the meeting reader in the language on screen", () => {
       within(todo).getByRole("heading", { level: 2, name: extras.todoList }),
     ).toBeVisible();
     expect(todo).toHaveTextContent(extras.noneObserved);
+  });
+
+  it("maps 404 and raw NOT_FOUND recording errors to localized copy instead of raw error codes", async () => {
+    const notFoundError = new TeamHubError({
+      code: "NOT_FOUND",
+      message: "NOT_FOUND",
+      status: 404,
+    });
+    expect(formatMeetingArtifactError(notFoundError, "player")).toBe(
+      "Recording file is unavailable or has been removed.",
+    );
+    expect(formatMeetingArtifactError(new Error("NOT_FOUND"), "player")).toBe(
+      "Recording file is unavailable or has been removed.",
+    );
+    expect(
+      formatMeetingArtifactError(new Error("INTERNAL_ERROR"), "player"),
+    ).toBe("Recording file is unavailable.");
+    expect(formatMeetingArtifactError(notFoundError, "document")).toBe(
+      "File is unavailable or has been removed.",
+    );
+
+    await setLanguage("zh-CN");
+    expect(formatMeetingArtifactError(notFoundError, "player")).toBe(
+      meetings.recordingNotFound,
+    );
+    expect(formatMeetingArtifactError(notFoundError, "player")).not.toContain(
+      "NOT_FOUND",
+    );
+    expect(formatMeetingArtifactError(new Error("NOT_FOUND"), "document")).toBe(
+      meetings.fileNotFound,
+    );
+    expect(
+      formatMeetingArtifactError(
+        new Error("Custom readable message"),
+        "player",
+      ),
+    ).toBe("Custom readable message");
+    expect(zhCN.memorySubpages.shapeOfToday).toBe(
+      zhCN.memorySubpages.tabDayShape,
+    );
+    expect(zhCN.meetings.shapeOfToday).toBe(zhCN.memorySubpages.tabDayShape);
   });
 });

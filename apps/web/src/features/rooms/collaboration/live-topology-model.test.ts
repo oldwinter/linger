@@ -374,4 +374,25 @@ describe("buildLiveTopologyGraph", () => {
     expect(activeGraph.summary.waitingCount).toBe(2);
     expect(activeGraph.summary.totalActiveTasks).toBe(3);
   });
+
+  it("ignores malformed needsYou inbox payloads without throwing", () => {
+    const graph = buildLiveTopologyGraph({
+      document: seedTeamMd,
+      actors: [humanActor, coordinatorActor, verifierActor],
+      runStatuses: [],
+      backgroundTasks: [],
+      workItems: [],
+      needsYou: {
+        counts: null,
+        decisions: null,
+        herdr_terminals: "invalid",
+        waiting_work_items: null,
+      } as unknown as Parameters<typeof buildLiveTopologyGraph>[0]["needsYou"],
+      roomId: "room-1",
+      width: 600,
+    });
+
+    expect(graph.nodes.length).toBeGreaterThan(0);
+    expect(graph.summary.needsYouCount).toBe(0);
+  });
 });

@@ -435,6 +435,7 @@ function requireDocumentPageScope(
     page.items.every(
       (document) =>
         document.tenant_id === tenantId &&
+        Array.isArray(document.from) &&
         document.from.some(
           (source) =>
             source.binding_kind === "room" && source.context_id === roomId,
@@ -453,6 +454,7 @@ function requireDocumentScope(
   return requireScope(
     document.id === documentId &&
       document.tenant_id === tenantId &&
+      Array.isArray(document.from) &&
       document.from.some(
         (source) =>
           source.binding_kind === "room" && source.context_id === roomId,

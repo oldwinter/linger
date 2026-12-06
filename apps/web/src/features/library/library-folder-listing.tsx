@@ -154,6 +154,7 @@ export function LibraryFolderListing({
         </label>
         <Select
           aria-label={t(m.fileType)}
+          className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
           onValueChange={onFileTypeChange}
           value={fileType}
           variant="pill"
@@ -166,6 +167,7 @@ export function LibraryFolderListing({
         </Select>
         <Select
           aria-label={t(m.sortDocuments)}
+          className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
           onValueChange={onSortByChange}
           value={sortBy}
           variant="pill"

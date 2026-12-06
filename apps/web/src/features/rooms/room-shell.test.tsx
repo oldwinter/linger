@@ -1304,6 +1304,63 @@ describe("Room shell Tenant transition", () => {
       });
     }
   });
+
+  it.each([
+    [
+      "missing counts",
+      { decisions: [], herdr_terminals: [], waiting_work_items: [] },
+    ],
+    [
+      "null counts and non-array lists",
+      {
+        counts: null,
+        decisions: null,
+        herdr_terminals: "malformed",
+        waiting_work_items: {},
+      },
+    ],
+  ])(
+    "stays usable when /inbox/needs-you returns %s",
+    async (_label, payload) => {
+      const fixture = createTestTeamHubRuntime();
+      fixture.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/inbox/needs-you",
+        () => payload,
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(
+        [
+          {
+            children: [
+              {
+                element: <p>Shell room ready</p>,
+                path: "rooms/:roomId/chat",
+              },
+            ],
+            element: <RoomShell />,
+            path: "/t/:tenantId",
+          },
+        ],
+        { initialEntries: ["/t/tenant-northstar/rooms/room-all/chat"] },
+      );
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={fixture}>
+            <Suspense fallback={<p>Loading workspace</p>}>
+              <RouterProvider router={router} />
+            </Suspense>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("Shell room ready")).toBeVisible();
+      expect(await screen.findByRole("link", { name: "all" })).toBeVisible();
+    },
+  );
 });
 
 function VoiceTargetProbe() {

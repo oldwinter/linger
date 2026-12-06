@@ -19,7 +19,29 @@ export function documentSourceLabel(
   t: Translate,
 ): string | undefined {
   if (isWikiSource(source)) return t(m.personalWiki);
-  return source.label;
+  return source.label?.trim() ? source.label : undefined;
+}
+
+/**
+ * Fallback label for a Document source binding kind when TeamHub did not send
+ * a human name, avoiding raw lowercase identifiers such as `"room"`.
+ */
+export function documentSourceKindLabel(
+  bindingKind: string | undefined,
+  t: Translate,
+): string {
+  switch (bindingKind) {
+    case "room":
+      return t(m.room);
+    case "task":
+    case "work_item":
+      return t(m.workItem);
+    case "wiki_page":
+    case "wiki_source":
+      return t(m.personalWiki);
+    default:
+      return bindingKind ?? "";
+  }
 }
 
 /**
@@ -28,12 +50,14 @@ export function documentSourceLabel(
  * that share a name are still listed each time.
  */
 export function documentSourceLabels<Source extends DocumentSource>(
-  sources: readonly Source[],
+  sources: readonly Source[] | null | undefined,
   t: Translate,
   fallback: (source: Source) => string,
 ): string[] {
+  if (!Array.isArray(sources)) return [];
   let wikiListed = false;
   return sources.flatMap((source) => {
+    if (!source || typeof source !== "object") return [];
     if (isWikiSource(source)) {
       if (wikiListed) return [];
       wikiListed = true;

@@ -986,6 +986,79 @@ describe("Room navigation", () => {
       await screen.findByRole("dialog", { name: "Action center" }),
     ).toBeVisible();
   });
+
+  it("survives malformed /inbox/needs-you responses without crashing RoomNavigation or Action Center", async () => {
+    const fixture = await navigationFixture();
+    fixture.runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/inbox/needs-you",
+      () => ({
+        counts: null,
+        decisions: null,
+        herdr_terminals: "invalid",
+        waiting_work_items: null,
+      }),
+    );
+
+    renderNavigation(fixture, new QueryClient());
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    const trigger = within(primary).getByRole("button", {
+      name: /^Action center/,
+    });
+    fireEvent.click(trigger);
+    expect(
+      await screen.findByRole("dialog", { name: "Action center" }),
+    ).toBeVisible();
+  });
+
+  it.each([
+    ["missing from", undefined],
+    ["null from", null],
+  ])(
+    "renders RoomNavigation cleanly on a document route when document has %s",
+    async (_label, fromValue) => {
+      const fixture = await navigationFixture();
+      fixture.runtime.server.on("GET", "/v0/documents/{documentId}", () => ({
+        capabilities: { comment: true, manage: true, read: true, write: true },
+        created_at: "2026-12-06T10:00:00Z",
+        draft_capability: "write",
+        format: "blocknote",
+        ...(fromValue === undefined ? {} : { from: fromValue }),
+        id: "doc-missing-from",
+        owner: {
+          display_name: "Jenny",
+          id: "actor-jenny",
+          kind: "human",
+          tenant_id: fixture.tenant.id,
+        },
+        status: "active",
+        tenant_id: fixture.tenant.id,
+        title: "Standalone Doc",
+        updated_at: "2026-12-06T10:00:00Z",
+      }));
+
+      renderNavigation(
+        fixture,
+        new QueryClient(),
+        `/t/${fixture.tenant.id}/documents/doc-missing-from`,
+      );
+
+      const primary = screen.getByRole("navigation", {
+        name: "Primary navigation",
+      });
+      await waitFor(() =>
+        expect(
+          within(primary).getByRole("link", { name: "Library" }),
+        ).toHaveAttribute("aria-current", "page"),
+      );
+      expect(
+        within(primary).getByRole("link", { name: "Wiki" }),
+      ).not.toHaveAttribute("aria-current", "page");
+    },
+  );
 });
 
 async function navigationFixture() {
@@ -1046,6 +1119,10 @@ function renderNavigation(
               path="/t/:tenantId/rooms/:roomId/:view"
             />
             <Route element={navigation} path="/t/:tenantId/library/*" />
+            <Route
+              element={navigation}
+              path="/t/:tenantId/documents/:documentId"
+            />
             <Route element={navigation} path="/t/:tenantId/wiki-preview" />
             <Route element={navigation} path="/t/:tenantId/dashboard/*" />
             <Route element={navigation} path="/t/:tenantId/work-items/*" />

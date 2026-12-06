@@ -55,6 +55,17 @@ export const agentLookAroundMessages = defineMessages("agentLookAround", {
   suggestionsLoadError: "Could not load suggestions.",
   filterGroupLabel: "Filter suggestions by status",
   windowRangeError: "Window start hour must be earlier than window end hour.",
+  intervalHoursRangeError:
+    "Interval must be a whole number between 1 and 168 hours.",
+  maxDurationRangeError:
+    "Max duration must be a whole number between 60 and 1800 seconds.",
+  windowStartRangeError:
+    "Window start hour must be a whole number between 0 and 23.",
+  windowEndRangeError:
+    "Window end hour must be a whole number between 1 and 24.",
+  dismissedNotice: "Dismissed “{title}”.",
+  undoDismiss: "Undo",
+  undoDismissSeconds: "{seconds}s",
   filterOpen: "Open",
   filterSnoozed: "Snoozed",
   filterPromoted: "Promoted",

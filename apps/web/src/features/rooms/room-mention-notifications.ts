@@ -7,6 +7,7 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 
+import { needsYouInboxCount } from "./action-center/normalize-needs-you-inbox";
 import {
   isDesktopNotificationPaused,
   useDesktopNotificationPause,
@@ -102,20 +103,7 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-/**
- * Safely reads the non-negative finite `counts.needs_you` badge count from a
- * Needs You inbox payload, falling back to `0` on missing or malformed shapes.
- */
-export function needsYouInboxCount(
-  inbox: TeamHubNeedsYouInbox | null | undefined,
-): number {
-  if (!isRecord(inbox) || !isRecord(inbox.counts)) return 0;
-  const raw: unknown = inbox.counts.needs_you;
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
-    return 0;
-  }
-  return raw;
-}
+export { needsYouInboxCount };
 
 function truncateNoticeBody(text: string): string {
   const normalized = markdownPlainText(text).replace(/\s+/gu, " ").trim();

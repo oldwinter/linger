@@ -52,7 +52,10 @@ import {
   computeActionCenterSummary,
   type ActionCenterTab,
 } from "./action-center/action-center-summary";
-import { useNeedsYouInbox } from "./action-center/use-needs-you-inbox";
+import {
+  normalizeNeedsYouInbox,
+  useNeedsYouInbox,
+} from "./action-center/use-needs-you-inbox";
 import { useRecentlyCompletedTasks } from "./action-center/use-recently-completed-tasks";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
@@ -214,9 +217,8 @@ export function RoomNavigation({
     effectivePathname.startsWith(`${tenantPrefix}/library/introduction`) ||
     effectivePathname.startsWith(`${tenantPrefix}/library/life`) ||
     (Boolean(documentId) &&
-      document.data?.from.some(
-        (source) => source.binding_kind === "wiki_page",
-      ) === true);
+      Array.isArray(document.data?.from) &&
+      document.data.from.some((source) => source.binding_kind === "wiki_page"));
   const dashboardVisible =
     effectivePathname === `${tenantPrefix}/dashboard` ||
     effectivePathname.startsWith(`${tenantPrefix}/dashboard/`) ||
@@ -247,7 +249,7 @@ export function RoomNavigation({
     () =>
       computeActionCenterSummary({
         failedRoomIds,
-        inbox: needsYouInbox.data,
+        inbox: normalizeNeedsYouInbox(needsYouInbox.data),
         rooms,
         runningRoomIds,
         runningTasks,

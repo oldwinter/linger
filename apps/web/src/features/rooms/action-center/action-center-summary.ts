@@ -7,6 +7,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import type { TenantRunningTask } from "../use-room-activity";
+import { normalizeNeedsYouInbox } from "./normalize-needs-you-inbox";
 
 export type ActionCenterTab = "needs-you" | "waiting" | "running" | "snoozed";
 
@@ -91,14 +92,23 @@ export function computeActionCenterSummary({
   runningRoomIds,
   runningTasks,
 }: ActionCenterSummaryInput): ActionCenterSummary {
-  const activeDecisions = inbox.decisions.filter((item) => !item.snoozed);
-  const activeTerminals = inbox.herdr_terminals.filter((item) => !item.snoozed);
-  const activeWaitingItems = inbox.waiting_work_items.filter(
+  const normalizedInbox = normalizeNeedsYouInbox(inbox);
+  const activeDecisions = normalizedInbox.decisions.filter(
     (item) => !item.snoozed,
   );
-  const snoozedDecisions = inbox.decisions.filter((item) => item.snoozed);
-  const snoozedTerminals = inbox.herdr_terminals.filter((item) => item.snoozed);
-  const snoozedWaitingItems = inbox.waiting_work_items.filter(
+  const activeTerminals = normalizedInbox.herdr_terminals.filter(
+    (item) => !item.snoozed,
+  );
+  const activeWaitingItems = normalizedInbox.waiting_work_items.filter(
+    (item) => !item.snoozed,
+  );
+  const snoozedDecisions = normalizedInbox.decisions.filter(
+    (item) => item.snoozed,
+  );
+  const snoozedTerminals = normalizedInbox.herdr_terminals.filter(
+    (item) => item.snoozed,
+  );
+  const snoozedWaitingItems = normalizedInbox.waiting_work_items.filter(
     (item) => item.snoozed,
   );
 

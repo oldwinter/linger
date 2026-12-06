@@ -25,7 +25,10 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
 
 import { documentFileName } from "./document-display-name";
-import { documentSourceLabels } from "./document-source-label";
+import {
+  documentSourceKindLabel,
+  documentSourceLabels,
+} from "./document-source-label";
 import {
   type LibraryFolder,
   type LibraryFolderRowActions,
@@ -113,7 +116,7 @@ export function RecentDocumentCards({
                 </Link>
                 <DocumentActionsMenu
                   actions={documentActions(document)}
-                  buttonClassName="workspace-file-action"
+                  buttonClassName="workspace-file-action size-9! top-1.5! right-1.5! sm:size-8! sm:top-2! sm:right-2!"
                   label={t(m.actionsFor, { name: document.title })}
                 />
               </article>
@@ -134,21 +137,21 @@ function documentContext(
   showUnlinked: boolean,
   t: Translate,
 ) {
-  if (!document.from) return "";
+  if (!Array.isArray(document.from)) return "";
   if (document.from.length)
     return t(m.visibleIn, {
       // Room and Task names, listed as they are, and the Personal Wiki.
-      places: documentSourceLabels(
-        document.from,
-        t,
-        (source) => source.binding_kind,
+      places: documentSourceLabels(document.from, t, (source) =>
+        documentSourceKindLabel(source.binding_kind, t),
       ).join(", "),
     });
   return showUnlinked ? t(m.noLinkedContext) : "";
 }
 
 function anyLinked(documents: readonly LibraryRowDocument[]) {
-  return documents.some((document) => (document.from?.length ?? 0) > 0);
+  return documents.some(
+    (document) => Array.isArray(document.from) && document.from.length > 0,
+  );
 }
 
 export interface LibraryEmptyActions {
@@ -371,7 +374,7 @@ function DocumentRow({
       <WorkspaceFileMetadata document={document} />
       <DocumentActionsMenu
         actions={{ ...actions, onCopyToMyDocuments }}
-        buttonClassName="workspace-file-action"
+        buttonClassName="workspace-file-action size-9! sm:size-8!"
         label={t(m.actionsFor, { name: document.title })}
       />
     </div>

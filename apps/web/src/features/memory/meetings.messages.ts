@@ -65,6 +65,9 @@ export const meetingsMessages = defineMessages("meetings", {
   summaryPending:
     "The summary is still being written. The transcript is ready now.",
   fileUnavailable: "File unavailable.",
+  fileNotFound: "File is unavailable or has been removed.",
+  recordingNotFound: "Recording file is unavailable or has been removed.",
+  recordingUnavailable: "Recording file is unavailable.",
   downloadFailed: "Download failed.",
   downloadFile: "Download {filename}",
   downloadRecording: "Download recording",
