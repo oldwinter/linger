@@ -862,7 +862,9 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
         queuedCallbacks.push(cb);
         return queuedCallbacks.length;
       });
-    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const cancelRafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
 
     try {
       const runtime = createTestTeamHubRuntime();
@@ -917,6 +919,7 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     } finally {
       getContextSpy.mockRestore();
       rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
     }
   });
 });

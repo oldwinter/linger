@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -260,10 +261,13 @@ describe("URL preview in a native desktop view", () => {
   }
 
   afterEach(() => {
+    cleanup();
+    // Restore timer spies before vi.useRealTimers() so restoring the
+    // requestAnimationFrame spy cannot write a fake clock function back.
+    vi.restoreAllMocks();
     vi.useRealTimers();
     document.elementFromPoint = elementFromPoint;
     vi.unstubAllGlobals();
-    vi.restoreAllMocks();
   });
 
   it("shows the page in a native view instead of a frame and follows its navigation", async () => {
