@@ -79,6 +79,12 @@ export class ConnectionDisconnects {
     );
   }
 
+  // hasHolders reports whether any opening or open connection holds a mark
+  // for the Document.
+  hasHolders(documentId: string): boolean {
+    return this.#documents.has(documentId);
+  }
+
   // size reports how many Documents keep counts.
   get size(): number {
     return this.#documents.size;
