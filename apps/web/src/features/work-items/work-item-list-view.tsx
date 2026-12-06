@@ -473,7 +473,7 @@ export function WorkItemListView({
                               item={item}
                             />
                             {item.wait_reason ? (
-                              <span className="mt-0.5 block line-clamp-1 text-xs text-app-muted [overflow-wrap:anywhere]">
+                              <span className="mt-0.5 line-clamp-1 text-xs text-app-muted [overflow-wrap:anywhere]">
                                 {item.wait_reason}
                               </span>
                             ) : null}

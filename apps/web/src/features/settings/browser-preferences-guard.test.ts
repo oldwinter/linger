@@ -53,6 +53,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Settings sidebar disclosure state for experimental Local AI Lab tabs (`linger.settings.local_ai_lab`), toggled inline in Settings navigation.",
   "features/wiki/wiki-display-state.ts":
     "Per-page wiki display choices, layout state owned by the wiki view.",
+  "features/work-items/work-item-view-mode.ts":
+    "Dashboard List/Board view mode preference (`linger:dashboard:view-mode`), layout state toggled inline in the Dashboard header.",
   "i18n/language.ts":
     "Interface language choice (`linger.language`), owned by Settings -> Language.",
   "lib/local-preference-keys.ts":
