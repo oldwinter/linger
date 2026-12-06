@@ -27,6 +27,9 @@ func (r *HTTPRuntime) Disconnect(ctx context.Context, documentID, actorID string
 	}
 	response, err := r.client.DisconnectDocumentConnections(ctx, documentID, request)
 	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return fmt.Errorf("%w: disconnect Document connections: %w", ErrRuntimeUnavailable, err)
 	}
 	defer response.Body.Close()

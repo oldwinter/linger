@@ -453,3 +453,124 @@ func TestServiceSecurityHardening(t *testing.T) {
 		t.Fatalf("first bounded request failed: %v", err)
 	}
 }
+
+func TestServiceHardensPolyglotVideoOriginURLMultipartAndArtifactPathLeak(t *testing.T) {
+	// 1. Rejects HTML/SVG ftyp polyglots and bogus ISO BMFF headers.
+	for name, payload := range map[string][]byte{
+		"html comment polyglot": []byte("<!--ftypisom<script>alert(1)</script>-->"),
+		"svg tag polyglot":      []byte("<svgftypisom><script>alert(1)</script></svg>"),
+		"oversized ftyp box":    {0x00, 0x00, 0x00, 0x40, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'},
+		"unaligned ftyp box":    {0x00, 0x00, 0x00, 0x0d, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0x00},
+		"disallowed ftyp brand": {0x00, 0x00, 0x00, 0x10, 'f', 't', 'y', 'p', 'h', 'e', 'i', 'c', 0, 0, 0, 0},
+	} {
+		if mime, ok := detectVideoMimeType(payload); ok {
+			t.Fatalf("detectVideoMimeType(%s) accepted polyglot as %q", name, mime)
+		}
+	}
+	if mime, ok := detectVideoMimeType(sampleMP4); !ok || mime != "video/mp4" {
+		t.Fatalf("detectVideoMimeType(sampleMP4) = %q, %v; want video/mp4", mime, ok)
+	}
+
+	// 2. Rejects non-origin gateway URLs with paths, zoned IPv6, and control chars in tokens.
+	for _, rawURL := range []string{
+		"http://127.0.0.1:8080/prefix",
+		"http://127.0.0.1:8080/../../etc",
+		"http://[::1%25en0]:8080",
+		"http://127.0.0.1:8080?x=1",
+	} {
+		if got := validatedLoopbackURL(rawURL); got != "" {
+			t.Fatalf("validatedLoopbackURL(%q) = %q, want empty", rawURL, got)
+		}
+	}
+	badTokSvc := NewService(Config{
+		GatewayURL:   "http://127.0.0.1:18080",
+		GatewayToken: "tok\r\nX-Injected: 1",
+	})
+	if _, _, err := badTokSvc.resolveGateway(); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("resolveGateway with CRLF token err = %v, want ErrUnavailable", err)
+	}
+
+	// 3. Multipart upload forwards disallow_soft_yield, uses matching filename extension,
+	//    and clears daemon-supplied artifact_path when artifact_id is empty.
+	sampleJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
+	var gotDisallowSoftYield, gotImageFilename string
+	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/local-media/images/generations":
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				t.Errorf("ParseMultipartForm: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			gotDisallowSoftYield = r.FormValue("disallow_soft_yield")
+			if headers := r.MultipartForm.File["image"]; len(headers) == 1 {
+				gotImageFilename = headers[0].Filename
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(JobResponse{
+				RequestID:    "limg_noart_1",
+				Model:        PresetFlux2Klein4B,
+				Status:       "queued",
+				ArtifactPath: "/etc/secret/leaked-path",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/jobs/limg_noart_1":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(JobResponse{
+				RequestID:  "limg_noart_1",
+				Model:      PresetFlux2Klein4B,
+				Status:     "completed",
+				ArtifactID: "lart_rebound_1",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/artifacts/lart_rebound_1":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("<!--ftypisom<script>alert(1)</script>-->"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer daemonSrv.Close()
+
+	svc := NewService(Config{
+		GatewayURL:   daemonSrv.URL,
+		GatewayToken: "valid-token",
+		HTTPClient:   daemonSrv.Client(),
+	})
+	scope := OwnerScope{TenantID: " tenant_a ", AgentID: " agent_a ", ComputerID: " comp_1 "}
+	job, err := svc.GenerateImage(t.Context(), scope, GenerateImageRequest{
+		Model:               PresetFlux2Klein4B,
+		Prompt:              "edit test",
+		ReferenceImageBytes: sampleJPEG,
+		DisallowSoftYield:   true,
+	})
+	if err != nil {
+		t.Fatalf("GenerateImage(multipart): %v", err)
+	}
+	if gotDisallowSoftYield != "true" {
+		t.Fatalf("multipart disallow_soft_yield = %q, want true", gotDisallowSoftYield)
+	}
+	if gotImageFilename != "reference.jpg" {
+		t.Fatalf("multipart image filename = %q, want reference.jpg", gotImageFilename)
+	}
+	if job.ArtifactPath != "" {
+		t.Fatalf("daemon ArtifactPath leaked when ArtifactID was empty: %q", job.ArtifactPath)
+	}
+
+	// Polling binds the artifact; downloading a polyglot payload must fail.
+	normalizedScope := OwnerScope{TenantID: "tenant_a", AgentID: "agent_a", ComputerID: "comp_1"}
+	done, err := svc.GetJob(t.Context(), normalizedScope, job.RequestID)
+	if err != nil || done.ArtifactID == "" {
+		t.Fatalf("GetJob(normalized scope) = %+v, err=%v", done, err)
+	}
+	if _, err := svc.DownloadArtifact(t.Context(), normalizedScope, done.ArtifactID); !errors.Is(err, ErrUpstreamFailed) {
+		t.Fatalf("DownloadArtifact(polyglot) err = %v, want ErrUpstreamFailed", err)
+	}
+
+	// Evicting the artifact entry forces GetJob to lazily re-bind a fresh valid artifact ID.
+	svc.mu.Lock()
+	delete(svc.artifacts, done.ArtifactID)
+	svc.mu.Unlock()
+	rebound, err := svc.GetJob(t.Context(), normalizedScope, job.RequestID)
+	if err != nil || rebound.ArtifactID == "" || rebound.ArtifactID == done.ArtifactID {
+		t.Fatalf("rebound GetJob = %+v, old artifact=%q, err=%v", rebound, done.ArtifactID, err)
+	}
+}

@@ -82,6 +82,9 @@ func (r *HTTPRuntime) Export(
 	_ = reader.Close()
 	streamErr := <-finished
 	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
 		return document.ExportRuntimeResult{}, fmt.Errorf("%w: call Document Runtime export: %w", ErrRuntimeUnavailable, errors.Join(err, streamErr))
 	}
 	if streamErr != nil && (response.StatusCode == http.StatusOK || !errors.Is(streamErr, io.ErrClosedPipe)) {

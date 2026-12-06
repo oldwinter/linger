@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -109,6 +111,11 @@ func NewWorker(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// Normalize typed-nil *NormalizerClient so file_version jobs snooze cleanly
+	// instead of dereferencing a nil client.
+	if client, ok := normalizer.(*NormalizerClient); ok && client == nil {
+		normalizer = nil
+	}
 	return &Worker{queries: queries, documents: documents, objects: objects, normalizer: normalizer, logger: logger}
 }
 
@@ -116,6 +123,9 @@ func NewWorker(
 // earlier attempts then return it for River to retry, while the final attempt
 // finishes without an error.
 func (w *Worker) Work(ctx context.Context, job *river.Job[SyncArgs]) error {
+	if w == nil || job == nil {
+		return errors.New("document text worker and job are required")
+	}
 	return w.sync(ctx, job.Args, job.Attempt >= maxSyncAttempts)
 }
 
@@ -139,6 +149,12 @@ type extracted struct {
 // write is conditional on that version still being current, so a sync
 // superseded mid-extraction writes nothing; the newer version queued its own.
 func (w *Worker) sync(ctx context.Context, args SyncArgs, finalAttempt bool) error {
+	if w == nil || w.queries == nil || w.documents == nil {
+		return errors.New("document text worker dependencies are not configured")
+	}
+	if strings.TrimSpace(args.DocumentID) == "" {
+		return nil
+	}
 	source, err := w.queries.GetCurrentDocumentTextSource(ctx, args.DocumentID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -160,6 +176,17 @@ func (w *Worker) sync(ctx context.Context, args SyncArgs, finalAttempt bool) err
 				"document_id", args.DocumentID, "source_kind", source.SourceKind, "error", extractErr)
 		}
 		result = extracted{Status: StatusFailed}
+	}
+	if result.Status == StatusReady {
+		clean := sanitizeMarkdownForStorage(result.Markdown)
+		if len(clean) > MaxNormalizedMarkdownBytes {
+			result = extracted{Status: StatusTooLarge}
+		} else {
+			result.Markdown = clean
+		}
+	}
+	if !validDocumentTextStatus(result.Status) {
+		return fmt.Errorf("invalid extracted Document %s text status %q", args.DocumentID, result.Status)
 	}
 	params := store.UpsertDocumentTextParams{
 		DocumentID: args.DocumentID, SourceKind: source.SourceKind, SourceID: source.SourceID,
@@ -195,9 +222,18 @@ func (w *Worker) extract(ctx context.Context, documentID string, source store.Ge
 		}
 		return extracted{Status: StatusReady, Markdown: string(projection.Bytes)}, nil
 	case "file_version":
+		if w.objects == nil {
+			return extracted{}, errors.New("Document Version object store is not configured")
+		}
 		content, err := w.documents.GetTenantVersionContent(ctx, source.TenantID, source.SourceID)
 		if err != nil {
 			return extracted{}, fmt.Errorf("resolve Document Version: %w", err)
+		}
+		if content.Version.DocumentID != "" && content.Version.DocumentID != documentID {
+			return extracted{}, errors.New("Document Version does not belong to target Document")
+		}
+		if content.Version.SizeBytes < 0 {
+			return extracted{}, errors.New("Document Version has negative size")
 		}
 		if content.Version.SizeBytes > maxSourceBytes {
 			return extracted{Status: StatusTooLarge}, nil
@@ -206,26 +242,60 @@ func (w *Worker) extract(ctx context.Context, documentID string, source store.Ge
 		if err != nil {
 			return extracted{}, fmt.Errorf("open Document Version object: %w", err)
 		}
-		source, readErr := io.ReadAll(io.LimitReader(reader, content.Version.SizeBytes+1))
+		rawBytes, readErr := io.ReadAll(io.LimitReader(reader, content.Version.SizeBytes+1))
 		closeErr := reader.Close()
 		if readErr != nil || closeErr != nil {
 			return extracted{}, fmt.Errorf("read Document Version object: %w", errors.Join(readErr, closeErr))
 		}
-		if int64(len(source)) != content.Version.SizeBytes {
+		if int64(len(rawBytes)) != content.Version.SizeBytes {
 			return extracted{}, errors.New("Document Version object size does not match its record")
+		}
+		if expectedSHA := strings.ToLower(strings.TrimSpace(content.Version.SHA256)); expectedSHA != "" {
+			actualDigest := sha256.Sum256(rawBytes)
+			if hex.EncodeToString(actualDigest[:]) != expectedSHA {
+				return extracted{}, errors.New("Document Version object SHA-256 does not match its record")
+			}
 		}
 		normalized, err := w.normalizer.Normalize(ctx, NormalizationSource{
 			MediaType: content.Version.MediaType, Filename: content.Version.Filename,
-			RepresentationFormat: content.Version.RepresentationFormat, Bytes: source,
+			RepresentationFormat: content.Version.RepresentationFormat, Bytes: rawBytes,
 		})
 		if err != nil {
 			return extracted{}, fmt.Errorf("normalize Document Version: %w", err)
 		}
+		if !validDocumentTextStatus(normalized.Status) {
+			return extracted{}, fmt.Errorf("normalizer returned invalid status %q", normalized.Status)
+		}
 		if normalized.Status != StatusReady {
 			return extracted{Status: normalized.Status}, nil
+		}
+		if len(normalized.Markdown) > MaxNormalizedMarkdownBytes {
+			return extracted{Status: StatusTooLarge}, nil
 		}
 		return extracted{Status: StatusReady, Markdown: string(normalized.Markdown)}, nil
 	default:
 		return extracted{}, fmt.Errorf("unknown Document text source kind %q", source.SourceKind)
+	}
+}
+
+// sanitizeMarkdownForStorage strips PostgreSQL-disallowed NUL bytes (preserving
+// word boundaries, matching MarkdownToSearchText) and repairs invalid UTF-8 so
+// UpsertDocumentText cannot fail permanently on malformed normalizer output.
+func sanitizeMarkdownForStorage(markdown string) string {
+	if strings.IndexByte(markdown, 0) >= 0 {
+		markdown = strings.ReplaceAll(markdown, "\x00", " ")
+	}
+	if !utf8.ValidString(markdown) {
+		markdown = strings.ToValidUTF8(markdown, "\uFFFD")
+	}
+	return markdown
+}
+
+func validDocumentTextStatus(status string) bool {
+	switch status {
+	case StatusReady, StatusTooLarge, StatusNoText, StatusUnsupported, StatusFailed:
+		return true
+	default:
+		return false
 	}
 }

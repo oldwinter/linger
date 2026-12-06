@@ -15,7 +15,7 @@ var errDescriptorInsecure = errors.New("gateway descriptor has unsafe path, type
 // readDescriptorFile opens a loopback gateway descriptor file after verifying
 // that it is an absolute, non-traversal regular file and bounds the read size.
 func readDescriptorFile(descPath string, maxBytes int64) ([]byte, error) {
-	if !filepath.IsAbs(descPath) || strings.ContainsRune(descPath, '\x00') {
+	if maxBytes <= 0 || !filepath.IsAbs(descPath) || strings.ContainsRune(descPath, '\x00') {
 		return nil, errDescriptorInsecure
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(descPath), "/") {
