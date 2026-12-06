@@ -11,6 +11,7 @@ import {
 import {
   RealtimeAdmissionController,
   type RealtimeAdmissionLimits,
+  type RealtimeConnectionAdmission,
 } from "./realtime-admission.js";
 import { DocumentMutationPreflight } from "./realtime-preflight.js";
 import { DocumentOrderingQueue } from "./realtime-ordering.js";
@@ -36,6 +37,7 @@ export interface DocumentRealtimeServerOptions {
   mutationAuthorizationDeadlineMs?: number;
   failureEvidenceDirectory?: string;
   realtimeAdmission?: Partial<RealtimeAdmissionLimits>;
+  disconnects?: ConnectionDisconnects;
   hostname?: string;
   port?: number;
 }
@@ -53,6 +55,15 @@ type PendingRealtimeConnection = object & {
   waitForPendingMessages(): Promise<void>;
 };
 
+type PendingOpenState = "pending" | "loading" | "established" | "released";
+
+interface PendingOpenContext {
+  context: RoomDocumentConnectionContext;
+  documentId: string;
+  state: PendingOpenState;
+  onAbort: () => void;
+}
+
 const runtimeIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const accessChangedReason = "Document access changed";
 export const defaultMaxUnsavedBacklogBytes = 16 << 20;
@@ -66,7 +77,7 @@ export function createDocumentRealtimeServer(
   options: DocumentRealtimeServerOptions,
 ): DocumentRealtimeServer {
   validateOptions(options);
-  const disconnects = new ConnectionDisconnects();
+  const disconnects = options.disconnects ?? new ConnectionDisconnects();
   // Realtime preflight and session recovery run document-model on this thread.
   installDocumentRuntimeDOM();
   const durability = new DocumentDurabilityCoordinator({
@@ -121,9 +132,20 @@ export function createDocumentRealtimeServer(
     loadDeadlineMs: documentLoadDeadlineMs,
   });
   const awareness = new DocumentAwarenessPolicy();
-  const awarenessConnections = new Map<string, PendingRealtimeConnection>();
+  const awarenessConnections = new WeakMap<
+    RealtimeConnectionAdmission,
+    PendingRealtimeConnection
+  >();
   const documentConnections = new Map<string, Set<PendingRealtimeConnection>>();
-  const sessionExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const sessionExpiryTimers = new WeakMap<
+    RealtimeConnectionAdmission,
+    ReturnType<typeof setTimeout>
+  >();
+  const pendingOpenContexts = new Map<string, Set<PendingOpenContext>>();
+  const pendingOpenByAdmission = new WeakMap<
+    RealtimeConnectionAdmission,
+    PendingOpenContext
+  >();
   const loadingResidentDocuments = new Map<
     string,
     Y.Doc & {
@@ -133,6 +155,47 @@ export function createDocumentRealtimeServer(
   const completingInitialSyncFrames = new WeakSet<object>();
   const documentLoadLeases = new Map<string, { release(): void }>();
   const residentDocumentLeases = new Map<string, { release(): void }>();
+
+  const releaseOrphanedDurability = (
+    documentId: string,
+    releaseOptions: { ignoreLoadingMap?: boolean } = {},
+  ): void => {
+    if (
+      !server.hocuspocus.documents.has(documentId) &&
+      (releaseOptions.ignoreLoadingMap ||
+        !server.hocuspocus.loadingDocuments.has(documentId)) &&
+      !loadingResidentDocuments.has(documentId) &&
+      !disconnects.hasHolders(documentId)
+    ) {
+      durability.releaseDocument(documentId);
+    }
+  };
+
+  const untrackPendingOpen = (entry: PendingOpenContext): void => {
+    entry.context.admission.signal.removeEventListener("abort", entry.onAbort);
+    pendingOpenByAdmission.delete(entry.context.admission);
+    const pending = pendingOpenContexts.get(entry.documentId);
+    if (pending !== undefined) {
+      pending.delete(entry);
+      if (pending.size === 0) {
+        pendingOpenContexts.delete(entry.documentId);
+      }
+    }
+  };
+
+  const releasePendingOpen = (
+    entry: PendingOpenContext,
+    releaseOptions: { ignoreLoadingMap?: boolean } = {},
+  ): void => {
+    if (entry.state === "established" || entry.state === "released") {
+      return;
+    }
+    entry.state = "released";
+    untrackPendingOpen(entry);
+    entry.context.disconnectMark.release();
+    entry.context.admission.release();
+    releaseOrphanedDurability(entry.documentId, releaseOptions);
+  };
   const preflight = new DocumentMutationPreflight({
     disconnects,
     durability,
@@ -187,31 +250,97 @@ export function createDocumentRealtimeServer(
           lease,
         );
         payload.connectionConfig.readOnly = !context.canWrite;
+        const entry: PendingOpenContext = {
+          context,
+          documentId: payload.documentName,
+          state: "pending",
+          onAbort: () => {
+            releasePendingOpen(entry);
+          },
+        };
+        pendingOpenByAdmission.set(context.admission, entry);
+        let pending = pendingOpenContexts.get(payload.documentName);
+        if (pending === undefined) {
+          pending = new Set();
+          pendingOpenContexts.set(payload.documentName, pending);
+        }
+        pending.add(entry);
+        if (context.admission.signal.aborted) {
+          releasePendingOpen(entry);
+          throw new RuntimeConnectionError(
+            "Document connection admission expired",
+          );
+        }
+        context.admission.signal.addEventListener("abort", entry.onAbort, {
+          once: true,
+        });
         return context;
       } catch (error) {
         lease.release();
+        releaseOrphanedDurability(payload.documentName);
         throw error;
       }
     },
     async onLoadDocument(payload) {
-      const residentLease = admission.reserveResidentDocument(
-        payload.documentName,
+      const pendingEntry = pendingOpenByAdmission.get(
+        payload.context.admission,
       );
-      residentDocumentLeases.set(payload.documentName, residentLease);
+      if (pendingEntry !== undefined && pendingEntry.state === "pending") {
+        pendingEntry.state = "loading";
+      }
+      let residentLease: { release(): void } | undefined;
+      let loadLease: { release(): void } | undefined;
       try {
-        const lease = await ordering.acquireSessionLoad(
+        residentLease = admission.reserveResidentDocument(payload.documentName);
+        residentDocumentLeases.set(payload.documentName, residentLease);
+        loadLease = await ordering.acquireSessionLoad(
           payload.documentName,
           documentLoadDeadlineMs,
+          payload.context.admission.signal,
         );
         loadingResidentDocuments.set(payload.documentName, payload.document);
-        documentLoadLeases.set(payload.documentName, lease);
+        documentLoadLeases.set(payload.documentName, loadLease);
         return sessions.load(payload.documentName, payload.context);
       } catch (error) {
         loadingResidentDocuments.delete(payload.documentName);
-        documentLoadLeases.get(payload.documentName)?.release();
         documentLoadLeases.delete(payload.documentName);
-        residentDocumentLeases.delete(payload.documentName);
-        residentLease.release();
+        loadLease?.release();
+        if (residentLease !== undefined) {
+          residentDocumentLeases.delete(payload.documentName);
+          residentLease.release();
+        }
+        payload.document.destroy();
+        if (pendingEntry !== undefined) {
+          releasePendingOpen(pendingEntry, { ignoreLoadingMap: true });
+        } else {
+          payload.context.disconnectMark.release();
+          payload.context.admission.release();
+        }
+        releaseOrphanedDurability(payload.documentName, {
+          ignoreLoadingMap: true,
+        });
+        // Concurrent connections that passed onAuthenticate before this load
+        // failed may await the same Hocuspocus loadingDocuments promise and get
+        // dropped by ClientConnection without invoking onDisconnect.
+        const waiters = [
+          ...(pendingOpenContexts.get(payload.documentName) ?? []),
+        ];
+        if (waiters.length > 0) {
+          const cleanupTimer = setTimeout(() => {
+            if (
+              server.hocuspocus.documents.has(payload.documentName) ||
+              server.hocuspocus.loadingDocuments.has(payload.documentName)
+            ) {
+              return;
+            }
+            for (const waiter of waiters) {
+              if (waiter.state === "pending") {
+                releasePendingOpen(waiter);
+              }
+            }
+          }, 0);
+          cleanupTimer.unref();
+        }
         throw error;
       }
     },
@@ -221,7 +350,21 @@ export function createDocumentRealtimeServer(
       lease?.release();
     },
     async connected(payload) {
-      payload.context.admission.markEstablished();
+      const connectionKey = payload.context.admission;
+      const pendingEntry = pendingOpenByAdmission.get(connectionKey);
+      if (pendingEntry !== undefined) {
+        pendingEntry.state = "established";
+        untrackPendingOpen(pendingEntry);
+      }
+      try {
+        payload.context.admission.markEstablished();
+      } catch (error) {
+        payload.connection.close({
+          code: 1000,
+          reason: "Document connection admission expired",
+        });
+        throw error;
+      }
       if (
         disconnects.isDisconnected(
           payload.documentName,
@@ -235,7 +378,7 @@ export function createDocumentRealtimeServer(
         return;
       }
       assertActiveConnection(payload.connection, payload.context);
-      awarenessConnections.set(payload.socketId, payload.connection);
+      awarenessConnections.set(connectionKey, payload.connection);
       const connections = documentConnections.get(payload.documentName);
       if (connections === undefined) {
         documentConnections.set(
@@ -247,6 +390,10 @@ export function createDocumentRealtimeServer(
       }
       const expiresAt = payload.context.sessionExpiresAt;
       const scheduleExpiry = () => {
+        const existingTimer = sessionExpiryTimers.get(connectionKey);
+        if (existingTimer !== undefined) {
+          clearTimeout(existingTimer);
+        }
         // Node treats delays above signed int32 milliseconds as 1ms. Schedule
         // long-lived Sessions in bounded chunks, rechecking the real deadline.
         const delay = Math.min(
@@ -254,17 +401,21 @@ export function createDocumentRealtimeServer(
           Math.max(0, expiresAt - Date.now()),
         );
         const expiryTimer = setTimeout(() => {
+          if (sessionExpiryTimers.get(connectionKey) !== expiryTimer) {
+            return;
+          }
           if (Date.now() < expiresAt) {
             scheduleExpiry();
             return;
           }
+          sessionExpiryTimers.delete(connectionKey);
           payload.connection.close({
             code: 1000,
             reason: "Document session expired",
           });
         }, delay);
         expiryTimer.unref();
-        sessionExpiryTimers.set(payload.socketId, expiryTimer);
+        sessionExpiryTimers.set(connectionKey, expiryTimer);
       };
       scheduleExpiry();
       const failure = durability.getPermanentFailure(payload.documentName);
@@ -351,18 +502,21 @@ export function createDocumentRealtimeServer(
       });
     },
     async onStoreDocument(payload) {
-      try {
-        await durability.flush(payload.documentName);
-      } catch (error) {
-        if (durability.getPermanentFailure(payload.documentName) === undefined)
-          throw error;
-        // Hocuspocus retains a resident forever when this hook throws while the
-        // last connection is closing. Permanent failure is already isolated and
-        // notified; let it unload and capture evidence. This sends no Saved ACK.
-      }
+      await flushForUnloadableHook(durability, payload.documentName);
     },
     async onDisconnect(payload) {
-      const connection = awarenessConnections.get(payload.socketId);
+      const connectionKey = payload.context.admission;
+      const pendingEntry = pendingOpenByAdmission.get(connectionKey);
+      if (pendingEntry !== undefined) {
+        pendingEntry.state = "released";
+        untrackPendingOpen(pendingEntry);
+      }
+      const timer = sessionExpiryTimers.get(connectionKey);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        sessionExpiryTimers.delete(connectionKey);
+      }
+      const connection = awarenessConnections.get(connectionKey);
       if (connection !== undefined) {
         await connection.waitForPendingMessages();
         preflight.finishRawFrame(connection);
@@ -372,14 +526,9 @@ export function createDocumentRealtimeServer(
         }
         awareness.release(connection);
       }
-      awarenessConnections.delete(payload.socketId);
+      awarenessConnections.delete(connectionKey);
       payload.context.admission.release();
       payload.context.disconnectMark.release();
-      const timer = sessionExpiryTimers.get(payload.socketId);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        sessionExpiryTimers.delete(payload.socketId);
-      }
     },
     async beforeUnloadDocument(payload) {
       const pending = [
@@ -392,7 +541,7 @@ export function createDocumentRealtimeServer(
         durability.hasDocument(payload.documentName) &&
         durability.getPermanentFailure(payload.documentName) === undefined
       ) {
-        await durability.flush(payload.documentName);
+        await flushForUnloadableHook(durability, payload.documentName);
       }
     },
     async afterUnloadDocument(payload) {
@@ -416,6 +565,23 @@ export function createDocumentRealtimeServer(
       }
     },
   });
+}
+
+async function flushForUnloadableHook(
+  durability: DocumentDurabilityCoordinator,
+  documentId: string,
+): Promise<void> {
+  try {
+    await durability.flush(documentId);
+  } catch (error) {
+    if (durability.getPermanentFailure(documentId) === undefined) {
+      throw error;
+    }
+    // Hocuspocus retains a resident forever when onStoreDocument or
+    // beforeUnloadDocument throws while the last connection is closing.
+    // Permanent failure is already isolated and notified; let unload complete
+    // and capture evidence. This sends no Saved ACK.
+  }
 }
 
 function assertActiveConnection(
