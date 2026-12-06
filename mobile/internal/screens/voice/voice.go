@@ -424,7 +424,7 @@ func (s *Screen) ViewBody(c *ui.Context) {
 							muteLbl = i18n.T("voice.btn.unmute")
 							muteIcon = theme.IconMicOff
 						}
-						muteBtn := voiceRoundControl(c, "voice_mute", muteLbl, muteIcon, vsnap.Muted, false)
+						muteBtn := voiceRoundControl(c, "voice_mute", muteLbl, muteIcon, vsnap.Muted, false, false)
 						if muteBtn.Clicked() {
 							components.HapticLight()
 							_ = s.ctl.ToggleMute()
@@ -437,13 +437,13 @@ func (s *Screen) ViewBody(c *ui.Context) {
 								spkLbl = i18n.T("voice.btn.speaker_off")
 								spkIcon = theme.IconSpeakerOff
 							}
-							spkBtn := voiceRoundControl(c, "voice_speaker", spkLbl, spkIcon, vsnap.SpeakerMuted, false)
+							spkBtn := voiceRoundControl(c, "voice_speaker", spkLbl, spkIcon, vsnap.SpeakerMuted, !vsnap.SpeakerMuted, false)
 							if spkBtn.Clicked() {
 								components.HapticLight()
 								s.ctl.ToggleSpeakerMuted()
 							}
 						} else {
-							commitBtn := voiceRoundControl(c, "voice_commit", i18n.T("voice.btn.commit_turn"), theme.IconSend, false, false)
+							commitBtn := voiceRoundControl(c, "voice_commit", i18n.T("voice.btn.commit_turn"), theme.IconSend, false, true, false)
 							if commitBtn.Clicked() {
 								components.HapticLight()
 								s.launchAsync(func() {
@@ -452,7 +452,7 @@ func (s *Screen) ViewBody(c *ui.Context) {
 							}
 						}
 
-						endBtn := voiceRoundControl(c, "voice_end", i18n.T("voice.btn.disconnect"), theme.IconPhoneOff, false, true)
+						endBtn := voiceRoundControl(c, "voice_end", i18n.T("voice.btn.disconnect"), theme.IconPhoneOff, false, false, true)
 						if endBtn.Clicked() {
 							components.HapticLight()
 							s.EndCall()
@@ -612,89 +612,57 @@ func renderAcousticOrb(c *ui.Context, vsnap voicecore.Snapshot) {
 		level = 1
 	}
 
-	glowCol := ex.Brand
-	coreFrom := ex.OrbCoreFrom
-	coreTo := ex.OrbCoreTo
-	iconCol := ex.OnBrand
-	iconFn := theme.IconMic
-
+	coreCol := ex.VoiceCore
+	pulseCol := ex.Brand
 	switch {
 	case vsnap.Muted && vsnap.Phase == voicecore.PhaseConnected:
-		glowCol = t.Danger
-		coreFrom = t.Danger
-		coreTo = t.Danger.Alpha(0.75)
-		iconCol = ex.OnDanger
-		iconFn = theme.IconMicOff
-	case vsnap.RemoteSpeaking:
-		glowCol = theme.Nature.Lake
-		coreFrom = theme.Nature.Lake
-		coreTo = ex.OrbCoreFrom
-		iconCol = ex.OnBrand
-		iconFn = theme.IconSpeaker
-	case vsnap.LocalSpeaking:
-		glowCol = ex.Brand
-		coreFrom = ex.OrbCoreFrom
-		coreTo = theme.Nature.Lavender
-		iconCol = ex.OnBrand
-		iconFn = theme.IconMic
-	case vsnap.Phase == voicecore.PhaseConnected:
-		glowCol = t.Success
-		coreFrom = theme.Nature.Lake
-		coreTo = ex.OrbCoreFrom
-		iconCol = ex.OnBrand
-		iconFn = theme.IconMic
+		coreCol = t.Danger
+		pulseCol = t.Danger
 	case vsnap.Phase == voicecore.PhasePermissionDenied || vsnap.Phase == voicecore.PhaseError:
-		glowCol = t.Danger
-		coreFrom = ex.DangerTint
-		coreTo = ex.MutedBg
-		iconCol = t.Danger
-		iconFn = theme.IconMicOff
+		coreCol = t.Danger
+		pulseCol = t.Danger
 	case vsnap.Phase == voicecore.PhasePolicyBlocked:
-		glowCol = t.Warning
-		coreFrom = ex.WarnTint
-		coreTo = ex.MutedBg
-		iconCol = t.Warning
-		iconFn = theme.IconMicOff
-	default:
-		glowCol = ex.TextSubtle
-		coreFrom = ex.ElevatedBg
-		coreTo = ex.MutedBg
-		iconCol = t.TextMuted
-		iconFn = theme.IconMic
+		coreCol = t.Warning
+		pulseCol = t.Warning
+	case vsnap.Phase != voicecore.PhaseConnected && vsnap.Phase != voicecore.PhaseReconnecting:
+		coreCol = ex.TextSubtle
+		pulseCol = ex.TextSubtle
 	}
 
-	ui.Box(c).Size(176, 176).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+	// Signature V3 Swiss Ceramic concentric frosted acoustic dish + crisp Architectural Cobalt center pulse.
+	ui.Box(c).Size(192, 192).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 		cx := r.X + r.W/2
 		cy := r.Y + r.H/2
 
-		// Soft atmospheric radial aura inspired by Hark Pro & Grok Voice.
-		p.FillRadialGradient(r, ui.RadialGradient{
-			Stops: []ui.GradientStop{
-				{Color: glowCol.Alpha(0.28 + level*0.14), At: 0.25},
-				{Color: glowCol.Alpha(0.08 + level*0.06), At: 0.62},
-				{Color: glowCol.Alpha(0.0), At: 1.0},
-			},
-			Oklab: true,
-		}, r.W/2)
+		outerR := float32(78) + level*10
+		midR := float32(56) + level*7
+		innerR := float32(34) + level*4
+		coreR := float32(11) + level*3
 
-		outerR := float32(58) + level*14
-		midR := float32(47) + level*8
-		coreR := float32(40) + level*3
+		// Outer ceramic acoustic ring
+		outerRect := ui.Rect{X: cx - outerR, Y: cy - outerR, W: outerR * 2, H: outerR * 2}
+		p.Fill(outerRect, ex.VoiceRingOuter, outerR)
+		p.Stroke(outerRect, ex.VoiceRingStroke, outerR, 1)
 
-		p.Stroke(ui.Rect{X: cx - outerR, Y: cy - outerR, W: outerR * 2, H: outerR * 2}, glowCol.Alpha(0.22), outerR, 1)
-		p.Fill(ui.Rect{X: cx - midR, Y: cy - midR, W: midR * 2, H: midR * 2}, glowCol.Alpha(0.16), midR)
+		// Middle ceramic ring
+		midRect := ui.Rect{X: cx - midR, Y: cy - midR, W: midR * 2, H: midR * 2}
+		p.Fill(midRect, ex.VoiceRingMid, midR)
+		p.Stroke(midRect, ex.VoiceRingStroke, midR, 1)
 
+		// Inner frosted dish
+		innerRect := ui.Rect{X: cx - innerR, Y: cy - innerR, W: innerR * 2, H: innerR * 2}
+		p.Fill(innerRect, ex.VoiceRingInner, innerR)
+		p.Stroke(innerRect, ex.VoiceRingStroke, innerR, 1)
+
+		// Subtle cobalt energy halo right around the solid pulse dot when speaking
+		if level > 0.04 {
+			haloR := coreR + 8 + level*6
+			p.Fill(ui.Rect{X: cx - haloR, Y: cy - haloR, W: haloR * 2, H: haloR * 2}, pulseCol.Alpha(0.16), haloR)
+		}
+
+		// Crisp solid center pulse dot
 		coreRect := ui.Rect{X: cx - coreR, Y: cy - coreR, W: coreR * 2, H: coreR * 2}
-		p.FillGradient(coreRect, ui.LinearGradient{
-			From:  coreFrom,
-			To:    coreTo,
-			Angle: 145,
-			Oklab: true,
-		}, coreR)
-		p.Stroke(coreRect, ex.AccentHighlight, coreR, 1)
-
-		iconSize := float32(30)
-		iconFn(p, ui.Rect{X: cx - iconSize/2, Y: cy - iconSize/2, W: iconSize, H: iconSize}, iconCol)
+		p.Fill(coreRect, coreCol, coreR)
 	})
 }
 
@@ -753,7 +721,7 @@ func clampUnit(v float32) float32 {
 	return v
 }
 
-func voiceRoundControl(c *ui.Context, key, label string, icon theme.IconFunc, activeAlert, destructive bool) ui.Element {
+func voiceRoundControl(c *ui.Context, key, label string, icon theme.IconFunc, activeAlert, activeBrand, destructive bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	circleSize := float32(58)
@@ -762,14 +730,18 @@ func voiceRoundControl(c *ui.Context, key, label string, icon theme.IconFunc, ac
 		bg = ex.ElevatedBg
 	}
 	fg := t.Text
+	if activeBrand {
+		bg = ex.Brand
+		fg = ex.OnBrand
+	}
 	if activeAlert {
 		bg = ex.DangerTint
 		fg = t.Danger
 	}
 	if destructive {
-		circleSize = 60
-		bg = t.Danger
-		fg = ex.OnDanger
+		circleSize = 58
+		bg = ex.VoiceEndBg
+		fg = ex.VoiceEndFg
 	}
 	btn := ui.Column(c.Key(key)).MinWidth(74).MinHeight(78).Gap(7).
 		AlignItems(ui.Center).Justify(ui.Start).
@@ -780,10 +752,10 @@ func voiceRoundControl(c *ui.Context, key, label string, icon theme.IconFunc, ac
 	btn.Children(func() {
 		orb := ui.Row(c).Size(circleSize, circleSize).Radius(circleSize / 2).
 			Background(bg).AlignItems(ui.Center).Justify(ui.Center)
-		if destructive {
-			orb.Shadow(0, 4, 14, 0, t.Danger.Alpha(0.32))
-		} else if t.Dark {
-			orb.Border(0.5, ex.SubtleBorder)
+		if activeBrand && !t.Dark {
+			orb.Shadow(0, 4, 14, 0, ex.Brand.Alpha(0.28))
+		} else if !destructive {
+			orb.Border(1, ex.SubtleBorder)
 		}
 		orb.Children(func() {
 			theme.IconBox(c, 22, fg, icon)
@@ -791,6 +763,8 @@ func voiceRoundControl(c *ui.Context, key, label string, icon theme.IconFunc, ac
 		lblCol := t.TextMuted
 		if destructive {
 			lblCol = t.Danger
+		} else if activeBrand {
+			lblCol = t.Text
 		}
 		ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(lblCol).NoWrap().MaxLines(1)
 	})

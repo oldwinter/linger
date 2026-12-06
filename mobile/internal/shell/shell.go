@@ -1302,24 +1302,26 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 			lblCol := ex.TextSubtle
 			iconFn := item.Icon
 			itemBg := ui.Transparent
+			haloBg := ex.SidebarBg
 			if active {
-				iconCol = t.Text
-				lblCol = t.Text
+				iconCol = ex.DockActiveText
+				lblCol = ex.DockActiveText
 				iconFn = item.ActiveIcon
 				itemBg = ex.DockActivePill
+				haloBg = ex.DockActivePill
 			}
 
 			tabBtn := ui.Column(c.Key(item.Index)).FillWidth().MinHeight(52).Padding(6, 4).Gap(3).
-				Radius(14).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+				Radius(16).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleTab).Label(item.Label).Checked(active)
 			if tabBtn.Pressed() {
 				tabBtn.Scale(0.96, 0.96)
 			}
 			tabBtn.Children(func() {
-				renderTabIcon(c, item, iconCol, iconFn, ex.SidebarBg, false)
+				renderTabIcon(c, item, iconCol, iconFn, haloBg, active)
 				txt := ui.Text(c, item.Label).FontSize(10.5).TextColor(lblCol).NoWrap().MaxLines(1)
 				if active {
-					txt.FontWeight(600)
+					txt.FontWeight(700)
 				} else {
 					txt.FontWeight(500)
 				}
@@ -1331,17 +1333,19 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 	})
 }
 
-func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn theme.IconFunc, haloSurf ui.Color, activePill bool) {
-	ex := theme.Extra(c.Theme())
-	pillBg := ui.Transparent
-	if activePill {
-		pillBg = ex.DockActivePill
-	}
-	iconWrap := ui.Row(c).Size(48, 28).Radius(14).Background(pillBg).AlignItems(ui.Center).Justify(ui.Center)
+func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn theme.IconFunc, haloSurf ui.Color, active bool) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	iconWrap := ui.Row(c).Size(40, 22).Radius(11).Background(ui.Transparent).AlignItems(ui.Center).Justify(ui.Center)
 	if item.Badge != "" {
 		badgeTxt := item.Badge
 		badgeBg := item.BadgeColor
 		badgeFg := item.BadgeText
+		// When the active tab already sits inside the Cobalt capsule, invert Cobalt badges to crisp white-on-Cobalt.
+		if active && (badgeBg == ex.DockActivePill || badgeBg == ex.Brand || badgeBg == t.Accent) {
+			badgeBg = ex.DockActiveText
+			badgeFg = ex.DockActivePill
+		}
 		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			bw := float32(15)
 			if len(badgeTxt) >= 2 {
@@ -1351,8 +1355,8 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 				bw = 25
 			}
 			bh := float32(15)
-			bx := r.X + r.W - bw - 2
-			by := r.Y - 2
+			bx := r.X + r.W - bw - 1
+			by := r.Y - 3
 			outer := ui.Rect{X: bx - 1.5, Y: by - 1.5, W: bw + 3, H: bh + 3}
 			p.Fill(outer, haloSurf, (bh+3)/2)
 			p.Fill(ui.Rect{X: bx, Y: by, W: bw, H: bh}, badgeBg, bh/2)
@@ -1366,16 +1370,19 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 		})
 	} else if item.BadgeDot {
 		dotCol := item.BadgeColor
+		if active && (dotCol == ex.DockActivePill || dotCol == ex.Brand || dotCol == t.Accent) {
+			dotCol = ex.DockActiveText
+		}
 		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			const dotSize = float32(7)
-			dx := r.X + r.W - dotSize - 2
-			dy := r.Y - 1
+			dx := r.X + r.W - dotSize - 1
+			dy := r.Y - 2
 			p.Fill(ui.Rect{X: dx - 1.5, Y: dy - 1.5, W: dotSize + 3, H: dotSize + 3}, haloSurf, (dotSize+3)/2)
 			p.Fill(ui.Rect{X: dx, Y: dy, W: dotSize, H: dotSize}, dotCol, dotSize/2)
 		})
 	}
 	iconWrap.Children(func() {
-		theme.IconBox(c, 19.5, iconCol, iconFn)
+		theme.IconBox(c, 19, iconCol, iconFn)
 	})
 }
 
@@ -1390,61 +1397,77 @@ func (s *Shell) viewBottomBar(c *ui.Context, snap state.Snapshot, activeTab int,
 		return
 	}
 
-	padTop := float32(6)
-	padBottom := 8 + safeBottom
+	outerTop := float32(4)
+	outerBottom := 8 + safeBottom
+	outerSide := float32(14)
 	btnMinH := float32(48)
+	if m.Width > 0 && m.Width < 360 {
+		outerSide = 10
+	}
 	if m.ShortHeight {
 		// Compact vertical chrome on short displays such as iPhone Duo cover (466x678).
-		padTop = 4
-		padBottom = 5 + safeBottom
+		outerTop = 2
+		outerBottom = 5 + safeBottom
 		btnMinH = 44
 	}
 
-	dock := ui.Row(c).Background(ex.DockBg).
-		Padding(padTop, 8+m.SafeRight, padBottom, 8+m.SafeLeft).
+	// Signature V3 Swiss Ceramic detached floating pill navigation dock hovering above the safe edge.
+	tray := ui.Row(c).Background(t.Background).
+		Padding(outerTop, outerSide+m.SafeRight, outerBottom, outerSide+m.SafeLeft).
 		Margin(0, -m.SafeRight, -safeBottom, -m.SafeLeft).
-		Gap(2).Shrink(0).
-		BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).
+		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 		Role(ui.RoleTabList).Label(i18n.T("nav.navigation"))
 	if (m.SafeLeft > 0 || m.SafeRight > 0) && m.Width > 0 {
-		// Bleed edge-to-edge under horizontal safe-area insets (e.g. iPhone Duo cover
-		// screen's right-edge Dynamic Island status pillar or landscape phone cutouts).
-		dock.Width(m.Width)
+		tray.Width(m.Width)
 	} else {
-		dock.FillWidth()
+		tray.FillWidth()
 	}
-	dock.Children(func() {
-		for _, item := range tabs {
-			item := item
-			active := item.Index == activeTab
-			iconCol := ex.TextSubtle
-			lblCol := ex.TextSubtle
-			iconFn := item.Icon
-			if active {
-				iconCol = t.Text
-				lblCol = t.Text
-				iconFn = item.ActiveIcon
-			}
 
-			tabBtn := ui.Column(c.Key(item.Index)).Grow(1).Basis(0).MinHeight(btnMinH).Padding(2, 2, 2, 2).Gap(3).
-				Radius(12).AlignItems(ui.Center).Justify(ui.Center).
-				Role(ui.RoleTab).Label(item.Label).Checked(active)
-			if tabBtn.Pressed() {
-				tabBtn.Scale(0.96, 0.96)
-			}
-			tabBtn.Children(func() {
-				renderTabIcon(c, item, iconCol, iconFn, ex.DockBg, active)
-				txt := ui.Text(c, item.Label).FontSize(10.5).TextColor(lblCol).NoWrap().MaxLines(1)
-				if active {
-					txt.FontWeight(600)
-				} else {
-					txt.FontWeight(500)
-				}
-			})
-			if tabBtn.Clicked() {
-				s.activateNavTab(snap, item.Index, active)
-			}
+	tray.Children(func() {
+		dock := ui.Row(c).FillWidth().Background(ex.DockBg).
+			Radius(29).Padding(5, 6).Gap(2).Shrink(0).
+			Border(1, ex.DockBorder).Shadow(0, 6, 20, 0, ex.DockShadow)
+		if t.Dark {
+			dock.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 		}
+		dock.Children(func() {
+			for _, item := range tabs {
+				item := item
+				active := item.Index == activeTab
+				iconCol := ex.TextSubtle
+				lblCol := ex.TextSubtle
+				iconFn := item.Icon
+				itemBg := ui.Transparent
+				haloSurf := ex.DockBg
+				if active {
+					iconCol = ex.DockActiveText
+					lblCol = ex.DockActiveText
+					iconFn = item.ActiveIcon
+					itemBg = ex.DockActivePill
+					haloSurf = ex.DockActivePill
+				}
+
+				tabBtn := ui.Column(c.Key(item.Index)).Grow(1).Basis(0).MinHeight(btnMinH).
+					Padding(5, 2, 5, 2).Gap(2.5).
+					Radius(24).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).
+					Role(ui.RoleTab).Label(item.Label).Checked(active)
+				if tabBtn.Pressed() {
+					tabBtn.Scale(0.96, 0.96)
+				}
+				tabBtn.Children(func() {
+					renderTabIcon(c, item, iconCol, iconFn, haloSurf, active)
+					txt := ui.Text(c, item.Label).FontSize(10).TextColor(lblCol).NoWrap().MaxLines(1)
+					if active {
+						txt.FontWeight(700)
+					} else {
+						txt.FontWeight(500)
+					}
+				})
+				if tabBtn.Clicked() {
+					s.activateNavTab(snap, item.Index, active)
+				}
+			}
+		})
 	})
 }
 
@@ -1519,16 +1542,16 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 		return
 	}
 
-	// Seamless chrome-free root-tab header blending directly into the warm canvas.
+	// Seamless Swiss modernist root-tab header blending directly into the porcelain/obsidian canvas.
 	minH := float32(52)
-	padTop := float32(6)
+	padTop := float32(8)
 	padBottom := float32(4)
-	titleSize := float32(22)
+	titleSize := float32(24)
 	if m.ShortHeight {
 		minH = 44
 		padTop = 3
 		padBottom = 2
-		titleSize = 19
+		titleSize = 20
 	}
 	padRight := float32(16)
 	padLeft := float32(18)
@@ -1541,7 +1564,7 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, padRight, padBottom, padLeft).Gap(barGap).Background(t.Background).
 		AlignItems(ui.Center).Justify(ui.SpaceBetween).Shrink(0)
 	bar.Children(func() {
-		ui.Text(c, title).FontSize(titleSize).FontWeight(700).LetterSpacing(-0.45).TextColor(t.Text).
+		ui.Text(c, title).FontSize(titleSize).FontWeight(700).LetterSpacing(-0.55).TextColor(t.Text).
 			Grow(1).Basis(0).MaxLines(1)
 		if tab == state.TabLive && s.briefingScr != nil {
 			briefBtn := components.TopBarIconButton(c, i18n.T("briefing.nav_a11y"), theme.IconHeadphones, t.Text)

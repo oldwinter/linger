@@ -1,6 +1,6 @@
-// Package theme defines LingerX Mobile's v2 Light ("Paper Warmth") and Dark
-// ("Obsidian Warmth") ui.Theme palettes, calibrated semantic accents, elevation
-// tokens, atmospheric voice gradients, and crisp vector icons drawn with ui.Painter.
+// Package theme defines LingerX Mobile's V3 Swiss Ceramic Light ("Porcelain Mist")
+// and Dark ("Swiss Matte Carbon") ui.Theme palettes, flat matte ceramic elevation,
+// concentric acoustic rings, and crisp vector icons.
 package theme
 
 import (
@@ -10,7 +10,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
 
-// NaturePalette holds LingerX's calibrated organic jewel-tone accents used for
+// NaturePalette holds LingerX's calibrated jewel-tone accents used for
 // circular avatars, tags, room markers, and live activity indicators.
 type NaturePalette struct {
 	Sun       ui.Color
@@ -29,23 +29,23 @@ type NaturePalette struct {
 // Nature exposes the calibrated palette for circular avatars and categorical markers.
 var Nature = NaturePalette{
 	Sun:       ui.Hex("#D96B4F"),
-	Lichen:    ui.Hex("#5B9462"),
-	Rain:      ui.Hex("#3B91A3"),
-	Butter:    ui.Hex("#C7922E"),
-	Lake:      ui.Hex("#2F9B7B"),
-	Bubblegum: ui.Hex("#C75E8E"),
-	Grass:     ui.Hex("#3EB480"),
-	Lavender:  ui.Hex("#7871D8"),
-	Acorn:     ui.Hex("#B37D3B"),
-	Bluebell:  ui.Hex("#3E74E8"),
-	Fawn:      ui.Hex("#8872A8"),
+	Lichen:    ui.Hex("#2E855A"),
+	Rain:      ui.Hex("#2F7F96"),
+	Butter:    ui.Hex("#C27803"),
+	Lake:      ui.Hex("#1E8E76"),
+	Bubblegum: ui.Hex("#C45B84"),
+	Grass:     ui.Hex("#15803D"),
+	Lavender:  ui.Hex("#6C6982"),
+	Acorn:     ui.Hex("#9E6C34"),
+	Bluebell:  ui.Hex("#3F5E82"),
+	Fawn:      ui.Hex("#64748B"),
 }
 
 // TouchTarget is the minimum side of an interactive control on phone and tablet.
 const TouchTarget float32 = 44
 
 // ElevationTokens holds soft diffuse shadow and top-sheen colors shared by tactile controls
-// and floating surfaces.
+// and floating ceramic surfaces.
 type ElevationTokens struct {
 	Raised     ui.Color
 	RaisedSoft ui.Color
@@ -54,13 +54,13 @@ type ElevationTokens struct {
 
 // Elevation exposes subtle raised-surface shadows and whisper top-edge highlights.
 var Elevation = ElevationTokens{
-	Raised:     ui.RGBA(18, 16, 12, 0.14),
-	RaisedSoft: ui.RGBA(18, 16, 12, 0.08),
-	Inset:      ui.RGBA(255, 255, 255, 0.14),
+	Raised:     ui.RGBA(15, 23, 42, 0.14),
+	RaisedSoft: ui.RGBA(15, 23, 42, 0.08),
+	Inset:      ui.RGBA(255, 255, 255, 0.16),
 }
 
-// ExtraTokens holds warm surface elevation, brand signal accent, composer, dock,
-// atmospheric voice glow, and chat tokens beyond ui.Theme.
+// ExtraTokens holds Swiss Ceramic elevation, Architectural Cobalt brand accent,
+// detached floating dock, composer, and concentric voice tokens beyond ui.Theme.
 type ExtraTokens struct {
 	SidebarBg       ui.Color
 	MutedBg         ui.Color
@@ -88,147 +88,177 @@ type ExtraTokens struct {
 	HeroGradTo      ui.Color
 	OnAvatar        ui.Color
 	DockBg          ui.Color
+	DockBorder      ui.Color
+	DockShadow      ui.Color
 	DockActivePill  ui.Color
+	DockActiveText  ui.Color
 	ComposerBg      ui.Color
 	ComposerBorder  ui.Color
 	VoiceGlowInner  ui.Color
 	VoiceGlowOuter  ui.Color
+	VoiceRingOuter  ui.Color
+	VoiceRingMid    ui.Color
+	VoiceRingInner  ui.Color
+	VoiceRingStroke ui.Color
+	VoiceCore       ui.Color
+	VoiceEndBg      ui.Color
+	VoiceEndFg      ui.Color
 	OrbCoreFrom     ui.Color
 	OrbCoreTo       ui.Color
 }
 
 var (
 	townLightExtra = ExtraTokens{
-		SidebarBg:       ui.Hex("#EFEDE7"),
-		MutedBg:         ui.Hex("#ECEAE3"),
+		SidebarBg:       ui.Hex("#EDF1F6"),
+		MutedBg:         ui.Hex("#E9EEF4"),
 		ElevatedBg:      ui.Hex("#FFFFFF"),
-		SubtleBorder:    ui.RGBA(23, 23, 22, 0.055),
-		Divider:         ui.RGBA(23, 23, 22, 0.065),
-		CardShadow:      ui.RGBA(20, 18, 14, 0.055),
+		SubtleBorder:    ui.Hex("#E5EAF1"),
+		Divider:         ui.Hex("#E2E8F0"),
+		CardShadow:      ui.RGBA(15, 23, 42, 0.055),
 		CardHighlight:   ui.RGBA(255, 255, 255, 0.96),
-		AccentHighlight: ui.RGBA(255, 255, 255, 0.18),
-		TextSubtle:      ui.Hex("#827F77"),
-		Brand:           ui.Hex("#2563EB"),
+		AccentHighlight: ui.RGBA(255, 255, 255, 0.22),
+		TextSubtle:      ui.Hex("#8A94A6"),
+		Brand:           ui.Hex("#1D4ED8"),
 		BrandText:       ui.Hex("#1D4ED8"),
-		BrandTint:       ui.RGBA(37, 99, 235, 0.095),
+		BrandTint:       ui.Hex("#EBF1FD"),
 		OnBrand:         ui.Hex("#FFFFFF"),
 		OnDanger:        ui.Hex("#FFFFFF"),
-		Info:            ui.Hex("#1D5FD6"),
-		InfoTint:        ui.RGBA(29, 95, 214, 0.09),
-		DangerTint:      ui.RGBA(201, 53, 43, 0.085),
-		WarnTint:        ui.RGBA(154, 91, 0, 0.095),
-		OKTint:          ui.RGBA(22, 121, 75, 0.095),
-		OwnBubbleBg:     ui.Hex("#1B1B19"),
+		Info:            ui.Hex("#1D4ED8"),
+		InfoTint:        ui.Hex("#EBF1FD"),
+		DangerTint:      ui.Hex("#FEECEC"),
+		WarnTint:        ui.Hex("#FEF3E2"),
+		OKTint:          ui.Hex("#EAF7EE"),
+		OwnBubbleBg:     ui.Hex("#111827"),
 		OwnBubbleText:   ui.Hex("#FFFFFF"),
 		PeerBubbleBg:    ui.Hex("#FFFFFF"),
 		HeroGradFrom:    ui.Hex("#FFFFFF"),
-		HeroGradTo:      ui.Hex("#F3F1EB"),
+		HeroGradTo:      ui.Hex("#EDF1F6"),
 		OnAvatar:        ui.Hex("#FFFFFF"),
-		DockBg:          ui.Hex("#FAF9F6"),
-		DockActivePill:  ui.RGBA(23, 23, 22, 0.075),
+		DockBg:          ui.Hex("#FFFFFF"),
+		DockBorder:      ui.Hex("#DDE3EC"),
+		DockShadow:      ui.RGBA(15, 23, 42, 0.11),
+		DockActivePill:  ui.Hex("#1D4ED8"),
+		DockActiveText:  ui.Hex("#FFFFFF"),
 		ComposerBg:      ui.Hex("#FFFFFF"),
-		ComposerBorder:  ui.RGBA(23, 23, 22, 0.09),
-		VoiceGlowInner:  ui.RGBA(37, 99, 235, 0.14),
-		VoiceGlowOuter:  ui.RGBA(37, 99, 235, 0.0),
-		OrbCoreFrom:     ui.Hex("#2D6BF0"),
-		OrbCoreTo:       ui.Hex("#1D9B84"),
+		ComposerBorder:  ui.Hex("#DDE3EC"),
+		VoiceGlowInner:  ui.RGBA(29, 78, 216, 0.12),
+		VoiceGlowOuter:  ui.RGBA(29, 78, 216, 0.0),
+		VoiceRingOuter:  ui.Hex("#EEF2F8"),
+		VoiceRingMid:    ui.Hex("#F6F8FC"),
+		VoiceRingInner:  ui.Hex("#FFFFFF"),
+		VoiceRingStroke: ui.Hex("#DCE4F0"),
+		VoiceCore:       ui.Hex("#1D4ED8"),
+		VoiceEndBg:      ui.Hex("#FEECEC"),
+		VoiceEndFg:      ui.Hex("#C81E1E"),
+		OrbCoreFrom:     ui.Hex("#1D4ED8"),
+		OrbCoreTo:       ui.Hex("#2563EB"),
 	}
 	townDarkExtra = ExtraTokens{
-		SidebarBg:       ui.Hex("#141413"),
-		MutedBg:         ui.Hex("#21201F"),
-		ElevatedBg:      ui.Hex("#272624"),
-		SubtleBorder:    ui.RGBA(255, 253, 248, 0.065),
-		Divider:         ui.RGBA(255, 253, 248, 0.06),
-		CardShadow:      ui.RGBA(0, 0, 0, 0.42),
-		CardHighlight:   ui.RGBA(255, 253, 248, 0.045),
-		AccentHighlight: ui.RGBA(255, 255, 255, 0.24),
-		TextSubtle:      ui.Hex("#787670"),
-		Brand:           ui.Hex("#336BE8"),
-		BrandText:       ui.Hex("#8EB4FF"),
-		BrandTint:       ui.RGBA(74, 127, 247, 0.16),
-		OnBrand:         ui.Hex("#FFFFFF"),
-		OnDanger:        ui.Hex("#10100F"),
-		Info:            ui.Hex("#74AEFF"),
-		InfoTint:        ui.RGBA(116, 174, 255, 0.14),
-		DangerTint:      ui.RGBA(242, 109, 101, 0.14),
-		WarnTint:        ui.RGBA(240, 180, 76, 0.14),
-		OKTint:          ui.RGBA(62, 207, 142, 0.14),
-		OwnBubbleBg:     ui.Hex("#272624"),
-		OwnBubbleText:   ui.Hex("#F3F2EE"),
-		PeerBubbleBg:    ui.Hex("#1A1918"),
-		HeroGradFrom:    ui.Hex("#1F1E1C"),
-		HeroGradTo:      ui.Hex("#141413"),
-		OnAvatar:        ui.Hex("#F7F6F2"),
-		DockBg:          ui.Hex("#141413"),
-		DockActivePill:  ui.RGBA(255, 253, 248, 0.10),
-		ComposerBg:      ui.Hex("#1E1D1C"),
-		ComposerBorder:  ui.RGBA(255, 253, 248, 0.095),
-		VoiceGlowInner:  ui.RGBA(62, 152, 245, 0.22),
-		VoiceGlowOuter:  ui.RGBA(16, 16, 15, 0.0),
-		OrbCoreFrom:     ui.Hex("#4B86FF"),
-		OrbCoreTo:       ui.Hex("#33C48D"),
+		SidebarBg:       ui.Hex("#101012"),
+		MutedBg:         ui.Hex("#1C1C1F"),
+		ElevatedBg:      ui.Hex("#242428"),
+		SubtleBorder:    ui.Hex("#222225"),
+		Divider:         ui.Hex("#1F1F22"),
+		CardShadow:      ui.RGBA(0, 0, 0, 0.45),
+		CardHighlight:   ui.RGBA(255, 255, 255, 0.05),
+		AccentHighlight: ui.RGBA(255, 255, 255, 0.12),
+		TextSubtle:      ui.Hex("#6E6E75"),
+		Brand:           ui.Hex("#F2F2F4"),
+		BrandText:       ui.Hex("#E4E4E7"),
+		BrandTint:       ui.RGBA(255, 255, 255, 0.08),
+		OnBrand:         ui.Hex("#0B0B0C"),
+		OnDanger:        ui.Hex("#0B0B0C"),
+		Info:            ui.Hex("#D4D4D8"),
+		InfoTint:        ui.RGBA(255, 255, 255, 0.08),
+		DangerTint:      ui.RGBA(240, 106, 99, 0.13),
+		WarnTint:        ui.RGBA(229, 169, 59, 0.12),
+		OKTint:          ui.RGBA(76, 195, 138, 0.12),
+		OwnBubbleBg:     ui.Hex("#28282C"),
+		OwnBubbleText:   ui.Hex("#F5F5F7"),
+		PeerBubbleBg:    ui.Hex("#141416"),
+		HeroGradFrom:    ui.Hex("#141416"),
+		HeroGradTo:      ui.Hex("#141416"),
+		OnAvatar:        ui.Hex("#F4F4F5"),
+		DockBg:          ui.Hex("#141416"),
+		DockBorder:      ui.Hex("#2C2C30"),
+		DockShadow:      ui.RGBA(0, 0, 0, 0.55),
+		DockActivePill:  ui.Hex("#F2F2F4"),
+		DockActiveText:  ui.Hex("#0B0B0C"),
+		ComposerBg:      ui.Hex("#141416"),
+		ComposerBorder:  ui.Hex("#2A2A2E"),
+		VoiceGlowInner:  ui.RGBA(255, 255, 255, 0.0),
+		VoiceGlowOuter:  ui.RGBA(11, 11, 12, 0.0),
+		VoiceRingOuter:  ui.Hex("#111113"),
+		VoiceRingMid:    ui.Hex("#17171A"),
+		VoiceRingInner:  ui.Hex("#1E1E22"),
+		VoiceRingStroke: ui.Hex("#2C2C31"),
+		VoiceCore:       ui.Hex("#F2F2F4"),
+		VoiceEndBg:      ui.Hex("#2A1718"),
+		VoiceEndFg:      ui.Hex("#F06A63"),
+		OrbCoreFrom:     ui.Hex("#F2F2F4"),
+		OrbCoreTo:       ui.Hex("#F2F2F4"),
 	}
 )
 
-// TownLight returns LingerX's Muse/Grok-inspired paper-warm architectural Light ui.Theme.
+// TownLight returns LingerX's V3 Swiss Ceramic Light ui.Theme (cool porcelain mist + matte ceramic + Architectural Cobalt).
 func TownLight() *ui.Theme {
 	return &ui.Theme{
 		Dark:            false,
-		Background:      ui.Hex("#F5F4F0"),
+		Background:      ui.Hex("#F4F6F9"),
 		Surface:         ui.Hex("#FFFFFF"),
-		SurfaceHover:    ui.Hex("#F2F0EA"),
-		SurfacePressed:  ui.Hex("#E7E4DC"),
-		Border:          ui.Hex("#E2DFD7"),
-		Text:            ui.Hex("#171716"),
-		TextMuted:       ui.Hex("#5C5A55"),
-		Accent:          ui.Hex("#171716"),
-		AccentHover:     ui.Hex("#2C2B29"),
-		AccentPressed:   ui.Hex("#383734"),
+		SurfaceHover:    ui.Hex("#EEF2F7"),
+		SurfacePressed:  ui.Hex("#E2E8F0"),
+		Border:          ui.Hex("#DDE3EC"),
+		Text:            ui.Hex("#111827"),
+		TextMuted:       ui.Hex("#556072"),
+		Accent:          ui.Hex("#1D4ED8"),
+		AccentHover:     ui.Hex("#1E40AF"),
+		AccentPressed:   ui.Hex("#1E3A8A"),
 		AccentText:      ui.Hex("#FFFFFF"),
-		InactiveAccent:  ui.Hex("#827F77"),
-		Danger:          ui.Hex("#C9352B"),
-		Warning:         ui.Hex("#9A5B00"),
-		Success:         ui.Hex("#16794B"),
-		Selection:       ui.RGBA(37, 99, 235, 0.16),
-		Focus:           ui.RGBA(37, 99, 235, 0.42),
+		InactiveAccent:  ui.Hex("#8A94A6"),
+		Danger:          ui.Hex("#C81E1E"),
+		Warning:         ui.Hex("#B45309"),
+		Success:         ui.Hex("#15803D"),
+		Selection:       ui.RGBA(29, 78, 216, 0.15),
+		Focus:           ui.RGBA(29, 78, 216, 0.42),
 		FocusRingWidth:  2,
 		FocusRingOffset: 1,
-		Inverse:         ui.Hex("#171716"),
-		InverseText:     ui.Hex("#F5F4F0"),
-		Scrollbar:       ui.RGBA(23, 23, 22, 0.18),
-		Radius:          12,
+		Inverse:         ui.Hex("#111827"),
+		InverseText:     ui.Hex("#F4F6F9"),
+		Scrollbar:       ui.RGBA(17, 24, 39, 0.16),
+		Radius:          14,
 		Spacing:         4,
 		FontSize:        15,
 	}
 }
 
-// TownDark returns LingerX's Grok/Hark-inspired warm obsidian Dark ui.Theme.
+// TownDark returns LingerX's V3 Dark Swiss Matte Carbon ui.Theme (achromatic matte carbon + neutral graphite + crisp chalk emphasis, zero blue-purple cast or gradients).
 func TownDark() *ui.Theme {
 	return &ui.Theme{
 		Dark:            true,
-		Background:      ui.Hex("#10100F"),
-		Surface:         ui.Hex("#1B1A19"),
-		SurfaceHover:    ui.Hex("#232220"),
-		SurfacePressed:  ui.Hex("#2D2C29"),
-		Border:          ui.Hex("#2F2E2B"),
-		Text:            ui.Hex("#F3F2EE"),
-		TextMuted:       ui.Hex("#9E9C96"),
-		Accent:          ui.Hex("#F3F2EE"),
+		Background:      ui.Hex("#0B0B0C"),
+		Surface:         ui.Hex("#141416"),
+		SurfaceHover:    ui.Hex("#1C1C1F"),
+		SurfacePressed:  ui.Hex("#242428"),
+		Border:          ui.Hex("#252528"),
+		Text:            ui.Hex("#F2F2F4"),
+		TextMuted:       ui.Hex("#9A9AA0"),
+		Accent:          ui.Hex("#F2F2F4"),
 		AccentHover:     ui.Hex("#FFFFFF"),
-		AccentPressed:   ui.Hex("#DCDBD5"),
-		AccentText:      ui.Hex("#121211"),
-		InactiveAccent:  ui.Hex("#787670"),
-		Danger:          ui.Hex("#F26D65"),
-		Warning:         ui.Hex("#F0B44C"),
-		Success:         ui.Hex("#3ECF8E"),
-		Selection:       ui.RGBA(74, 127, 247, 0.28),
-		Focus:           ui.RGBA(116, 174, 255, 0.55),
+		AccentPressed:   ui.Hex("#D8D8DC"),
+		AccentText:      ui.Hex("#0B0B0C"),
+		InactiveAccent:  ui.Hex("#717178"),
+		Danger:          ui.Hex("#F06A63"),
+		Warning:         ui.Hex("#E5A93B"),
+		Success:         ui.Hex("#4CC38A"),
+		Selection:       ui.RGBA(255, 255, 255, 0.16),
+		Focus:           ui.RGBA(255, 255, 255, 0.44),
 		FocusRingWidth:  2,
 		FocusRingOffset: 1,
-		Inverse:         ui.Hex("#F3F2EE"),
-		InverseText:     ui.Hex("#10100F"),
-		Scrollbar:       ui.RGBA(255, 253, 248, 0.16),
-		Radius:          12,
+		Inverse:         ui.Hex("#F2F2F4"),
+		InverseText:     ui.Hex("#0B0B0C"),
+		Scrollbar:       ui.RGBA(242, 242, 244, 0.16),
+		Radius:          14,
 		Spacing:         4,
 		FontSize:        15,
 	}
@@ -242,8 +272,8 @@ func Extra(t *ui.Theme) ExtraTokens {
 	return townLightExtra
 }
 
-// TerminalPalette holds the monospace terminal and unified diff plate colors. The plate stays dark in both
-// Light and Dark themes, so it ships one precision obsidian palette per appearance.
+// TerminalPalette holds the monospace terminal and unified diff plate colors. The plate stays deep ink slate in both
+// Light and Dark themes for crisp code legibility inside ceramic cards.
 type TerminalPalette struct {
 	Bg         ui.Color
 	HeaderBg   ui.Color
@@ -261,32 +291,32 @@ type TerminalPalette struct {
 
 var (
 	terminalPaletteLight = TerminalPalette{
-		Bg:         ui.Hex("#111110"),
-		HeaderBg:   ui.Hex("#1A1918"),
-		Border:     ui.RGBA(23, 23, 22, 0.14),
-		Ink:        ui.Hex("#EFECE6"),
-		Muted:      ui.Hex("#95928B"),
-		PillBg:     ui.Hex("#262523"),
-		DiffHunkFg: ui.Hex("#79B8FF"),
-		DiffHunkBg: ui.RGBA(121, 184, 255, 0.14),
-		DiffAddFg:  ui.Hex("#5CE0A4"),
-		DiffAddBg:  ui.RGBA(62, 207, 142, 0.18),
-		DiffDelFg:  ui.Hex("#FF8E88"),
-		DiffDelBg:  ui.RGBA(242, 109, 101, 0.18),
+		Bg:         ui.Hex("#161D2B"),
+		HeaderBg:   ui.Hex("#1E2738"),
+		Border:     ui.RGBA(17, 24, 39, 0.12),
+		Ink:        ui.Hex("#F1F5F9"),
+		Muted:      ui.Hex("#94A3B8"),
+		PillBg:     ui.Hex("#253047"),
+		DiffHunkFg: ui.Hex("#60A5FA"),
+		DiffHunkBg: ui.RGBA(96, 165, 250, 0.15),
+		DiffAddFg:  ui.Hex("#34D399"),
+		DiffAddBg:  ui.RGBA(52, 211, 153, 0.18),
+		DiffDelFg:  ui.Hex("#F87171"),
+		DiffDelBg:  ui.RGBA(248, 113, 113, 0.18),
 	}
 	terminalPaletteDark = TerminalPalette{
-		Bg:         ui.Hex("#0B0B0A"),
-		HeaderBg:   ui.Hex("#161514"),
-		Border:     ui.RGBA(255, 253, 248, 0.08),
-		Ink:        ui.Hex("#EFECE6"),
-		Muted:      ui.Hex("#95928B"),
-		PillBg:     ui.Hex("#232220"),
-		DiffHunkFg: ui.Hex("#79B8FF"),
-		DiffHunkBg: ui.RGBA(121, 184, 255, 0.14),
-		DiffAddFg:  ui.Hex("#5CE0A4"),
-		DiffAddBg:  ui.RGBA(62, 207, 142, 0.20),
-		DiffDelFg:  ui.Hex("#FF8E88"),
-		DiffDelBg:  ui.RGBA(242, 109, 101, 0.20),
+		Bg:         ui.Hex("#09090A"),
+		HeaderBg:   ui.Hex("#111113"),
+		Border:     ui.Hex("#242428"),
+		Ink:        ui.Hex("#EDEDEF"),
+		Muted:      ui.Hex("#8E8E93"),
+		PillBg:     ui.Hex("#222226"),
+		DiffHunkFg: ui.Hex("#D4D4D8"),
+		DiffHunkBg: ui.RGBA(255, 255, 255, 0.08),
+		DiffAddFg:  ui.Hex("#52C98A"),
+		DiffAddBg:  ui.RGBA(82, 201, 138, 0.14),
+		DiffDelFg:  ui.Hex("#F06A63"),
+		DiffDelBg:  ui.RGBA(240, 106, 99, 0.15),
 	}
 )
 
@@ -300,8 +330,8 @@ func TerminalPlateColors(t *ui.Theme) TerminalPalette {
 
 // Terminal attach status dot colors read on the dark plate in both themes.
 var (
-	TerminalStatusOnline  = ui.Hex("#3ECF8E")
-	TerminalStatusPolling = ui.Hex("#74AEFF")
+	TerminalStatusOnline  = ui.Hex("#4CC38A")
+	TerminalStatusPolling = ui.Hex("#D4D4D8")
 )
 
 // ScannerPalette holds the full-screen camera viewfinder and modal scrim tokens.

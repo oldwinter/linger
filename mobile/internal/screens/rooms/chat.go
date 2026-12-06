@@ -841,9 +841,9 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 			})
 		}
 
-		// Sculpted Floating Pill Composer Island: unstyled TextAreaBase + inline tools + monochrome Send pill.
-		island := ui.Column(c).FillWidth().Background(ex.ComposerBg).Radius(24).
-			Border(0.75, ex.ComposerBorder).Padding(10, 10, 6, 16).Gap(4)
+		// Sculpted V3 Swiss Ceramic Composer Island: clean TextAreaBase + inline tools + Cobalt Send button.
+		island := ui.Column(c).FillWidth().Background(ex.ComposerBg).Radius(20).
+			Border(1, ex.ComposerBorder).Padding(10, 10, 6, 16).Gap(4)
 		if t.Dark {
 			island.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 		} else {
