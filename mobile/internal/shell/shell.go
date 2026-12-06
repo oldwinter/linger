@@ -449,6 +449,9 @@ func (s *Shell) OpenApprovalFocus(decisionID, roomID string) {
 func (s *Shell) HandleDeepLink(rawURL string) bool {
 	link, err := deeplink.Parse(rawURL)
 	if err != nil {
+		if deeplink.IsSupportedScheme(rawURL) {
+			s.ShowToastWithTone(components.ToneWarning, i18n.T(deeplink.ErrorI18nKey(err)))
+		}
 		return false
 	}
 	if link.HostID != "" && link.Kind != deeplink.KindPair {

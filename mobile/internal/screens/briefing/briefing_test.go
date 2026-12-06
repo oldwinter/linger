@@ -3,6 +3,7 @@ package briefing_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strings"
@@ -595,6 +596,130 @@ func TestBriefingScreenLightDarkLocalesFoldableAndOfflineFallback(t *testing.T) 
 		}
 		if strings.Contains(want, "Queued") || strings.Contains(want, "!") {
 			t.Fatalf("locale %s: offline copy must be honest and exclamation-free, got %q", loc, want)
+		}
+	}
+}
+
+func assertBriefingViewportClean(t *testing.T, tag string, vp testutil.MobileViewport, tt *ui.Tester, requiredButtons ...string) {
+	t.Helper()
+	var buttons []ui.AccessInfo
+	for _, a := range tt.AccessAll() {
+		if a.Offscreen || a.Bounds.W <= 0 || a.Bounds.H <= 0 {
+			continue
+		}
+		if a.Bounds.X < -0.5 || a.Bounds.X+a.Bounds.W > float32(vp.Width)+0.5 {
+			t.Fatalf("%s: element role=%v name=%q overflows %dpx viewport: %+v", tag, a.Role, a.Name, vp.Width, a.Bounds)
+		}
+		if a.Role == ui.RoleButton {
+			buttons = append(buttons, a)
+		}
+	}
+	for _, wantBtn := range requiredButtons {
+		info, ok := tt.AccessByRole(ui.RoleButton, wantBtn)
+		if !ok || info.Bounds.W <= 0 || info.Bounds.H <= 0 {
+			t.Fatalf("%s: missing visible button %q, texts=%v", tag, wantBtn, tt.Texts())
+		}
+		if info.Bounds.H < theme.TouchTarget-0.5 || info.Bounds.W < theme.TouchTarget-0.5 {
+			t.Fatalf("%s: button %q touch target %.1fx%.1f < %.1fpt", tag, wantBtn, info.Bounds.W, info.Bounds.H, theme.TouchTarget)
+		}
+	}
+	for i := 0; i < len(buttons); i++ {
+		for j := i + 1; j < len(buttons); j++ {
+			a, b := buttons[i].Bounds, buttons[j].Bounds
+			if a.X < b.X+b.W-1 && a.X+a.W-1 > b.X && a.Y < b.Y+b.H-1 && a.Y+a.H-1 > b.Y {
+				t.Fatalf("%s: overlapping buttons %q (%+v) and %q (%+v)", tag, buttons[i].Name, a, buttons[j].Name, b)
+			}
+		}
+	}
+	for _, txt := range tt.Texts() {
+		if r, ok := tt.Find(txt); ok && r.W > 0 {
+			if r.X < -0.5 || r.X+r.W > float32(vp.Width)+0.5 {
+				t.Fatalf("%s: text %q horizontally overflows %dpx viewport: %+v", tag, txt, vp.Width, r)
+			}
+		}
+	}
+}
+
+func TestBriefingScreenCompactAndTabletMultiViewportMatrixAndAudioUnlockDedup(t *testing.T) {
+	viewports := []testutil.MobileViewport{
+		{Name: "320x640", Width: 320, Height: 640, Top: 44, Bottom: 24},
+		{Name: "360x640", Width: 360, Height: 640, Top: 44, Bottom: 24},
+		{Name: "390x844", Width: 390, Height: 844, Top: 59, Bottom: 34},
+		{Name: "768x1024", Width: 768, Height: 1024, Top: 24, Bottom: 20},
+	}
+	locales := []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans}
+
+	for _, loc := range locales {
+		for _, dark := range []bool{false, true} {
+			for _, vp := range viewports {
+				mode := "light"
+				if dark {
+					mode = "dark"
+				}
+				name := fmt.Sprintf("%s_%s_%s", loc, mode, vp.Name)
+				t.Run(name, func(t *testing.T) {
+					srv, _, scr, audio, _ := setupBriefingHarness(t)
+					i18n.SetPreference(loc)
+
+					sess := srv.SeedBriefingSession(api.BriefingStyleDuo, false)
+					sess.Manifest.Title = "Morning Engineering & Production Release Commute Briefing — Q4 Sprint 18"
+					sess.Manifest.Chapters[0].Title = "Opening & Critical Production Incident Postmortem Follow-Ups Across Regions"
+					sess.Manifest.Chapters[1].Title = "Secondary Chapter Covering Architecture Migrations & Release Sign-Offs"
+					scr.Player().SetSession(&sess)
+					scr.Player().CycleRate(context.Background())
+
+					tt := testutil.NewPhoneTester(func(c *ui.Context) {
+						if dark {
+							c.SetTheme(theme.TownDark())
+						} else {
+							c.SetTheme(theme.TownLight())
+						}
+						ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+							scr.ViewBody(c)
+						})
+					}, vp)
+					testutil.SettleAnimations(tt)
+
+					// 1. Active player with long titles + transport + thumb dock fits cleanly.
+					assertBriefingViewportClean(t, name+"/player", vp, tt,
+						i18n.T("briefing.btn.refresh"),
+						i18n.T("briefing.btn.minimize"),
+						i18n.T("briefing.btn.play"),
+						i18n.T("briefing.barge_in.voice_btn"),
+						i18n.T("briefing.barge_in.type_toggle"),
+					)
+
+					// 2. Recording barge-in state: waveform + Tap to Send + Cancel fit cleanly,
+					// and TogglePlayPause must not clobber active recording.
+					if err := scr.Player().StartVoiceBargeIn(context.Background()); err != nil {
+						t.Fatalf("%s: StartVoiceBargeIn: %v", name, err)
+					}
+					scr.TogglePlayPause()
+					if st := scr.Player().Snapshot().Status; st != voicecore.BriefingStatusRecordingBargeIn {
+						t.Fatalf("%s: TogglePlayPause must not interrupt recording, got %q", name, st)
+					}
+					tt.Frame()
+					assertBriefingViewportClean(t, name+"/recording", vp, tt,
+						i18n.T("briefing.barge_in.recording_send"),
+						i18n.T("briefing.barge_in.cancel"),
+					)
+					scr.Player().CancelVoiceBargeIn()
+
+					// 3. Audio unlock failure surfaces calm audio_enable_hint WITHOUT duplicate raw red ErrorInline banner.
+					audio.SetPlaybackErr(errors.New("audio session locked"))
+					_ = scr.Player().Play(context.Background())
+					waitBriefing(t, func() bool {
+						return scr.Player().Snapshot().AudioUnlockNeeded
+					})
+					tt.Frame()
+					if !tt.HasText(i18n.T("briefing.audio_enable_hint")) {
+						t.Fatalf("%s: expected audio_enable_hint banner", name)
+					}
+					if tt.HasText(i18n.T("briefing.err.audio_playback")) {
+						t.Fatalf("%s: expected no duplicate red audio_playback error alongside audio_enable_hint", name)
+					}
+				})
+			}
 		}
 	}
 }

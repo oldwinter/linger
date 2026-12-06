@@ -47,6 +47,8 @@ type Screen struct {
 	lastSuspended     bool
 	textModeOpen      bool
 	clearDraftPending bool
+	bargeInLaunching  bool
+	genLaunching      bool
 	textDraft         string // UI-thread-only binding for TextInput
 	bgWG              sync.WaitGroup
 }
@@ -214,6 +216,9 @@ func (s *Screen) TogglePlayPause() {
 	s.miniDismissed = false
 	s.mu.Unlock()
 	bs := s.player.Snapshot()
+	if bs.Status == voicecore.BriefingStatusRecordingBargeIn || bs.Status == voicecore.BriefingStatusSubmittingBargeIn {
+		return
+	}
 	if bs.Status == voicecore.BriefingStatusPlaying || bs.Status == voicecore.BriefingStatusLoading {
 		s.player.Pause(context.Background())
 		return
@@ -422,10 +427,47 @@ func (s *Screen) viewHeader(c *ui.Context, bs voicecore.BriefingSnapshot) {
 	})
 }
 
+func (s *Screen) launchGenerate(style string) {
+	s.mu.Lock()
+	if s.genLaunching {
+		s.mu.Unlock()
+		return
+	}
+	s.genLaunching = true
+	s.mu.Unlock()
+	s.launchAsync(func() {
+		defer func() {
+			s.mu.Lock()
+			s.genLaunching = false
+			s.mu.Unlock()
+		}()
+		_, _ = s.player.Generate(context.Background(), style)
+	})
+}
+
+func (s *Screen) launchBargeInOp(fn func()) {
+	s.mu.Lock()
+	if s.bargeInLaunching {
+		s.mu.Unlock()
+		return
+	}
+	s.bargeInLaunching = true
+	s.mu.Unlock()
+	s.launchAsync(func() {
+		defer func() {
+			s.mu.Lock()
+			s.bargeInLaunching = false
+			s.mu.Unlock()
+		}()
+		fn()
+	})
+}
+
 func (s *Screen) viewStatusBanners(c *ui.Context, bs voicecore.BriefingSnapshot) {
 	if bs.SuspendedPaused {
 		components.StatusBanner(c, components.ToneWarning, i18n.T("briefing.suspend_notice"), "", nil)
 	}
+	showAudioUnlock := bs.AudioUnlockNeeded && bs.Manifest != nil && bs.Manifest.AudioFormat != api.BriefingAudioFormatScriptOnly
 	if bs.HostOffline {
 		components.StatusBanner(c, components.ToneWarning, i18n.T("briefing.err.mac_asleep"), i18n.T("common.retry"), func() {
 			components.HapticLight()
@@ -433,7 +475,7 @@ func (s *Screen) viewStatusBanners(c *ui.Context, bs voicecore.BriefingSnapshot)
 				_ = s.player.Refresh(context.Background())
 			})
 		})
-	} else if bs.ErrorCode != "" || bs.ErrorMessage != "" {
+	} else if (bs.ErrorCode != "" || bs.ErrorMessage != "") && !(showAudioUnlock && strings.EqualFold(bs.ErrorCode, "AUDIO_PLAYBACK_ERROR")) {
 		errCopy := localizeBriefingError(bs.ErrorCode, bs.ErrorMessage)
 		components.ErrorInline(c, errCopy, func() {
 			components.HapticLight()
@@ -447,7 +489,7 @@ func (s *Screen) viewStatusBanners(c *ui.Context, bs voicecore.BriefingSnapshot)
 		components.StatusBanner(c, components.ToneInfo, i18n.T("briefing.btn.generating"), "", nil)
 	}
 
-	if bs.AudioUnlockNeeded && bs.Manifest != nil && bs.Manifest.AudioFormat != api.BriefingAudioFormatScriptOnly {
+	if showAudioUnlock {
 		components.StatusBanner(c, components.ToneInfo, i18n.T("briefing.audio_enable_hint"), i18n.T("briefing.btn.play"), func() {
 			components.HapticLight()
 			s.launchAsync(func() {
@@ -500,18 +542,14 @@ func (s *Screen) viewEmptyContextState(c *ui.Context, bs voicecore.BriefingSnaps
 			duoBtn.FillWidth()
 			if duoBtn.Clicked() {
 				components.HapticLight()
-				s.launchAsync(func() {
-					_, _ = s.player.Generate(context.Background(), api.BriefingStyleDuo)
-				})
+				s.launchGenerate(api.BriefingStyleDuo)
 			}
 
 			soloBtn := components.SecondaryTouchButton(c, i18n.T("briefing.btn.generate_solo"), bs.Generating)
 			soloBtn.FillWidth()
 			if soloBtn.Clicked() {
 				components.HapticLight()
-				s.launchAsync(func() {
-					_, _ = s.player.Generate(context.Background(), api.BriefingStyleSolo)
-				})
+				s.launchGenerate(api.BriefingStyleSolo)
 			}
 		})
 	})
@@ -544,7 +582,7 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 		components.StatusPill(c, speakerRoleLbl, speakerRoleTone(ch.SpeakerRole))
 	}, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, chapterIdxLbl).FontSize(12).FontWeight(600).TextColor(ex.TextSubtle).NoWrap()
+			ui.Text(c, chapterIdxLbl).FontSize(12).FontWeight(600).TextColor(t.TextMuted).NoWrap()
 			if strings.TrimSpace(ch.Speaker) != "" {
 				ui.Text(c, ch.Speaker).FontSize(12.5).FontWeight(500).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
 			}
@@ -558,6 +596,9 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 		ui.Column(c).FillWidth().Gap(5).Children(func() {
 			pct := progress
 			trackBg := ex.MutedBg
+			if t.Dark {
+				trackBg = t.Border
+			}
 			fillCol := ex.Brand
 			ui.Box(c).FillWidth().Height(6).Radius(3).Draw(func(p *ui.Painter, r ui.Rect) {
 				p.Fill(r, trackBg, 3)
@@ -573,20 +614,21 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 				}
 			})
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, formatBriefingClock(bs.PositionMs)).FontSize(11.5).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
-				ui.Text(c, formatBriefingClock(totalMs)).FontSize(11.5).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
+				ui.Text(c, formatBriefingClock(bs.PositionMs)).FontSize(11.5).FontWeight(500).TextColor(t.TextMuted).NoWrap()
+				ui.Text(c, formatBriefingClock(totalMs)).FontSize(11.5).FontWeight(500).TextColor(t.TextMuted).NoWrap()
 			})
 		})
 
 		// Transport row: Prev, Play/Pause, Next, Speed — all >= 44pt touch targets.
 		isPlaying := bs.Status == voicecore.BriefingStatusPlaying || bs.Status == voicecore.BriefingStatusLoading
+		bargeInBusy := bs.Status == voicecore.BriefingStatusRecordingBargeIn || bs.Status == voicecore.BriefingStatusSubmittingBargeIn
 		rateStr := formatRateNumber(bs.PlaybackRate)
 		rateLbl := i18n.Tf("briefing.speed_value", map[string]any{"rate": rateStr})
 		rateA11y := i18n.Tf("briefing.btn.speed_a11y", map[string]any{"rate": rateLbl})
 
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-			prevBtn := transportIconButton(c, "briefing_prev", i18n.T("briefing.btn.prev_chapter"), theme.IconSkipPrevious, bs.ChapterIndex <= 0 && bs.ChapterPositionMs <= 0)
-			if prevBtn.Clicked() {
+			prevBtn := transportIconButton(c, "briefing_prev", i18n.T("briefing.btn.prev_chapter"), theme.IconSkipPrevious, bargeInBusy || (bs.ChapterIndex <= 0 && bs.ChapterPositionMs <= 0))
+			if prevBtn.Clicked() && !bargeInBusy {
 				components.HapticLight()
 				s.launchAsync(func() {
 					_ = s.player.PreviousChapter(context.Background())
@@ -599,26 +641,34 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 				playLbl = i18n.T("briefing.btn.pause")
 				playIcon = theme.IconPause
 			}
-			playBtn := ui.Row(c.Key("briefing_play_pause")).Size(54, 54).Radius(27).Background(t.Accent).
-				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-				Role(ui.RoleButton).Label(playLbl)
-			if !t.Dark {
-				playBtn.Shadow(0, 2, 10, 0, theme.Elevation.RaisedSoft)
+			playBg := t.Accent
+			playFg := t.AccentText
+			if bargeInBusy {
+				playBg = ex.MutedBg
+				playFg = t.TextMuted
 			}
-			if playBtn.Pressed() {
-				playBtn.Background(t.AccentPressed).Scale(0.96, 0.96)
+			playBtn := ui.Row(c.Key("briefing_play_pause")).Size(54, 54).Radius(27).Background(playBg).
+				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+				Role(ui.RoleButton).Label(playLbl).Disabled(bargeInBusy)
+			if !bargeInBusy {
+				if !t.Dark {
+					playBtn.Shadow(0, 2, 10, 0, theme.Elevation.RaisedSoft)
+				}
+				if playBtn.Pressed() {
+					playBtn.Background(t.AccentPressed).Scale(0.96, 0.96)
+				}
 			}
 			playBtn.Children(func() {
-				theme.IconBox(c, 22, t.AccentText, playIcon)
+				theme.IconBox(c, 22, playFg, playIcon)
 			})
-			if playBtn.Clicked() {
+			if playBtn.Clicked() && !bargeInBusy {
 				components.HapticLight()
 				s.TogglePlayPause()
 			}
 
-			nextDisabled := bs.ChapterIndex >= len(bs.Manifest.Chapters)-1
+			nextDisabled := bargeInBusy || bs.ChapterIndex >= len(bs.Manifest.Chapters)-1
 			nextBtn := transportIconButton(c, "briefing_next", i18n.T("briefing.btn.next_chapter"), theme.IconSkipNext, nextDisabled)
-			if nextBtn.Clicked() {
+			if nextBtn.Clicked() && !nextDisabled {
 				components.HapticLight()
 				s.launchAsync(func() {
 					_ = s.player.NextChapter(context.Background())
@@ -629,16 +679,23 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 			if t.Dark {
 				speedBg = ex.ElevatedBg
 			}
+			speedFg := t.Text
+			if bargeInBusy {
+				speedFg = t.TextMuted
+			}
 			speedBtn := ui.Row(c.Key("briefing_speed")).MinHeight(theme.TouchTarget).MinWidth(52).Padding(0, 12).
 				Radius(22).Background(speedBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-				Role(ui.RoleButton).Label(rateA11y)
-			if speedBtn.Pressed() {
+				Role(ui.RoleButton).Label(rateA11y).Disabled(bargeInBusy)
+			if t.Dark && !bargeInBusy {
+				speedBtn.Border(0.5, ex.SubtleBorder)
+			}
+			if !bargeInBusy && speedBtn.Pressed() {
 				speedBtn.Background(t.SurfacePressed).Scale(0.97, 0.97)
 			}
 			speedBtn.Children(func() {
-				ui.Text(c, rateLbl).FontSize(13).FontWeight(600).TextColor(t.Text).NoWrap()
+				ui.Text(c, rateLbl).FontSize(13).FontWeight(600).TextColor(speedFg).NoWrap()
 			})
-			if speedBtn.Clicked() {
+			if speedBtn.Clicked() && !bargeInBusy {
 				components.HapticLight()
 				s.player.CycleRate(context.Background())
 			}
@@ -646,8 +703,9 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 
 		// Compact -15s / +15s seek row wired to BriefingPlayer.SeekMs (>= 44pt targets).
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-			backBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.seek_back_15"), theme.IconRewind, bs.PositionMs <= 0)
-			if backBtn.Clicked() {
+			backDisabled := bargeInBusy || bs.PositionMs <= 0
+			backBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.seek_back_15"), theme.IconRewind, backDisabled)
+			if backBtn.Clicked() && !backDisabled {
 				components.HapticLight()
 				target := bs.PositionMs - 15000
 				if target < 0 {
@@ -657,9 +715,9 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 					_ = s.player.SeekMs(context.Background(), target)
 				})
 			}
-			fwdDisabled := totalMs > 0 && bs.PositionMs >= totalMs
+			fwdDisabled := bargeInBusy || (totalMs > 0 && bs.PositionMs >= totalMs)
 			fwdBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.seek_fwd_15"), theme.IconChevronRight, fwdDisabled)
-			if fwdBtn.Clicked() {
+			if fwdBtn.Clicked() && !fwdDisabled {
 				components.HapticLight()
 				target := bs.PositionMs + 15000
 				if totalMs > 0 && target > totalMs {
@@ -677,16 +735,19 @@ func transportIconButton(c *ui.Context, key, label string, icon theme.IconFunc, 
 	t := c.Theme()
 	ex := theme.Extra(t)
 	bg := ex.MutedBg
-	if t.Dark {
+	if t.Dark && !disabled {
 		bg = ex.ElevatedBg
 	}
 	fg := t.Text
 	if disabled {
-		fg = ex.TextSubtle
+		fg = t.TextMuted.Alpha(0.6)
 	}
 	btn := ui.Row(c.Key(key)).Size(theme.TouchTarget, theme.TouchTarget).Radius(theme.TouchTarget / 2).
 		Background(bg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
+	if !disabled && t.Dark {
+		btn.Border(0.5, ex.SubtleBorder)
+	}
 	if !disabled && btn.Pressed() {
 		btn.Background(t.SurfacePressed).Scale(0.96, 0.96)
 	}
@@ -700,11 +761,19 @@ func (s *Screen) viewBargeInReceiptCard(c *ui.Context, receipt voicecore.BargeIn
 	t := c.Theme()
 	ex := theme.Extra(t)
 
-	card := ui.Column(c).FillWidth().Background(ex.OKTint).Radius(18).Padding(14, 14).Gap(10).
+	card := ui.Column(c).FillWidth().Background(ex.OKTint).Radius(18).Padding(14, 14).Gap(10).Clip().
 		Border(0.75, t.Success.Alpha(0.32)).Role(ui.RoleStatus).Label(i18n.T("briefing.receipt.title"))
 	card.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-			components.StatusDotPill(c, i18n.T("briefing.receipt.title"), components.ToneSuccess)
+			// Render badge pill on opaque t.Surface rather than double-tinting over ex.OKTint
+			// so t.Success meets WCAG AA contrast in both Light and Dark themes.
+			receiptTitle := i18n.T("briefing.receipt.title")
+			ui.Row(c).Padding(4, 10).Radius(999).Background(t.Surface).
+				AlignItems(ui.Center).Gap(6).Shrink(0).
+				Role(ui.RoleStatus).Label(receiptTitle).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(t.Success).Shrink(0)
+				ui.Text(c, receiptTitle).FontSize(11.5).FontWeight(600).TextColor(t.Success).NoWrap()
+			})
 			dismissBtn := components.CompactIconButton(c, i18n.T("briefing.receipt.dismiss"), theme.IconClose, false)
 			if dismissBtn.Clicked() {
 				components.HapticLight()
@@ -753,6 +822,7 @@ func (s *Screen) viewChapterList(c *ui.Context, bs voicecore.BriefingSnapshot) {
 		return
 	}
 
+	bargeInBusy := bs.Status == voicecore.BriefingStatusRecordingBargeIn || bs.Status == voicecore.BriefingStatusSubmittingBargeIn
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		components.SectionEyebrow(c, i18n.Tf("briefing.chapters.title", map[string]any{"count": len(chapters)}), nil)
 		components.GroupedCard(c, func() {
@@ -768,8 +838,8 @@ func (s *Screen) viewChapterList(c *ui.Context, bs voicecore.BriefingSnapshot) {
 				}
 				row := ui.Row(c.Key(ch.ChapterID)).FillWidth().MinHeight(52).Padding(10, 14).Gap(10).
 					Background(rowBg).AlignItems(ui.Center).
-					Role(ui.RoleButton).Label(ch.Title).Checked(active)
-				if row.Pressed() {
+					Role(ui.RoleButton).Label(ch.Title).Checked(active).Disabled(bargeInBusy)
+				if !bargeInBusy && row.Pressed() {
 					row.Background(t.SurfacePressed)
 				}
 				row.Children(func() {
@@ -796,9 +866,13 @@ func (s *Screen) viewChapterList(c *ui.Context, bs voicecore.BriefingSnapshot) {
 						}
 						ui.Text(c, speakerLine).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 					})
-					ui.Text(c, formatBriefingClock(ch.DurationMs)).FontSize(12).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
+					durCol := t.TextMuted
+					if active {
+						durCol = ex.BrandText
+					}
+					ui.Text(c, formatBriefingClock(ch.DurationMs)).FontSize(12).FontWeight(500).TextColor(durCol).NoWrap()
 				})
-				if row.Clicked() {
+				if row.Clicked() && !bargeInBusy {
 					components.HapticLight()
 					s.launchAsync(func() {
 						_ = s.player.SelectChapter(context.Background(), idx)
@@ -818,16 +892,12 @@ func (s *Screen) viewRegenerateRow(c *ui.Context, bs voicecore.BriefingSnapshot)
 			duoBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.generate_duo"), theme.IconSparkle, bs.Generating)
 			if duoBtn.Clicked() {
 				components.HapticLight()
-				s.launchAsync(func() {
-					_, _ = s.player.Generate(context.Background(), api.BriefingStyleDuo)
-				})
+				s.launchGenerate(api.BriefingStyleDuo)
 			}
 			soloBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.generate_solo"), theme.IconRefresh, bs.Generating)
 			if soloBtn.Clicked() {
 				components.HapticLight()
-				s.launchAsync(func() {
-					_, _ = s.player.Generate(context.Background(), api.BriefingStyleSolo)
-				})
+				s.launchGenerate(api.BriefingStyleSolo)
 			}
 		})
 	})
@@ -858,7 +928,7 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 			if sendBtn.Clicked() && canSend {
 				utterance := strings.TrimSpace(s.textDraft)
 				components.HapticLight()
-				s.launchAsync(func() {
+				s.launchBargeInOp(func() {
 					if _, err := s.player.SubmitBargeIn(context.Background(), utterance); err == nil {
 						s.mu.Lock()
 						s.clearDraftPending = true
@@ -876,7 +946,7 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			sendLbl := i18n.T("briefing.barge_in.recording_send")
 			sendBtn := ui.Row(c.Key("briefing_voice_send")).Grow(1).Basis(0).MinHeight(thumbDockButtonMinHeight).
-				Padding(10, 16).Radius(25).Background(ex.Brand).
+				Padding(10, 14).Radius(25).Background(ex.Brand).
 				AlignItems(ui.Center).Justify(ui.Center).Gap(8).
 				Role(ui.RoleButton).Label(sendLbl)
 			if sendBtn.Pressed() {
@@ -889,14 +959,14 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 			if sendBtn.Clicked() {
 				components.HapticLight()
 				lang := i18n.ActiveLocale()
-				s.launchAsync(func() {
+				s.launchBargeInOp(func() {
 					_, _ = s.player.CommitVoiceBargeIn(context.Background(), lang)
 				})
 			}
 
 			cancelLbl := i18n.T("briefing.barge_in.cancel")
 			cancelBtn := components.SecondaryTouchButton(c, cancelLbl, false)
-			cancelBtn.MinHeight(thumbDockButtonMinHeight)
+			cancelBtn.MinHeight(thumbDockButtonMinHeight).Shrink(0)
 			if cancelBtn.Clicked() {
 				components.HapticLight()
 				s.player.CancelVoiceBargeIn()
@@ -911,7 +981,7 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			voiceLbl := i18n.T("briefing.barge_in.voice_btn")
 			voiceBtn := ui.Row(c.Key("briefing_voice_barge_in")).Grow(1).Basis(0).MinHeight(thumbDockButtonMinHeight).
-				Padding(10, 16).Radius(25).Background(t.Accent).
+				Padding(10, 14).Radius(25).Background(t.Accent).
 				AlignItems(ui.Center).Justify(ui.Center).Gap(8).
 				Role(ui.RoleButton).Label(voiceLbl)
 			if !t.Dark {
@@ -926,7 +996,7 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 			})
 			if voiceBtn.Clicked() {
 				components.HapticLight()
-				s.launchAsync(func() {
+				s.launchBargeInOp(func() {
 					_ = s.player.StartVoiceBargeIn(context.Background())
 				})
 			}
@@ -994,7 +1064,7 @@ func renderBargeInLevelStrip(c *ui.Context, level float32, durationMs int64) {
 					if h > r.H {
 						h = r.H
 					}
-					col := ex.MutedBg
+					col := ex.Brand.Alpha(0.28)
 					if level > 0.04 {
 						col = ex.Brand.Alpha(0.45 + 0.55*w)
 					}
@@ -1054,6 +1124,10 @@ func localizeBriefingError(code, detail string) string {
 	switch strings.ToUpper(strings.TrimSpace(code)) {
 	case "PERMISSION_DENIED":
 		return i18n.T("briefing.err.mic_denied")
+	case "AUDIO_CAPTURE_ERROR":
+		return i18n.T("briefing.err.audio_capture")
+	case "AUDIO_PLAYBACK_ERROR":
+		return i18n.T("briefing.err.audio_playback")
 	case "EMPTY_RECORDING":
 		return i18n.T("briefing.err.empty_audio")
 	case "EMPTY_TRANSCRIPT":

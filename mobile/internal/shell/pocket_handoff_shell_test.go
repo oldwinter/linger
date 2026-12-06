@@ -336,6 +336,36 @@ func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
 		t.Fatalf("expected unknown host warning toast, texts=%v", tt.Texts())
 	}
 
+	// 3c. Malformed, unknown-action, duplicate-param, and invalid-ID lingerx:// links
+	// fail closed and surface localized degraded warning feedback without side effects.
+	for _, loc := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
+		i18n.SetPreference(loc)
+		badCases := []struct {
+			uri     string
+			wantKey string
+		}{
+			{"lingerx://unsupported_action/run", "handoff.deeplink.unknown_action"},
+			{"lingerx://approval/dec_safe_1?action=auto_approve", "handoff.deeplink.unknown_action"},
+			{"lingerx://room/room$bad", "handoff.deeplink.invalid_target"},
+			{"lingerx://talk?host_id=a&host_id=b", "handoff.deeplink.invalid_target"},
+			{"lingerx://talk?utterance=bad%00ctrl", "handoff.deeplink.invalid"},
+		}
+		for _, bc := range badCases {
+			if appShell.HandleDeepLink(bc.uri) {
+				t.Fatalf("locale %s: HandleDeepLink(%q) must fail closed", loc, bc.uri)
+			}
+			tt.Frame()
+			want := i18n.T(bc.wantKey)
+			if !tt.HasText(want) {
+				t.Fatalf("locale %s: HandleDeepLink(%q) expected degraded toast %q, texts=%v", loc, bc.uri, want, tt.Texts())
+			}
+			if appShell.Live().IsApprovalFocusOpen() || appShell.QuickTalkScreen().IsOpen() || appShell.BriefingScreen().IsOpen() {
+				t.Fatalf("locale %s: HandleDeepLink(%q) must not open any sheet on failure", loc, bc.uri)
+			}
+		}
+	}
+	i18n.SetPreference(config.LanguageEN)
+
 	// 4. Pocket Handoff live progress banner renders when active, routes on tap, and clears cleanly on end (zero zombies).
 	activeHostID := ""
 	if ah := store.Snapshot().ActiveHost; ah != nil {

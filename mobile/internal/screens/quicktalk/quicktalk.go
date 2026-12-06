@@ -53,6 +53,8 @@ var (
 	ErrEmptyTranscript = errors.New("quicktalk: empty transcript")
 	// ErrVoiceCallActive indicates Quick-Talk audio capture is blocked while a Live Voice call owns audio focus.
 	ErrVoiceCallActive = errors.New("quicktalk: live voice call is active")
+	// ErrBusy indicates a Quick-Talk capture or submission is already in progress.
+	ErrBusy = errors.New("quicktalk: operation already in progress")
 )
 
 // Snapshot is an immutable thread-safe view of the Quick-Talk Intercom state.
@@ -116,6 +118,7 @@ type Screen struct {
 	snap                Snapshot
 
 	// Active microphone capture state.
+	recStarting   bool
 	recGen        uint64
 	recCancel     context.CancelFunc
 	recCapture    voicecore.AudioCapture
@@ -131,8 +134,10 @@ type Screen struct {
 	playWG     sync.WaitGroup
 
 	// Active quick-ask network request generation & cancel.
-	reqGen    uint64
-	reqCancel context.CancelFunc
+	reqGen          uint64
+	reqCancel       context.CancelFunc
+	actionLaunching bool
+	flushing        bool
 
 	// Auto-dismiss idle timer.
 	idleGen   uint64
@@ -414,12 +419,57 @@ func (s *Screen) ensureMicPermission(ctx context.Context) error {
 	return nil
 }
 
+func (s *Screen) launchAction(fn func()) {
+	s.mu.Lock()
+	if s.closed || s.actionLaunching {
+		s.mu.Unlock()
+		return
+	}
+	s.actionLaunching = true
+	s.bgWG.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.actionLaunching = false
+			s.mu.Unlock()
+			s.bgWG.Done()
+		}()
+		fn()
+	}()
+}
+
 // StartListening requests microphone access and begins streaming PCM frames with a live RMS meter.
 func (s *Screen) StartListening(ctx context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if s.recStarting || s.snap.Recording || s.snap.Beat == BeatConnectingMac {
+		s.mu.Unlock()
+		return ErrBusy
+	}
+	s.recStarting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.recStarting = false
+		s.mu.Unlock()
+	}()
+
 	cleanupRec, cleanupPlay, cleanupReq := s.stopAllHandles()
 	cleanupRec()
 	cleanupPlay()
 	cleanupReq()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	recGenBefore := s.recGen
+	s.mu.Unlock()
 
 	if s.voiceCallActive() {
 		s.mu.Lock()
@@ -437,12 +487,14 @@ func (s *Screen) StartListening(ctx context.Context) error {
 
 	if err := s.ensureMicPermission(ctx); err != nil {
 		s.mu.Lock()
-		s.snap.Beat = BeatListening
-		s.snap.Recording = false
-		s.snap.ErrorCode = "MIC_DENIED"
-		s.snap.ErrorText = i18n.T("quicktalk.err.mic_denied")
-		if s.open {
-			s.armIdleTimerLocked()
+		if !s.closed && s.recGen == recGenBefore {
+			s.snap.Beat = BeatListening
+			s.snap.Recording = false
+			s.snap.ErrorCode = "MIC_DENIED"
+			s.snap.ErrorText = i18n.T("quicktalk.err.mic_denied")
+			if s.open {
+				s.armIdleTimerLocked()
+			}
 		}
 		s.mu.Unlock()
 		s.notifyStore()
@@ -454,12 +506,14 @@ func (s *Screen) StartListening(ctx context.Context) error {
 	if err != nil {
 		cancel()
 		s.mu.Lock()
-		s.snap.Beat = BeatListening
-		s.snap.Recording = false
-		s.snap.ErrorCode = "MIC_DENIED"
-		s.snap.ErrorText = i18n.T("quicktalk.err.mic_denied")
-		if s.open {
-			s.armIdleTimerLocked()
+		if !s.closed && s.recGen == recGenBefore {
+			s.snap.Beat = BeatListening
+			s.snap.Recording = false
+			s.snap.ErrorCode = "MIC_DENIED"
+			s.snap.ErrorText = i18n.T("quicktalk.err.mic_denied")
+			if s.open {
+				s.armIdleTimerLocked()
+			}
 		}
 		s.mu.Unlock()
 		s.notifyStore()
@@ -468,7 +522,7 @@ func (s *Screen) StartListening(ctx context.Context) error {
 
 	doneCh := make(chan struct{})
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.recGen != recGenBefore {
 		s.mu.Unlock()
 		cancel()
 		_ = capture.Close()
@@ -586,13 +640,35 @@ func (s *Screen) CancelListening() {
 // CommitVoice finalizes microphone capture, encodes PCM16 WAV, transcribes via
 // POST /v1/voice-companion/audio/transcribe, and submits via POST /quick-ask.
 func (s *Screen) CommitVoice(ctx context.Context, language string) (api.TenantQuickAskResponse, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return api.TenantQuickAskResponse{}, context.Canceled
+	}
+	if s.snap.Beat == BeatConnectingMac {
+		s.mu.Unlock()
+		return api.TenantQuickAskResponse{}, ErrBusy
+	}
+	s.mu.Unlock()
+
 	cleanupRec, recDone := s.stopCaptureOnly()
 	cleanupRec()
 	if recDone != nil {
 		<-recDone
 	}
 
+	reqCtx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		cancel()
+		return api.TenantQuickAskResponse{}, context.Canceled
+	}
+	if s.snap.Beat == BeatConnectingMac {
+		s.mu.Unlock()
+		cancel()
+		return api.TenantQuickAskResponse{}, ErrBusy
+	}
 	samples := append([]float32(nil), s.recSamples...)
 	sampleRate := s.recSampleRate
 	if sampleRate <= 0 {
@@ -610,20 +686,36 @@ func (s *Screen) CommitVoice(ctx context.Context, language string) (api.TenantQu
 			s.armIdleTimerLocked()
 		}
 		s.mu.Unlock()
+		cancel()
 		s.notifyStore()
 		return api.TenantQuickAskResponse{}, ErrEmptyRecording
 	}
 	s.cancelIdleTimerLocked()
+	prevCancel := s.reqCancel
+	s.reqGen++
+	gen := s.reqGen
+	s.reqCancel = cancel
 	s.snap.Beat = BeatConnectingMac
 	s.snap.ErrorCode = ""
 	s.snap.ErrorText = ""
 	s.snap.MacAsleep = false
 	s.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		if s.reqGen == gen {
+			s.reqCancel = nil
+		}
+		s.mu.Unlock()
+	}()
 	s.notifyStore()
 
 	wavBytes, err := voicecore.EncodeMonoWAV16(samples, sampleRate)
 	if err != nil {
-		s.failToListening("ENCODE_FAILED", i18n.T("quicktalk.err.request_failed"))
+		s.failToListeningForGen(gen, "ENCODE_FAILED", i18n.T("quicktalk.err.request_failed"))
 		return api.TenantQuickAskResponse{}, err
 	}
 
@@ -635,26 +727,7 @@ func (s *Screen) CommitVoice(ctx context.Context, language string) (api.TenantQu
 	}
 	if cl == nil || !online {
 		s.mu.Lock()
-		s.snap.Beat = BeatListening
-		s.snap.MacAsleep = true
-		s.snap.ErrorCode = "MAC_ASLEEP_VOICE"
-		s.snap.ErrorText = i18n.T("quicktalk.mac_asleep_voice")
-		if s.open {
-			s.armIdleTimerLocked()
-		}
-		s.mu.Unlock()
-		s.notifyStore()
-		return api.TenantQuickAskResponse{}, errors.New("quicktalk: desktop host asleep")
-	}
-
-	tr, err := cl.TranscribeCompanionAudio(ctx, api.CompanionAudioTranscribeRequest{
-		AudioWAVBase64: base64.StdEncoding.EncodeToString(wavBytes),
-		Language:       strings.TrimSpace(language),
-		MimeType:       api.BriefingAudioFormatWAV,
-	})
-	if err != nil {
-		if api.IsHostUnreachableError(err) {
-			s.mu.Lock()
+		if !s.closed && s.reqGen == gen {
 			s.snap.Beat = BeatListening
 			s.snap.MacAsleep = true
 			s.snap.ErrorCode = "MAC_ASLEEP_VOICE"
@@ -662,21 +735,47 @@ func (s *Screen) CommitVoice(ctx context.Context, language string) (api.TenantQu
 			if s.open {
 				s.armIdleTimerLocked()
 			}
+		}
+		s.mu.Unlock()
+		s.notifyStore()
+		return api.TenantQuickAskResponse{}, errors.New("quicktalk: desktop host asleep")
+	}
+
+	tr, err := cl.TranscribeCompanionAudio(reqCtx, api.CompanionAudioTranscribeRequest{
+		AudioWAVBase64: base64.StdEncoding.EncodeToString(wavBytes),
+		Language:       strings.TrimSpace(language),
+		MimeType:       api.BriefingAudioFormatWAV,
+	})
+	if err != nil {
+		if reqCtx.Err() != nil {
+			return api.TenantQuickAskResponse{}, reqCtx.Err()
+		}
+		if api.IsHostUnreachableError(err) {
+			s.mu.Lock()
+			if !s.closed && s.reqGen == gen {
+				s.snap.Beat = BeatListening
+				s.snap.MacAsleep = true
+				s.snap.ErrorCode = "MAC_ASLEEP_VOICE"
+				s.snap.ErrorText = i18n.T("quicktalk.mac_asleep_voice")
+				if s.open {
+					s.armIdleTimerLocked()
+				}
+			}
 			s.mu.Unlock()
 			s.notifyStore()
 			return api.TenantQuickAskResponse{}, err
 		}
-		s.failToListening("TRANSCRIBE_FAILED", i18n.T("quicktalk.err.request_failed"))
+		s.failToListeningForGen(gen, "TRANSCRIBE_FAILED", i18n.T("quicktalk.err.request_failed"))
 		return api.TenantQuickAskResponse{}, err
 	}
 
 	transcript := strings.TrimSpace(tr.Transcript)
 	if transcript == "" {
-		s.failToListening("EMPTY_TRANSCRIPT", i18n.T("quicktalk.err.empty_transcript"))
+		s.failToListeningForGen(gen, "EMPTY_TRANSCRIPT", i18n.T("quicktalk.err.empty_transcript"))
 		return api.TenantQuickAskResponse{}, ErrEmptyTranscript
 	}
 
-	return s.SubmitText(ctx, transcript)
+	return s.submitTextWithGen(reqCtx, gen, transcript)
 }
 
 // SubmitText sends an utterance to POST /v0/tenants/{tenantId}/quick-ask, plays
@@ -688,22 +787,49 @@ func (s *Screen) SubmitText(ctx context.Context, utterance string) (api.TenantQu
 		return api.TenantQuickAskResponse{}, errors.New("quicktalk: utterance is empty")
 	}
 
-	cleanupRec, cleanupPlay, cleanupReq := s.stopAllHandles()
-	cleanupRec()
-	cleanupPlay()
-	cleanupReq()
-
-	reqCtx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		cancel()
 		return api.TenantQuickAskResponse{}, context.Canceled
 	}
+	if s.snap.Beat == BeatConnectingMac {
+		s.mu.Unlock()
+		return api.TenantQuickAskResponse{}, ErrBusy
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
+	prevCancel := s.reqCancel
 	s.cancelIdleTimerLocked()
 	s.reqGen++
 	gen := s.reqGen
 	s.reqCancel = cancel
+	s.snap.Beat = BeatConnectingMac
+	s.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		if s.reqGen == gen {
+			s.reqCancel = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	cleanupRec, _ := s.stopCaptureOnly()
+	cleanupPlay := s.stopPlaybackOnly()
+	cleanupRec()
+	cleanupPlay()
+
+	return s.submitTextWithGen(reqCtx, gen, utt)
+}
+
+func (s *Screen) submitTextWithGen(reqCtx context.Context, gen uint64, utt string) (api.TenantQuickAskResponse, error) {
+	s.mu.Lock()
+	if s.closed || s.reqGen != gen {
+		s.mu.Unlock()
+		return api.TenantQuickAskResponse{}, context.Canceled
+	}
 	source := api.NormalizeQuickAskSource(s.snap.Source)
 	s.snap.Beat = BeatConnectingMac
 	s.snap.LastUtterance = utt
@@ -867,8 +993,12 @@ func (s *Screen) queueOfflineAndShowMacAsleep(ctx context.Context, gen uint64, u
 	}, nil
 }
 
-func (s *Screen) failToListening(code, msg string) {
+func (s *Screen) failToListeningForGen(gen uint64, code, msg string) {
 	s.mu.Lock()
+	if s.closed || s.reqGen != gen {
+		s.mu.Unlock()
+		return
+	}
 	s.snap.Beat = BeatListening
 	s.snap.ErrorCode = code
 	s.snap.ErrorText = msg
@@ -995,6 +1125,18 @@ func (s *Screen) FlushQueue(ctx context.Context) (int, error) {
 	if s.store == nil {
 		return 0, nil
 	}
+	s.mu.Lock()
+	if s.closed || s.flushing {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	s.flushing = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.flushing = false
+		s.mu.Unlock()
+	}()
 	sent, err := s.store.DrainQuickAskOutbox(ctx)
 	s.notifyStore()
 	return sent, err
@@ -1171,11 +1313,11 @@ func (s *Screen) ViewBody(c *ui.Context, appSnap state.Snapshot) {
 			layout.ReadableWrap(c, contentMaxW, func() {
 				ui.Column(c).FillWidth().Padding(12, 16, 18, 16).Gap(12).Children(func() {
 					s.viewHeader(c, qs)
-					s.viewPendingQueueStrip(c, appSnap, qs.PendingQueueCount)
+					s.viewPendingQueueStrip(c, appSnap, qs.PendingQueueCount, m.Width)
 					if voiceBusy && qs.ErrorCode != "VOICE_CALL_ACTIVE" {
 						components.StatusBanner(c, components.ToneInfo, i18n.T("quicktalk.err.voice_call_active"), "", nil)
 					}
-					if qs.Beat == BeatListening && qs.PrefilledFromLink && strings.TrimSpace(s.textDraft) != "" {
+					if qs.Beat == BeatListening && !qs.Recording && qs.PrefilledFromLink && strings.TrimSpace(s.textDraft) != "" {
 						components.StatusBanner(c, components.ToneInfo, i18n.T("quicktalk.prefill_confirm_hint"), "", nil)
 					}
 					if qs.ErrorText != "" {
@@ -1190,7 +1332,7 @@ func (s *Screen) ViewBody(c *ui.Context, appSnap state.Snapshot) {
 		layout.ReadableWrap(c, contentMaxW, func() {
 			ui.Column(c).FillWidth().Padding(10, 16, dockBottomPad, 16).Gap(8).
 				Background(t.Surface).BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).Shrink(0).Children(func() {
-				s.viewBottomDock(c, qs, voiceBusy)
+				s.viewBottomDock(c, qs, voiceBusy, m.Width)
 			})
 		})
 	})
@@ -1200,35 +1342,58 @@ func (s *Screen) viewHeader(c *ui.Context, qs Snapshot) {
 	t := c.Theme()
 	beatLbl, beatTone := beatBadge(qs)
 
-	ui.Column(c).FillWidth().Gap(6).Children(func() {
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 				ui.Text(c, i18n.T("quicktalk.title")).FontSize(20).FontWeight(700).LetterSpacing(-0.35).TextColor(t.Text).MaxLines(1)
-				ui.Text(c, i18n.T("quicktalk.subtitle")).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
+				ui.Text(c, i18n.T("quicktalk.subtitle")).FontSize(12.5).LineHeight(1.32).TextColor(t.TextMuted).MaxLines(2)
 			})
-			components.StatusDotPill(c, beatLbl, beatTone)
 			closeBtn := components.CompactIconButton(c, i18n.T("common.close"), theme.IconClose, false)
 			if closeBtn.Clicked() {
 				components.HapticLight()
 				s.Dismiss()
 			}
 		})
+		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
+			components.StatusDotPill(c, beatLbl, beatTone)
+		})
 	})
 }
 
-func (s *Screen) viewPendingQueueStrip(c *ui.Context, appSnap state.Snapshot, pending int) {
+func (s *Screen) viewPendingQueueStrip(c *ui.Context, appSnap state.Snapshot, pending int, viewportW float32) {
 	if pending <= 0 {
 		return
 	}
 	canFlush := appSnap.Online && appSnap.Phase == state.PhaseConnected && s.store != nil && s.store.Client() != nil
 	msg := i18n.Tf("quicktalk.queued_count", map[string]any{"count": pending})
 	if canFlush {
-		components.StatusBanner(c, components.ToneInfo, msg, i18n.T("quicktalk.btn.flush_queue"), func() {
+		onFlush := func() {
 			components.HapticLight()
 			s.launchAsync(func() {
 				_, _ = s.FlushQueue(context.Background())
 			})
-		})
+		}
+		if viewportW > 0 && viewportW < 360 {
+			t := c.Theme()
+			ex := theme.Extra(t)
+			ui.Column(c).FillWidth().Background(ex.InfoTint).Radius(14).Padding(10, 12).Gap(8).
+				Role(ui.RoleStatus).Label(msg).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Row(c).Size(24, 24).Radius(12).Background(ex.Info.Alpha(0.15)).
+						AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+						theme.IconBox(c, 13, ex.Info, theme.IconShield)
+					})
+					ui.Text(c, msg).Grow(1).Basis(0).FontSize(13).LineHeight(1.35).TextColor(t.Text)
+				})
+				flushBtn := components.CompactSecondaryButton(c, i18n.T("quicktalk.btn.flush_queue"), theme.IconSend, false)
+				flushBtn.FillWidth()
+				if flushBtn.Clicked() {
+					onFlush()
+				}
+			})
+			return
+		}
+		components.StatusBanner(c, components.ToneInfo, msg, i18n.T("quicktalk.btn.flush_queue"), onFlush)
 		return
 	}
 	components.StatusBanner(c, components.ToneWarning, msg, "", nil)
@@ -1240,7 +1405,7 @@ func (s *Screen) viewBeatBody(c *ui.Context, qs Snapshot) {
 
 	if strings.TrimSpace(qs.LastUtterance) != "" && qs.Beat != BeatListening {
 		ui.Column(c).FillWidth().Padding(10, 14).Radius(14).Background(ex.MutedBg).Gap(3).Children(func() {
-			ui.Text(c, i18n.T("quicktalk.you_said")).FontSize(11).FontWeight(600).TextColor(ex.TextSubtle)
+			ui.Text(c, i18n.T("quicktalk.you_said")).FontSize(11).FontWeight(600).TextColor(t.TextMuted)
 			ui.Text(c, qs.LastUtterance).FontSize(13.5).LineHeight(1.38).TextColor(t.Text)
 		})
 	}
@@ -1264,7 +1429,7 @@ func (s *Screen) viewBeatBody(c *ui.Context, qs Snapshot) {
 		card := ui.Column(c).FillWidth().Padding(16, 16).Radius(18).Background(t.Surface).Gap(10)
 		components.ApplyCardElevation(card, t)
 		card.Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 					components.AvatarBadge(c, i18n.T("quicktalk.reply_label"), 26)
 					ui.Text(c, i18n.T("quicktalk.reply_label")).FontSize(13.5).FontWeight(600).TextColor(t.Text)
@@ -1313,6 +1478,9 @@ func (s *Screen) viewBeatBody(c *ui.Context, qs Snapshot) {
 					lvl = 1
 				}
 				trackBg := ex.MutedBg
+				if t.Dark {
+					trackBg = t.Border
+				}
 				fillCol := ex.Brand
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 					ui.Box(c).Grow(1).Basis(0).Height(10).Radius(5).
@@ -1335,14 +1503,15 @@ func (s *Screen) viewBeatBody(c *ui.Context, qs Snapshot) {
 	}
 }
 
-func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
+func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool, viewportW float32) {
+	compact := viewportW > 0 && viewportW < 340
 	switch qs.Beat {
 	case BeatConnectingMac:
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			busyBtn := components.PrimaryTouchButton(c, i18n.T("quicktalk.beat.connecting"), true)
 			busyBtn.Grow(1).Basis(0).MinHeight(primaryTalkButtonMinHeight)
 			cancelBtn := components.SecondaryTouchButton(c, i18n.T("common.cancel"), false)
-			cancelBtn.MinHeight(primaryTalkButtonMinHeight)
+			cancelBtn.MinHeight(primaryTalkButtonMinHeight).Shrink(0)
 			if cancelBtn.Clicked() {
 				components.HapticLight()
 				s.ResetForSpeakingAgain()
@@ -1354,6 +1523,9 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 			if qs.AudioPlaying {
 				stopBtn := components.DangerTouchButton(c, i18n.T("quicktalk.btn.stop_audio"), false)
 				stopBtn.Grow(1).Basis(0).MinHeight(primaryTalkButtonMinHeight)
+				if compact {
+					stopBtn.Padding(10, 12)
+				}
 				if stopBtn.Clicked() {
 					components.HapticLight()
 					s.StopAudio()
@@ -1361,6 +1533,9 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 			} else {
 				againBtn := components.PrimaryTouchButton(c, i18n.T("quicktalk.btn.ask_again"), false)
 				againBtn.Grow(1).Basis(0).MinHeight(primaryTalkButtonMinHeight)
+				if compact {
+					againBtn.Padding(10, 12)
+				}
 				if againBtn.Clicked() {
 					components.HapticLight()
 					s.ResetForSpeakingAgain()
@@ -1368,7 +1543,10 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 			}
 			if qs.RoomID != "" && s.onOpenRoom != nil {
 				chatBtn := components.SecondaryTouchButton(c, i18n.T("quicktalk.btn.open_chat"), false)
-				chatBtn.Grow(1).Basis(0).MinHeight(dockActionMinHeight)
+				chatBtn.Grow(1).Basis(0).MinHeight(primaryTalkButtonMinHeight)
+				if compact {
+					chatBtn.Padding(10, 12)
+				}
 				if chatBtn.Clicked() {
 					components.HapticLight()
 					roomID := qs.RoomID
@@ -1382,13 +1560,19 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			againBtn := components.PrimaryTouchButton(c, i18n.T("quicktalk.btn.ask_again"), false)
 			againBtn.Grow(1).Basis(0).MinHeight(primaryTalkButtonMinHeight)
+			if compact {
+				againBtn.Padding(10, 12)
+			}
 			if againBtn.Clicked() {
 				components.HapticLight()
 				s.ResetForSpeakingAgain()
 			}
 			if qs.RoomID != "" && s.onOpenRoom != nil {
 				chatBtn := components.SecondaryTouchButton(c, i18n.T("quicktalk.btn.open_chat"), false)
-				chatBtn.Grow(1).Basis(0).MinHeight(dockActionMinHeight)
+				chatBtn.Grow(1).Basis(0).MinHeight(primaryTalkButtonMinHeight)
+				if compact {
+					chatBtn.Padding(10, 12)
+				}
 				if chatBtn.Clicked() {
 					components.HapticLight()
 					roomID := qs.RoomID
@@ -1407,12 +1591,12 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 				if sendVoiceBtn.Clicked() {
 					components.HapticSuccess()
 					lang := i18n.ActiveLocale()
-					s.launchAsync(func() {
+					s.launchAction(func() {
 						_, _ = s.CommitVoice(context.Background(), lang)
 					})
 				}
 				cancelBtn := components.SecondaryTouchButton(c, i18n.T("common.cancel"), false)
-				cancelBtn.MinHeight(primaryTalkButtonMinHeight)
+				cancelBtn.MinHeight(primaryTalkButtonMinHeight).Shrink(0)
 				if cancelBtn.Clicked() {
 					components.HapticLight()
 					s.CancelListening()
@@ -1426,7 +1610,7 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 			micBtn.FillWidth().MinHeight(primaryTalkButtonMinHeight)
 			if micBtn.Clicked() && !voiceBusy {
 				components.HapticLight()
-				s.launchAsync(func() {
+				s.launchAction(func() {
 					_ = s.StartListening(context.Background())
 				})
 			}
@@ -1441,7 +1625,7 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 				if sendBtn.Clicked() && canSend {
 					components.HapticLight()
 					utt := strings.TrimSpace(s.textDraft)
-					s.launchAsync(func() {
+					s.launchAction(func() {
 						_, _ = s.SubmitText(context.Background(), utt)
 					})
 				}

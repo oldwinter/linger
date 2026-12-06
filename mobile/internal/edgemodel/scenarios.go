@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
 // --- Scenario A: Offline Voice-to-Structured Pocket Notes ---
@@ -357,31 +358,31 @@ func normalizeTodos(in []string) []string {
 // --- Scenario C: Commute One-Hand Decision Card Risk Triage (<500ms) ---
 
 type riskPattern struct {
-	name   string
-	re     *regexp.Regexp
-	weight int
-	bullet string
+	name      string
+	re        *regexp.Regexp
+	weight    int
+	bulletKey string
 }
 
 var (
 	highRiskPatterns = []riskPattern{
-		{"recursive_delete", regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\brmdir\s+/s`), 85, "Destructive recursive file deletion detected"},
-		{"privilege_escalation", regexp.MustCompile(`(?i)\bsudo\b|\bdoas\b|\bchmod\s+777\b|\bchown\s+-R\b`), 75, "Elevated root or broad filesystem permission change"},
-		{"remote_pipe_exec", regexp.MustCompile(`(?i)(?:curl|wget)[^|\n]+\|\s*(?:sh|bash|zsh|python)`), 90, "Pipes remote script directly into a shell"},
-		{"destructive_sql", regexp.MustCompile(`(?i)\b(?:drop\s+table|drop\s+database|truncate\s+table|delete\s+from\s+[a-z0-9_."` + "`" + `]+\s*(?:;|$))`), 85, "Destructive database statement may erase data"},
-		{"force_git", regexp.MustCompile(`(?i)\bgit\s+(?:push\s+.*(?:--force|-f\b)|reset\s+--hard|clean\s+-[a-z]*f)`), 75, "Force Git operation can rewrite or discard history"},
-		{"disk_wipe", regexp.MustCompile(`(?i)\b(?:mkfs|dd\s+if=|diskutil\s+erase)`), 95, "Low-level disk or block device write"},
-		{"secret_access", regexp.MustCompile(`(?i)(?:(?:^|[/\\\s"'])(\.env(?:\.[^\s"']*)?|\.lingerx|\.orca|\.ssh|\.gnupg|\.kube|\.netrc|\.npmrc|\.pypirc|\.git-credentials)(?:\b|[/\\])|\bcredentials?\.json\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|/etc/shadow|\bkeychains?\b|\.aws[/\\]credentials|\.(?:pem|key|p8|p12)\b)`), 75, "Accesses sensitive credentials or secret key files"},
-		{"prod_mutation", regexp.MustCompile(`(?i)\b(?:production|prod)\b.*(?:migrat|deploy|delete|drop|apply|push)`), 68, "Mutates a production environment or cluster"},
+		{"recursive_delete", regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\brmdir\s+/s`), 85, "edge.triage.bullet.recursive_delete"},
+		{"privilege_escalation", regexp.MustCompile(`(?i)\bsudo\b|\bdoas\b|\bchmod\s+777\b|\bchown\s+-R\b`), 75, "edge.triage.bullet.privilege_escalation"},
+		{"remote_pipe_exec", regexp.MustCompile(`(?i)(?:curl|wget)[^|\n]+\|\s*(?:sh|bash|zsh|python)`), 90, "edge.triage.bullet.remote_pipe_exec"},
+		{"destructive_sql", regexp.MustCompile(`(?i)\b(?:drop\s+table|drop\s+database|truncate\s+table|delete\s+from\s+[a-z0-9_."` + "`" + `]+\s*(?:;|$))`), 85, "edge.triage.bullet.destructive_sql"},
+		{"force_git", regexp.MustCompile(`(?i)\bgit\s+(?:push\s+.*(?:--force|-f\b)|reset\s+--hard|clean\s+-[a-z]*f)`), 75, "edge.triage.bullet.force_git"},
+		{"disk_wipe", regexp.MustCompile(`(?i)\b(?:mkfs|dd\s+if=|diskutil\s+erase)`), 95, "edge.triage.bullet.disk_wipe"},
+		{"secret_access", regexp.MustCompile(`(?i)(?:(?:^|[/\\\s"'])(\.env(?:\.[^\s"']*)?|\.lingerx|\.orca|\.ssh|\.gnupg|\.kube|\.netrc|\.npmrc|\.pypirc|\.git-credentials)(?:\b|[/\\])|\bcredentials?\.json\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|/etc/shadow|\bkeychains?\b|\.aws[/\\]credentials|\.(?:pem|key|p8|p12)\b)`), 75, "edge.triage.bullet.secret_access"},
+		{"prod_mutation", regexp.MustCompile(`(?i)\b(?:production|prod)\b.*(?:migrat|deploy|delete|drop|apply|push)`), 68, "edge.triage.bullet.prod_mutation"},
 	}
 
 	reviewRiskPatterns = []riskPattern{
-		{"package_install", regexp.MustCompile(`(?i)\b(?:npm|pnpm|yarn|pip|brew|apt|cargo)\s+(?:install|add|upgrade|uninstall)\b`), 35, "Installs or modifies external packages"},
-		{"network_transfer", regexp.MustCompile(`(?i)\b(?:curl|wget|ssh|scp|rsync)\b`), 32, "Performs outbound network or remote host transfer"},
-		{"git_write", regexp.MustCompile(`(?i)\bgit\s+(?:commit|push|merge|rebase|checkout)\b`), 30, "Modifies repository branch or remote state"},
-		{"migration_run", regexp.MustCompile(`(?i)\b(?:migrate|migration|alembic|prisma\s+migrate)\b`), 42, "Runs schema or database migration commands"},
-		{"file_mutation", regexp.MustCompile(`(?i)\b(?:mv|cp|rm|sed\s+-i|tee)\b`), 30, "Writes or removes workspace files"},
-		{"process_kill", regexp.MustCompile(`(?i)\b(?:kill\s+-9|pkill|killall|systemctl\s+restart)\b`), 40, "Terminates or restarts running host processes"},
+		{"package_install", regexp.MustCompile(`(?i)\b(?:npm|pnpm|yarn|pip|brew|apt|cargo)\s+(?:install|add|upgrade|uninstall)\b`), 35, "edge.triage.bullet.package_install"},
+		{"network_transfer", regexp.MustCompile(`(?i)\b(?:curl|wget|ssh|scp|rsync)\b`), 32, "edge.triage.bullet.network_transfer"},
+		{"git_write", regexp.MustCompile(`(?i)\bgit\s+(?:commit|push|merge|rebase|checkout)\b`), 30, "edge.triage.bullet.git_write"},
+		{"migration_run", regexp.MustCompile(`(?i)\b(?:migrate|migration|alembic|prisma\s+migrate)\b`), 42, "edge.triage.bullet.migration_run"},
+		{"file_mutation", regexp.MustCompile(`(?i)\b(?:mv|cp|rm|sed\s+-i|tee)\b`), 30, "edge.triage.bullet.file_mutation"},
+		{"process_kill", regexp.MustCompile(`(?i)\b(?:kill\s+-9|pkill|killall|systemctl\s+restart)\b`), 40, "edge.triage.bullet.process_kill"},
 	}
 
 	safeReadOnlyPatterns = []*regexp.Regexp{
@@ -589,7 +590,7 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 				score = pat.weight
 			}
 			flags = append(flags, pat.name)
-			addBullet(pat.bullet)
+			addBullet(i18n.T(pat.bulletKey))
 		}
 	}
 
@@ -600,7 +601,7 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 				score = pat.weight
 			}
 			flags = append(flags, pat.name)
-			addBullet(pat.bullet)
+			addBullet(i18n.T(pat.bulletKey))
 		}
 	}
 
@@ -608,20 +609,24 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 	if strings.TrimSpace(in.Patch) != "" {
 		files, added, deleted, touchesSensitive := analyzePatchRisk(in.Patch)
 		if files > 0 || added > 0 || deleted > 0 {
-			addBullet(fmt.Sprintf("Patch touches %d file(s) (+%d / -%d lines)", maxInt(files, 1), added, deleted))
+			addBullet(i18n.Tf("edge.triage.bullet.patch_stats", map[string]any{
+				"files":   maxInt(files, 1),
+				"added":   added,
+				"deleted": deleted,
+			}))
 		}
 		if touchesSensitive {
 			if score < 72 {
 				score = 72
 			}
 			flags = append(flags, "sensitive_patch_target")
-			addBullet("Diff modifies auth, security, or config files")
+			addBullet(i18n.T("edge.triage.bullet.sensitive_patch"))
 		} else if deleted >= 40 {
 			if score < 68 {
 				score = 68
 			}
 			flags = append(flags, "large_deletion")
-			addBullet(fmt.Sprintf("Large deletion (%d lines removed) — verify diff", deleted))
+			addBullet(i18n.Tf("edge.triage.bullet.large_deletion", map[string]any{"deleted": deleted}))
 		} else if score < 35 {
 			score = 35
 		}
@@ -633,14 +638,17 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 			score = 75
 		}
 		flags = append(flags, "runtime_script")
-		addBullet("Executes an embedded script payload")
+		addBullet(i18n.T("edge.triage.bullet.runtime_script"))
 	}
 
 	// 4. Kind-specific heuristics for connector writes, OS permissions, GUI clicks, etc.
 	switch in.Kind {
 	case "connector_write":
 		if len(in.Recipients) > 0 {
-			addBullet(fmt.Sprintf("Sends external %s message to %d recipient(s)", nonEmptyStr(in.App, "connector"), len(in.Recipients)))
+			addBullet(i18n.Tf("edge.triage.bullet.connector_recipients", map[string]any{
+				"app":   nonEmptyStr(in.App, i18n.T("decision.connected_apps_default")),
+				"count": len(in.Recipients),
+			}))
 			if len(in.Recipients) >= 4 && score < 65 {
 				score = 65
 				flags = append(flags, "multi_recipient_send")
@@ -649,17 +657,25 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 			}
 		} else if score < 38 {
 			score = 38
-			addBullet(fmt.Sprintf("Performs external write via %s", nonEmptyStr(in.App, "connected app")))
+			addBullet(i18n.Tf("edge.triage.bullet.connector_write", map[string]any{
+				"app": nonEmptyStr(in.App, i18n.T("decision.connected_apps_default")),
+			}))
 		}
 		// Check outgoing body for accidental secrets too.
 		if len(detectSecrets(in.Prompt+" "+in.Input)) > 0 {
 			score = 88
 			flags = append(flags, "secret_in_outbound")
-			addBullet("Potential credential or secret detected in outgoing payload")
+			addBullet(i18n.T("edge.triage.bullet.secret_in_outbound"))
 		}
 	case "computer_permission":
 		if len(in.Permissions) > 0 {
-			addBullet("Grants host OS permission: " + strings.Join(in.Permissions, ", "))
+			localizedPerms := make([]string, 0, len(in.Permissions))
+			for _, perm := range in.Permissions {
+				localizedPerms = append(localizedPerms, i18n.SystemPermissionLabel(perm))
+			}
+			addBullet(i18n.Tf("edge.triage.bullet.computer_permission", map[string]any{
+				"perms": strings.Join(localizedPerms, ", "),
+			}))
 		}
 		if score < 70 {
 			score = 70
@@ -673,7 +689,7 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 					score = 68
 				}
 				flags = append(flags, "shell_compound_or_mutating")
-				addBullet("Contains shell chaining, redirection, or mutating command flags")
+				addBullet(i18n.T("edge.triage.bullet.shell_compound"))
 			} else if score < 30 && strings.TrimSpace(in.Script) == "" && strings.TrimSpace(in.Patch) == "" {
 				isReadOnly := false
 				for _, re := range safeReadOnlyPatterns {
@@ -684,30 +700,34 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 				}
 				if isReadOnly {
 					score = 12
-					addBullet("Read-only or local test command; no destructive flags found")
+					addBullet(i18n.T("edge.triage.bullet.read_only"))
 				} else if strings.Contains(strings.ToLower(in.Tool), "gui") || strings.Contains(strings.ToLower(in.Tool), "click") {
 					score = 36
-					addBullet(fmt.Sprintf("Interacts with desktop app %s", nonEmptyStr(in.App, "UI")))
+					addBullet(i18n.Tf("edge.triage.bullet.gui_app", map[string]any{
+						"app": nonEmptyStr(in.App, "UI"),
+					}))
 				}
 			}
 		}
 	case "herdr_prompt":
 		if strings.TrimSpace(in.Cwd) != "" && len(bullets) < 3 {
-			addBullet("Workspace: " + compactPath(in.Cwd))
+			addBullet(i18n.Tf("edge.triage.bullet.workspace", map[string]any{
+				"path": compactPath(in.Cwd),
+			}))
 		}
 		if strings.Contains(strings.ToLower(in.Prompt), "dry-run") && !strings.Contains(strings.ToLower(in.Prompt), "apply") {
 			if score < 25 {
 				score = 15
-				addBullet("Dry-run check with no destructive changes indicated")
+				addBullet(i18n.T("edge.triage.bullet.dry_run"))
 			}
 		} else if score < 30 {
 			score = 32
-			addBullet("Blocked terminal awaits confirmation before continuing")
+			addBullet(i18n.T("edge.triage.bullet.terminal_wait"))
 		}
 	case "question", "room_creation", "profile_setup_apps", "profile_setup_sources":
 		if score < 20 {
 			score = 15
-			addBullet("Low-impact coordination or preference confirmation")
+			addBullet(i18n.T("edge.triage.bullet.low_impact"))
 		}
 	case "agent_change":
 		if promptFieldRe.MatchString(in.Input) {
@@ -715,25 +735,27 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 				score = 70
 			}
 			flags = append(flags, "agent_prompt_change")
-			addBullet("Modifies agent system instructions or privileged capabilities")
+			addBullet(i18n.T("edge.triage.bullet.agent_prompt_change"))
 		} else if score < 42 {
 			score = 42
-			addBullet("Modifies agent configuration or system instructions")
+			addBullet(i18n.T("edge.triage.bullet.agent_config_change"))
 		}
 	case "external_access_request":
 		if score < 70 {
 			score = 70
 		}
 		flags = append(flags, "external_access_request")
-		addBullet(fmt.Sprintf("Grants %s external access to trigger this agent", nonEmptyStr(in.App, "external")))
+		addBullet(i18n.Tf("edge.triage.bullet.external_access", map[string]any{
+			"app": i18n.ExternalProviderLabel(nonEmptyStr(in.App, "external")),
+		}))
 	}
 
 	// Ensure 1..3 concise bullets always exist.
 	if len(bullets) == 0 {
 		if score <= 25 {
-			addBullet("No destructive shell, network, or secret operations detected")
+			addBullet(i18n.T("edge.triage.bullet.safe_default"))
 		} else {
-			addBullet("Review target command and scope before approving")
+			addBullet(i18n.T("edge.triage.bullet.review_default"))
 		}
 	}
 	if len(bullets) > 3 {
