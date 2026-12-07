@@ -86,6 +86,7 @@ import { LocalModelsKitUpdateBanner } from "./local-models-kit-update";
 import { ModelRow } from "./local-model-row";
 import { DownloadSourceControl } from "./download-source-control";
 import { ModelStorageSummaryRow } from "./model-storage-location";
+import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
 import {
   MakeRoomDialog,
@@ -115,6 +116,7 @@ import {
   localModelsQueryKey,
   localModelsQueryOptions,
   localModelsRefreshMutationKey,
+  localMultimodalStatusQueryOptions,
   refreshLocalComputerModels,
   type LocalModelAction,
   type LocalModelActionInput,
@@ -1307,6 +1309,15 @@ function Library({
     ...tenantAgentAvailabilityQueryOptions(client, tenantId),
     enabled: canManageAgents,
   });
+  const multimodalStatusQuery = useQuery({
+    ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
+    enabled: Boolean(
+      view.available &&
+      view.viewer_is_owner &&
+      !offline &&
+      hasUnifiedMultimodalHost(view),
+    ),
+  });
   const currentActorId = identityQuery.data?.actors.find(
     (candidate) => candidate.tenant_id === tenantId,
   )?.id;
@@ -2103,7 +2114,10 @@ function Library({
               ) : null}
             </section>
           ) : null}
-          <MultimodalBudgetSection view={view} />
+          <MultimodalBudgetSection
+            liveStatus={multimodalStatusQuery.data}
+            view={view}
+          />
           {failure ? (
             <div className="mt-6">
               <FormFeedback tone="danger">
