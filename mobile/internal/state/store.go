@@ -55,66 +55,66 @@ const (
 
 // Snapshot is an immutable read-only copy of AppStore state consumed by views.
 type Snapshot struct {
-	ActiveTab           int
-	Hosts               []config.HostProfile
-	ActiveHost          *config.HostProfile
-	Prefs               config.AppPreferences
-	Phase               ConnectionPhase
-	SSEState            realtime.StreamState
-	Online              bool
-	Suspended           bool
-	BiometricLocked     bool
-	RTTMs               int
-	ActiveVia           string
-	ActiveRouteTier     string
-	ActiveEndpoint      string
-	RelayEncrypted      bool
-	RelayPendingCode    string
-	PushStatus          pushbridge.Status
-	NeedsYouAvailable   bool
-	NeedsYouCounts      api.NeedsYouInboxCounts
-	BlockedTerminals    []api.NeedsYouInboxHerdrTerminalItem
-	WaitingWorkItems    []api.NeedsYouInboxWorkItemEntry
-	SnoozedDecisions    []PendingDecisionItem
-	SnoozedWorkItems    []api.NeedsYouInboxWorkItemEntry
-	SnoozedTerminals    []api.NeedsYouInboxHerdrTerminalItem
-	LastHeartbeat       time.Time
-	StatusMessage       string
-	TransientError      string
-	Discovered          []discovery.DiscoveredHost
-	CompanionStatus     *api.CompanionStatus
-	Identity            *api.CurrentIdentity
-	Tenants             []api.Tenant
-	TenantID            string
-	Rooms               []api.RoomListItem
-	RoomOrganization    config.RoomSidebarOrganization
-	ActiveRuns          []api.RoomRunStatus
-	RunningTasks        []api.TenantRunningTask
-	RunningTasksByRoom  map[string][]api.TenantRunningTask
-	WorkItems           []api.WorkItem
-	Routines            []api.Routine
-	PocketNotes         []api.PocketNote
-	Documents           []api.Document
-	Computers           []api.LocalComputer
-	LocalModels         *api.LocalModelsView
-	CacheStats          cache.CacheStats
-	StreamCursors       map[string]int64
-	PendingPairURI      string
-	PendingDeepLink     string
-	LiveHandoff         *pushbridge.LiveHandoffState
-	PendingQuickAsks    int
-	ComposerReturnSends bool
-	OfflineViewingCache bool
-	Actors              []api.Actor
-	Agents              []api.TenantAgent
-	AgentAvailability   map[string]api.TenantAgentAvailabilitySnapshot
-	SkillManifests      []api.SkillManifest
-	ModelSource         *api.ModelSourceView
-	PendingDecisions    []PendingDecisionItem
-	WorkingRoomIDs      map[string]bool
-	HostProbes          map[string]HostProbeResult
-	CompanionHealth     *api.CompanionHealth
-	CompanionDevices    []api.CompanionDevice
+	ActiveTab                  int
+	Hosts                      []config.HostProfile
+	ActiveHost                 *config.HostProfile
+	Prefs                      config.AppPreferences
+	Phase                      ConnectionPhase
+	SSEState                   realtime.StreamState
+	Online                     bool
+	Suspended                  bool
+	BiometricLocked            bool
+	RTTMs                      int
+	ActiveVia                  string
+	ActiveRouteTier            string
+	ActiveEndpoint             string
+	RelayEncrypted             bool
+	RelayPendingCode           string
+	PushStatus                 pushbridge.Status
+	NeedsYouAvailable          bool
+	NeedsYouCounts             api.NeedsYouInboxCounts
+	BlockedTerminals           []api.NeedsYouInboxHerdrTerminalItem
+	WaitingWorkItems           []api.NeedsYouInboxWorkItemEntry
+	SnoozedDecisions           []PendingDecisionItem
+	SnoozedWorkItems           []api.NeedsYouInboxWorkItemEntry
+	SnoozedTerminals           []api.NeedsYouInboxHerdrTerminalItem
+	LastHeartbeat              time.Time
+	StatusMessage              string
+	TransientError             string
+	Discovered                 []discovery.DiscoveredHost
+	CompanionStatus            *api.CompanionStatus
+	Identity                   *api.CurrentIdentity
+	Tenants                    []api.Tenant
+	TenantID                   string
+	Rooms                      []api.RoomListItem
+	RoomOrganization           config.RoomSidebarOrganization
+	ActiveRuns                 []api.RoomRunStatus
+	RunningTasks               []api.TenantRunningTask
+	RunningTasksByRoom         map[string][]api.TenantRunningTask
+	WorkItems                  []api.WorkItem
+	Routines                   []api.Routine
+	PocketNotes                []api.PocketNote
+	Documents                  []api.Document
+	Computers                  []api.LocalComputer
+	LocalModels                *api.LocalModelsView
+	CacheStats                 cache.CacheStats
+	StreamCursors              map[string]int64
+	PendingPairURI             string
+	PendingDeepLink            string
+	LiveHandoff                *pushbridge.LiveHandoffState
+	PendingQuickAsks           int
+	ComposerReturnSends        bool
+	OfflineViewingCache        bool
+	Actors                     []api.Actor
+	Agents                     []api.TenantAgent
+	AgentAvailability          map[string]api.TenantAgentAvailabilitySnapshot
+	SkillManifests             []api.SkillManifest
+	ModelSource                *api.ModelSourceView
+	PendingDecisions           []PendingDecisionItem
+	WorkingRoomIDs             map[string]bool
+	HostProbes                 map[string]HostProbeResult
+	CompanionHealth            *api.CompanionHealth
+	CompanionDevices           []api.CompanionDevice
 	EdgeStatus                 edgemodel.EngineStatus
 	PendingHandoffs            int
 	Update                     updater.Snapshot
@@ -327,20 +327,20 @@ func NewAppStore(opts Options) *AppStore {
 		sessionLang:           sessLang,
 		orgSyncDebounce:       orgDebounce,
 		studioRefreshDebounce: studioDebounce,
-		phase:             PhaseDisconnected,
-		sseState:          realtime.StateDisconnected,
-		online:            true,
-		biometricLocked:   prefs.BiometricLock,
-		agentAvailability: map[string]api.TenantAgentAvailabilitySnapshot{},
-		roomMessages:      map[string][]api.Message{},
-		roomHasMore:       map[string]bool{},
-		roomNextCursor:    map[string]string{},
-		roomDrafts:        map[string]string{},
-		roomDraftSeq:      map[string]uint64{},
-		runPresEvents:     map[string][]api.RuntimePresentationEvent{},
-		workingRoomIDs:    map[string]bool{},
-		hostProbes:        map[string]HostProbeResult{},
-		edgeModel:         edgemodel.New(prefs.EdgeAI),
+		phase:                 PhaseDisconnected,
+		sseState:              realtime.StateDisconnected,
+		online:                true,
+		biometricLocked:       prefs.BiometricLock,
+		agentAvailability:     map[string]api.TenantAgentAvailabilitySnapshot{},
+		roomMessages:          map[string][]api.Message{},
+		roomHasMore:           map[string]bool{},
+		roomNextCursor:        map[string]string{},
+		roomDrafts:            map[string]string{},
+		roomDraftSeq:          map[string]uint64{},
+		runPresEvents:         map[string][]api.RuntimePresentationEvent{},
+		workingRoomIDs:        map[string]bool{},
+		hostProbes:            map[string]HostProbeResult{},
+		edgeModel:             edgemodel.New(prefs.EdgeAI),
 		pushMgr: pushbridge.NewManager(pushbridge.Options{
 			ConfigStore:             cfgStore,
 			Provider:                opts.PushProvider,
@@ -552,66 +552,66 @@ func (s *AppStore) Snapshot() Snapshot {
 	}
 
 	return Snapshot{
-		ActiveTab:           s.activeTab,
-		Hosts:               hosts,
-		ActiveHost:          activeHost,
-		Prefs:               prefs,
-		Phase:               s.phase,
-		SSEState:            s.sseState,
-		Online:              s.online,
-		Suspended:           s.suspended,
-		BiometricLocked:     s.biometricLocked,
-		RTTMs:               s.rttMs,
-		ActiveVia:           s.activeVia,
-		ActiveRouteTier:     s.activeRouteTier,
-		ActiveEndpoint:      s.activeEndpoint,
-		RelayEncrypted:      s.relayEncrypted,
-		RelayPendingCode:    s.relayPendingCode,
-		PushStatus:          s.pushStatus,
-		NeedsYouAvailable:   s.needsYouAvailable,
-		NeedsYouCounts:      s.needsYouCounts,
-		BlockedTerminals:    append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.blockedTerminals...),
-		WaitingWorkItems:    append([]api.NeedsYouInboxWorkItemEntry(nil), s.waitingWorkItems...),
-		SnoozedDecisions:    append([]PendingDecisionItem(nil), s.snoozedDecisions...),
-		SnoozedWorkItems:    append([]api.NeedsYouInboxWorkItemEntry(nil), s.snoozedWorkItems...),
-		SnoozedTerminals:    append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.snoozedTerminals...),
-		LastHeartbeat:       s.lastHB,
-		StatusMessage:       s.statusMessage,
-		TransientError:      s.transientError,
-		Discovered:          append([]discovery.DiscoveredHost(nil), s.discovered...),
-		CompanionStatus:     compCopy,
-		Identity:            idCopy,
-		Tenants:             append([]api.Tenant(nil), s.tenants...),
-		TenantID:            s.tenantID,
-		Rooms:               append([]api.RoomListItem(nil), s.rooms...),
-		RoomOrganization:    s.loadRoomOrganizationLocked(),
-		ActiveRuns:          append([]api.RoomRunStatus(nil), s.activeRuns...),
-		RunningTasks:        runningTasksCopy,
-		RunningTasksByRoom:  runningTasksByRoomCopy,
-		WorkItems:           append([]api.WorkItem(nil), s.workItems...),
-		Routines:            append([]api.Routine(nil), s.routines...),
-		PocketNotes:         append([]api.PocketNote(nil), s.pocketNotes...),
-		Documents:           append([]api.Document(nil), s.documents...),
-		Computers:           append([]api.LocalComputer(nil), s.computers...),
-		LocalModels:         lmCopy,
-		CacheStats:          s.cacheStats,
-		StreamCursors:       cursors,
-		PendingPairURI:      s.pendingPairURI,
-		PendingDeepLink:     s.pendingDeepLink,
-		LiveHandoff:         liveHandoffCopy,
-		PendingQuickAsks:    s.pendingQuickAsks + len(s.memQuickAsks),
-		ComposerReturnSends: prefs.ComposerReturnSends,
-		OfflineViewingCache: s.offlineViewingCache,
-		Actors:              append([]api.Actor(nil), s.actors...),
-		Agents:              append([]api.TenantAgent(nil), s.agents...),
-		AgentAvailability:   availCopy,
-		SkillManifests:      append([]api.SkillManifest(nil), s.skillManifests...),
-		ModelSource:         msCopy,
-		PendingDecisions:    append([]PendingDecisionItem(nil), s.pendingDecisions...),
-		WorkingRoomIDs:      workingCopy,
-		HostProbes:          probesCopy,
-		CompanionHealth:     healthCopy,
-		CompanionDevices:    append([]api.CompanionDevice(nil), s.companionDevices...),
+		ActiveTab:                  s.activeTab,
+		Hosts:                      hosts,
+		ActiveHost:                 activeHost,
+		Prefs:                      prefs,
+		Phase:                      s.phase,
+		SSEState:                   s.sseState,
+		Online:                     s.online,
+		Suspended:                  s.suspended,
+		BiometricLocked:            s.biometricLocked,
+		RTTMs:                      s.rttMs,
+		ActiveVia:                  s.activeVia,
+		ActiveRouteTier:            s.activeRouteTier,
+		ActiveEndpoint:             s.activeEndpoint,
+		RelayEncrypted:             s.relayEncrypted,
+		RelayPendingCode:           s.relayPendingCode,
+		PushStatus:                 s.pushStatus,
+		NeedsYouAvailable:          s.needsYouAvailable,
+		NeedsYouCounts:             s.needsYouCounts,
+		BlockedTerminals:           append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.blockedTerminals...),
+		WaitingWorkItems:           append([]api.NeedsYouInboxWorkItemEntry(nil), s.waitingWorkItems...),
+		SnoozedDecisions:           append([]PendingDecisionItem(nil), s.snoozedDecisions...),
+		SnoozedWorkItems:           append([]api.NeedsYouInboxWorkItemEntry(nil), s.snoozedWorkItems...),
+		SnoozedTerminals:           append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.snoozedTerminals...),
+		LastHeartbeat:              s.lastHB,
+		StatusMessage:              s.statusMessage,
+		TransientError:             s.transientError,
+		Discovered:                 append([]discovery.DiscoveredHost(nil), s.discovered...),
+		CompanionStatus:            compCopy,
+		Identity:                   idCopy,
+		Tenants:                    append([]api.Tenant(nil), s.tenants...),
+		TenantID:                   s.tenantID,
+		Rooms:                      append([]api.RoomListItem(nil), s.rooms...),
+		RoomOrganization:           s.loadRoomOrganizationLocked(),
+		ActiveRuns:                 append([]api.RoomRunStatus(nil), s.activeRuns...),
+		RunningTasks:               runningTasksCopy,
+		RunningTasksByRoom:         runningTasksByRoomCopy,
+		WorkItems:                  append([]api.WorkItem(nil), s.workItems...),
+		Routines:                   append([]api.Routine(nil), s.routines...),
+		PocketNotes:                append([]api.PocketNote(nil), s.pocketNotes...),
+		Documents:                  append([]api.Document(nil), s.documents...),
+		Computers:                  append([]api.LocalComputer(nil), s.computers...),
+		LocalModels:                lmCopy,
+		CacheStats:                 s.cacheStats,
+		StreamCursors:              cursors,
+		PendingPairURI:             s.pendingPairURI,
+		PendingDeepLink:            s.pendingDeepLink,
+		LiveHandoff:                liveHandoffCopy,
+		PendingQuickAsks:           s.pendingQuickAsks + len(s.memQuickAsks),
+		ComposerReturnSends:        prefs.ComposerReturnSends,
+		OfflineViewingCache:        s.offlineViewingCache,
+		Actors:                     append([]api.Actor(nil), s.actors...),
+		Agents:                     append([]api.TenantAgent(nil), s.agents...),
+		AgentAvailability:          availCopy,
+		SkillManifests:             append([]api.SkillManifest(nil), s.skillManifests...),
+		ModelSource:                msCopy,
+		PendingDecisions:           append([]PendingDecisionItem(nil), s.pendingDecisions...),
+		WorkingRoomIDs:             workingCopy,
+		HostProbes:                 probesCopy,
+		CompanionHealth:            healthCopy,
+		CompanionDevices:           append([]api.CompanionDevice(nil), s.companionDevices...),
 		EdgeStatus:                 s.edgeModel.Status(),
 		PendingHandoffs:            s.pendingHandoffs + len(s.memHandoffs),
 		Update:                     updateSnap,

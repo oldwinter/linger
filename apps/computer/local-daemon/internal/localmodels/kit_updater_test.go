@@ -1784,7 +1784,9 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 
 	downloadStarted := make(chan struct{})
 	downloadReleased := make(chan struct{})
-	var closeOnce sync.Once
+	var downloadStartedFlag atomic.Bool
+	var startOnce sync.Once
+	var releaseOnce sync.Once
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cli/localmodels/channels/next/manifest.json":
@@ -1792,9 +1794,10 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 		case "/cli/localmodels/channels/next/manifest.json.sig":
 			_, _ = w.Write([]byte(sigV2))
 		case "/cli/localmodels/0.1.0.dev120/" + CurrentKitTarget() + ".tgz":
-			closeOnce.Do(func() { close(downloadStarted) })
+			downloadStartedFlag.Store(true)
+			startOnce.Do(func() { close(downloadStarted) })
 			<-r.Context().Done()
-			close(downloadReleased)
+			releaseOnce.Do(func() { close(downloadReleased) })
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1815,11 +1818,30 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 		DisableAutoCheck:   true,
 	})
 
-	var applyFinished atomic.Bool
+	// Observe the terminal failed transition synchronously inside Apply before
+	// defer releaseOp() signals wg.Done(). Asserting a post-return flag set by
+	// the caller goroutine after Apply() returns races with Close() unblocking
+	// as soon as releaseOp() calls wg.Done().
+	var failNotifyFinished atomic.Bool
+	failNotifyStarted := make(chan struct{})
+	allowFailNotifyFinish := make(chan struct{})
+	var failNotifyOnce sync.Once
+	var allowCloseOnce sync.Once
+	releaseFailNotify := func() { allowCloseOnce.Do(func() { close(allowFailNotifyFinish) }) }
+	defer releaseFailNotify()
+	updater.OnStatus(func(st KitUpdateStatus) {
+		if st.State == KitUpdateStateFailed && downloadStartedFlag.Load() {
+			failNotifyOnce.Do(func() {
+				close(failNotifyStarted)
+				<-allowFailNotifyFinish
+				failNotifyFinished.Store(true)
+			})
+		}
+	})
+
 	applyDone := make(chan error, 1)
 	go func() {
 		_, err := updater.Apply(context.Background(), KitApplyOptions{})
-		applyFinished.Store(true)
 		applyDone <- err
 	}()
 
@@ -1829,17 +1851,48 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 		t.Fatal("timed out waiting for download to start")
 	}
 
-	updater.Close()
-	if !applyFinished.Load() {
+	closeDone := make(chan struct{})
+	go func() {
+		updater.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-failNotifyStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Apply to publish failed status during Close")
+	}
+	select {
+	case <-closeDone:
 		t.Fatal("Close() returned before in-flight Apply completed")
+	default:
+	}
+
+	releaseFailNotify()
+
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Close() to return")
+	}
+	if !failNotifyFinished.Load() {
+		t.Fatal("Close() returned before in-flight Apply status cleanup finished")
+	}
+	if got := updater.Status().State; got != KitUpdateStateFailed {
+		t.Fatalf("expected updater status failed after Close(), got %s", got)
 	}
 	select {
 	case <-downloadReleased:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected Close() to cancel in-flight download HTTP request")
 	}
-	if err := <-applyDone; err == nil {
-		t.Fatal("expected Apply to return cancellation error after Close")
+	select {
+	case err := <-applyDone:
+		if err == nil {
+			t.Fatal("expected Apply to return cancellation error after Close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled Apply to return")
 	}
 	if _, err := updater.Check(context.Background(), KitCheckOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected Check after Close to return context.Canceled, got %v", err)
