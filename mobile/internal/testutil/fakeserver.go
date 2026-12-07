@@ -100,6 +100,7 @@ type FakeServer struct {
 	studioState      *StudioServerState
 	lifeAlchemyState *LifeAlchemyServerState
 	phase206State    *Phase206ServerState
+	privacyJuryState *PrivacyJuryServerState
 	c2               *C2FakeServer
 	vnext            *VNextFakeState
 	beforeServe      func(w http.ResponseWriter, r *http.Request) bool
@@ -616,6 +617,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.handlePhase205Routes(w, r):
 		return
 	case f.handlePhase206Routes(w, r):
+		return
+	case f.handlePhase207Routes(w, r):
 		return
 	case path == "/v0/session" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		f.handleSession(w, r)
