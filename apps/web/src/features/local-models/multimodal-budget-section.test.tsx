@@ -4,7 +4,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
-import type { LocalModelsView } from "./local-models-queries";
+import type {
+  LocalModelsView,
+  LocalMultimodalStatusView,
+} from "./local-models-queries";
 import {
   gb,
   labView,
@@ -198,5 +201,85 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       expect(pill.className).toContain("text-(--app-status-danger-text)");
       expect(pill.className).not.toContain("text-app-danger");
     }
+  });
+
+  it("merges live daemon local_media_status and MemoryArbiter soft-yield / burst state when available", () => {
+    const view = mac24GbView({
+      id: "qwen3.5-9b-oq4e",
+      memoryGb: 7.5,
+      name: "Qwen3.5-9B-oQ4e",
+    });
+    const liveStatus: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+      image: {
+        active_model: "flux2-klein-4b",
+        attached: false,
+        idle_ttl_seconds: 60,
+        installed: true,
+        preset_availability: {
+          "flux2-klein-4b": true,
+          "z-image-turbo": true,
+        },
+        running: true,
+      },
+      video: {
+        attached: false,
+        installed: false,
+        running: false,
+      },
+      arbiter: {
+        active_leases: 1,
+        active_multimodal_bytes: gb(10.5),
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_bytes: gb(1.3),
+        queued_waiters: 2,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+        yielded_models: ["Qwen3.5-9B-MLX-4bit"],
+        yielded_to_modality: "image",
+      },
+    };
+
+    const budget = computeUnifiedMultimodalBudget(view, liveStatus);
+    expect(budget).not.toBeNull();
+    expect(budget?.liveConnected).toBe(true);
+    expect(budget?.loadedLlmBytes).toBe(0);
+    expect(budget?.activeMultimodalBytes).toBe(gb(10.5));
+    expect(budget?.activeModelBytes).toBe(gb(11.8));
+    expect(budget?.yieldedToModality).toBe("image");
+    expect(budget?.queuedWaiters).toBe(2);
+    expect(budget?.imagePresets[0].running).toBe(true);
+    expect(budget?.imagePresets[0].installed).toBe(true);
+    expect(budget?.videoPreset.installed).toBe(false);
+
+    render(<MultimodalBudgetSection liveStatus={liveStatus} view={view} />);
+    expect(
+      screen.getByText("Soft-yielded to image (Qwen3.5-9B-MLX-4bit)"),
+    ).toBeVisible();
+    expect(screen.getByText("2 queued")).toBeVisible();
+    expect(screen.getByText("Running · flux2-klein-4b")).toBeVisible();
+    expect(screen.getByText("Not installed")).toBeVisible();
+    expect(screen.getByText("Active multimodal · 10.5 GB")).toBeVisible();
+  });
+
+  it("falls back cleanly to static derivation when live status is unavailable", () => {
+    const view = mac24GbView({
+      id: "qwen3.5-9b-oq4e",
+      memoryGb: 7.5,
+      name: "Qwen3.5-9B-oQ4e",
+    });
+    const budget = computeUnifiedMultimodalBudget(view, {
+      available: false,
+      computer_id: "computer-m6-24gb",
+      online: false,
+    });
+    expect(budget?.liveConnected).toBe(false);
+    expect(budget?.loadedLlmBytes).toBe(gb(7.5));
+    expect(budget?.activeMultimodalBytes).toBe(0);
+    expect(budget?.imageRuntime).toBeNull();
+    expect(budget?.videoRuntime).toBeNull();
   });
 });

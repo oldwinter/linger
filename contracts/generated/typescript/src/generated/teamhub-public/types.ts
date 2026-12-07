@@ -909,6 +909,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read live local multimodal engine and unified-memory arbiter status from an owned Local Computer.
+     * @description Only the Computer owner may read live multimodal status. When the Computer is offline or does not expose local_media_status, returns available=false so the UI falls back to static budget derivation without erroring.
+     */
+    get: operations["getLocalComputerMultimodalStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models": {
     parameters: {
       query?: never;
@@ -8219,6 +8242,51 @@ export interface components {
     };
     LocalModelsKitErrorResponse: {
       error: components["schemas"]["LocalModelsKitError"];
+    };
+    /** @description Live local mflux image generation engine status. */
+    LocalMultimodalImageStatus: {
+      installed: boolean;
+      running: boolean;
+      attached: boolean;
+      active_model?: string;
+      idle_ttl_seconds?: number;
+      preset_availability?: {
+        [key: string]: boolean;
+      };
+    };
+    /** @description Live local Wan2.1 exclusive video generation engine status. */
+    LocalMultimodalVideoStatus: {
+      installed: boolean;
+      running: boolean;
+      attached: boolean;
+      active_model?: string;
+    };
+    /** @description Live unified-memory MemoryArbiter status reported by an online Local Computer. */
+    LocalMultimodalArbiterStatus: {
+      /** Format: int64 */
+      safe_budget_bytes: number;
+      /** Format: int64 */
+      host_total_memory_bytes: number;
+      /** Format: int64 */
+      pinned_bytes: number;
+      /** Format: int64 */
+      loaded_llm_bytes: number;
+      /** Format: int64 */
+      active_multimodal_bytes: number;
+      yielded_to_modality?: string;
+      yielded_models?: string[];
+      active_leases: number;
+      exclusive_active: boolean;
+      queued_waiters: number;
+    };
+    /** @description Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer. */
+    LocalMultimodalStatusView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      available: boolean;
+      image?: components["schemas"]["LocalMultimodalImageStatus"];
+      video?: components["schemas"]["LocalMultimodalVideoStatus"];
+      arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
     };
     LocalModelGpu: {
       index: number;
@@ -17547,6 +17615,33 @@ export interface operations {
       502: components["responses"]["LocalModelsKitRefused"];
       503: components["responses"]["LocalModelsKitRefused"];
       504: components["responses"]["LocalModelsKitRefused"];
+    };
+  };
+  getLocalComputerMultimodalStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live multimodal runtime and MemoryArbiter status (or available=false fallback). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMultimodalStatusView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getLocalComputerModels: {

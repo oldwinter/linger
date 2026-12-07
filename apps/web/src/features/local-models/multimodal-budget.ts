@@ -1,4 +1,7 @@
-import type { LocalModelsView } from "./local-models-queries";
+import type {
+  LocalModelsView,
+  LocalMultimodalStatusView,
+} from "./local-models-queries";
 
 export const GIB = 1024 ** 3;
 export const MIB = 1024 ** 2;
@@ -27,6 +30,14 @@ export interface MultimodalPresetBudget {
   readonly quant: string;
   readonly peakBytes: number;
   readonly strategy: MultimodalSchedulingStrategy;
+  readonly installed?: boolean;
+  readonly running?: boolean;
+}
+
+export interface MultimodalRuntimeLiveState {
+  readonly installed: boolean;
+  readonly running: boolean;
+  readonly activeModel: string | null;
 }
 
 export interface UnifiedMultimodalBudget {
@@ -36,6 +47,7 @@ export interface UnifiedMultimodalBudget {
   readonly pinnedBytes: number;
   readonly loadedLlmBytes: number;
   readonly loadedLlmNames: readonly string[];
+  readonly activeMultimodalBytes: number;
   readonly activeModelBytes: number;
   readonly headroomBytes: number;
   readonly nearSafeCeiling: boolean;
@@ -43,12 +55,31 @@ export interface UnifiedMultimodalBudget {
   readonly safeCeilingPercent: number;
   readonly pinnedPercent: number;
   readonly llmPercent: number;
+  readonly multimodalPercent: number;
   readonly hostReservePercent: number;
+  readonly liveConnected: boolean;
+  readonly activeLeases: number;
+  readonly exclusiveActive: boolean;
+  readonly queuedWaiters: number;
+  readonly yieldedToModality: string | null;
+  readonly yieldedModels: readonly string[];
+  readonly imageRuntime: MultimodalRuntimeLiveState | null;
+  readonly videoRuntime: MultimodalRuntimeLiveState | null;
   readonly imagePresets: readonly [
     MultimodalPresetBudget,
     MultimodalPresetBudget,
   ];
   readonly videoPreset: MultimodalPresetBudget;
+}
+
+/** Returns true when a Computer exposes a unified memory pool or MLX/oMLX runtime. */
+export function hasUnifiedMultimodalHost(view: LocalModelsView): boolean {
+  if (!view.available) return false;
+  const hasUnifiedPool = view.pools.some((pool) => pool.kind === "unified");
+  const hasMlxModel = view.models.some(
+    (entry) => entry.model.engine === "omlx" || entry.model.engine === "mlx",
+  );
+  return hasUnifiedPool || hasMlxModel;
 }
 
 function deriveSafeCeilingBytes(
@@ -111,27 +142,40 @@ function evaluateExclusiveStrategy(
  */
 export function computeUnifiedMultimodalBudget(
   view: LocalModelsView,
+  liveStatus?: LocalMultimodalStatusView | null,
 ): UnifiedMultimodalBudget | null {
-  if (!view.available) return null;
-
-  const unifiedPool = view.pools.find((pool) => pool.kind === "unified");
-  const hasMlxModel = view.models.some(
-    (entry) => entry.model.engine === "omlx" || entry.model.engine === "mlx",
-  );
-  if (!unifiedPool && !hasMlxModel) {
+  if (!hasUnifiedMultimodalHost(view)) {
     return null;
   }
 
+  const unifiedPool = view.pools.find((pool) => pool.kind === "unified");
+  const liveConnected = Boolean(liveStatus?.online && liveStatus?.available);
+  const liveArbiter = liveConnected ? liveStatus?.arbiter : undefined;
+  const liveImage = liveConnected ? liveStatus?.image : undefined;
+  const liveVideo = liveConnected ? liveStatus?.video : undefined;
+
   const hostRamBytes = view.computer.host?.ram_total_bytes ?? 0;
   const poolTotalBytes = unifiedPool?.total_bytes ?? 0;
-  const totalBytes = Math.max(hostRamBytes, poolTotalBytes) || 24 * GIB;
-  const safeCeilingBytes = deriveSafeCeilingBytes(totalBytes, poolTotalBytes);
+  const liveHostTotalBytes = liveArbiter?.host_total_memory_bytes ?? 0;
+  const totalBytes =
+    (liveHostTotalBytes > 0
+      ? liveHostTotalBytes
+      : Math.max(hostRamBytes, poolTotalBytes)) || 24 * GIB;
+  const liveSafeCeilingBytes = liveArbiter?.safe_budget_bytes ?? 0;
+  const safeCeilingBytes =
+    liveSafeCeilingBytes > 0
+      ? liveSafeCeilingBytes
+      : deriveSafeCeilingBytes(totalBytes, poolTotalBytes);
   const hostReserveBytes = Math.max(0, totalBytes - safeCeilingBytes);
 
   const componentBytes = (unifiedPool?.holders ?? [])
     .filter((holder) => holder.kind === "component")
     .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
-  const pinnedBytes = Math.max(PINNED_RETRIEVAL_BYTES, componentBytes);
+  const livePinnedBytes = liveArbiter?.pinned_bytes ?? 0;
+  const pinnedBytes =
+    livePinnedBytes > 0
+      ? livePinnedBytes
+      : Math.max(PINNED_RETRIEVAL_BYTES, componentBytes);
 
   const loadedModels = view.models.filter(
     (entry) => entry.model.state === "loaded",
@@ -143,13 +187,27 @@ export function computeUnifiedMultimodalBudget(
   const loadedLlmBytesFromPool = (unifiedPool?.holders ?? [])
     .filter((holder) => holder.kind === "model")
     .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
-  const loadedLlmBytes =
+  const snapshotLlmBytes =
     loadedLlmBytesFromModels > 0
       ? loadedLlmBytesFromModels
       : loadedLlmBytesFromPool;
-  const loadedLlmNames = loadedModels.map((entry) => entry.model.name);
+  const yieldedToModality = liveArbiter?.yielded_to_modality?.trim() || null;
+  const yieldedModels = liveArbiter?.yielded_models ?? [];
+  const loadedLlmBytes =
+    liveArbiter &&
+    (liveArbiter.loaded_llm_bytes > 0 || Boolean(yieldedToModality))
+      ? Math.max(0, liveArbiter.loaded_llm_bytes)
+      : snapshotLlmBytes;
+  const loadedLlmNames =
+    yieldedToModality && loadedLlmBytes === 0
+      ? []
+      : loadedModels.map((entry) => entry.model.name);
 
-  const activeModelBytes = pinnedBytes + loadedLlmBytes;
+  const activeMultimodalBytes = Math.max(
+    0,
+    liveArbiter?.active_multimodal_bytes ?? 0,
+  );
+  const activeModelBytes = pinnedBytes + loadedLlmBytes + activeMultimodalBytes;
   const headroomBytes = Math.max(0, safeCeilingBytes - activeModelBytes);
   const overSafeCeiling = activeModelBytes > safeCeilingBytes;
   const nearSafeCeiling =
@@ -160,8 +218,30 @@ export function computeUnifiedMultimodalBudget(
 
   const pinnedPercent = toPct(pinnedBytes);
   const llmPercent = Math.min(100 - pinnedPercent, toPct(loadedLlmBytes));
+  const multimodalPercent = Math.min(
+    Math.max(0, 100 - pinnedPercent - llmPercent),
+    toPct(activeMultimodalBytes),
+  );
   const safeCeilingPercent = toPct(safeCeilingBytes);
   const hostReservePercent = Math.max(0, 100 - safeCeilingPercent);
+
+  const presetInstalled = (presetId: string): boolean | undefined => {
+    if (!liveImage) return undefined;
+    if (
+      liveImage.preset_availability &&
+      Object.prototype.hasOwnProperty.call(
+        liveImage.preset_availability,
+        presetId,
+      )
+    ) {
+      return Boolean(liveImage.preset_availability[presetId]);
+    }
+    return liveImage.installed;
+  };
+  const presetRunning = (presetId: string): boolean | undefined => {
+    if (!liveImage) return undefined;
+    return Boolean(liveImage.running && liveImage.active_model === presetId);
+  };
 
   const imagePresets: readonly [
     MultimodalPresetBudget,
@@ -178,6 +258,8 @@ export function computeUnifiedMultimodalBudget(
         FLUX2_KLEIN_4B_PEAK_BYTES,
         safeCeilingBytes,
       ),
+      installed: presetInstalled("flux2-klein-4b"),
+      running: presetRunning("flux2-klein-4b"),
     },
     {
       id: "z-image-turbo",
@@ -190,6 +272,8 @@ export function computeUnifiedMultimodalBudget(
         Z_IMAGE_TURBO_PEAK_BYTES,
         safeCeilingBytes,
       ),
+      installed: presetInstalled("z-image-turbo"),
+      running: presetRunning("z-image-turbo"),
     },
   ];
 
@@ -203,6 +287,8 @@ export function computeUnifiedMultimodalBudget(
       WAN21_T2V_1_3B_PEAK_BYTES,
       safeCeilingBytes,
     ),
+    installed: liveVideo ? liveVideo.installed : undefined,
+    running: liveVideo ? liveVideo.running : undefined,
   };
 
   return {
@@ -212,6 +298,7 @@ export function computeUnifiedMultimodalBudget(
     pinnedBytes,
     loadedLlmBytes,
     loadedLlmNames,
+    activeMultimodalBytes,
     activeModelBytes,
     headroomBytes,
     nearSafeCeiling,
@@ -219,7 +306,28 @@ export function computeUnifiedMultimodalBudget(
     safeCeilingPercent,
     pinnedPercent,
     llmPercent,
+    multimodalPercent,
     hostReservePercent,
+    liveConnected,
+    activeLeases: liveArbiter?.active_leases ?? 0,
+    exclusiveActive: Boolean(liveArbiter?.exclusive_active),
+    queuedWaiters: liveArbiter?.queued_waiters ?? 0,
+    yieldedToModality,
+    yieldedModels,
+    imageRuntime: liveImage
+      ? {
+          installed: liveImage.installed,
+          running: liveImage.running,
+          activeModel: liveImage.active_model?.trim() || null,
+        }
+      : null,
+    videoRuntime: liveVideo
+      ? {
+          installed: liveVideo.installed,
+          running: liveVideo.running,
+          activeModel: liveVideo.active_model?.trim() || null,
+        }
+      : null,
     imagePresets,
     videoPreset,
   };

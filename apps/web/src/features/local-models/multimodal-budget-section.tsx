@@ -5,10 +5,14 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { localModelsMessages as m } from "./local-models.messages";
-import type { LocalModelsView } from "./local-models-queries";
+import type {
+  LocalModelsView,
+  LocalMultimodalStatusView,
+} from "./local-models-queries";
 import { formatGigabytes } from "./local-models-rules";
 import {
   computeUnifiedMultimodalBudget,
+  type MultimodalRuntimeLiveState,
   type MultimodalSchedulingStrategy,
 } from "./multimodal-budget";
 
@@ -59,13 +63,61 @@ function StrategyPill({
   );
 }
 
+function modalityLabel(modality: string, t: Translate): string {
+  switch (modality.toLowerCase()) {
+    case "image":
+      return t(m.multimodalModalityImage);
+    case "video":
+      return t(m.multimodalModalityVideo);
+    case "audio":
+      return t(m.multimodalModalityAudio);
+    default:
+      return modality;
+  }
+}
+
+function runtimePillProps(
+  runtime: MultimodalRuntimeLiveState,
+  t: Translate,
+): { className: string; label: string } {
+  if (runtime.running) {
+    return {
+      className:
+        "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
+      label: runtime.activeModel
+        ? t(m.multimodalRuntimeRunningModel, { model: runtime.activeModel })
+        : t(m.multimodalStrategyActive),
+    };
+  }
+  if (runtime.installed) {
+    return {
+      className:
+        "bg-(--app-status-success-surface) text-(--app-status-success-text)",
+      label: t(m.multimodalRuntimeReady),
+    };
+  }
+  return {
+    className: "bg-muted text-muted-foreground",
+    label: t(m.multimodalRuntimeNotInstalled),
+  };
+}
+
 /**
  * Compact real-time unified memory multimodal budget bar and modality group
  * cards for Apple Silicon / unified-memory Computers.
  */
-export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
+export function MultimodalBudgetSection({
+  liveStatus,
+  view,
+}: {
+  liveStatus?: LocalMultimodalStatusView | null;
+  view: LocalModelsView;
+}) {
   const t = useT();
-  const budget = useMemo(() => computeUnifiedMultimodalBudget(view), [view]);
+  const budget = useMemo(
+    () => computeUnifiedMultimodalBudget(view, liveStatus),
+    [liveStatus, view],
+  );
 
   if (!budget) return null;
 
@@ -74,8 +126,26 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
   const totalText = formatGigabytes(budget.totalBytes, t);
   const pinnedText = formatGigabytes(budget.pinnedBytes, t);
   const llmText = formatGigabytes(budget.loadedLlmBytes, t);
+  const activeBurstText = formatGigabytes(budget.activeMultimodalBytes, t);
   const reserveText = formatGigabytes(budget.hostReserveBytes, t);
   const headroomText = formatGigabytes(budget.headroomBytes, t);
+
+  const yieldedLabel = budget.yieldedToModality
+    ? budget.yieldedModels.length > 0
+      ? t(m.multimodalArbiterYielded, {
+          modality: modalityLabel(budget.yieldedToModality, t),
+          models: budget.yieldedModels.join(" · "),
+        })
+      : t(m.multimodalArbiterYieldedGeneric, {
+          modality: modalityLabel(budget.yieldedToModality, t),
+        })
+    : null;
+  const imageRuntimePill = budget.imageRuntime
+    ? runtimePillProps(budget.imageRuntime, t)
+    : null;
+  const videoRuntimePill = budget.videoRuntime
+    ? runtimePillProps(budget.videoRuntime, t)
+    : null;
 
   const statusTone = budget.overSafeCeiling
     ? "bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
@@ -106,6 +176,26 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
             {t(m.multimodalBudgetTitle)}
           </h2>
           <StrategyPill className={statusTone} label={statusText} />
+          {yieldedLabel ? (
+            <StrategyPill
+              className="bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+              label={yieldedLabel}
+            />
+          ) : null}
+          {budget.exclusiveActive ? (
+            <StrategyPill
+              className="bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+              label={t(m.multimodalArbiterExclusiveActive)}
+            />
+          ) : null}
+          {budget.queuedWaiters > 0 ? (
+            <StrategyPill
+              className="bg-muted text-muted-foreground"
+              label={t(m.multimodalArbiterQueued, {
+                count: budget.queuedWaiters,
+              })}
+            />
+          ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
           <span className="font-medium text-foreground">
@@ -158,6 +248,15 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
               title={t(m.multimodalLegendLlm, { size: llmText })}
             />
           ) : null}
+          {budget.multimodalPercent > 0 ? (
+            <span
+              className="relative z-10 h-full shrink-0 border-r border-card bg-primary"
+              style={{ width: `${budget.multimodalPercent}%` }}
+              title={t(m.multimodalLegendActiveBurst, {
+                size: activeBurstText,
+              })}
+            />
+          ) : null}
         </div>
         <span
           aria-hidden
@@ -182,6 +281,12 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
           />
           {t(m.multimodalLegendLlm, { size: llmText })}
         </span>
+        {budget.activeMultimodalBytes > 0 ? (
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden className="size-1.5 rounded-full bg-primary" />
+            {t(m.multimodalLegendActiveBurst, { size: activeBurstText })}
+          </span>
+        ) : null}
         <span className="inline-flex items-center gap-1.5">
           <span aria-hidden className="size-1.5 rounded-full bg-app-danger" />
           {t(m.multimodalLegendCeiling, { ceiling: ceilingText })}
@@ -252,6 +357,12 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
             <span className="min-w-0 truncate text-xs font-medium text-foreground">
               {t(m.multimodalGroupImageTitle)}
             </span>
+            {imageRuntimePill ? (
+              <StrategyPill
+                className={imageRuntimePill.className}
+                label={imageRuntimePill.label}
+              />
+            ) : null}
           </div>
           <ul className="mt-1.5 space-y-1">
             {budget.imagePresets.map((preset) => (
@@ -284,10 +395,18 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
             <span className="min-w-0 truncate text-xs font-medium text-foreground">
               {t(m.multimodalGroupVideoTitle)}
             </span>
-            <StrategyPill
-              className={strategyBadgeTone(budget.videoPreset.strategy)}
-              label={strategyLabel(budget.videoPreset.strategy, t)}
-            />
+            <div className="flex shrink-0 items-center gap-1.5">
+              {videoRuntimePill ? (
+                <StrategyPill
+                  className={videoRuntimePill.className}
+                  label={videoRuntimePill.label}
+                />
+              ) : null}
+              <StrategyPill
+                className={strategyBadgeTone(budget.videoPreset.strategy)}
+                label={strategyLabel(budget.videoPreset.strategy, t)}
+              />
+            </div>
           </div>
           <p className="mt-1 flex items-center justify-between gap-2 text-[11px] font-medium text-foreground/85">
             <span className="min-w-0 truncate">{budget.videoPreset.name}</span>
