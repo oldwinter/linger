@@ -43,7 +43,7 @@ func (a *App) refreshPersonalWiki(c *gin.Context) {
 		return
 	}
 	var request httpapi.PersonalWikiRefreshRequest
-	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &request,
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10), &request,
 		"request body must contain one JSON object"); err != nil && !errors.Is(err, io.EOF) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Wiki refresh request is invalid")
 		return
@@ -52,15 +52,27 @@ func (a *App) refreshPersonalWiki(c *gin.Context) {
 	if request.Date != nil {
 		date = request.Date.String()
 	}
-	if wiki.State == "refreshing" {
-		c.JSON(http.StatusAccepted, httpapi.PersonalWikiRefresh{
+	input := document.RequestMemoryWikiRefreshInput{
+		TenantID: wiki.TenantID, OwnerActorID: wiki.OwnerActorID, Date: date,
+	}
+	if request.PageKeys != nil {
+		input.TargetPageKeys = *request.PageKeys
+	}
+	if request.DocumentIds != nil {
+		input.TargetDocumentIDs = *request.DocumentIds
+	}
+	if wiki.State == "refreshing" && len(input.TargetPageKeys) == 0 && len(input.TargetDocumentIDs) == 0 {
+		resp := httpapi.PersonalWikiRefresh{
 			Outcome: httpapi.PersonalWikiRefreshOutcomeInProgress,
-		})
+		}
+		if wiki.LatestRefreshID != "" {
+			id := wiki.LatestRefreshID
+			resp.RefreshId = &id
+		}
+		c.JSON(http.StatusAccepted, resp)
 		return
 	}
-	result, err := a.documents.RequestMemoryWikiRefresh(c.Request.Context(), document.RequestMemoryWikiRefreshInput{
-		TenantID: wiki.TenantID, OwnerActorID: wiki.OwnerActorID, Date: date,
-	})
+	result, err := a.documents.RequestMemoryWikiRefresh(c.Request.Context(), input)
 	if a.writePersonalWikiRefreshError(c, "request Personal Wiki refresh", err) {
 		return
 	}
@@ -70,7 +82,12 @@ func (a *App) refreshPersonalWiki(c *gin.Context) {
 		outcome == httpapi.PersonalWikiRefreshOutcomeNoSources {
 		status = http.StatusOK
 	}
-	c.JSON(status, httpapi.PersonalWikiRefresh{Outcome: outcome})
+	resp := httpapi.PersonalWikiRefresh{Outcome: outcome}
+	if result.Refresh.ID != "" {
+		id := result.Refresh.ID
+		resp.RefreshId = &id
+	}
+	c.JSON(status, resp)
 }
 
 func (a *App) getPersonalKnowledgeGraphVisualization(c *gin.Context) {
@@ -248,7 +265,88 @@ func personalWikiModel(wiki document.PersonalWiki) httpapi.PersonalWiki {
 	if wiki.CurrentRevisionID != "" {
 		model.CurrentRevisionId = &wiki.CurrentRevisionID
 	}
+	if wiki.Diagnostics != nil {
+		model.Diagnostics = personalWikiDiagnosticsModel(wiki.Diagnostics)
+	}
 	return model
+}
+
+func personalWikiDiagnosticsModel(diag *document.WikiRefreshDiagnostics) *httpapi.PersonalWikiDiagnostics {
+	deferredSamples := make([]httpapi.PersonalWikiDeferredSourceSample, 0, len(diag.Sources.DeferredSamples))
+	for _, sample := range diag.Sources.DeferredSamples {
+		deferredSamples = append(deferredSamples, httpapi.PersonalWikiDeferredSourceSample{
+			SourceId:   sample.SourceID,
+			SourceKind: httpapi.PersonalWikiDeferredSourceSampleSourceKind(sample.SourceKind),
+			Title:      sample.Title,
+			Status:     httpapi.PersonalWikiDeferredSourceSampleStatus(sample.Status),
+			Tries:      sample.Tries,
+		})
+	}
+	excludedSamples := make([]httpapi.PersonalWikiExcludedSourceSample, 0, len(diag.Sources.ExcludedSamples))
+	for _, sample := range diag.Sources.ExcludedSamples {
+		item := httpapi.PersonalWikiExcludedSourceSample{
+			DocumentId: sample.DocumentID,
+			Title:      sample.Title,
+			Source:     sample.Source,
+			Reason:     httpapi.PersonalWikiSourceRejectionReason(sample.Reason),
+		}
+		if sample.DecidedAt != nil {
+			decidedAt := *sample.DecidedAt
+			item.DecidedAt = &decidedAt
+		}
+		excludedSamples = append(excludedSamples, item)
+	}
+	out := &httpapi.PersonalWikiDiagnostics{
+		Sources: httpapi.PersonalWikiSourceDiagnostics{
+			UsableCount:     diag.Sources.UsableCount,
+			PublishedCount:  diag.Sources.PublishedCount,
+			PendingCount:    diag.Sources.PendingCount,
+			DeferredCount:   diag.Sources.DeferredCount,
+			ExcludedCount:   diag.Sources.ExcludedCount,
+			DeferredSamples: deferredSamples,
+			ExcludedSamples: excludedSamples,
+		},
+		Collections: httpapi.PersonalWikiCollectionCounts{
+			Projects: diag.Collections.Projects,
+			Topics:   diag.Collections.Topics,
+			Contacts: diag.Collections.Contacts,
+			Clients:  diag.Collections.Clients,
+			Sessions: diag.Collections.Sessions,
+			Total:    diag.Collections.Total,
+		},
+	}
+	if diag.LastSucceededAt != nil {
+		ts := *diag.LastSucceededAt
+		out.LastSucceededAt = &ts
+	}
+	if diag.LastFailedAt != nil {
+		ts := *diag.LastFailedAt
+		out.LastFailedAt = &ts
+	}
+	if diag.LatestRefresh != nil {
+		latest := &httpapi.PersonalWikiDiagnosticsLatestRefresh{
+			Id:                diag.LatestRefresh.ID,
+			Status:            httpapi.PersonalWikiRefreshStatus(diag.LatestRefresh.Status),
+			CreatedAt:         diag.LatestRefresh.CreatedAt,
+			UpdatedAt:         diag.LatestRefresh.UpdatedAt,
+			SourcesDeferred:   diag.LatestRefresh.SourcesDeferred,
+			FollowupRequested: diag.LatestRefresh.FollowupRequested,
+		}
+		if diag.LatestRefresh.Outcome != "" {
+			outcome := httpapi.PersonalWikiRefreshOutcomeKind(diag.LatestRefresh.Outcome)
+			latest.Outcome = &outcome
+		}
+		if diag.LatestRefresh.ErrorCode != "" {
+			code := httpapi.PersonalWikiDispatchFailureReason(diag.LatestRefresh.ErrorCode)
+			latest.ErrorCode = &code
+		}
+		if diag.LatestRefresh.CaptureID != "" {
+			captureID := diag.LatestRefresh.CaptureID
+			latest.CaptureId = &captureID
+		}
+		out.LatestRefresh = latest
+	}
+	return out
 }
 
 func (a *App) writePersonalWikiRefreshError(c *gin.Context, action string, err error) bool {

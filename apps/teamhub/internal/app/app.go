@@ -985,7 +985,11 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool) error {
 		features.schedule(a.roomDocumentSweepJobs(riverWorkers, document.NewRetentionCollector(a.pool), a.documentRuntime != nil, runs(DocumentCommentSweep))...)
 	}
 	if runs(DocumentTextJobs) {
-		documenttext.AddJobWorkers(riverWorkers, documenttext.NewWorker(a.queries, a.documents, a.artifacts, a.documentTextNormalizer, a.logger))
+		textWorker := documenttext.NewWorker(a.queries, a.documents, a.artifacts, a.documentTextNormalizer, a.logger).
+			WithOnReady(func(readyCtx context.Context, tenantID, documentID string) {
+				a.documents.NotifyWikiDocumentFinalized(readyCtx, tenantID, documentID)
+			})
+		documenttext.AddJobWorkers(riverWorkers, textWorker)
 	}
 	river.AddWorker(riverWorkers, &stoppedTaskApprovalsWorker{app: a})
 	river.AddWorker(riverWorkers, a.collaboration.MessageAttachmentExpiryWorker())

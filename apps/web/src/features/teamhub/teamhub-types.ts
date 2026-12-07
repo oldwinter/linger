@@ -147,10 +147,18 @@ export type TeamHubVoiceTranscriptEvent =
 export type TeamHubVoiceTranscriptEventPage =
   components["schemas"]["VoiceTranscriptEventPage"];
 export type TeamHubPersonalWiki = components["schemas"]["PersonalWiki"];
+export type TeamHubPersonalWikiDiagnostics =
+  components["schemas"]["PersonalWikiDiagnostics"];
+export type TeamHubPersonalWikiDispatchFailureReason =
+  components["schemas"]["PersonalWikiDispatchFailureReason"];
+export type TeamHubPersonalWikiSourceRejectionReason =
+  components["schemas"]["PersonalWikiSourceRejectionReason"];
 export type TeamHubPersonalWikiRefresh =
   components["schemas"]["PersonalWikiRefresh"];
 export type TeamHubPersonalWikiRefreshOutcome =
   components["schemas"]["PersonalWikiRefreshOutcome"];
+export type TeamHubPersonalWikiRefreshRequest =
+  components["schemas"]["PersonalWikiRefreshRequest"];
 export type TeamHubWikiPageDisplayState =
   components["schemas"]["WikiPageDisplayState"];
 export type TeamHubWikiPageDisplayStateEntry =

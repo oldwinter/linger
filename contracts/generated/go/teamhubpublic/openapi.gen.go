@@ -5567,6 +5567,81 @@ func (e PersonalProfileTimelineEntryKind) Valid() bool {
 	}
 }
 
+// Defines values for PersonalWikiDeferredSourceSampleSourceKind.
+const (
+	PersonalWikiDeferredSourceSampleSourceKindDocument PersonalWikiDeferredSourceSampleSourceKind = "document"
+	PersonalWikiDeferredSourceSampleSourceKindSession  PersonalWikiDeferredSourceSampleSourceKind = "session"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDeferredSourceSampleSourceKind enum.
+func (e PersonalWikiDeferredSourceSampleSourceKind) Valid() bool {
+	switch e {
+	case PersonalWikiDeferredSourceSampleSourceKindDocument:
+		return true
+	case PersonalWikiDeferredSourceSampleSourceKindSession:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiDeferredSourceSampleStatus.
+const (
+	PersonalWikiDeferredSourceSampleStatusPending   PersonalWikiDeferredSourceSampleStatus = "pending"
+	PersonalWikiDeferredSourceSampleStatusUnsettled PersonalWikiDeferredSourceSampleStatus = "unsettled"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDeferredSourceSampleStatus enum.
+func (e PersonalWikiDeferredSourceSampleStatus) Valid() bool {
+	switch e {
+	case PersonalWikiDeferredSourceSampleStatusPending:
+		return true
+	case PersonalWikiDeferredSourceSampleStatusUnsettled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiDispatchFailureReason.
+const (
+	PersonalWikiDispatchFailureReasonCandidateInvalid      PersonalWikiDispatchFailureReason = "candidate_invalid"
+	PersonalWikiDispatchFailureReasonCandidateUnavailable  PersonalWikiDispatchFailureReason = "candidate_unavailable"
+	PersonalWikiDispatchFailureReasonComputerOffline       PersonalWikiDispatchFailureReason = "computer_offline"
+	PersonalWikiDispatchFailureReasonObjectMismatch        PersonalWikiDispatchFailureReason = "object_mismatch"
+	PersonalWikiDispatchFailureReasonObjectUnavailable     PersonalWikiDispatchFailureReason = "object_unavailable"
+	PersonalWikiDispatchFailureReasonRuntimeAuthRequired   PersonalWikiDispatchFailureReason = "runtime_auth_required"
+	PersonalWikiDispatchFailureReasonRuntimeIncompatible   PersonalWikiDispatchFailureReason = "runtime_incompatible"
+	PersonalWikiDispatchFailureReasonRuntimeUnavailable    PersonalWikiDispatchFailureReason = "runtime_unavailable"
+	PersonalWikiDispatchFailureReasonSettlementUnavailable PersonalWikiDispatchFailureReason = "settlement_unavailable"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDispatchFailureReason enum.
+func (e PersonalWikiDispatchFailureReason) Valid() bool {
+	switch e {
+	case PersonalWikiDispatchFailureReasonCandidateInvalid:
+		return true
+	case PersonalWikiDispatchFailureReasonCandidateUnavailable:
+		return true
+	case PersonalWikiDispatchFailureReasonComputerOffline:
+		return true
+	case PersonalWikiDispatchFailureReasonObjectMismatch:
+		return true
+	case PersonalWikiDispatchFailureReasonObjectUnavailable:
+		return true
+	case PersonalWikiDispatchFailureReasonRuntimeAuthRequired:
+		return true
+	case PersonalWikiDispatchFailureReasonRuntimeIncompatible:
+		return true
+	case PersonalWikiDispatchFailureReasonRuntimeUnavailable:
+		return true
+	case PersonalWikiDispatchFailureReasonSettlementUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalWikiFailureReason.
 const (
 	PersonalWikiFailureReasonComputerOffline     PersonalWikiFailureReason = "computer_offline"
@@ -5609,6 +5684,51 @@ func (e PersonalWikiRefreshOutcome) Valid() bool {
 	case PersonalWikiRefreshOutcomeInProgress:
 		return true
 	case PersonalWikiRefreshOutcomeNoSources:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiRefreshOutcomeKind.
+const (
+	PersonalWikiRefreshOutcomeKindApplied    PersonalWikiRefreshOutcomeKind = "applied"
+	PersonalWikiRefreshOutcomeKindConflicted PersonalWikiRefreshOutcomeKind = "conflicted"
+	PersonalWikiRefreshOutcomeKindFailed     PersonalWikiRefreshOutcomeKind = "failed"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRefreshOutcomeKind enum.
+func (e PersonalWikiRefreshOutcomeKind) Valid() bool {
+	switch e {
+	case PersonalWikiRefreshOutcomeKindApplied:
+		return true
+	case PersonalWikiRefreshOutcomeKindConflicted:
+		return true
+	case PersonalWikiRefreshOutcomeKindFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiRefreshStatus.
+const (
+	PersonalWikiRefreshStatusConflicted PersonalWikiRefreshStatus = "conflicted"
+	PersonalWikiRefreshStatusFailed     PersonalWikiRefreshStatus = "failed"
+	PersonalWikiRefreshStatusSettled    PersonalWikiRefreshStatus = "settled"
+	PersonalWikiRefreshStatusStaging    PersonalWikiRefreshStatus = "staging"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRefreshStatus enum.
+func (e PersonalWikiRefreshStatus) Valid() bool {
+	switch e {
+	case PersonalWikiRefreshStatusConflicted:
+		return true
+	case PersonalWikiRefreshStatusFailed:
+		return true
+	case PersonalWikiRefreshStatusSettled:
+		return true
+	case PersonalWikiRefreshStatusStaging:
 		return true
 	default:
 		return false
@@ -5687,6 +5807,39 @@ func (e PersonalWikiSearchMode) Valid() bool {
 	case PersonalWikiSearchModeHybrid:
 		return true
 	case PersonalWikiSearchModeLexical:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiSourceRejectionReason.
+const (
+	ImportPending   PersonalWikiSourceRejectionReason = "import_pending"
+	NoText          PersonalWikiSourceRejectionReason = "no_text"
+	Scanned         PersonalWikiSourceRejectionReason = "scanned"
+	TextPending     PersonalWikiSourceRejectionReason = "text_pending"
+	TooLarge        PersonalWikiSourceRejectionReason = "too_large"
+	Unreadable      PersonalWikiSourceRejectionReason = "unreadable"
+	UnsupportedType PersonalWikiSourceRejectionReason = "unsupported_type"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiSourceRejectionReason enum.
+func (e PersonalWikiSourceRejectionReason) Valid() bool {
+	switch e {
+	case ImportPending:
+		return true
+	case NoText:
+		return true
+	case Scanned:
+		return true
+	case TextPending:
+		return true
+	case TooLarge:
+		return true
+	case Unreadable:
+		return true
+	case UnsupportedType:
 		return true
 	default:
 		return false
@@ -7447,19 +7600,19 @@ func (e UnifiedDocumentStatus) Valid() bool {
 
 // Defines values for UrlPreviewFramingFraming.
 const (
-	UrlPreviewFramingFramingAllowed UrlPreviewFramingFraming = "allowed"
-	UrlPreviewFramingFramingRefused UrlPreviewFramingFraming = "refused"
-	UrlPreviewFramingFramingUnknown UrlPreviewFramingFraming = "unknown"
+	Allowed UrlPreviewFramingFraming = "allowed"
+	Refused UrlPreviewFramingFraming = "refused"
+	Unknown UrlPreviewFramingFraming = "unknown"
 )
 
 // Valid indicates whether the value is a known member of the UrlPreviewFramingFraming enum.
 func (e UrlPreviewFramingFraming) Valid() bool {
 	switch e {
-	case UrlPreviewFramingFramingAllowed:
+	case Allowed:
 		return true
-	case UrlPreviewFramingFramingRefused:
+	case Refused:
 		return true
-	case UrlPreviewFramingFramingUnknown:
+	case Unknown:
 		return true
 	default:
 		return false
@@ -8470,22 +8623,22 @@ func (e WorkItemPriority) Valid() bool {
 
 // Defines values for WorkItemResolution.
 const (
-	WorkItemResolutionCompleted  WorkItemResolution = "completed"
-	WorkItemResolutionDuplicate  WorkItemResolution = "duplicate"
-	WorkItemResolutionFailed     WorkItemResolution = "failed"
-	WorkItemResolutionNotPlanned WorkItemResolution = "not_planned"
+	Completed  WorkItemResolution = "completed"
+	Duplicate  WorkItemResolution = "duplicate"
+	Failed     WorkItemResolution = "failed"
+	NotPlanned WorkItemResolution = "not_planned"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemResolution enum.
 func (e WorkItemResolution) Valid() bool {
 	switch e {
-	case WorkItemResolutionCompleted:
+	case Completed:
 		return true
-	case WorkItemResolutionDuplicate:
+	case Duplicate:
 		return true
-	case WorkItemResolutionFailed:
+	case Failed:
 		return true
-	case WorkItemResolutionNotPlanned:
+	case NotPlanned:
 		return true
 	default:
 		return false
@@ -15151,7 +15304,8 @@ type PersonalWiki struct {
 	CreatedAt *Timestamp `json:"created_at,omitempty"`
 
 	// CurrentRevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	CurrentRevisionId *Id `json:"current_revision_id,omitempty"`
+	CurrentRevisionId *Id                      `json:"current_revision_id,omitempty"`
+	Diagnostics       *PersonalWikiDiagnostics `json:"diagnostics,omitempty"`
 
 	// FailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
 	FailureReason *PersonalWikiFailureReason `json:"failure_reason,omitempty"`
@@ -15181,6 +15335,86 @@ type PersonalWiki struct {
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
 }
 
+// PersonalWikiCollectionCounts defines model for PersonalWikiCollectionCounts.
+type PersonalWikiCollectionCounts struct {
+	Clients  int `json:"clients"`
+	Contacts int `json:"contacts"`
+	Projects int `json:"projects"`
+	Sessions int `json:"sessions"`
+	Topics   int `json:"topics"`
+	Total    int `json:"total"`
+}
+
+// PersonalWikiDeferredSourceSample defines model for PersonalWikiDeferredSourceSample.
+type PersonalWikiDeferredSourceSample struct {
+	SourceId   string                                     `json:"source_id"`
+	SourceKind PersonalWikiDeferredSourceSampleSourceKind `json:"source_kind"`
+	Status     PersonalWikiDeferredSourceSampleStatus     `json:"status"`
+	Title      string                                     `json:"title"`
+	Tries      int                                        `json:"tries"`
+}
+
+// PersonalWikiDeferredSourceSampleSourceKind defines model for PersonalWikiDeferredSourceSample.SourceKind.
+type PersonalWikiDeferredSourceSampleSourceKind string
+
+// PersonalWikiDeferredSourceSampleStatus defines model for PersonalWikiDeferredSourceSample.Status.
+type PersonalWikiDeferredSourceSampleStatus string
+
+// PersonalWikiDiagnostics defines model for PersonalWikiDiagnostics.
+type PersonalWikiDiagnostics struct {
+	Collections PersonalWikiCollectionCounts `json:"collections"`
+
+	// LastFailedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastFailedAt *Timestamp `json:"last_failed_at,omitempty"`
+
+	// LastSucceededAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSucceededAt *Timestamp                            `json:"last_succeeded_at,omitempty"`
+	LatestRefresh   *PersonalWikiDiagnosticsLatestRefresh `json:"latest_refresh,omitempty"`
+	Sources         PersonalWikiSourceDiagnostics         `json:"sources"`
+}
+
+// PersonalWikiDiagnosticsLatestRefresh defines model for PersonalWikiDiagnosticsLatestRefresh.
+type PersonalWikiDiagnosticsLatestRefresh struct {
+	CaptureId *string `json:"capture_id,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// ErrorCode Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+	ErrorCode         *PersonalWikiDispatchFailureReason `json:"error_code,omitempty"`
+	FollowupRequested bool                               `json:"followup_requested"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Outcome Terminal settlement outcome of a finished Wiki refresh row.
+	Outcome         *PersonalWikiRefreshOutcomeKind `json:"outcome,omitempty"`
+	SourcesDeferred bool                            `json:"sources_deferred"`
+
+	// Status Lifecycle status of the latest Wiki refresh row.
+	Status PersonalWikiRefreshStatus `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// PersonalWikiDispatchFailureReason Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+type PersonalWikiDispatchFailureReason string
+
+// PersonalWikiExcludedSourceSample defines model for PersonalWikiExcludedSourceSample.
+type PersonalWikiExcludedSourceSample struct {
+	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DecidedAt *Timestamp `json:"decided_at,omitempty"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// Reason Why a bound Wiki source document is currently excluded from refresh admission.
+	Reason PersonalWikiSourceRejectionReason `json:"reason"`
+	Source string                            `json:"source"`
+	Title  string                            `json:"title"`
+}
+
 // PersonalWikiFailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
 type PersonalWikiFailureReason string
 
@@ -15188,16 +15422,31 @@ type PersonalWikiFailureReason string
 type PersonalWikiRefresh struct {
 	// Outcome accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
 	Outcome PersonalWikiRefreshOutcome `json:"outcome"`
+
+	// RefreshId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RefreshId *Id `json:"refresh_id,omitempty"`
 }
 
 // PersonalWikiRefreshOutcome accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
 type PersonalWikiRefreshOutcome string
 
+// PersonalWikiRefreshOutcomeKind Terminal settlement outcome of a finished Wiki refresh row.
+type PersonalWikiRefreshOutcomeKind string
+
 // PersonalWikiRefreshRequest defines model for PersonalWikiRefreshRequest.
 type PersonalWikiRefreshRequest struct {
 	// Date The business date the refresh is for. It scopes the request's idempotency, not the sources; omit it for the current date.
 	Date *openapi_types.Date `json:"date,omitempty"`
+
+	// DocumentIds Optional source Document IDs to refresh incrementally without admitting unrelated sources.
+	DocumentIds *[]Id `json:"document_ids,omitempty"`
+
+	// PageKeys Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources.
+	PageKeys *[]string `json:"page_keys,omitempty"`
 }
+
+// PersonalWikiRefreshStatus Lifecycle status of the latest Wiki refresh row.
+type PersonalWikiRefreshStatus string
 
 // PersonalWikiRelatedMatchMode defines model for PersonalWikiRelatedMatchMode.
 type PersonalWikiRelatedMatchMode string
@@ -15258,6 +15507,20 @@ type PersonalWikiSearchResponse struct {
 	Mode     PersonalWikiSearchMode `json:"mode"`
 	Reranked bool                   `json:"reranked"`
 }
+
+// PersonalWikiSourceDiagnostics defines model for PersonalWikiSourceDiagnostics.
+type PersonalWikiSourceDiagnostics struct {
+	DeferredCount   int                                `json:"deferred_count"`
+	DeferredSamples []PersonalWikiDeferredSourceSample `json:"deferred_samples"`
+	ExcludedCount   int                                `json:"excluded_count"`
+	ExcludedSamples []PersonalWikiExcludedSourceSample `json:"excluded_samples"`
+	PendingCount    int                                `json:"pending_count"`
+	PublishedCount  int                                `json:"published_count"`
+	UsableCount     int                                `json:"usable_count"`
+}
+
+// PersonalWikiSourceRejectionReason Why a bound Wiki source document is currently excluded from refresh admission.
+type PersonalWikiSourceRejectionReason string
 
 // PersonalWikiState refreshing while a refresh runs or its follow-up is queued; failed when the latest refresh failed or conflicted.
 type PersonalWikiState string

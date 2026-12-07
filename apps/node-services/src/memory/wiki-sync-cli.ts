@@ -84,7 +84,8 @@ export async function runWikiSyncCli(
   argv: string[],
   runtime: WikiSyncRuntime = {},
 ): Promise<WikiSyncResult[]> {
-  const { dates, options, indexOnly, captureId } = parseWikiSyncOptions(argv);
+  const { dates, options, indexOnly, captureId, pageKeys, documentIds } =
+    parseWikiSyncOptions(argv);
   const access = teamHubWikiAccess();
   const waitForRunningRefresh =
     runtime.waitForRunningRefresh ??
@@ -101,6 +102,8 @@ export async function runWikiSyncCli(
       date: options.date,
       tenantId: subject.tenantId,
       ...(captureId ? { captureId } : {}),
+      ...(pageKeys.length > 0 ? { pageKeys } : {}),
+      ...(documentIds.length > 0 ? { documentIds } : {}),
     };
     let refresh = await requestRefresh(access, request);
     for (
@@ -160,10 +163,14 @@ function parseWikiSyncOptions(argv: string[]): {
   options: CliOptions;
   indexOnly: boolean;
   captureId?: string;
+  pageKeys: string[];
+  documentIds: string[];
 } {
   const args = argv[0] === "--" ? argv.slice(1) : argv;
   const remaining: string[] = [];
   const requestedDates: string[] = [];
+  const requestedPageKeys: string[] = [];
+  const requestedDocumentIds: string[] = [];
   let indexOnly = false;
   let captureId: string | undefined;
   for (let index = 0; index < args.length; index += 1) {
@@ -176,12 +183,37 @@ function parseWikiSyncOptions(argv: string[]): {
       index += 1;
       continue;
     }
+    if (args[index] === "--page-key") {
+      const value = args[index + 1]?.trim();
+      if (!value || value.startsWith("--")) {
+        throw new Error("--page-key requires a Wiki page key value");
+      }
+      requestedPageKeys.push(value);
+      index += 1;
+      continue;
+    }
+    if (args[index] === "--document-id") {
+      const value = args[index + 1]?.trim();
+      if (!value || value.startsWith("--")) {
+        throw new Error("--document-id requires a Document ID value");
+      }
+      requestedDocumentIds.push(value);
+      index += 1;
+      continue;
+    }
     if (args[index] === "--date" && args[index + 1]) {
       requestedDates.push(args[index + 1]!);
       index += 1;
       continue;
     }
     remaining.push(args[index]!);
+  }
+  const pageKeys = [...new Set(requestedPageKeys)].sort();
+  const documentIds = [...new Set(requestedDocumentIds)].sort();
+  if (captureId && (pageKeys.length > 0 || documentIds.length > 0)) {
+    throw new Error(
+      "--capture-id cannot be combined with --page-key or --document-id",
+    );
   }
   const parsed = parseOptions(remaining);
   const dates = [
@@ -195,6 +227,8 @@ function parseWikiSyncOptions(argv: string[]): {
     options: { ...parsed, date: latestDate },
     indexOnly,
     ...(captureId ? { captureId } : {}),
+    pageKeys,
+    documentIds,
   };
 }
 
@@ -252,6 +286,8 @@ async function requestRefresh(
     date: string;
     tenantId: string;
     captureId?: string;
+    pageKeys?: string[];
+    documentIds?: string[];
   },
 ): Promise<WikiRefreshResponse> {
   for (let attempt = 1; attempt <= 4; attempt += 1) {
@@ -262,6 +298,10 @@ async function requestRefresh(
         date: input.date,
         tenant_id: input.tenantId,
         ...(input.captureId ? { capture_id: input.captureId } : {}),
+        ...(input.pageKeys?.length ? { page_keys: input.pageKeys } : {}),
+        ...(input.documentIds?.length
+          ? { document_ids: input.documentIds }
+          : {}),
       },
       fetch: teamHubFetch(access.fetch),
       serviceToken: access.token,

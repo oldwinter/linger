@@ -287,3 +287,44 @@ func TestWorkerHardensStorageSanitizationTypedNilNormalizerAndObjectIntegrity(t 
 		}
 	}
 }
+
+func TestWorkerOnReadyHook(t *testing.T) {
+	var calls []string
+	record := func(_ context.Context, tenantID, documentID string) {
+		calls = append(calls, tenantID+":"+documentID)
+	}
+
+	readyQueries := &fakeQueries{rows: 1, sources: map[string]store.GetCurrentDocumentTextSourceRow{
+		"doc_ready": {TenantID: "tenant_a", SourceKind: "native_body", SourceID: "rev_1"},
+	}}
+	docs := fakeDocuments{markdown: map[string][]byte{
+		"doc_ready": []byte("# Finalized note"),
+	}}
+	w := NewWorker(readyQueries, docs, fakeObjects{}, nil, nil).WithOnReady(record)
+	if err := w.Work(context.Background(), syncJob("doc_ready", 1)); err != nil {
+		t.Fatalf("ready sync failed: %v", err)
+	}
+	if len(calls) != 1 || calls[0] != "tenant_a:doc_ready" {
+		t.Fatalf("onReady calls = %v, want [tenant_a:doc_ready]", calls)
+	}
+
+	// Superseded write (0 rows affected) does not fire hook.
+	staleQueries := &fakeQueries{rows: 0, sources: readyQueries.sources}
+	staleWorker := NewWorker(staleQueries, docs, fakeObjects{}, nil, nil).WithOnReady(record)
+	if err := staleWorker.Work(context.Background(), syncJob("doc_ready", 1)); err != nil {
+		t.Fatalf("stale sync failed: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("onReady fired on 0-row upsert: %v", calls)
+	}
+
+	// Failed extraction does not fire hook.
+	failQueries := &fakeQueries{rows: 1, sources: map[string]store.GetCurrentDocumentTextSourceRow{
+		"doc_missing": {TenantID: "tenant_a", SourceKind: "native_body", SourceID: "rev_1"},
+	}}
+	failWorker := NewWorker(failQueries, fakeDocuments{renderErr: errors.New("render boom")}, fakeObjects{}, nil, nil).WithOnReady(record)
+	_ = failWorker.Work(context.Background(), syncJob("doc_missing", maxSyncAttempts))
+	if len(calls) != 1 {
+		t.Fatalf("onReady fired on failed extraction: %v", calls)
+	}
+}

@@ -12129,6 +12129,93 @@ export interface components {
       | "runtime_incompatible"
       | "runtime_auth_required"
       | "runtime_unavailable";
+    /**
+     * @description Lifecycle status of the latest Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshStatus: "staging" | "settled" | "conflicted" | "failed";
+    /**
+     * @description Terminal settlement outcome of a finished Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshOutcomeKind: "applied" | "conflicted" | "failed";
+    /**
+     * @description Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+     * @enum {string}
+     */
+    PersonalWikiDispatchFailureReason:
+      | "object_unavailable"
+      | "object_mismatch"
+      | "candidate_unavailable"
+      | "candidate_invalid"
+      | "settlement_unavailable"
+      | "computer_offline"
+      | "runtime_incompatible"
+      | "runtime_auth_required"
+      | "runtime_unavailable";
+    PersonalWikiDiagnosticsLatestRefresh: {
+      id: components["schemas"]["Id"];
+      status: components["schemas"]["PersonalWikiRefreshStatus"];
+      outcome?: components["schemas"]["PersonalWikiRefreshOutcomeKind"];
+      error_code?: components["schemas"]["PersonalWikiDispatchFailureReason"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      sources_deferred: boolean;
+      followup_requested: boolean;
+      capture_id?: string;
+    };
+    PersonalWikiDeferredSourceSample: {
+      source_id: string;
+      /** @enum {string} */
+      source_kind: "document" | "session";
+      title: string;
+      /** @enum {string} */
+      status: "pending" | "unsettled";
+      tries: number;
+    };
+    /**
+     * @description Why a bound Wiki source document is currently excluded from refresh admission.
+     * @enum {string}
+     */
+    PersonalWikiSourceRejectionReason:
+      | "unsupported_type"
+      | "too_large"
+      | "unreadable"
+      | "scanned"
+      | "no_text"
+      | "import_pending"
+      | "text_pending";
+    PersonalWikiExcludedSourceSample: {
+      document_id: components["schemas"]["Id"];
+      title: string;
+      source: string;
+      reason: components["schemas"]["PersonalWikiSourceRejectionReason"];
+      decided_at?: components["schemas"]["Timestamp"];
+    };
+    PersonalWikiSourceDiagnostics: {
+      usable_count: number;
+      published_count: number;
+      pending_count: number;
+      deferred_count: number;
+      excluded_count: number;
+      deferred_samples: components["schemas"]["PersonalWikiDeferredSourceSample"][];
+      excluded_samples: components["schemas"]["PersonalWikiExcludedSourceSample"][];
+    };
+    PersonalWikiCollectionCounts: {
+      projects: number;
+      topics: number;
+      contacts: number;
+      clients: number;
+      sessions: number;
+      total: number;
+    };
+    PersonalWikiDiagnostics: {
+      last_succeeded_at?: components["schemas"]["Timestamp"];
+      last_failed_at?: components["schemas"]["Timestamp"];
+      latest_refresh?: components["schemas"]["PersonalWikiDiagnosticsLatestRefresh"];
+      sources: components["schemas"]["PersonalWikiSourceDiagnostics"];
+      collections: components["schemas"]["PersonalWikiCollectionCounts"];
+    };
     PersonalWiki: {
       /** @description Absent until a write (binding or uploading a source, a refresh request from Memory) creates the Wiki root. */
       id?: components["schemas"]["Id"];
@@ -12152,6 +12239,8 @@ export interface components {
       current_revision_id?: components["schemas"]["Id"];
       created_at?: components["schemas"]["Timestamp"];
       updated_at?: components["schemas"]["Timestamp"];
+      /** @description Structured refresh diagnostics including latest failure code, source pipeline counts, samples, and collection counts. */
+      diagnostics?: components["schemas"]["PersonalWikiDiagnostics"];
     };
     PersonalWikiRefreshRequest: {
       /**
@@ -12159,6 +12248,10 @@ export interface components {
        * @description The business date the refresh is for. It scopes the request's idempotency, not the sources; omit it for the current date.
        */
       date?: string;
+      /** @description Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources. */
+      page_keys?: string[];
+      /** @description Optional source Document IDs to refresh incrementally without admitting unrelated sources. */
+      document_ids?: components["schemas"]["Id"][];
     };
     /**
      * @description accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
@@ -12171,6 +12264,8 @@ export interface components {
       | "no_sources";
     PersonalWikiRefresh: {
       outcome: components["schemas"]["PersonalWikiRefreshOutcome"];
+      /** @description Present when a refresh was accepted or is already in progress. */
+      refresh_id?: components["schemas"]["Id"];
     };
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.

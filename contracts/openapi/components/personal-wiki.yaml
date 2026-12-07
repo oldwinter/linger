@@ -18,6 +18,9 @@ components:
       properties:
         outcome:
           $ref: "#/components/schemas/PersonalWikiRefreshOutcome"
+        refresh_id:
+          description: Present when a refresh was accepted or is already in progress.
+          $ref: "./common.yaml#/components/schemas/Id"
     PersonalWikiRefreshRequest:
       type: object
       additionalProperties: false
@@ -28,6 +31,24 @@ components:
           description: >-
             The business date the refresh is for. It scopes the request's idempotency, not the
             sources; omit it for the current date.
+        page_keys:
+          type: array
+          maxItems: 50
+          description: >-
+            Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from
+            their cited sources without admitting unrelated sources.
+          items:
+            type: string
+            minLength: 3
+            maxLength: 512
+            pattern: "^[a-z0-9][a-z0-9._/-]*\\.md$"
+        document_ids:
+          type: array
+          maxItems: 100
+          description: >-
+            Optional source Document IDs to refresh incrementally without admitting unrelated sources.
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
     PersonalWikiFailureReason:
       type: string
       description: >-
@@ -38,6 +59,180 @@ components:
         - runtime_incompatible
         - runtime_auth_required
         - runtime_unavailable
+    PersonalWikiDispatchFailureReason:
+      type: string
+      description: Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+      enum:
+        - object_unavailable
+        - object_mismatch
+        - candidate_unavailable
+        - candidate_invalid
+        - settlement_unavailable
+        - computer_offline
+        - runtime_incompatible
+        - runtime_auth_required
+        - runtime_unavailable
+    PersonalWikiRefreshStatus:
+      type: string
+      description: Lifecycle status of the latest Wiki refresh row.
+      enum:
+        - staging
+        - settled
+        - conflicted
+        - failed
+    PersonalWikiRefreshOutcomeKind:
+      type: string
+      description: Terminal settlement outcome of a finished Wiki refresh row.
+      enum:
+        - applied
+        - conflicted
+        - failed
+    PersonalWikiSourceRejectionReason:
+      type: string
+      description: Why a bound Wiki source document is currently excluded from refresh admission.
+      enum:
+        - unsupported_type
+        - too_large
+        - unreadable
+        - scanned
+        - no_text
+        - import_pending
+        - text_pending
+    PersonalWikiDiagnosticsLatestRefresh:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - status
+        - created_at
+        - updated_at
+        - sources_deferred
+        - followup_requested
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/PersonalWikiRefreshStatus"
+        outcome:
+          $ref: "#/components/schemas/PersonalWikiRefreshOutcomeKind"
+        error_code:
+          $ref: "#/components/schemas/PersonalWikiDispatchFailureReason"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        sources_deferred:
+          type: boolean
+        followup_requested:
+          type: boolean
+        capture_id:
+          type: string
+    PersonalWikiExcludedSourceSample:
+      type: object
+      additionalProperties: false
+      required: [document_id, title, source, reason]
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+        source:
+          type: string
+        reason:
+          $ref: "#/components/schemas/PersonalWikiSourceRejectionReason"
+        decided_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    PersonalWikiDeferredSourceSample:
+      type: object
+      additionalProperties: false
+      required: [source_id, source_kind, title, status, tries]
+      properties:
+        source_id:
+          type: string
+        source_kind:
+          type: string
+          enum: [document, session]
+        title:
+          type: string
+        status:
+          type: string
+          enum: [pending, unsettled]
+        tries:
+          type: integer
+          minimum: 0
+    PersonalWikiSourceDiagnostics:
+      type: object
+      additionalProperties: false
+      required:
+        - usable_count
+        - published_count
+        - pending_count
+        - deferred_count
+        - excluded_count
+        - deferred_samples
+        - excluded_samples
+      properties:
+        usable_count:
+          type: integer
+          minimum: 0
+        published_count:
+          type: integer
+          minimum: 0
+        pending_count:
+          type: integer
+          minimum: 0
+        deferred_count:
+          type: integer
+          minimum: 0
+        excluded_count:
+          type: integer
+          minimum: 0
+        deferred_samples:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalWikiDeferredSourceSample"
+        excluded_samples:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalWikiExcludedSourceSample"
+    PersonalWikiCollectionCounts:
+      type: object
+      additionalProperties: false
+      required: [projects, topics, contacts, clients, sessions, total]
+      properties:
+        projects:
+          type: integer
+          minimum: 0
+        topics:
+          type: integer
+          minimum: 0
+        contacts:
+          type: integer
+          minimum: 0
+        clients:
+          type: integer
+          minimum: 0
+        sessions:
+          type: integer
+          minimum: 0
+        total:
+          type: integer
+          minimum: 0
+    PersonalWikiDiagnostics:
+      type: object
+      additionalProperties: false
+      required: [sources, collections]
+      properties:
+        last_succeeded_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_failed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        latest_refresh:
+          $ref: "#/components/schemas/PersonalWikiDiagnosticsLatestRefresh"
+        sources:
+          $ref: "#/components/schemas/PersonalWikiSourceDiagnostics"
+        collections:
+          $ref: "#/components/schemas/PersonalWikiCollectionCounts"
     PersonalWiki:
       type: object
       additionalProperties: false
@@ -73,6 +268,9 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+        diagnostics:
+          description: Structured refresh diagnostics including latest failure code, source pipeline counts, samples, and collection counts.
+          $ref: "#/components/schemas/PersonalWikiDiagnostics"
     PersonalWikiSearchMode:
       type: string
       description: >-

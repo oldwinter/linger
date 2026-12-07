@@ -99,6 +99,7 @@ type Worker struct {
 	objects    ObjectOpener
 	normalizer Normalizer
 	logger     *slog.Logger
+	onReady    func(ctx context.Context, tenantID, documentID string)
 }
 
 func NewWorker(
@@ -117,6 +118,15 @@ func NewWorker(
 		normalizer = nil
 	}
 	return &Worker{queries: queries, documents: documents, objects: objects, normalizer: normalizer, logger: logger}
+}
+
+// WithOnReady registers an optional best-effort hook invoked after a
+// Document's normalized text commits with StatusReady.
+func (w *Worker) WithOnReady(fn func(ctx context.Context, tenantID, documentID string)) *Worker {
+	if w != nil {
+		w.onReady = fn
+	}
+	return w
 }
 
 // Work runs one attempt. Every failure is recorded against the job's source;
@@ -199,11 +209,15 @@ func (w *Worker) sync(ctx context.Context, args SyncArgs, finalAttempt bool) err
 		params.SearchText = document.MarkdownToSearchText(result.Markdown)
 		params.LongestLineBytes = LongestLineBytes(result.Markdown)
 	}
-	if _, err := w.queries.UpsertDocumentText(ctx, params); err != nil {
+	rowsAffected, err := w.queries.UpsertDocumentText(ctx, params)
+	if err != nil {
 		return fmt.Errorf("record Document %s text: %w", args.DocumentID, err)
 	}
 	if extractErr != nil && !finalAttempt {
 		return fmt.Errorf("sync Document %s text: %w", args.DocumentID, extractErr)
+	}
+	if rowsAffected > 0 && result.Status == StatusReady && w.onReady != nil {
+		w.onReady(ctx, source.TenantID, args.DocumentID)
 	}
 	w.logger.Debug("document_text.synced",
 		"document_id", args.DocumentID, "source_kind", source.SourceKind, "status", result.Status, "chars", len(result.Markdown))
