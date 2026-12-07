@@ -312,4 +312,33 @@ describe("AgentExternalChannelsSection", () => {
       "Already allowlisted",
     );
   });
+
+  it("renders bindings cleanly when credentials is missing or null", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+      () => ({
+        items: [
+          {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: null as never,
+            enabled: true,
+            id: "binding-null-creds",
+            provider: "slack" as const,
+            relay_route_id: "route-1",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: "T_NULL_CREDS",
+            workspace_name: "Null Creds Workspace",
+          },
+        ],
+      }),
+    );
+
+    renderSection(runtime);
+
+    expect(await screen.findByText("Null Creds Workspace")).toBeVisible();
+  });
 });

@@ -69,4 +69,38 @@ describe("MessageMailCanvas", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
+
+  it("renders fallback labels safely when mail draft omits or nulls subject and recipients", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/documents/{documentId}/mail", () => ({
+      can_edit: true,
+      source_digest: `sha256:${"0".repeat(64)}`,
+      status: "draft" as const,
+      subject: null as never,
+      to: undefined as never,
+    }));
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MessageMailCanvas
+              documentId="doc-mail-null"
+              fallback={<span>Fallback</span>}
+              onOpen={vi.fn()}
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const card = await screen.findByRole("region", { name: "Email" });
+    expect(within(card).getByText("No subject")).toBeVisible();
+    expect(within(card).getByText("No recipients")).toBeVisible();
+  });
 });

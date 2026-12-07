@@ -3531,4 +3531,46 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
       "[&>.workspace-nav-row]:pl-4",
     );
   });
+
+  it("renders cleanly when /me/proactive-rules omits divergences", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/proactive-rules",
+      () => ({}),
+    );
+    const anotherMe = room("another-me", 0, 0);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    renderInDocument(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <RoomSecondaryNavigation
+              accountId="account-missing-divergences"
+              anotherMeRoomId="another-me"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[anotherMe]}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        runtime.server.requestsTo(
+          "GET",
+          "/v0/tenants/{tenantId}/me/proactive-rules",
+        ),
+      ).toHaveLength(1),
+    );
+    expect(
+      screen.getByRole("navigation", { name: "Room navigation" }),
+    ).toBeVisible();
+  });
 });

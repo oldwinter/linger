@@ -8,7 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { commonMessages } from "@/i18n/common.messages";
-import { useT } from "@/i18n/use-translation";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
 
 import {
@@ -37,7 +37,9 @@ export function WebhookDeliveriesPanel({
   const deliveriesQuery = useQuery(
     webhookDeliveriesQueryOptions(api, tenantId, hookId),
   );
-  const items = deliveriesQuery.data?.items ?? [];
+  const items = Array.isArray(deliveriesQuery.data?.items)
+    ? deliveriesQuery.data.items
+    : [];
 
   return (
     <div
@@ -128,7 +130,8 @@ function DeliveryRow({
   readonly expanded: boolean;
   readonly onTogglePayload: () => void;
 }) {
-  const t = useT();
+  const translation = useTranslation();
+  const { t } = translation;
   const statusInfo = deliveryStatusPresentation(delivery.status);
   const errorHintMessage = deliveryErrorHint(delivery.error_code);
   const hasPayloadSummary =
@@ -138,7 +141,9 @@ function DeliveryRow({
     <li className="rounded-lg border border-border bg-card px-3 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <StatusPill tone={statusInfo.tone}>{t(statusInfo.label)}</StatusPill>
+          <StatusPill tone={statusInfo.tone}>
+            {statusInfo.rawLabel ?? t(statusInfo.label)}
+          </StatusPill>
           <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
             HTTP {delivery.http_status}
           </span>
@@ -156,7 +161,7 @@ function DeliveryRow({
             className="text-[11px] text-muted-foreground tabular-nums"
             dateTime={delivery.received_at}
           >
-            {formatUpdatedAt(delivery.received_at)}
+            {formatUpdatedAt(delivery.received_at, undefined, translation)}
           </time>
           {hasPayloadSummary ? (
             <Button

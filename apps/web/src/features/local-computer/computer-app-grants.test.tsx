@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -70,6 +71,24 @@ it("lists Allowed Desktop Apps and revokes a grant", async () => {
   expect(screen.getByText("Nova · com.apple.Safari")).toBeVisible();
 
   fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+
+  // First click opens confirmation dialog without firing DELETE.
+  const cancelDialog = await screen.findByRole("dialog", {
+    name: "Revoke access for “Safari”?",
+  });
+  expect(revoked).toEqual([]);
+  fireEvent.click(within(cancelDialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(revoked).toEqual([]);
+
+  // Re-open and confirm to execute DELETE.
+  fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+  const confirmDialog = await screen.findByRole("dialog", {
+    name: "Revoke access for “Safari”?",
+  });
+  fireEvent.click(
+    within(confirmDialog).getByRole("button", { name: "Revoke access" }),
+  );
 
   await waitFor(() => {
     expect(revoked).toEqual(["grant_1"]);

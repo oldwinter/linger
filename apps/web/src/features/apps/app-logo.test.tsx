@@ -95,6 +95,18 @@ describe("AppLogo", () => {
 
     rerender(
       <AppLogo
+        appKey="tavily"
+        name="Tavily"
+        url="data:image/svg+xml;base64,PHN2Zy8+"
+      />,
+    );
+    expect(container.querySelector("img")).toHaveAttribute(
+      "data-brand-monochrome",
+      "true",
+    );
+
+    rerender(
+      <AppLogo
         appKey="gmail"
         name="Gmail"
         url="https://logos.composio.dev/api/gmail"

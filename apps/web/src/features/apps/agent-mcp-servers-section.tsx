@@ -5,10 +5,11 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -48,7 +49,10 @@ export function AgentMcpServersSection({
   const queryClient = useQueryClient();
   const t = useT();
   const formId = useId();
+  const sectionRef = useRef<HTMLElement | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [pendingDeleteServer, setPendingDeleteServer] =
+    useState<AgentMcpServer | null>(null);
   const [name, setName] = useState("");
   const [transport, setTransport] =
     useState<AgentMcpTransport>("streamable_http");
@@ -138,7 +142,10 @@ export function AgentMcpServersSection({
           },
         ),
       ),
-    onSuccess: invalidate,
+    onSuccess: async () => {
+      setPendingDeleteServer(null);
+      await invalidate();
+    },
   });
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -240,20 +247,26 @@ export function AgentMcpServersSection({
   }
 
   const data = query.data;
-  const agentServers = data?.servers ?? [];
+  const agentServers = Array.isArray(data?.servers) ? data.servers : [];
   const inheritedServers = data?.inherit_shared_mcps
-    ? (data.shared_servers ?? [])
+    ? Array.isArray(data.shared_servers)
+      ? data.shared_servers
+      : []
     : [];
   const mutationError =
     validationError ??
     createServer.error?.message ??
     updateInherit.error?.message ??
     toggleServer.error?.message ??
-    deleteServer.error?.message ??
+    (pendingDeleteServer ? null : deleteServer.error?.message) ??
     null;
 
   return (
-    <section aria-label={sectionTitle} className="mt-5 flex flex-col gap-2.5">
+    <section
+      aria-label={sectionTitle}
+      className="mt-5 flex flex-col gap-2.5"
+      ref={sectionRef}
+    >
       <div className="flex items-center justify-between gap-2 px-1">
         <h3 className="text-xs font-medium text-muted-foreground">
           {sectionTitle}
@@ -502,7 +515,10 @@ export function AgentMcpServersSection({
                     enabled,
                   })
                 }
-                onDelete={() => deleteServer.mutate(server.mcp_server_id)}
+                onDelete={() => {
+                  deleteServer.reset();
+                  setPendingDeleteServer(server);
+                }}
               />
             ))}
             {inheritedServers.map((server) => (
@@ -516,6 +532,37 @@ export function AgentMcpServersSection({
           </>
         )}
       </SettingsGroup>
+
+      {pendingDeleteServer ? (
+        <ConfirmDialog
+          confirmLabel={t(m.removeConfirmAction)}
+          confirmTone="danger"
+          description={t(m.removeConfirmDescription, {
+            name: pendingDeleteServer.name,
+          })}
+          error={
+            deleteServer.isError
+              ? deleteServer.error instanceof Error
+                ? deleteServer.error.message
+                : t(m.removeFailed)
+              : null
+          }
+          onCancel={() => {
+            deleteServer.reset();
+            setPendingDeleteServer(null);
+          }}
+          onConfirm={() => {
+            deleteServer.mutate(pendingDeleteServer.mcp_server_id);
+          }}
+          pending={deleteServer.isPending}
+          returnFocusTo={() =>
+            sectionRef.current?.querySelector<HTMLElement>(
+              "button:not([disabled])",
+            ) ?? null
+          }
+          title={t(m.removeConfirmTitle, { name: pendingDeleteServer.name })}
+        />
+      ) : null}
     </section>
   );
 }
@@ -536,8 +583,13 @@ function McpServerRow({
   const t = useT();
   const target =
     server.transport === "stdio"
-      ? [server.command, ...server.args].filter(Boolean).join(" ")
+      ? [server.command, ...(Array.isArray(server.args) ? server.args : [])]
+          .filter(Boolean)
+          .join(" ")
       : (server.url ?? "");
+  const secretPreviews = Array.isArray(server.secret_previews)
+    ? server.secret_previews
+    : [];
   const transportLabel =
     server.transport === "streamable_http"
       ? "HTTP"
@@ -571,9 +623,9 @@ function McpServerRow({
             {target}
           </p>
         ) : null}
-        {server.secret_previews.length > 0 ? (
+        {secretPreviews.length > 0 ? (
           <div className="mt-1 flex flex-wrap gap-1">
-            {server.secret_previews.map((preview) => (
+            {secretPreviews.map((preview) => (
               <span
                 key={`${preview.kind}-${preview.key}`}
                 className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"

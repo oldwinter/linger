@@ -615,27 +615,50 @@ function VoiceCompanionPageContent({
   async function handleGenerateBriefing(style: BriefingPodcastStyle) {
     setHandoffError(null);
     setBargeInReceipt(null);
-    await generateBriefing.mutateAsync({
-      style,
-      input: briefingInput,
-      synthesizeAudio: true,
-    });
+    try {
+      await generateBriefing.mutateAsync({
+        style,
+        input: briefingInput,
+        synthesizeAudio: true,
+      });
+    } catch {
+      // Surfaced via generateBriefing.error.
+    }
   }
 
   async function handleControlPlayback(
     briefingId: string,
     command: PlaybackCommandRequest,
   ): Promise<BargeInHandoffPayload | undefined> {
-    const response = await controlPlayback.mutateAsync({ briefingId, command });
-    return response.handoff;
+    try {
+      const response = await controlPlayback.mutateAsync({
+        briefingId,
+        command,
+      });
+      return response.handoff;
+    } catch (error) {
+      // Barge-in submission catches failures inline to preserve the user's draft.
+      if (command.action === "barge_in") {
+        throw error;
+      }
+      return undefined;
+    }
   }
 
   async function handleToggleQuietMode(quietMode: boolean) {
-    await toggleQuietMode.mutateAsync(quietMode);
+    try {
+      await toggleQuietMode.mutateAsync(quietMode);
+    } catch {
+      // Surfaced via toggleQuietMode.error.
+    }
   }
 
   async function handleTogglePinCard(cardId: string, pinned: boolean) {
-    await pinCoachCard.mutateAsync({ cardId, pinned });
+    try {
+      await pinCoachCard.mutateAsync({ cardId, pinned });
+    } catch {
+      // Surfaced via pinCoachCard.error.
+    }
   }
 
   return (
@@ -655,10 +678,12 @@ function VoiceCompanionPageContent({
         {allErrored ? (
           <StatusPill tone="danger">{t(m.serviceUnavailableBadge)}</StatusPill>
         ) : (
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1 text-xs font-medium text-(--app-status-success-text)">
-            <Icon icon={Shield01Icon} size={14} />
-            <span>{t(m.localPrivacyBadge)}</span>
-            <span className="opacity-75">
+          <div className="inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-2xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1.5 text-xs font-medium text-(--app-status-success-text) sm:rounded-full sm:py-1">
+            <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+              <Icon className="shrink-0" icon={Shield01Icon} size={14} />
+              <span>{t(m.localPrivacyBadge)}</span>
+            </span>
+            <span className="min-w-0 opacity-75 [overflow-wrap:anywhere]">
               {t(m.localPrivacyDetail, { host: privacyHost })}
             </span>
           </div>
@@ -751,7 +776,13 @@ function VoiceCompanionPageContent({
                 onGenerateBriefing={handleGenerateBriefing}
                 onScheduleMorningRoutine={
                   anotherMeRoomId
-                    ? () => scheduleMorningRoutineMutation.mutateAsync()
+                    ? async () => {
+                        try {
+                          await scheduleMorningRoutineMutation.mutateAsync();
+                        } catch {
+                          // Surfaced via morningRoutine.errorMessage.
+                        }
+                      }
                     : undefined
                 }
                 onTranscribeAudio={handleTranscribeAudio}

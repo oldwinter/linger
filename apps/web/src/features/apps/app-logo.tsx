@@ -17,6 +17,7 @@ const MONOCHROME_DARK_BRAND_KEYS = new Set([
   "apple",
   "github",
   "openai",
+  "tavily",
   "vercel",
   "x",
 ]);

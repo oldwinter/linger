@@ -69,7 +69,9 @@ export function WebhookFormDialog({
 }: WebhookFormDialogProps) {
   const t = useT();
   const isEditing = Boolean(editing);
-  const nextRuleCounter = useRef(editing?.filters.where?.length ?? 0);
+  const nextRuleCounter = useRef(
+    Array.isArray(editing?.filters?.where) ? editing.filters.where.length : 0,
+  );
 
   const nameId = useId();
   const adapterId = useId();
@@ -97,13 +99,20 @@ export function WebhookFormDialog({
   );
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
   const [whereRules, setWhereRules] = useState<WhereRuleDraft[]>(() =>
-    whereRulesToDrafts(editing?.filters.where),
+    whereRulesToDrafts(
+      Array.isArray(editing?.filters?.where)
+        ? editing.filters.where
+        : undefined,
+    ),
   );
   const [pickText, setPickText] = useState(
-    () => editing?.filters.pick?.join(", ") ?? "",
+    () =>
+      (Array.isArray(editing?.filters?.pick)
+        ? editing.filters.pick.join(", ")
+        : "") ?? "",
   );
   const [subjectFrom, setSubjectFrom] = useState(
-    editing?.filters.subject_from ?? "",
+    editing?.filters?.subject_from ?? "",
   );
   const [validationError, setValidationError] = useState<string | null>(null);
 

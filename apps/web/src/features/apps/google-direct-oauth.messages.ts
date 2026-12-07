@@ -6,7 +6,7 @@ import { defineMessages } from "@/i18n/messages";
 export const googleDirectOAuthMessages = defineMessages("googleDirectOAuth", {
   cardTitle: "Direct Google OAuth (Self-Hosted / No Composio)",
   cardSubtitle:
-    "Connect Gmail, Google Calendar, and Google Drive directly with your own Google Cloud OAuth credentials stored locally via OS Keychain or owner-only privatefs.",
+    "Connect Gmail, Google Calendar, and Google Drive directly with your own Google Cloud OAuth credentials stored locally via OS Keychain or an owner-only encrypted local file.",
   loading: "Loading Direct Google OAuth status...",
   loadFailed: "Direct Google OAuth status is unavailable.",
   statusConnected: "Connected",

@@ -46,7 +46,7 @@ function categoryMeta(
   category: CoachCardCategory,
 ): {
   readonly label: string;
-  readonly tone: "info" | "success" | "warning";
+  readonly tone: "info" | "neutral" | "success" | "warning";
   readonly icon: IconSvgElement;
 } {
   switch (category) {
@@ -68,6 +68,15 @@ function categoryMeta(
         tone: "warning",
         icon: Alert02Icon,
       };
+    default: {
+      const rawValue: unknown = category;
+      const raw = typeof rawValue === "string" ? rawValue.trim() : "";
+      return {
+        label: raw || t(m.categoryOther),
+        tone: "neutral",
+        icon: BookOpen01Icon,
+      };
+    }
   }
 }
 
@@ -94,13 +103,14 @@ export function MeetingCoachSidebar({
     { id: "commitment_or_risk", label: t(m.filterRisks) },
   ];
 
-  const visibleCards = state.cards.filter((card) => {
+  const cards = Array.isArray(state.cards) ? state.cards : [];
+  const visibleCards = cards.filter((card) => {
     if (filter !== "all" && card.category !== filter) return false;
     if (pinnedOnly && !card.pinned) return false;
     return true;
   });
 
-  const pinnedCount = state.cards.filter((card) => card.pinned).length;
+  const pinnedCount = cards.filter((card) => card.pinned).length;
 
   return (
     <aside
@@ -115,7 +125,9 @@ export function MeetingCoachSidebar({
       >
         <Icon className="mt-0.5 shrink-0" icon={Shield01Icon} size={16} />
         <div className="min-w-0">
-          <p className="text-xs font-semibold">{t(m.localPrivacyBadge)}</p>
+          <p className="text-xs font-semibold [text-wrap:balance]">
+            {t(m.localPrivacyBadge)}
+          </p>
           <p className="mt-0.5 text-xs opacity-90">
             {t(m.coachPrivacyDescription, {
               host: state.privacy.asrEndpointHost,

@@ -1468,4 +1468,20 @@ describe("VoiceLocalModelsSection", () => {
     );
     expect(settingsUpdates).toEqual([]);
   });
+
+  it("renders models safely when license is missing or null and when models array is absent", async () => {
+    const modelWithoutLicense = {
+      ...senseVoice({ state: "absent" }),
+      license: undefined as never,
+    };
+    setup(modelWithoutLicense);
+
+    const row = (await screen.findByText("SenseVoice")).closest(
+      "[data-speech-model]",
+    ) as HTMLElement;
+    expect(row).toBeVisible();
+    expect(
+      within(row).getByRole("button", { name: "Download SenseVoice" }),
+    ).toBeVisible();
+  });
 });

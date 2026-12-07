@@ -23,7 +23,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { formatUpdatedAt } from "@/lib/date-format";
@@ -76,7 +76,8 @@ export function WebhooksManagementSection({
 }: WebhooksManagementSectionProps) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const t = useT();
+  const translation = useTranslation();
+  const { t } = translation;
   const params = useParams<{ tenantId?: string }>();
   const routeTenantId = explicitTenantId ?? params.tenantId;
 
@@ -384,7 +385,7 @@ export function WebhooksManagementSection({
       className={cn("flex flex-col gap-4", className)}
       data-testid="webhooks-management-section"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-semibold text-foreground">
             {t(m.sectionTitle)}
@@ -393,7 +394,7 @@ export function WebhooksManagementSection({
             {t(m.sectionSubtitle)}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             aria-label={t(m.refresh)}
             loading={webhooksQuery.isFetching}
@@ -536,11 +537,18 @@ export function WebhooksManagementSection({
             </div>
           </div>
 
-          <p className="text-[11px] opacity-90">
-            {t(
-              WEBHOOK_ADAPTER_SIGNATURE_HINTS[revealedSecret.endpoint.adapter],
-            )}
-          </p>
+          {Object.hasOwn(
+            WEBHOOK_ADAPTER_SIGNATURE_HINTS,
+            revealedSecret.endpoint.adapter,
+          ) ? (
+            <p className="text-[11px] opacity-90">
+              {t(
+                WEBHOOK_ADAPTER_SIGNATURE_HINTS[
+                  revealedSecret.endpoint.adapter
+                ],
+              )}
+            </p>
+          ) : null}
         </div>
       ) : null}
 
@@ -635,8 +643,13 @@ export function WebhooksManagementSection({
           {visibleEndpoints.map((endpoint) => {
             const callbackUrl = buildWebhookCallbackUrl(endpoint.ingest_path);
             const urlCopyKey = `url:${endpoint.id}`;
-            const whereRules = endpoint.filters.where ?? [];
-            const pickFields = endpoint.filters.pick ?? [];
+            const whereRules = Array.isArray(endpoint.filters?.where)
+              ? endpoint.filters.where
+              : [];
+            const pickFields = Array.isArray(endpoint.filters?.pick)
+              ? endpoint.filters.pick
+              : [];
+            const subjectFrom = endpoint.filters?.subject_from;
             const deliveriesOpen = expandedDeliveriesId === endpoint.id;
             const togglingThis =
               updateMutation.isPending &&
@@ -662,7 +675,9 @@ export function WebhooksManagementSection({
                           : t(m.statusDisabled)}
                       </StatusPill>
                       <span className="rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium text-foreground">
-                        {t(WEBHOOK_ADAPTER_LABELS[endpoint.adapter])}
+                        {Object.hasOwn(WEBHOOK_ADAPTER_LABELS, endpoint.adapter)
+                          ? t(WEBHOOK_ADAPTER_LABELS[endpoint.adapter])
+                          : endpoint.adapter}
                       </span>
                       <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                         {t(m.secretEpochBadge, {
@@ -688,16 +703,20 @@ export function WebhooksManagementSection({
                           {t(m.pickFieldsCount, { count: pickFields.length })}
                         </span>
                       ) : null}
-                      {endpoint.filters.subject_from ? (
+                      {subjectFrom ? (
                         <span className="font-mono text-[11px]">
                           {t(m.subjectFromLabel, {
-                            path: endpoint.filters.subject_from,
+                            path: subjectFrom,
                           })}
                         </span>
                       ) : null}
                       <span className="text-[11px]">
                         {t(m.updatedLabel, {
-                          when: formatUpdatedAt(endpoint.updated_at),
+                          when: formatUpdatedAt(
+                            endpoint.updated_at,
+                            undefined,
+                            translation,
+                          ),
                         })}
                       </span>
                     </div>
@@ -768,13 +787,13 @@ export function WebhooksManagementSection({
                   <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                     {whereRules.map((rule, ruleIdx) => (
                       <span
-                        className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground"
+                        className="inline-flex min-h-9 items-center gap-0.5 rounded-md border border-border bg-muted/40 pl-2 pr-0.5 font-mono text-[11px] text-foreground sm:min-h-7"
                         key={`${rule.path}-${rule.op}-${ruleIdx}`}
                       >
                         <span>{formatWhereRuleSummary(rule)}</span>
                         <button
                           aria-label={t(m.removeRule, { path: rule.path })}
-                          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                          className="inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-7"
                           data-voice-risk="never"
                           disabled={togglingThis}
                           onClick={() => {
@@ -790,10 +809,9 @@ export function WebhooksManagementSection({
                                   ...(pickFields.length > 0
                                     ? { pick: pickFields }
                                     : {}),
-                                  ...(endpoint.filters.subject_from
+                                  ...(subjectFrom
                                     ? {
-                                        subject_from:
-                                          endpoint.filters.subject_from,
+                                        subject_from: subjectFrom,
                                       }
                                     : {}),
                                 },

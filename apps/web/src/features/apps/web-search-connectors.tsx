@@ -408,7 +408,7 @@ function BackendLogoTile({ backend }: { backend: TeamHubWebSearchBackend }) {
       )}
     >
       {logo ? (
-        <AppLogo name={backend.name} url={logo} />
+        <AppLogo appKey={backend.id} name={backend.name} url={logo} />
       ) : (
         <Icon icon={Globe02Icon} size={20} />
       )}
