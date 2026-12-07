@@ -18,16 +18,22 @@ func (ctl *Controller) viewAgents(c *ui.Context, snap state.Snapshot) {
 	ex := theme.Extra(t)
 
 	components.SectionEyebrow(c, i18n.Tf("live.agents.title", map[string]any{"count": len(snap.Agents)}), func() {
-		createBtn := components.CompactPrimaryButton(c, i18n.T("live.agents.create_btn"), theme.IconPlus, snap.ActiveHost == nil)
-		if createBtn.Clicked() {
-			ctl.mu.Lock()
-			ctl.newAgentName = ""
-			ctl.newAgentDesc = ""
-			ctl.newAgentInstr = ""
-			ctl.newAgentModel = ""
-			ctl.createAgentOpen = true
-			ctl.mu.Unlock()
-		}
+		ui.Row(c).AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+			tryBtn := components.CompactSecondaryButton(c, i18n.T("trial.entry_btn"), theme.IconShield, false)
+			if tryBtn.Clicked() {
+				ctl.OpenPackageTrial()
+			}
+			createBtn := components.CompactPrimaryButton(c, i18n.T("live.agents.create_btn"), theme.IconPlus, snap.ActiveHost == nil)
+			if createBtn.Clicked() {
+				ctl.mu.Lock()
+				ctl.newAgentName = ""
+				ctl.newAgentDesc = ""
+				ctl.newAgentInstr = ""
+				ctl.newAgentModel = ""
+				ctl.createAgentOpen = true
+				ctl.mu.Unlock()
+			}
+		})
 	})
 
 	if len(snap.Agents) == 0 {

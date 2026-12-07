@@ -33,6 +33,7 @@ type NavigationHooks struct {
 	OnOpenEdgeAssistant       func()
 	OnOpenDocument            func(docID string)
 	OnOpenRoutine             func(routineID, roomID string)
+	OnOpenPinnedCards         func(widgetID string)
 	ShellHandlesOfflineBanner bool
 }
 
@@ -109,7 +110,10 @@ type Controller struct {
 	htmlOpen    bool
 	htmlTitle   string
 	htmlContent string
+	htmlRoomID  string
+	htmlMsgID   string
 	htmlWebView *mygo.WebView
+	pinningKeys map[string]bool
 
 	// Mail Canvas modal
 	mailOpen  bool
@@ -200,6 +204,7 @@ func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 		chatSearchOpen:     map[string]bool{},
 		chatSearchQuery:    map[string]*string{},
 		focusedPinByRoom:   map[string]*api.Message{},
+		pinningKeys:        map[string]bool{},
 	}
 }
 

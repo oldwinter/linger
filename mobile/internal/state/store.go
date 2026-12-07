@@ -126,6 +126,13 @@ type Snapshot struct {
 	StudioTimelapseErr         string
 	StudioTimelapseUnavailable bool
 	StudioTimelapseLoading     bool
+	PinnedWidgets              []api.PinnedWidget
+	PinnedWidgetsMax           int
+	PinnedWidgetsMaxDesktop    int
+	PinnedWidgetsDesktopCount  int
+	PinnedWidgetsLoading       bool
+	PinnedWidgetsErr           string
+	PinnedWidgetsSyncedAt      time.Time
 }
 
 // Options configures AppStore construction.
@@ -271,6 +278,14 @@ type AppStore struct {
 	studioTimelapseErr         string
 	studioTimelapseUnavailable bool
 	studioTimelapseLoading     bool
+
+	pinnedWidgets             []api.PinnedWidget
+	pinnedWidgetsMax          int
+	pinnedWidgetsMaxDesktop   int
+	pinnedWidgetsDesktopCount int
+	pinnedWidgetsLoading      bool
+	pinnedWidgetsErr          string
+	pinnedWidgetsSyncedAt     time.Time
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -608,6 +623,13 @@ func (s *AppStore) Snapshot() Snapshot {
 		StudioTimelapseErr:         s.studioTimelapseErr,
 		StudioTimelapseUnavailable: s.studioTimelapseUnavailable,
 		StudioTimelapseLoading:     s.studioTimelapseLoading,
+		PinnedWidgets:              clonePinnedWidgets(s.pinnedWidgets),
+		PinnedWidgetsMax:           max(s.pinnedWidgetsMax, api.DefaultMaxPinnedWidgets),
+		PinnedWidgetsMaxDesktop:    max(s.pinnedWidgetsMaxDesktop, api.DefaultMaxDesktopPinnedWidgets),
+		PinnedWidgetsDesktopCount:  s.pinnedWidgetsDesktopCount,
+		PinnedWidgetsLoading:       s.pinnedWidgetsLoading,
+		PinnedWidgetsErr:           s.pinnedWidgetsErr,
+		PinnedWidgetsSyncedAt:      s.pinnedWidgetsSyncedAt,
 	}
 }
 
@@ -1248,6 +1270,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetStudioStateLocked()
+	s.resetPinnedWidgetsLocked()
 	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
@@ -1477,6 +1500,7 @@ func (s *AppStore) Disconnect() {
 	s.connGen++
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetStudioStateLocked()
+	s.resetPinnedWidgetsLocked()
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
@@ -1581,6 +1605,8 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	var snoozedDecisions []PendingDecisionItem
 	var studioSnap *api.LiveStudioSnapshotResponse
 	var studioSyncedAt time.Time
+	var pinnedList *api.PinnedWidgetListResponse
+	var pinnedSyncedAt time.Time
 
 	if tenantID != "" {
 		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
@@ -1641,6 +1667,11 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 			studioSnap = cloneStudioSnapshot(&stSnap)
 			studioSyncedAt = time.Now().UTC()
 		}
+		if pwList, pwErr := client.ListPinnedWidgets(ctx, tenantID); pwErr == nil {
+			cp := pwList
+			pinnedList = &cp
+			pinnedSyncedAt = time.Now().UTC()
+		}
 	}
 	if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
 		docs = dp.Items
@@ -1697,6 +1728,9 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		s.studioSnapshot = studioSnap
 		s.studioErr = ""
 		s.studioLastSyncedAt = studioSyncedAt
+	}
+	if pinnedList != nil {
+		s.applyPinnedWidgetListLocked(*pinnedList, pinnedSyncedAt)
 	}
 	s.workItems = append([]api.WorkItem(nil), workItems...)
 	s.routines = append([]api.Routine(nil), routines...)

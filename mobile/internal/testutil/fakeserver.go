@@ -91,17 +91,18 @@ type FakeServer struct {
 	ObservedSecFetch   int
 	RequestedEndpoints []string
 
-	closed        bool
-	sseSubs       map[chan SSEFrame]struct{}
-	voiceSSESubs  map[chan SSEFrame]struct{}
-	voiceState    *VoiceServerState
-	briefingState *BriefingServerState
+	closed           bool
+	sseSubs          map[chan SSEFrame]struct{}
+	voiceSSESubs     map[chan SSEFrame]struct{}
+	voiceState       *VoiceServerState
+	briefingState    *BriefingServerState
 	handoffState     *HandoffServerState
 	studioState      *StudioServerState
 	lifeAlchemyState *LifeAlchemyServerState
+	phase206State    *Phase206ServerState
 	c2               *C2FakeServer
-	vnext         *VNextFakeState
-	beforeServe   func(w http.ResponseWriter, r *http.Request) bool
+	vnext            *VNextFakeState
+	beforeServe      func(w http.ResponseWriter, r *http.Request) bool
 }
 
 // SetBeforeServe installs an optional request interceptor invoked at the start
@@ -613,6 +614,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.serveStudioRoute(w, r):
 		return
 	case f.handlePhase205Routes(w, r):
+		return
+	case f.handlePhase206Routes(w, r):
 		return
 	case path == "/v0/session" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		f.handleSession(w, r)
