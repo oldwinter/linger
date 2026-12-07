@@ -499,6 +499,9 @@ func New(options Options) (*Daemon, error) {
 	if executor.SubscriptionPool == nil && subPool != nil {
 		executor.SubscriptionPool = subPool
 	}
+	if executor.QuotaCooldown == nil {
+		executor.QuotaCooldown = provider.NewQuotaCooldownTracker(executor.Now)
+	}
 	var windowsGitBash *bool
 	if options.WindowsGitBash != nil {
 		enabled := *options.WindowsGitBash
