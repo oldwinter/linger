@@ -79,3 +79,11 @@ Verify imports against the fork target with
 repository root. The build-tagged
 `TestForkSchema869UpgradesToCurrentMigrations` and `TestFreshPostgresMigration`
 exercise the upgrade and fresh-install paths in disposable databases.
+
+## Phase 2 fork migration allocation
+
+Versions through `00947` are already claimed on `main`. Parallel Phase 2
+feature lanes that require new schema (`#06` pinned live widgets and `#05` life
+alchemy) do not hardcode fixed placeholder numbers in advance; instead, each PR
+allocates the next sequential version (`latest + 1`, starting at `00948+`) when
+opening and rebasing onto `main` before merge.

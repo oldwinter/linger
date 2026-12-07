@@ -6594,7 +6594,7 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionVoices'
   /v1/voice-companion/voices/{profileId}:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionVoiceById'
-  /v1/voice-companion/voices/roles/{role}:
+  /v1/voice-companion/voices/assignments/{role}:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionRole'
   /v1/voice-companion/briefings/latest:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionBriefingLatest'
@@ -6610,7 +6610,7 @@ paths:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionDjSpeak'
   /v1/voice-companion/meeting-coach/state:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionCoachState'
-  /v1/voice-companion/meeting-coach/quiet-mode:
+  /v1/voice-companion/meeting-coach/mode:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionCoachQuietMode'
   /v1/voice-companion/meeting-coach/cards/{cardId}/pin:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionCoachCardPin'

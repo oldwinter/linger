@@ -36,10 +36,14 @@ export {
 } from "./recall-store.js";
 export {
   assertLoopbackOnlyUrl,
+  createDefaultScreenRecallConfig,
+  DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
   DEFAULT_SCREEN_RECALL_CONFIG,
   EMPTY_RECALL_STATS,
   LocalOnlySecurityError,
+  normalizeLoopbackChatCompletionsUrl,
   privacyExclusionConfigSchema,
+  resolveDefaultLocalVlmUrl,
   screenRecallConfigSchema,
   type ActiveWindowInfo,
   type BuiltinPrivacyCategory,

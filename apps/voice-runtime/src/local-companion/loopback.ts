@@ -239,6 +239,26 @@ export function assertLoopbackEndpoint(
 }
 
 /**
+ * Validates that an OpenAI-compatible local LLM endpoint targets loopback and
+ * normalizes base URLs (`http://127.0.0.1:8000` or `http://127.0.0.1:8000/v1`)
+ * cleanly to `/v1/chat/completions` while leaving URLs already ending in
+ * `/chat/completions` unchanged.
+ */
+export function normalizeLoopbackChatCompletionsUrl(
+  endpointUrl: string,
+  options: LoopbackValidationOptions = {},
+): string {
+  const validated = assertLoopbackEndpoint(endpointUrl, options);
+  const trimmedPath = validated.pathname.replace(/\/+$/u, "");
+  const normalizedPath = trimmedPath.endsWith("/chat/completions")
+    ? trimmedPath
+    : trimmedPath.endsWith("/v1")
+      ? `${trimmedPath}/chat/completions`
+      : `${trimmedPath}/v1/chat/completions`;
+  return `${validated.origin}${normalizedPath}`;
+}
+
+/**
  * Validates an incoming HTTP `Host` header against strict loopback hostnames
  * (`localhost`, `127.0.0.0/8`, or `[::1]`) with an optional valid port to
  * block browser DNS rebinding attacks.

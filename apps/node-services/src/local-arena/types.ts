@@ -11,12 +11,25 @@ export interface LocalLlmMessage {
   readonly content: string;
 }
 
+export type LocalLlmCacheStoreMode = "off" | "allow";
+
+export const DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL =
+  "http://127.0.0.1:8000/v1/chat/completions";
+
+export const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
+
 export interface LocalLlmRequest {
   readonly modelId: string;
   readonly messages: readonly LocalLlmMessage[];
   readonly maxTokens: number;
   readonly temperature?: number;
   readonly responseFormat?: "text" | "json_object";
+  /**
+   * Controls whether oMLX may store this request's KV prefix in cache.
+   * Defaults to `"off"` so auxiliary local workloads do not evict primary
+   * conversation prefixes; `"allow"` omits the header for shared-prefix reuse.
+   */
+  readonly cacheStore?: LocalLlmCacheStoreMode;
 }
 
 export interface LocalLlmResponse {
@@ -315,6 +328,23 @@ export function assertLoopbackUrl(rawUrl: string): URL {
 }
 
 /**
+ * Validates that a local LLM endpoint is strictly loopback and normalizes base
+ * URLs (`http://127.0.0.1:8000`, `http://127.0.0.1:8000/v1`) to an explicit
+ * OpenAI-compatible `/v1/chat/completions` URL while keeping URLs that already
+ * end in `/chat/completions` intact.
+ */
+export function normalizeLoopbackChatCompletionsUrl(rawUrl: string): URL {
+  const parsed = assertLoopbackUrl(rawUrl);
+  const trimmedPath = parsed.pathname.replace(/\/+$/u, "");
+  const normalizedPath = trimmedPath.endsWith("/chat/completions")
+    ? trimmedPath
+    : trimmedPath.endsWith("/v1")
+      ? `${trimmedPath}/chat/completions`
+      : `${trimmedPath}/v1/chat/completions`;
+  return new URL(`${parsed.origin}${normalizedPath}`);
+}
+
+/**
  * Rough token estimator used when a local runtime omits token usage fields,
  * keeping budget enforcement deterministic without external tokenizer deps.
  */
@@ -386,7 +416,7 @@ async function readBoundedResponseJson(
 export function createLoopbackLlmCaller(
   options: LoopbackLlmCallerOptions,
 ): LocalLlmCaller {
-  const baseUrl = assertLoopbackUrl(options.baseUrl);
+  const endpointUrl = normalizeLoopbackChatCompletionsUrl(options.baseUrl);
   const fetchImpl = options.fetchImpl ?? fetch;
   const nowMs = options.nowMs ?? (() => Date.now());
   const timeoutMs =
@@ -401,10 +431,6 @@ export function createLoopbackLlmCaller(
           Math.max(1024, Math.trunc(options.maxResponseBytes)),
         )
       : DEFAULT_MAX_LLM_RESPONSE_BYTES;
-  const endpointUrl = new URL(
-    "v1/chat/completions",
-    `${baseUrl.href.replace(/\/+$/u, "")}/`,
-  );
 
   return async function callLoopbackLlm(
     request: LocalLlmRequest,
@@ -442,14 +468,30 @@ export function createLoopbackLlmCaller(
       body.response_format = { type: "json_object" };
     }
 
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (request.cacheStore !== "allow") {
+      headers[OMLX_CACHE_STORE_HEADER] = "off";
+    }
+
     try {
       const response = await fetchImpl(endpointUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify(body),
         redirect: "error",
         signal: requestController.signal,
       });
+      if (
+        response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400)
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(
+          `Local model runtime attempted an HTTP redirect (${String(response.status)}), which is blocked for loopback-only traffic`,
+        );
+      }
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(

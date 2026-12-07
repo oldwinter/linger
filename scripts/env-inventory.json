@@ -283,6 +283,15 @@
         "TEAMHUB_ROUTINE_PRECHECK_ENABLED",
         "TEAMHUB_ROUTINE_PRECHECK_TIMEOUT"
       ]
+    },
+    "local-inference": {
+      "owner": "code-default",
+      "description": "Optional loopback-only local oMLX OpenAI-compatible inference endpoint overrides read by node-services (Local AI Lab), voice-runtime (Voice Companion), and desktop (Screen Recall and Ambient Sentinel). Code defaults target http://127.0.0.1:8000/v1/chat/completions.",
+      "names": [
+        "LINGER_LOCAL_INFERENCE_URL",
+        "LOCAL_AI_LAB_LLM_URL",
+        "OMLX_BASE_URL"
+      ]
     }
   }
 }

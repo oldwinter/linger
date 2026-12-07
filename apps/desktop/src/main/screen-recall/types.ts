@@ -243,6 +243,56 @@ export function assertLoopbackOnlyUrl(rawUrl: string): URL {
   return parsed;
 }
 
+export const DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL =
+  "http://127.0.0.1:8000/v1/chat/completions";
+
+/**
+ * Validates a loopback-only local inference URL and normalizes base URLs
+ * (`http://127.0.0.1:8000` or `http://127.0.0.1:8000/v1`) to
+ * `/v1/chat/completions` while keeping URLs already ending in
+ * `/chat/completions` unchanged.
+ */
+export function normalizeLoopbackChatCompletionsUrl(rawUrl: string): string {
+  const parsed = assertLoopbackOnlyUrl(rawUrl);
+  if (parsed.search || parsed.hash) {
+    throw new LocalOnlySecurityError(
+      "NON_LOOPBACK_ENDPOINT",
+      redactErrorUrl(rawUrl),
+      "query parameters and fragments rejected",
+    );
+  }
+  const trimmedPath = parsed.pathname.replace(/\/+$/u, "");
+  const normalizedPath = trimmedPath.endsWith("/chat/completions")
+    ? trimmedPath
+    : trimmedPath.endsWith("/v1")
+      ? `${trimmedPath}/chat/completions`
+      : `${trimmedPath}/v1/chat/completions`;
+  return `${parsed.origin}${normalizedPath}`;
+}
+
+/**
+ * Resolves the default loopback VLM URL from `LINGER_LOCAL_INFERENCE_URL` ->
+ * `OMLX_BASE_URL` (ignoring non-loopback or invalid values) -> unified oMLX
+ * default `http://127.0.0.1:8000/v1/chat/completions`.
+ */
+export function resolveDefaultLocalVlmUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const candidates = [
+    env.LINGER_LOCAL_INFERENCE_URL?.trim(),
+    env.OMLX_BASE_URL?.trim(),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return normalizeLoopbackChatCompletionsUrl(candidate);
+    } catch {
+      // Ignore non-loopback or malformed env overrides and fall back safely.
+    }
+  }
+  return DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
+}
+
 export const privacyExclusionConfigSchema = z.object({
   blockedApps: z.array(z.string().trim().min(1).max(120)).max(200),
   blockedTitlePatterns: z.array(z.string().trim().min(1).max(200)).max(200),
@@ -269,7 +319,7 @@ export const DEFAULT_SCREEN_RECALL_CONFIG: ScreenRecallConfig = {
   visualDeltaThreshold: 0.12,
   rawFrameRetentionHours: 24,
   maxRecords: 2_000,
-  localVlmUrl: "http://127.0.0.1:11434/v1/chat/completions",
+  localVlmUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
   localVlmModelId: "qwen2.5vl:3b",
   localOcrUrl: null,
   inferenceTimeoutMs: 15_000,
@@ -278,6 +328,21 @@ export const DEFAULT_SCREEN_RECALL_CONFIG: ScreenRecallConfig = {
     blockedTitlePatterns: [],
   },
 };
+
+export function createDefaultScreenRecallConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): ScreenRecallConfig {
+  return {
+    ...DEFAULT_SCREEN_RECALL_CONFIG,
+    localVlmUrl: resolveDefaultLocalVlmUrl(env),
+    exclusions: {
+      blockedApps: [...DEFAULT_SCREEN_RECALL_CONFIG.exclusions.blockedApps],
+      blockedTitlePatterns: [
+        ...DEFAULT_SCREEN_RECALL_CONFIG.exclusions.blockedTitlePatterns,
+      ],
+    },
+  };
+}
 
 export const EMPTY_RECALL_STATS: RecallStats = {
   framesEvaluated: 0,

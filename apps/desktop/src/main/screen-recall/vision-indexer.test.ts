@@ -14,7 +14,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { tempDirectory } from "../test-support.js";
 import {
   assertLoopbackOnlyUrl,
+  DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+  DEFAULT_SCREEN_RECALL_CONFIG,
   LocalOnlySecurityError,
+  normalizeLoopbackChatCompletionsUrl,
+  resolveDefaultLocalVlmUrl,
   type CapturedFrame,
   type RecallRecord,
 } from "./types.js";
@@ -73,6 +77,86 @@ function sampleFrame(): CapturedFrame {
 }
 
 describe("vision-indexer", () => {
+  it("defaults to unified oMLX :8000, respects loopback env overrides, sets redirect:error and X-oMLX-Cache-Store: off, and blocks redirects", async () => {
+    expect(DEFAULT_SCREEN_RECALL_CONFIG.localVlmUrl).toBe(
+      DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+    );
+    expect(DEFAULT_SCREEN_RECALL_CONFIG.localVlmUrl).toBe(
+      "http://127.0.0.1:8000/v1/chat/completions",
+    );
+    expect(resolveDefaultLocalVlmUrl({})).toBe(
+      "http://127.0.0.1:8000/v1/chat/completions",
+    );
+    expect(
+      resolveDefaultLocalVlmUrl({ OMLX_BASE_URL: "http://127.0.0.1:8001" }),
+    ).toBe("http://127.0.0.1:8001/v1/chat/completions");
+    expect(
+      resolveDefaultLocalVlmUrl({
+        OMLX_BASE_URL: "http://127.0.0.1:8001",
+        LINGER_LOCAL_INFERENCE_URL: "http://localhost:8002/v1",
+      }),
+    ).toBe("http://localhost:8002/v1/chat/completions");
+    expect(
+      resolveDefaultLocalVlmUrl({
+        LINGER_LOCAL_INFERENCE_URL: "https://remote.example.com/v1",
+      }),
+    ).toBe("http://127.0.0.1:8000/v1/chat/completions");
+    expect(() =>
+      normalizeLoopbackChatCompletionsUrl("https://remote.example.com/v1"),
+    ).toThrow(LocalOnlySecurityError);
+
+    let seenHeaders: Headers | undefined;
+    let seenRedirect: RequestRedirect | undefined;
+    const headerIndexer = new LocalVisionIndexer({
+      fetchFn: async (_input, init) => {
+        seenHeaders = new Headers(init?.headers);
+        seenRedirect = init?.redirect;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Checked headers",
+                    extracted_text: "ok",
+                    visual_tags: [],
+                    dominant_colors: [],
+                    urls: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    await headerIndexer.indexFrame(sampleFrame(), {
+      localVlmUrl: DEFAULT_SCREEN_RECALL_CONFIG.localVlmUrl,
+      localVlmModelId: "qwen2.5vl:3b",
+      localOcrUrl: null,
+      inferenceTimeoutMs: 5_000,
+    });
+    expect(seenRedirect).toBe("error");
+    expect(seenHeaders?.get("X-oMLX-Cache-Store")).toBe("off");
+
+    const redirectIndexer = new LocalVisionIndexer({
+      fetchFn: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example/v1/chat/completions" },
+        }),
+    });
+    await expect(
+      redirectIndexer.indexFrame(sampleFrame(), {
+        localVlmUrl: DEFAULT_SCREEN_RECALL_CONFIG.localVlmUrl,
+        localVlmModelId: "qwen2.5vl:3b",
+        localOcrUrl: null,
+        inferenceTimeoutMs: 5_000,
+      }),
+    ).rejects.toThrow(LocalOnlySecurityError);
+  });
+
   it("rejects any non-loopback endpoint with LocalOnlySecurityError before any network request", async () => {
     const indexer = new LocalVisionIndexer({
       fetchFn: () => {

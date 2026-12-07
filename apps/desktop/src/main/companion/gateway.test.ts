@@ -1716,7 +1716,10 @@ describe("CompanionGateway end-to-end", () => {
       ["GET", "/v0/tenants/ten_1/local-computers/comp_1/subscription-accounts"],
       ["POST", "/v0/tenants/ten_1/agents/import-package"],
       ["POST", "/v0/tenants/ten_1/agents/ag_1/export-package"],
-      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router"],
+      [
+        "PUT",
+        "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/glossary",
+      ],
       ["DELETE", "/v0/tenants/ten_1/sidebar-organization"],
       [
         "POST",
@@ -1877,6 +1880,8 @@ describe("CompanionGateway end-to-end", () => {
       "/v0/mobile/relays",
       "/v0/voice-provider-keys",
       "/v1/voice-companion/dj/",
+      "/v1/voice-companion/meeting-coach/",
+      "/v1/voice-companion/voices",
       "/collaboration-credentials",
       "/local-computer-enrollments",
       "/mcp-servers",
@@ -1888,7 +1893,10 @@ describe("CompanionGateway end-to-end", () => {
       "/local-arena",
       "/local-benchmarks",
       "/compute-mesh",
-      "/privacy-router",
+      "/privacy-router/glossary",
+      "/privacy-router/sessions/",
+      "/privacy-router/routing/",
+      "/privacy-router/savings/",
       "/connectors/google-direct",
       "/subscription-accounts",
       "/export-package",
@@ -1967,9 +1975,19 @@ describe("CompanionGateway end-to-end", () => {
       ["GET", "/v0/tenants/ten_1/voice-companion/briefing-context"],
       ["POST", "/v0/tenants/ten_1/voice-companion/barge-in"],
       ["GET", "/v0/tenants/ten_1/studio/snapshot"],
+      ["GET", "/v0/tenants/ten_1/studio/timelapse"],
       ["PUT", "/v0/me/phone/live-activity-grant"],
       ["DELETE", "/v0/me/phone/live-activity-grant?token_kind=push_to_start"],
       ["POST", "/v0/tenants/ten_1/quick-ask"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router"],
+      [
+        "PATCH",
+        "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/policy",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/decisions/dec_1",
+      ],
     ];
 
     for (const [method, allowedPath] of allowedTop3) {
@@ -2015,12 +2033,15 @@ describe("CompanionGateway end-to-end", () => {
 
     upstreamHits.length = 0;
 
-    // Non-allowlisted /v1/* routes (including DJ speak, voices, wrong methods) must return 404.
+    // Non-allowlisted /v1/* routes (including DJ speak, voices, meeting coach, wrong methods) must return 404.
     const blockedV1: readonly (readonly [string, string])[] = [
       ["POST", "/v1/voice-companion/dj/speak"],
       ["GET", "/v1/voice-companion/voices"],
       ["POST", "/v1/voice-companion/voices"],
+      ["PUT", "/v1/voice-companion/voices/assignments/host"],
       ["GET", "/v1/voice-companion/meeting-coach/state"],
+      ["POST", "/v1/voice-companion/meeting-coach/mode"],
+      ["POST", "/v1/voice-companion/meeting-coach/cards/c1/pin"],
       ["DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"],
       ["GET", "/v1/voice-companion/briefings/foo..bar/chapters/0/audio"],
       ["GET", "/v1/runner-gateway"],
@@ -2037,10 +2058,34 @@ describe("CompanionGateway end-to-end", () => {
       expect(res.status, `${method} ${blockedPath} must return 404`).toBe(404);
     }
 
-    // Desktop-only /v0/* routes must remain blocked with 403.
+    // Desktop-only and sensitive /v0/* routes must remain blocked with 403.
     const blockedV0: readonly (readonly [string, string])[] = [
       ["POST", "/v0/me/desktop/handoff-state"],
-      ["GET", "/v0/tenants/ten_1/studio/timelapse"],
+      ["POST", "/v0/tenants/ten_1/agents/ag_1/export-package"],
+      ["POST", "/v0/tenants/ten_1/agents/import-package"],
+      [
+        "PUT",
+        "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/glossary",
+      ],
+      [
+        "DELETE",
+        "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/sessions/s1/vault",
+      ],
+      [
+        "PATCH",
+        "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/routing/chat",
+      ],
+      [
+        "PUT",
+        "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/savings/reference-model",
+      ],
+      ["POST", "/v0/local-arena/debates"],
+      ["POST", "/v0/local-arena/battles"],
+      ["GET", "/v0/local-arena/scoreboard"],
+      ["GET", "/v0/local-arena/self-refine/proposals"],
+      ["GET", "/v0/lora-forge/overview"],
+      ["GET", "/v0/local-benchmarks/leaderboard"],
+      ["GET", "/v0/local-computers/comp_1/compute-mesh"],
     ];
     for (const [method, blockedPath] of blockedV0) {
       const res = await requestRaw({
