@@ -778,11 +778,5 @@ func formatCompactTokens(n int64) string {
 }
 
 func formatTaskKindLabel(kind string) string {
-	parts := strings.Split(strings.ReplaceAll(kind, "-", "_"), "_")
-	for i, p := range parts {
-		if len(p) > 0 {
-			parts[i] = strings.ToUpper(p[:1]) + p[1:]
-		}
-	}
-	return strings.Join(parts, " ")
+	return i18n.PrivacyTaskKindLabel(kind)
 }

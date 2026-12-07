@@ -191,6 +191,7 @@
   "state.toast.inputs_redelivered": "已重新投递未确认输入",
   "state.toast.recheck_requested": "已请求重新检测硬件",
   "state.toast.model_source_updated": "模型来源已切换为 {source}",
+  "state.toast.host_updated": "主机设置已更新",
   "state.diag.title": "LingerX 移动端连接诊断",
   "state.diag.platform": "平台：{goos}/{goarch}",
   "state.diag.phase": "阶段：{phase} | 实时流：{sse} | 在线：{online}",
@@ -1932,6 +1933,8 @@
   "settings.push.err_missing_host_id": "当前主机尚无中继主机 ID，请先通过中继完成配对或重连后再开启后台推送。",
   "settings.push.err_invalid_token": "推送令牌格式无效。请注册系统推送，或输入有效的 Expo、APNs 或 FCM 令牌。",
   "chat.pinned_focus_banner": "置顶消息（{author}）：{message}",
+  "chat.message_focus_banner": "定位消息（{author}）：{message}",
+  "chat.message_focus_loading": "定位消息 #{id}",
   "inspector.jump_pin_a11y": "跳转到 {author} 的置顶消息",
   "inspector.open_doc_a11y": "打开文档 {title}",
   "inspector.open_routine_a11y": "打开定时任务 {name}",
@@ -2624,5 +2627,14 @@
   "jury.section_consensus": "共识要点",
   "jury.section_divergences": "主要分歧",
   "jury.section_next_steps": "建议下一步",
-  "jury.guard_card_footnote": "{mode} · {conc}x 并发 · KV 增量 {kv}"
+  "jury.guard_card_footnote": "{mode} · {conc}x 并发 · KV 增量 {kv}",
+  "privacy.task_kind.background_memory": "后台记忆整理",
+  "privacy.task_kind.wiki_refresh": "Wiki 夜间刷新",
+  "privacy.task_kind.proactive_shadow": "主动规则评估",
+  "privacy.task_kind.meeting_notes": "会议速记与问答",
+  "privacy.task_kind.title_generation": "标题生成",
+  "privacy.task_kind.tool_review": "工具权限审核",
+  "privacy.task_kind.interactive_chat": "实时对话",
+  "privacy.task_kind.deep_coding": "深度编码",
+  "privacy.task_kind.task_delegation": "长任务委派"
 }

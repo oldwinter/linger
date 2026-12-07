@@ -110,6 +110,7 @@ type Link struct {
 	BriefingID string
 	WidgetID   string
 	EventID    string
+	MessageID  string
 	Utterance  string
 	Source     string
 }
@@ -312,7 +313,7 @@ func Parse(raw string) (Link, error) {
 		if len(segments) != 1 || !isValidID(segments[0]) {
 			return Link{}, newParseError(ReasonInvalidID, "missing or invalid room_id path segment")
 		}
-		if err := rejectUnknownParams(q, "host_id", "event_id"); err != nil {
+		if err := rejectUnknownParams(q, "host_id", "event_id", "message"); err != nil {
 			return Link{}, err
 		}
 		hostID, err := optionalID(q, "host_id")
@@ -323,12 +324,20 @@ func Parse(raw string) (Link, error) {
 		if err != nil {
 			return Link{}, err
 		}
+		messageID, err := optionalID(q, "message")
+		if err != nil {
+			return Link{}, err
+		}
+		if eventID != "" && messageID != "" && eventID != messageID {
+			return Link{}, newParseError(ReasonDuplicateParam, "conflicting event_id and message parameters")
+		}
 		return Link{
-			Kind:    KindRoom,
-			RawURI:  trimmed,
-			RoomID:  segments[0],
-			HostID:  hostID,
-			EventID: eventID,
+			Kind:      KindRoom,
+			RawURI:    trimmed,
+			RoomID:    segments[0],
+			HostID:    hostID,
+			EventID:   eventID,
+			MessageID: messageID,
 		}, nil
 
 	case string(KindWidget):
@@ -410,6 +419,29 @@ func BuildRoomURI(roomID, hostID, eventID string) string {
 	}
 	if id := strings.TrimSpace(eventID); isValidID(id) {
 		q.Set("event_id", id)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// BuildRoomMessageURI builds a canonical lingerx://room/<roomID>?message=<messageID>
+// deep link matching Desktop pinned-card cross-device handoff URIs. Returns ""
+// when roomID is invalid or messageID is non-empty yet fails strict ID validation.
+func BuildRoomMessageURI(roomID, messageID, hostID string) string {
+	roomID = strings.TrimSpace(roomID)
+	if !isValidID(roomID) {
+		return ""
+	}
+	u := url.URL{Scheme: "lingerx", Host: string(KindRoom), Path: "/" + roomID}
+	q := url.Values{}
+	if id := strings.TrimSpace(messageID); id != "" {
+		if !isValidID(id) {
+			return ""
+		}
+		q.Set("message", id)
+	}
+	if id := strings.TrimSpace(hostID); isValidID(id) {
+		q.Set("host_id", id)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()

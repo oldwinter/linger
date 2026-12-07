@@ -145,6 +145,7 @@ type Controller struct {
 	inspCreatedShareURL    string
 	inspShareCopied        bool
 	focusedPinByRoom       map[string]*api.Message
+	focusedMessageIDByRoom map[string]string
 	copyText               func(string)
 
 	// Live Run Watch, Run History & Background Tasks state
@@ -184,28 +185,29 @@ func (ctl *Controller) SetPendingUploadsForTest(roomID string, uploads []api.Mes
 // NewController constructs a Tab 1 Rooms controller.
 func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 	return &Controller{
-		store:              store,
-		nav:                nav,
-		swipeStates:        map[string]*mobile.SwipeState{},
-		selectedPeers:      map[string]bool{},
-		loadedRooms:        map[string]bool{},
-		decisionStates:     map[string]*components.DecisionCardState{},
-		pendingUploads:     map[string][]api.MessageAttachmentUpload{},
-		replyTarget:        map[string]*api.Message{},
-		sendErrors:         map[string]string{},
-		uploadingRooms:     map[string]int{},
-		sendingRooms:       map[string]bool{},
-		draftGuard:         map[string]*edgemodel.DraftGuardResult{},
-		secretOverride:     map[string]string{},
-		polishPreview:      map[string]*edgemodel.DraftGuardResult{},
-		polishUndo:         map[string]string{},
-		expandedActivities: map[string]bool{},
-		chatScrolls:        map[string]*ui.ScrollState{},
-		scrollToBottom:     map[string]bool{},
-		chatSearchOpen:     map[string]bool{},
-		chatSearchQuery:    map[string]*string{},
-		focusedPinByRoom:   map[string]*api.Message{},
-		pinningKeys:        map[string]bool{},
+		store:                  store,
+		nav:                    nav,
+		swipeStates:            map[string]*mobile.SwipeState{},
+		selectedPeers:          map[string]bool{},
+		loadedRooms:            map[string]bool{},
+		decisionStates:         map[string]*components.DecisionCardState{},
+		pendingUploads:         map[string][]api.MessageAttachmentUpload{},
+		replyTarget:            map[string]*api.Message{},
+		sendErrors:             map[string]string{},
+		uploadingRooms:         map[string]int{},
+		sendingRooms:           map[string]bool{},
+		draftGuard:             map[string]*edgemodel.DraftGuardResult{},
+		secretOverride:         map[string]string{},
+		polishPreview:          map[string]*edgemodel.DraftGuardResult{},
+		polishUndo:             map[string]string{},
+		expandedActivities:     map[string]bool{},
+		chatScrolls:            map[string]*ui.ScrollState{},
+		scrollToBottom:         map[string]bool{},
+		chatSearchOpen:         map[string]bool{},
+		chatSearchQuery:        map[string]*string{},
+		focusedPinByRoom:       map[string]*api.Message{},
+		focusedMessageIDByRoom: map[string]string{},
+		pinningKeys:            map[string]bool{},
 	}
 }
 
@@ -269,6 +271,41 @@ func (ctl *Controller) SetFilter(idx int) {
 // OpenRoom navigates Tab 1's router to roomID and ensures its messages are loaded.
 func (ctl *Controller) OpenRoom(roomID string) {
 	ctl.selectRoom(roomID, false)
+}
+
+// OpenRoomMessage navigates Tab 1's router to roomID and focuses messageID
+// inside the room timeline (used by cross-device lingerx://room/<id>?message=<msgId> links).
+func (ctl *Controller) OpenRoomMessage(roomID, messageID string) {
+	roomID = strings.TrimSpace(roomID)
+	messageID = strings.TrimSpace(messageID)
+	if roomID == "" {
+		return
+	}
+	if messageID != "" {
+		ctl.mu.Lock()
+		if ctl.focusedMessageIDByRoom == nil {
+			ctl.focusedMessageIDByRoom = map[string]string{}
+		}
+		ctl.focusedMessageIDByRoom[roomID] = messageID
+		ctl.mu.Unlock()
+	}
+	ctl.selectRoom(roomID, false)
+	ctl.store.Notify()
+}
+
+// FocusedMessageID returns the currently deep-link-focused message ID for roomID, if any.
+func (ctl *Controller) FocusedMessageID(roomID string) string {
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	return ctl.focusedMessageIDByRoom[strings.TrimSpace(roomID)]
+}
+
+// ResetForHostChange clears host-scoped focus markers when switching paired hosts.
+func (ctl *Controller) ResetForHostChange() {
+	ctl.mu.Lock()
+	ctl.focusedPinByRoom = map[string]*api.Message{}
+	ctl.focusedMessageIDByRoom = map[string]string{}
+	ctl.mu.Unlock()
 }
 
 func (ctl *Controller) selectRoom(roomID string, inSplitPane bool) {

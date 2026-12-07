@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
@@ -128,5 +130,44 @@ func TestStartPushBridgeSkipsRedundantNotifyWhenStatusUnchanged(t *testing.T) {
 	store.StartPushBridge()
 	if got := notifyCount.Load(); got != 0 {
 		t.Fatalf("expected StartPushBridge with unchanged push status to emit 0 redundant notifies, got %d", got)
+	}
+}
+
+func TestUpdateSavedHostRelaySetsLocalizedStatusMessage(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	kp, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	_ = cfgStore.UpsertHost(config.HostProfile{
+		ID:         "host_relay_toast",
+		Name:       "Studio Mac",
+		Mode:       config.HostModeCompanion,
+		PrimaryURL: "https://192.168.1.42:48210",
+		TLS:        true,
+	})
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	for _, lang := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
+		i18n.SetPreference(lang)
+		if err := store.UpdateSavedHostRelay(
+			"host_relay_toast",
+			"wss://relay.heylinger.com",
+			relaytransport.EncodeKey(kp.Public),
+			config.RoutePreferenceAuto,
+		); err != nil {
+			t.Fatalf("locale %s: UpdateSavedHostRelay: %v", lang, err)
+		}
+		got := store.Snapshot().StatusMessage
+		want := i18n.T("state.toast.host_updated")
+		if got == "" || got == "state.toast.host_updated" || got != want {
+			t.Fatalf("locale %s: StatusMessage = %q, want localized %q (never raw i18n key)", lang, got, want)
+		}
 	}
 }
