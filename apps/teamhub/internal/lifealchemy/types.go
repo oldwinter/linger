@@ -52,37 +52,55 @@ const (
 	MaxPocketNoteRunes = 20000
 	// MaxSourceRowsPerKind caps each SQL aggregation query for bounded latency.
 	MaxSourceRowsPerKind = 200
+)
 
+// Supported woodcut postmark stamp identifiers for monthly receipt stubs.
+const (
 	StampPaper   = "paper"
 	StampCompass = "compass"
 	StampLantern = "lantern"
 	StampSprout  = "sprout"
 	StampArchive = "archive"
 	StampSpark   = "spark"
+)
 
+// Human-facing source kind identifiers persisted in ticket highlights and flashbacks.
+const (
 	SourceDailyReport  = "daily_report"
 	SourceWeeklyReport = "weekly_report"
 	SourcePocketNote   = "pocket_note"
 	SourceMeeting      = "meeting"
 	SourceWorkItem     = "work_item"
 	SourceTrackingItem = "tracking_item"
+)
 
+// Cross-time slow flashback distance bucket identifiers.
+const (
 	DistanceOneYear     = "one_year"
 	DistanceSixMonths   = "six_months"
 	DistanceThreeMonths = "three_months"
 	DistanceOneMonth    = "one_month"
 	DistanceTwoWeeks    = "two_weeks"
 	DistanceEarlier     = "earlier"
+)
 
+// Supported user actions recorded on a slow flashback card.
+const (
 	FlashbackActionSkip     = "skip"
 	FlashbackActionSaveNote = "save_note"
+)
 
+// Lifecycle status values for quiet 14-day undercurrent observations.
+const (
 	StatusCollecting = "collecting"
 	StatusSurfaced   = "surfaced"
 	StatusTrying     = "trying"
 	StatusDismissed  = "dismissed"
 	StatusMuted      = "muted"
+)
 
+// Supported user actions on an undercurrent observation card.
+const (
 	UndercurrentActionTry     = "try"
 	UndercurrentActionDismiss = "dismiss"
 	UndercurrentActionMute    = "mute"
