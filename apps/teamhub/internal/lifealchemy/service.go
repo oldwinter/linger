@@ -656,7 +656,7 @@ func (s *Service) loadSlowFlashback(
 		if d.After(cutoff) {
 			continue
 		}
-		kind := SourceDailyReport
+		var kind string
 		switch string(entry.Kind) {
 		case "daily":
 			kind = SourceDailyReport
