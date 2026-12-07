@@ -34,6 +34,10 @@ const (
 	antigravityHookDenyToolsAllowFinishArg = "--deny-tools-allow-finish"
 	antigravityDefaultPreToolUseMatcher    = "run_command"
 	antigravityReadOnlyPreToolUseMatcher   = "*"
+	antigravityHookRecentEndedTTL          = 60 * time.Second
+	antigravityHookMaxRecentEnded          = 256
+	antigravityHookUnmatchedTTL            = 10 * time.Minute
+	antigravityHookMaxUnmatched            = 512
 )
 
 // antigravityHookClientTimeout bounds the HTTP forwarding call made by
@@ -51,17 +55,21 @@ type AntigravityHookToolCall struct {
 // AntigravityHookRequest holds the fields Antigravity passes on stdin to
 // PreInvocation, PreToolUse, and Stop hooks that the Daemon consumes.
 type AntigravityHookRequest struct {
-	HookEventName      string                   `json:"hookEventName"`
-	ConversationID     string                   `json:"conversationId"`
-	InvocationNum      int                      `json:"invocationNum"`
-	ExecutionNum       int                      `json:"executionNum"`
-	FullyIdle          *bool                    `json:"fullyIdle,omitempty"`
-	TranscriptPath     string                   `json:"transcriptPath,omitempty"`
-	InitialNumSteps    *int                     `json:"initialNumSteps,omitempty"`
-	TerminationReason  string                   `json:"terminationReason,omitempty"`
-	Error              string                   `json:"error,omitempty"`
-	ContinuationActive bool                     `json:"continuationActive,omitempty"`
-	ToolCall           *AntigravityHookToolCall `json:"toolCall,omitempty"`
+	HookEventName         string                   `json:"hookEventName"`
+	ConversationID        string                   `json:"conversationId"`
+	ParentConversationID  string                   `json:"parentConversationId,omitempty"`
+	InvocationNum         int                      `json:"invocationNum"`
+	ExecutionNum          int                      `json:"executionNum"`
+	FullyIdle             *bool                    `json:"fullyIdle,omitempty"`
+	TranscriptPath        string                   `json:"transcriptPath,omitempty"`
+	ArtifactDirectoryPath string                   `json:"artifactDirectoryPath,omitempty"`
+	CWD                   string                   `json:"cwd,omitempty"`
+	WorkspacePaths        []string                 `json:"workspacePaths,omitempty"`
+	InitialNumSteps       *int                     `json:"initialNumSteps,omitempty"`
+	TerminationReason     string                   `json:"terminationReason,omitempty"`
+	Error                 string                   `json:"error,omitempty"`
+	ContinuationActive    bool                     `json:"continuationActive,omitempty"`
+	ToolCall              *AntigravityHookToolCall `json:"toolCall,omitempty"`
 }
 
 // AntigravityInjectStep injects one step before Antigravity's next model
@@ -83,17 +91,39 @@ type AntigravityHookHandler func(context.Context, AntigravityHookRequest) Antigr
 // AntigravityHookEndpoint hosts the Daemon-wide loopback callback server and
 // managed .agents/hooks.json directory passed to `agy acp --add-dir`.
 type AntigravityHookEndpoint struct {
-	dir        string
-	removeRoot func() error
-	url        string
-	listener   net.Listener
-	server     *http.Server
-	mu         sync.Mutex
-	handlers   map[string]*antigravityHookRegistration
+	dir           string
+	canonicalDir  string
+	removeRoot    func() error
+	url           string
+	listener      net.Listener
+	server        *http.Server
+	mu            sync.Mutex
+	handlers      map[string]*antigravityHookRegistration
+	childBindings map[string]*antigravityHookRegistration
+	recentEnded   map[string]time.Time
+	unmatchedSeen map[string]*antigravityHookUnmatchedRecord
+}
+
+type antigravityHookScope struct {
+	isolatedStoreRoot string
+	workspaceDir      string
+	childHandler      AntigravityHookHandler
 }
 
 type antigravityHookRegistration struct {
-	handler AntigravityHookHandler
+	sessionID         string
+	normSessionID     string
+	handler           AntigravityHookHandler
+	childHandler      AntigravityHookHandler
+	isolatedStoreRoot string
+	workspaceDir      string
+	matchedOnce       bool
+	children          []string
+}
+
+type antigravityHookUnmatchedRecord struct {
+	lastSeen   time.Time
+	suppressed int
 }
 
 var (
@@ -217,11 +247,15 @@ func newAntigravityHookEndpointWithMatcher(daemonExecutable, baseDir, preToolUse
 	path := "/antigravity-hook/" + token
 	url := "http://" + listener.Addr().String() + path
 	endpoint := &AntigravityHookEndpoint{
-		dir:        dir,
-		removeRoot: removeRoot,
-		url:        url,
-		listener:   listener,
-		handlers:   map[string]*antigravityHookRegistration{},
+		dir:           dir,
+		canonicalDir:  canonicalAntigravityHookPath(dir),
+		removeRoot:    removeRoot,
+		url:           url,
+		listener:      listener,
+		handlers:      map[string]*antigravityHookRegistration{},
+		childBindings: map[string]*antigravityHookRegistration{},
+		recentEnded:   map[string]time.Time{},
+		unmatchedSeen: map[string]*antigravityHookUnmatchedRecord{},
 	}
 	hooksFile := filepath.Join(agentsDir, "hooks.json")
 	if err := writeAntigravityHooksFile(hooksFile, daemonExecutable, url, preToolUseMatcher); err != nil {
@@ -272,20 +306,303 @@ func (e *AntigravityHookEndpoint) Close() error {
 // Register routes hooks carrying sessionID to handler until the returned
 // unregister function runs.
 func (e *AntigravityHookEndpoint) Register(sessionID string, handler AntigravityHookHandler) func() {
-	if e == nil || sessionID == "" || handler == nil {
+	return e.RegisterWithScope(sessionID, handler, antigravityHookScope{})
+}
+
+// RegisterWithScope routes hooks carrying sessionID to handler and also
+// associates child/subagent conversations spawned inside the same Antigravity
+// process (matched via parentConversationId, isolated runtime-home store root,
+// or unique workspace directory) to scope.childHandler until the returned
+// unregister function runs.
+func (e *AntigravityHookEndpoint) RegisterWithScope(sessionID string, handler AntigravityHookHandler, scope antigravityHookScope) func() {
+	normID := normalizeAntigravityConversationID(sessionID)
+	if e == nil || normID == "" || handler == nil {
 		return func() {}
 	}
-	entry := &antigravityHookRegistration{handler: handler}
+	childHandler := scope.childHandler
+	if childHandler == nil {
+		childHandler = handler
+	}
+	entry := &antigravityHookRegistration{
+		sessionID:         strings.TrimSpace(sessionID),
+		normSessionID:     normID,
+		handler:           handler,
+		childHandler:      childHandler,
+		isolatedStoreRoot: canonicalAntigravityHookPath(scope.isolatedStoreRoot),
+		workspaceDir:      canonicalAntigravityHookPath(scope.workspaceDir),
+	}
 	e.mu.Lock()
-	e.handlers[sessionID] = entry
+	e.ensureMapsLocked()
+	if prev := e.handlers[normID]; prev != nil {
+		e.detachChildrenLocked(prev, time.Now(), false)
+	}
+	e.handlers[normID] = entry
+	delete(e.recentEnded, normID)
+	delete(e.unmatchedSeen, normID)
 	e.mu.Unlock()
 	return func() {
+		now := time.Now()
 		e.mu.Lock()
-		if e.handlers[sessionID] == entry {
-			delete(e.handlers, sessionID)
+		if e.handlers[normID] == entry {
+			delete(e.handlers, normID)
+			e.recordRecentEndedLocked(normID, now)
+			e.detachChildrenLocked(entry, now, true)
 		}
 		e.mu.Unlock()
 	}
+}
+
+func (e *AntigravityHookEndpoint) ensureMapsLocked() {
+	if e.handlers == nil {
+		e.handlers = map[string]*antigravityHookRegistration{}
+	}
+	if e.childBindings == nil {
+		e.childBindings = map[string]*antigravityHookRegistration{}
+	}
+	if e.recentEnded == nil {
+		e.recentEnded = map[string]time.Time{}
+	}
+	if e.unmatchedSeen == nil {
+		e.unmatchedSeen = map[string]*antigravityHookUnmatchedRecord{}
+	}
+}
+
+func (e *AntigravityHookEndpoint) detachChildrenLocked(entry *antigravityHookRegistration, now time.Time, markRecent bool) {
+	for _, childID := range entry.children {
+		if e.childBindings[childID] == entry {
+			delete(e.childBindings, childID)
+			if markRecent {
+				e.recordRecentEndedLocked(childID, now)
+			}
+		}
+	}
+	entry.children = nil
+}
+
+func (e *AntigravityHookEndpoint) recordRecentEndedLocked(normID string, now time.Time) {
+	if normID == "" {
+		return
+	}
+	e.pruneRecentEndedLocked(now)
+	e.recentEnded[normID] = now
+	if len(e.recentEnded) > antigravityHookMaxRecentEnded {
+		var oldestKey string
+		var oldestAt time.Time
+		for key, at := range e.recentEnded {
+			if oldestKey == "" || at.Before(oldestAt) {
+				oldestKey, oldestAt = key, at
+			}
+		}
+		if oldestKey != "" {
+			delete(e.recentEnded, oldestKey)
+		}
+	}
+}
+
+func (e *AntigravityHookEndpoint) pruneRecentEndedLocked(now time.Time) {
+	cutoff := now.Add(-antigravityHookRecentEndedTTL)
+	for key, at := range e.recentEnded {
+		if at.Before(cutoff) {
+			delete(e.recentEnded, key)
+		}
+	}
+}
+
+func (e *AntigravityHookEndpoint) recordUnmatchedLocked(normID string, now time.Time) (firstWarn bool, suppressed int) {
+	cutoff := now.Add(-antigravityHookUnmatchedTTL)
+	for key, rec := range e.unmatchedSeen {
+		if rec.lastSeen.Before(cutoff) {
+			delete(e.unmatchedSeen, key)
+		}
+	}
+	if rec, ok := e.unmatchedSeen[normID]; ok {
+		rec.lastSeen = now
+		rec.suppressed++
+		return false, rec.suppressed
+	}
+	if len(e.unmatchedSeen) >= antigravityHookMaxUnmatched {
+		var oldestKey string
+		var oldestAt time.Time
+		for key, rec := range e.unmatchedSeen {
+			if oldestKey == "" || rec.lastSeen.Before(oldestAt) {
+				oldestKey, oldestAt = key, rec.lastSeen
+			}
+		}
+		if oldestKey != "" {
+			delete(e.unmatchedSeen, oldestKey)
+		}
+	}
+	e.unmatchedSeen[normID] = &antigravityHookUnmatchedRecord{lastSeen: now}
+	return true, 0
+}
+
+type canonicalAntigravityHookPaths struct {
+	storeCandidates     []string
+	workspaceCandidates []string
+}
+
+func (e *AntigravityHookEndpoint) canonicalizeRequestPaths(req AntigravityHookRequest) canonicalAntigravityHookPaths {
+	var paths canonicalAntigravityHookPaths
+	if p := canonicalAntigravityHookPath(req.TranscriptPath); p != "" {
+		paths.storeCandidates = append(paths.storeCandidates, p)
+	}
+	if p := canonicalAntigravityHookPath(req.ArtifactDirectoryPath); p != "" {
+		paths.storeCandidates = append(paths.storeCandidates, p)
+	}
+	if p := canonicalAntigravityHookPath(req.CWD); p != "" && p != e.canonicalDir {
+		paths.workspaceCandidates = append(paths.workspaceCandidates, p)
+	}
+	for _, raw := range req.WorkspacePaths {
+		if p := canonicalAntigravityHookPath(raw); p != "" && p != e.canonicalDir {
+			paths.workspaceCandidates = append(paths.workspaceCandidates, p)
+		}
+	}
+	return paths
+}
+
+func (e *AntigravityHookEndpoint) lookupFastLocked(normID, parentNorm string) (entry *antigravityHookRegistration, handler AntigravityHookHandler, matchKind string, logInfo bool) {
+	e.ensureMapsLocked()
+	if direct := e.handlers[normID]; direct != nil {
+		first := !direct.matchedOnce
+		direct.matchedOnce = true
+		return direct, direct.handler, "session_id", first
+	}
+	if bound := e.childBindings[normID]; bound != nil && e.handlers[bound.normSessionID] == bound {
+		return bound, bound.childHandler, "child_cached", false
+	}
+	if parentNorm != "" {
+		var parent *antigravityHookRegistration
+		if candidate := e.handlers[parentNorm]; candidate != nil {
+			parent = candidate
+		} else if candidate := e.childBindings[parentNorm]; candidate != nil && e.handlers[candidate.normSessionID] == candidate {
+			parent = candidate
+		}
+		if parent != nil {
+			e.childBindings[normID] = parent
+			parent.children = append(parent.children, normID)
+			delete(e.recentEnded, normID)
+			delete(e.unmatchedSeen, normID)
+			return parent, parent.childHandler, "parent_id", true
+		}
+	}
+	return nil, nil, "", false
+}
+
+func (e *AntigravityHookEndpoint) lookupByPathsLocked(normID string, paths canonicalAntigravityHookPaths) (entry *antigravityHookRegistration, handler AntigravityHookHandler, matchKind string, logInfo bool) {
+	parent := e.uniqueStoreRootMatchLocked(paths.storeCandidates)
+	kind := "store_root"
+	if parent == nil {
+		parent = e.uniqueWorkspaceMatchLocked(paths.workspaceCandidates)
+		kind = "workspace"
+	}
+	if parent == nil {
+		return nil, nil, "", false
+	}
+	e.childBindings[normID] = parent
+	parent.children = append(parent.children, normID)
+	delete(e.recentEnded, normID)
+	delete(e.unmatchedSeen, normID)
+	return parent, parent.childHandler, kind, true
+}
+
+func (e *AntigravityHookEndpoint) uniqueStoreRootMatchLocked(candidates []string) *antigravityHookRegistration {
+	if len(candidates) == 0 {
+		return nil
+	}
+	var matched *antigravityHookRegistration
+	for _, entry := range e.handlers {
+		if entry.isolatedStoreRoot == "" {
+			continue
+		}
+		for _, candidate := range candidates {
+			if antigravityPathWithinDir(candidate, entry.isolatedStoreRoot) {
+				if matched != nil && matched != entry {
+					return nil
+				}
+				matched = entry
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func (e *AntigravityHookEndpoint) uniqueWorkspaceMatchLocked(candidates []string) *antigravityHookRegistration {
+	if len(candidates) == 0 {
+		return nil
+	}
+	var matched *antigravityHookRegistration
+	for _, entry := range e.handlers {
+		if entry.workspaceDir == "" {
+			continue
+		}
+		for _, candidate := range candidates {
+			if candidate == entry.workspaceDir {
+				if matched != nil && matched != entry {
+					return nil
+				}
+				matched = entry
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func normalizeAntigravityConversationID(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+func canonicalAntigravityHookPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
+		cleaned = filepath.Clean(resolved)
+	} else {
+		// Transcript or artifact files may not exist yet on the first hook;
+		// resolve the nearest existing ancestor so symlinked roots (for example
+		// /var -> /private/var on macOS) compare cleanly.
+		cur := cleaned
+		var tail []string
+		for range 8 {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+			if resolved, parentErr := filepath.EvalSymlinks(cur); parentErr == nil && resolved != "" {
+				parts := make([]string, 0, 1+len(tail))
+				parts = append(parts, resolved)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				cleaned = filepath.Clean(filepath.Join(parts...))
+				break
+			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func antigravityPathWithinDir(candidate, root string) bool {
+	if candidate == "" || root == "" {
+		return false
+	}
+	if candidate == root {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(root, sep) {
+		return strings.HasPrefix(candidate, root)
+	}
+	return strings.HasPrefix(candidate, root+sep)
 }
 
 func writeAntigravityHookFallback(w io.Writer, hookEventName, reason string) {
@@ -328,20 +645,96 @@ func (e *AntigravityHookEndpoint) serve(w http.ResponseWriter, r *http.Request) 
 	if req.HookEventName == "" {
 		req.HookEventName = r.URL.Query().Get("event")
 	}
-	if decodeErr != nil || req.ConversationID == "" {
-		slog.Warn("antigravity.hook.invalid", "error", decodeErr, "has_conversation_id", req.ConversationID != "")
+	normID := normalizeAntigravityConversationID(req.ConversationID)
+	if decodeErr != nil || normID == "" {
+		slog.Warn("antigravity.hook.invalid", "error", decodeErr, "has_conversation_id", normID != "")
 		writeAntigravityHookFallback(w, req.HookEventName, "PreToolUse hook request is invalid or exceeds size limit")
 		return
 	}
+	parentNorm := normalizeAntigravityConversationID(req.ParentConversationID)
+	now := time.Now()
 	e.mu.Lock()
-	entry := e.handlers[req.ConversationID]
+	entry, handler, matchKind, logInfo := e.lookupFastLocked(normID, parentNorm)
+	hasActive := len(e.handlers) > 0
+	var (
+		endedRecently  bool
+		firstUnmatched bool
+		suppressed     int
+		activeCount    int
+		parentID       string
+	)
+	if entry != nil {
+		parentID = entry.sessionID
+	}
 	e.mu.Unlock()
 	if entry == nil {
-		slog.Warn("antigravity.hook.unmatched", "hook_event_name", req.HookEventName, "conversation_id", req.ConversationID)
+		var paths canonicalAntigravityHookPaths
+		if hasActive && (strings.TrimSpace(req.TranscriptPath) != "" || strings.TrimSpace(req.ArtifactDirectoryPath) != "" ||
+			strings.TrimSpace(req.CWD) != "" || len(req.WorkspacePaths) > 0) {
+			paths = e.canonicalizeRequestPaths(req)
+		}
+		e.mu.Lock()
+		entry, handler, matchKind, logInfo = e.lookupFastLocked(normID, parentNorm)
+		if entry == nil && (len(paths.storeCandidates) > 0 || len(paths.workspaceCandidates) > 0) {
+			entry, handler, matchKind, logInfo = e.lookupByPathsLocked(normID, paths)
+		}
+		if entry == nil {
+			activeCount = len(e.handlers)
+			e.pruneRecentEndedLocked(now)
+			_, endedRecently = e.recentEnded[normID]
+			if !endedRecently {
+				firstUnmatched, suppressed = e.recordUnmatchedLocked(normID, now)
+			}
+		} else {
+			parentID = entry.sessionID
+		}
+		e.mu.Unlock()
+	}
+	if entry == nil {
+		switch {
+		case endedRecently:
+			slog.Debug("antigravity.hook.unmatched_after_end",
+				"hook_event_name", req.HookEventName,
+				"conversation_id", req.ConversationID,
+				"active_registrations", activeCount,
+			)
+		case firstUnmatched:
+			slog.Warn("antigravity.hook.unmatched",
+				"hook_event_name", req.HookEventName,
+				"conversation_id", req.ConversationID,
+				"has_transcript_path", strings.TrimSpace(req.TranscriptPath) != "",
+				"has_cwd", strings.TrimSpace(req.CWD) != "",
+				"active_registrations", activeCount,
+			)
+		default:
+			slog.Debug("antigravity.hook.unmatched",
+				"hook_event_name", req.HookEventName,
+				"conversation_id", req.ConversationID,
+				"suppressed_count", suppressed,
+				"active_registrations", activeCount,
+			)
+		}
 		writeAntigravityHookFallback(w, req.HookEventName, "PreToolUse hook session is not registered")
 		return
 	}
-	resp := entry.handler(r.Context(), req)
+	if logInfo {
+		attrs := []any{
+			"hook_event_name", req.HookEventName,
+			"conversation_id", req.ConversationID,
+			"match_kind", matchKind,
+		}
+		if matchKind != "session_id" {
+			attrs = append(attrs, "parent_session_id", parentID)
+		}
+		slog.Info("antigravity.hook.matched", attrs...)
+	} else {
+		slog.Debug("antigravity.hook.matched",
+			"hook_event_name", req.HookEventName,
+			"conversation_id", req.ConversationID,
+			"match_kind", matchKind,
+		)
+	}
+	resp := handler(r.Context(), req)
 	if req.HookEventName == "PreToolUse" && resp.Decision != "allow" && resp.Decision != "deny" {
 		resp.Decision = "deny"
 		if strings.TrimSpace(resp.Reason) == "" {

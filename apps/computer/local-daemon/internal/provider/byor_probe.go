@@ -3,18 +3,16 @@ package provider
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
 // probeBYORAuthentication returns a runtimeDetectionPolicy authentication probe
 // for a BYOR ACP CLI. It opens an empty ACP session via the real CLI binary so
 // readiness is never guessed or faked.
 func probeBYORAuthentication(kind string) func(context.Context, string, map[string]string, time.Duration, probeOptions) runtimeProbeOutcome {
-	return func(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, _ probeOptions) runtimeProbeOutcome {
+	return func(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
 		spec, ok := native.LookupBYORSpec(kind)
 		if !ok {
 			return runtimeProbeOutcome{
@@ -23,20 +21,25 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 				Message: "Unsupported Runtime type",
 			}
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, boundedAuthTimeout(timeout))
+		effectiveTimeout := boundedAuthTimeout(timeout)
+		started := time.Now()
+		probeCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 		defer cancel()
 		scoped := scrubBYORUnrelatedSecrets(kind, environment)
 		probe, err := native.ProbeBYORACP(probeCtx, kind, native.NewInvocation(executable, nil).WithEnvironment(scoped))
 		if err != nil {
-			slog.Warn("runner.runtime_auth.probe_failed", "runtime_type", kind, "error", redact.Text(err.Error()))
+			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+			canceled := !timedOut && (errors.Is(err, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled))
+			logAuthProbeFailure(kind, options.attempt, time.Since(started), effectiveTimeout, timedOut, canceled, err)
 			message := spec.DisplayName + " authentication could not be verified"
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+			if timedOut {
 				message = spec.DisplayName + " authentication check timed out"
 			}
 			return runtimeProbeOutcome{
-				Status:  "error",
-				Code:    "RUNTIME_DIAGNOSTIC_FAILED",
-				Message: message,
+				Status:   "error",
+				Code:     "RUNTIME_DIAGNOSTIC_FAILED",
+				Message:  message,
+				timedOut: timedOut,
 			}
 		}
 		if probe.AuthenticationRequired {

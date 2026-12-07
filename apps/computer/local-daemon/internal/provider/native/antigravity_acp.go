@@ -21,6 +21,9 @@ const (
 	// acpAuthRequired is the error code ACP reserves for a request that needs
 	// the client to authenticate first.
 	acpAuthRequired = -32000
+	// acpResourceNotFound is the JSON-RPC / ACP server error code used when a
+	// requested session or resource does not exist.
+	acpResourceNotFound = -32002
 )
 
 var errACPClosed = errors.New("Antigravity ACP stream closed")
@@ -265,6 +268,95 @@ func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, o
 func acpNeedsAuth(err error) bool {
 	var rpc *acpError
 	return errors.As(err, &rpc) && rpc.Code == acpAuthRequired
+}
+
+// acpNonRecoverableSessionHints identify real authentication, permission, or
+// startup failures returned inside a JSON-RPC error so they are never
+// misclassified as a stale or missing session.
+var acpNonRecoverableSessionHints = []string{
+	"operation not permitted",
+	"permission denied",
+	"access denied",
+	"unauthorized",
+	"unauthenticated",
+	"forbidden",
+	"sign in",
+	"sign-in",
+	"login required",
+	"authentication required",
+	"language server failed to start",
+}
+
+// acpSessionNotFoundHints identify JSON-RPC error messages reporting that a
+// persisted ACP session is missing, expired, or unreadable (for example after
+// a daemon or runtime restart).
+var acpSessionNotFoundHints = []string{
+	"session not found",
+	"failed to read session",
+	"failed to load session",
+	"failed to resume session",
+	"session could not be loaded",
+	"session could not be resumed",
+	"no such session",
+	"unknown session",
+	"invalid session",
+	"session does not exist",
+	"session expired",
+	"no stored session",
+	"could not find session",
+}
+
+// acpIsSessionNotFound reports whether err is an ACP RPC refusal indicating
+// that a previously retained session is stale, missing, or unreadable on disk.
+// Real authentication, permission, startup, transport, and structured API
+// errors always return false so callers never swallow them into a new session.
+func acpIsSessionNotFound(err error) bool {
+	if err == nil || acpNeedsAuth(err) {
+		return false
+	}
+	var rpc *acpError
+	if !errors.As(err, &rpc) {
+		return false
+	}
+	if code, _ := acpErrorFailure(err); code != "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(rpc.Message))
+	for _, hint := range acpNonRecoverableSessionHints {
+		if strings.Contains(lower, hint) {
+			return false
+		}
+	}
+	if rpc.Code == acpResourceNotFound {
+		return true
+	}
+	for _, hint := range acpSessionNotFoundHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+// acpPublicErrorMessage returns a user-facing message that omits raw JSON-RPC
+// protocol error codes (such as "Antigravity ACP error -32603") while keeping
+// clear guidance when an error cannot be recovered automatically.
+func acpPublicErrorMessage(fallback string, err error) string {
+	var rpc *acpError
+	if errors.As(err, &rpc) {
+		lower := strings.ToLower(rpc.Message)
+		switch {
+		case strings.Contains(lower, "operation not permitted"),
+			strings.Contains(lower, "permission denied"),
+			strings.Contains(lower, "access denied"):
+			return "Antigravity could not access its local runtime files"
+		case strings.Contains(lower, "language server failed to start"):
+			return "Antigravity language server failed to start"
+		default:
+			return fallback
+		}
+	}
+	return fallback
 }
 
 func antigravityHasAPIKey(env map[string]string) bool {

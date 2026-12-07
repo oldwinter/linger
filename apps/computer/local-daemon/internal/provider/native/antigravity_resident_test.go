@@ -477,7 +477,7 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("resume_error_returns_session_not_found_without_parking", func(t *testing.T) {
+	t.Run("resume_error_self_heals_with_fresh_session", func(t *testing.T) {
 		h := newAgyResidentHarness(t, "resume-error", nil)
 		r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{
 			Dir: h.dir, SystemPrompt: "v1",
@@ -497,11 +497,92 @@ func TestAntigravityResidentHotUpdateSystemPromptEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, out2 := drainAgy(t, r2)
-		if out2.Status != statusFailed || out2.FailureCode != "session_not_found" || !out2.ResumeRefused || out2.SessionID != "" || !out2.ExitConfirmed {
-			t.Fatalf("turn2=%+v, want failed session_not_found with ResumeRefused and ExitConfirmed", out2)
+		if out2.Status != statusCompleted || out2.SessionID == "" || out2.SessionID == out1.SessionID || out2.FailureCode != "" {
+			t.Fatalf("turn2=%+v, want completed self-healed session distinct from %q", out2, out1.SessionID)
 		}
-		if _, _, parked := residentEntryOf(antigravityResidents, h.profile.ContextKey); parked {
-			t.Fatal("failed hot-update session/resume must not park")
+		if got := len(h.requests()["session/new"]); got != 2 {
+			t.Fatalf("session/new count=%d, want 2 (initial + stale-resume fallback)", got)
+		}
+	})
+
+	t.Run("resume_fallback_to_load_preserves_session_id", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "resume-fallback-load", nil)
+		run, err := h.runtime().Start(t.Context(), "after restart", RunSpec{
+			Dir: h.dir, ResumeID: "persisted-session", ResumeRequired: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out := drainAgy(t, run)
+		if out.Status != statusCompleted || out.SessionID != "persisted-session" {
+			t.Fatalf("out=%+v, want completed on persisted-session via session/load fallback", out)
+		}
+		reqs := h.requests()
+		if len(reqs["session/resume"]) != 1 || len(reqs["session/load"]) != 1 || len(reqs["session/new"]) != 0 {
+			t.Fatalf("requests=%v, want 1 session/resume, 1 session/load, 0 session/new", reqs)
+		}
+	})
+
+	t.Run("resume_and_load_missing_creates_new_session_and_continues", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "resume-and-load-missing", nil)
+		r1, err := h.runtime().Start(t.Context(), "turn1", RunSpec{
+			Dir: h.dir, ResumeID: "dead-session-after-restart", ResumeRequired: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, out1 := drainAgy(t, r1)
+		if out1.Status != statusCompleted || out1.SessionID != "fake-session" {
+			t.Fatalf("turn1=%+v, want completed with replacement session fake-session", out1)
+		}
+		reqs := h.requests()
+		if len(reqs["session/resume"]) != 1 || len(reqs["session/load"]) != 1 || len(reqs["session/new"]) != 1 {
+			t.Fatalf("requests=%v, want 1 resume, 1 load, 1 new", reqs)
+		}
+		// Subsequent turns reuse the newly created parked session cleanly.
+		for _, text := range []string{"turn2", "turn3"} {
+			rNext, err := h.runtime().Start(t.Context(), text, RunSpec{
+				Dir: h.dir, ResumeID: out1.SessionID, ResumeRequired: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, outNext := drainAgy(t, rNext)
+			if outNext.Status != statusCompleted || outNext.SessionID != out1.SessionID {
+				t.Fatalf("%s=%+v, want completed on %q", text, outNext, out1.SessionID)
+			}
+		}
+	})
+
+	t.Run("resume_auth_and_permission_errors_never_swallowed_or_parked", func(t *testing.T) {
+		for _, tc := range []struct {
+			mode     string
+			wantCode string
+		}{
+			{mode: "resume-auth-error", wantCode: "authentication_required"},
+			{mode: "resume-permission-error", wantCode: ""},
+			{mode: "resume-structured-403", wantCode: "authentication_required"},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				h := newAgyResidentHarness(t, tc.mode, nil)
+				run, err := h.runtime().Start(t.Context(), "hi", RunSpec{Dir: h.dir, ResumeID: "kept-session", ResumeRequired: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, out := drainAgy(t, run)
+				if out.Status != statusFailed || out.FailureCode != tc.wantCode || !out.ExitConfirmed {
+					t.Fatalf("out=%+v, want failed code=%q ExitConfirmed=true", out, tc.wantCode)
+				}
+				if strings.Contains(out.PublicDetail, "ACP error") || strings.Contains(out.PublicDetail, "-32603") {
+					t.Fatalf("PublicDetail leaked raw ACP error: %q", out.PublicDetail)
+				}
+				if got := len(h.requests()["session/new"]); got != 0 {
+					t.Fatalf("session/new count=%d, want 0 for non-recoverable error", got)
+				}
+				if _, _, parked := residentEntryOf(antigravityResidents, h.profile.ContextKey); parked {
+					t.Fatal("failed turn must not park")
+				}
+			})
 		}
 	})
 }
@@ -671,18 +752,21 @@ func TestAntigravityResidentSafetyBoundariesNeverPark(t *testing.T) {
 		}
 	})
 
-	t.Run("session_not_found", func(t *testing.T) {
-		h := newAgyResidentHarness(t, "unknown-session", nil)
+	t.Run("session_not_found_fallback_failure_does_not_park", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "load-and-new-error", nil)
 		run, err := h.runtime().Start(t.Context(), "hi", RunSpec{Dir: h.dir, ResumeID: "missing-session"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, out := drainAgy(t, run)
-		if out.Status != statusFailed || out.FailureCode != "session_not_found" || !out.ResumeRefused || !out.ExitConfirmed {
-			t.Fatalf("out=%+v", out)
+		if out.Status != statusFailed || !out.ExitConfirmed {
+			t.Fatalf("out=%+v, want failed with ExitConfirmed", out)
+		}
+		if strings.Contains(out.PublicDetail, "ACP error") || strings.Contains(out.PublicDetail, "-32603") {
+			t.Fatalf("PublicDetail leaked raw ACP error: %q", out.PublicDetail)
 		}
 		if _, _, parked := residentEntryOf(antigravityResidents, h.profile.ContextKey); parked {
-			t.Fatal("session_not_found turn parked")
+			t.Fatal("failed session/new fallback turn parked")
 		}
 	})
 
