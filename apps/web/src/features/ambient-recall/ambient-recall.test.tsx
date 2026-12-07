@@ -144,8 +144,9 @@ function createFakeAmbientRecallApi(options?: {
       visualDeltaThreshold: 0.12,
       rawFrameRetentionHours: 24,
       maxRecords: 2_000,
-      localVlmUrl: "http://127.0.0.1:11434/v1/chat/completions",
-      localVlmModelId: "qwen2.5vl:3b",
+      indexingMode: "native_ocr",
+      localVlmUrl: "http://127.0.0.1:8000/v1/chat/completions",
+      localVlmModelId: "auto",
       localOcrUrl: null,
       inferenceTimeoutMs: 15_000,
       exclusions: {
@@ -649,9 +650,26 @@ describe("AmbientRecallPage", () => {
     expect(
       await screen.findByText("24/7 Local Ambient Sentinel"),
     ).toBeVisible();
+    expect(
+      document.querySelector('[data-sentinel-preview-notice="true"]'),
+    ).not.toBeNull();
 
     fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
     expect(await screen.findByText("100% Local Screen Recall")).toBeVisible();
+
+    // Switch indexing engine from zero-GPU native OCR to experimental Local VLM.
+    const engineSelect = screen.getByRole("combobox", {
+      name: "Indexing engine",
+    });
+    fireEvent.click(engineSelect);
+    const vlmOption = await screen.findByRole("option", {
+      name: "Local VLM (Experimental · Uses GPU)",
+    });
+    fireEvent.click(vlmOption);
+
+    await waitFor(() => {
+      expect(getRecallState().config.indexingMode).toBe("local_vlm");
+    });
 
     // Open Raw-frame retention TTL select and choose 0h immediate purge.
     const ttlSelect = screen.getByRole("combobox", {

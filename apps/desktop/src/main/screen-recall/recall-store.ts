@@ -70,10 +70,33 @@ const persistedMetaSchema = z.object({
   stats: recallStatsSchema,
 });
 
+const CJK_RUN_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+
 function tokenize(input: string): string[] {
-  const matches = input.toLowerCase().match(/[a-z0-9][a-z0-9._:-]{1,47}/g);
-  if (!matches) return [];
-  return [...new Set(matches)];
+  const lowered = input.toLowerCase();
+  const tokens = new Set<string>();
+  const latinMatches = lowered.match(/[a-z0-9][a-z0-9._:-]{1,47}/g);
+  if (latinMatches) {
+    for (const token of latinMatches) {
+      tokens.add(token);
+    }
+  }
+  const cjkRuns = lowered.match(CJK_RUN_RE);
+  if (cjkRuns) {
+    for (const run of cjkRuns) {
+      if (run.length <= 2) {
+        tokens.add(run);
+        continue;
+      }
+      // Index overlapping 2-char CJK bigrams so natural Chinese/Japanese phrases
+      // match OCR text without requiring whitespace segmentation.
+      for (let i = 0; i < run.length - 1 && tokens.size < 512; i += 1) {
+        tokens.add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return [...tokens];
 }
 
 function recordSearchTokens(record: RecallRecord): string[] {

@@ -359,6 +359,7 @@ const screenRecallConfigPatchInput = z
     visualDeltaThreshold: z.number().finite().min(0.01).max(1).optional(),
     rawFrameRetentionHours: z.number().finite().min(0).max(168).optional(),
     maxRecords: z.number().int().min(50).max(20_000).optional(),
+    indexingMode: z.enum(["native_ocr", "local_vlm"]).optional(),
     localVlmUrl: z
       .string()
       .min(1)

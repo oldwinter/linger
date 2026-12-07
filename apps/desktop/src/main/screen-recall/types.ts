@@ -3,6 +3,7 @@ import { z } from "zod";
 import { hasControlChars } from "../navigation.js";
 
 export type CaptureReason = "window_switch" | "visual_delta" | "manual";
+export type ScreenRecallIndexingMode = "native_ocr" | "local_vlm";
 
 export interface ActiveWindowInfo {
   readonly windowId: string;
@@ -84,6 +85,14 @@ export interface ScreenRecallConfig {
   readonly rawFrameRetentionHours: number;
   /** Maximum number of structured recall records retained locally. */
   readonly maxRecords: number;
+  /**
+   * Indexing strategy:
+   * - `native_ocr` (default): zero-GPU on-device OCR (Apple Vision on macOS or
+   *   configured loopback OCR) with deterministic metadata, avoiding 24 GB Mac
+   *   Metal/unified-memory contention with local LLMs.
+   * - `local_vlm`: opt-in loopback multimodal VLM semantic extraction.
+   */
+  readonly indexingMode: ScreenRecallIndexingMode;
   /** Loopback-only local VLM endpoint (OpenAI-compatible /v1/chat/completions). */
   readonly localVlmUrl: string;
   readonly localVlmModelId: string;
@@ -305,6 +314,7 @@ export const screenRecallConfigSchema = z.object({
   visualDeltaThreshold: z.number().min(0.01).max(1),
   rawFrameRetentionHours: z.number().min(0).max(168),
   maxRecords: z.number().int().min(50).max(20_000),
+  indexingMode: z.enum(["native_ocr", "local_vlm"]).default("native_ocr"),
   localVlmUrl: z.string().min(1),
   localVlmModelId: z.string().min(1).max(160),
   localOcrUrl: z.string().min(1).nullable(),
@@ -319,8 +329,9 @@ export const DEFAULT_SCREEN_RECALL_CONFIG: ScreenRecallConfig = {
   visualDeltaThreshold: 0.12,
   rawFrameRetentionHours: 24,
   maxRecords: 2_000,
+  indexingMode: "native_ocr",
   localVlmUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
-  localVlmModelId: "qwen2.5vl:3b",
+  localVlmModelId: "auto",
   localOcrUrl: null,
   inferenceTimeoutMs: 15_000,
   exclusions: {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
+import { resolveLoopbackModelId } from "../screen-recall/loopback-model-discovery.js";
 import {
   evaluateDeterministicFilter,
   FrequencyWindowTracker,
@@ -207,6 +208,13 @@ export function createLoopbackModelClassifier(
   ): Promise<ClassificationModelOutput> => {
     const url = assertLoopbackUrl(request.endpointUrl);
     request.signal?.throwIfAborted();
+    const resolvedModelId = await resolveLoopbackModelId({
+      endpointUrl: url,
+      configuredModelId: request.modelId,
+      fetchFn: fetchImpl,
+      signal: request.signal,
+    });
+    request.signal?.throwIfAborted();
     const signal = request.signal
       ? AbortSignal.any([
           AbortSignal.timeout(request.timeoutMs),
@@ -223,7 +231,7 @@ export function createLoopbackModelClassifier(
       redirect: "error",
       signal,
       body: JSON.stringify({
-        model: request.modelId,
+        model: resolvedModelId,
         temperature: 0,
         max_tokens: 160,
         response_format: { type: "json_object" },
