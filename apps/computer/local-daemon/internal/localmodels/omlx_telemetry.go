@@ -38,15 +38,20 @@ const (
 )
 
 // OMLXStatsSnapshot holds sanitized numeric metrics decoded from oMLX's
-// GET /admin/api/stats endpoint. Raw admin JSON is never preserved or forwarded.
+// GET /admin/api/stats and GET /api/status endpoints. Raw admin JSON is never
+// preserved or forwarded.
 type OMLXStatsSnapshot struct {
-	CacheEfficiency     float64   `json:"cache_efficiency"`
-	AvgPrefillTPS       float64   `json:"avg_prefill_tps"`
-	AvgGenerationTPS    float64   `json:"avg_generation_tps"`
-	PreflightRejections uint64    `json:"preflight_rejections"`
-	LoadedModelCount    int       `json:"loaded_model_count"`
-	NativeKernelActive  *bool     `json:"native_kernel_active,omitempty"`
-	ObservedAt          time.Time `json:"observed_at"`
+	CacheEfficiency        float64   `json:"cache_efficiency"`
+	AvgPrefillTPS          float64   `json:"avg_prefill_tps"`
+	AvgGenerationTPS       float64   `json:"avg_generation_tps"`
+	PreflightRejections    uint64    `json:"preflight_rejections"`
+	LoadedModelCount       int       `json:"loaded_model_count"`
+	NativeKernelActive     *bool     `json:"native_kernel_active,omitempty"`
+	CustomKernelsAvailable int       `json:"custom_kernels_available,omitempty"`
+	CustomKernelsTotal     int       `json:"custom_kernels_total,omitempty"`
+	ANEPrefillAvailable    *bool     `json:"ane_prefill_available,omitempty"`
+	Version                string    `json:"version,omitempty"`
+	ObservedAt             time.Time `json:"observed_at"`
 }
 
 // OMLXActivitySnapshot holds sanitized active-request counters decoded from
@@ -59,6 +64,11 @@ type OMLXActivitySnapshot struct {
 	OldestActiveSeconds  float64   `json:"oldest_active_seconds"`
 	CompletedRequests    uint64    `json:"completed_requests"`
 	TotalGeneratedTokens uint64    `json:"total_generated_tokens"`
+	ModelMemoryUsed      uint64    `json:"model_memory_used,omitempty"`
+	ModelMemoryMax       uint64    `json:"model_memory_max,omitempty"`
+	MemorySoftBytes      uint64    `json:"memory_soft_bytes,omitempty"`
+	MemoryHardBytes      uint64    `json:"memory_hard_bytes,omitempty"`
+	MemoryPressureLevel  string    `json:"memory_pressure_level,omitempty"`
 	ObservedAt           time.Time `json:"observed_at"`
 }
 
@@ -217,7 +227,31 @@ func (c *OMLXTelemetryClient) BaseURL() string {
 	return c.baseURL
 }
 
-// FetchStats retrieves and sanitizes GET /admin/api/stats from oMLX.
+// FetchStatus retrieves and sanitizes GET /api/status from oMLX, which carries
+// custom_kernels, ane_prefill, models_loaded, and aggregate TPS/cache metrics.
+// Note: when oMLX v0.8.5 is launched with --api-key, /api/status also requires
+// Authorization: Bearer <key> (attached automatically by getLoopback); callers
+// tolerate HTTP 401 cleanly when unauthenticated.
+func (c *OMLXTelemetryClient) FetchStatus(ctx context.Context) (OMLXStatsSnapshot, error) {
+	if c == nil {
+		return OMLXStatsSnapshot{}, errors.New("omlx telemetry client is nil")
+	}
+	body, statusCode, err := c.getLoopback(ctx, c.baseURL+"/api/status")
+	if err != nil {
+		return OMLXStatsSnapshot{}, err
+	}
+	if statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
+		return OMLXStatsSnapshot{}, errOMLXAdminNotSupported
+	}
+	if statusCode != http.StatusOK {
+		return OMLXStatsSnapshot{}, fmt.Errorf("omlx status request returned HTTP %d", statusCode)
+	}
+	return decodeOMLXStats(body, c.now().UTC())
+}
+
+// FetchStats retrieves and sanitizes GET /admin/api/stats from oMLX, falling
+// back to GET /api/status when admin auth is unavailable (CD-01) and enriching
+// custom_kernels / ane_prefill from GET /api/status when absent in /admin/api/stats (CD-04).
 func (c *OMLXTelemetryClient) FetchStats(ctx context.Context) (OMLXStatsSnapshot, error) {
 	if c == nil {
 		return OMLXStatsSnapshot{}, errors.New("omlx telemetry client is nil")
@@ -226,13 +260,62 @@ func (c *OMLXTelemetryClient) FetchStats(ctx context.Context) (OMLXStatsSnapshot
 	if err != nil {
 		return OMLXStatsSnapshot{}, err
 	}
-	if statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
-		return OMLXStatsSnapshot{}, errOMLXAdminNotSupported
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden ||
+		statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
+		if statusSnap, statusErr := c.FetchStatus(ctx); statusErr == nil {
+			return statusSnap, nil
+		}
+		if statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
+			return OMLXStatsSnapshot{}, errOMLXAdminNotSupported
+		}
+		return OMLXStatsSnapshot{}, fmt.Errorf("omlx stats request returned HTTP %d", statusCode)
 	}
 	if statusCode != http.StatusOK {
 		return OMLXStatsSnapshot{}, fmt.Errorf("omlx stats request returned HTTP %d", statusCode)
 	}
-	return decodeOMLXStats(body, c.now().UTC())
+	snap, err := decodeOMLXStats(body, c.now().UTC())
+	if err != nil {
+		return OMLXStatsSnapshot{}, err
+	}
+	if snap.NativeKernelActive == nil || snap.ANEPrefillAvailable == nil || snap.CustomKernelsTotal == 0 {
+		if statusSnap, statusErr := c.FetchStatus(ctx); statusErr == nil {
+			mergeOMLXStatusIntoStats(&snap, statusSnap)
+		}
+	}
+	return snap, nil
+}
+
+func mergeOMLXStatusIntoStats(dst *OMLXStatsSnapshot, statusSnap OMLXStatsSnapshot) {
+	if dst == nil {
+		return
+	}
+	if dst.NativeKernelActive == nil && statusSnap.NativeKernelActive != nil {
+		v := *statusSnap.NativeKernelActive
+		dst.NativeKernelActive = &v
+	}
+	if dst.CustomKernelsTotal == 0 && statusSnap.CustomKernelsTotal > 0 {
+		dst.CustomKernelsAvailable = statusSnap.CustomKernelsAvailable
+		dst.CustomKernelsTotal = statusSnap.CustomKernelsTotal
+	}
+	if dst.ANEPrefillAvailable == nil && statusSnap.ANEPrefillAvailable != nil {
+		v := *statusSnap.ANEPrefillAvailable
+		dst.ANEPrefillAvailable = &v
+	}
+	if dst.Version == "" && statusSnap.Version != "" {
+		dst.Version = statusSnap.Version
+	}
+	if dst.LoadedModelCount == 0 && statusSnap.LoadedModelCount > 0 {
+		dst.LoadedModelCount = statusSnap.LoadedModelCount
+	}
+	if dst.CacheEfficiency == 0 && statusSnap.CacheEfficiency > 0 {
+		dst.CacheEfficiency = statusSnap.CacheEfficiency
+	}
+	if dst.AvgPrefillTPS == 0 && statusSnap.AvgPrefillTPS > 0 {
+		dst.AvgPrefillTPS = statusSnap.AvgPrefillTPS
+	}
+	if dst.AvgGenerationTPS == 0 && statusSnap.AvgGenerationTPS > 0 {
+		dst.AvgGenerationTPS = statusSnap.AvgGenerationTPS
+	}
 }
 
 // FetchActivity retrieves and sanitizes GET /admin/api/activity from oMLX.
@@ -352,22 +435,36 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 		return OMLXStatsSnapshot{}, errors.New("invalid omlx stats payload")
 	}
 	var raw struct {
-		CacheEfficiency     *float64 `json:"cache_efficiency"`
-		CacheHitRatio       *float64 `json:"cache_hit_ratio"`
-		AvgPrefillTPS       *float64 `json:"avg_prefill_tps"`
-		AvgGenerationTPS    *float64 `json:"avg_generation_tps"`
-		PreflightRejections *float64 `json:"preflight_rejections"`
-		LoadedModels        *int     `json:"loaded_models"`
-		LoadedModelCount    *int     `json:"loaded_model_count"`
-		NativeKernelStatus  *struct {
+		Version             string          `json:"version"`
+		CacheEfficiency     *float64        `json:"cache_efficiency"`
+		CacheHitRatio       *float64        `json:"cache_hit_ratio"`
+		AvgPrefillTPS       *float64        `json:"avg_prefill_tps"`
+		AvgGenerationTPS    *float64        `json:"avg_generation_tps"`
+		PreflightRejections *float64        `json:"preflight_rejections"`
+		LoadedModels        json.RawMessage `json:"loaded_models"`
+		LoadedModelCount    *int            `json:"loaded_model_count"`
+		ModelsLoaded        *int            `json:"models_loaded"`
+		ActiveModels        *struct {
+			Models []json.RawMessage `json:"models"`
+		} `json:"active_models"`
+		NativeKernelStatus *struct {
 			Available *bool `json:"available"`
 			Enabled   *bool `json:"enabled"`
 		} `json:"native_kernel_status"`
+		CustomKernels map[string]struct {
+			Available *bool `json:"available"`
+		} `json:"custom_kernels"`
+		ANEPrefill *struct {
+			PatchAvailable *bool `json:"patch_available"`
+		} `json:"ane_prefill"`
 	}
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return OMLXStatsSnapshot{}, errors.New("invalid omlx stats payload")
 	}
-	snap := OMLXStatsSnapshot{ObservedAt: now}
+	snap := OMLXStatsSnapshot{
+		Version:    clip(strings.TrimSpace(raw.Version), 64),
+		ObservedAt: now,
+	}
 	if raw.CacheEfficiency != nil {
 		snap.CacheEfficiency = clampUnitFloat(*raw.CacheEfficiency)
 	} else if raw.CacheHitRatio != nil {
@@ -384,8 +481,21 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 	}
 	if raw.LoadedModelCount != nil && *raw.LoadedModelCount >= 0 {
 		snap.LoadedModelCount = *raw.LoadedModelCount
-	} else if raw.LoadedModels != nil && *raw.LoadedModels >= 0 {
-		snap.LoadedModelCount = *raw.LoadedModels
+	} else if raw.ModelsLoaded != nil && *raw.ModelsLoaded >= 0 {
+		snap.LoadedModelCount = *raw.ModelsLoaded
+	} else if len(bytes.TrimSpace(raw.LoadedModels)) > 0 {
+		var loadedInt int
+		if err := json.Unmarshal(raw.LoadedModels, &loadedInt); err == nil && loadedInt >= 0 {
+			snap.LoadedModelCount = loadedInt
+		} else {
+			var loadedList []json.RawMessage
+			if err := json.Unmarshal(raw.LoadedModels, &loadedList); err == nil {
+				snap.LoadedModelCount = len(loadedList)
+			}
+		}
+	}
+	if snap.LoadedModelCount == 0 && raw.ActiveModels != nil && len(raw.ActiveModels.Models) > 0 {
+		snap.LoadedModelCount = len(raw.ActiveModels.Models)
 	}
 	if raw.NativeKernelStatus != nil {
 		if raw.NativeKernelStatus.Enabled != nil {
@@ -396,7 +506,33 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 			snap.NativeKernelActive = &v
 		}
 	}
+	if len(raw.CustomKernels) > 0 {
+		total := len(raw.CustomKernels)
+		avail := 0
+		for _, k := range raw.CustomKernels {
+			if k.Available != nil && *k.Available {
+				avail++
+			}
+		}
+		snap.CustomKernelsTotal = total
+		snap.CustomKernelsAvailable = avail
+		if snap.NativeKernelActive == nil {
+			v := avail > 0
+			snap.NativeKernelActive = &v
+		}
+	}
+	if raw.ANEPrefill != nil && raw.ANEPrefill.PatchAvailable != nil {
+		v := *raw.ANEPrefill.PatchAvailable
+		snap.ANEPrefillAvailable = &v
+	}
 	return snap, nil
+}
+
+type omlxActivityInFlightItem struct {
+	ElapsedSeconds         *float64 `json:"elapsed_seconds"`
+	DurationS              *float64 `json:"duration_s"`
+	LastActivityAgeSeconds *float64 `json:"last_activity_age_seconds"`
+	GeneratedTokens        *float64 `json:"generated_tokens"`
 }
 
 func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error) {
@@ -416,12 +552,33 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		CompletedRequests    *float64 `json:"completed_requests"`
 		TotalGeneratedTokens *float64 `json:"total_generated_tokens"`
 		Requests             []struct {
-			State          string   `json:"state"`
-			Status         string   `json:"status"`
-			ElapsedSeconds *float64 `json:"elapsed_seconds"`
-			DurationS      *float64 `json:"duration_s"`
-			Tokens         *float64 `json:"generated_tokens"`
+			State                  string   `json:"state"`
+			Status                 string   `json:"status"`
+			ElapsedSeconds         *float64 `json:"elapsed_seconds"`
+			DurationS              *float64 `json:"duration_s"`
+			LastActivityAgeSeconds *float64 `json:"last_activity_age_seconds"`
+			Tokens                 *float64 `json:"generated_tokens"`
 		} `json:"requests"`
+		ActiveModels *struct {
+			Models []struct {
+				ID              string                     `json:"id"`
+				ActiveRequests  int                        `json:"active_requests"`
+				WaitingRequests int                        `json:"waiting_requests"`
+				Waiting         []omlxActivityInFlightItem `json:"waiting"`
+				Prefilling      []omlxActivityInFlightItem `json:"prefilling"`
+				Generating      []omlxActivityInFlightItem `json:"generating"`
+			} `json:"models"`
+			ModelMemoryUsed      *float64 `json:"model_memory_used"`
+			ModelMemoryMax       *float64 `json:"model_memory_max"`
+			TotalActiveRequests  int      `json:"total_active_requests"`
+			TotalWaitingRequests int      `json:"total_waiting_requests"`
+			MemoryPressure       *struct {
+				CurrentBytes  *float64 `json:"current_bytes"`
+				SoftBytes     *float64 `json:"soft_bytes"`
+				HardBytes     *float64 `json:"hard_bytes"`
+				PressureLevel string   `json:"pressure_level"`
+			} `json:"memory_pressure"`
+		} `json:"active_models"`
 	}
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
@@ -459,16 +616,23 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 			case "generating", "decoding", "running", "streaming":
 				listGenerating++
 			}
-			if item.ElapsedSeconds != nil {
-				v := sanitizeNonNegativeFloat(*item.ElapsedSeconds)
+			if item.LastActivityAgeSeconds != nil {
+				v := sanitizeNonNegativeFloat(*item.LastActivityAgeSeconds)
 				if v > snap.OldestActiveSeconds {
 					snap.OldestActiveSeconds = v
 				}
-			}
-			if item.DurationS != nil {
-				v := sanitizeNonNegativeFloat(*item.DurationS)
-				if v > snap.OldestActiveSeconds {
-					snap.OldestActiveSeconds = v
+			} else {
+				if item.ElapsedSeconds != nil {
+					v := sanitizeNonNegativeFloat(*item.ElapsedSeconds)
+					if v > snap.OldestActiveSeconds {
+						snap.OldestActiveSeconds = v
+					}
+				}
+				if item.DurationS != nil {
+					v := sanitizeNonNegativeFloat(*item.DurationS)
+					if v > snap.OldestActiveSeconds {
+						snap.OldestActiveSeconds = v
+					}
 				}
 			}
 			if item.Tokens != nil && !math.IsNaN(*item.Tokens) && !math.IsInf(*item.Tokens, 0) && *item.Tokens > 0 {
@@ -489,8 +653,98 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		}
 	}
 
+	// Real oMLX v0.8.5 nested schema: {"active_models": {"models": [...], ...}} (CD-03).
+	var nestedActive int
+	if am := raw.ActiveModels; am != nil {
+		var nestedWaiting, nestedPrefilling, nestedGenerating int
+		var nestedTokens uint64
+		observeAge := func(item omlxActivityInFlightItem) {
+			// Prefer exact last_activity_age_seconds when present so a healthy long
+			// streaming decode does not false-trigger stall detection while a truly
+			// wedged request is caught immediately.
+			if item.LastActivityAgeSeconds != nil {
+				v := sanitizeNonNegativeFloat(*item.LastActivityAgeSeconds)
+				if v > snap.OldestActiveSeconds {
+					snap.OldestActiveSeconds = v
+				}
+			} else if item.ElapsedSeconds != nil {
+				v := sanitizeNonNegativeFloat(*item.ElapsedSeconds)
+				if v > snap.OldestActiveSeconds {
+					snap.OldestActiveSeconds = v
+				}
+			} else if item.DurationS != nil {
+				v := sanitizeNonNegativeFloat(*item.DurationS)
+				if v > snap.OldestActiveSeconds {
+					snap.OldestActiveSeconds = v
+				}
+			}
+			if item.GeneratedTokens != nil && !math.IsNaN(*item.GeneratedTokens) && !math.IsInf(*item.GeneratedTokens, 0) && *item.GeneratedTokens > 0 {
+				nestedTokens += uint64(*item.GeneratedTokens)
+			}
+		}
+		for _, m := range am.Models {
+			nestedWaiting += max(m.WaitingRequests, len(m.Waiting))
+			nestedPrefilling += len(m.Prefilling)
+			nestedGenerating += len(m.Generating)
+			modelActive := max(m.ActiveRequests, len(m.Waiting)+len(m.Prefilling)+len(m.Generating))
+			nestedActive += modelActive
+			for _, item := range m.Waiting {
+				observeAge(item)
+			}
+			for _, item := range m.Prefilling {
+				observeAge(item)
+			}
+			for _, item := range m.Generating {
+				observeAge(item)
+			}
+		}
+		if am.TotalWaitingRequests > nestedWaiting {
+			nestedWaiting = am.TotalWaitingRequests
+		}
+		if am.TotalActiveRequests > nestedActive {
+			nestedActive = am.TotalActiveRequests
+		}
+		if snap.WaitingRequests == 0 {
+			snap.WaitingRequests = nestedWaiting
+		}
+		if snap.PrefillingRequests == 0 {
+			snap.PrefillingRequests = nestedPrefilling
+		}
+		if snap.GeneratingRequests == 0 {
+			snap.GeneratingRequests = nestedGenerating
+		}
+		if snap.TotalGeneratedTokens == 0 && nestedTokens > 0 {
+			snap.TotalGeneratedTokens = nestedTokens
+		}
+		if am.ModelMemoryUsed != nil && !math.IsNaN(*am.ModelMemoryUsed) && !math.IsInf(*am.ModelMemoryUsed, 0) && *am.ModelMemoryUsed > 0 {
+			snap.ModelMemoryUsed = uint64(*am.ModelMemoryUsed)
+		}
+		if am.ModelMemoryMax != nil && !math.IsNaN(*am.ModelMemoryMax) && !math.IsInf(*am.ModelMemoryMax, 0) && *am.ModelMemoryMax > 0 {
+			snap.ModelMemoryMax = uint64(*am.ModelMemoryMax)
+		}
+		if am.MemoryPressure != nil {
+			if am.MemoryPressure.CurrentBytes != nil && !math.IsNaN(*am.MemoryPressure.CurrentBytes) && !math.IsInf(*am.MemoryPressure.CurrentBytes, 0) && *am.MemoryPressure.CurrentBytes > 0 {
+				if uint64(*am.MemoryPressure.CurrentBytes) > snap.ModelMemoryUsed {
+					snap.ModelMemoryUsed = uint64(*am.MemoryPressure.CurrentBytes)
+				}
+			}
+			if am.MemoryPressure.SoftBytes != nil && !math.IsNaN(*am.MemoryPressure.SoftBytes) && !math.IsInf(*am.MemoryPressure.SoftBytes, 0) && *am.MemoryPressure.SoftBytes > 0 {
+				snap.MemorySoftBytes = uint64(*am.MemoryPressure.SoftBytes)
+			}
+			if am.MemoryPressure.HardBytes != nil && !math.IsNaN(*am.MemoryPressure.HardBytes) && !math.IsInf(*am.MemoryPressure.HardBytes, 0) && *am.MemoryPressure.HardBytes > 0 {
+				snap.MemoryHardBytes = uint64(*am.MemoryPressure.HardBytes)
+				if snap.ModelMemoryMax == 0 {
+					snap.ModelMemoryMax = snap.MemoryHardBytes
+				}
+			}
+			if level := strings.ToLower(strings.TrimSpace(am.MemoryPressure.PressureLevel)); level != "" {
+				snap.MemoryPressureLevel = clip(level, 32)
+			}
+		}
+	}
+
 	sumActive := snap.WaitingRequests + snap.PrefillingRequests + snap.GeneratingRequests
-	snap.ActiveRequests = max(raw.ActiveRequests, sumActive, len(raw.Requests), 0)
+	snap.ActiveRequests = max(raw.ActiveRequests, nestedActive, sumActive, len(raw.Requests), 0)
 	return snap, nil
 }
 

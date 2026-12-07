@@ -247,7 +247,8 @@ func run(args []string) (resultErr error) {
 		bundledLocalModelsTool = &copied
 	}
 	reconcileStartupLocalModelsConfig(absoluteConfig, localModelsTool, startupKitRes)
-	jobDir := filepath.Join(computer.StateDirectory, "local-models", "jobs")
+	localModelsDir := filepath.Join(computer.StateDirectory, "local-models")
+	jobDir := filepath.Join(localModelsDir, "jobs")
 	managedPiRoots := localmodels.NewManagedPiRootCache(localModelsStateDir)
 	var activeModelSource atomic.Pointer[localmodels.ModelSource]
 	withPiSettingsSync := func(fn func()) {
@@ -255,13 +256,25 @@ func run(args []string) (resultErr error) {
 	}
 	hostUnifiedBytes, hostMetalWorkingSetBytes := localmodels.DetectHostUnifiedMemory()
 	idleUnloadTTL := resolveLocalModelsIdleUnloadTTL(baseProviderEnvironment, hostUnifiedBytes, runtime.GOOS)
+	var localBackends []localmodels.LocalModelBackend
+	if omlxRes, omlxErr := localmodels.DiscoverOrCreateOMLXBackend(context.Background(), localmodels.OMLXDiscoveryOptions{
+		Environment:      baseProviderEnvironment,
+		StateDirectory:   localModelsDir,
+		TotalMemoryBytes: hostUnifiedBytes,
+	}); omlxErr != nil {
+		slog.Warn("local_models.omlx_discovery_failed", "error", omlxErr)
+	} else if omlxRes.Backend != nil {
+		localBackends = append(localBackends, omlxRes.Backend)
+		slog.Info("local_models.omlx_backend_registered", "mode", omlxRes.Mode, "base_url", omlxRes.BaseURL)
+	}
 	var warmupPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	var warmupOMLXPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	localModels := localmodels.New(localmodels.Options{
 		ToolHandle: localModelsToolHandle, Environment: baseProviderEnvironment,
+		Backends:                 localBackends,
 		StateDirectory:           localModelsStateDir,
 		JobDirectory:             jobDir,
-		ProbeCacheDirectory:      filepath.Join(computer.StateDirectory, "local-models"),
+		ProbeCacheDirectory:      localModelsDir,
 		IdleUnloadTTL:            idleUnloadTTL,
 		HostTotalMemoryBytes:     hostUnifiedBytes,
 		HostMetalWorkingSetBytes: hostMetalWorkingSetBytes,
@@ -320,8 +333,8 @@ func run(args []string) (resultErr error) {
 	// the remembered entries stand in, so the first discovery and the hello
 	// already list the models a quit unloaded.
 	var piCatalog *localmodels.PiCatalog
-	if computer.LocalModels != nil {
-		piCatalog = localmodels.NewPiCatalog(filepath.Join(computer.StateDirectory, "local-models"))
+	if computer.LocalModels != nil || len(localBackends) > 0 {
+		piCatalog = localmodels.NewPiCatalog(localModelsDir)
 	}
 	currentDiscoveryOptions := func() provider.DiscoveryOptions {
 		configuredPaths, managedPaths, bundledPaths := daemonDiscoveryPaths(computer.RuntimePaths, localModelsStateDir, toolInstallation)

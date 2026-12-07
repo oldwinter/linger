@@ -162,6 +162,19 @@ func (p *piRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Ru
 	return p.spawn(ctx, plan, lock)
 }
 
+func shouldDeferExternalMCP(contextWindow int) bool {
+	return contextWindow > 0 && contextWindow <= piMinimalSkillsMaxContextWindow
+}
+
+func hasExternalMCPTarget(targets map[string]string) bool {
+	for name := range targets {
+		if name != "computer" {
+			return true
+		}
+	}
+	return false
+}
+
 // reuse runs a turn on a process taken from the table. stale means the
 // probe or MCP attachment refused the process and the caller spawns instead.
 func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPlan, adopted bool) (run *Run, stale bool, err error) {
@@ -186,7 +199,14 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 		}
 		return nil, true, nil
 	}
-	if proc.shape == nil || proc.shape.mcp != plan.shape.mcp {
+	liveWindow, liveMaxTokens := proc.modelContextWindow(), proc.modelMaxTokens()
+	effectiveWindow := liveWindow
+	if effectiveWindow <= 0 {
+		effectiveWindow = plan.spec.ContextWindow
+	}
+	wantDefer := shouldDeferExternalMCP(effectiveWindow)
+	deferChanged := proc.canSyncMCP && hasExternalMCPTarget(plan.targets) && proc.deferExternalMCP != wantDefer
+	if proc.shape == nil || proc.shape.mcp != plan.shape.mcp || deferChanged {
 		attachCtx, attachCancel := context.WithTimeout(runCtx, piAttachBudget)
 		err = p.attach(attachCtx, proc, plan)
 		attachCancel()
@@ -207,17 +227,20 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 			}
 			return nil, true, nil
 		}
-	} else if proc.front != nil {
-		if err := proc.front.Bind(plan.targets); err != nil {
-			cancel()
-			piResidents.retire(proc)
-			return nil, false, err
+		proc.deferExternalMCP = wantDefer
+	} else {
+		if proc.front != nil {
+			if err := proc.front.Bind(plan.targets); err != nil {
+				cancel()
+				piResidents.retire(proc)
+				return nil, false, err
+			}
 		}
+		proc.deferExternalMCP = wantDefer
 	}
 	proc.mu.Lock()
 	proc.prestartCreated = false
 	proc.mu.Unlock()
-	liveWindow, liveMaxTokens := proc.modelContextWindow(), proc.modelMaxTokens()
 	proc.setModel(plan.spec.Model)
 	fail := func(err error) (*Run, bool, error) {
 		cancel()
@@ -308,6 +331,8 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	}
 	if usesMinimalSkillIndex(spec) {
 		env[piDeferExternalMCPEnvKey] = "1"
+	} else {
+		delete(env, piDeferExternalMCPEnvKey)
 	}
 	if p.profile.ManagedMCPExtension != "" {
 		piExtensionNodePath(env, p.profile.ManagedMCPExtension)
@@ -344,6 +369,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 
 	proc.shape, proc.lock, proc.mcp, proc.front, proc.releaseTemp = plan.shape, lock, mcp, front, releaseTemp
 	proc.canSyncMCP = plan.canSyncMCP
+	proc.deferExternalMCP = usesMinimalSkillIndex(spec)
 	proc.setModel(plan.spec.Model)
 	proc.res.bind(plan.sessionDir, p.profile)
 	return proc, nil

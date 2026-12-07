@@ -477,6 +477,12 @@ func (l *Library) effectiveStateDir() string {
 	return l.stateDir
 }
 
+// HasAnySource reports whether this Library can serve local models via either
+// an installed legacy localmodels tool or a registered pluggable backend.
+func (l *Library) HasAnySource() bool {
+	return l.hasAnySource()
+}
+
 func (l *Library) hasAnySource() bool {
 	if l == nil {
 		return false
@@ -1566,7 +1572,7 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
 		return nil
 	}
-	if !hasLegacyTool {
+	if !hasLegacyTool && l.loadBackendFor(row) == nil {
 		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: modelID}
 	}
 	return l.ensureByID(ctx, row.ID, loadState(row), waitedFrom)
@@ -1719,6 +1725,20 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool) wir
 // outcome reaches the owner through the snapshots published once the tool
 // decides.
 func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (refusal *wire.LocalModelActionRefusal, answered bool) {
+	if action.Name == ActionLoad {
+		if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
+			return l.runBackendLoadAction(ctx, action.Model, backend, engine, deadline)
+		}
+		l.mu.Lock()
+		known := l.current != nil
+		l.mu.Unlock()
+		if !known && l.hasLoadableBackend() {
+			l.Refresh(ctx)
+			if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
+				return l.runBackendLoadAction(ctx, action.Model, backend, engine, deadline)
+			}
+		}
+	}
 	if action.Name == ActionUnload {
 		if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
 			return l.runBackendUnloadAction(ctx, action.Model, backend, engine, deadline)
@@ -1843,6 +1863,72 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			// Nobody heard the refusal, or an active concurrency probe was
 			// cancelled before the refused call: refresh so the owner sees
 			// accurate state.
+			l.Refresh(l.ctx)
+		}
+	}()
+	return answer.await(ctx, deadline)
+}
+
+func (l *Library) backendForModelLoad(modelID string) (LoadableBackend, string) {
+	if modelID == "" || len(l.backends) == 0 {
+		return nil, ""
+	}
+	l.mu.Lock()
+	targetRow := wire.LocalModel{ID: modelID}
+	if l.current != nil {
+		if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
+			targetRow = *row
+		}
+	}
+	l.mu.Unlock()
+	backend := l.loadBackendFor(targetRow)
+	if backend == nil {
+		return nil, ""
+	}
+	engine := normalizeModelTelemetryEngine(targetRow.Engine)
+	if engine == "" {
+		if named, ok := backend.(LocalModelBackend); ok {
+			engine = normalizeModelTelemetryEngine(named.Name())
+		}
+	}
+	return backend, engine
+}
+
+func (l *Library) runBackendLoadAction(
+	ctx context.Context,
+	modelID string,
+	backend LoadableBackend,
+	engine string,
+	deadline time.Time,
+) (*wire.LocalModelActionRefusal, bool) {
+	if !l.track(1) {
+		refusal := closedRefusal
+		return &refusal, true
+	}
+	answer := newPendingAnswer()
+	go func() {
+		defer l.wg.Done()
+		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
+		err := backend.LoadModel(runCtx, modelID)
+		cancel()
+
+		var refusal *wire.LocalModelActionRefusal
+		if err != nil {
+			refusal = &wire.LocalModelActionRefusal{
+				Code:   CodeLoadFailed,
+				Detail: clip(redact.Text(err.Error()), 500),
+			}
+		}
+		slog.Info("local_models.action_finished", "action", ActionLoad, "model", modelID,
+			"engine", engine, "refused", refusal != nil)
+		if refusal == nil {
+			l.Refresh(l.ctx)
+			answer.give(nil)
+			l.runtimeChanged()
+			return
+		}
+		answer.give(refusal)
+		if answer.missed() {
 			l.Refresh(l.ctx)
 		}
 	}()
@@ -2953,7 +3039,7 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
 		return nil
 	}
-	if !hasLegacyTool {
+	if !hasLegacyTool && l.loadBackendFor(row) == nil {
 		return nil
 	}
 	return l.ensureByID(ctx, row.ID, loadState(row), waitedFrom)
@@ -3363,7 +3449,8 @@ func (l *Library) isUnloadingLocked(id string) bool {
 // already loaded, not downloaded, or outside the library.
 func (l *Library) WillLoad(piModel string) bool {
 	tool := l.currentTool()
-	if piModel == "" || tool == nil || !tool.installed() {
+	hasLegacyTool := tool != nil && tool.installed()
+	if piModel == "" || (!hasLegacyTool && !l.hasLoadableBackend()) {
 		return false
 	}
 	l.mu.Lock()
@@ -3373,6 +3460,9 @@ func (l *Library) WillLoad(piModel string) bool {
 	}
 	row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) })
 	if row == nil {
+		return false
+	}
+	if !hasLegacyTool && l.loadBackendFor(*row) == nil {
 		return false
 	}
 	if l.isUnloadingLocked(row.ID) {
@@ -3537,8 +3627,8 @@ func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (reques
 		if reqModel == "" {
 			reqModel = model.ID
 		}
-		var key string
-		if strings.TrimSpace(spec.APIKeyFile) != "" {
+		key := strings.TrimSpace(spec.APIKey)
+		if key == "" && strings.TrimSpace(spec.APIKeyFile) != "" {
 			if resolved := readLocalAPIKey(spec.APIKeyFile); resolved != defaultDirectAPIKey {
 				key = resolved
 			}
@@ -3546,6 +3636,33 @@ func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (reques
 		return reqModel, key, true
 	}
 	return "", "", false
+}
+
+func (l *Library) hasLoadableBackend() bool {
+	for _, backend := range l.backends {
+		if _, ok := backend.(LoadableBackend); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Library) loadBackendFor(row wire.LocalModel) LoadableBackend {
+	for _, backend := range l.backends {
+		if loadable, ok := backend.(LoadableBackend); ok && loadable.HandlesModel(row) {
+			return loadable
+		}
+	}
+	return nil
+}
+
+func (l *Library) isModelPinnedByBackend(modelID string) bool {
+	for _, backend := range l.backends {
+		if pinned, ok := backend.(PinnedModelBackend); ok && pinned.IsModelPinned(modelID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Library) hasIdleUnloadableBackend() bool {
@@ -3742,7 +3859,7 @@ func (l *Library) sweepIdleModels() {
 	now := l.now()
 	var candidates []candidate
 	for _, model := range l.current.Models {
-		if model.State != "loaded" {
+		if model.State != "loaded" || l.isModelPinnedByBackend(model.ID) {
 			continue
 		}
 		if _, running := l.jobs[model.ID]; running {
@@ -3793,7 +3910,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 	_, probing := l.probes[id]
 	_, warming := l.prefixWarmups[id]
 	act := l.activity[id]
-	if row == nil || row.State != "loaded" || running || probing || warming || act == nil || act.activeLeases > 0 || act.lastUsedAt.IsZero() {
+	if row == nil || row.State != "loaded" || l.isModelPinnedByBackend(id) || running || probing || warming || act == nil || act.activeLeases > 0 || act.lastUsedAt.IsZero() {
 		l.mu.Unlock()
 		return
 	}

@@ -213,3 +213,41 @@ func TestSyncLocalPiProfileAppliesOMLXSoftCapAndOffNone(t *testing.T) {
 		t.Fatal("managedPiMatchesLocalSpec = false after SyncLocalPiProfile for oMLX spec")
 	}
 }
+
+func TestOMLXProfileCD06CreateRequestsAndHybridGDNDetection(t *testing.T) {
+	if !IsQwen35Model("Qwen3.5-9B-MLX-4bit", "") || !IsQwen35Model("custom-model", "qwen3_5") {
+		t.Fatal("expected IsQwen35Model=true for Qwen3.5 ID and config model_type")
+	}
+	if IsQwen35Model("Gemma-4-26B-A4B-it-4bit", "gemma4") {
+		t.Fatal("expected IsQwen35Model=false for Gemma-4")
+	}
+	if !IsOMLXHybridGDNModel("Qwen3.5-9B-oQ4e") || !IsOMLXHybridGDNModel("Qwen3.6-35B-A3B") || !IsOMLXHybridGDNModel("experimental-gdn-7b") {
+		t.Fatal("expected IsOMLXHybridGDNModel=true for Qwen3.5/Qwen3.6/GDN models")
+	}
+	if IsOMLXHybridGDNModel("Gemma-4-26B-4bit") {
+		t.Fatal("expected IsOMLXHybridGDNModel=false for Gemma-4")
+	}
+	if OMLXFastPathReasoningEffort != "none" {
+		t.Fatalf("OMLXFastPathReasoningEffort = %q, want none", OMLXFastPathReasoningEffort)
+	}
+	profile := ResolveOMLXProfile("Qwen3.5-9B-MLX-4bit", "qwen", 32768)
+	fastReq := OMLXFastPathProfileRequest(profile)
+	if fastReq.Name != OMLXProfileFast || fastReq.DisplayName == "" || !fastReq.ExposeAsModel {
+		t.Fatalf("invalid fast profile create request (CD-06): %+v", fastReq)
+	}
+	raw, err := json.Marshal(fastReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["display_name"] == "" || decoded["expose_as_model"] != true {
+		t.Fatalf("fast profile JSON missing required CD-06 fields: %s", raw)
+	}
+	thinkReq := OMLXThinkPathProfileRequest(profile)
+	if thinkReq.Name != OMLXProfileThink || thinkReq.DisplayName == "" || !thinkReq.ExposeAsModel {
+		t.Fatalf("invalid think profile create request (CD-06): %+v", thinkReq)
+	}
+}

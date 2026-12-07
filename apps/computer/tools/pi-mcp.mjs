@@ -26,11 +26,23 @@ delete process.env.LINGER_PI_STRATA_PIN;
 // extension load; cleared immediately so child processes never observe it.
 const omlxWarmupEnabled = process.env.LINGER_PI_OMLX_WARMUP === "1";
 delete process.env.LINGER_PI_OMLX_WARMUP;
-// Constrained local-window flag (<= 64K) that defers non-core external MCP
-// servers behind tool_search to keep token-0 tool declarations lean.
-const deferExternalMcpDefault =
-  process.env.LINGER_PI_DEFER_EXTERNAL_MCP === "1";
-delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+// Constrained local-window threshold (<= 64K) that defers non-core external MCP
+// servers behind tool_search to keep token-0 tool declarations lean. Keep
+// LINGER_PI_DEFER_EXTERNAL_MCP readable instead of deleting it at startup so
+// resident Pi processes dynamically recompute deferral across model switches
+// (P1-9), preferring the active model's live contextWindow when available.
+export const DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW = 64 * 1024;
+
+export function resolveDeferExternalMcp({
+  contextWindow,
+  fallback = process.env.LINGER_PI_DEFER_EXTERNAL_MCP === "1",
+} = {}) {
+  const numeric = Number(contextWindow);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return numeric <= DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW;
+  }
+  return Boolean(fallback);
+}
 // An installed Pi may alias bare package imports to its own version. Resolve
 // the pinned public entry by URL so this adapter keeps its shipped API.
 const {
@@ -168,12 +180,16 @@ export function registerWindowsBashTool(
 // discoverable on demand.
 export function managedServerExposure(
   name,
-  { deferExternal = deferExternalMcpDefault, exposure } = {},
+  { deferExternal, contextWindow, exposure } = {},
 ) {
+  const effectiveDefer =
+    deferExternal === undefined
+      ? resolveDeferExternalMcp({ contextWindow })
+      : Boolean(deferExternal);
   if (exposure === "deferred") {
     return "deferred";
   }
-  if (deferExternal && name !== "computer") {
+  if (effectiveDefer && name !== "computer") {
     return "deferred";
   }
   return "direct";
@@ -190,8 +206,12 @@ function deferredExternalServerDescription(name, config) {
 // discover ambient configuration or create another Agent execution loop.
 export function loadManagedMcpConfig(
   configPath,
-  { deferExternal = deferExternalMcpDefault } = {},
+  { deferExternal, contextWindow } = {},
 ) {
+  const effectiveDefer =
+    deferExternal === undefined
+      ? resolveDeferExternalMcp({ contextWindow })
+      : Boolean(deferExternal);
   if (!configPath || !isAbsolute(configPath)) {
     throw new Error("Managed Pi MCP configuration is missing");
   }
@@ -221,7 +241,7 @@ export function loadManagedMcpConfig(
         throw new Error("Managed Pi MCP requires a bound local proxy");
       }
       const exposure = managedServerExposure(name, {
-        deferExternal,
+        deferExternal: effectiveDefer,
         exposure: config.exposure,
       });
       const explicitDescription =
@@ -230,7 +250,7 @@ export function loadManagedMcpConfig(
           : undefined;
       const description =
         explicitDescription ??
-        (exposure === "deferred" && deferExternal && name !== "computer"
+        (exposure === "deferred" && effectiveDefer && name !== "computer"
           ? deferredExternalServerDescription(name, config)
           : undefined);
       return {
@@ -932,7 +952,10 @@ export async function mountManagedMcp(
   });
 
   await mountExtension(mcpPi);
-  for (const entry of loadManagedMcpConfig(configPath).servers) {
+  let lastDeferExternal = resolveDeferExternalMcp();
+  for (const entry of loadManagedMcpConfig(configPath, {
+    deferExternal: lastDeferExternal,
+  }).servers) {
     pi.registerMcpServer(entry.name, entry.config);
   }
 
@@ -944,12 +967,13 @@ export async function mountManagedMcp(
     await Promise.all(pendingChanges.splice(0));
   };
 
-  const sync = async () => {
+  const sync = async ({ contextWindow } = {}) => {
+    const deferExternal = resolveDeferExternalMcp({ contextWindow });
+    lastDeferExternal = deferExternal;
     const desired = new Map(
-      loadManagedMcpConfig(configPath).servers.map((entry) => [
-        entry.name,
-        entry.config,
-      ]),
+      loadManagedMcpConfig(configPath, { deferExternal }).servers.map(
+        (entry) => [entry.name, entry.config],
+      ),
     );
     pendingChanges.length = 0;
     let removed = 0;
@@ -997,12 +1021,26 @@ export async function mountManagedMcp(
     return syncError ? { ok: false, error: syncError } : { ok: true };
   };
 
+  const needsSyncForContextWindow = (contextWindow) => {
+    const nextDefer = resolveDeferExternalMcp({ contextWindow });
+    if (nextDefer === lastDeferExternal) {
+      return false;
+    }
+    const servers =
+      typeof pi.getMcpServers === "function" ? pi.getMcpServers() : [];
+    if (!servers.some((server) => server?.name && server.name !== "computer")) {
+      lastDeferExternal = nextDefer;
+      return false;
+    }
+    return true;
+  };
+
   pi.registerCommand(MCP_SYNC_COMMAND, {
     description: "Synchronize managed MCP servers for the adopted Run",
     handler: async (_args, ctx) => {
       let verdict;
       try {
-        verdict = await sync();
+        verdict = await sync({ contextWindow: ctx?.model?.contextWindow });
       } catch (error) {
         verdict = {
           ok: false,
@@ -1012,6 +1050,8 @@ export async function mountManagedMcp(
       await ctx.ui.input(MCP_SYNC_DIALOG, JSON.stringify(verdict));
     },
   });
+
+  return { sync, needsSyncForContextWindow };
 }
 
 const STRATA_PIN_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -3746,6 +3786,7 @@ export default async function managedExtension(pi) {
     return undefined;
   });
   pi.on("tool_result", (event) => failureLoop.onToolResult(event));
+  let managedMcpHandle = null;
   if (process.env.LINGER_PI_MANAGED_MCP_CONFIG) {
     if (
       typeof createToolSearchExtension === "function" &&
@@ -3753,49 +3794,65 @@ export default async function managedExtension(pi) {
     ) {
       createToolSearchExtension()(pi);
     }
-    await mountManagedMcp(pi, process.env.LINGER_PI_MANAGED_MCP_CONFIG);
+    managedMcpHandle = await mountManagedMcp(
+      pi,
+      process.env.LINGER_PI_MANAGED_MCP_CONFIG,
+    );
   }
   // Register after mountManagedMcp so createMcpExtension's before_agent_start
   // (waitForDirectServers) finishes initialize + tools/list + registerTool
   // before we sort active tool names or validate warm-up readiness.
   pi.on("before_agent_start", (_event, ctx) => {
     failureLoop.reset();
-    if (
-      typeof pi.getActiveTools !== "function" ||
-      typeof pi.setActiveTools !== "function"
-    ) {
-      return undefined;
-    }
-    let current = pi.getActiveTools();
-    if (
-      process.env.LINGER_PI_MANAGED_MCP_CONFIG &&
-      typeof pi.getMcpServers === "function"
-    ) {
-      const servers = pi.getMcpServers();
-      // Always start each new Run (prompt) with deferred MCP tools unloaded,
-      // covering resident Pi reuse (when sync() is skipped) and session resumes
-      // (where Pi restores previously loaded tools from the transcript).
-      const { next, hasDirect, hasDeferred } = computeDeferredActiveTools(
-        pi,
-        servers,
-        current,
-      );
-      current = next;
-      if (isPrefixWarmup) {
-        const missingDirect =
-          hasDirect && !current.some((name) => name.startsWith("mcp__"));
-        const missingDeferred = hasDeferred && !current.includes("tool_search");
-        if (missingDirect || missingDeferred) {
-          ctx?.ui?.notify?.(
-            "Managed MCP tools did not register before prefix warm-up",
-            "error",
-          );
-          ctx?.abort?.();
-          return undefined;
+    const applyActiveTools = () => {
+      if (
+        typeof pi.getActiveTools !== "function" ||
+        typeof pi.setActiveTools !== "function"
+      ) {
+        return undefined;
+      }
+      let current = pi.getActiveTools();
+      if (
+        process.env.LINGER_PI_MANAGED_MCP_CONFIG &&
+        typeof pi.getMcpServers === "function"
+      ) {
+        const servers = pi.getMcpServers();
+        // Always start each new Run (prompt) with deferred MCP tools unloaded,
+        // covering resident Pi reuse (when sync() is skipped) and session resumes
+        // (where Pi restores previously loaded tools from the transcript).
+        const { next, hasDirect, hasDeferred } = computeDeferredActiveTools(
+          pi,
+          servers,
+          current,
+        );
+        current = next;
+        if (isPrefixWarmup) {
+          const missingDirect =
+            hasDirect && !current.some((name) => name.startsWith("mcp__"));
+          const missingDeferred =
+            hasDeferred && !current.includes("tool_search");
+          if (missingDirect || missingDeferred) {
+            ctx?.ui?.notify?.(
+              "Managed MCP tools did not register before prefix warm-up",
+              "error",
+            );
+            ctx?.abort?.();
+            return undefined;
+          }
         }
       }
+      applyOrderedActiveTools(pi, sortActiveToolNames(current));
+      return undefined;
+    };
+    const modelWindow = positiveInt(ctx?.model?.contextWindow);
+    if (
+      managedMcpHandle &&
+      managedMcpHandle.needsSyncForContextWindow(modelWindow)
+    ) {
+      return managedMcpHandle
+        .sync({ contextWindow: modelWindow })
+        .then(() => applyActiveTools());
     }
-    applyOrderedActiveTools(pi, sortActiveToolNames(current));
-    return undefined;
+    return applyActiveTools();
   });
 }

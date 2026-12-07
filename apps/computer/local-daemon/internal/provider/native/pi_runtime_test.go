@@ -1747,3 +1747,21 @@ func TestPiMinimalSkillsThresholdMatchesNode(t *testing.T) {
 		t.Fatalf("Node threshold = %d, Daemon piMinimalSkillsMaxContextWindow = %d", got, piMinimalSkillsMaxContextWindow)
 	}
 }
+
+func TestPiDeferExternalMCPHelpers(t *testing.T) {
+	if shouldDeferExternalMCP(0) {
+		t.Fatal("shouldDeferExternalMCP(0) = true, want false")
+	}
+	if !shouldDeferExternalMCP(32768) || !shouldDeferExternalMCP(65536) {
+		t.Fatal("expected shouldDeferExternalMCP == true for <= 65536 windows")
+	}
+	if shouldDeferExternalMCP(65537) || shouldDeferExternalMCP(200000) {
+		t.Fatal("expected shouldDeferExternalMCP == false for > 65536 windows")
+	}
+	if hasExternalMCPTarget(nil) || hasExternalMCPTarget(map[string]string{"computer": "http://127.0.0.1:1"}) {
+		t.Fatal("expected hasExternalMCPTarget == false when only computer server is present")
+	}
+	if !hasExternalMCPTarget(map[string]string{"computer": "http://127.0.0.1:1", "github": "http://127.0.0.1:2"}) {
+		t.Fatal("expected hasExternalMCPTarget == true when external MCP server is present")
+	}
+}

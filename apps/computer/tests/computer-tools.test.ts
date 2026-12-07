@@ -6416,15 +6416,18 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
         `
       import assert from "node:assert/strict";
       import {
+        DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW,
         OMLX_CACHE_STORE_HEADER,
         OMLX_CACHE_STORE_OFF,
         createObservingCompactionFetch,
         isOMLXModel,
         loadManagedMcpConfig,
         managedServerExposure,
+        mountManagedMcp,
         registerCompactionGuard,
         registerOMLXPrefixWarmupHooks,
         repairAndValidateToolCallInput,
+        resolveDeferExternalMcp,
         sortActiveToolNames,
       } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
 
@@ -6451,6 +6454,71 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
       assert.match(deferredByName.github.description, /tool_search/);
       assert.equal(deferredByName.notion.exposure, "deferred");
       assert.equal(deferredByName.notion.description, "Notion workspace docs");
+
+      // P1-9: Dynamic deferExternal recomputation across resident model switches.
+      assert.equal(DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW, 65536);
+      assert.equal(resolveDeferExternalMcp({ contextWindow: 32768 }), true);
+      assert.equal(resolveDeferExternalMcp({ contextWindow: 65536 }), true);
+      assert.equal(resolveDeferExternalMcp({ contextWindow: 131072 }), false);
+      process.env.LINGER_PI_DEFER_EXTERNAL_MCP = "1";
+      assert.equal(managedServerExposure("github"), "deferred");
+      assert.equal(managedServerExposure("github", { contextWindow: 200000 }), "direct");
+      delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+      assert.equal(managedServerExposure("github"), "direct");
+      assert.equal(managedServerExposure("github", { contextWindow: 32768 }), "deferred");
+
+      const registeredServers = new Map();
+      const mcpHandlers = new Map();
+      let activeTools = ["read", "bash", "mcp__computer__ui_exec", "mcp__github__list_issues"];
+      const allTools = [
+        { name: "read" },
+        { name: "bash" },
+        { name: "tool_search" },
+        { name: "mcp__computer__ui_exec" },
+        { name: "mcp__github__list_issues" },
+      ];
+      const fakeResidentPi = {
+        on(event, handler) {
+          mcpHandlers.set(event, handler);
+        },
+        registerCommand() {},
+        registerMcpServer(name, config) {
+          registeredServers.set(name, config);
+          const change = mcpHandlers.get("mcp_servers_change");
+          if (change) change({}, { ui: { notify() {} } });
+        },
+        unregisterMcpServer(name) {
+          registeredServers.delete(name);
+          const change = mcpHandlers.get("mcp_servers_change");
+          if (change) change({}, { ui: { notify() {} } });
+        },
+        getMcpServers() {
+          return [...registeredServers.entries()].map(([name, config]) => ({ name, config }));
+        },
+        getAllTools() {
+          return allTools;
+        },
+        getActiveTools() {
+          return activeTools;
+        },
+        setActiveTools(next) {
+          activeTools = next;
+        },
+      };
+      const mcpHandle = await mountManagedMcp(fakeResidentPi, ${JSON.stringify(mcpPath)}, async (mcpPi) => {
+        mcpPi.on("mcp_servers_change", async () => {});
+      });
+      assert.equal(registeredServers.get("github").exposure, "direct");
+      assert.equal(mcpHandle.needsSyncForContextWindow(200000), false);
+      assert.equal(mcpHandle.needsSyncForContextWindow(32768), true);
+      await mcpHandle.sync({ contextWindow: 32768 });
+      assert.equal(registeredServers.get("computer").exposure, "direct");
+      assert.equal(registeredServers.get("github").exposure, "deferred");
+      assert.ok(activeTools.includes("tool_search"));
+      assert.ok(!activeTools.includes("mcp__github__list_issues"));
+      assert.equal(mcpHandle.needsSyncForContextWindow(200000), true);
+      await mcpHandle.sync({ contextWindow: 200000 });
+      assert.equal(registeredServers.get("github").exposure, "direct");
 
       assert.deepEqual(
         sortActiveToolNames([

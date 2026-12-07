@@ -48,10 +48,11 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 		file          string
 		content       string
 		contextWindow int
+		prompt        string
 		localEngine   string
 		taskID        string
 	}
-	runWithMemory := func(t *testing.T, poolBytes uint64, contextTokens uint64) []call {
+	runWithModel := func(t *testing.T, modelID, piModel string, poolBytes uint64, contextTokens uint64) []call {
 		t.Helper()
 		var calls []call
 		runner := &omlxPrefixWarmupRunner{
@@ -70,13 +71,16 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 					return err
 				}
 				cw := 0
+				prompt := ""
 				if len(opts) > 0 {
 					cw = opts[0].ContextWindow
+					prompt = opts[0].Prompt
 				}
 				calls = append(calls, call{
 					file:          filepath.Base(instructionsFile),
 					content:       string(raw),
 					contextWindow: cw,
+					prompt:        prompt,
 					localEngine:   profile.LocalEngine,
 					taskID:        profile.TaskID,
 				})
@@ -84,8 +88,8 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 			},
 		}
 		done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-			ModelID:        "qwen3.5-9b",
-			PiModel:        "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			ModelID:        modelID,
+			PiModel:        piModel,
 			Engine:         localmodels.EngineOMLX,
 			WarmupMode:     localmodels.PrefixWarmupModeOMLXPrefill,
 			Pool:           "unified",
@@ -98,25 +102,49 @@ func TestOMLXPrefixWarmupRunner24GBWarmsMetaOnlyWithMinimalPrefix(t *testing.T) 
 		return calls
 	}
 
-	// 24 GiB unified memory with 64K window warms ONLY linger-meta using minimal prefix.
-	calls24 := runWithMemory(t, 24<<30, 64*1024)
+	// Non-GDN model on 24 GiB unified memory warms ONLY linger-meta once with minimal prefix.
+	calls24 := runWithModel(t, "gemma-4-26b", "localmodels-lib-omlx-gemma/Gemma-4-26B-4bit", 24<<30, 64*1024)
 	if len(calls24) != 1 {
-		t.Fatalf("24GB warmup calls = %d, want 1 (linger-meta only)", len(calls24))
+		t.Fatalf("24GB non-GDN warmup calls = %d, want 1 (linger-meta only)", len(calls24))
 	}
-	if calls24[0].file != "linger-meta.md" || !strings.HasPrefix(calls24[0].content, "META-MINIMAL") || calls24[0].contextWindow != 64*1024 || calls24[0].localEngine != localmodels.EngineOMLX || calls24[0].taskID != "prefix-warmup:linger-meta" {
-		t.Fatalf("unexpected 24GB warmup call: %+v", calls24[0])
+	if calls24[0].file != "linger-meta.md" || !strings.HasPrefix(calls24[0].content, "META-MINIMAL") || calls24[0].contextWindow != 64*1024 || calls24[0].prompt != "" || calls24[0].localEngine != localmodels.EngineOMLX || calls24[0].taskID != "prefix-warmup:linger-meta" {
+		t.Fatalf("unexpected 24GB non-GDN warmup call: %+v", calls24[0])
 	}
 
-	// 64 GiB unified memory with 128K window warms both linger-meta and linger-alter-ego with compact prefix.
-	calls64 := runWithMemory(t, 64<<30, 128*1024)
+	// Non-GDN model on 64 GiB unified memory warms both linger-meta and linger-alter-ego once with compact prefix.
+	calls64 := runWithModel(t, "gemma-4-26b", "localmodels-lib-omlx-gemma/Gemma-4-26B-4bit", 64<<30, 128*1024)
 	if len(calls64) != 2 {
-		t.Fatalf("64GB warmup calls = %d, want 2 (meta + alter-ego)", len(calls64))
+		t.Fatalf("64GB non-GDN warmup calls = %d, want 2 (meta + alter-ego)", len(calls64))
 	}
 	if calls64[0].file != "linger-meta.md" || !strings.HasPrefix(calls64[0].content, "META-COMPACT") || calls64[0].localEngine != localmodels.EngineOMLX || calls64[0].taskID != "prefix-warmup:linger-meta" {
 		t.Fatalf("unexpected 64GB meta call: %+v", calls64[0])
 	}
 	if calls64[1].file != "linger-alter-ego.md" || !strings.HasPrefix(calls64[1].content, "ALTER-COMPACT") || calls64[1].localEngine != localmodels.EngineOMLX || calls64[1].taskID != "prefix-warmup:linger-alter-ego" {
 		t.Fatalf("unexpected 64GB alter-ego call: %+v", calls64[1])
+	}
+
+	// CD-10: Hybrid GDN model (Qwen3.5) sends two forked requests ("a" and "b")
+	// sharing the identical static system prefix so oMLX snapshots at len(system).
+	gdn24 := runWithModel(t, "qwen3.5-9b", "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e", 24<<30, 32*1024)
+	if len(gdn24) != 2 {
+		t.Fatalf("24GB Qwen3.5 GDN warmup calls = %d, want 2 forked turns for linger-meta", len(gdn24))
+	}
+	if gdn24[0].prompt != "a" || gdn24[1].prompt != "b" {
+		t.Fatalf("GDN forked prompts = (%q, %q), want (a, b)", gdn24[0].prompt, gdn24[1].prompt)
+	}
+	if gdn24[0].content != gdn24[1].content || !strings.HasPrefix(gdn24[0].content, "META-MINIMAL") {
+		t.Fatalf("GDN forked turns must share identical META-MINIMAL prefix")
+	}
+	if gdn24[0].taskID != "prefix-warmup:linger-meta:a" || gdn24[1].taskID != "prefix-warmup:linger-meta:b" {
+		t.Fatalf("unexpected GDN task IDs: %q, %q", gdn24[0].taskID, gdn24[1].taskID)
+	}
+
+	gdn64 := runWithModel(t, "qwen3.5-9b", "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e", 64<<30, 128*1024)
+	if len(gdn64) != 4 {
+		t.Fatalf("64GB Qwen3.5 GDN warmup calls = %d, want 4 (2 forked meta + 2 forked alter-ego)", len(gdn64))
+	}
+	if gdn64[2].file != "linger-alter-ego.md" || gdn64[2].prompt != "a" || gdn64[3].file != "linger-alter-ego.md" || gdn64[3].prompt != "b" {
+		t.Fatalf("unexpected 64GB GDN alter-ego calls: %+v", gdn64[2:])
 	}
 }
 

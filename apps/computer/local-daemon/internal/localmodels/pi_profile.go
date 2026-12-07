@@ -71,8 +71,18 @@ type DirectPiModelSpec struct {
 	Efforts       []string `json:"efforts"`
 	DefaultEffort string   `json:"default_effort"`
 	APIKeyFile    string   `json:"api_key_file"`
-	Engine        string   `json:"engine,omitempty"`
-	Family        string   `json:"family,omitempty"`
+	// APIKey carries an optional in-memory bearer key (for example from an
+	// attached loopback oMLX server) and is never serialized to public JSON.
+	APIKey string `json:"-"`
+	Engine string `json:"engine,omitempty"`
+	Family string `json:"family,omitempty"`
+}
+
+func resolveDirectPiSpecAPIKey(spec DirectPiModelSpec) string {
+	if key := strings.TrimSpace(spec.APIKey); key != "" {
+		return key
+	}
+	return readLocalAPIKey(spec.APIKeyFile)
 }
 
 // ManagedPiDir returns the unified isolated Pi agent configuration directory
@@ -670,10 +680,11 @@ func syncLocalPiProfileWithMode(stateDir string, specs []DirectPiModelSpec, pref
 			displayName = spec.Model
 		}
 		baseURL := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+		apiKey := resolveDirectPiSpecAPIKey(spec)
 		providers[spec.Provider] = piProviderEntry{
 			BaseURL: baseURL,
 			API:     api,
-			APIKey:  escapePiConfigLiteral(readLocalAPIKey(spec.APIKeyFile)),
+			APIKey:  escapePiConfigLiteral(apiKey),
 			// Local llama-server closes idle keep-alive sockets after ~5s;
 			// Connection: close prevents stale-socket resets on Windows while
 			// preserving HTTP keep-alive on macOS and Linux.
