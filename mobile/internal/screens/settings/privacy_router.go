@@ -89,6 +89,10 @@ func (s *Screen) syncPrivacyRouterClientChanged() {
 // OpenPrivacyRouter presents the full-height Privacy Airlock & Savings detail sheet.
 func (s *Screen) OpenPrivacyRouter() {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.privacyRouter.detailOpen = true
 	s.privacyRouter.errMsg = ""
 	needLoad := s.privacyRouter.overview == nil && !s.privacyRouter.loading
@@ -109,6 +113,13 @@ func (s *Screen) ClosePrivacyRouter() {
 	s.notify()
 }
 
+// IsPrivacyRouterOpen reports whether the Privacy Airlock & Savings detail sheet is open.
+func (s *Screen) IsPrivacyRouterOpen() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.privacyRouter.detailOpen
+}
+
 func (s *Screen) refreshPrivacyRouterAsync() {
 	cl := s.client()
 	tid := s.tenantID()
@@ -116,12 +127,13 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 		return
 	}
 	s.mu.Lock()
-	if s.privacyRouter.loading {
+	if s.closed || s.privacyRouter.loading {
 		s.mu.Unlock()
 		return
 	}
 	s.privacyRouter.overviewGen++
 	ovGen := s.privacyRouter.overviewGen
+	resetGen := s.privacyRouter.gen
 	s.privacyRouter.loading = true
 	s.privacyRouter.errMsg = ""
 	existingCompID := s.privacyRouter.computerID
@@ -138,7 +150,7 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 			comps, err := cl.ListLocalComputers(ctx, tid)
 			if err != nil {
 				s.mu.Lock()
-				if s.privacyRouter.overviewGen == ovGen && s.clientLocked() == cl {
+				if !s.closed && s.privacyRouter.gen == resetGen && s.privacyRouter.overviewGen == ovGen && s.clientLocked() == cl {
 					s.privacyRouter.loading = false
 					s.privacyRouter.errMsg = api.PresentError(err)
 				}
@@ -150,7 +162,7 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 		}
 		if compID == "" {
 			s.mu.Lock()
-			if s.privacyRouter.overviewGen == ovGen && s.clientLocked() == cl {
+			if !s.closed && s.privacyRouter.gen == resetGen && s.privacyRouter.overviewGen == ovGen && s.clientLocked() == cl {
 				s.privacyRouter.loading = false
 				s.privacyRouter.overview = nil
 			}
@@ -160,7 +172,7 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 		}
 		ov, err := cl.GetPrivacyRouterOverview(ctx, tid, compID)
 		s.mu.Lock()
-		if s.privacyRouter.overviewGen != ovGen || s.clientLocked() != cl {
+		if s.closed || s.privacyRouter.gen != resetGen || s.privacyRouter.overviewGen != ovGen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -196,7 +208,7 @@ func (s *Screen) updatePrivacyPolicyAsync(patch api.PrivacyPolicyPatch) {
 	tid := s.tenantID()
 	s.mu.Lock()
 	cid := s.privacyRouter.computerID
-	if cl == nil || tid == "" || cid == "" || s.privacyRouter.policyBusy {
+	if s.closed || cl == nil || tid == "" || cid == "" || s.privacyRouter.policyBusy {
 		s.mu.Unlock()
 		return
 	}
@@ -211,7 +223,7 @@ func (s *Screen) updatePrivacyPolicyAsync(patch api.PrivacyPolicyPatch) {
 		defer cancel()
 		pol, err := cl.UpdatePrivacyRouterPolicy(ctx, tid, cid, patch)
 		s.mu.Lock()
-		if s.privacyRouter.gen != gen || s.clientLocked() != cl {
+		if s.closed || s.privacyRouter.gen != gen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -242,7 +254,7 @@ func (s *Screen) submitPrivacyDecisionAsync(decisionID string, choice api.Privac
 	tid := s.tenantID()
 	s.mu.Lock()
 	cid := s.privacyRouter.computerID
-	if cl == nil || tid == "" || cid == "" || strings.TrimSpace(decisionID) == "" || s.privacyRouter.decisionBusyID != "" {
+	if s.closed || cl == nil || tid == "" || cid == "" || strings.TrimSpace(decisionID) == "" || s.privacyRouter.decisionBusyID != "" {
 		s.mu.Unlock()
 		return
 	}
@@ -257,7 +269,7 @@ func (s *Screen) submitPrivacyDecisionAsync(decisionID string, choice api.Privac
 		defer cancel()
 		err := cl.SubmitPrivacyRouterDecision(ctx, tid, cid, decisionID, choice)
 		s.mu.Lock()
-		if s.privacyRouter.gen != gen || s.clientLocked() != cl {
+		if s.closed || s.privacyRouter.gen != gen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}

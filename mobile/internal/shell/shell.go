@@ -186,9 +186,9 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnNotify:   store.Notify,
 	})
 	s.libraryScr = library.New(library.Deps{
-		Store:            store,
-		OnOpenRoom:       s.OpenRoom,
-		OnOpenWorkItem:   s.OpenWorkItem,
+		Store:             store,
+		OnOpenRoom:        s.OpenRoom,
+		OnOpenWorkItem:    s.OpenWorkItem,
 		OnOpenPocketNote:  s.OpenPocketNote,
 		OnOpenRoutine:     s.OpenRoutine,
 		OnOpenPinnedCards: s.OpenPinnedCards,
@@ -288,6 +288,9 @@ func (s *Shell) Close() {
 	}
 	if s.libraryScr != nil {
 		s.libraryScr.Close()
+	}
+	if s.settingsScr != nil {
+		s.settingsScr.Close()
 	}
 	if s.voiceScr != nil {
 		s.voiceScr.Close()
@@ -680,6 +683,12 @@ func (s *Shell) resetScreensForHostChange() {
 	}
 	if s.pinnedScr != nil {
 		s.pinnedScr.ResetForHostChange()
+	}
+	if s.libraryScr != nil {
+		s.libraryScr.ResetForHostChange()
+	}
+	if s.settingsScr != nil {
+		s.settingsScr.ResetPrivacyRouterForHostChange()
 	}
 }
 

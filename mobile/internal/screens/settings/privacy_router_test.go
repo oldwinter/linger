@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -165,4 +168,93 @@ func TestPrivacyRouterRAMOnlyNoGlossarySQLiteAndUI(t *testing.T) {
 		t.Fatalf("expected ResetPrivacyRouterForHostChange to clear RAM overview")
 	}
 	scr.mu.Unlock()
+}
+
+func TestPrivacyRouterCloseFencesInFlightAndOverlappingRefreshDoesNotStrandBusy(t *testing.T) {
+	fs, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer fs.Close()
+	fs.SeedPrivacyJuryFixtures()
+
+	cl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        fs.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          fs.ValidToken,
+		TLSFingerprint: fs.Fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	scr := New(Deps{
+		Client:   cl,
+		TenantID: fs.TenantID,
+	})
+	scr.Refresh(context.Background())
+
+	policyEntered := make(chan struct{})
+	releasePolicy := make(chan struct{})
+	var policyOnce sync.Once
+	fs.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/privacy-router/policy") {
+			policyOnce.Do(func() { close(policyEntered) })
+			select {
+			case <-releasePolicy:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	})
+
+	strict := api.PrivacyPolicyModeStrict
+	scr.updatePrivacyPolicyAsync(api.PrivacyPolicyPatch{Mode: &strict})
+	select {
+	case <-policyEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for policy PATCH request")
+	}
+
+	// Trigger overlapping overview refresh while policy PATCH is in flight.
+	scr.refreshPrivacyRouterAsync()
+	close(releasePolicy)
+
+	waitSettingsCond(t, 2*time.Second, "policyBusy cleared despite overlapping refresh", func() bool {
+		scr.mu.Lock()
+		defer scr.mu.Unlock()
+		return !scr.privacyRouter.policyBusy && !scr.privacyRouter.loading
+	})
+
+	// Close() must wipe RAM-only state and fence late async responses.
+	refreshEntered := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var refreshOnce sync.Once
+	fs.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/privacy-router") {
+			refreshOnce.Do(func() { close(refreshEntered) })
+			select {
+			case <-releaseRefresh:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	})
+
+	scr.refreshPrivacyRouterAsync()
+	select {
+	case <-refreshEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for privacy-router GET request")
+	}
+	scr.Close()
+	close(releaseRefresh)
+	time.Sleep(60 * time.Millisecond)
+
+	scr.mu.Lock()
+	defer scr.mu.Unlock()
+	if !scr.closed || scr.privacyRouter.overview != nil || scr.privacyRouter.loading || scr.privacyRouter.computerID != "" {
+		t.Fatalf("expected Close() to wipe and fence privacyRouter state, closed=%v ov=%v loading=%v cid=%q",
+			scr.closed, scr.privacyRouter.overview != nil, scr.privacyRouter.loading, scr.privacyRouter.computerID)
+	}
 }

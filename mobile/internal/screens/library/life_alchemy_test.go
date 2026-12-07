@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -391,4 +393,92 @@ func TestLifeAlchemyRenderAllViewportsAndPreviews(t *testing.T) {
 	ttCollect.Scroll(195, 420, 0, 320)
 	testutil.SettleAnimations(ttCollect)
 	saveAlchemyPreviewPNG(t, previewDir, "08_alchemy_collecting_sample_light_390x844.png", ttCollect)
+}
+
+func TestLifeAlchemyOverlappingRefreshDoesNotStrandBusyFlagsOrLeakUnredacted(t *testing.T) {
+	fs, scr, _, _ := setupLifeAlchemyScreen(t)
+	fs.SeedAllFixtures()
+	scr.Refresh(context.Background())
+
+	genEntered := make(chan struct{})
+	releaseGen := make(chan struct{})
+	saveEntered := make(chan struct{})
+	releaseSave := make(chan struct{})
+	var genOnce, saveOnce sync.Once
+	var unredactedOverviewAfterClose atomic.Int32
+	var closedUnredacted atomic.Bool
+
+	fs.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/life-alchemy/tickets/generate") {
+			genOnce.Do(func() { close(genEntered) })
+			select {
+			case <-releaseGen:
+			case <-r.Context().Done():
+			}
+		} else if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/life-alchemy/tickets/") {
+			saveOnce.Do(func() { close(saveEntered) })
+			select {
+			case <-releaseSave:
+			case <-r.Context().Done():
+			}
+		} else if strings.HasSuffix(r.URL.Path, "/life-alchemy/overview") && closedUnredacted.Load() {
+			if r.URL.Query().Get("redact") == "false" {
+				unredactedOverviewAfterClose.Add(1)
+			}
+		}
+		return false
+	})
+
+	// Enter unredacted mode and start both generate + ticket save while overlapping
+	// CloseLifeAlchemy (which triggers refreshLifeAlchemyAsync(true) and increments overviewGen).
+	scr.OpenLifeAlchemy()
+	scr.refreshLifeAlchemyAsync(false)
+	waitCond(t, 2*time.Second, "unredacted overview loaded", func() bool {
+		scr.mu.Lock()
+		defer scr.mu.Unlock()
+		return !scr.alchemy.loading && !scr.alchemy.redact && scr.alchemy.overview != nil
+	})
+
+	scr.generateLifeTicketAsync()
+	scr.saveTicketBackAsync("lt_2026_12", "Evening note", api.LifeTicketStampLantern)
+
+	select {
+	case <-genEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for generateLifeTicketAsync request")
+	}
+	select {
+	case <-saveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for saveTicketBackAsync request")
+	}
+
+	// Closing an unredacted sheet wipes overview, restores redact=true, and fires
+	// refreshLifeAlchemyAsync(true). Previously incrementing the shared gen stranded
+	// generating=true and savingTicketID!="" permanently.
+	closedUnredacted.Store(true)
+	scr.CloseLifeAlchemy()
+
+	close(releaseSave)
+	close(releaseGen)
+
+	waitCond(t, 3*time.Second, "all mutation busy flags cleared after overlapping refresh", func() bool {
+		scr.mu.Lock()
+		defer scr.mu.Unlock()
+		return !scr.alchemy.generating && scr.alchemy.savingTicketID == "" && !scr.alchemy.loading
+	})
+
+	scr.mu.Lock()
+	redacted := scr.alchemy.redact
+	ov := scr.alchemy.overview
+	scr.mu.Unlock()
+	if !redacted {
+		t.Fatal("expected redaction to stay enabled after CloseLifeAlchemy")
+	}
+	if ov != nil && !ov.Redacted {
+		t.Fatal("expected overview in RAM after CloseLifeAlchemy to remain redacted")
+	}
+	if got := unredactedOverviewAfterClose.Load(); got != 0 {
+		t.Fatalf("expected zero redact=false overview re-fetches after CloseLifeAlchemy, got %d", got)
+	}
 }

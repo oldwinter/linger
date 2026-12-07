@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/makiuchi-d/gozxing"
+	multiqr "github.com/makiuchi-d/gozxing/multi/qrcode"
 	"github.com/makiuchi-d/gozxing/qrcode"
 )
 
@@ -51,9 +52,33 @@ func validateFrameDimensions(width, height int) error {
 	return nil
 }
 
+func selectMultiQRText(results []*gozxing.Result) string {
+	first := ""
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		txt := strings.TrimSpace(res.GetText())
+		if txt == "" {
+			continue
+		}
+		low := strings.ToLower(txt)
+		if strings.HasPrefix(low, "lingerx://") || strings.HasPrefix(low, "linger://") {
+			return txt
+		}
+		if first == "" {
+			first = txt
+		}
+	}
+	return first
+}
+
 // DecodeImage attempts to decode a QR code from img using pure-Go gozxing.
 // It tries standard polarity with HybridBinarizer, inverted polarity (for dark-mode
 // displays), and GlobalHistogramBinarizer as a fallback for glare/low-contrast frames.
+// When single-symbol finder selection hits an interior false-positive finder pattern
+// (which can yield an invalid dimension on high-density pairing QRs), it falls back to
+// QRCodeMultiReader across all candidate finder triples and finally PURE_BARCODE mode.
 func DecodeImage(img image.Image) (string, error) {
 	if img == nil {
 		return "", ErrEmptyFrame
@@ -72,12 +97,39 @@ func DecodeImage(img image.Image) (string, error) {
 		gozxing.NewHybridBinarizer(source.Invert()),
 		gozxing.NewGlobalHistgramBinarizer(source),
 	}
+	bitmaps := make([]*gozxing.BinaryBitmap, 0, len(attempts))
 	for _, bin := range attempts {
 		bmp, err := gozxing.NewBinaryBitmap(bin)
 		if err != nil {
 			continue
 		}
+		bitmaps = append(bitmaps, bmp)
 		res, err := reader.Decode(bmp, hints)
+		reader.Reset()
+		if err == nil && res != nil {
+			if txt := strings.TrimSpace(res.GetText()); txt != "" {
+				return txt, nil
+			}
+		}
+	}
+
+	// Fallback 1: Multi-QR finder evaluates all valid 3-finder combinations, recovering
+	// dense pairing URIs where an interior 1:1:3:1:1 data pattern tricks single-QR finder selection.
+	multiReader := multiqr.NewQRCodeMultiReader()
+	for _, bmp := range bitmaps {
+		results, err := multiReader.DecodeMultiple(bmp, hints)
+		if err == nil && len(results) > 0 {
+			if txt := selectMultiQRText(results); txt != "" {
+				return txt, nil
+			}
+		}
+	}
+
+	// Fallback 2: PURE_BARCODE handles clean full-frame screen captures and synthetic QRs.
+	if len(bitmaps) > 0 {
+		pureHints := newQRDecodeHints()
+		pureHints[gozxing.DecodeHintType_PURE_BARCODE] = true
+		res, err := reader.Decode(bitmaps[0], pureHints)
 		reader.Reset()
 		if err == nil && res != nil {
 			if txt := strings.TrimSpace(res.GetText()); txt != "" {

@@ -30,7 +30,8 @@ var (
 // always defaults to redact=true, and wipes cleanly on host switch or Close().
 type lifeAlchemyState struct {
 	lastClient        *api.Client
-	gen               uint64
+	resetGen          uint64 // incremented only on host reset or Close; fences all async requests
+	overviewGen       uint64 // incremented on each overview refresh and reset; never cancels in-flight mutations
 	overview          *api.LifeAlchemyOverviewResponse
 	redact            bool // true by default; reset to true on close or host change
 	loading           bool
@@ -56,7 +57,8 @@ type lifeAlchemyState struct {
 }
 
 func (a *lifeAlchemyState) resetLocked() {
-	a.gen++
+	a.resetGen++
+	a.overviewGen++
 	a.overview = nil
 	a.redact = true
 	a.loading = false
@@ -74,7 +76,12 @@ func (a *lifeAlchemyState) resetLocked() {
 	a.flippedByID = map[string]bool{}
 	a.draftNoteByID = map[string]*string{}
 	a.draftStampByID = map[string]api.LifeTicketStampKind{}
-	a.feedbackDraft = ""
+}
+
+func (s *Screen) clearAlchemyFeedbackDraftUI() {
+	s.enqueueUI(func() {
+		s.alchemy.feedbackDraft = ""
+	})
 }
 
 func (s *Screen) initLifeAlchemyDefaults() {
@@ -91,6 +98,7 @@ func (s *Screen) ResetForHostChange() {
 	s.alchemy.lastClient = s.clientLocked()
 	s.alchemy.resetLocked()
 	s.mu.Unlock()
+	s.clearAlchemyFeedbackDraftUI()
 	s.notify()
 }
 
@@ -113,6 +121,9 @@ func (s *Screen) syncAlchemyClientChanged() {
 		s.alchemy.resetLocked()
 	}
 	s.mu.Unlock()
+	if changed {
+		s.clearAlchemyFeedbackDraftUI()
+	}
 }
 
 // OpenLifeAlchemy presents the full-height #05 perforated ticket wall modal sheet.
@@ -166,8 +177,9 @@ func (s *Screen) refreshLifeAlchemyAsync(redact bool) {
 		s.mu.Unlock()
 		return
 	}
-	s.alchemy.gen++
-	gen := s.alchemy.gen
+	s.alchemy.overviewGen++
+	ovGen := s.alchemy.overviewGen
+	resetGen := s.alchemy.resetGen
 	s.alchemy.loading = true
 	s.alchemy.errMsg = ""
 	s.alchemy.redact = redact
@@ -183,7 +195,7 @@ func (s *Screen) refreshLifeAlchemyAsync(redact bool) {
 			Months: api.DefaultLifeAlchemyMonths,
 		})
 		s.mu.Lock()
-		if s.closed || s.alchemy.gen != gen || s.clientLocked() != cl {
+		if s.closed || s.alchemy.resetGen != resetGen || s.alchemy.overviewGen != ovGen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -212,7 +224,7 @@ func (s *Screen) generateLifeTicketAsync() {
 		return
 	}
 	redact := s.alchemy.redact
-	gen := s.alchemy.gen
+	resetGen := s.alchemy.resetGen
 	s.alchemy.generating = true
 	s.alchemy.errMsg = ""
 	s.mu.Unlock()
@@ -224,7 +236,7 @@ func (s *Screen) generateLifeTicketAsync() {
 		r := redact
 		ticket, err := cl.GenerateLifeAlchemyTicket(ctx, tid, api.GenerateLifeTicketRequest{Redact: &r})
 		s.mu.Lock()
-		if s.closed || s.alchemy.gen != gen || s.clientLocked() != cl {
+		if s.closed || s.alchemy.resetGen != resetGen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -235,11 +247,14 @@ func (s *Screen) generateLifeTicketAsync() {
 			s.notify()
 			return
 		}
+		// Refresh using current redaction state so closing an unredacted sheet during
+		// generation never re-fetches unredacted fragments back into RAM.
+		nextRedact := s.alchemy.redact
 		s.mu.Unlock()
 		if s.deps.ShowToast != nil {
 			s.deps.ShowToast(i18n.Tf("alchemy.toast_generated", map[string]any{"month": ticket.MonthKey}))
 		}
-		s.refreshLifeAlchemyAsync(redact)
+		s.refreshLifeAlchemyAsync(nextRedact)
 	}()
 }
 
@@ -266,7 +281,7 @@ func (s *Screen) saveTicketBackAsync(ticketID string, note string, stamp api.Lif
 		return
 	}
 	redact := s.alchemy.redact
-	gen := s.alchemy.gen
+	resetGen := s.alchemy.resetGen
 	s.alchemy.savingTicketID = ticketID
 	if s.alchemy.ticketErrByID == nil {
 		s.alchemy.ticketErrByID = map[string]string{}
@@ -287,7 +302,7 @@ func (s *Screen) saveTicketBackAsync(ticketID string, note string, stamp api.Lif
 			Redact:      &r,
 		})
 		s.mu.Lock()
-		if s.closed || s.alchemy.gen != gen || s.clientLocked() != cl {
+		if s.closed || s.alchemy.resetGen != resetGen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -298,7 +313,8 @@ func (s *Screen) saveTicketBackAsync(ticketID string, note string, stamp api.Lif
 			s.notify()
 			return
 		}
-		if s.alchemy.overview != nil {
+		// Never write an unredacted ticket back into RAM if redaction has since been re-enabled.
+		if s.alchemy.overview != nil && (redact || !s.alchemy.redact) {
 			cp := *s.alchemy.overview
 			cp.Tickets = append([]api.LifeTicket(nil), cp.Tickets...)
 			for i := range cp.Tickets {
@@ -329,7 +345,7 @@ func (s *Screen) triggerFlashbackActionAsync(fb api.LifeSlowFlashback, action ap
 		s.mu.Unlock()
 		return
 	}
-	gen := s.alchemy.gen
+	resetGen := s.alchemy.resetGen
 	refDay := ""
 	if s.alchemy.overview != nil {
 		refDay = s.alchemy.overview.ReferenceDay
@@ -358,7 +374,7 @@ func (s *Screen) triggerFlashbackActionAsync(fb api.LifeSlowFlashback, action ap
 		}
 		resp, err := cl.RecordLifeAlchemyFlashbackAction(ctx, tid, req)
 		s.mu.Lock()
-		if s.closed || s.alchemy.gen != gen || s.clientLocked() != cl {
+		if s.closed || s.alchemy.resetGen != resetGen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -405,7 +421,7 @@ func (s *Screen) triggerUndercurrentActionAsync(expID string, action api.LifeUnd
 		s.mu.Unlock()
 		return
 	}
-	gen := s.alchemy.gen
+	resetGen := s.alchemy.resetGen
 	s.alchemy.undercurrentBusy = true
 	s.alchemy.undercurrentErr = ""
 	s.mu.Unlock()
@@ -420,7 +436,7 @@ func (s *Screen) triggerUndercurrentActionAsync(expID string, action api.LifeUnd
 		}
 		updated, err := cl.ApplyLifeAlchemyUndercurrentAction(ctx, tid, expID, req)
 		s.mu.Lock()
-		if s.closed || s.alchemy.gen != gen || s.clientLocked() != cl {
+		if s.closed || s.alchemy.resetGen != resetGen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -440,9 +456,7 @@ func (s *Screen) triggerUndercurrentActionAsync(expID string, action api.LifeUnd
 			s.alchemy.overview = &ovCopy
 		}
 		s.mu.Unlock()
-		s.enqueueUI(func() {
-			s.alchemy.feedbackDraft = ""
-		})
+		s.clearAlchemyFeedbackDraftUI()
 		if s.deps.ShowToast != nil {
 			switch action {
 			case api.LifeUndercurrentActionTry:
