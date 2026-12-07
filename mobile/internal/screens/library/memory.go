@@ -60,6 +60,9 @@ func (s *Screen) viewMemorySegment(c *ui.Context) {
 					})
 				}
 
+				// Quiet #05 Life Waste Alchemy single-card Memory top entry.
+				s.viewLifeAlchemyMemoryCard(c)
+
 				// Filter pills
 				memLabels := make([]string, len(memoryFilterKeys))
 				for i, k := range memoryFilterKeys {

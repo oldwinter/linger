@@ -115,7 +115,9 @@ func PresentErrorDetail(err error) string {
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		if apiErr.IsPairingError() || apiErr.IsUnauthenticated() || apiErr.IsConflict() {
+		code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+		if apiErr.IsPairingError() || apiErr.IsUnauthenticated() || apiErr.IsConflict() ||
+			code == "SENSITIVE_INPUT_BLOCKED" || code == "UNDERCURRENT_COLLECTING" {
 			return ""
 		}
 		return redactSensitiveErrorText(strings.TrimSpace(apiErr.Message))
@@ -214,6 +216,12 @@ func presentAPIErrorMessage(e *APIError) string {
 		return i18n.T("err.pairing_session_unavailable")
 	case "PUSH_SERVICE_NOT_ALLOWED":
 		return i18n.T("err.push_service_not_allowed")
+	case "SENSITIVE_INPUT_BLOCKED":
+		return i18n.T("err.sensitive_input_blocked")
+	case "UNDERCURRENT_COLLECTING":
+		return i18n.T("err.undercurrent_collecting")
+	case "LIFE_ALCHEMY_NOT_FOUND":
+		return i18n.T("err.not_found")
 	}
 	if isPairingInvalidCodeMessage(e) {
 		return i18n.T("err.pairing_invalid_code")
