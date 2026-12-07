@@ -166,6 +166,7 @@ type App struct {
 	reminders                      *reminder.Service
 	subscriptionAccounts           *subscriptionpool.Service
 	taskExecutions                 *taskexecution.Service
+	interruptReconnectTrigger      *taskexecution.InterruptReconnectTrigger
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
 	permissionReviews              *permissionreview.Service
 	proactive                      *proactive.Service
@@ -662,6 +663,13 @@ func (a *App) registerTasks() {
 		a.reminders.SetQuotaTaskResumer(taskexecution.ResumeQuotaWaitingTaskTx)
 	}
 	a.taskExecutions = taskExecutionService
+	a.interruptReconnectTrigger = taskexecution.NewInterruptReconnectTrigger(
+		a.workerContext,
+		taskExecutionService.SweepInterruptedTasksForComputer,
+		taskexecution.InterruptReconnectTriggerOptions{
+			Logger: a.logger,
+		},
+	)
 	a.readTaskProgress = func(ctx context.Context, contextKey string) (taskexecution.CoordinatorProgress, error) {
 		return taskexecution.ReadCoordinatorProgress(ctx, a.queries, contextKey)
 	}
@@ -740,6 +748,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.registerLifeAlchemy()
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
+	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineInterruptResume)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {
 		a.typedCards.SetBrowserConnectionSkipper(localBrowserConnectionSkipper{app: a})
@@ -820,6 +829,9 @@ func (a *App) closeBuilt() {
 	a.stopWorkers()
 	if a.googleDirectSyncer != nil {
 		a.googleDirectSyncer.Close()
+	}
+	if a.interruptReconnectTrigger != nil {
+		a.interruptReconnectTrigger.Close()
 	}
 	a.pool.Close()
 }
@@ -1172,6 +1184,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			a.stopRiverJobs()
 			if a.googleDirectSyncer != nil {
 				a.googleDirectSyncer.Close()
+			}
+			if a.interruptReconnectTrigger != nil {
+				a.interruptReconnectTrigger.Close()
 			}
 			a.activeStreamsWG.Wait()
 			a.workerWG.Wait()

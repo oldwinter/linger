@@ -89,6 +89,7 @@ export interface DesktopSettings {
   readonly serverUrl: string;
   readonly displayName: string;
   readonly preventSleep: boolean;
+  readonly autoInstallUpdatesWhenIdle: boolean;
 }
 
 export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";
@@ -291,6 +292,7 @@ export interface LingerDesktopApi {
     set(patch: {
       displayName?: string;
       preventSleep?: boolean;
+      autoInstallUpdatesWhenIdle?: boolean;
     }): Promise<DesktopSettings>;
     onChange(callback: (settings: DesktopSettings) => void): () => void;
   };

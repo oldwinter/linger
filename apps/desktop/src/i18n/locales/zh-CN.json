@@ -649,6 +649,7 @@
   },
   "tray": {
     "actionCenter": "实时中心…",
+    "autoWaiting": "等待任务空闲后自动更新（{version}）",
     "available": "LingerX {version} 已发布。点击打开下载页面。",
     "availableTitle": "有可用更新",
     "cancelUpdateWait": "取消等待",
@@ -672,6 +673,7 @@
     "restartToUpdate": "重启以更新（{version}）",
     "saveDiagnostics": "保存诊断信息…",
     "sendDiagnostics": "发送诊断信息…",
+    "serviceAutoWaiting": "等待任务空闲后自动更新服务",
     "serviceDownloading": "正在下载服务更新…",
     "serviceInstalling": "正在更新服务…",
     "serviceWaiting": "任务完成后更新服务",

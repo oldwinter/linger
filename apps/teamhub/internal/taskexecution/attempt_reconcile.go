@@ -113,22 +113,25 @@ func reconcileTaskAttempt(
 const processInterruptedCode = "process_interrupted"
 
 type attemptStopOutcome struct {
-	status         string
-	workItemState  string
-	stopReason     string
-	failureMessage string
-	waitReason     string
-	wakeSource     string
-	quotaRuntime   string
-	quotaResetsAt  time.Time
-	notifyMeta     bool
+	status          string
+	workItemState   string
+	stopReason      string
+	failureMessage  string
+	waitReason      string
+	wakeSource      string
+	quotaRuntime    string
+	quotaResetsAt   time.Time
+	interruptReason string
+	interruptCode   string
+	notifyMeta      bool
 }
 
 // classifyAttemptStop maps a timed-out, failed, or canceled Attempt into its
-// Task execution state and whether to wake the coordinating Meta. Canceled and
-// process-interrupted Runs suppress the Meta callback so a Task stopped by the
-// user or interrupted by a Daemon/service stop stays stopped on reopen instead
-// of prompting the Meta to re-dispatch it.
+// Task execution state and whether to wake the coordinating Meta. Subscription
+// quota limits pause for quota-reset recovery, while infrastructure, update,
+// restart, and reconnect interruptions pause in waiting state with
+// wake_source="interrupt_recovery" for bounded automatic recovery without
+// waking the Meta. Permanent failures notify the Meta immediately.
 func classifyAttemptStop(timedOut bool, runs currentAttemptRuns) (attemptStopOutcome, bool) {
 	return classifyAttemptStopAt(timedOut, runs, time.Now().UTC())
 }
@@ -156,14 +159,28 @@ func classifyAttemptStopAt(timedOut bool, runs currentAttemptRuns, now time.Time
 			quotaResetsAt:  resetsAt,
 			notifyMeta:     false,
 		}, true
-	case runs.failed:
-		return attemptStopOutcome{
-			status:         "failed",
-			stopReason:     "agent_run_failed",
-			failureMessage: runs.failureMessage,
-			notifyMeta:     runs.failureMessage != processInterruptedCode,
-		}, true
-	case runs.canceled:
+	case runs.failed || runs.canceled:
+		if info, ok := ClassifyAttemptInterrupt(runs); ok {
+			return attemptStopOutcome{
+				status:          "idle",
+				workItemState:   "waiting",
+				stopReason:      InterruptStopReasonCode,
+				failureMessage:  info.Message,
+				waitReason:      FormatInterruptWaitReason(info.Reason),
+				wakeSource:      InterruptWakeSource,
+				interruptReason: info.Reason,
+				interruptCode:   info.Code,
+				notifyMeta:      false,
+			}, true
+		}
+		if runs.failed {
+			return attemptStopOutcome{
+				status:         "failed",
+				stopReason:     "agent_run_failed",
+				failureMessage: runs.failureMessage,
+				notifyMeta:     runs.failureMessage != processInterruptedCode,
+			}, true
+		}
 		return attemptStopOutcome{
 			status:         "canceled",
 			stopReason:     "agent_run_canceled",
@@ -498,6 +515,50 @@ func stopTaskAttempt(
 					return err
 				}
 			}
+		}
+	}
+	if outcome.wakeSource == InterruptWakeSource {
+		facts, err := queries.ListTaskExecutionFacts(ctx, store.ListTaskExecutionFactsParams{
+			TaskID:     input.TaskID,
+			Generation: input.ExecutionGeneration,
+		})
+		if err != nil {
+			return err
+		}
+		consecutive := countConsecutiveAutoInterruptResumesFromStoreFacts(facts)
+		if consecutive >= MaxAutoInterruptResumes {
+			waitReason := FormatInterruptEscalatedWaitReason(outcome.interruptReason, MaxAutoInterruptResumes)
+			factPayload["auto_resume_eligible"] = false
+			factPayload["auto_resume_count"] = consecutive
+			factPayload["max_auto_resumes"] = MaxAutoInterruptResumes
+			factPayload["wait_reason"] = waitReason
+			factPayload["wake_source"] = InterruptEscalatedWakeSource
+			factPayload["escalated_by"] = "attempt_reconcile"
+			if outcome.interruptReason != "" {
+				factPayload["interrupt_reason"] = outcome.interruptReason
+			}
+			if outcome.interruptCode != "" {
+				factPayload["interrupt_terminal_code"] = outcome.interruptCode
+			}
+			reports = append(reports, formatInterruptEscalationReport(snapshot.Title, input.TaskID, MaxAutoInterruptResumes, waitReason, snapshot.Quiet))
+			return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input,
+				"waiting", "", "idle", InterruptResumeLimitReasonCode, waitReason, InterruptEscalatedWakeSource, reports, factPayload)
+		}
+		resumeAfter := now.UTC().Add(InterruptRecoveryBackoff(consecutive, DefaultInterruptRecoveryGrace)).Truncate(time.Second)
+		factPayload["auto_resume_eligible"] = true
+		factPayload["auto_resume_count"] = consecutive
+		factPayload["max_auto_resumes"] = MaxAutoInterruptResumes
+		factPayload["wait_reason"] = outcome.waitReason
+		factPayload["wake_source"] = outcome.wakeSource
+		factPayload["resume_after"] = resumeAfter.Format(time.RFC3339)
+		if outcome.interruptReason != "" {
+			factPayload["interrupt_reason"] = outcome.interruptReason
+		}
+		if outcome.interruptCode != "" {
+			factPayload["interrupt_terminal_code"] = outcome.interruptCode
+		}
+		if outcome.failureMessage != "" {
+			factPayload["interrupt_message"] = truncateRunes(outcome.failureMessage, maxInterruptMessageRunes)
 		}
 	}
 	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, outcome.workItemState, "", outcome.status, outcome.stopReason, outcome.waitReason, outcome.wakeSource, reports, factPayload)
