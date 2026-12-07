@@ -147,20 +147,21 @@ type Screen struct {
 	voiceKeyBusy   string
 
 	// Security & Preferences UI state.
-	updatesFocused     bool
-	hapticsEnabled     bool
-	composerReturnSend bool
-	clearCacheConfirm  bool
-	prefsNotice        string
-	prefsError         string
-	edgeBridgeDraft    string
-	edgeBridgeInit     bool
-	edgeProbeBusy      bool
-	edgeReindexBusy    bool
-	pushServiceDraft   string
-	pushTokenDraft     string
-	pushDraftHostID    string
-	pushSyncBusy       bool
+	updatesFocused         bool
+	hapticsEnabled         bool
+	composerReturnSend     bool
+	clearCacheConfirm      bool
+	prefsNotice            string
+	prefsError             string
+	edgeBridgeDraft        string
+	edgeBridgeInit         bool
+	edgeBridgeAdvancedOpen bool
+	edgeProbeBusy          bool
+	edgeReindexBusy        bool
+	pushServiceDraft       string
+	pushTokenDraft         string
+	pushDraftHostID        string
+	pushSyncBusy           bool
 }
 
 // New constructs a Settings screen controller and checks biometric availability.
