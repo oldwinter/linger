@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { Link, useParams } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { dayKey } from "@/lib/date-format";
 import { formatMeetingDay } from "@/features/memory/meetings-calendar";
 import { weekMemoryPath } from "@/features/memory/week-memory";
@@ -9,6 +10,7 @@ import { documentDetailPath } from "@/features/rooms/files/document-detail-route
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -85,9 +87,17 @@ export function LibraryWeekPage() {
           {t(m.loadingLibrary)}
         </p>
       ) : documents.isError ? (
-        <p className="text-sm text-destructive" role="alert">
-          {t(m.loadFailed)}
-        </p>
+        <div className="flex flex-col items-start gap-3" role="alert">
+          <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
+          <Button
+            onClick={() => void documents.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : (
         <>
           <p className="text-sm text-foreground" role="status">

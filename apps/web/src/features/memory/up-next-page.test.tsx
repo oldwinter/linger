@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { UpNextPage } from "./up-next-page";
 
@@ -84,5 +85,43 @@ describe("Up next", () => {
       "href",
       "/t/tenant-northstar/library/meetings?entry=afternoon",
     );
+  });
+
+  it("shows a Retry button when meetings fail to load", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failed = true;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => {
+      if (failed) {
+        return teamHubErrorResponse(500, "UNAVAILABLE", "Clock error");
+      }
+      return {
+        items:
+          query.get("kind") === "meeting"
+            ? [meeting("afternoon", "Meetings/2026/10/01/Meeting 17-41-02")]
+            : [],
+      };
+    });
+    const router = createMemoryRouter(
+      [{ element: <UpNextPage />, path: "/t/:tenantId/library/up-next" }],
+      { initialEntries: ["/t/tenant-northstar/library/up-next"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The clock could not be read.",
+    );
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("01:41:02")).toBeVisible();
   });
 });

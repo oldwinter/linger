@@ -10,9 +10,11 @@ export function workspaceSection(pathname: string): LibrarySection | null {
   if (rest.startsWith("/wiki")) return "wiki";
   // This day is a reading page, like the Library home, with no file tree.
   if (rest === "/day") return "overview";
-  // An open meeting, carrying one of its decisions, and the clock to the next one keep the Library sidebar beside them.
+  // An open meeting, its reminders/story subpages, carrying a decision, and up-next keep the Library sidebar beside them.
   if (
     rest.startsWith("/meetings") ||
+    rest.startsWith("/meeting-reminders") ||
+    rest.startsWith("/meeting-story") ||
     rest.startsWith("/carry-decision") ||
     rest.startsWith("/up-next")
   )

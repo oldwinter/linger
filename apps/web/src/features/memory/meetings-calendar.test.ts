@@ -1,8 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import {
+  formatLocale,
+  resetLanguageForTest,
+  setLanguage,
+  translate,
+} from "@/i18n/language";
 import {
   calendarMonths,
   meetingLevel,
+  meetingTitle,
   meetingsByDate,
 } from "./meetings-calendar";
 
@@ -18,6 +25,10 @@ const meeting = (id: string, path: string, summary = false, title?: string) =>
   }) as unknown as TeamHubMemoryEntry;
 
 describe("meeting calendar", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
   it("groups meetings by their folder date and orders a day by start time", () => {
     const days = meetingsByDate([
       meeting(
@@ -78,5 +89,28 @@ describe("meeting calendar", () => {
 
   it("shades busier days darker", () => {
     expect([0, 1, 2, 3, 4, 9].map(meetingLevel)).toEqual([0, 1, 2, 3, 3, 4]);
+  });
+
+  it("prefers generated meeting titles and localizes fallback headings", async () => {
+    const titled = meeting(
+      "titled",
+      "Meetings/2026/10/01/Meeting 09-05-00",
+      true,
+      "  Weekly roadmap sync  ",
+    );
+    const untitled = meeting(
+      "untitled",
+      "Meetings/2026/10/01/Meeting 09-05-00",
+    );
+    expect(meetingTitle(titled)).toBe("Weekly roadmap sync");
+    expect(meetingTitle(untitled)).toBe("Meeting · Oct 1, 09:05");
+
+    await setLanguage("zh-CN");
+    expect(meetingTitle(untitled, translate, formatLocale("zh-CN"))).toContain(
+      "\u4f1a\u8bae \u00b7",
+    );
+    expect(
+      meetingTitle(untitled, translate, formatLocale("zh-CN")),
+    ).not.toContain("Meeting");
   });
 });

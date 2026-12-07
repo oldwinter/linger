@@ -15,10 +15,12 @@ export function UndercurrentCard({
   summary,
   isPending,
   onAction,
+  restoreExperimentId,
 }: {
   summary: LifeUndercurrentSummary;
   isPending: boolean;
   onAction: (experimentId: string, action: LifeUndercurrentActionKind) => void;
+  restoreExperimentId?: string;
 }) {
   const { t } = useTranslation();
   const required = Math.max(14, summary.required_days);
@@ -28,13 +30,28 @@ export function UndercurrentCard({
   );
 
   if (summary.status === "muted") {
+    const restoreId = summary.experiment?.id ?? restoreExperimentId;
     return (
       <section
         aria-label={t(m.undercurrentRegionLabel)}
         className="life-alchemy-undercurrent life-alchemy-undercurrent--quiet"
         data-testid="life-alchemy-undercurrent"
       >
-        <p className="life-alchemy-meta-note">{t(m.undercurrentMutedBody)}</p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="life-alchemy-meta-note min-w-0 flex-1">
+            {t(m.undercurrentMutedBody)}
+          </p>
+          {restoreId ? (
+            <button
+              className="life-alchemy-btn life-alchemy-btn--ghost shrink-0"
+              disabled={isPending}
+              onClick={() => onAction(restoreId, "try")}
+              type="button"
+            >
+              {t(m.undercurrentUnmute)}
+            </button>
+          ) : null}
+        </div>
       </section>
     );
   }

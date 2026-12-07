@@ -35,6 +35,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubPocketNotePage } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
@@ -50,6 +51,7 @@ import { memorySubpagesMessages as m } from "./memory-subpages.messages";
 import { MemoryTimelineTabs } from "./memory-timeline-tabs";
 import { meetingPath } from "./meeting-routes";
 import { formatMeetingWhen, meetingsByDate } from "./meetings-calendar";
+import { meetingsTabPath } from "./meetings-panel";
 import { reportDate, usePeriodReports } from "./wiki-period-reports";
 
 /**
@@ -227,8 +229,8 @@ export function DayReviewPage() {
         </ModalDialog>
       ) : null}
       <LibrarySubpageShell
-        backLabel={t(m.backToLibrary)}
-        backTo={library}
+        backLabel={t(m.backToMeetings)}
+        backTo={meetingsTabPath(tenantId, "week")}
         headerActions={
           day ? (
             <Link
@@ -271,9 +273,24 @@ export function DayReviewPage() {
               {t(m.loadingPocket)}
             </p>
           ) : pocketError ? (
-            <p className="text-sm text-destructive" role="alert">
-              {t(m.pocketLoadFailed)}
-            </p>
+            <div className="flex flex-col items-start gap-3" role="alert">
+              <p className="text-sm text-destructive">
+                {t(m.pocketLoadFailed)}
+              </p>
+              <Button
+                onClick={() => {
+                  if (notes.isError) void notes.refetch();
+                  if (needsPastLookup && pastPocket.isError) {
+                    void pastPocket.refetch();
+                  }
+                }}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(commonMessages.retry)}
+              </Button>
+            </div>
           ) : isToday && today ? (
             <TodayPocket
               draft={activeDraft}
@@ -318,40 +335,52 @@ export function DayReviewPage() {
               {t(m.loadingMeetings)}
             </p>
           ) : meetings.isError ? (
-            <p className="text-sm text-destructive" role="alert">
-              {t(m.meetingsLoadFailed)}
-            </p>
+            <div className="flex flex-col items-start gap-3" role="alert">
+              <p className="text-sm text-destructive">
+                {t(m.meetingsLoadFailed)}
+              </p>
+              <Button
+                onClick={() => void meetings.refetch()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(commonMessages.retry)}
+              </Button>
+            </div>
           ) : onDay.length === 0 ? (
             <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
               {t(m.noMeetings)}
             </p>
           ) : (
             <ul className="flex flex-col gap-2">
-              {onDay.map((meeting) => (
-                <li
-                  className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-app-surface px-3.5 py-2.5 transition-colors hover:border-border-hover"
-                  key={meeting.id}
-                >
-                  <Link
-                    className="min-w-0 truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    to={meetingPath(tenantId, meeting.id)}
+              {onDay.map((meeting) => {
+                const title = meeting.title || meeting.customTitle;
+                const whenLabel = formatMeetingWhen(
+                  meeting.date,
+                  meeting.time,
+                  t,
+                  locale,
+                );
+                return (
+                  <li
+                    className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-app-surface px-3.5 py-2.5 transition-colors hover:border-border-hover"
+                    key={meeting.id}
                   >
-                    {t(m.meetingNamed, {
-                      when: formatMeetingWhen(
-                        meeting.date,
-                        meeting.time,
-                        t,
-                        locale,
-                      ),
-                    })}
-                  </Link>
-                  {meeting.recordingFilename ? (
-                    <span className="truncate text-xs text-muted-foreground">
-                      {meeting.recordingFilename}
-                    </span>
-                  ) : null}
-                </li>
-              ))}
+                    <Link
+                      className="min-w-0 truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      to={meetingPath(tenantId, meeting.id)}
+                    >
+                      {title ?? t(m.meetingNamed, { when: whenLabel })}
+                    </Link>
+                    {title ? (
+                      <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                        {meeting.time.slice(0, 5)}
+                      </span>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
@@ -380,9 +409,19 @@ export function DayReviewPage() {
               {t(m.loadingReport)}
             </p>
           ) : reports.isError ? (
-            <p className="text-sm text-destructive" role="alert">
-              {t(m.reportLoadFailed)}
-            </p>
+            <div className="flex flex-col items-start gap-3" role="alert">
+              <p className="text-sm text-destructive">
+                {t(m.reportLoadFailed)}
+              </p>
+              <Button
+                onClick={() => void reports.refetch()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(commonMessages.retry)}
+              </Button>
+            </div>
           ) : report ? (
             <div className="flex flex-col gap-3">
               <p className="rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">

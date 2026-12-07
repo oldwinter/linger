@@ -10,6 +10,8 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
 
   // Controls
   monthInputLabel: "Target month",
+  previousMonth: "Previous month",
+  nextMonth: "Next month",
   stampMonth: "Stamp month",
   stampingMonth: "Stamping…",
   refreshOverview: "Refresh",
@@ -57,6 +59,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   statRecaps: "Recaps",
   flipToBack: "Flip stub",
   flipToFront: "Show front",
+  unsavedDraftIndicator: "Unsaved changes",
   savePng: "Save PNG",
   savingPng: "Saving…",
   highlightsLabel: "Selected lines",
@@ -115,6 +118,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   undercurrentTry: "Try for 14 days",
   undercurrentDismiss: "Not now",
   undercurrentMute: "Mute",
+  undercurrentUnmute: "Restore observations",
   undercurrentMutedBody:
     "Undercurrent observations are muted. Zero reminders will appear.",
   undercurrentDismissedBody:

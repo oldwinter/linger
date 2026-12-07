@@ -15,6 +15,8 @@ function isMeetingsLibraryPath(pathname: string): boolean {
   if (!rest) return false;
   return (
     rest.startsWith("/meetings") ||
+    rest.startsWith("/meeting-reminders") ||
+    rest.startsWith("/meeting-story") ||
     rest.startsWith("/carry-decision") ||
     rest.startsWith("/up-next")
   );

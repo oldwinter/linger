@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 
@@ -127,5 +128,70 @@ describe("WeekMemoryPage", () => {
       "href",
       "/t/tenant-northstar/library/day?date=2026-11-10",
     );
+  });
+
+  it("isolates a single failed query without blanking the week and retries that section", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failNotes = true;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => {
+      const kind = query.get("kind");
+      if (kind === "meeting") {
+        return {
+          items: [
+            meeting("meeting_partial", "Meetings/2026/11/12/Meeting 09-00-00"),
+          ],
+        };
+      }
+      if (kind === "daily") return { items: [daily("2026-11-12")] };
+      return { items: [] };
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => {
+      if (failNotes) {
+        return teamHubErrorResponse(500, "UNAVAILABLE", "Pocket unavailable");
+      }
+      return {
+        items: [
+          {
+            date: "2026-11-10",
+            text: "Recovered note",
+            updated_at: "2026-11-10T01:00:00Z",
+          },
+        ],
+        page: { has_more: false },
+        today: "2026-11-14",
+      };
+    });
+    const router = createMemoryRouter(
+      [{ element: <WeekMemoryPage />, path: "/t/:tenantId/library/week" }],
+      { initialEntries: ["/t/tenant-northstar/library/week"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Meetings and daily report still render even though pocket notes failed.
+    expect(
+      await screen.findByRole("link", {
+        name: "Thu, Nov 12 · 1 meeting · a daily",
+      }),
+    ).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Pocket could not be loaded.",
+    );
+
+    failNotes = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("link", { name: "Tue, Nov 10 · a note" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

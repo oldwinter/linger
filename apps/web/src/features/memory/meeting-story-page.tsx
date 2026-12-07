@@ -8,7 +8,8 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { useMeetings } from "./memory-queries";
 import { memorySubpagesMessages as m } from "./memory-subpages.messages";
@@ -20,7 +21,8 @@ import { useMeetingToldPart } from "./meeting-told-part";
 /** One meeting retold as the lines you would actually say to someone. */
 export function MeetingStoryPage() {
   const { client } = useTeamHubRuntime();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const entryId = useSearchParams()[0].get("entry") ?? "";
   const meetings = useMeetings(tenantId);
@@ -38,9 +40,13 @@ export function MeetingStoryPage() {
   const toldPart = useMeetingToldPart(entryId, entryId.length > 0);
   const [told, setTold] = useState<number | null>(null);
   const when = listed ? meetingWhen(listed.path) : undefined;
-  const title = when
-    ? t(m.meetingNamed, { when: formatMeetingWhen(when.date, when.time) })
-    : (listed?.title ?? t(m.meetingFallback));
+  const title =
+    listed?.meeting?.title?.trim() ||
+    (when
+      ? t(m.meetingNamed, {
+          when: formatMeetingWhen(when.date, when.time, t, locale),
+        })
+      : (listed?.title ?? t(m.meetingFallback)));
   const beats = useMemo(
     () => (selected.data ? meetingStoryBeats(selected.data.content) : []),
     [selected.data],

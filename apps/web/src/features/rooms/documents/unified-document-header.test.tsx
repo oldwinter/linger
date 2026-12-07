@@ -1,11 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubDocument,
+  TeamHubDocumentPlacementNode,
+} from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { UnifiedDocumentPageHeader } from "./unified-document-header";
@@ -50,7 +53,15 @@ function baseDocument(
   };
 }
 
-function renderHeader(document: TeamHubDocument, isWikiPage = false) {
+function renderHeader(
+  document: TeamHubDocument,
+  isWikiPage = false,
+  options?: {
+    isSharedDocument?: boolean;
+    sharedTreeItems?: TeamHubDocumentPlacementNode[];
+    treeItems?: TeamHubDocumentPlacementNode[];
+  },
+) {
   const runtime = createTestTeamHubRuntime();
   const model = {
     actor: undefined,
@@ -65,7 +76,7 @@ function renderHeader(document: TeamHubDocument, isWikiPage = false) {
     exportDocument: vi.fn(),
     exportPending: false,
     isEditing: false,
-    isSharedDocument: false,
+    isSharedDocument: options?.isSharedDocument ?? false,
     resyncSession: vi.fn(),
     roomId: undefined,
     session: null,
@@ -77,11 +88,11 @@ function renderHeader(document: TeamHubDocument, isWikiPage = false) {
     setTocOpen: vi.fn(),
     setTrashConfirmOpen: vi.fn(),
     setTreeOpen: vi.fn(),
-    sharedTree: { data: { items: [] } },
+    sharedTree: { data: { items: options?.sharedTreeItems ?? [] } },
     sidebar: false,
     tenantId: "tenant-northstar",
     tocOpen: false,
-    tree: { data: { items: [] } },
+    tree: { data: { items: options?.treeItems ?? [] } },
     treeOpen: false,
   } as unknown as UnifiedDocumentPageModel;
 
@@ -155,5 +166,81 @@ describe("UnifiedDocumentPageHeader Mark this moment gating", () => {
   it("hides Mark this moment when draft capability is read-only", () => {
     renderHeader(baseDocument({ draft_capability: "read" }));
     expect(screen.queryByRole("link", { name: "Mark this moment" })).toBeNull();
+  });
+
+  it("renders clickable breadcrumb links for personal and shared ancestor folders", () => {
+    const doc = baseDocument({ id: "doc-nested", title: "spec.md" });
+    const personalTree = [
+      {
+        created_at: "2026-10-01T09:00:00Z",
+        id: "folder-eng",
+        name: "Engineering",
+        node_kind: "folder",
+        sort_key: "folder-eng",
+        updated_at: "2026-10-01T09:00:00Z",
+      },
+      {
+        created_at: "2026-10-01T09:00:00Z",
+        document: doc,
+        document_id: "doc-nested",
+        id: "place-nested",
+        node_kind: "document",
+        parent_id: "folder-eng",
+        sort_key: "doc-nested",
+        updated_at: "2026-10-01T09:00:00Z",
+      },
+    ] as unknown as TeamHubDocumentPlacementNode[];
+
+    renderHeader(doc, false, { treeItems: personalTree });
+    const nav = screen.getByRole("navigation", { name: "Breadcrumb" });
+    expect(
+      within(nav).getByRole("link", { name: "Owned by Me" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library");
+    expect(
+      within(nav).getByRole("link", { name: "Engineering" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library?folder=folder-eng");
+    expect(within(nav).getByText("spec.md")).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
+  it("links shared document breadcrumbs to the shared Library tab and folder", () => {
+    const doc = baseDocument({ id: "doc-shared", title: "roadmap.md" });
+    const sharedTree = [
+      {
+        created_at: "2026-10-01T09:00:00Z",
+        id: "shared-folder-1",
+        name: "Q4 Planning",
+        node_kind: "folder",
+        sort_key: "shared-folder-1",
+        updated_at: "2026-10-01T09:00:00Z",
+      },
+      {
+        created_at: "2026-10-01T09:00:00Z",
+        document: doc,
+        document_id: "doc-shared",
+        id: "place-shared",
+        node_kind: "document",
+        parent_id: "shared-folder-1",
+        sort_key: "doc-shared",
+        updated_at: "2026-10-01T09:00:00Z",
+      },
+    ] as unknown as TeamHubDocumentPlacementNode[];
+
+    renderHeader(doc, false, {
+      isSharedDocument: true,
+      sharedTreeItems: sharedTree,
+    });
+    const nav = screen.getByRole("navigation", { name: "Breadcrumb" });
+    expect(
+      within(nav).getByRole("link", { name: "Shared with me" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library?tab=shared");
+    expect(
+      within(nav).getByRole("link", { name: "Q4 Planning" }),
+    ).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/library?tab=shared&folder=shared-folder-1",
+    );
   });
 });

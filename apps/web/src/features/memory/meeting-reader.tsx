@@ -34,9 +34,9 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import { translate } from "@/i18n/language";
+import { formatLocale, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { useT } from "@/i18n/use-translation";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { MeetingAudioPlayer } from "./meeting-audio-player";
 import { timedTranscriptTurns, wordsInTopic } from "./topic-words";
 import {
@@ -159,7 +159,8 @@ export function MeetingReader({
 }) {
   const { client } = useTeamHubRuntime();
   const navigate = useNavigate();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const meeting = entry.meeting!;
   // The shell already cached this identity, so the reader adds no request; the
   // listening position belongs to the signed-in Account.
@@ -312,9 +313,9 @@ export function MeetingReader({
     playerTop.current = undefined;
   }, [meeting.summary_ready]);
   const when = meetingWhen(entry.path);
-  const title = meetingTitle(entry);
+  const title = meetingTitle(entry, t, locale);
   const whenLabel = when
-    ? formatMeetingWhen(when.date, when.time, t)
+    ? formatMeetingWhen(when.date, when.time, t, locale)
     : undefined;
   const generatedTitle = meeting.title?.trim() || undefined;
   const heading =

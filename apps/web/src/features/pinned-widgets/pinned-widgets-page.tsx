@@ -16,7 +16,7 @@ import {
   MIN_DESKTOP_PINNED_CARD_OPACITY,
   type DesktopPinnedCardWindowView,
 } from "@/app/desktop-shell";
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import {
@@ -319,6 +319,15 @@ export function PinnedWidgetsPage() {
           <p className="mt-2 max-w-md text-xs leading-5 text-muted-foreground">
             {t(desktopState.available ? m.emptyHintDesktop : m.emptyHintWeb)}
           </p>
+          <Link
+            className={cn(
+              buttonClassName({ size: "compact", tone: "primary" }),
+              "mt-5",
+            )}
+            to={`/t/${encodeURIComponent(tenantId)}/rooms`}
+          >
+            {t(m.emptyCtaGoToChat)}
+          </Link>
         </section>
       ) : (
         <div
@@ -372,6 +381,7 @@ function PinnedWidgetCardTile({
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [cardError, setCardError] = useState<string | null>(null);
+  const [needsCloudSyncRetry, setNeedsCloudSyncRetry] = useState(false);
   const [replaceCandidates, setReplaceCandidates] = useState<
     readonly ReplaceableFloatingWindow[] | null
   >(null);
@@ -516,6 +526,7 @@ function PinnedWidgetCardTile({
     if (!api || busy) return;
     setBusy("float");
     setCardError(null);
+    setNeedsCloudSyncRetry(false);
     try {
       if (isFloating && !replaceWidgetId) {
         await api.close(widget.id);
@@ -578,6 +589,12 @@ function PinnedWidgetCardTile({
           }
           return;
         }
+        if (mountedRef.current) {
+          setReplaceCandidates(null);
+          setNeedsCloudSyncRetry(true);
+          setCardError(t(m.errorDesktopCloudSyncFailed));
+        }
+        return;
       }
 
       if (mountedRef.current) setReplaceCandidates(null);
@@ -585,6 +602,39 @@ function PinnedWidgetCardTile({
     } catch (error) {
       if (mountedRef.current) {
         setCardError(t(errorMessageForKey(describePinnedWidgetError(error))));
+      }
+    } finally {
+      if (mountedRef.current) setBusy(null);
+    }
+  }
+
+  async function handleRetryCloudSync() {
+    if (busy) return;
+    setBusy("sync");
+    setCardError(null);
+    try {
+      const updated = await updatePinnedWidget(client, tenantId, widget.id, {
+        desktop_pinned: true,
+      });
+      upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+      if (mountedRef.current) {
+        setNeedsCloudSyncRetry(false);
+      }
+      onNotify("status", t(m.desktopSyncSaved));
+    } catch (error) {
+      if (describePinnedWidgetError(error) === "desktopLimit") {
+        const api = desktopPinnedCards();
+        await api?.close(widget.id).catch(() => false);
+        if (mountedRef.current) {
+          setNeedsCloudSyncRetry(false);
+          setReplaceCandidates(collectReplaceCandidates());
+          setCardError(t(m.errorDesktopLimit));
+        }
+        return;
+      }
+      if (mountedRef.current) {
+        setNeedsCloudSyncRetry(true);
+        setCardError(t(m.errorDesktopCloudSyncFailed));
       }
     } finally {
       if (mountedRef.current) setBusy(null);
@@ -653,6 +703,7 @@ function PinnedWidgetCardTile({
     if (busy) return;
     setBusy("remove");
     setCardError(null);
+    setNeedsCloudSyncRetry(false);
     try {
       const api = desktopPinnedCards();
       if (api && isFloating) {
@@ -827,12 +878,23 @@ function PinnedWidgetCardTile({
       ) : null}
 
       {cardError ? (
-        <p
-          className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           role="alert"
         >
-          {cardError}
-        </p>
+          <span className="min-w-0 flex-1">{cardError}</span>
+          {needsCloudSyncRetry ? (
+            <Button
+              disabled={busy !== null}
+              onClick={() => void handleRetryCloudSync()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
 
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">

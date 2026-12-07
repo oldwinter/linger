@@ -24,6 +24,7 @@ export const pinnedWidgetsMessages = defineMessages("pinnedWidgets", {
     "On LingerX Desktop, you can also pop up to 3 cards out as always-on-top floating windows.",
   emptyHintWeb:
     "Open LingerX Desktop anytime to pop saved cards out as always-on-top floating windows.",
+  emptyCtaGoToChat: "Go to Chat",
   pinCard: "Pin live card",
   unpinCard: "Unpin live card",
   pinningCard: "Pinning…",
@@ -76,6 +77,8 @@ export const pinnedWidgetsMessages = defineMessages("pinnedWidgets", {
   errorUnavailable: "Pinned live cards are temporarily unavailable.",
   errorDesktopFailed:
     "Could not open the Desktop floating window. Try again in a moment.",
+  errorDesktopCloudSyncFailed:
+    "Floating window opened, but syncing its pinned state to the cloud failed.",
   errorTitleRequired: "Enter a title before saving.",
   errorGeneric: "Could not update pinned live card. Try again.",
 });

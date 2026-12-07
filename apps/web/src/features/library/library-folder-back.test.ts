@@ -73,6 +73,18 @@ describe("libraryFolderBackPath", () => {
 
     expect(
       libraryFolderBackPath("tenant-northstar", [], undefined, {
+        pathname: "/t/tenant-northstar/library/meeting-reminders",
+      }),
+    ).toBe("/t/tenant-northstar/library?tab=meetings");
+
+    expect(
+      libraryFolderBackPath("tenant-northstar", [], undefined, {
+        pathname: "/t/tenant-northstar/library/meeting-story",
+      }),
+    ).toBe("/t/tenant-northstar/library?tab=meetings");
+
+    expect(
+      libraryFolderBackPath("tenant-northstar", [], undefined, {
         pathname: "/t/tenant-northstar/library/carry-decision",
       }),
     ).toBe("/t/tenant-northstar/library?tab=meetings");
