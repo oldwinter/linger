@@ -14,7 +14,11 @@ import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
-import { spawnDaemon, type DaemonChild } from "./computer-daemon.js";
+import {
+  attachDesktopBridgeSocket,
+  spawnDaemon,
+  type DaemonChild,
+} from "./computer-daemon.js";
 
 // Quit, crash and system-sleep paths of the app-to-daemon link, with real
 // processes. The fake daemon behaves like the real one in Desktop mode: it
@@ -238,6 +242,148 @@ describe.skipIf(process.platform === "win32")(
       expect(await code).toBeNull();
       await until(() => !alive(runtime), 5_000, "the runtime to exit");
       expect(existsSync(path.join(directory, "shutdown"))).toBe(false);
+    }, 15_000);
+
+    it("keeps a detached Unix socket daemon and its runtime alive across update detach and reattaches cleanly", async () => {
+      const sockDir = mkdtempSync(path.join("/tmp", "lx-sock-life-"));
+      cleanup.push(() => rmSync(sockDir, { recursive: true, force: true }));
+      const sockPath = path.join(sockDir, "desktop-bridge.sock");
+      const socketDaemonPath = path.join(sockDir, "socket-daemon.mjs");
+      const SOCKET_DAEMON = `#!${process.execPath}
+import { spawn } from "node:child_process";
+import { renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+const sockIndex = args.indexOf("--desktop-socket");
+const sockPath = sockIndex >= 0 ? args[sockIndex + 1] : "";
+const dir = process.env.FAKE_DAEMON_DIR;
+const runtime = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  stdio: "ignore",
+});
+let activeClient = null;
+const server = createServer((socket) => {
+  if (activeClient && activeClient !== socket) activeClient.destroy();
+  activeClient = socket;
+  socket.write(JSON.stringify({
+    type: "status",
+    gateway_state: "connected",
+    active_operations: 1,
+    pid: process.pid,
+    app_version: "0.3.7",
+    computer_id: "computer-1",
+  }) + "\\n");
+  const rl = createInterface({ input: socket });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.type === "detach") {
+      socket.end();
+      return;
+    }
+    if (msg.type === "probe") {
+      socket.write(JSON.stringify({ type: "pong", n: msg.n }) + "\\n");
+      return;
+    }
+    if (msg.type === "shutdown") {
+      runtime.kill("SIGTERM");
+      writeFileSync(dir + "/shutdown", msg.reason || "shutdown");
+      server.close(() => {
+        try { unlinkSync(sockPath); } catch {}
+        process.exit(0);
+      });
+      socket.end();
+    }
+  });
+});
+server.listen(sockPath, () => {
+  writeFileSync(
+    dir + "/pids.json.tmp",
+    JSON.stringify({ daemon: process.pid, runtime: runtime.pid }),
+  );
+  renameSync(dir + "/pids.json.tmp", dir + "/pids.json");
+});
+`;
+      writeFileSync(socketDaemonPath, SOCKET_DAEMON);
+      chmodSync(socketDaemonPath, 0o755);
+
+      const first = spawnDaemon(
+        socketDaemonPath,
+        path.join(sockDir, "computer-daemon.log"),
+      )(
+        "config.json",
+        { FAKE_DAEMON_DIR: sockDir },
+        { desktopSocket: sockPath },
+      );
+      const firstLines: string[] = [];
+      first.onLine((line) => firstLines.push(line));
+      let firstExited = false;
+      first.onExit(() => {
+        firstExited = true;
+      });
+
+      const pidFile = path.join(sockDir, "pids.json");
+      await until(() => existsSync(pidFile), 10_000, "socket daemon to start");
+      const { daemon: daemonPid, runtime: runtimePid } = JSON.parse(
+        readFileSync(pidFile, "utf8"),
+      ) as Pids;
+      cleanup.push(() => {
+        for (const pid of [daemonPid, runtimePid]) killQuietly(pid);
+      });
+
+      await until(() => firstLines.length >= 1, 5_000, "initial socket status");
+      expect(JSON.parse(firstLines[0]!)).toMatchObject({
+        type: "status",
+        pid: daemonPid,
+        active_operations: 1,
+      });
+
+      // Detach for update: daemon and child runtime MUST stay alive!
+      await first.detach!();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(firstExited).toBe(false);
+      expect(alive(daemonPid)).toBe(true);
+      expect(alive(runtimePid)).toBe(true);
+
+      // New Desktop shell reattaches via desktop-bridge.sock.
+      const reattached = await attachDesktopBridgeSocket(sockPath);
+      expect(reattached).toBeDefined();
+      const reattachedLines: string[] = [];
+      reattached!.onLine((line) => reattachedLines.push(line));
+      await until(
+        () => reattachedLines.length >= 1,
+        5_000,
+        "reattached status",
+      );
+      expect(JSON.parse(reattachedLines[0]!)).toMatchObject({
+        type: "status",
+        pid: daemonPid,
+        active_operations: 1,
+      });
+
+      reattached!.write(JSON.stringify({ type: "probe", n: 42 }));
+      await until(
+        () => reattachedLines.some((l) => l.includes('"pong"')),
+        5_000,
+        "probe response",
+      );
+
+      // Explicit quit shuts down daemon, runtime, and cleans up the socket.
+      const exitPromise = exited(reattached!);
+      reattached!.write(
+        JSON.stringify({ type: "shutdown", reason: "desktop_quit" }),
+      );
+      reattached!.stop();
+      expect(await exitPromise).toBe(0);
+      await until(
+        () => !alive(daemonPid) && !alive(runtimePid),
+        5_000,
+        "daemon and runtime to exit after shutdown",
+      );
+      expect(readFileSync(path.join(sockDir, "shutdown"), "utf8")).toBe(
+        "desktop_quit",
+      );
+      expect(existsSync(sockPath)).toBe(false);
     }, 15_000);
   },
 );

@@ -528,6 +528,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       initialDaemon.daemonPath,
       path.join(userData, "logs", "computer-daemon.log"),
     ),
+    detachedSocket: process.platform !== "win32",
+    expectedDaemonExecutable: initialDaemon.daemonPath,
+    expectedAppVersion: initialDaemon.appVersion || shellVersion,
     credentials,
     directory: daemonDirectory,
     // The bundled teamhub CLI (or committed V2 store copy), run by the app's
@@ -1100,6 +1103,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         });
       });
     },
+    ...(process.platform !== "win32"
+      ? {
+          detachDaemonForUpdate: async () => {
+            await daemon.detachForUpdate();
+          },
+        }
+      : {}),
     // Stop local models through the live Go Computer Daemon in parallel with
     // `prepareShutdown` and `stopTasksBeforeQuit` before `ModuleHost.stop()`
     // terminates the Daemon, falling back to stateless CLI or `--stop` if
