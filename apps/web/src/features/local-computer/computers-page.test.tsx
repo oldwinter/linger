@@ -790,13 +790,15 @@ describe("ComputersPage", () => {
     });
   });
 
-  it("keeps main non-shrinking inside the Settings scroll container", async () => {
+  it("keeps the page container non-shrinking inside the Settings scroll container", async () => {
     const fixture = await authenticatedFixture();
 
     await renderPage(fixture);
 
-    const main = await screen.findByRole("main");
-    expect(main).not.toHaveClass("min-h-0");
+    const heading = await screen.findByRole("heading", { name: "Computers" });
+    const container = heading.closest("header")?.parentElement;
+    expect(container).not.toBeNull();
+    expect(container).not.toHaveClass("min-h-0");
   });
 });
 
