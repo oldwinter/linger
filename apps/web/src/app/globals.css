@@ -1597,14 +1597,27 @@ a[href][aria-disabled="true"],
 :root[data-desktop-chrome="inset"] .app-navigation {
   padding-top: var(--desktop-inset-top);
 }
-:root[data-desktop-chrome="inset"] body::before {
-  content: "";
-  position: fixed;
+:root[data-desktop-chrome="inset"] .app-primary-navigation-drag-cap {
+  position: absolute;
   inset: 0 0 auto;
-  z-index: 50;
-  height: var(--desktop-drag-height);
-  pointer-events: none;
+  height: var(--desktop-inset-top);
+  pointer-events: auto;
+}
+:root[data-desktop-chrome="inset"]
+  :is(
+    .app-primary-navigation-drag-cap,
+    .room-secondary-navigation-header,
+    .app-room-surface > .room-header,
+    .room-chat-loading > .room-header,
+    .panel-sidebar-body > :first-child,
+    .panel-tab-scroll,
+    .desktop-frame-bar,
+    .library-desktop-bar
+  ) {
   -webkit-app-region: drag;
+  app-region: drag;
+  -webkit-user-select: none;
+  user-select: none;
 }
 :root[data-desktop-chrome="inset"]
   :is(
@@ -1619,9 +1632,10 @@ a[href][aria-disabled="true"],
     [role="combobox"],
     [role="menuitem"],
     [role="tab"],
-    [tabindex]:not([tabindex="-1"])
+    [data-desktop-no-drag]
   ) {
   -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 
 /* Desktop app window layout (html[data-desktop-shell], set by the web app when
@@ -1650,22 +1664,103 @@ a[href][aria-disabled="true"],
 :root[data-desktop-shell][data-desktop-chrome="inset"] .app-primary-navigation {
   padding-top: var(--desktop-inset-top);
 }
-/* The list header starts under the traffic lights, so its title moves clear. */
+/* The list header sits beside the macOS traffic lights, so reserve inset padding
+   matching the persistent fixed-anchor toggle button at x = rail + 16px. */
 :root[data-desktop-shell][data-desktop-chrome="inset"]
   .room-secondary-navigation-header {
   padding-left: 16px;
 }
-.primary-navigation-list-toggle {
-  display: flex;
-  justify-content: center;
-  margin-top: 10px;
+.app-primary-navigation-drag-cap {
+  display: none;
 }
-.room-secondary-navigation-title {
-  min-width: 0;
-  flex: 1;
-  color: var(--app-ink);
-  font-size: 14px;
-  font-weight: 600;
+:root[data-desktop-chrome="inset"] .app-primary-navigation-drag-cap {
+  display: block;
+}
+@media (min-width: 48rem) {
+  .secondary-navigation-viewport {
+    position: relative;
+    display: flex;
+    min-height: 0;
+    flex-shrink: 0;
+    overflow: clip;
+  }
+  .secondary-navigation-viewport > .app-secondary-navigation {
+    flex-shrink: 0;
+    margin-left: 0;
+    transition: margin-left var(--app-emphasized-duration)
+      var(--app-emphasized-curve);
+  }
+  .secondary-navigation-viewport[data-open="false"]
+    > .app-secondary-navigation {
+    margin-left: calc(-1 * var(--sidebar-width));
+    pointer-events: none;
+  }
+  :root[data-desktop-shell]
+    .secondary-navigation-viewport[data-open="false"]
+    > .app-secondary-navigation {
+    margin-left: calc(-1 * (var(--sidebar-width) + 20px));
+  }
+  .secondary-navigation-viewport > .app-secondary-navigation > * {
+    transition: opacity var(--app-emphasized-duration)
+      var(--app-emphasized-curve);
+  }
+  .secondary-navigation-viewport[data-open="false"]
+    > .app-secondary-navigation
+    > * {
+    opacity: 0;
+    transition: opacity 0.1s cubic-bezier(0.3, 0, 0.8, 0.15);
+  }
+  .app-navigation[data-resizing="true"],
+  .app-navigation[data-resizing="true"]
+    .secondary-navigation-viewport
+    > .app-secondary-navigation {
+    transition: none;
+  }
+  .chat-list-persistent-toggle {
+    position: absolute;
+    top: calc((var(--app-header-height) - 32px) / 2);
+    left: calc(
+      var(--effective-rail-width, var(--app-rail-width)) +
+        var(--chat-list-toggle-inset-x, 10px)
+    );
+    z-index: 45;
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+    transition:
+      left var(--app-emphasized-duration) var(--app-emphasized-curve),
+      background-color var(--app-micro-duration) var(--app-emphasized-curve),
+      color var(--app-micro-duration) var(--app-emphasized-curve),
+      box-shadow var(--app-micro-duration) var(--app-emphasized-curve);
+  }
+  .app-navigation[data-expanded="true"] .chat-list-persistent-toggle {
+    --effective-rail-width: 220px;
+  }
+  :root[data-desktop-shell][data-desktop-chrome="inset"]
+    .chat-list-persistent-toggle {
+    --chat-list-toggle-inset-x: 16px;
+  }
+  .app-shell:has(.app-navigation:not([data-secondary-navigation]))
+    .room-header-list-toggle-slot {
+    display: inline-block;
+    margin-left: 2px;
+  }
+  :root[data-desktop-shell][data-desktop-chrome="inset"]
+    .app-shell:has(.app-navigation:not([data-secondary-navigation]))
+    .room-header-list-toggle-slot {
+    margin-left: 8px;
+  }
+  .app-shell:has(.panel-sidebar[data-maximized="true"])
+    .chat-list-persistent-toggle {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .secondary-navigation-viewport > .app-secondary-navigation,
+  .secondary-navigation-viewport > .app-secondary-navigation > *,
+  .chat-list-persistent-toggle,
+  :root[data-desktop-shell] .room-surface-card {
+    transition: none;
+  }
 }
 @media (min-width: 48rem) {
   :root[data-desktop-shell] .app-shell {
@@ -1866,18 +1961,25 @@ a[href][aria-disabled="true"],
       var(--desktop-card-reach) var(--card-clip-right) var(--desktop-card-reach)
         var(--card-clip-left)
     );
+    transition:
+      border-top-left-radius var(--app-emphasized-duration)
+        var(--app-emphasized-curve),
+      border-bottom-left-radius var(--app-emphasized-duration)
+        var(--app-emphasized-curve),
+      border-left-color var(--app-emphasized-duration)
+        var(--app-emphasized-curve);
   }
   :root[data-desktop-shell]
-    .app-shell:has(.app-secondary-navigation)
+    .app-shell:has(.app-navigation[data-secondary-navigation])
     .app-room-surface
     > .room-header,
   :root[data-desktop-shell]
-    .app-shell:has(.app-secondary-navigation)
+    .app-shell:has(.app-navigation[data-secondary-navigation])
     .room-surface-card {
     border-left: 1px solid var(--desktop-seam);
   }
   :root[data-desktop-shell]
-    .app-shell:has(.app-secondary-navigation)
+    .app-shell:has(.app-navigation[data-secondary-navigation])
     .room-surface-card {
     --card-clip-left: 0;
     border-top-left-radius: 0;
@@ -1991,6 +2093,10 @@ a[href][aria-disabled="true"],
   cursor: col-resize;
   touch-action: none;
   outline: none;
+}
+
+:root[data-desktop-shell] .sidebar-resize-handle {
+  top: var(--app-header-height);
 }
 
 .sidebar-resize-handle-left {
@@ -5251,7 +5357,7 @@ button.question-choice:focus-visible {
 }
 .xs-nav-btn:focus-visible,
 .xs-nav-search:focus-visible,
-.room-secondary-navigation-collapse:focus-visible {
+.chat-list-persistent-toggle:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--app-ring);
 }

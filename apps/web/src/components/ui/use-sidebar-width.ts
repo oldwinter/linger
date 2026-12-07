@@ -94,6 +94,7 @@ export function useSidebarWidth(
 
   function finishResize() {
     if (!drag.current) return;
+    styleRef.current?.removeAttribute("data-resizing");
     updateWidth(drag.current.width);
     drag.current = null;
   }
@@ -126,6 +127,7 @@ export function useSidebarWidth(
       // Keep focus where it was: a programmatic focus here inherits the last
       // keyboard modality and draws the focus line after a mouse drag.
       event.preventDefault();
+      styleRef.current?.setAttribute("data-resizing", "true");
       drag.current = {
         pointerId: event.pointerId,
         startWidth: width,

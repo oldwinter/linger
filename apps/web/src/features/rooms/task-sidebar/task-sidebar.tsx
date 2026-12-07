@@ -76,7 +76,7 @@ const HerdrCoreRoomPanel = lazy(() =>
   })),
 );
 /** Matches the panel reveal/collapse duration declared in globals.css. */
-const PANEL_COLLAPSE_MS = 450;
+const PANEL_COLLAPSE_MS = 200;
 const EMPTY_TASK_RESOLUTIONS: Readonly<Record<string, TaskAnchorResolution>> =
   {};
 const EMPTY_ROOM_MESSAGES: readonly TeamHubMessage[] = [];
