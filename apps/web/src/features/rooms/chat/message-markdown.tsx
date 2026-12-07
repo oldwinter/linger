@@ -44,7 +44,12 @@ import { teamHubMentionTokenAliases } from "@/features/teamhub/teamhub-message-c
 
 import { useAgentMentionStyle } from "./agent-mention-style";
 import { chatMessages } from "./chat.messages";
-import { followChatExternalLink } from "./chat-external-link";
+import {
+  canPreviewChatUrl,
+  hasNonLinkTextSelection,
+  resolveChatExternalUrl,
+} from "./chat-external-link";
+import { ChatLinkContextMenu } from "./chat-link-context-menu";
 import type { CodeToken } from "./code-block-highlight";
 import { remarkAutolinkCjkBoundary } from "./remark-autolink-cjk-boundary";
 
@@ -386,6 +391,15 @@ function MarkdownLink({
   return <MarkdownExternalLink href={href}>{children}</MarkdownExternalLink>;
 }
 
+interface ExternalLinkMenuState {
+  anchor: HTMLAnchorElement;
+  canPreview: boolean;
+  portalContainer: Element;
+  url: string;
+  x: number;
+  y: number;
+}
+
 function MarkdownExternalLink({
   children,
   href,
@@ -394,16 +408,47 @@ function MarkdownExternalLink({
   href: string;
 }) {
   const { onOpenUrl } = useContext(MarkdownActionsContext);
+  const [menu, setMenu] = useState<ExternalLinkMenuState | null>(null);
+
   return (
-    <a
-      className="underline underline-offset-2"
-      href={href}
-      onClick={(event) => followChatExternalLink(event, href, onOpenUrl)}
-      rel="noreferrer"
-      target="_blank"
-    >
-      {children}
-    </a>
+    <>
+      <a
+        className="underline underline-offset-2"
+        href={href}
+        onContextMenu={(event) => {
+          const anchor = event.currentTarget;
+          if (hasNonLinkTextSelection(anchor)) return;
+          const target = resolveChatExternalUrl(href);
+          if (!target) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setMenu({
+            anchor,
+            canPreview: canPreviewChatUrl(target),
+            portalContainer: anchor.closest("dialog[open]") ?? document.body,
+            url: target.href,
+            x: event.clientX,
+            y: event.clientY,
+          });
+        }}
+        rel="noopener noreferrer"
+        target="_blank"
+      >
+        {children}
+      </a>
+      {menu ? (
+        <ChatLinkContextMenu
+          anchor={menu.anchor}
+          canPreview={menu.canPreview}
+          onClose={() => setMenu(null)}
+          onOpenPreview={onOpenUrl}
+          portalContainer={menu.portalContainer}
+          url={menu.url}
+          x={menu.x}
+          y={menu.y}
+        />
+      ) : null}
+    </>
   );
 }
 

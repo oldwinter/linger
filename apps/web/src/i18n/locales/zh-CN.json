@@ -1737,6 +1737,12 @@
     "whoCanManage": "管理权限",
     "widgetActions": "小组件操作"
   },
+  "chatLinkMenu": {
+    "menuLabel": "链接操作",
+    "openInBuiltInPreview": "在内置预览中打开",
+    "openInNewTab": "在新标签页中打开",
+    "openInSystemBrowser": "在系统浏览器中打开"
+  },
   "collaboration": {
     "accessLost": "你已失去这项协作的访问权限。",
     "agentCount": {
