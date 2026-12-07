@@ -1,4 +1,9 @@
 import type { ChromeApi, ChromeDebuggee, ChromeTab } from "./chrome-types.js";
+import {
+  TAKEOVER_ACTIVE_BADGE_COLOR,
+  TAKEOVER_BLOCKED_ERROR,
+  TAKEOVER_READY_BADGE_COLOR,
+} from "./constants.js";
 import { TabOverlay, type OverlayViewportMetrics } from "./tab-overlay.js";
 
 const DEBUGGABLE_PROTOCOLS: ReadonlySet<string> = new Set([
@@ -50,8 +55,18 @@ export function isDebuggableTab(tab: ChromeTab): boolean {
   return isDebuggableUrl(tab.url) && isDebuggableUrl(tab.pendingUrl);
 }
 
+export type OwnedTabResumeResult =
+  | "reattached"
+  | "ready"
+  | "released_restricted"
+  | "reattach_failed"
+  | "skipped";
+
+export type TakeoverBadgePhase = "active" | "awaiting_handback";
+
 export interface OwnedTabSession {
   readonly closed: boolean;
+  readonly pausedForTakeover?: boolean;
   tabClaimed(tab: ChromeTab): void;
   tabReleased(tabId: number): void;
   tabClosed(tabId: number, removeInfo: unknown): void;
@@ -94,6 +109,10 @@ export class OwnedTab {
   #reannounceTimer: ReturnType<typeof setTimeout> | undefined;
   #attachEpoch = 0;
   #navGeneration = 0;
+  #pausedForTakeover = false;
+  #detachingForTakeover = false;
+  #wasAttachedBeforeTakeover = false;
+  #lastRequiredVersion = "1.3";
   #mouseQueue: Promise<void> = Promise.resolve();
   #pendingScreencast: PendingScreencast | undefined;
 
@@ -128,6 +147,190 @@ export class OwnedTab {
     return this.#windowId;
   }
 
+  get pausedForTakeover(): boolean {
+    return this.#pausedForTakeover;
+  }
+
+  get isAttached(): boolean {
+    return this.#attached;
+  }
+
+  get navGeneration(): number {
+    return this.#navGeneration;
+  }
+
+  /**
+   * Hard-pauses Agent control on this tab for manual human input (e.g. login
+   * or OTP): invalidates queued input via `#navGeneration`, removes the in-page
+   * overlay, physically detaches `chrome.debugger` so no CDP events or commands
+   * can read keystrokes/network payloads, and returns whether a debugger was
+   * attached prior to pause.
+   */
+  async pauseForTakeover(
+    remainingSec = 10,
+    phase: TakeoverBadgePhase = "active",
+  ): Promise<boolean> {
+    if (this.#disposed) return false;
+    if (this.#pausedForTakeover) {
+      showTabTakeoverBadge(this.#api, this.tabId, phase, remainingSec);
+      return this.#wasAttachedBeforeTakeover;
+    }
+    const hadDebugger = this.#attached || this.#debuggerAttached;
+    this.#pausedForTakeover = true;
+    this.#wasAttachedBeforeTakeover = hadDebugger;
+    this.#attachEpoch += 1;
+    this.#navGeneration += 1;
+    this.#mouseButtonDown = false;
+    this.#clearReannounceTimer();
+    this.#cancelPendingScreencast();
+
+    if (this.#attached) {
+      await this.#overlay.uninstall().catch(() => {});
+    } else {
+      this.#overlay.stopHeartbeat();
+    }
+    this.#setDialogOpen(false);
+    this.#attached = false;
+    this.#announced = false;
+
+    if (hadDebugger) {
+      this.#detachingForTakeover = true;
+      try {
+        await this.#detachDebugger();
+      } finally {
+        this.#detachingForTakeover = false;
+      }
+      if (!this.#disposed && !this.session.closed) {
+        this.session.debuggerDetached(this.tabId, "human_takeover");
+      }
+    }
+    if (!this.#disposed) {
+      showTabTakeoverBadge(this.#api, this.tabId, phase, remainingSec);
+    }
+    return hadDebugger;
+  }
+
+  /**
+   * Updates the per-tab toolbar badge countdown while human takeover is active.
+   */
+  updateTakeoverBadge(phase: TakeoverBadgePhase, remainingSec: number): void {
+    if (this.#disposed || !this.#pausedForTakeover) return;
+    showTabTakeoverBadge(this.#api, this.tabId, phase, remainingSec);
+  }
+
+  /**
+   * Re-validates `isDebuggableTab` on the live tab, strictly advances
+   * `#navGeneration` so pre-takeover actions cannot cross the handoff boundary,
+   * and re-attaches `chrome.debugger` when the tab was previously attached.
+   *
+   * On transient re-attach failure (for example when DevTools is open), keeps
+   * this tab safely paused (`#pausedForTakeover = true`) so the caller can
+   * retry or abort cleanly without leaving half-attached state.
+   */
+  async resumeFromTakeover(): Promise<OwnedTabResumeResult> {
+    if (this.#disposed || !this.#pausedForTakeover) {
+      return "skipped";
+    }
+    const resumeEpoch = ++this.#attachEpoch;
+    this.#navGeneration += 1;
+    this.#mouseButtonDown = false;
+
+    const latest = await this.#api.tabs.get(this.tabId).catch(() => undefined);
+    if (this.#disposed || resumeEpoch !== this.#attachEpoch) {
+      return "skipped";
+    }
+    if (!latest || !isDebuggableTab(latest)) {
+      this.#pausedForTakeover = false;
+      this.#wasAttachedBeforeTakeover = false;
+      this.#attached = false;
+      this.#debuggerAttached = false;
+      showTabBadge(this.#api, this.tabId, false);
+      return "released_restricted";
+    }
+
+    const shouldReattach = this.#wasAttachedBeforeTakeover;
+    const protocolVersion = this.#lastRequiredVersion;
+    this.#pausedForTakeover = false;
+    this.#wasAttachedBeforeTakeover = false;
+
+    if (!shouldReattach) {
+      showTabBadge(this.#api, this.tabId, false);
+      this.updateVisibility({
+        windowId: latest.windowId,
+        active: latest.active,
+      });
+      return "ready";
+    }
+
+    try {
+      await this.attach(protocolVersion);
+    } catch {
+      const postFailure = await this.#api.tabs
+        .get(this.tabId)
+        .catch(() => undefined);
+      if (this.#disposed) {
+        return "skipped";
+      }
+      if (!postFailure || !isDebuggableTab(postFailure)) {
+        this.#pausedForTakeover = false;
+        this.#wasAttachedBeforeTakeover = false;
+        showTabBadge(this.#api, this.tabId, false);
+        return "released_restricted";
+      }
+      // Preserve takeover lock and previous-attached intent on transient failure
+      // so the user can retry Hand back or click Stop safely.
+      this.#pausedForTakeover = true;
+      this.#wasAttachedBeforeTakeover = true;
+      showTabTakeoverBadge(this.#api, this.tabId, "awaiting_handback", 0);
+      return "reattach_failed";
+    }
+
+    if (this.#disposed || this.#pausedForTakeover || !this.#attached) {
+      return "skipped";
+    }
+    this.#navGeneration += 1;
+    const postResume = await this.#api.tabs
+      .get(this.tabId)
+      .catch(() => undefined);
+    if (this.#disposed || this.#pausedForTakeover) {
+      return "skipped";
+    }
+    if (!postResume || !isDebuggableTab(postResume)) {
+      await this.#overlay.uninstall().catch(() => {});
+      this.#setAttached(false);
+      await this.#detachDebugger();
+      return "released_restricted";
+    }
+    return "reattached";
+  }
+
+  /**
+   * Announces the tab after the owning session clears `pausedForTakeover`,
+   * re-verifying `isDebuggableTab` on the live tab first.
+   */
+  async announceAfterResume(): Promise<void> {
+    if (
+      this.#disposed ||
+      this.#pausedForTakeover ||
+      this.session.closed ||
+      this.session.pausedForTakeover
+    ) {
+      return;
+    }
+    const latest = await this.#api.tabs.get(this.tabId).catch(() => undefined);
+    if (
+      !latest ||
+      this.#disposed ||
+      this.#pausedForTakeover ||
+      this.session.closed ||
+      this.session.pausedForTakeover ||
+      !isDebuggableTab(latest)
+    ) {
+      return;
+    }
+    this.#announce(latest);
+  }
+
   updateVisibility(update: {
     readonly windowId?: number;
     readonly active?: boolean;
@@ -146,10 +349,21 @@ export class OwnedTab {
   }
 
   async attach(requiredVersion: string): Promise<void> {
+    if (this.#pausedForTakeover) {
+      throw new Error(TAKEOVER_BLOCKED_ERROR);
+    }
+    this.#lastRequiredVersion = requiredVersion;
     this.#clearReannounceTimer();
     const attachEpoch = ++this.#attachEpoch;
     const current = await this.#api.tabs.get(this.tabId).catch(() => undefined);
-    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
+    if (
+      this.#disposed ||
+      this.#pausedForTakeover ||
+      attachEpoch !== this.#attachEpoch
+    ) {
+      if (this.#pausedForTakeover) {
+        throw new Error(TAKEOVER_BLOCKED_ERROR);
+      }
       return;
     }
     if (current && !isDebuggableTab(current)) {
@@ -159,15 +373,29 @@ export class OwnedTab {
     }
     await this.#api.debugger.attach({ tabId: this.tabId }, requiredVersion);
     this.#debuggerAttached = true;
-    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
+    if (
+      this.#disposed ||
+      this.#pausedForTakeover ||
+      attachEpoch !== this.#attachEpoch
+    ) {
       await this.#detachDebugger();
+      if (this.#pausedForTakeover) {
+        throw new Error(TAKEOVER_BLOCKED_ERROR);
+      }
       return;
     }
     const postAttach = await this.#api.tabs
       .get(this.tabId)
       .catch(() => undefined);
-    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
+    if (
+      this.#disposed ||
+      this.#pausedForTakeover ||
+      attachEpoch !== this.#attachEpoch
+    ) {
       await this.#detachDebugger();
+      if (this.#pausedForTakeover) {
+        throw new Error(TAKEOVER_BLOCKED_ERROR);
+      }
       return;
     }
     if (postAttach && !isDebuggableTab(postAttach)) {
@@ -184,14 +412,24 @@ export class OwnedTab {
     }
     this.#setAttached(true);
     await this.#overlay.install();
-    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
+    if (
+      this.#disposed ||
+      this.#pausedForTakeover ||
+      attachEpoch !== this.#attachEpoch
+    ) {
       await this.#overlay.uninstall();
       this.#setAttached(false);
       await this.#detachDebugger();
+      if (this.#pausedForTakeover) {
+        throw new Error(TAKEOVER_BLOCKED_ERROR);
+      }
     }
   }
 
   async detach(): Promise<void> {
+    if (this.#pausedForTakeover) {
+      throw new Error(TAKEOVER_BLOCKED_ERROR);
+    }
     this.#attachEpoch += 1;
     this.#navGeneration += 1;
     this.#mouseButtonDown = false;
@@ -211,6 +449,9 @@ export class OwnedTab {
     method: string,
     params?: Record<string, unknown>,
   ): Promise<unknown> {
+    if (this.#pausedForTakeover) {
+      throw new Error(TAKEOVER_BLOCKED_ERROR);
+    }
     const target: ChromeDebuggee = cdpSessionId
       ? { tabId: this.tabId, sessionId: cdpSessionId }
       : { tabId: this.tabId };
@@ -237,10 +478,13 @@ export class OwnedTab {
           if (
             !this.#attached ||
             this.#disposed ||
+            this.#pausedForTakeover ||
             this.#navGeneration !== expectedGen
           ) {
             throw new Error(
-              "Mouse event aborted: tab navigated or debugger detached",
+              this.#pausedForTakeover
+                ? TAKEOVER_BLOCKED_ERROR
+                : "Mouse event aborted: tab navigated or debugger detached",
             );
           }
           if (mouseType === "mousePressed") {
@@ -262,10 +506,13 @@ export class OwnedTab {
           if (
             !this.#attached ||
             this.#disposed ||
+            this.#pausedForTakeover ||
             this.#navGeneration !== expectedGen
           ) {
             throw new Error(
-              "Mouse event aborted: tab navigated or debugger detached",
+              this.#pausedForTakeover
+                ? TAKEOVER_BLOCKED_ERROR
+                : "Mouse event aborted: tab navigated or debugger detached",
             );
           }
           return await this.#api.debugger.sendCommand(target, method, params);
@@ -297,6 +544,9 @@ export class OwnedTab {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#pausedForTakeover = false;
+    this.#wasAttachedBeforeTakeover = false;
+    this.#detachingForTakeover = false;
     this.#attachEpoch += 1;
     this.#navGeneration += 1;
     this.#mouseButtonDown = false;
@@ -304,6 +554,7 @@ export class OwnedTab {
     this.#cancelPendingScreencast();
     if (!this.#attached && !this.#debuggerAttached) {
       this.#setDialogOpen(false);
+      showTabBadge(this.#api, this.tabId, false);
       return;
     }
     if (this.#attached) {
@@ -319,6 +570,9 @@ export class OwnedTab {
     this.#mouseButtonDown = false;
     this.#setDialogOpen(false);
     this.updateVisibility({ windowId: tab.windowId, active: tab.active });
+    if (this.#pausedForTakeover) {
+      return;
+    }
     if (this.#attached) {
       showTabBadge(this.#api, this.tabId, true);
       void this.#overlay.ensureMounted();
@@ -327,6 +581,7 @@ export class OwnedTab {
   }
 
   didCompleteLoad(): void {
+    if (this.#pausedForTakeover) return;
     if (this.#attached && !this.#dialogOpen) {
       void this.#overlay.ensureMounted();
     }
@@ -337,6 +592,9 @@ export class OwnedTab {
     method: string,
     params: unknown,
   ): void {
+    if (this.#pausedForTakeover || this.#detachingForTakeover) {
+      return;
+    }
     if (method === "Page.javascriptDialogOpening") {
       this.#setDialogOpen(true);
     } else if (method === "Page.javascriptDialogClosed") {
@@ -363,6 +621,14 @@ export class OwnedTab {
     this.#setDialogOpen(false);
     this.#overlay.stopHeartbeat();
     this.#debuggerAttached = false;
+    if (this.#detachingForTakeover || this.#pausedForTakeover) {
+      this.#attached = false;
+      this.#announced = false;
+      if (reason === "canceled_by_user") {
+        this.session.userRequestedStop();
+      }
+      return;
+    }
     this.#setAttached(false);
     this.session.debuggerDetached(this.tabId, reason);
     // Closing the session on Chrome's native Cancel bar immediately dims the
@@ -391,6 +657,13 @@ export class OwnedTab {
       );
     }
     const viewport = await this.#overlay.hideForScreenshot();
+    if (this.#pausedForTakeover || this.#disposed || !this.#attached) {
+      throw new Error(
+        this.#pausedForTakeover
+          ? TAKEOVER_BLOCKED_ERROR
+          : "Screenshot aborted: tab debugger detached",
+      );
+    }
     try {
       if (!this.#overlay.lastHideTimedOut && canUseScreencastFastPath(params)) {
         const fastFrame = await this.#captureViaScreencast(
@@ -569,7 +842,9 @@ export class OwnedTab {
   }
 
   #reannounceLater(): void {
-    if (this.#disposed || this.session.closed) return;
+    if (this.#disposed || this.#pausedForTakeover || this.session.closed) {
+      return;
+    }
     const now = Date.now();
     if (now - this.#lastReannounceTime < REANNOUNCE_COOLDOWN_MS) return;
     this.#lastReannounceTime = now;
@@ -592,7 +867,9 @@ export class OwnedTab {
   }
 
   #announce(tab: ChromeTab): void {
-    if (this.#announced || !isDebuggableTab(tab)) return;
+    if (this.#announced || this.#pausedForTakeover || !isDebuggableTab(tab)) {
+      return;
+    }
     this.#announced = true;
     this.session.tabClaimed(tab);
   }
@@ -655,6 +932,53 @@ export function showTabBadge(
       tabId,
       title: attached ? "Linger \u00b7 Active on this tab" : "Linger",
     }),
+  ];
+  void Promise.all(updates).catch(() => {});
+}
+
+export function showTabTakeoverBadge(
+  api: ChromeApi,
+  tabId: number,
+  phase: TakeoverBadgePhase,
+  remainingSec: number,
+): void {
+  const safeSec = Math.max(0, Math.ceil(remainingSec));
+  const isWaiting = phase === "awaiting_handback" || safeSec === 0;
+  const text = isWaiting ? "HOLD" : `${String(safeSec)}s`;
+  const color = isWaiting
+    ? TAKEOVER_READY_BADGE_COLOR
+    : TAKEOVER_ACTIVE_BADGE_COLOR;
+  const title = isWaiting
+    ? "Linger \u00b7 You are in control \u00b7 Click to hand back or stop"
+    : `Linger \u00b7 You are in control (${String(safeSec)}s) \u00b7 Click to hand back or stop`;
+  const updates = [
+    api.action.setBadgeBackgroundColor({ tabId, color }),
+    api.action.setBadgeText({ tabId, text }),
+    api.action.setIcon({ tabId, path: IDLE_ICON_PATHS }),
+    api.action.setTitle({ tabId, title }),
+  ];
+  void Promise.all(updates).catch(() => {});
+}
+
+export function showGlobalTakeoverBadge(
+  api: ChromeApi,
+  phase: TakeoverBadgePhase,
+  remainingSec: number,
+): void {
+  const safeSec = Math.max(0, Math.ceil(remainingSec));
+  const isWaiting = phase === "awaiting_handback" || safeSec === 0;
+  const text = isWaiting ? "HOLD" : `${String(safeSec)}s`;
+  const color = isWaiting
+    ? TAKEOVER_READY_BADGE_COLOR
+    : TAKEOVER_ACTIVE_BADGE_COLOR;
+  const title = isWaiting
+    ? "Linger \u00b7 You are in control \u00b7 Click to hand back or stop"
+    : `Linger \u00b7 You are in control (${String(safeSec)}s) \u00b7 Click to hand back or stop`;
+  const updates = [
+    api.action.setBadgeBackgroundColor({ color }),
+    api.action.setBadgeText({ text }),
+    api.action.setIcon({ path: IDLE_ICON_PATHS }),
+    api.action.setTitle({ title }),
   ];
   void Promise.all(updates).catch(() => {});
 }
