@@ -198,7 +198,7 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 	return model
 }
 
-func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string, segments []byte, messageKind string, cardContextMessageID, replyToMessageID, cardTitle, cardKind pgtype.Text, createdAt pgtype.Timestamptz, author store.Actor) (httpapi.Message, error) {
+func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string, segments []byte, messageKind, deliveryMode string, cardContextMessageID, replyToMessageID, cardTitle, cardKind pgtype.Text, createdAt pgtype.Timestamptz, author store.Actor) (httpapi.Message, error) {
 	content, err := storedMessageContent(body, segments)
 	if err != nil {
 		return httpapi.Message{}, err
@@ -209,6 +209,10 @@ func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string,
 		MessageKind: httpapi.MessageKind(messageKind),
 		Segments:    content.segments, Attachments: []httpapi.MessageAttachment{},
 		CreatedAt: createdAt.Time,
+	}
+	if messageKind == "conversation" && deliveryMode != "" {
+		mode := httpapi.MessageDeliveryMode(deliveryMode)
+		model.DeliveryMode = &mode
 	}
 	if roomSeq.Valid {
 		model.RoomSeq = &roomSeq.Int64

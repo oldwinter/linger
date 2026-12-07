@@ -975,6 +975,23 @@ function ConversationMessageRow({
             onOpen={() => onOpenThread(message)}
           />
         ) : null}
+        {message.message_kind === "conversation" &&
+        message.author.kind === "human" &&
+        message.delivery_mode === "steer" ? (
+          <div
+            className={cn(
+              "mt-0.5 flex items-center text-[10px] font-medium leading-3.5 text-app-subtle",
+              isOwn && "justify-end",
+            )}
+          >
+            <span
+              className="inline-flex items-center rounded-full border border-border bg-app-surface-soft px-1.5 py-px"
+              data-testid="message-steered-badge"
+            >
+              {t(chatMessages.steeredMessageBadge)}
+            </span>
+          </div>
+        ) : null}
 
         {reactionsOnBubble ? null : reactionBar}
         {pinError ? (

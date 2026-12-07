@@ -33,6 +33,8 @@ components:
           $ref: "./common.yaml#/components/schemas/ActorRef"
         message_kind:
           $ref: "./common.yaml#/components/schemas/MessageKind"
+        delivery_mode:
+          $ref: "#/components/schemas/MessageDeliveryMode"
         raw_message:
           type: string
           minLength: 1
@@ -357,6 +359,14 @@ components:
       properties:
         room:
           $ref: "./domain.yaml#/components/schemas/Room"
+    MessageDeliveryMode:
+      type: string
+      enum: [queue, steer]
+      x-enum-varnames: [MessageDeliveryModeQueue, MessageDeliveryModeSteer]
+      description: >-
+        How TeamHub delivers a Human conversation Message when a target Agent already has a running turn.
+        queue (default) appends the Message to run after the active turn finishes without interrupting it.
+        steer injects the Message into the active turn immediately, falling back to queue when idle.
     MessageCreateRequest:
       type: object
       additionalProperties: false
@@ -370,6 +380,8 @@ components:
           allOf:
             - $ref: "./common.yaml#/components/schemas/MessageKind"
           description: Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
+        delivery_mode:
+          $ref: "#/components/schemas/MessageDeliveryMode"
         raw_message:
           type: string
           minLength: 0

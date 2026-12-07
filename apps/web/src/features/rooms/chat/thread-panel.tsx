@@ -59,6 +59,8 @@ import {
   AgentStreamingStatusDock,
   AgentTerminalRunNotices,
 } from "./message-timeline";
+import { QueuedMessagesBar } from "./queued-messages-bar";
+import { useRoomQueuedMessages } from "./use-room-queued-messages";
 import {
   mergePresentationActors,
   useRoomMessagePresentations,
@@ -339,6 +341,30 @@ function ThreadPanelContent({
     );
   }
 
+  const threadAgentWorking =
+    conversation.streamingRunStatuses.some(isRunWorking);
+  const queuedMessages = useRoomQueuedMessages({
+    client,
+    enabled: participating && Boolean(threadRoomId),
+    roomId: threadRoomId ?? "",
+    runStatuses: conversation.streamingRunStatuses,
+    tenantId,
+  });
+  const threadDock:
+    | ComponentProps<typeof AgentStreamingStatusDock>
+    | undefined = threadRoomId
+    ? {
+        ...conversation.dock,
+        liveRunControls: {
+          client,
+          onSendSteer: sendReply,
+          roomId: threadRoomId,
+          roomKind: parentRoom.data?.kind === "direct" ? "direct" : "thread",
+          tenantId,
+        },
+      }
+    : undefined;
+
   function renderMessage(
     message: TeamHubMessage,
     showAuthor: boolean,
@@ -451,7 +477,7 @@ function ThreadPanelContent({
         </div>
       </header>
       <ThreadTimeline
-        agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
+        agentWorking={threadAgentWorking}
         canLoadEarlier={messagesQuery.hasNextPage}
         hasPending={conversation.pendingMessages.length > 0}
         isError={messagesQuery.isError}
@@ -522,7 +548,7 @@ function ThreadPanelContent({
         ) : null}
       </ThreadTimeline>
       <ThreadReplyDock
-        dock={threadRoomId ? conversation.dock : undefined}
+        dock={threadDock}
         filePreviewError={filePreviewError}
         outboxError={conversation.delivery.outboxError}
         parentRoom={parentRoom.data}
@@ -530,7 +556,24 @@ function ThreadPanelContent({
           currentActorId && rowContext.ownerIds.has(currentActorId),
         )}
       >
+        <QueuedMessagesBar
+          actionError={queuedMessages.actionError}
+          actorDisplayNames={rowContext.actorDisplayNames}
+          canManageAll={
+            parentRoom.data?.kind === "direct" ||
+            (Boolean(currentActorId) &&
+              rowContext.ownerIds.has(currentActorId!))
+          }
+          currentActorId={currentActorId}
+          items={queuedMessages.visibleItems}
+          onCancel={queuedMessages.cancelMessage}
+          onDismissError={queuedMessages.dismissError}
+          onSteer={queuedMessages.steerMessage}
+          pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
+          showTargetAgents={parentRoom.data?.kind !== "direct"}
+        />
         <MessageComposer
+          agentWorking={threadAgentWorking}
           ariaLabel={t(chatMessages.replyInThread)}
           attachmentDraftKey={
             threadRoomId

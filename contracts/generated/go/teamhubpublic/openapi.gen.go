@@ -5192,6 +5192,24 @@ func (e MessageActivityRedactedFieldReason) Valid() bool {
 	}
 }
 
+// Defines values for MessageDeliveryMode.
+const (
+	MessageDeliveryModeQueue MessageDeliveryMode = "queue"
+	MessageDeliveryModeSteer MessageDeliveryMode = "steer"
+)
+
+// Valid indicates whether the value is a known member of the MessageDeliveryMode enum.
+func (e MessageDeliveryMode) Valid() bool {
+	switch e {
+	case MessageDeliveryModeQueue:
+		return true
+	case MessageDeliveryModeSteer:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MessageForwardTargetKind.
 const (
 	MessageForwardTargetKindAgent MessageForwardTargetKind = "agent"
@@ -6383,6 +6401,51 @@ func (e RoomParticipationStatus) Valid() bool {
 	case Joined:
 		return true
 	case Left:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomQueuedMessageCancelResultStatus.
+const (
+	RoomQueuedMessageCancelStatusAlreadyClaimed RoomQueuedMessageCancelResultStatus = "already_claimed"
+	RoomQueuedMessageCancelStatusCanceled       RoomQueuedMessageCancelResultStatus = "canceled"
+	RoomQueuedMessageCancelStatusNotQueued      RoomQueuedMessageCancelResultStatus = "not_queued"
+)
+
+// Valid indicates whether the value is a known member of the RoomQueuedMessageCancelResultStatus enum.
+func (e RoomQueuedMessageCancelResultStatus) Valid() bool {
+	switch e {
+	case RoomQueuedMessageCancelStatusAlreadyClaimed:
+		return true
+	case RoomQueuedMessageCancelStatusCanceled:
+		return true
+	case RoomQueuedMessageCancelStatusNotQueued:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomQueuedMessageSteerResultStatus.
+const (
+	RoomQueuedMessageSteerStatusAlreadyClaimed RoomQueuedMessageSteerResultStatus = "already_claimed"
+	RoomQueuedMessageSteerStatusNotQueued      RoomQueuedMessageSteerResultStatus = "not_queued"
+	RoomQueuedMessageSteerStatusNotRunning     RoomQueuedMessageSteerResultStatus = "not_running"
+	RoomQueuedMessageSteerStatusSteered        RoomQueuedMessageSteerResultStatus = "steered"
+)
+
+// Valid indicates whether the value is a known member of the RoomQueuedMessageSteerResultStatus enum.
+func (e RoomQueuedMessageSteerResultStatus) Valid() bool {
+	switch e {
+	case RoomQueuedMessageSteerStatusAlreadyClaimed:
+		return true
+	case RoomQueuedMessageSteerStatusNotQueued:
+		return true
+	case RoomQueuedMessageSteerStatusNotRunning:
+		return true
+	case RoomQueuedMessageSteerStatusSteered:
 		return true
 	default:
 		return false
@@ -14441,6 +14504,9 @@ type Message struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
 
+	// DeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+	DeliveryMode *MessageDeliveryMode `json:"delivery_mode,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
 
@@ -14616,6 +14682,9 @@ type MessageCreateRequest struct {
 	// ContextMessageIds Ordered committed Messages from this Room selected as context. They do not create a Thread and do not select an Agent target.
 	ContextMessageIds *[]Id `json:"context_message_ids,omitempty"`
 
+	// DeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+	DeliveryMode *MessageDeliveryMode `json:"delivery_mode,omitempty"`
+
 	// MessageKind Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
 	MessageKind *MessageKind     `json:"message_kind,omitempty"`
 	RawMessage  string           `json:"raw_message"`
@@ -14624,6 +14693,9 @@ type MessageCreateRequest struct {
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
 }
+
+// MessageDeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+type MessageDeliveryMode string
 
 // MessageForwardRequest defines model for MessageForwardRequest.
 type MessageForwardRequest struct {
@@ -16298,6 +16370,59 @@ type RoomPinState struct {
 type RoomPinUpdateRequest struct {
 	Pinned bool `json:"pinned"`
 }
+
+// RoomQueuedMessage defines model for RoomQueuedMessage.
+type RoomQueuedMessage struct {
+	Author ActorRef `json:"author"`
+
+	// CanSteer True when at least one queued target Agent has an active running Run that can accept a steer.
+	CanSteer bool `json:"can_steer"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId  Id     `json:"message_id"`
+	RawMessage string `json:"raw_message"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// RunIds Queued Local Run IDs holding this unclaimed Message.
+	RunIds []string `json:"run_ids"`
+
+	// TargetAgents Agents whose queued Local Run currently holds this unclaimed Message.
+	TargetAgents []ActorRef `json:"target_agents"`
+}
+
+// RoomQueuedMessageCancelResult defines model for RoomQueuedMessageCancelResult.
+type RoomQueuedMessageCancelResult struct {
+	CanceledCount int `json:"canceled_count"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id                                  `json:"message_id"`
+	Status    RoomQueuedMessageCancelResultStatus `json:"status"`
+}
+
+// RoomQueuedMessageCancelResultStatus defines model for RoomQueuedMessageCancelResult.Status.
+type RoomQueuedMessageCancelResultStatus string
+
+// RoomQueuedMessageList defines model for RoomQueuedMessageList.
+type RoomQueuedMessageList struct {
+	// Items Unclaimed queued Human conversation Messages waiting for an Agent in this Room or Thread, oldest first.
+	Items []RoomQueuedMessage `json:"items"`
+}
+
+// RoomQueuedMessageSteerResult defines model for RoomQueuedMessageSteerResult.
+type RoomQueuedMessageSteerResult struct {
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId    Id                                 `json:"message_id"`
+	Status       RoomQueuedMessageSteerResultStatus `json:"status"`
+	SteeredCount int                                `json:"steered_count"`
+}
+
+// RoomQueuedMessageSteerResultStatus defines model for RoomQueuedMessageSteerResult.Status.
+type RoomQueuedMessageSteerResultStatus string
 
 // RoomReadState defines model for RoomReadState.
 type RoomReadState struct {

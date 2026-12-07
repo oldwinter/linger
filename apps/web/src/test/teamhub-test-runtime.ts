@@ -1651,6 +1651,25 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({ items: [] }))
+    .on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({ items: [] }))
+    .on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/steer",
+      ({ params }) => ({
+        message_id: params.messageId,
+        status: "steered" as const,
+        steered_count: 1,
+      }),
+    )
+    .on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel",
+      ({ params }) => ({
+        canceled_count: 1,
+        message_id: params.messageId,
+        status: "canceled" as const,
+      }),
+    )
     .on("GET", "/v0/rooms/{roomId}/work-items", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
     .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>

@@ -784,9 +784,13 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		body := args[4].(string)
 		st.messages[msgID] = body
 		now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+		deliveryMode, _ := args[8].(string)
+		if deliveryMode == "" {
+			deliveryMode = "queue"
+		}
 		return fakeRow{vals: []any{
 			msgID, st.tenantID, st.roomID, args[3].(string), body, args[5].([]byte),
-			args[6].(pgtype.Text), args[7].(string), now, pgtype.Text{}, pgtype.Text{},
+			args[6].(pgtype.Text), args[7].(string), deliveryMode, now, pgtype.Text{}, pgtype.Text{},
 		}}
 
 	case strings.Contains(sql, "-- name: AllocateRoomSeq "):

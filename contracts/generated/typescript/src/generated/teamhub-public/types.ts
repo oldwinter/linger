@@ -1633,6 +1633,63 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/queued-messages": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List unclaimed queued Human Messages waiting for an Agent in this Room or Thread */
+    get: operations["listRoomQueuedMessages"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/steer": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Promote an unclaimed queued Human Message to steer into the active running Run
+     * @description Moves an unclaimed queued Human Message from its queued Run into steering on each target Agent that currently has an active running Run, without creating a duplicate Room Message. When no target Agent has a running Run or the Message was already claimed, nothing is duplicated and the resulting status is reported.
+     */
+    post: operations["steerRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Cancel an unclaimed queued Human Message before an Agent claims it
+     * @description Withdraws an unclaimed queued Human Message from every queued Run waiting on it and records a Room Agent message cancellation so it is never re-queued. Other queued Messages and already-running Runs stay untouched.
+     */
+    post: operations["cancelRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/work-items": {
     parameters: {
       query?: never;
@@ -10035,6 +10092,11 @@ export interface components {
      * @enum {string}
      */
     MessageKind: "conversation" | "agent_runtime" | "room_notice";
+    /**
+     * @description How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+     * @enum {string}
+     */
+    MessageDeliveryMode: "queue" | "steer";
     ReferenceSegment: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -10557,6 +10619,7 @@ export interface components {
       room_seq?: number;
       author: components["schemas"]["ActorRef"];
       message_kind: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       /** @description Exact display text reconstructed by concatenating segment content in array order. */
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
@@ -10892,6 +10955,35 @@ export interface components {
        */
       status: "canceled" | "not_running";
     };
+    RoomQueuedMessage: {
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      raw_message: string;
+      author: components["schemas"]["ActorRef"];
+      /** @description Agents whose queued Local Run currently holds this unclaimed Message. */
+      target_agents: components["schemas"]["ActorRef"][];
+      /** @description Queued Local Run IDs holding this unclaimed Message. */
+      run_ids: string[];
+      /** @description True when at least one queued target Agent has an active running Run that can accept a steer. */
+      can_steer: boolean;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    RoomQueuedMessageList: {
+      /** @description Unclaimed queued Human conversation Messages waiting for an Agent in this Room or Thread, oldest first. */
+      items: components["schemas"]["RoomQueuedMessage"][];
+    };
+    RoomQueuedMessageSteerResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "steered" | "not_running" | "already_claimed" | "not_queued";
+      steered_count: number;
+    };
+    RoomQueuedMessageCancelResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "canceled" | "already_claimed" | "not_queued";
+      canceled_count: number;
+    };
     WorkItemPage: {
       items: components["schemas"]["WorkItem"][];
       page: components["schemas"]["PageMeta"];
@@ -11152,6 +11244,7 @@ export interface components {
     MessageCreateRequest: {
       /** @description Human Message creation only accepts conversation. TeamHub uses conversation when omitted. */
       message_kind?: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
       /** @description Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order. */
@@ -19045,6 +19138,82 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listRoomQueuedMessages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Unclaimed queued Human conversation Messages for a Room member, oldest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  steerRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Promotion outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageSteerResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  cancelRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancellation outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageCancelResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   listRoomWorkItems: {

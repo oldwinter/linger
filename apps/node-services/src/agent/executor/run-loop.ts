@@ -50,7 +50,7 @@ import {
   renderRuntimeContinuationReminder,
 } from "../prompt/inbox-notification.js";
 import { runPriorities, RunPriority } from "../../model-tasks.js";
-import { runKind } from "./run-kind.js";
+import { allowsSteerDelivery, runKind } from "./run-kind.js";
 
 /** The Run's own agent in `agent.model_request`; a sub-agent logs its id. */
 const MAIN_AGENT = "main";
@@ -693,13 +693,16 @@ export class RunLoop {
     expectedSourceInboxId?: string,
   ): Promise<void> {
     const intent = this.#activeRunIntent;
-    // A chat does not wait for a Meta Run that has not reached its Runtime,
-    // first or after a yield: the Run goes back to the queue and the chat is
-    // claimed first. A Run the Provider already started is steered instead.
+    const steerAllowed = allowsSteerDelivery(messages);
+    // A chat with explicit steer does not wait for a Meta Run that has not
+    // reached its Runtime, first or after a yield: the Run goes back to the
+    // queue and the chat is claimed first. A queued conversation message never
+    // preempts or raises the active Run's priority.
     // Capture nextActivation synchronously before queuing on #trustedSteerTail
     // so an activation completing before apply() still resolves to it.
     const preempt =
       intent !== null &&
+      steerAllowed &&
       this.#isMetaChat(messages) &&
       expectedSourceInboxId !== undefined &&
       intent.priority.value > runPriorities.chat &&
@@ -708,7 +711,7 @@ export class RunLoop {
         : undefined;
     if (preempt) {
       preempt.intent.preemption.abort(new LocalRunPreemptedError());
-    } else {
+    } else if (steerAllowed) {
       // Raised before the steer waits for the Provider, so a Run still
       // waiting for its place waits as what the steer needs.
       intent?.priority.raise(
@@ -2406,6 +2409,10 @@ export class RunLoop {
     },
   ): Promise<void> {
     const intent = preempt?.intent ?? this.#activeRunIntent;
+    if (!allowsSteerDelivery(messages)) {
+      await this.#enqueueSteer(groupId, messages);
+      return;
+    }
     if (!intent) {
       await this.#enqueueSteer(groupId, messages);
       return;

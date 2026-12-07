@@ -674,6 +674,7 @@ func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChat
 		posted.Message.ID, parent.TenantID, parent.ID,
 		pgtype.Int8{Int64: posted.RoomSeq, Valid: true},
 		posted.Message.RawMessage, segmentsJSON, posted.Message.MessageKind,
+		posted.Message.DeliveryMode,
 		pgtype.Text{}, pgtype.Text{},
 		pgtype.Text{String: cardTitle, Valid: true}, pgtype.Text{},
 		pgtype.Timestamptz{Time: posted.Message.CreatedAt, Valid: true},
