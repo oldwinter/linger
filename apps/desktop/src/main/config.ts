@@ -119,6 +119,18 @@ const desktopConfig = z.object({
     .max(64)
     .optional()
     .catch(undefined),
+  // Last completed desktop or V2 backend update install, used to enforce a
+  // post-install cooldown/coalescing window and log post-restart recovery.
+  lastUpdateInstall: z
+    .object({
+      version: z.string().min(1).max(64),
+      installedAt: z.string().min(1),
+      forced: z.boolean().optional(),
+      interruptedRuns: z.number().int().nonnegative().optional(),
+      recoveredAt: z.string().min(1).optional(),
+    })
+    .optional()
+    .catch(undefined),
   // Where Send Diagnostics uploads to (docs/diagnostics-upload.md); set by
   // hand for a self-hosted receiver. An invalid value is dropped, not the
   // whole file.

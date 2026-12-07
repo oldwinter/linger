@@ -9,7 +9,12 @@ import tls from "node:tls";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
+import {
+  DEFAULT_UPDATE_IDLE_TIMEOUT_MS,
+  createUpdateTransportFetch,
+  updateFetch,
+  type UpdateFetchResponseInfo,
+} from "./update-fetch.js";
 
 const servers: (http.Server | net.Server)[] = [];
 const openSockets = new Set<net.Socket>();
@@ -534,5 +539,78 @@ describe("updateFetch", () => {
     expect(await response.text()).toBe("socks-ok:/payload");
     expect(seenCommands).toEqual([0x01]);
     expect(relayedBytes).toBeGreaterThan(0);
+  });
+
+  it("createUpdateTransportFetch returns manual 3xx responses, reports response metadata, and applies login-shell proxy", async () => {
+    const targetUrl = await serve((request, response) => {
+      if (request.url === "/manifest") {
+        response.writeHead(302, {
+          location: "/release-assets/manifest.json",
+        });
+        response.end();
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: true }));
+    });
+    const proxyRequests: string[] = [];
+    const proxyUrl = await serve((request, response) => {
+      proxyRequests.push(request.url ?? "");
+      const forwarded = new URL(request.url ?? "");
+      const upstream = http.request(
+        {
+          hostname: forwarded.hostname,
+          port: forwarded.port,
+          path: `${forwarded.pathname}${forwarded.search}`,
+          method: request.method,
+          headers: request.headers,
+        },
+        (upstreamResponse) => {
+          response.writeHead(
+            upstreamResponse.statusCode ?? 502,
+            upstreamResponse.headers,
+          );
+          upstreamResponse.pipe(response);
+        },
+      );
+      request.pipe(upstream);
+    });
+
+    const observed: UpdateFetchResponseInfo[] = [];
+    const transportFetch = createUpdateTransportFetch({
+      loginShellEnv: Promise.resolve({ HTTP_PROXY: proxyUrl }),
+      resolveProxy: async () => "DIRECT",
+      onResponse: (info) => observed.push(info),
+    });
+
+    const redirectResponse = await transportFetch(`${targetUrl}/manifest`, {
+      redirect: "manual",
+    });
+    expect(redirectResponse.status).toBe(302);
+    expect(redirectResponse.headers.get("location")).toBe(
+      "/release-assets/manifest.json",
+    );
+    expect(proxyRequests).toEqual([`${targetUrl}/manifest`]);
+    expect(observed).toEqual([
+      {
+        url: `${targetUrl}/manifest`,
+        finalUrl: `${targetUrl}/manifest`,
+        status: 302,
+        redirectCount: 0,
+      },
+    ]);
+
+    const finalResponse = await transportFetch(
+      `${targetUrl}/release-assets/manifest.json`,
+      { redirect: "manual" },
+    );
+    expect(finalResponse.status).toBe(200);
+    expect(await finalResponse.json()).toEqual({ ok: true });
+    expect(observed.at(-1)).toEqual({
+      url: `${targetUrl}/release-assets/manifest.json`,
+      finalUrl: `${targetUrl}/release-assets/manifest.json`,
+      status: 200,
+      redirectCount: 0,
+    });
   });
 });

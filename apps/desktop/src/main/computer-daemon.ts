@@ -216,6 +216,11 @@ export const DAEMON_FEATURES = ["permissions.v1"];
 // Structured shutdown reason telling the daemon to cancel in-flight Operations
 // with this reason before exiting when the user picks "Quit and Stop Tasks".
 export const DAEMON_STOP_TASKS_SHUTDOWN_REASON = "desktop_quit_stop_tasks";
+// Structured shutdown reason telling the daemon that active Operations are
+// interrupted by an app update installation (not a user quit or removed Agent).
+export const DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON = "update_install";
+// Structured shutdown reason telling the daemon that the host app is restarting.
+export const DAEMON_HOST_RESTART_SHUTDOWN_REASON = "host_restart";
 
 // Structured shutdown reason used when rotating an attached Daemon to a newer
 // binary once active operations become idle after an update.
@@ -966,7 +971,7 @@ export class ComputerDaemonModule implements Module {
       return;
     }
     if (!child.detach) {
-      await this.#terminate();
+      await this.#terminate(DAEMON_HOST_RESTART_SHUTDOWN_REASON);
       this.#setState("stopped");
       return;
     }
@@ -1006,15 +1011,19 @@ export class ComputerDaemonModule implements Module {
       this.#cancelIdleRestart = undefined;
       this.#restartPending = false;
     }
-    const shutdownReason = this.#pendingShutdownReason;
+    const shutdownReason =
+      this.#pendingShutdownReason ??
+      (reason === "update" ? DAEMON_HOST_RESTART_SHUTDOWN_REASON : undefined);
     this.#pendingShutdownReason = undefined;
     await this.#terminate(shutdownReason);
     this.#setState("stopped");
   }
 
-  // Stops the daemon for an explicit "Quit and Stop Tasks" confirmation by
-  // sending the structured stop-tasks shutdown reason before closing stdin.
-  async stopTasksAndTerminate(): Promise<void> {
+  // Stops the daemon for an explicit "Quit and Stop Tasks" or force-update
+  // confirmation by sending a structured shutdown reason before closing stdin.
+  async stopTasksAndTerminate(
+    reason: string = DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+  ): Promise<void> {
     this.#stopping = true;
     this.#pendingBinaryRotation = false;
     for (const off of this.#unsubscribe.splice(0)) off();
@@ -1025,7 +1034,7 @@ export class ComputerDaemonModule implements Module {
       this.#restartPending = false;
     }
     this.#pendingShutdownReason = undefined;
-    await this.#terminate(DAEMON_STOP_TASKS_SHUTDOWN_REASON);
+    await this.#terminate(reason);
     this.#setState("stopped");
   }
 

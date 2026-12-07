@@ -2052,6 +2052,52 @@ describe("RemoteCodexProvider session compaction", () => {
     await run.wait();
     await provider.close();
   });
+
+  it.each(["update_install", "host_restart"] as const)(
+    "maps %s runner interruptions to ProviderRunInterruptedError with its cause",
+    async (code) => {
+      const cause = new RunnerOperationError(
+        code,
+        `interrupted by ${code}`,
+        false,
+      );
+      const dispatcher = new ScriptedDispatcher({ runError: cause });
+      const provider = createProvider(dispatcher);
+      const session = await provider.createSession(sessionOptions());
+      const run = await provider.startRun(
+        session,
+        { type: "text", text: "In-flight work" },
+        runSpec,
+      );
+      const rejected = await run.wait().catch((error: unknown) => error);
+      expect(rejected).toBeInstanceOf(ProviderRunInterruptedError);
+      expect((rejected as ProviderRunInterruptedError).cause).toBe(cause);
+      await provider.close();
+    },
+  );
+
+  it("maps retryable admission-stage EXECUTION_NOT_ADMITTED during restart drain to ProviderRunStartError(definitely_not_started)", async () => {
+    const cause = new RunnerOperationError(
+      "EXECUTION_NOT_ADMITTED",
+      "Local Computer is restarting (update_install)",
+      true,
+    );
+    const dispatcher = new ScriptedDispatcher({ runStartError: cause });
+    const provider = createProvider(dispatcher);
+    const session = await provider.createSession(sessionOptions());
+    const rejected = await provider
+      .startRun(
+        session,
+        { type: "text", text: "Queued during update" },
+        runSpec,
+      )
+      .catch((error: unknown) => error);
+    expect(rejected).toBeInstanceOf(ProviderRunStartError);
+    expect((rejected as ProviderRunStartError).effect).toBe(
+      "definitely_not_started",
+    );
+    await provider.close();
+  });
 });
 
 const createProvider = (

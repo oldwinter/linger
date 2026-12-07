@@ -479,6 +479,11 @@ export class RunnerOperations {
     this.owners.connections().assertCurrentConnection(connection);
     if (!connection.operationReconciled) {
       const abandoned = new Set<string>();
+      const retainedByDaemon = new Set(
+        connection.reportedActiveOperations.map(
+          (operation) => operation.operation_id,
+        ),
+      );
       for (const operation of this.retainedOperations(connection.runnerId)) {
         if (
           operation.terminal ||
@@ -488,7 +493,10 @@ export class RunnerOperations {
               connection.runnerId,
               operation.start.tenant_id,
               operation.start.agent_id,
-            ) ||
+            )
+        )
+          continue;
+        if (
           this.owners
             .lifecycle()
             .hasAssignedPlacement(
@@ -496,8 +504,25 @@ export class RunnerOperations {
               operation.start.tenant_id,
               operation.start.agent_id,
             )
-        )
+        ) {
+          // TeamHub still assigns this Agent to this Computer; its Runner was
+          // simply not yet resolvable from the initial runner.hello catalog
+          // (for example local or dynamic models arrive right after a host or
+          // update restart). Keep retained Operations alive, and if the Daemon
+          // lost the Operation across a restart, classify as host_restart
+          // instead of agent_moved.
+          if (retainedByDaemon.has(operation.start.operation_id)) {
+            continue;
+          }
+          await operation.abandon(
+            "host_restart",
+            "The Computer restarted before this Agent Runner finished re-initializing",
+            false,
+          );
+          abandoned.add(operation.start.operation_id);
+          this.#retireOperation(operation);
           continue;
+        }
         await operation.abandon(
           "agent_moved",
           "The Agent no longer runs on this Computer",
@@ -505,11 +530,6 @@ export class RunnerOperations {
         abandoned.add(operation.start.operation_id);
         this.#retireOperation(operation);
       }
-      const retainedByDaemon = new Set(
-        connection.reportedActiveOperations.map(
-          (operation) => operation.operation_id,
-        ),
-      );
       for (const operation of this.retainedOperations(connection.runnerId)) {
         for (const command of operation.reconnectCommands({
           retainedByDaemon: retainedByDaemon.has(operation.start.operation_id),

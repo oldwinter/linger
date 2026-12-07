@@ -27,12 +27,21 @@ const FORWARDED_HEADERS = [
 ] as const;
 const ALLOWED_REQUEST_HEADERS = new Set(["range", "if-range"]);
 
+export interface UpdateFetchResponseInfo {
+  readonly url: string;
+  readonly finalUrl: string;
+  readonly status: number;
+  readonly redirectCount: number;
+}
+
 export interface UpdateFetchOptions {
   readonly signal?: AbortSignal;
   readonly headers?: Readonly<Record<string, string>>;
   readonly idleTimeoutMs?: number;
+  readonly redirect?: "follow" | "manual";
   readonly resolveProxy?: (url: string) => Promise<string>;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly onResponse?: (info: UpdateFetchResponseInfo) => void;
 }
 
 type ProxyRoute =
@@ -114,6 +123,7 @@ function assertAllowedUpdateUrl(
 
 function copySafeHeaders(
   incoming: http.IncomingHttpHeaders,
+  includeLocation = false,
 ): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const name of FORWARDED_HEADERS) {
@@ -122,6 +132,12 @@ function copySafeHeaders(
       headers[name] = raw;
     } else if (Array.isArray(raw) && raw.length > 0 && raw[0]) {
       headers[name] = raw.join(", ");
+    }
+  }
+  if (includeLocation) {
+    const rawLocation = incoming.location;
+    if (typeof rawLocation === "string" && rawLocation.length > 0) {
+      headers.location = rawLocation;
     }
   }
   return headers;
@@ -892,7 +908,7 @@ export async function updateFetch(
     );
     const status = response.statusCode ?? 0;
     const location = response.headers.location;
-    if (REDIRECTS.has(status) && location) {
+    if (REDIRECTS.has(status) && location && options.redirect !== "manual") {
       response.destroy();
       if (redirects >= MAX_REDIRECTS)
         throw new Error(`${url.pathname} redirected too many times`);
@@ -906,6 +922,12 @@ export async function updateFetch(
       response.destroy();
       throw new Error(`${target.pathname} returned ${status}`);
     }
+    options.onResponse?.({
+      url: url.toString(),
+      finalUrl: target.toString(),
+      status,
+      redirectCount: redirects,
+    });
     const hasBody = status < 300 && status !== 204 && status !== 205;
     if (!hasBody) response.destroy();
     return new Response(
@@ -913,8 +935,113 @@ export async function updateFetch(
       {
         status,
         statusText: response.statusMessage,
-        headers: copySafeHeaders(response.headers),
+        headers: copySafeHeaders(
+          response.headers,
+          options.redirect === "manual" && REDIRECTS.has(status),
+        ),
       },
     );
   }
+}
+
+export interface UpdateTransportFetchOptions {
+  readonly resolveProxy?: (url: string) => Promise<string>;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly loginShellEnv?: Promise<
+    Readonly<Record<string, string>> | undefined
+  >;
+  readonly loginShellTimeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+  readonly onResponse?: (info: UpdateFetchResponseInfo) => void;
+}
+
+function headerRecordFromInit(
+  headers: HeadersInit | undefined,
+): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const record: Record<string, string> = {};
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      record[key] = value;
+    });
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) {
+      record[key] = value;
+    }
+  } else {
+    for (const [key, value] of Object.entries(headers)) {
+      if (value !== undefined) record[key] = value;
+    }
+  }
+  return Object.keys(record).length > 0 ? record : undefined;
+}
+
+/**
+ * Wraps `updateFetch` (Node `node:http`/`node:https` with hop-by-hop redirect
+ * validation, anti-SSRF checks, and PAC/HTTP-CONNECT/SOCKS5 proxy support) as
+ * a `typeof fetch` for callers such as `BundleUpdaterModule` that must not be
+ * wired to Electron's `net.fetch` under `redirect: "manual"`.
+ */
+export function createUpdateTransportFetch(
+  options: UpdateTransportFetchOptions = {},
+): typeof fetch {
+  const baseEnv = options.env ?? process.env;
+  const shellTimeoutMs =
+    options.loginShellTimeoutMs ?? PROXY_RESOLVE_TIMEOUT_MS;
+  let resolvedShellEnv: Readonly<Record<string, string>> | undefined;
+  let shellSettled = options.loginShellEnv === undefined;
+  let initialShellWait: Promise<void> | undefined;
+
+  const mergedEnv = async (): Promise<
+    Readonly<Record<string, string | undefined>>
+  > => {
+    if (!shellSettled && options.loginShellEnv) {
+      if (!initialShellWait) {
+        const observed = options.loginShellEnv.then(
+          (value) => {
+            resolvedShellEnv = value;
+            shellSettled = true;
+          },
+          () => {
+            shellSettled = true;
+          },
+        );
+        initialShellWait = new Promise<void>((resolve) => {
+          let done = false;
+          const finish = (): void => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, shellTimeoutMs);
+          timer.unref?.();
+          void observed.then(finish, finish);
+        });
+      }
+      await initialShellWait;
+    }
+    if (!resolvedShellEnv) return baseEnv;
+    return { ...resolvedShellEnv, ...baseEnv };
+  };
+
+  return async (input, init) => {
+    const targetUrl =
+      input instanceof URL
+        ? input
+        : new URL(typeof input === "string" ? input : input.url);
+    const env = await mergedEnv();
+    const headers = headerRecordFromInit(init?.headers);
+    return updateFetch(targetUrl, {
+      ...(init?.signal ? { signal: init.signal } : {}),
+      ...(headers ? { headers } : {}),
+      ...(init?.redirect === "manual" ? { redirect: "manual" } : {}),
+      ...(options.idleTimeoutMs !== undefined
+        ? { idleTimeoutMs: options.idleTimeoutMs }
+        : {}),
+      ...(options.resolveProxy ? { resolveProxy: options.resolveProxy } : {}),
+      ...(options.onResponse ? { onResponse: options.onResponse } : {}),
+      env,
+    });
+  };
 }

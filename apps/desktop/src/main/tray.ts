@@ -487,7 +487,12 @@ export class TrayModule implements Module, DesktopTrayHost {
         );
         const bundleUpdater =
           this.#optional<BundleUpdaterModule>("BundleUpdater");
-        void installDesktopUpdate({ updater, orchestrator, bundleUpdater });
+        void installDesktopUpdate({
+          updater,
+          orchestrator,
+          bundleUpdater,
+          userInitiated: true,
+        });
         break;
       }
       case "install-update-now": {
@@ -502,6 +507,7 @@ export class TrayModule implements Module, DesktopTrayHost {
           orchestrator,
           bundleUpdater,
           force: true,
+          userInitiated: true,
         });
         break;
       }

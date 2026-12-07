@@ -14,6 +14,11 @@ const DEFAULT_TIMEOUT_MS = 2_500;
 const DEFAULT_MAX_ROOMS = 50;
 const MAX_CONCURRENCY = 6;
 
+export type StopActiveRoomRunsReason =
+  | "desktop_quit"
+  | "update_install"
+  | "host_restart";
+
 export interface StopActiveRoomRunsOptions {
   readonly serverUrl: string | undefined;
   readonly tenantId: string | undefined;
@@ -23,6 +28,7 @@ export interface StopActiveRoomRunsOptions {
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly maxRooms?: number;
+  readonly reason?: StopActiveRoomRunsReason;
 }
 
 export interface StopActiveRoomRunsResult {
@@ -30,23 +36,38 @@ export interface StopActiveRoomRunsResult {
   readonly runsCancelRequested: number;
 }
 
+function requestIdPrefixFor(
+  reason: StopActiveRoomRunsReason | undefined,
+): string {
+  switch (reason) {
+    case "update_install":
+      return "desktop-update-install";
+    case "host_restart":
+      return "desktop-host-restart";
+    default:
+      return "desktop-quit";
+  }
+}
+
 /**
  * Best-effort cancels queued and running Room Runs through TeamHub when the
- * user confirms "Quit and Stop Tasks", so queued Runs do not resume when the
- * app reopens. Deliberately does not call the background-task cancel endpoint,
- * which enqueues a hidden Meta callback Run; active delegated Task Runs are
- * stopped directly by the Daemon's structured stop-tasks drain instead.
+ * user confirms "Quit and Stop Tasks" or a force-install update stops tasks
+ * before restarting, so queued Runs do not resume unexpectedly. Deliberately
+ * does not call the background-task cancel endpoint, which enqueues a hidden
+ * Meta callback Run; active delegated Task Runs are stopped directly by the
+ * Daemon's structured shutdown drain instead.
  */
 export async function stopActiveRoomRunsBeforeQuit(
   options: StopActiveRoomRunsOptions,
 ): Promise<StopActiveRoomRunsResult> {
-  const { serverUrl, tenantId } = options;
+  const { serverUrl, tenantId, reason } = options;
   if (!serverUrl || !tenantId) {
     return { roomsChecked: 0, runsCancelRequested: 0 };
   }
   const fetchFn = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRooms = options.maxRooms ?? DEFAULT_MAX_ROOMS;
+  const requestIdPrefix = requestIdPrefixFor(reason);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let roomsChecked = 0;
@@ -90,6 +111,7 @@ export async function stopActiveRoomRunsBeforeQuit(
             roomId,
             headers,
             controller.signal,
+            requestIdPrefix,
           );
           runsCancelRequested += canceled;
         }
@@ -99,6 +121,7 @@ export async function stopActiveRoomRunsBeforeQuit(
     options.log.info("desktop.stop_tasks_completed", {
       rooms_checked: roomsChecked,
       runs_cancel_requested: runsCancelRequested,
+      ...(reason ? { reason } : {}),
     });
     return { roomsChecked, runsCancelRequested };
   } catch (error) {
@@ -106,6 +129,7 @@ export async function stopActiveRoomRunsBeforeQuit(
       error: error instanceof Error ? error.message : String(error),
       rooms_checked: roomsChecked,
       runs_cancel_requested: runsCancelRequested,
+      ...(reason ? { reason } : {}),
     });
     return { roomsChecked, runsCancelRequested };
   } finally {
@@ -167,6 +191,7 @@ async function cancelActiveRunsInRoom(
   roomId: string,
   headers: Readonly<Record<string, string>>,
   signal: AbortSignal,
+  requestIdPrefix: string,
 ): Promise<number> {
   const encodedRoom = encodeURIComponent(roomId);
   const list = await fetchJson<RoomRunStatusList>(
@@ -192,7 +217,7 @@ async function cancelActiveRunsInRoom(
   await Promise.allSettled(
     activeRunIds.map(async (runId) => {
       const body: RoomRunCancelRequest = {
-        request_id: `desktop-quit-${randomUUID()}`,
+        request_id: `${requestIdPrefix}-${randomUUID()}`,
       };
       const response = await fetchFn(
         `${base}/v0/rooms/${encodedRoom}/runs/${encodeURIComponent(runId)}/cancel`,

@@ -723,17 +723,23 @@ export class RunnerOperationState {
 
   /**
    * Ends the Operation here without waiting for its Computer: its Agent is no
-   * longer placed there, so nothing it reports later is applied. The Computer
-   * is asked to cancel it once.
+   * longer placed there (or the host restarted before the Runner re-initialized),
+   * so nothing it reports later is applied. The Computer is asked to cancel it once.
    */
-  async abandon(code: string, message: string): Promise<void> {
+  async abandon(
+    code: string,
+    message: string,
+    retryable = false,
+  ): Promise<void> {
     // Release any push() blocked on event-queue backpressure before entering
     // #serialize so abandonment cannot deadlock the Operation or WebSocket drain.
     this.#events.close();
     await this.#serialize(async () => {
       if (this.#terminal) return;
       this.#complete(() =>
-        this.#outcome.reject(new RunnerOperationError(code, message, false)),
+        this.#outcome.reject(
+          new RunnerOperationError(code, message, retryable),
+        ),
       );
       void this.#send(createCancel(this.start, this.#createId(), code)).catch(
         () => undefined,

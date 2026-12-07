@@ -22,7 +22,8 @@ import { describe, expect, it, vi } from "vitest";
 import { ZipFile } from "yazl";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
-import type { DesktopConfig } from "./config.js";
+import { ConfigStore, type DesktopConfig } from "./config.js";
+import { EventBus, ModuleHost } from "./modules.js";
 import { createProxiedFetch } from "./system-proxy.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
 import { updateFetch } from "./update-fetch.js";
@@ -458,7 +459,14 @@ describe("UpdaterModule", () => {
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toEqual({
         event: "update.check_failed",
-        fields: { error: "TypeError: fetch failed", retry_ms: 5 * 60_000 },
+        fields: {
+          error: "TypeError: fetch failed",
+          error_category: "network",
+          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          host: "github.com",
+          consecutive_failures: 1,
+          retry_ms: 5 * 60_000,
+        },
       });
 
       // 2nd failure at +5m -> next retry in 10m; identical error is deduplicated.
@@ -484,6 +492,10 @@ describe("UpdaterModule", () => {
         event: "update.check_failed",
         fields: {
           error: "Error: timed out",
+          error_category: "timeout",
+          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          host: "github.com",
+          consecutive_failures: 4,
           retry_ms: 40 * 60_000,
           suppressed_failures: 2,
         },
@@ -510,7 +522,14 @@ describe("UpdaterModule", () => {
       expect(warnings).toHaveLength(3);
       expect(warnings[2]).toEqual({
         event: "update.check_failed",
-        fields: { error: "TypeError: fetch failed", retry_ms: 5 * 60_000 },
+        fields: {
+          error: "TypeError: fetch failed",
+          error_category: "network",
+          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          host: "github.com",
+          consecutive_failures: 1,
+          retry_ms: 5 * 60_000,
+        },
       });
 
       warnSpy.mockRestore();
@@ -4621,6 +4640,308 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     } finally {
       await host.stop("quit");
     }
+  });
+
+  it("persists lastUpdateInstall, enforces cooldown against consecutive forced kills, coalesces startup checks, allows explicit user override, and logs full lifecycle", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = Date.parse("2026-12-07T18:16:00.000Z");
+      vi.setSystemTime(nowMs);
+      const feed36 = release("0.3.6");
+      const feed37 = release("0.3.7");
+      const applications = tempDirectory();
+      const bundle = path.join(applications, "LingerX.app");
+      mkdirSync(path.join(bundle, "Contents", "MacOS"), { recursive: true });
+      writeFileSync(path.join(bundle, "Contents", "Info.plist"), "0.3.5");
+      writeFileSync(path.join(bundle, "Contents", "MacOS", "LingerX"), "bin");
+      const downloads = tempDirectory();
+      const logs = tempDirectory();
+      const configPath = path.join(tempDirectory(), "config.json");
+
+      const firstInfoEvents: Array<{
+        event: string;
+        fields?: Record<string, unknown>;
+      }> = [];
+      let restarts = 0;
+      const stopTasks1 = vi.fn(async () => ({
+        roomsChecked: 4,
+        runsCancelRequested: 6,
+      }));
+      let runningCount = 6;
+      const makeRuntimeStub = (bus: EventBus) => ({
+        name: "ComputerDaemon",
+        dependsOn: [],
+        start: async () => {},
+        stop: async () => {},
+        running: () => runningCount,
+        setRunning: (n: number) => {
+          runningCount = n;
+          bus.emit("runtime.activity", n);
+        },
+      });
+
+      const firstConfig = new ConfigStore(configPath, {
+        autoInstallUpdatesWhenIdle: false,
+      });
+      const firstBus = new EventBus();
+      const firstRuntime = makeRuntimeStub(firstBus);
+      const firstUpdater = new UpdaterModule({
+        version: "0.3.5",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: bundle },
+        downloadDirectory: downloads,
+        logDirectory: logs,
+        restart: async () => {
+          restarts += 1;
+        },
+        quit: async () => {},
+        stopTasksBeforeUpdate: stopTasks1,
+        openExternal: async () => {},
+        fetch: feed36.fetch,
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        verifyMacAppSignature: async () => {},
+        publicKey: feed36.publicKey,
+        checkDelayMs: 60_000,
+        cleanupDelayMs: 60_000,
+        updateCooldownMs: 10 * 60_000,
+        now: () => nowMs,
+      });
+      const firstHost = new ModuleHost(
+        [stubModule("Config"), firstRuntime, firstUpdater],
+        {
+          config: firstConfig,
+          log: {
+            info: (event: string, fields?: Record<string, unknown>) =>
+              firstInfoEvents.push({ event, fields }),
+            warn: () => {},
+            error: () => {},
+          },
+          bus: firstBus,
+        },
+      );
+      await firstHost.start();
+      await firstUpdater.check();
+      await firstUpdater.install({ force: true, userInitiated: true });
+      expect(stopTasks1).toHaveBeenCalledOnce();
+      expect(restarts).toBe(1);
+      expect(firstConfig.get().lastUpdateInstall).toMatchObject({
+        version: "0.3.6",
+        forced: true,
+        interruptedRuns: 6,
+      });
+      expect(firstInfoEvents.map((e) => e.event)).toEqual(
+        expect.arrayContaining([
+          "update.check_started",
+          "update.download_started",
+          "update.download_completed",
+          "update.ready",
+          "update.installing",
+          "update.stopping_tasks_for_force_install",
+        ]),
+      );
+      await firstHost.stop("update");
+
+      // Simulate restart into 0.3.6 just 10 seconds later while 0.3.7 is already published.
+      nowMs += 10_000;
+      vi.setSystemTime(nowMs);
+      const secondInfoEvents: Array<{
+        event: string;
+        fields?: Record<string, unknown>;
+      }> = [];
+      let secondRestarts = 0;
+      const stopTasks2 = vi.fn(async () => ({
+        roomsChecked: 2,
+        runsCancelRequested: 3,
+      }));
+      const secondConfig = new ConfigStore(configPath);
+      const secondBus = new EventBus();
+      runningCount = 5;
+      const secondRuntime = makeRuntimeStub(secondBus);
+      let automaticFetches = 0;
+      const secondUpdater = new UpdaterModule({
+        version: "0.3.6",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: bundle },
+        downloadDirectory: downloads,
+        logDirectory: logs,
+        restart: async () => {
+          secondRestarts += 1;
+        },
+        quit: async () => {},
+        stopTasksBeforeUpdate: stopTasks2,
+        openExternal: async () => {},
+        fetch: async (url, init) => {
+          automaticFetches += 1;
+          return feed37.fetch(url, init);
+        },
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        verifyMacAppSignature: async () => {},
+        publicKey: feed37.publicKey,
+        checkDelayMs: 60_000,
+        cleanupDelayMs: 60 * 60_000,
+        updateCooldownMs: 10 * 60_000,
+        now: () => nowMs,
+      });
+      const secondHost = new ModuleHost(
+        [stubModule("Config"), secondRuntime, secondUpdater],
+        {
+          config: secondConfig,
+          log: {
+            info: (event: string, fields?: Record<string, unknown>) =>
+              secondInfoEvents.push({ event, fields }),
+            warn: () => {},
+            error: () => {},
+          },
+          bus: secondBus,
+        },
+      );
+      await secondHost.start();
+
+      // Startup records post-restart recovery and defers automatic check across cooldown.
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.post_restart_completed",
+          fields: expect.objectContaining({
+            version: "0.3.6",
+            installed_version: "0.3.6",
+            forced: true,
+            interrupted_runs: 6,
+          }),
+        }),
+      );
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.check_deferred_cooldown",
+        }),
+      );
+      expect(secondConfig.get().lastUpdateInstall?.recoveredAt).toBeTruthy();
+
+      // 2 minutes after restart, automatic check has NOT run yet (coalesced across 10m cooldown).
+      nowMs += 120_000;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(automaticFetches).toBe(0);
+
+      // Even if a manual check stages 0.3.7 during cooldown, a non-user-initiated
+      // force install is deferred instead of killing running tasks.
+      await secondUpdater.check();
+      expect(secondUpdater.state()).toEqual({
+        kind: "ready",
+        version: "0.3.7",
+      });
+      await secondUpdater.install({ force: true });
+      expect(secondUpdater.state()).toEqual({
+        kind: "waiting",
+        version: "0.3.7",
+      });
+      expect(stopTasks2).not.toHaveBeenCalled();
+      expect(secondRestarts).toBe(0);
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.install_deferred_cooldown",
+          fields: expect.objectContaining({
+            version: "0.3.7",
+            last_version: "0.3.6",
+            forced: true,
+          }),
+        }),
+      );
+
+      // Explicit user-initiated "Stop Tasks & Update Now" can still bypass cooldown.
+      await secondUpdater.install({ force: true, userInitiated: true });
+      expect(stopTasks2).toHaveBeenCalledOnce();
+      expect(secondRestarts).toBe(1);
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.cooldown_bypassed_by_user",
+          fields: expect.objectContaining({
+            version: "0.3.7",
+            last_version: "0.3.6",
+          }),
+        }),
+      );
+      await secondHost.stop("quit");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("escalates persistent update.check_failed errors after threshold and logs recovery", async () => {
+    const feed = release("0.16.7");
+    let fail = true;
+    const errors: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const infos: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const updater = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "download" },
+      downloadDirectory: path.join(tempDirectory(), "updates"),
+      logDirectory: path.join(tempDirectory(), "logs"),
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      fetch: async (url: URL) => {
+        if (fail) {
+          return new Response("forbidden", { status: 403 });
+        }
+        return feed.fetch(url);
+      },
+      publicKey: feed.publicKey,
+      checkDelayMs: 60 * 60_000,
+      failureEscalationThreshold: 3,
+    });
+    const host = testHost([
+      stubModule("Config"),
+      stubModule("ComputerDaemon"),
+      updater,
+    ]);
+    vi.spyOn(host.ctx.log, "error").mockImplementation((event, fields) => {
+      errors.push({ event, fields });
+    });
+    vi.spyOn(host.ctx.log, "info").mockImplementation((event, fields) => {
+      infos.push({ event, fields });
+    });
+    await host.start();
+
+    await updater.check();
+    await updater.check();
+    expect(errors).toHaveLength(0);
+    await updater.check();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toEqual({
+      event: "update.check_escalated",
+      fields: expect.objectContaining({
+        error_category: "http_403",
+        http_status: 403,
+        host: "github.com",
+        consecutive_failures: 3,
+        threshold: 3,
+      }),
+    });
+
+    fail = false;
+    await updater.check();
+    expect(infos).toContainEqual(
+      expect.objectContaining({
+        event: "update.check_recovered",
+        fields: expect.objectContaining({ previous_failures: 3 }),
+      }),
+    );
+    await host.stop("quit");
   });
 });
 

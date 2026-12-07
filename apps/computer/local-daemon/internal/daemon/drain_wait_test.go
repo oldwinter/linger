@@ -145,3 +145,100 @@ func TestDrainAndWaitDeliversStructuredStopReasonAndWaitsForAck(t *testing.T) {
 		t.Fatalf("cancelled reason = %q, want %q", payload.Reason, DesktopQuitStopTasksReason)
 	}
 }
+
+func TestDrainWithUpdateInstallRejectsNewStartsAsRetryableNotAdmitted(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeStart := daemonOperationStart("operation-active-update", "agent-1")
+	lateStart := daemonOperationStart("operation-during-drain", "agent-1")
+	lateStart.ExecutionContextKey = "context-other"
+	stream := &ackingDrainStream{
+		start:  activeStart,
+		recvCh: make(chan protocol.Command, 8),
+	}
+	stream.recvCh <- protocol.Command{Type: protocol.CommandRunnerWelcome, ConnectionEpoch: 1}
+	stream.recvCh <- activeStart
+	started := make(chan struct{})
+
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		ControlPlane:      drainTestControlPlane{stream: stream},
+		IdentityStore:     fakeStore{value: device},
+		OperationResolver: fakeOperationResolver{},
+		Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+			return cancellableDrainBackend{started: started}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- d.runConnection(runCtx, device)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Operation did not start its Provider")
+	}
+	awaitOperationStarted(t, d)
+
+	drainCtx, cancelDrain := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelDrain()
+	d.DrainAndWait(drainCtx, UpdateInstallShutdownReason)
+
+	// A new operation.start arriving while draining for update_install must be
+	// refused at admission as retryable EXECUTION_NOT_ADMITTED without mutating
+	// the ledger.
+	if err := d.handleOperationStart(t.Context(), stream, lateStart); err != nil {
+		t.Fatalf("handleOperationStart during update_install drain returned error: %v", err)
+	}
+	if unacked := d.ledger.Unacknowledged(); unacked != 0 {
+		t.Fatalf("unacknowledged ledger entries = %d, want 0", unacked)
+	}
+
+	cancelRun()
+	<-runDone
+
+	var cancelledReason string
+	var rejectedPayload struct {
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		Retryable bool   `json:"retryable"`
+	}
+	var sawRejected bool
+	for _, event := range stream.snapshotEvents() {
+		if event.OperationID == activeStart.OperationID && event.Type == protocol.EventOperationCancelled {
+			var payload struct {
+				Reason string `json:"reason"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatalf("unmarshal cancelled payload: %v", err)
+			}
+			cancelledReason = payload.Reason
+		}
+		if event.OperationID == lateStart.OperationID && event.Type == protocol.EventOperationFailed {
+			if event.Stage != "operation_admission" || event.Sequence != 1 {
+				t.Fatalf("unexpected admission rejection envelope: stage=%q seq=%d", event.Stage, event.Sequence)
+			}
+			if err := json.Unmarshal(event.Payload, &rejectedPayload); err != nil {
+				t.Fatalf("unmarshal failed payload: %v", err)
+			}
+			sawRejected = true
+		}
+	}
+	if cancelledReason != UpdateInstallShutdownReason {
+		t.Fatalf("cancelled reason = %q, want %q", cancelledReason, UpdateInstallShutdownReason)
+	}
+	if !sawRejected {
+		t.Fatalf("expected retryable EXECUTION_NOT_ADMITTED event for lateStart, got %+v", stream.snapshotEvents())
+	}
+	if rejectedPayload.Code != "EXECUTION_NOT_ADMITTED" || !rejectedPayload.Retryable {
+		t.Fatalf("unexpected admission rejection payload: %+v", rejectedPayload)
+	}
+}

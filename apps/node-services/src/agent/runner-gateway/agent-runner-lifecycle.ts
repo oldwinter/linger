@@ -142,7 +142,6 @@ export class AgentRunnerLifecycle {
    */
   async noteAgentPlacement(agentId: string, computerId: string): Promise<void> {
     await this.runAgentMutation(agentId, async () => {
-      this.#deleteRawPlacement(agentId, undefined);
       await this.#leaveOtherComputers(agentId, computerId);
     });
   }

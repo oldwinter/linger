@@ -186,7 +186,7 @@ export class RunnerLocalModels {
     private readonly context: RunnerGatewayContext,
     private readonly owners: Pick<
       RunnerGatewayControllers,
-      "connections" | "queue"
+      "connections" | "lifecycle" | "queue"
     >,
   ) {
     this.#snapshotRelay = new RunnerSnapshotRelay(
@@ -218,6 +218,15 @@ export class RunnerLocalModels {
       computerId: connection.runnerId,
       runtimeType: "pi",
     });
+    void this.owners
+      .lifecycle()
+      .refreshComputerPlacements(connection.runnerId)
+      .catch((error: unknown) => {
+        logAgentEvent("warn", "runner.local_models.refresh_placements_failed", {
+          runnerId: connection.runnerId,
+          error,
+        });
+      });
     this.#notifySnapshotWaiters(connection);
     this.#snapshotRelay.enqueue(connection.runnerId, frame.local_models);
   }
