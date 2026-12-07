@@ -203,5 +203,23 @@ describe("RecallStore", () => {
     });
     expect(searchRes.total).toBe(1);
     expect(searchRes.items).toHaveLength(1);
+
+    // Search tokenizes CJK OCR text via bigrams and supports updating indexingMode.
+    const cjkStore = new RecallStore({ dataDir: tempDirectory() });
+    expect(cjkStore.config().indexingMode).toBe("native_ocr");
+    cjkStore.updateConfig({ indexingMode: "local_vlm" });
+    expect(cjkStore.config().indexingMode).toBe("local_vlm");
+    const invoiceText = "\u53d1\u7968\u62a5\u9500\u6e05\u5355";
+    const designText = "\u67b6\u6784\u8bbe\u8ba1\u6587\u6863";
+    cjkStore.insertRecord({
+      ...makeRecord("rec-cjk-1", "2026-12-01T10:00:00Z"),
+      extracted_text: invoiceText,
+    });
+    cjkStore.insertRecord({
+      ...makeRecord("rec-cjk-2", "2026-12-01T10:05:00Z"),
+      extracted_text: designText,
+    });
+    const cjkHit = cjkStore.search({ query: "\u53d1\u7968\u62a5\u9500" });
+    expect(cjkHit.items.map((item) => item.id)).toEqual(["rec-cjk-1"]);
   });
 });

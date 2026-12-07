@@ -436,7 +436,7 @@ export const DEFAULT_SENTINEL_CONFIG: SentinelConfig = {
     browser: false,
   },
   localModelUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
-  localModelId: "qwen2.5:1.5b",
+  localModelId: "auto",
   modelTimeoutMs: 6_000,
   confidenceThreshold: 0.65,
   defaultRuleCooldownMs: 5 * 60_000,
