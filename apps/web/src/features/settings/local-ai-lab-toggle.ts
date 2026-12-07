@@ -3,7 +3,6 @@ import { useSyncExternalStore } from "react";
 export const LOCAL_AI_LAB_STORAGE_KEY = "linger.settings.local_ai_lab";
 
 export const LOCAL_AI_LAB_PATHS = [
-  "local-arena",
   "privacy-router",
   "ambient-recall",
   "model-arena",

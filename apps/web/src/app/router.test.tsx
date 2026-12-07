@@ -218,6 +218,37 @@ describe("Web app route contract", () => {
     );
   });
 
+  it("redirects retired settings/local-arena URLs to settings/model-arena with query params", async () => {
+    const routes = createAppRoutes(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      createTestTeamHubRuntime(),
+    );
+    const matched = matchRoutes(routes, "/t/tenant-a/settings/local-arena");
+    const route = matched?.at(-1)?.route;
+    expect(route?.path).toBe("local-arena");
+    const loader = route?.loader as LoaderFunction;
+    let thrown: unknown;
+    try {
+      await loader({
+        context: new RouterContextProvider(),
+        params: { tenantId: "tenant-a" },
+        pattern: "/t/:tenantId/settings/local-arena",
+        request: new Request(
+          "http://localhost/t/tenant-a/settings/local-arena?computer=comp-1",
+        ),
+        url: new URL(
+          "http://localhost/t/tenant-a/settings/local-arena?computer=comp-1",
+        ),
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Response);
+    expect((thrown as Response).headers.get("Location")).toBe(
+      "/t/tenant-a/settings/model-arena?computer=comp-1",
+    );
+  });
+
   it("attaches full-page error boundaries to public standalone routes and labels initial loading for Linger", () => {
     const routes = createAppRoutes(
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),
