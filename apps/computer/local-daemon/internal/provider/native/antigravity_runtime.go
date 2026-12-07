@@ -142,6 +142,28 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("Antigravity requires a non-empty prompt")
 	}
+	if spec.Model != "" && spec.Model != antigravityDefaultModel && !ValidAntigravityModelID(spec.Model) {
+		offeredCount := len(spec.OfferedModels)
+		msg := FormatAntigravityModelNotOffered(spec.Model, spec.OfferedModels)
+		if r.profile.Logger != nil {
+			r.profile.Logger.Warn("antigravity.model.not_offered",
+				"provider", "antigravity",
+				"requested_model", spec.Model,
+				"offered_models_count", offeredCount,
+				"failure_code", "model_not_offered",
+				"source", "syntax",
+			)
+		}
+		return antigravitySettledRun(Outcome{
+			Status:             statusFailed,
+			FailureCode:        "model_not_offered",
+			Error:              msg,
+			PublicDetail:       msg,
+			ModelRejected:      true,
+			OfferedModelsCount: &offeredCount,
+			ExitConfirmed:      true,
+		}), nil
+	}
 	mcpConfig := mcpNamespace(spec.MCPServers)
 	directServers, err := acpMCPServers(mcpConfig)
 	if err != nil {
@@ -889,6 +911,85 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			ElapsedMs:    time.Since(started).Milliseconds(),
 		}
 	}
+	modelNotOffered := func(requested string, offered []string, defaultModel, source string, rawErr error) Outcome {
+		suggestions := offered
+		offeredCount := len(offered)
+		if len(suggestions) == 0 && len(spec.OfferedModels) > 0 {
+			suggestions = spec.OfferedModels
+			offeredCount = len(spec.OfferedModels)
+		}
+		msg := FormatAntigravityModelNotOffered(requested, suggestions)
+		attrs := []any{
+			"provider", "antigravity",
+			"requested_model", requested,
+			"offered_models_count", offeredCount,
+			"failure_code", "model_not_offered",
+			"source", source,
+		}
+		if defaultModel != "" {
+			attrs = append(attrs, "default_model", defaultModel)
+		}
+		if len(suggestions) > 0 {
+			attrs = append(attrs, "offered_models", suggestions)
+		}
+		if rawErr != nil {
+			attrs = append(attrs, "raw_error", rawErr.Error())
+		}
+		t.logSessionEvent(slog.LevelWarn, "antigravity.model.not_offered", attrs...)
+		return Outcome{
+			Status:             statusFailed,
+			FailureCode:        "model_not_offered",
+			Error:              msg,
+			PublicDetail:       msg,
+			ModelRejected:      true,
+			OfferedModelsCount: &offeredCount,
+			ElapsedMs:          time.Since(started).Milliseconds(),
+		}
+	}
+	thinkingLevelNotOffered := func(requested string, offered []string, source string, rawErr error) Outcome {
+		msg := formatAntigravityThinkingLevelNotOffered(requested, offered)
+		attrs := []any{
+			"provider", "antigravity",
+			"requested_effort", requested,
+			"offered_efforts_count", len(offered),
+			"failure_code", "model_not_offered",
+			"source", source,
+		}
+		if rawErr != nil {
+			attrs = append(attrs, "raw_error", rawErr.Error())
+		}
+		t.logSessionEvent(slog.LevelWarn, "antigravity.thinking_level.not_offered", attrs...)
+		return Outcome{
+			Status:       statusFailed,
+			FailureCode:  "model_not_offered",
+			Error:        msg,
+			PublicDetail: msg,
+			ElapsedMs:    time.Since(started).Milliseconds(),
+		}
+	}
+	optionFailed := func(kind, value string, offered []string, defaultModel string, err error) Outcome {
+		code, diag := acpOptionFailureDiagnostics(err)
+		if code == "model_not_offered" {
+			if kind == "model" {
+				return modelNotOffered(value, offered, defaultModel, "acp_reject", err)
+			}
+			return thinkingLevelNotOffered(value, offered, "acp_reject", err)
+		}
+		fallback := "Antigravity could not apply the selected model"
+		label := "model"
+		if kind == "thought_level" {
+			fallback = "Antigravity could not apply the selected thinking level"
+			label = "thinking level"
+		}
+		return Outcome{
+			Status:       statusFailed,
+			FailureCode:  code,
+			Error:        "Antigravity " + label + " " + value + " could not be selected: " + err.Error(),
+			PublicDetail: acpPublicErrorMessage(fallback, err),
+			Diagnostics:  diag,
+			ElapsedMs:    time.Since(started).Milliseconds(),
+		}
+	}
 	buildSessionParams := func(mcpServers []any, resumeID string) map[string]any {
 		if mcpServers == nil {
 			mcpServers = []any{}
@@ -1046,6 +1147,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		defaultModel := acpConfigValue(session.ConfigOptions, "model")
 		defaultEffort := acpConfigValue(session.ConfigOptions, "thought_level")
+		offeredModels, offeredPairs, offeredEfforts := antigravitySessionOfferedOptions(session)
 		t.mu.Lock()
 		t.sessionID = sessionID
 		t.mu.Unlock()
@@ -1055,6 +1157,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.proc.systemPromptHash = antigravityPromptHash(spec.SystemPrompt)
 		t.proc.defaultModel = defaultModel
 		t.proc.defaultEffort = defaultEffort
+		t.proc.offeredModels = slices.Clone(offeredModels)
+		t.proc.offeredModelPairs = slices.Clone(offeredPairs)
+		t.proc.offeredEfforts = slices.Clone(offeredEfforts)
 		t.proc.appliedModel = defaultModel
 		t.proc.appliedEffort = defaultEffort
 		t.proc.explicitModelSet = false
@@ -1062,19 +1167,29 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.proc.mu.Unlock()
 
 		if spec.Model != "" && spec.Model != antigravityDefaultModel {
+			if !antigravitySessionOffersModel(offeredModels, offeredPairs, spec.Model) {
+				return modelNotOffered(spec.Model, offeredModels, defaultModel, "session_config", nil)
+			}
 			options, err := t.configure(sessionID, "model", spec.Model)
 			if err != nil {
-				return failed(acpOptionFailure(err), "Antigravity model "+spec.Model+" could not be selected: "+err.Error())
+				return optionFailed("model", spec.Model, offeredModels, defaultModel, err)
+			}
+			if updatedEfforts := antigravityConfigOptionValues(options, "thought_level"); len(updatedEfforts) > 0 {
+				offeredEfforts = updatedEfforts
 			}
 			t.proc.mu.Lock()
 			t.proc.appliedModel = spec.Model
 			t.proc.explicitModelSet = true
 			t.proc.appliedEffort = acpConfigValue(options, "thought_level")
+			t.proc.offeredEfforts = slices.Clone(offeredEfforts)
 			t.proc.mu.Unlock()
 		}
 		if spec.Effort != "" {
+			if len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, spec.Effort) {
+				return thinkingLevelNotOffered(spec.Effort, offeredEfforts, "session_config", nil)
+			}
 			if _, err := t.configure(sessionID, "thought_level", spec.Effort); err != nil {
-				return failed(acpOptionFailure(err), "Antigravity thinking level "+spec.Effort+" could not be selected: "+err.Error())
+				return optionFailed("thought_level", spec.Effort, offeredEfforts, defaultModel, err)
 			}
 			t.proc.mu.Lock()
 			t.proc.appliedEffort = spec.Effort
@@ -1088,6 +1203,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		currentPromptHash := t.proc.systemPromptHash
 		defaultModel := t.proc.defaultModel
 		defaultEffort := t.proc.defaultEffort
+		offeredModels := slices.Clone(t.proc.offeredModels)
+		offeredPairs := slices.Clone(t.proc.offeredModelPairs)
+		offeredEfforts := slices.Clone(t.proc.offeredEfforts)
 		appliedModel := t.proc.appliedModel
 		appliedEffort := t.proc.appliedEffort
 		explicitModelSet := t.proc.explicitModelSet
@@ -1122,6 +1240,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				sessionID = freshSession.SessionID
 				defaultModel = acpConfigValue(freshSession.ConfigOptions, "model")
 				defaultEffort = acpConfigValue(freshSession.ConfigOptions, "thought_level")
+				offeredModels, offeredPairs, offeredEfforts = antigravitySessionOfferedOptions(freshSession)
 				appliedModel = defaultModel
 				appliedEffort = defaultEffort
 				explicitModelSet = false
@@ -1131,6 +1250,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				t.proc.systemPromptHash = wantPromptHash
 				t.proc.defaultModel = defaultModel
 				t.proc.defaultEffort = defaultEffort
+				t.proc.offeredModels = slices.Clone(offeredModels)
+				t.proc.offeredModelPairs = slices.Clone(offeredPairs)
+				t.proc.offeredEfforts = slices.Clone(offeredEfforts)
 				t.proc.appliedModel = appliedModel
 				t.proc.appliedEffort = appliedEffort
 				t.proc.explicitModelSet = false
@@ -1143,9 +1265,23 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				if json.Unmarshal(raw, &session) == nil && len(session.ConfigOptions) > 0 {
 					appliedModel = acpConfigValue(session.ConfigOptions, "model")
 					appliedEffort = acpConfigValue(session.ConfigOptions, "thought_level")
+					if refreshedModels, refreshedPairs, refreshedEfforts := antigravitySessionOfferedOptions(session); len(refreshedModels) > 0 || len(refreshedPairs) > 0 || len(refreshedEfforts) > 0 {
+						if len(refreshedModels) > 0 {
+							offeredModels = refreshedModels
+						}
+						if len(refreshedPairs) > 0 {
+							offeredPairs = refreshedPairs
+						}
+						if len(refreshedEfforts) > 0 {
+							offeredEfforts = refreshedEfforts
+						}
+					}
 				}
 				t.proc.mu.Lock()
 				t.proc.systemPromptHash = wantPromptHash
+				t.proc.offeredModels = slices.Clone(offeredModels)
+				t.proc.offeredModelPairs = slices.Clone(offeredPairs)
+				t.proc.offeredEfforts = slices.Clone(offeredEfforts)
 				t.proc.appliedModel = appliedModel
 				t.proc.appliedEffort = appliedEffort
 				t.proc.mu.Unlock()
@@ -1164,17 +1300,24 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		modelChanged := false
 		if targetModel != "" && targetModel != appliedModel {
+			if modelRequested && !antigravitySessionOffersModel(offeredModels, offeredPairs, targetModel) {
+				return modelNotOffered(targetModel, offeredModels, defaultModel, "session_config", nil)
+			}
 			options, err := t.configure(sessionID, "model", targetModel)
 			if err != nil {
-				return failed(acpOptionFailure(err), "Antigravity model "+targetModel+" could not be selected: "+err.Error())
+				return optionFailed("model", targetModel, offeredModels, defaultModel, err)
 			}
 			appliedModel = targetModel
 			explicitModelSet = modelRequested
 			modelChanged = true
 			appliedEffort = acpConfigValue(options, "thought_level")
+			if updatedEfforts := antigravityConfigOptionValues(options, "thought_level"); len(updatedEfforts) > 0 {
+				offeredEfforts = updatedEfforts
+			}
 			t.proc.mu.Lock()
 			t.proc.appliedModel = appliedModel
 			t.proc.appliedEffort = appliedEffort
+			t.proc.offeredEfforts = slices.Clone(offeredEfforts)
 			t.proc.explicitModelSet = explicitModelSet
 			t.proc.mu.Unlock()
 		} else if !modelRequested && explicitModelSet {
@@ -1191,8 +1334,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			targetEffort = defaultEffort
 		}
 		if targetEffort != "" && (targetEffort != appliedEffort || modelChanged) {
+			if effortRequested && len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, targetEffort) {
+				return thinkingLevelNotOffered(targetEffort, offeredEfforts, "session_config", nil)
+			}
 			if _, err := t.configure(sessionID, "thought_level", targetEffort); err != nil {
-				return failed(acpOptionFailure(err), "Antigravity thinking level "+targetEffort+" could not be selected: "+err.Error())
+				return optionFailed("thought_level", targetEffort, offeredEfforts, defaultModel, err)
 			}
 			t.proc.mu.Lock()
 			t.proc.appliedEffort = targetEffort
@@ -1564,16 +1710,6 @@ func (t *antigravityTurn) configure(sessionID, option, value string) ([]acpConfi
 	}
 	_ = json.Unmarshal(raw, &result)
 	return result.ConfigOptions, nil
-}
-
-// acpOptionFailure classifies a refused model or level: Antigravity answers
-// an unknown value with invalid params.
-func acpOptionFailure(err error) string {
-	var rpc *acpError
-	if errors.As(err, &rpc) && rpc.Code == -32602 {
-		return "model_not_offered"
-	}
-	return ""
 }
 
 type antigravityTokens struct {

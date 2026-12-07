@@ -296,8 +296,34 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 				Effort:     "low",
 			},
 		)
-		if err != nil || outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ExitConfirmed {
+		if err != nil || outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
 			t.Fatalf("unknown_model outcome=%+v err=%v", outcome, err)
+		}
+		if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.PublicDetail, "-32602") ||
+			!strings.Contains(outcome.PublicDetail, "unknown-model") {
+			t.Fatalf("unknown_model PublicDetail=%q", outcome.PublicDetail)
+		}
+	})
+
+	t.Run("syntax_invalid_model_rejected_without_spawn", func(t *testing.T) {
+		userHome := seedFakeAntigravityHome(t, t.TempDir())
+		metaPath := filepath.Join(t.TempDir(), "meta.json")
+		outcome, _, err := InvokeAntigravityModel(
+			t.Context(),
+			Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke", agyFakeMetaEnv: metaPath}},
+			AntigravityModelInvokeOptions{
+				WorkDir:    t.TempDir(),
+				ScratchDir: t.TempDir(),
+				Model:      "--evil-flag",
+				Input:      "hi",
+				Effort:     "low",
+			},
+		)
+		if err != nil || outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("syntax_invalid outcome=%+v err=%v", outcome, err)
+		}
+		if _, statErr := os.Stat(metaPath); !os.IsNotExist(statErr) {
+			t.Fatalf("syntax-invalid model spawned agy print process (meta exists: %v)", statErr)
 		}
 	})
 

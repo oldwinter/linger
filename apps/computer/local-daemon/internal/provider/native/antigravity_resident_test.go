@@ -1090,3 +1090,51 @@ func TestAntigravityResidentRuntimeHomePrestartRecycleAndTargetedStop(t *testing
 		}
 	})
 }
+
+func TestAntigravityResidentHotUpdateRejectsUnknownModelWithoutRawACPCode(t *testing.T) {
+	h := newAgyResidentHarness(t, "turn", nil)
+	r1, err := h.runtime().Start(t.Context(), "t1", RunSpec{Dir: h.dir, Model: "gemini-pro"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, out1 := drainAgy(t, r1)
+	if out1.Status != statusCompleted {
+		t.Fatalf("turn1=%+v", out1)
+	}
+
+	// Turn 2 reuses the parked resident process and requests an unlisted model ID.
+	c2 := &ReadinessCounters{}
+	r2, err := h.runtime().Start(t.Context(), "t2", RunSpec{
+		Dir:       h.dir,
+		ResumeID:  out1.SessionID,
+		Model:     "gemini-4-neon",
+		Readiness: c2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, out2 := drainAgy(t, r2)
+	if out2.Status != statusFailed || out2.FailureCode != "model_not_offered" || !out2.ModelRejected || !out2.ExitConfirmed {
+		t.Fatalf("turn2=%+v, want failed model_not_offered with ModelRejected and ExitConfirmed", out2)
+	}
+	if c2.spawns != 0 {
+		t.Fatalf("turn2 spawned new process (%d), want reuse before validation", c2.spawns)
+	}
+	for _, field := range []string{out2.PublicDetail, out2.Error} {
+		if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
+			t.Fatalf("turn2 leaked raw ACP error: %q", field)
+		}
+		if !strings.Contains(field, "gemini-4-neon") || !strings.Contains(field, "gemini-pro, gemini-flash") {
+			t.Fatalf("turn2 missing friendly model list: %q", field)
+		}
+	}
+	for _, frame := range h.requests()["session/set_config_option"] {
+		params := frame["params"].(map[string]any)
+		if params["value"] == "gemini-4-neon" {
+			t.Fatalf("unlisted model gemini-4-neon should not reach session/set_config_option: %v", params)
+		}
+	}
+	if _, _, parked := residentEntryOf(antigravityResidents, h.profile.ContextKey); parked {
+		t.Fatal("failed unknown-model resident turn must not park")
+	}
+}

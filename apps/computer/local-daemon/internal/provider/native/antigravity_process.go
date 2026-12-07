@@ -66,6 +66,9 @@ type acpProcess struct {
 	systemPromptHash  string
 	defaultModel      string
 	defaultEffort     string
+	offeredModels     []string
+	offeredModelPairs []string
+	offeredEfforts    []string
 	appliedModel      string
 	appliedEffort     string
 	explicitModelSet  bool
