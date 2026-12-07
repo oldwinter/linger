@@ -36,6 +36,7 @@ export function awayRecap(
 ): AwayRecap {
   const unread = rooms.filter(
     (room) =>
+      !room.archived_at &&
       room.unread_message_count > 0 &&
       room.kind !== "thread" &&
       room.id !== activeRoomId,

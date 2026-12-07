@@ -35,6 +35,7 @@ export type SearchTarget =
       roomLabel: string;
       text: string;
       createdAt: string;
+      archived?: boolean;
     }
   | {
       kind: "document";
@@ -66,6 +67,7 @@ export type SearchTarget =
       parentName?: string;
       /** The first members in join order, for the Room's avatar mosaic. */
       members?: SearchTargetActor[];
+      archived?: boolean;
     }
   | {
       kind: "place";

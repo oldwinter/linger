@@ -373,6 +373,8 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeAgentConfigurationUpdating, "The Agent this Routine belongs to is not active; try again after it is back")
 	case errors.Is(err, reminder.ErrConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Routine changed while it was being updated")
+	case errors.Is(err, reminder.ErrRoomArchived):
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Restore this Room before managing or running Routines")
 	default:
 		if a.logger != nil {
 			a.logger.Error("Agent routine", "request_id", c.GetString("request_id"), "error_type", err.Error())

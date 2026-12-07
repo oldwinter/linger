@@ -113,7 +113,7 @@ func (s *Service) HumanRoomAuthority(ctx context.Context, accountID, roomID stri
 	if err != nil {
 		return Authority{}, err
 	}
-	return Authority{TenantID: record.TenantID, RoomID: roomID, ActorID: record.ActorID}, nil
+	return Authority{TenantID: record.TenantID, RoomID: roomID, ActorID: record.ActorID, Archived: record.RoomArchived}, nil
 }
 
 // AgentRoomAuthority admits an Agent to the Routines of the Room it acts in.
@@ -124,7 +124,7 @@ func (s *Service) AgentRoomAuthority(ctx context.Context, actorID, agentManageme
 	if err != nil {
 		return Authority{}, notFound(err)
 	}
-	return Authority{TenantID: record.TenantID, RoomID: roomID, ActorID: record.ActorID}, nil
+	return Authority{TenantID: record.TenantID, RoomID: roomID, ActorID: record.ActorID, Archived: record.RoomArchived}, nil
 }
 
 func (s *Service) List(ctx context.Context, authority Authority, cursor string, limit int32) (Page, error) {
@@ -233,6 +233,9 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 	}
 	room := func(*store.Queries) (string, error) { return roomID, nil }
 	return s.write(ctx, caller, "createRoutine:"+roomID, key, requestHash, room, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority) (Result, error) {
+		if authority.Archived {
+			return Result{}, ErrRoomArchived
+		}
 		if err := lockMention(ctx, queries, roomID, input.MentionActorID); err != nil {
 			return Result{}, err
 		}
@@ -344,6 +347,9 @@ func (s *Service) applyUpdateTx(
 	input UpdateInput,
 	normalized normalizedUpdateInput,
 ) (Result, error) {
+	if authority.Archived {
+		return Result{}, ErrRoomArchived
+	}
 	if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -465,7 +471,10 @@ func (s *Service) applyDeleteTx(
 
 // RunNow fires a Routine once at once, outside its schedule.
 func (s *Service) RunNow(ctx context.Context, caller Caller, routineID, key string, requestHash []byte) (Result, error) {
-	return s.routineWrite(ctx, caller, "runRoutine:"+routineID, routineID, key, requestHash, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, _ Authority, record store.RoomReminder) (Result, error) {
+	return s.routineWrite(ctx, caller, "runRoutine:"+routineID, routineID, key, requestHash, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, record store.RoomReminder) (Result, error) {
+		if authority.Archived {
+			return Result{}, ErrRoomArchived
+		}
 		return s.applyRunNowTx(ctx, tx, queries, record)
 	})
 }

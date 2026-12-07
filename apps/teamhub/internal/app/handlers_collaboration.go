@@ -170,6 +170,8 @@ func (a *App) forwardRoomMessage(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Forward target is invalid")
 	case errors.Is(err, collaboration.ErrForwardNotAllowed):
 		a.writeError(c, http.StatusNotFound, "FORWARD_NOT_ALLOWED", "Message could not be forwarded")
+	case errors.Is(err, collaboration.ErrRoomArchived):
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before sending messages.")
 	case errors.Is(err, voicelive.ErrInvalidTurn), errors.Is(err, voicelive.ErrTurnConflict):
 		a.writeError(c, http.StatusConflict, "VOICE_TURN_UNAVAILABLE", "The Live turn is no longer available.")
 	case errors.Is(err, idempotency.ErrConflict):
@@ -202,6 +204,10 @@ func (a *App) createMessage(c *gin.Context) {
 	result, err := a.collaboration.CreateMessage(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"), request, content, key)
 	if errors.Is(err, collaboration.ErrRoomParticipationLeft) {
 		a.writeError(c, http.StatusForbidden, "ROOM_LEFT", "Rejoin this Room before sending messages.")
+		return
+	}
+	if errors.Is(err, collaboration.ErrRoomArchived) {
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before sending messages.")
 		return
 	}
 	if errors.Is(err, pgx.ErrNoRows) {

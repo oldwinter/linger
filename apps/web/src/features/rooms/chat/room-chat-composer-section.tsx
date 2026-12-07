@@ -5,6 +5,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { RoomArchivedBanner } from "../room-archived-banner";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey } from "../room-queries";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
@@ -228,7 +229,21 @@ export function RoomChatComposerSection({
     />
   );
 
-  return room.participation === "left" ? null : (
+  const isOwner = members.items.some(
+    (member) => member.actor.id === currentActorId && member.role === "owner",
+  );
+  const isActiveSideChat = Boolean(
+    room.side_chat_of_room_id && room.direct_peer_active !== false,
+  );
+
+  if (room.participation === "left") return null;
+  if (room.archived_at) {
+    return (
+      <RoomArchivedBanner owner={isOwner && !isActiveSideChat} room={room} />
+    );
+  }
+
+  return (
     <RoomComposerDock
       onRetry={() => void agentDirectory.refetch()}
       outboxError={delivery.outboxError}

@@ -174,6 +174,7 @@ interface TaskSidebarProps {
   onRestoreClosed?: () => void;
   onRetryResolution?: () => void;
   open?: boolean;
+  roomArchived?: boolean;
   roomId: string;
   roomMembers: TeamHubActorRef[];
   roomMessages?: readonly TeamHubMessage[];
@@ -210,6 +211,7 @@ export function TaskSidebar({
   onRestoreClosed,
   onRetryResolution,
   open = true,
+  roomArchived = false,
   roomId,
   roomMembers,
   roomMessages = EMPTY_ROOM_MESSAGES,
@@ -483,6 +485,7 @@ export function TaskSidebar({
                         onCreate("routines");
                       }}
                       onRetryResolution={onRetryResolution}
+                      roomArchived={roomArchived}
                       roomId={roomId}
                       roomName={roomName}
                       tab={tab}
@@ -593,6 +596,7 @@ interface MountedPanelTabProps {
   onOpenRoomSettings?: () => void;
   onOpenRoutines?: () => void;
   onRetryResolution?: () => void;
+  roomArchived?: boolean;
   roomId: string;
   roomMembers: TeamHubActorRef[];
   roomMessages: readonly TeamHubMessage[];
@@ -621,6 +625,7 @@ function MountedPanelTab({
   onOpenRoomSettings,
   onOpenRoutines,
   onRetryResolution,
+  roomArchived = false,
   roomId,
   roomMembers,
   roomMessages,
@@ -744,6 +749,7 @@ function MountedPanelTab({
             <RemindersPanel
               hidden={hidden || !sidebarOpen}
               mentionOptions={mentionOptions}
+              roomArchived={roomArchived}
               roomId={roomId}
               tenantId={tenantId}
             />

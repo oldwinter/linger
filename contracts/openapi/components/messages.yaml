@@ -609,6 +609,9 @@ components:
         root_message_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Present for thread Rooms; the parent Room Message that opens this thread.
+        archived_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: When the Room (or a Thread's parent Room) was archived. Omitted while active.
     MessageSearchHit:
       type: object
       additionalProperties: false

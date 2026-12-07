@@ -69,7 +69,7 @@ func (c Caller) authorize(ctx context.Context, tx pgx.Tx, queries *store.Queries
 		if err != nil {
 			return Authority{}, notFound(err)
 		}
-		return Authority{TenantID: record.TenantID, RoomID: roomID, ActorID: record.ActorID}, nil
+		return Authority{TenantID: record.TenantID, RoomID: roomID, ActorID: record.ActorID, Archived: record.RoomArchived}, nil
 	}
 	p := c.agent.Principal
 	if p.AgentActorID != c.agent.ActorID || p.TenantID != c.agent.TenantID {
@@ -93,7 +93,9 @@ func (c Caller) authorize(ctx context.Context, tx pgx.Tx, queries *store.Queries
 	if current.TenantID != c.agent.TenantID || current.ActorID != c.agent.ActorID {
 		return Authority{}, ErrNotFound
 	}
-	return c.agent, nil
+	authorized := c.agent
+	authorized.Archived = current.RoomArchived
+	return authorized, nil
 }
 
 func notFound(err error) error {

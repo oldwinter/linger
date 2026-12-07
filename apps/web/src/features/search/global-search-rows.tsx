@@ -313,6 +313,10 @@ function TargetRowContent({
             </span>
           ) : null}
           {target.kind === "agent" ? <AgentTag /> : null}
+          {(target.kind === "message" || target.kind === "room") &&
+          target.archived ? (
+            <ArchivedTag />
+          ) : null}
         </span>
         <span
           className={`truncate text-xs leading-[18px] ${
@@ -435,6 +439,18 @@ function AgentTag() {
   return (
     <span className="shrink-0 rounded-full bg-(--app-mention-surface) px-1.5 text-xs leading-[18px] font-medium text-(--app-mention-text)">
       {t(m.agentTag)}
+    </span>
+  );
+}
+
+function ArchivedTag() {
+  const t = useT();
+  return (
+    <span
+      className="shrink-0 rounded-full bg-muted px-1.5 text-xs leading-[18px] font-medium text-muted-foreground"
+      data-testid="search-archived-badge"
+    >
+      {t(m.archivedTag)}
     </span>
   );
 }

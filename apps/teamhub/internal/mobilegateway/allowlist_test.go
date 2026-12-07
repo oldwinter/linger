@@ -22,6 +22,7 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v0/decisions/dec_1"},
 		{"GET", "/v0/tenants"},
 		{"GET", "/v0/tenants/tenant_1/room-activity"},
+		{"PUT", "/v0/rooms/room_1/archive"},
 		// Top 3 mobile routes (/v1/voice-companion/* and /v0/*).
 		{"GET", "/v1/voice-companion/briefings/latest"},
 		{"POST", "/v1/voice-companion/briefings/generate"},

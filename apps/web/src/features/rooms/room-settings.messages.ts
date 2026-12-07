@@ -23,6 +23,15 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
 
   roomMembers: "Room members",
   roomActions: "Room actions",
+  archiveRoomTitle: "Archive Room",
+  archiveRoomHint:
+    "Moves this Room into Archived, pauses Routines, and clears unread noise. History stays searchable and can be restored anytime.",
+  archivedRoomTitle: "Room archived",
+  archivedRoomHint:
+    "This Room is read-only and its Routines are paused. Restore it to resume messaging and Routines.",
+  dangerZone: "Danger zone",
+  deleteRoomPermanentHint:
+    "Permanently removes access, history, and search results for everyone.",
   // The tag on an Agent the person looking at the list created.
   roleOwner: "owner",
   roleMember: "member",

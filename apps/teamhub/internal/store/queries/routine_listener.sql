@@ -10,10 +10,15 @@ INSERT INTO room_routine_listeners (
 RETURNING *;
 
 -- name: GetRoomRoutineListener :one
-SELECT *
-FROM room_routine_listeners
-WHERE id=sqlc.arg(id)::text
-FOR UPDATE;
+SELECT listener.*
+FROM room_routine_listeners listener
+JOIN rooms room
+  ON room.id=listener.room_id
+ AND room.tenant_id=listener.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE listener.id=sqlc.arg(id)::text
+FOR UPDATE OF listener;
 
 -- name: DelayRoutineListenerPoll :exec
 -- A failed poll keeps its cursor and tries again after poll_next_at.
@@ -49,9 +54,23 @@ RETURNING *;
 SELECT listener.*, reminder.enabled AS routine_enabled
 FROM room_routine_listeners listener
 JOIN room_reminders reminder ON reminder.id=listener.routine_id
+JOIN rooms room
+  ON room.id=listener.room_id
+ AND room.tenant_id=listener.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE listener.poll_next_at IS NOT NULL
   AND listener.poll_next_at<=clock_timestamp()
 ORDER BY listener.poll_next_at, listener.id;
+
+-- name: ResumeArchivedRoomRoutineListeners :exec
+UPDATE room_routine_listeners
+SET poll_next_at=clock_timestamp(),
+    updated_at=clock_timestamp()
+WHERE room_id=sqlc.arg(room_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND poll_next_at IS NOT NULL
+  AND poll_next_at<clock_timestamp();
 
 -- name: ResumeRoomRoutineListeners :exec
 UPDATE room_routine_listeners

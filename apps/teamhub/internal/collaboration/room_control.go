@@ -161,6 +161,10 @@ func messageSearchRoomModel(item store.SearchTenantMessagesForAccountRow) httpap
 			room.Name = item.DirectPeerDisplayName
 		}
 	}
+	if item.RoomArchivedAt.Valid {
+		archivedAt := item.RoomArchivedAt.Time
+		room.ArchivedAt = &archivedAt
+	}
 	return room
 }
 

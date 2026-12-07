@@ -1868,6 +1868,7 @@ type Room struct {
 	ForkedFromMessageID      pgtype.Text        `json:"forked_from_message_id"`
 	ArchivedAt               pgtype.Timestamptz `json:"archived_at"`
 	AutoTitle                bool               `json:"auto_title"`
+	ArchivedByActorID        pgtype.Text        `json:"archived_by_actor_id"`
 }
 
 type RoomAgentMessageCancellation struct {

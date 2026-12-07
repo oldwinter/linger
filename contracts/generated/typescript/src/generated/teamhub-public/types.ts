@@ -2010,6 +2010,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Archive or restore a Room as a current owner.
+     * @description Archiving marks a Room read-only, suppresses its unread attention counts, pauses its scheduled Routines and listeners, and keeps full history, files, documents, and search access intact without revoking memberships. Restoring clears the archive timestamp and safely advances past-due recurring Routines to their next future window (closing expired one-shot Routines without backfilling). Idempotent: repeating archive keeps the original archived_at, and restoring an active Room returns 200 without emitting another event. Threads, Work Rooms, and active Direct Rooms cannot be archived.
+     */
+    put: operations["updateRoomArchive"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/messages/{messageId}": {
     parameters: {
       query?: never;
@@ -9794,6 +9816,8 @@ export interface components {
       root_message_id?: components["schemas"]["Id"];
       /** @description When the current Human pinned this Room. Omitted while the Room is unpinned. */
       pinned_at?: components["schemas"]["Timestamp"];
+      /** @description When the Room, Side Chat, or Thread's parent Room was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
       /** @description The first nine current members, Humans and Agents alike, in the order they joined, for the Room's avatar mosaic. A Thread previews its parent Room's members. */
       member_preview?: components["schemas"]["ActorRef"][];
     };
@@ -9822,6 +9846,8 @@ export interface components {
       created_by: components["schemas"]["ActorRef"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
+      /** @description When the Room, Side Chat, or Thread's parent Room was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
       direct_peer?: components["schemas"]["ActorRef"];
       direct_peer_active?: boolean;
       /** @description Parent Collaboration Room when kind is thread. Omitted otherwise. */
@@ -9832,8 +9858,6 @@ export interface components {
       side_chat_of_room_id?: components["schemas"]["Id"];
       /** @description Message ID in the parent Direct Room that this Side Chat forked from. Omitted otherwise. */
       forked_from_message_id?: components["schemas"]["Id"];
-      /** @description Timestamp when this Side Chat was archived. Omitted while active. */
-      archived_at?: components["schemas"]["Timestamp"];
     };
     /**
      * @description Product-level Message rendering and behavior category. conversation is Human-visible and Agent-inbox material. agent_runtime is Agent Inbox material and must not appear in the Human timeline, unread, latest_message, or room summary. room_notice is a Human-only timeline line about an Agent creation, a new member, or an Agent identity change; it never reaches an Agent and is not counted as unread or shown as latest_message.
@@ -10400,6 +10424,8 @@ export interface components {
       parent_room_id?: components["schemas"]["Id"];
       /** @description Present for thread Rooms; the parent Room Message that opens this thread. */
       root_message_id?: components["schemas"]["Id"];
+      /** @description When the Room (or a Thread's parent Room) was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
     };
     MessageSearchHit: {
       message: components["schemas"]["Message"];
@@ -10982,6 +11008,10 @@ export interface components {
       room_id: components["schemas"]["Id"];
       /** @description Omitted while the Room is unpinned. */
       pinned_at?: components["schemas"]["Timestamp"];
+    };
+    RoomArchiveUpdateRequest: {
+      /** @description true to archive the Room; false to restore it. */
+      archived: boolean;
     };
     MessageActivityRedactedField: {
       path: string;
@@ -19236,6 +19266,37 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  updateRoomArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoomArchiveUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Current Room state after archiving or restoring. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Room"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getMessage: {

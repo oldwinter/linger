@@ -251,6 +251,11 @@ SET name = CASE WHEN sqlc.arg(set_title)::boolean THEN sqlc.arg(title)::text ELS
       WHEN sqlc.arg(archived)::boolean THEN COALESCE(archived_at, clock_timestamp())
       ELSE NULL
     END,
+    archived_by_actor_id = CASE
+      WHEN NOT sqlc.arg(set_archived)::boolean THEN archived_by_actor_id
+      WHEN sqlc.arg(archived)::boolean THEN COALESCE(archived_by_actor_id, sqlc.arg(archived_by_actor_id)::text)
+      ELSE NULL
+    END,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(side_chat_id)::text
   AND side_chat_of_room_id = sqlc.arg(parent_room_id)::text
@@ -263,7 +268,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
-          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title;
+          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
+          archived_by_actor_id;
 
 -- name: AutoTitleSideChatRoom :one
 UPDATE rooms
@@ -282,7 +288,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
-          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title;
+          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
+          archived_by_actor_id;
 
 -- name: ListRecentSideChatMessagesForRecap :many
 SELECT m.id, m.body, m.card_title, m.created_at,

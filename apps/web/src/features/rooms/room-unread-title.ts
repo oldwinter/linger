@@ -16,7 +16,7 @@ export function unreadTitleLabel(
   let messages = 0;
   let mentions = 0;
   for (const room of rooms) {
-    if (room.kind === "thread") continue;
+    if (room.kind === "thread" || room.archived_at) continue;
     messages += room.unread_message_count;
     mentions += room.unread_mention_count;
   }

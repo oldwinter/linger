@@ -1,6 +1,8 @@
 import { RoomHistoryShareDialog } from "./sharing/room-history-share-dialog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Archive02Icon,
+  ArchiveRestoreIcon,
   Clock01Icon,
   Delete02Icon,
   Link01Icon,
@@ -21,6 +23,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { roomDialogMessages } from "./room-dialogs.messages";
 import { roomSettingsMessages as m } from "./room-settings.messages";
+import { roomSurfaceMessages } from "./room-surface.messages";
 import { routinesMessages } from "./task-sidebar/routines.messages";
 import {
   requireRoomScope,
@@ -38,6 +41,7 @@ import { RoomAvatar } from "./members/room-avatar";
 import { RoomMembersSection } from "./members/room-members-section";
 import { RoomDeleteDialog } from "./room-delete-dialog";
 import { useRoomParticipation, RoomRejoinBanner } from "./room-participation";
+import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 import type {
   TeamHubActorRef,
   TeamHubRoom,
@@ -116,8 +120,15 @@ function RoomSettingsContent({
   const [deleting, setDeleting] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const leave = useRoomParticipation(room);
+  const archive = useRoomArchive(room.tenant_id);
   const t = useT();
   const groupRoom = room.kind === "room";
+  const canManageLifecycle = owner && isArchivableRoom(room);
+  const isArchived = Boolean(room.archived_at);
+  const roomDisplayName =
+    room.kind === "direct" && room.direct_peer
+      ? room.direct_peer.display_name
+      : room.name;
   return (
     <div
       className="agent-settings-column workspace-scrollbar flex h-full min-h-0 flex-col gap-8 overflow-y-auto bg-sidebar/50 pb-4 [scrollbar-gutter:stable_both-edges]"
@@ -125,8 +136,8 @@ function RoomSettingsContent({
     >
       <RoomHeader
         members={members}
-        canRename={owner}
-        onShare={owner ? () => setSharing(true) : undefined}
+        canRename={owner && groupRoom}
+        onShare={owner && groupRoom ? () => setSharing(true) : undefined}
         room={room}
       />
       {groupRoom ? (
@@ -150,39 +161,111 @@ function RoomSettingsContent({
               <RoomRejoinBanner room={room} />
             </div>
           ) : null}
-          {owner || room.participation !== "left" || onOpenRoutines ? (
-            <PanelFooterActions label={t(m.roomActions)}>
-              {onOpenRoutines ? (
-                <PanelFooterAction onClick={onOpenRoutines}>
-                  <Icon icon={Clock01Icon} size={14} />
-                  {t(routinesMessages.routines)}
-                </PanelFooterAction>
-              ) : null}
-              {room.participation === "left" ? null : (
-                <PanelFooterAction
-                  data-voice-risk="never"
-                  onClick={() => {
-                    leave.reset();
-                    setLeaving(true);
-                  }}
-                >
-                  <Icon icon={Logout01Icon} size={14} />
-                  {t(m.leaveRoom)}
-                </PanelFooterAction>
-              )}
-              {owner ? (
-                <PanelFooterAction
-                  danger
-                  data-voice-risk="never"
-                  onClick={() => setDeleting(true)}
-                >
-                  <Icon icon={Delete02Icon} size={14} />
-                  {t(roomDialogMessages.deleteRoom)}
-                </PanelFooterAction>
-              ) : null}
-            </PanelFooterActions>
-          ) : null}
         </>
+      ) : null}
+      {canManageLifecycle ? (
+        <section
+          aria-label={t(isArchived ? m.archivedRoomTitle : m.archiveRoomTitle)}
+          className="mx-auto w-full max-w-[780px] px-5"
+          data-testid="room-archive-section"
+        >
+          <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-card p-4">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium text-foreground">
+                {t(isArchived ? m.archivedRoomTitle : m.archiveRoomTitle)}
+              </h3>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                {t(isArchived ? m.archivedRoomHint : m.archiveRoomHint)}
+              </p>
+            </div>
+            {archive.error ? (
+              <p className="text-xs text-app-danger" role="alert">
+                {archive.error.message ||
+                  t(roomSurfaceMessages.archiveRoomFailed)}
+              </p>
+            ) : null}
+            <div>
+              <Button
+                data-voice-risk="never"
+                disabled={archive.isPending}
+                loading={archive.isPending}
+                onClick={() =>
+                  archive.mutate({
+                    archived: !isArchived,
+                    roomId: room.id,
+                    roomName: roomDisplayName,
+                  })
+                }
+                size="compact"
+                tone={isArchived ? "primary" : "secondary"}
+              >
+                <Icon
+                  icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
+                  size={14}
+                />
+                {archive.isPending
+                  ? t(
+                      isArchived
+                        ? roomSurfaceMessages.restoringRoom
+                        : roomSurfaceMessages.archivingRoom,
+                    )
+                  : t(
+                      isArchived
+                        ? roomSurfaceMessages.restoreRoom
+                        : roomSurfaceMessages.archiveRoom,
+                    )}
+              </Button>
+            </div>
+          </div>
+        </section>
+      ) : null}
+      {groupRoom && (room.participation !== "left" || onOpenRoutines) ? (
+        <PanelFooterActions label={t(m.roomActions)}>
+          {onOpenRoutines ? (
+            <PanelFooterAction onClick={onOpenRoutines}>
+              <Icon icon={Clock01Icon} size={14} />
+              {t(routinesMessages.routines)}
+            </PanelFooterAction>
+          ) : null}
+          {room.participation === "left" ? null : (
+            <PanelFooterAction
+              data-voice-risk="never"
+              onClick={() => {
+                leave.reset();
+                setLeaving(true);
+              }}
+            >
+              <Icon icon={Logout01Icon} size={14} />
+              {t(m.leaveRoom)}
+            </PanelFooterAction>
+          )}
+        </PanelFooterActions>
+      ) : null}
+      {canManageLifecycle ? (
+        <section
+          aria-label={t(m.dangerZone)}
+          className="mx-auto mt-auto w-full max-w-[780px] px-5 pt-2"
+          data-testid="room-danger-zone"
+        >
+          <div className="flex flex-col gap-2 border-t border-border/60 pt-4">
+            <h3 className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+              {t(m.dangerZone)}
+            </h3>
+            <p className="text-xs leading-5 text-muted-foreground">
+              {t(m.deleteRoomPermanentHint)}
+            </p>
+            <div className="pt-0.5">
+              <PanelFooterAction
+                danger
+                data-voice-risk="never"
+                onClick={() => setDeleting(true)}
+              >
+                <Icon icon={Delete02Icon} size={14} />
+                {t(roomDialogMessages.deleteRoom)}
+              </PanelFooterAction>
+            </div>
+          </div>
+        </section>
       ) : null}
       {sharing ? (
         <RoomHistoryShareDialog
@@ -357,6 +440,11 @@ function RoomHeader({
           {room.name}
         </h2>
       )}
+      {room.archived_at ? (
+        <span className="mt-1.5 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
+          {t(roomSurfaceMessages.roomArchived)}
+        </span>
+      ) : null}
       {renaming && renameError ? (
         <p className="mt-1 text-xs text-app-danger" role="alert">
           {renameError}
