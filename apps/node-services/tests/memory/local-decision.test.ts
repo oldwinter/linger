@@ -1,10 +1,14 @@
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryChunkIndex } from "../../src/memory/chunk-index.js";
 import {
   createLocalDecisionClientFromEnvironment,
   DEFAULT_LOCAL_DECISION_MODEL,
+  DEFAULT_LOCAL_DECISION_TIMEOUT_MS,
   LocalDecisionClient,
   MEMORY_DECISION_LABELS,
 } from "../../src/memory/local-decision-client.js";
@@ -536,5 +540,134 @@ describe("LocalDecisionClient (/v1/systemone)", () => {
         "constructor",
       ),
     ).toBe(false);
+  });
+
+  it("uses 4000ms default timeout and auto-discovers omlx-runtime.json with chat_model fallback", async () => {
+    expect(DEFAULT_LOCAL_DECISION_TIMEOUT_MS).toBe(4_000);
+    const defaultClient = createLocalDecisionClientFromEnvironment({
+      MEMORY_LOCAL_DECISION_ENABLED: "true",
+      MEMORY_LOCAL_DECISION_BASE_URL: "http://127.0.0.1:8000",
+    });
+    expect(defaultClient?.timeoutMs).toBe(4_000);
+
+    const dir = mkdtempSync(path.join(tmpdir(), "linger-decision-desc-"));
+    try {
+      const seenModels: string[] = [];
+      const seenAuth: Array<string | undefined> = [];
+      const mock = await startMockSystemOneServer((req, body, res) => {
+        seenModels.push(typeof body.model === "string" ? body.model : "");
+        seenAuth.push(req.headers.authorization);
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            answers: {
+              memory_status: {
+                type: "choice",
+                choice: "current",
+                probabilities: {
+                  current: 0.92,
+                  superseded: 0.03,
+                  conflict: 0.03,
+                  unrelated: 0.02,
+                },
+              },
+            },
+            usage: { input_tokens: 120, output_tokens: 0 },
+          }),
+        );
+      });
+      servers.push(mock.close);
+
+      const keyFile = path.join(dir, "omlx-api-key");
+      writeFileSync(keyFile, "decision-token\n", { mode: 0o600 });
+      const descPath = path.join(dir, "omlx-runtime.json");
+
+      // Respect explicit opt-out.
+      expect(
+        createLocalDecisionClientFromEnvironment({
+          MEMORY_LOCAL_DECISION_ENABLED: "false",
+          MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descPath,
+        }),
+      ).toBeUndefined();
+      expect(
+        createLocalDecisionClientFromEnvironment({
+          MEMORY_LOCAL_DECISION_ENABLED: "0",
+          MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descPath,
+        }),
+      ).toBeUndefined();
+
+      // Missing initially -> lazy activation on descriptor appearance.
+      let nowMs = 2_000;
+      const client = new LocalDecisionClient({
+        enabled: true,
+        descriptorFile: descPath,
+        descriptorRefreshIntervalMs: 5_000,
+        now: () => nowMs,
+      });
+      expect(client.enabled).toBe(false);
+
+      // Omit decision_model -> falls back to chat_model (Qwen3.5-9B-MLX-4bit).
+      writeFileSync(
+        descPath,
+        JSON.stringify({
+          version: 1,
+          base_url: mock.url,
+          api_key_file: keyFile,
+          chat_model: "Qwen3.5-9B-MLX-4bit",
+          embedding_model: "Qwen3-Embedding-0.6B-8bit",
+        }),
+      );
+      nowMs += 6_000;
+      expect(client.enabled).toBe(true);
+      expect(client.decisionModel).toBe("Qwen3.5-9B-MLX-4bit");
+
+      const first = await client.decideMemoryStatus({
+        existingMemory: "Runs oMLX v0.8.5",
+        candidateEvidence: "Still runs oMLX v0.8.5 on Apple M6",
+      });
+      expect(first?.label).toBe("current");
+      expect(seenModels).toEqual(["Qwen3.5-9B-MLX-4bit"]);
+      expect(seenAuth).toEqual(["Bearer decision-token"]);
+
+      // Explicit decision_model overrides chat_model after mtime refresh.
+      writeFileSync(
+        descPath,
+        JSON.stringify({
+          version: 1,
+          base_url: mock.url,
+          api_key: "inline-token",
+          chat_model: "Qwen3.5-9B-MLX-4bit",
+          decision_model: "clef-flash-4bit",
+        }),
+      );
+      utimesSync(descPath, new Date(nowMs + 10_000), new Date(nowMs + 10_000));
+      nowMs += 6_000;
+      expect(client.decisionModel).toBe("clef-flash-4bit");
+
+      await client.decideMemoryStatus({
+        existingMemory: "A",
+        candidateEvidence: "A",
+      });
+      expect(seenModels).toEqual(["Qwen3.5-9B-MLX-4bit", "clef-flash-4bit"]);
+      expect(seenAuth).toEqual([
+        "Bearer decision-token",
+        "Bearer inline-token",
+      ]);
+
+      // Descriptor with neither decision_model nor chat_model disables cleanly.
+      writeFileSync(
+        descPath,
+        JSON.stringify({
+          version: 1,
+          base_url: mock.url,
+          embedding_model: "Qwen3-Embedding-0.6B-8bit",
+        }),
+      );
+      utimesSync(descPath, new Date(nowMs + 20_000), new Date(nowMs + 20_000));
+      nowMs += 6_000;
+      expect(client.enabled).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

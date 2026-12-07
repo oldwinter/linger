@@ -77,6 +77,8 @@ export const WIKI_EMBEDDING_BACKFILL_INTERVAL_MS = 10 * 60 * 1_000;
  */
 export const DEFAULT_WIKI_EMBEDDING_BACKFILL_BATCH_SIZE = 16;
 export const DEFAULT_WIKI_EMBEDDING_BACKFILL_MAX_CHUNKS = 64;
+export const DEFAULT_HISTORY_EMBEDDING_BACKFILL_MAX_CHUNKS =
+  DEFAULT_WIKI_EMBEDDING_BACKFILL_MAX_CHUNKS;
 const DEFAULT_SOURCE_CONCURRENCY = 4;
 export const INDEX_PROFILE = "raw-md-v5";
 
@@ -84,6 +86,7 @@ export interface EmbeddingBackfillOptions {
   originKinds?: readonly RawOriginKind[];
   tenantId?: string;
   ownerId?: string;
+  agentId?: string;
   maxChunks?: number;
   batchSize?: number;
   signal?: AbortSignal;
@@ -189,6 +192,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   readonly #coordinator: ChunkSyncCoordinator;
   readonly #pendingAfterSync = new Set<Promise<unknown>>();
   #backfillInFlight = false;
+  #pgvectorUnavailable = false;
   #queue = Promise.resolve<ChunkIndexSyncResult>({
     indexed: 0,
     retired: 0,
@@ -199,6 +203,10 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
 
   get localRetrieval(): LocalRetrievalClient | undefined {
     return this.#localRetrieval;
+  }
+
+  get pgvectorUnavailable(): boolean {
+    return this.#pgvectorUnavailable;
   }
 
   constructor(options: {
@@ -745,6 +753,19 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         `Chunk reconciliation failed for ${failures.length} source(s): ${failures[0]!.message}`,
       );
     }
+    // Low-priority bounded history chunk embedding backfill (stop on error or
+    // breaker trip; yields immediately to interactive search/chat inference).
+    if (
+      this.#localRetrieval?.embeddingEnabled &&
+      !this.#localRetrieval.isCircuitOpen() &&
+      !this.#pgvectorUnavailable
+    ) {
+      await this.backfillMissingEmbeddings({
+        agentId,
+        maxChunks: DEFAULT_HISTORY_EMBEDDING_BACKFILL_MAX_CHUNKS,
+        batchSize: DEFAULT_WIKI_EMBEDDING_BACKFILL_BATCH_SIZE,
+      });
+    }
     // Session facts follow indexed Raw without delaying chunk indexing.
     if (this.afterAgentSync) {
       const followUp = Promise.resolve()
@@ -979,7 +1000,15 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     }[],
   ): Promise<void> {
     const client = this.#localRetrieval;
-    if (!client?.embeddingEnabled || prepared.length === 0) return;
+    if (
+      this.#pgvectorUnavailable ||
+      !client?.embeddingEnabled ||
+      prepared.length === 0
+    ) {
+      return;
+    }
+    const embeddingModel = client.embeddingModel;
+    const embeddingDimensions = client.embeddingDimensions;
     try {
       const texts = prepared.map((item) => {
         const heading = item.chunk.headingPath.join(" > ").trim();
@@ -999,8 +1028,8 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
           ) VALUES(
             ${sourceId}, ${item.chunk.id}, ${source.identity.tenant_id},
             ${source.identity.user_artifact_owner_actor_id}, ${source.identity.agent_id},
-            ${item.contentSha256}, ${client.embeddingModel},
-            ${client.embeddingDimensions}, ${literal}::halfvec(1024)
+            ${item.contentSha256}, ${embeddingModel},
+            ${embeddingDimensions}, ${literal}::halfvec(1024)
           )
           ON CONFLICT (source_id, chunk_id, model_id) DO UPDATE
           SET content_sha256 = EXCLUDED.content_sha256,
@@ -1010,10 +1039,13 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         `;
       }
     } catch (error) {
-      memoryLogger().log("warn", "memory.chunk_embedding_write_degraded", {
-        source_id: source.documentId,
+      this.#handleVectorSqlError(
+        "memory.chunk_embedding_write_degraded",
         error,
-      });
+        {
+          source_id: source.documentId,
+        },
+      );
     }
   }
 
@@ -1028,9 +1060,11 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     options: EmbeddingBackfillOptions = {},
   ): Promise<EmbeddingBackfillResult> {
     const client = this.#localRetrieval;
-    if (!client?.embeddingEnabled) {
+    if (this.#pgvectorUnavailable || !client?.embeddingEnabled) {
       return { embedded: 0, scanned: 0, skipped: true, reason: "disabled" };
     }
+    const embeddingModel = client.embeddingModel;
+    const embeddingDimensions = client.embeddingDimensions;
     if (options.signal?.aborted) {
       return { embedded: 0, scanned: 0, skipped: true, reason: "aborted" };
     }
@@ -1103,12 +1137,13 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
           AND (${originKinds === undefined} OR source.origin_kind = ANY(${originKinds ?? []}::text[]))
           AND (${options.tenantId ?? null}::text IS NULL OR chunk.tenant_id = ${options.tenantId ?? null})
           AND (${options.ownerId ?? null}::text IS NULL OR chunk.owner_id = ${options.ownerId ?? null})
+          AND (${options.agentId ?? null}::text IS NULL OR chunk.agent_id = ${options.agentId ?? null})
           AND NOT EXISTS (
             SELECT 1
             FROM memory_index.memory_chunk_embeddings emb
             WHERE emb.source_id = chunk.source_id
               AND emb.chunk_id = chunk.id
-              AND emb.model_id = ${client.embeddingModel}
+              AND emb.model_id = ${embeddingModel}
               AND emb.content_sha256 = chunk.content_sha256
           )
         ORDER BY source.updated_at DESC, chunk.source_id, chunk.chunk_no ASC
@@ -1122,6 +1157,12 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       for (let offset = 0; offset < missing.length; offset += batchSize) {
         if (options.signal?.aborted) {
           return { embedded, scanned, skipped: true, reason: "aborted" };
+        }
+        if (client.isCircuitOpen()) {
+          return { embedded, scanned, skipped: true, reason: "circuit_open" };
+        }
+        if (client.embeddingModel !== embeddingModel) {
+          return { embedded, scanned, skipped: true, reason: "degraded" };
         }
         const batch = missing.slice(offset, offset + batchSize);
         const texts = batch.map((row) => {
@@ -1148,8 +1189,8 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
             ) VALUES(
               ${row.source_id}, ${row.chunk_id}, ${row.tenant_id},
               ${row.owner_id}, ${row.agent_id},
-              ${row.content_sha256}, ${client.embeddingModel},
-              ${client.embeddingDimensions}, ${literal}::halfvec(1024)
+              ${row.content_sha256}, ${embeddingModel},
+              ${embeddingDimensions}, ${literal}::halfvec(1024)
             )
             ON CONFLICT (source_id, chunk_id, model_id) DO UPDATE
             SET content_sha256 = EXCLUDED.content_sha256,
@@ -1164,17 +1205,20 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         memoryLogger().log("info", "memory.chunk_embeddings_backfilled", {
           embedded,
           scanned,
-          model_id: client.embeddingModel,
+          model_id: embeddingModel,
           origin_kinds: originKinds ?? ["all"],
         });
       }
       return { embedded, scanned, skipped: false };
     } catch (error) {
-      memoryLogger().log("warn", "memory.chunk_embedding_backfill_degraded", {
-        embedded,
-        scanned,
+      this.#handleVectorSqlError(
+        "memory.chunk_embedding_backfill_degraded",
         error,
-      });
+        {
+          embedded,
+          scanned,
+        },
+      );
       return { embedded, scanned, skipped: true, reason: "degraded" };
     } finally {
       this.#backfillInFlight = false;
@@ -1186,7 +1230,8 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     sourceIds: string[] | undefined,
   ): Promise<ChunkCandidateRow[]> {
     const client = this.#localRetrieval;
-    if (!client?.embeddingEnabled) return [];
+    if (this.#pgvectorUnavailable || !client?.embeddingEnabled) return [];
+    const embeddingModel = client.embeddingModel;
     const queryVector = await client.embedQuery(input.query);
     if (!queryVector) return [];
     try {
@@ -1213,7 +1258,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         WHERE emb.tenant_id = ${input.tenant_id}
           AND emb.owner_id = ${input.user_artifact_owner_actor_id}
           AND emb.agent_id = ${input.agent_id}
-          AND emb.model_id = ${client.embeddingModel}
+          AND emb.model_id = ${embeddingModel}
           AND emb.content_sha256 = chunk.content_sha256
           AND source.active_sha256 = chunk.source_sha256
           AND ${this.#visibleWikiSource()}
@@ -1224,9 +1269,26 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       `;
       return rows;
     } catch (error) {
-      memoryLogger().log("warn", "memory.vector_search_degraded", { error });
+      this.#handleVectorSqlError("memory.vector_search_degraded", error);
       return [];
     }
+  }
+
+  #handleVectorSqlError(
+    event: string,
+    error: unknown,
+    extra: Record<string, unknown> = {},
+  ): void {
+    if (isPgvectorUnavailableError(error)) {
+      if (!this.#pgvectorUnavailable) {
+        this.#pgvectorUnavailable = true;
+        memoryLogger().log("info", "memory.pgvector_unavailable", {
+          reason: pgvectorErrorReason(error),
+        });
+      }
+      return;
+    }
+    memoryLogger().log("warn", event, { ...extra, error });
   }
 
   async #rerankMatches(
@@ -1467,6 +1529,63 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         )
     ))`;
   }
+}
+
+function extractSqlErrorInfo(error: unknown): {
+  code?: string;
+  message: string;
+} {
+  if (!error || typeof error !== "object") {
+    return { message: typeof error === "string" ? error : "" };
+  }
+  const record = error as {
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  const directCode = typeof record.code === "string" ? record.code : undefined;
+  const directMessage =
+    typeof record.message === "string" ? record.message : "";
+  if (record.cause && typeof record.cause === "object") {
+    const cause = record.cause as { code?: unknown; message?: unknown };
+    return {
+      code:
+        directCode ?? (typeof cause.code === "string" ? cause.code : undefined),
+      message: [
+        directMessage,
+        typeof cause.message === "string" ? cause.message : "",
+      ]
+        .filter(Boolean)
+        .join(": "),
+    };
+  }
+  return { code: directCode, message: directMessage };
+}
+
+function isPgvectorUnavailableError(error: unknown): boolean {
+  const { code, message } = extractSqlErrorInfo(error);
+  if (code === "42704" && /halfvec|vector/iu.test(message)) return true;
+  if (code === "42883" && /<=>|halfvec|vector/iu.test(message)) return true;
+  if (code === "42P01" && /memory_chunk_embeddings/iu.test(message))
+    return true;
+  if (code === "42804" && /halfvec|real\[\]|embedding/iu.test(message)) {
+    return true;
+  }
+  return (
+    /type\s+"?halfvec"?\s+does\s+not\s+exist/iu.test(message) ||
+    /operator\s+does\s+not\s+exist[^\n]*(?:<=>|halfvec)/iu.test(message) ||
+    /relation\s+"?(?:memory_index\.)?memory_chunk_embeddings"?\s+does\s+not\s+exist/iu.test(
+      message,
+    ) ||
+    /column\s+"?embedding"?\s+is\s+of\s+type\s+real\[\]/iu.test(message) ||
+    /cannot\s+cast\s+type\s+[^\n]*halfvec/iu.test(message) ||
+    /extension\s+"?vector"?\s+is\s+not\s+available/iu.test(message)
+  );
+}
+
+function pgvectorErrorReason(error: unknown): string {
+  const { code, message } = extractSqlErrorInfo(error);
+  return code ? `${code}: ${message.slice(0, 160)}` : message.slice(0, 160);
 }
 
 function normalizeWikiPageKey(value: string): string {

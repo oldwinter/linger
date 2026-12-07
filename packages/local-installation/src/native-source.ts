@@ -2296,7 +2296,18 @@ async function runNativeSource(
               ...(noProxy && noProxy !== DEFAULT_NO_PROXY ? { noProxy } : {}),
             }
           : {};
-        const nodeServicesSettings = JSON.stringify({ ...shared, ...proxied });
+        const memoryLocalOmlxDescriptorFile =
+          resolveMemoryLocalOMLXDescriptorFile(
+            options.daemonStateDirectory,
+            env,
+          );
+        const nodeServicesSettings = JSON.stringify({
+          ...shared,
+          ...proxied,
+          ...(memoryLocalOmlxDescriptorFile
+            ? { memoryLocalOmlxDescriptorFile }
+            : {}),
+        });
         const localMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
           options.daemonStateDirectory,
           env,
@@ -2464,7 +2475,16 @@ async function runNativeSource(
                       : {}),
                   }
                 : name === "node-services"
-                  ? { ...env, ...proxyEnv }
+                  ? {
+                      ...env,
+                      ...proxyEnv,
+                      ...(memoryLocalOmlxDescriptorFile
+                        ? {
+                            MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE:
+                              memoryLocalOmlxDescriptorFile,
+                          }
+                        : {}),
+                    }
                   : { ...env, ...webControlEnv };
             const baseSettings =
               name === "teamhub"
@@ -3391,6 +3411,21 @@ export function resolveTeamhubLocalMediaGatewayFile(
   return path.join(path.resolve(trimmed), "local-media", "gateway.json");
 }
 
+/**
+ * Resolves the daemon local oMLX runtime descriptor path injected into
+ * node-services (`MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE`) unless an explicit
+ * override is already present in `env`.
+ */
+export function resolveMemoryLocalOMLXDescriptorFile(
+  daemonStateDirectory: string | undefined,
+  env?: NodeJS.ProcessEnv,
+): string | undefined {
+  if (env?.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim()) return undefined;
+  const trimmed = daemonStateDirectory?.trim();
+  if (!trimmed) return undefined;
+  return path.join(path.resolve(trimmed), "local-models", "omlx-runtime.json");
+}
+
 export interface SwitchNativeReleaseOptions {
   readonly home: string;
   readonly appVersion: string;
@@ -3648,6 +3683,11 @@ export async function switchNativeRelease(
       }
 
       if (nsCmd) {
+        const memoryLocalOmlxDescriptorFile =
+          resolveMemoryLocalOMLXDescriptorFile(options.daemonStateDirectory, {
+            ...baseEnv,
+            ...nsCmd.env,
+          });
         const nodeExecutable = existsSync(nsCmd.command)
           ? nsCmd.command
           : process.execPath;
@@ -3664,6 +3704,12 @@ export async function switchNativeRelease(
             ...baseEnv,
             ...proxyEnv,
             ...nsCmd.env,
+            ...(memoryLocalOmlxDescriptorFile
+              ? {
+                  MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE:
+                    memoryLocalOmlxDescriptorFile,
+                }
+              : {}),
           },
           redactions: identityKey ? [identityKey] : [],
           signal,
@@ -3672,6 +3718,9 @@ export async function switchNativeRelease(
             artifactId: release.modules.backend.artifactId,
             nodeDeps: release.infra.nodeDeps,
             proxy: proxyEnv.HTTPS_PROXY ?? "",
+            ...(memoryLocalOmlxDescriptorFile
+              ? { memoryLocalOmlxDescriptorFile }
+              : {}),
           }),
           restartOnConfigurationChange: true,
           restartOnExit: SERVICE_RESTART_POLICY,
@@ -3987,9 +4036,19 @@ async function restoreBaselineServicesLocked(
     }
 
     if (restoreNodeServices) {
+      const memoryLocalOmlxDescriptorFile =
+        resolveMemoryLocalOMLXDescriptorFile(
+          options.daemonStateDirectory,
+          baselineEnv,
+        );
       const nsEnv: NodeJS.ProcessEnv = {
         ...baselineEnv,
         ...proxyEnv,
+        ...(memoryLocalOmlxDescriptorFile
+          ? {
+              MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: memoryLocalOmlxDescriptorFile,
+            }
+          : {}),
       };
       if (existsSync(offlineSupervisor)) {
         log?.(
