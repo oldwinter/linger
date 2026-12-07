@@ -182,8 +182,11 @@ func TestEnsureGatewayStartsInProcessProxyForCustomByokEndpointPath(t *testing.T
 		t.Fatal(err)
 	}
 	provider := doc.Providers[byokPiProviderID]
-	if provider.BaseURL != overlay.GatewayURL+"/v1" {
-		t.Fatalf("models.json baseUrl = %q, want %q", provider.BaseURL, overlay.GatewayURL+"/v1")
+	if strings.Contains(overlay.GatewayURL, "/p/") {
+		t.Fatalf("overlay.GatewayURL leaked capability prefix: %q", overlay.GatewayURL)
+	}
+	if !strings.HasPrefix(provider.BaseURL, overlay.GatewayURL+"/p/") || !strings.HasSuffix(provider.BaseURL, "/v1") {
+		t.Fatalf("models.json baseUrl = %q, want prefix %q + /p/<token>/v1", provider.BaseURL, overlay.GatewayURL)
 	}
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, provider.BaseURL+"/chat/completions", strings.NewReader(`{"model":"custom-model"}`))
@@ -203,8 +206,19 @@ func TestEnsureGatewayStartsInProcessProxyForCustomByokEndpointPath(t *testing.T
 		t.Fatalf("upstream saw path=%q auth=%q, want /custom/my-chat and Bearer sk-custom-path", seenPath, seenAuth)
 	}
 
-	// Unknown paths are rejected by the proxy mux.
-	badResp, err := http.Get(overlay.GatewayURL + "/admin/secrets")
+	// Unauthenticated paths without capability token are rejected with 401.
+	unauthResp, err := http.Get(overlay.GatewayURL + "/admin/secrets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated path status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Unknown paths even with a valid capability token are rejected with 404.
+	tokenPrefix := strings.TrimSuffix(provider.BaseURL, "/v1")
+	badResp, err := http.Get(tokenPrefix + "/admin/secrets")
 	if err != nil {
 		t.Fatal(err)
 	}

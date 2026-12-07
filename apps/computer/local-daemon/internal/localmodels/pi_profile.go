@@ -812,7 +812,7 @@ func RemoveProxyByokPiProvider(stateDir string) error {
 	}
 	creds, credErr := LoadByokCredentials(stateDir)
 	if credErr == nil && creds != nil {
-		if _, _, direct := DirectPiByokTarget(*creds); direct {
+		if directBase, _, direct := DirectPiByokTarget(*creds); direct && entry.BaseURL == directBase {
 			return nil
 		}
 	}
@@ -848,7 +848,7 @@ func managedPiProfileHasActiveProviders(stateDir string, overlay *OverlayState) 
 		}
 		if id == byokPiProviderID {
 			if creds, err := LoadByokCredentials(stateDir); err == nil && creds != nil {
-				if _, _, direct := DirectPiByokTarget(*creds); !direct {
+				if directBase, _, direct := DirectPiByokTarget(*creds); !direct || entry.BaseURL != directBase {
 					if overlay == nil || overlay.GatewayURL == "" {
 						continue
 					}

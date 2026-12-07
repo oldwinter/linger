@@ -111,15 +111,17 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 		return nil
 	}
 	piBaseURL, piAPI, direct := DirectPiByokTarget(*creds)
+	airlockActive := m.airlockActive()
+	useDirect := direct && !airlockActive
 	expectedModel := byokPiProviderID + "/" + creds.ModelID
 	piDir := ManagedPiDir(m.stateDir)
 	if isByokMode {
-		if !overlay.NeedsCleanup && direct && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
+		if !overlay.NeedsCleanup && useDirect && !m.hasByokProxy.Load() && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
 			overlay.RuntimeModel == expectedModel && overlay.Environment["PI_CODING_AGENT_DIR"] == piDir &&
 			managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 			return nil
 		}
-	} else if direct && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
+	} else if useDirect && !m.hasByokProxy.Load() && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 		return nil
 	}
 
@@ -149,14 +151,16 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 		return nil
 	}
 	piBaseURL, piAPI, direct = DirectPiByokTarget(*creds)
+	airlockActive = m.airlockActive()
+	useDirect = direct && !airlockActive
 	expectedModel = byokPiProviderID + "/" + creds.ModelID
 	if isByokMode {
-		if !overlay.NeedsCleanup && direct && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
+		if !overlay.NeedsCleanup && useDirect && m.byokProxy == nil && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
 			overlay.RuntimeModel == expectedModel && overlay.Environment["PI_CODING_AGENT_DIR"] == piDir &&
 			managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 			return nil
 		}
-		if !overlay.NeedsCleanup && !direct && m.byokProxy != nil && m.byokProxy.Matches(*creds) &&
+		if !overlay.NeedsCleanup && !useDirect && m.byokProxy != nil && m.byokProxy.Matches(*creds, airlockActive) &&
 			overlay.Runtime == "pi" && overlay.GatewayURL == m.byokProxy.GatewayURL() &&
 			overlay.RuntimeModel == expectedModel && overlay.Environment["PI_CODING_AGENT_DIR"] == piDir &&
 			managedPiMatchesByok(m.stateDir, *creds, m.byokProxy.PiBaseURL(creds.Protocol), piAPI) {
@@ -168,13 +172,13 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	}
 
 	// Local, subscription (explicit BYOK model), or uninitialized mode: keep the
-	// saved BYOK provider and any custom-path loopback proxy materialized inside
-	// Pi's unified models.json without overwriting model-source.json or
+	// saved BYOK provider and any loopback Airlock/custom-path proxy materialized
+	// inside Pi's unified models.json without overwriting model-source.json or
 	// settings.json's default. Only fail the call when it explicitly targeted BYOK.
-	if direct && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
+	if useDirect && m.byokProxy == nil && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 		return nil
 	}
-	if !direct && m.byokProxy != nil && m.byokProxy.Matches(*creds) &&
+	if !useDirect && m.byokProxy != nil && m.byokProxy.Matches(*creds, airlockActive) &&
 		managedPiMatchesByok(m.stateDir, *creds, m.byokProxy.PiBaseURL(creds.Protocol), piAPI) {
 		return nil
 	}

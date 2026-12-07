@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
@@ -72,7 +74,7 @@ func TestByokPathProxyWithAirlockReversiblyPseudonymizes(t *testing.T) {
 	defer proxy.Close()
 
 	payload := `{"model":"cloud-smart","messages":[{"role":"user","content":"Email alice@corp.example about Project Orion"}]}`
-	req, err := http.NewRequest(http.MethodPost, proxy.GatewayURL()+"/v1/chat/completions", bytes.NewBufferString(payload))
+	req, err := http.NewRequest(http.MethodPost, proxy.PiBaseURL("openai-chat")+"/chat/completions", bytes.NewBufferString(payload))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
@@ -97,5 +99,390 @@ func TestByokPathProxyWithAirlockReversiblyPseudonymizes(t *testing.T) {
 	}
 	if !strings.Contains(string(rawResp), "alice@corp.example") || !strings.Contains(string(rawResp), "Project Orion") {
 		t.Fatalf("client response was not rehydrated: %s", string(rawResp))
+	}
+	// Spoofed client session header must be ignored in favor of the proxy-controlled session key.
+	if vault.HasSession("sess-byok-airlock-1") {
+		t.Fatalf("byokPathProxy trusted client-supplied X-Linger-Privacy-Session header")
+	}
+}
+
+func TestByokPathProxyCapabilityTokenSecurityAndZeroLeakage(t *testing.T) {
+	var upstreamURLSeen, upstreamPathSeen string
+	var upstreamHeaders http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamURLSeen = r.URL.String()
+		upstreamPathSeen = r.URL.Path
+		upstreamHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok {{EMAIL_1}}"}}]}`)
+	}))
+	defer upstream.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	auditStore := privacy.NewAuditStore(20)
+
+	proxy, err := startByokPathProxyWithAirlock(
+		ByokCredentials{
+			Protocol: "openai-chat",
+			BaseURL:  upstream.URL,
+			Path:     "/v1",
+			Endpoint: "/chat/completions",
+		},
+		upstream.Client().Transport,
+		&privacy.AirlockConfig{
+			Detector:  privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:    privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:     privacy.NewVault(privacy.VaultConfig{}),
+			AuditSink: auditStore,
+			Logger:    logger,
+		},
+	)
+	if err != nil {
+		t.Fatalf("startByokPathProxyWithAirlock: %v", err)
+	}
+	defer proxy.Close()
+
+	token := proxy.capabilityToken
+	if len(token) != 64 {
+		t.Fatalf("expected 64-hex-char 256-bit capability token, got len=%d", len(token))
+	}
+
+	// 1. GatewayURL MUST remain secret-free; PiBaseURL MUST carry the capability prefix.
+	gwURL := proxy.GatewayURL()
+	if strings.Contains(gwURL, token) || strings.Contains(gwURL, "/p/") {
+		t.Fatalf("GatewayURL leaked capability token or prefix: %q", gwURL)
+	}
+	piOpenAI := proxy.PiBaseURL("openai-chat")
+	if piOpenAI != gwURL+"/p/"+token+"/v1" {
+		t.Fatalf("PiBaseURL(openai-chat) = %q, want %q", piOpenAI, gwURL+"/p/"+token+"/v1")
+	}
+	piAnthropic := proxy.PiBaseURL("anthropic")
+	if piAnthropic != gwURL+"/p/"+token {
+		t.Fatalf("PiBaseURL(anthropic) = %q, want %q", piAnthropic, gwURL+"/p/"+token)
+	}
+
+	// 2. Missing, empty, or wrong capability token returns 401 without echoing expected token.
+	for _, badPath := range []string{
+		"/v1/chat/completions",
+		"/p//v1/chat/completions",
+		"/p/" + strings.Repeat("0", 64) + "/v1/chat/completions",
+		"/p/short/v1/chat/completions",
+	} {
+		req, _ := http.NewRequest(http.MethodPost, gwURL+badPath, strings.NewReader(`{"messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("request %s: %v", badPath, doErr)
+		}
+		errBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad path %q status = %d, want 401", badPath, resp.StatusCode)
+		}
+		if strings.Contains(string(errBody), token) {
+			t.Fatalf("401 body for %q leaked expected capability token", badPath)
+		}
+	}
+
+	// 3. Valid capability-authenticated request succeeds and NEVER leaks token to upstream, audit, or logs.
+	req, _ := http.NewRequest(http.MethodPost, piOpenAI+"/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"Email dev@secret.internal"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("valid proxy request: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid proxy request status = %d body=%s", resp.StatusCode, string(bodyBytes))
+	}
+	if strings.Contains(upstreamURLSeen, token) || strings.Contains(upstreamPathSeen, token) {
+		t.Fatalf("upstream request URL leaked capability token: url=%q path=%q", upstreamURLSeen, upstreamPathSeen)
+	}
+	for k, vals := range upstreamHeaders {
+		for _, v := range vals {
+			if strings.Contains(v, token) {
+				t.Fatalf("upstream header %s leaked capability token", k)
+			}
+		}
+	}
+	records := auditStore.Recent(10)
+	if len(records) != 1 {
+		t.Fatalf("expected 1 audit record, got %d", len(records))
+	}
+	auditJSON, _ := json.Marshal(records)
+	if strings.Contains(string(auditJSON), token) || strings.Contains(string(auditJSON), "/p/") {
+		t.Fatalf("audit record leaked capability token: %s", string(auditJSON))
+	}
+	if records[0].Endpoint != "/v1/chat/completions" {
+		t.Fatalf("audit endpoint = %q, want /v1/chat/completions", records[0].Endpoint)
+	}
+	if strings.Contains(logBuf.String(), token) || strings.Contains(logBuf.String(), "/p/") {
+		t.Fatalf("slog output leaked capability token: %s", logBuf.String())
+	}
+}
+
+func TestByokPathProxyAirlockCannotBypassCustomPathOrCountTokens(t *testing.T) {
+	pemKey := strings.Join([]string{
+		"-----BEGIN " + "PRIVATE KEY-----",
+		"CUSTOMBYOKSECRETKEY1234",
+		"-----END " + "PRIVATE KEY-----",
+	}, "\n")
+
+	t.Run("custom non-standard BYOK path (/custom/ai/infer) enforces Airlock", func(t *testing.T) {
+		var upstreamCalls int
+		var upstreamPath, upstreamBody string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls++
+			upstreamPath = r.URL.Path
+			raw, _ := io.ReadAll(r.Body)
+			upstreamBody = string(raw)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Done for {{EMAIL_1}} and {{CUSTOM_TERM_1}}"}}]}`)
+		}))
+		defer upstream.Close()
+
+		proxy, err := startByokPathProxyWithAirlock(
+			ByokCredentials{
+				Protocol: "openai-chat",
+				BaseURL:  upstream.URL,
+				Path:     "/custom/ai",
+				Endpoint: "/infer",
+			},
+			upstream.Client().Transport,
+			&privacy.AirlockConfig{
+				Detector: privacy.NewHybridDetector(privacy.DetectorConfig{
+					Glossary: []privacy.GlossaryEntry{{Term: "Project Zephyr", Category: privacy.CategoryCustomTerm}},
+				}),
+				Policy: privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+				Vault:  privacy.NewVault(privacy.VaultConfig{}),
+				Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			},
+		)
+		if err != nil {
+			t.Fatalf("startByokPathProxyWithAirlock: %v", err)
+		}
+		defer proxy.Close()
+
+		// PII must be pseudonymized before hitting /custom/ai/infer and rehydrated on return.
+		req, _ := http.NewRequest(http.MethodPost, proxy.PiBaseURL("openai-chat")+"/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"Email cto@zephyr.internal about Project Zephyr"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("custom path request: %v", err)
+		}
+		respBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || upstreamPath != "/custom/ai/infer" {
+			t.Fatalf("status=%d upstreamPath=%q body=%s", resp.StatusCode, upstreamPath, string(respBytes))
+		}
+		if strings.Contains(upstreamBody, "cto@zephyr.internal") || strings.Contains(upstreamBody, "Project Zephyr") {
+			t.Fatalf("custom path bypassed Airlock and leaked PII upstream: %s", upstreamBody)
+		}
+		if !strings.Contains(string(respBytes), "cto@zephyr.internal") || !strings.Contains(string(respBytes), "Project Zephyr") {
+			t.Fatalf("custom path response was not rehydrated: %s", string(respBytes))
+		}
+
+		// Critical finding (PRIVATE_KEY) must block before hitting /custom/ai/infer.
+		callsBefore := upstreamCalls
+		blockPayload, _ := json.Marshal(map[string]any{
+			"model":    "m",
+			"messages": []map[string]any{{"role": "user", "content": pemKey}},
+		})
+		blockReq, _ := http.NewRequest(http.MethodPost, proxy.PiBaseURL("openai-chat")+"/chat/completions", bytes.NewReader(blockPayload))
+		blockReq.Header.Set("Content-Type", "application/json")
+		blockResp, err := http.DefaultClient.Do(blockReq)
+		if err != nil {
+			t.Fatalf("custom path block request: %v", err)
+		}
+		_ = blockResp.Body.Close()
+		if blockResp.StatusCode != http.StatusForbidden || upstreamCalls != callsBefore {
+			t.Fatalf("custom path private key status=%d calls=%d->%d, want 403 and 0 upstream calls", blockResp.StatusCode, callsBefore, upstreamCalls)
+		}
+	})
+
+	t.Run("Anthropic /v1/messages/count_tokens enforces Airlock", func(t *testing.T) {
+		var upstreamCalls int
+		var upstreamPath, upstreamBody string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls++
+			upstreamPath = r.URL.Path
+			raw, _ := io.ReadAll(r.Body)
+			upstreamBody = string(raw)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"input_tokens":128}`)
+		}))
+		defer upstream.Close()
+
+		proxy, err := startByokPathProxyWithAirlock(
+			ByokCredentials{
+				Protocol: "anthropic",
+				BaseURL:  upstream.URL,
+				Path:     "/custom-anthropic",
+				Endpoint: "/messages",
+			},
+			upstream.Client().Transport,
+			&privacy.AirlockConfig{
+				Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+				Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+				Vault:    privacy.NewVault(privacy.VaultConfig{}),
+				Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			},
+		)
+		if err != nil {
+			t.Fatalf("startByokPathProxyWithAirlock: %v", err)
+		}
+		defer proxy.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, proxy.PiBaseURL("anthropic")+"/v1/messages/count_tokens", strings.NewReader(`{"model":"claude-sonnet-4-5","system":"Mail founder@secret.example","messages":[{"role":"user","content":"Call +1 (415) 555-0199"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("count_tokens request: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || upstreamPath != "/custom-anthropic/messages/count_tokens" {
+			t.Fatalf("count_tokens status=%d upstreamPath=%q", resp.StatusCode, upstreamPath)
+		}
+		if strings.Contains(upstreamBody, "founder@secret.example") || strings.Contains(upstreamBody, "555-0199") {
+			t.Fatalf("count_tokens bypassed Airlock and leaked PII upstream: %s", upstreamBody)
+		}
+
+		callsBefore := upstreamCalls
+		blockPayload, _ := json.Marshal(map[string]any{
+			"model":    "claude-sonnet-4-5",
+			"messages": []map[string]any{{"role": "user", "content": pemKey}},
+		})
+		blockReq, _ := http.NewRequest(http.MethodPost, proxy.PiBaseURL("anthropic")+"/v1/messages/count_tokens", bytes.NewReader(blockPayload))
+		blockReq.Header.Set("Content-Type", "application/json")
+		blockResp, err := http.DefaultClient.Do(blockReq)
+		if err != nil {
+			t.Fatalf("count_tokens block request: %v", err)
+		}
+		_ = blockResp.Body.Close()
+		if blockResp.StatusCode != http.StatusForbidden || upstreamCalls != callsBefore {
+			t.Fatalf("count_tokens private key status=%d calls=%d->%d, want 403 and 0 upstream calls", blockResp.StatusCode, callsBefore, upstreamCalls)
+		}
+	})
+}
+
+type stubAirlockProvider struct {
+	active atomic.Bool
+	cfg    *privacy.AirlockConfig
+}
+
+func (s *stubAirlockProvider) AirlockConfig() *privacy.AirlockConfig { return s.cfg }
+func (s *stubAirlockProvider) AirlockActive() bool                   { return s.active.Load() }
+
+func TestModelSourceRoutesDirectByokThroughAirlockAndReconcilesToggle(t *testing.T) {
+	var upstreamSeen string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		upstreamSeen = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Ack {{EMAIL_1}}"}}]}`)
+	}))
+	defer upstream.Close()
+
+	stateDir := t.TempDir()
+	creds := ByokCredentials{
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-direct-byok",
+		ModelID:       "gpt-5",
+		ContextWindow: 128000,
+		KeySaved:      true,
+	}
+	if _, _, direct := DirectPiByokTarget(creds); !direct {
+		t.Fatal("test fixture must be a direct=true standard BYOK endpoint")
+	}
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": "localmodels-byok/gpt-5",
+		"model_label":   "gpt-5",
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+	})
+
+	provider := &stubAirlockProvider{
+		cfg: &privacy.AirlockConfig{
+			Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:    privacy.NewVault(privacy.VaultConfig{}),
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	}
+	provider.active.Store(true)
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     upstream.Client(),
+		Airlock:        provider,
+	})
+	defer ms.Close()
+
+	// 1. Airlock active -> standard direct=true BYOK MUST route through loopback Airlock proxy.
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("EnsureGateway(airlock=on): %v", err)
+	}
+	overlayOn := ReadOverlay(stateDir)
+	if overlayOn == nil || !strings.HasPrefix(overlayOn.GatewayURL, "http://127.0.0.1:") || strings.Contains(overlayOn.GatewayURL, "/p/") {
+		t.Fatalf("expected secret-free loopback GatewayURL, got %+v", overlayOn)
+	}
+	modelsOn := readManagedPiModels(ManagedPiDir(stateDir))
+	entryOn := modelsOn[byokPiProviderID]
+	if !strings.HasPrefix(entryOn.BaseURL, overlayOn.GatewayURL+"/p/") || !strings.HasSuffix(entryOn.BaseURL, "/v1") {
+		t.Fatalf("expected capability-prefixed Pi BaseURL, got %q", entryOn.BaseURL)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, entryOn.BaseURL+"/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"Send to alice@direct.example"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("airlock proxy request: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, string(respBody))
+	}
+	if strings.Contains(upstreamSeen, "alice@direct.example") {
+		t.Fatalf("direct=true BYOK leaked PII upstream: %s", upstreamSeen)
+	}
+	if !strings.Contains(string(respBody), "alice@direct.example") {
+		t.Fatalf("response did not rehydrate email: %s", string(respBody))
+	}
+
+	// 2. Airlock toggled off -> restores direct upstream URL and stops proxy.
+	provider.active.Store(false)
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("EnsureGateway(airlock=off): %v", err)
+	}
+	overlayOff := ReadOverlay(stateDir)
+	if overlayOff == nil || overlayOff.GatewayURL != "" {
+		t.Fatalf("expected empty GatewayURL when Airlock off, got %+v", overlayOff)
+	}
+	modelsOff := readManagedPiModels(ManagedPiDir(stateDir))
+	if got := modelsOff[byokPiProviderID].BaseURL; got != upstream.URL+"/v1" {
+		t.Fatalf("expected direct upstream BaseURL %q when Airlock off, got %q", upstream.URL+"/v1", got)
+	}
+
+	// 3. Airlock toggled back on -> restarts proxy with a fresh capability token.
+	provider.active.Store(true)
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("EnsureGateway(airlock=on again): %v", err)
+	}
+	modelsOnAgain := readManagedPiModels(ManagedPiDir(stateDir))
+	if modelsOnAgain[byokPiProviderID].BaseURL == entryOn.BaseURL {
+		t.Fatalf("expected fresh capability token on proxy restart")
 	}
 }

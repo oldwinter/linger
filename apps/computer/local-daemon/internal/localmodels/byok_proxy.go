@@ -2,6 +2,9 @@ package localmodels
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
@@ -22,6 +25,17 @@ func piAPIForByokProtocol(protocol string) string {
 		return "anthropic-messages"
 	default:
 		return "openai-completions"
+	}
+}
+
+func wireProtocolForByok(protocol string) privacy.WireProtocol {
+	switch protocol {
+	case "openai-responses":
+		return privacy.ProtocolOpenAIResponses
+	case "anthropic":
+		return privacy.ProtocolAnthropicMessages
+	default:
+		return privacy.ProtocolOpenAIChat
 	}
 }
 
@@ -54,18 +68,28 @@ func DirectPiByokTarget(creds ByokCredentials) (baseURL, api string, direct bool
 	return "", api, false
 }
 
-// byokPathProxy is a minimal in-process loopback reverse proxy started only
-// when a BYOK user specifies a non-standard custom endpoint path that Pi's
-// native SDK path conventions cannot express directly.
+// byokPathProxy is an in-process loopback reverse proxy used when a BYOK user
+// specifies a non-standard custom endpoint path or when the Privacy Airlock is
+// active for outbound cloud traffic.
 type byokPathProxy struct {
-	addr      string
-	creds     ByokCredentials
-	server    *http.Server
-	transport *http.Transport
+	addr            string
+	capabilityToken string
+	airlockActive   bool
+	creds           ByokCredentials
+	server          *http.Server
+	transport       *http.Transport
 }
 
 func startByokPathProxy(creds ByokCredentials, transport http.RoundTripper) (*byokPathProxy, error) {
 	return startByokPathProxyWithAirlock(creds, transport, nil)
+}
+
+func generateRandomHexToken(byteLen int) (string, error) {
+	buf := make([]byte, byteLen)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
 }
 
 func startByokPathProxyWithAirlock(
@@ -85,6 +109,15 @@ func startByokPathProxyWithAirlock(
 	if err != nil {
 		return nil, err
 	}
+	capabilityToken, err := generateRandomHexToken(32)
+	if err != nil {
+		return nil, &ModelSourceError{
+			Code:      "BYOK_GATEWAY_FAILED",
+			Message:   "Could not initialize capability token for the local BYOK proxy.",
+			Retryable: true,
+		}
+	}
+
 	var ownedTransport *http.Transport
 	if transport == nil {
 		t := http.DefaultTransport.(*http.Transport).Clone()
@@ -95,8 +128,27 @@ func startByokPathProxyWithAirlock(
 		ownedTransport = t
 		transport = t
 	}
+	airlockActive := airlock != nil
 	if airlock != nil {
-		transport = privacy.NewAirlockRoundTripper(transport, *airlock)
+		cfg := *airlock
+		if cfg.DefaultProtocol == "" || cfg.DefaultProtocol == privacy.ProtocolUnknown {
+			cfg.DefaultProtocol = wireProtocolForByok(creds.Protocol)
+		}
+		if cfg.SessionIDFunc == nil {
+			// Bind to a proxy-owned opaque session ID (distinct from the capability
+			// token) so unauthenticated client X-Linger-Privacy-Session headers are ignored.
+			sessHex, sessErr := generateRandomHexToken(16)
+			if sessErr != nil {
+				return nil, &ModelSourceError{
+					Code:      "BYOK_GATEWAY_FAILED",
+					Message:   "Could not initialize session scope for the local BYOK proxy.",
+					Retryable: true,
+				}
+			}
+			proxySessionID := "byok-proxy-" + sessHex
+			cfg.SessionIDFunc = func(*http.Request) string { return proxySessionID }
+		}
+		transport = privacy.NewAirlockRoundTripper(transport, cfg)
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -135,7 +187,7 @@ func startByokPathProxyWithAirlock(
 		},
 	}
 
-	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isLoopbackProxyHost(r.Host, boundPort) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
@@ -144,47 +196,95 @@ func startByokPathProxyWithAirlock(
 			http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
 			return
 		}
+		if r.URL.Path == "/health" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		strippedPath, ok := stripCapabilityPrefix(r.URL.Path, capabilityToken)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet, http.MethodPost, http.MethodHead, http.MethodOptions:
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		proxy.ServeHTTP(w, r)
-	})
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		if !isLoopbackProxyHost(r.Host, boundPort) {
-			http.Error(w, "forbidden host", http.StatusForbidden)
+		isInferencePath := false
+		switch strippedPath {
+		case "/v1/models", "/models":
+			if r.Method == http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+		case "/v1/chat/completions", "/chat/completions",
+			"/v1/responses", "/responses",
+			"/v1/messages", "/messages",
+			"/v1/messages/count_tokens", "/messages/count_tokens":
+			isInferencePath = true
+		default:
+			http.NotFound(w, r)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+
+		reqCtx := r.Context()
+		if isInferencePath {
+			wireProto := wireProtocolForByok(creds.Protocol)
+			if strippedPath == "/v1/messages/count_tokens" || strippedPath == "/messages/count_tokens" {
+				wireProto = privacy.ProtocolAnthropicMessages
+			}
+			reqCtx = privacy.WithWireProtocol(reqCtx, wireProto)
+			reqCtx = privacy.WithAuditEndpoint(reqCtx, strippedPath)
+		} else {
+			reqCtx = privacy.WithAuditEndpoint(reqCtx, strippedPath)
+		}
+
+		// Strip the /p/<token> prefix before routing, upstream forwarding, and
+		// Airlock audit recording so the capability token is never leaked.
+		cleanReq := r.Clone(reqCtx)
+		cleanReq.URL.Path = strippedPath
+		cleanReq.URL.RawPath = ""
+		cleanReq.RequestURI = ""
+		proxy.ServeHTTP(w, cleanReq)
 	})
-	allowedPaths := []string{
-		"/v1/models", "/models",
-		"/v1/chat/completions", "/chat/completions",
-		"/v1/responses", "/responses",
-		"/v1/messages", "/messages",
-		"/v1/messages/count_tokens", "/messages/count_tokens",
-	}
-	for _, p := range allowedPaths {
-		mux.Handle(p, guarded)
-	}
 
 	server := &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	go func() {
 		_ = server.Serve(listener)
 	}()
 	return &byokPathProxy{
-		addr:      boundAddr,
-		creds:     creds,
-		server:    server,
-		transport: ownedTransport,
+		addr:            boundAddr,
+		capabilityToken: capabilityToken,
+		airlockActive:   airlockActive,
+		creds:           creds,
+		server:          server,
+		transport:       ownedTransport,
 	}, nil
+}
+
+// stripCapabilityPrefix validates /p/<token>/<rest> with constant-time compare
+// and returns the stripped route "/<rest>" without echoing the token.
+func stripCapabilityPrefix(rawPath, expectedToken string) (string, bool) {
+	rest, ok := strings.CutPrefix(rawPath, "/p/")
+	if !ok {
+		return "", false
+	}
+	candidate, tail, hasSlash := strings.Cut(rest, "/")
+	if !hasSlash || candidate == "" {
+		return "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) != 1 {
+		return "", false
+	}
+	return "/" + tail, true
 }
 
 func isLoopbackProxyHost(requestHost, boundPort string) bool {
@@ -203,7 +303,9 @@ func isLoopbackProxyHost(requestHost, boundPort string) bool {
 	return lowered == "127.0.0.1" || lowered == "localhost" || lowered == "::1"
 }
 
-// GatewayURL returns the loopback root URL of the proxy (without path).
+// GatewayURL returns the secret-free loopback root URL of the proxy (without
+// capability prefix or path). Safe to persist in model-source.json and expose
+// in ModelSourceStatus.
 func (p *byokPathProxy) GatewayURL() string {
 	if p == nil {
 		return ""
@@ -211,24 +313,27 @@ func (p *byokPathProxy) GatewayURL() string {
 	return fmt.Sprintf("http://%s", p.addr)
 }
 
-// PiBaseURL returns the baseUrl Pi should configure in models.json to reach
-// this proxy for protocol.
+// PiBaseURL returns the capability-authenticated baseUrl written only to
+// owner-only (0600) Pi models.json to reach this proxy for protocol.
 func (p *byokPathProxy) PiBaseURL(protocol string) string {
 	if p == nil {
 		return ""
 	}
+	prefix := fmt.Sprintf("http://%s/p/%s", p.addr, p.capabilityToken)
 	if protocol == "anthropic" {
-		return p.GatewayURL()
+		return prefix
 	}
-	return p.GatewayURL() + "/v1"
+	return prefix + "/v1"
 }
 
-// Matches reports whether this proxy serves the exact same BYOK target.
-func (p *byokPathProxy) Matches(creds ByokCredentials) bool {
+// Matches reports whether this proxy serves the exact same BYOK target and
+// Privacy Airlock activation state.
+func (p *byokPathProxy) Matches(creds ByokCredentials, airlockActive bool) bool {
 	if p == nil {
 		return false
 	}
-	return p.creds.Protocol == creds.Protocol &&
+	return p.airlockActive == airlockActive &&
+		p.creds.Protocol == creds.Protocol &&
 		p.creds.BaseURL == creds.BaseURL &&
 		p.creds.Path == creds.Path &&
 		p.creds.Endpoint == creds.Endpoint

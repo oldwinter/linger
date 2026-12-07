@@ -2,10 +2,16 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
+	"net"
+	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +19,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -58,30 +65,65 @@ type LocalAiSessionAudit struct {
 	LastActivity       string         `json:"last_activity"`
 }
 
-const maxLocalAiDecisionsLog = 1024
+const (
+	maxLocalAiDecisionsLog     = 1024
+	maxLocalAiPendingDecisions = 64
+	maxLocalAiOverrides        = 64
+	localAiOverrideTTL         = 5 * time.Minute
+	hotOMLXClassifierTimeout   = 1500 * time.Millisecond
+)
+
+type approvedDecisionOverride struct {
+	decisionID   string
+	sessionID    string
+	reason       string
+	entityCounts map[string]int
+	choice       privacy.DecisionChoice
+	expiresAt    time.Time
+}
 
 // LocalAiController owns live volatile Privacy Airlock state and Compute Mesh
 // runtime controls inside the Local Computer Daemon.
 type LocalAiController struct {
-	mu             sync.RWMutex
-	computerID     string
-	meshRouter     *computemesh.MeshRouter
-	gameMode       *computemesh.GameModeYieldController
-	vault          *privacy.Vault
-	policy         LocalAiPolicyState
-	glossary       []LocalAiGlossaryEntry
-	audit          LocalAiSessionAudit
-	pending        map[string]LocalAiPendingDecision
-	decisionsLog   map[string]string
-	decisionsOrder []string
-	localMedia     *LocalMediaService
-	now            func() time.Time
+	mu                    sync.RWMutex
+	computerID            string
+	meshRouter            *computemesh.MeshRouter
+	gameMode              *computemesh.GameModeYieldController
+	vault                 *privacy.Vault
+	policyEngine          *privacy.PolicyEngine
+	detector              *privacy.HybridDetector
+	l2Classifier          *hotOMLXClassifier
+	sessionID             string
+	policy                LocalAiPolicyState
+	glossary              []LocalAiGlossaryEntry
+	audit                 LocalAiSessionAudit
+	pending               map[string]LocalAiPendingDecision
+	pendingOrder          []string
+	decisionsLog          map[string]string
+	decisionsOrder        []string
+	overrides             []approvedDecisionOverride
+	decisionSeq           uint64
+	localMedia            *LocalMediaService
+	localModelsSnapshot   func() *wire.LocalModelsSnapshot
+	onAirlockPolicyChange func()
+	classifierTimeout     time.Duration
+	now                   func() time.Time
 }
 
 // NewLocalAiController initializes a LocalAiController with volatile in-memory
 // Privacy Airlock storage and Compute Mesh routing/game-mode controllers.
 func NewLocalAiController(computerID string) *LocalAiController {
 	nowFn := time.Now
+	defaultPolicy := LocalAiPolicyState{
+		Mode:                   string(privacy.PolicyModeStandard),
+		BlockCategories:        []string{"PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"},
+		MaxHighRiskBeforeBlock: 0,
+		// 24 GB Mac anti-OOM default: L1 deterministic regex + high-entropy +
+		// glossary only (<20 MiB RAM, <5 ms, zero GPU). L2 requires explicit
+		// opt-in and only runs against an already-loaded ("hot") local model.
+		LocalClassifierEnabled: false,
+	}
+	sessionID := generateOpaqueAirlockSessionID()
 	ctrl := &LocalAiController{
 		computerID: computerID,
 		meshRouter: computemesh.NewMeshRouter(computemesh.RouterConfig{
@@ -94,23 +136,365 @@ func NewLocalAiController(computerID string) *LocalAiController {
 		vault: privacy.NewVault(privacy.VaultConfig{
 			Clock: nowFn,
 		}),
-		policy: LocalAiPolicyState{
-			Mode:                   "standard",
-			BlockCategories:        []string{"PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"},
-			MaxHighRiskBeforeBlock: 0,
-			LocalClassifierEnabled: true,
-		},
-		glossary: []LocalAiGlossaryEntry{},
+		policyEngine: privacy.NewPolicyEngine(toPrivacyPolicyConfig(defaultPolicy)),
+		detector: privacy.NewHybridDetector(privacy.DetectorConfig{
+			EnableHighEntropy: true,
+		}),
+		sessionID: sessionID,
+		policy:    defaultPolicy,
+		glossary:  []LocalAiGlossaryEntry{},
 		audit: LocalAiSessionAudit{
-			SessionID:    "default",
+			SessionID:    sessionID,
 			EntityCounts: map[string]int{},
 			LastActivity: nowFn().UTC().Format(time.RFC3339),
 		},
-		pending:      map[string]LocalAiPendingDecision{},
-		decisionsLog: map[string]string{},
-		now:          nowFn,
+		pending:           map[string]LocalAiPendingDecision{},
+		decisionsLog:      map[string]string{},
+		classifierTimeout: hotOMLXClassifierTimeout,
+		now:               nowFn,
 	}
+	ctrl.l2Classifier = &hotOMLXClassifier{controller: ctrl}
 	return ctrl
+}
+
+func generateOpaqueAirlockSessionID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("airlock-%d", time.Now().UnixNano())
+	}
+	return "airlock-" + hex.EncodeToString(buf[:])
+}
+
+// AirlockConfig returns the live Privacy Airlock configuration backed by this
+// controller's PolicyEngine, HybridDetector, Vault, AuditSink, and authenticated
+// DecisionResolver.
+func (c *LocalAiController) AirlockConfig() *privacy.AirlockConfig {
+	if c == nil {
+		return nil
+	}
+	return &privacy.AirlockConfig{
+		Detector:         c.detector,
+		Policy:           c.policyEngine,
+		Vault:            c.vault,
+		AuditSink:        c,
+		DecisionResolver: c.resolveBlockedDecision,
+		SessionIDFunc:    func(*http.Request) string { return c.activeSessionID() },
+		Clock:            c.now,
+	}
+}
+
+// AirlockActive reports whether Privacy Airlock enforcement is currently enabled
+// (policy mode is not "off").
+func (c *LocalAiController) AirlockActive() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.policy.Mode != string(privacy.PolicyModeOff)
+}
+
+// SetOnAirlockPolicyChange registers an asynchronous callback invoked after
+// updatePolicy commits so ModelSource can reconcile its BYOK proxy state without
+// ever holding c.mu.
+func (c *LocalAiController) SetOnAirlockPolicyChange(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onAirlockPolicyChange = fn
+	c.mu.Unlock()
+}
+
+// SetLocalModelsSnapshotter attaches a read-only LocalModelsSnapshot reader for
+// the 24 GB hot-oMLX-only L2 privacy classifier guard.
+func (c *LocalAiController) SetLocalModelsSnapshotter(fn func() *wire.LocalModelsSnapshot) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.localModelsSnapshot = fn
+	c.mu.Unlock()
+}
+
+func (c *LocalAiController) activeSessionID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.sessionID
+}
+
+// Record implements privacy.AuditSink, updating aggregate metadata and entity
+// category counts atomically without ever storing raw sensitive values.
+func (c *LocalAiController) Record(record privacy.AuditRecord) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.audit.TotalRequests++
+	switch record.Action {
+	case privacy.ActionPseudonymize:
+		c.audit.PseudonymizedCount++
+	case privacy.ActionBlock:
+		c.audit.BlockedCount++
+	case privacy.ActionAllow:
+		c.audit.AllowedCount++
+	}
+	c.audit.TotalMasked += record.TotalEntities
+	c.audit.TotalRehydrated += record.RehydratedCount
+	if c.audit.EntityCounts == nil {
+		c.audit.EntityCounts = map[string]int{}
+	}
+	for cat, count := range record.EntityCounts {
+		if count > 0 {
+			c.audit.EntityCounts[string(cat)] += count
+		}
+	}
+	ts := record.Timestamp
+	if ts.IsZero() {
+		ts = c.now()
+	}
+	c.audit.LastActivity = ts.UTC().Format(time.RFC3339)
+}
+
+func (c *LocalAiController) resolveBlockedDecision(ctx context.Context, sessionID string, decision privacy.PolicyDecision) privacy.DecisionChoice {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	c.pruneExpiredOverridesLocked(now)
+
+	// Consume a matching single-use authenticated owner override if one was
+	// explicitly approved via submit_decision for this session and block reason.
+	for i, ov := range c.overrides {
+		if ov.sessionID != sessionID {
+			continue
+		}
+		if !overrideCoversDecision(ov, decision) {
+			continue
+		}
+		c.overrides = append(c.overrides[:i], c.overrides[i+1:]...)
+		return ov.choice
+	}
+
+	c.decisionSeq++
+	decisionID := fmt.Sprintf("dec-%d-%d", now.UnixMilli(), c.decisionSeq)
+	endpoint, _ := privacy.AuditEndpointFromContext(ctx)
+	counts := make(map[string]int, len(decision.CategoryCounts))
+	for cat, count := range decision.CategoryCounts {
+		counts[string(cat)] = count
+	}
+	choices := make([]string, 0, len(decision.AllowedChoices))
+	for _, ch := range decision.AllowedChoices {
+		choices = append(choices, string(ch))
+	}
+
+	for len(c.pending) >= maxLocalAiPendingDecisions && len(c.pendingOrder) > 0 {
+		oldest := c.pendingOrder[0]
+		c.pendingOrder[0] = ""
+		c.pendingOrder = c.pendingOrder[1:]
+		delete(c.pending, oldest)
+	}
+	c.pending[decisionID] = LocalAiPendingDecision{
+		DecisionID:   decisionID,
+		SessionID:    sessionID,
+		Endpoint:     endpoint,
+		Reason:       decision.Reason,
+		EntityCounts: counts,
+		Choices:      choices,
+		CreatedAt:    now.UTC().Format(time.RFC3339),
+	}
+	c.pendingOrder = append(c.pendingOrder, decisionID)
+	c.audit.LastActivity = now.UTC().Format(time.RFC3339)
+	return ""
+}
+
+func (c *LocalAiController) pruneExpiredOverridesLocked(now time.Time) {
+	if len(c.overrides) == 0 {
+		return
+	}
+	kept := c.overrides[:0]
+	for _, ov := range c.overrides {
+		if !now.After(ov.expiresAt) {
+			kept = append(kept, ov)
+		}
+	}
+	for i := len(kept); i < len(c.overrides); i++ {
+		c.overrides[i] = approvedDecisionOverride{}
+	}
+	c.overrides = kept
+}
+
+func overrideCoversDecision(ov approvedDecisionOverride, decision privacy.PolicyDecision) bool {
+	if ov.reason != decision.Reason {
+		return false
+	}
+	for _, f := range decision.BlockedFindings {
+		if ov.entityCounts[string(f.Category)] <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func toPrivacyPolicyConfig(state LocalAiPolicyState) privacy.PolicyConfig {
+	blockCats := make([]privacy.EntityCategory, 0, len(state.BlockCategories))
+	for _, raw := range state.BlockCategories {
+		cat := privacy.EntityCategory(strings.ToUpper(strings.TrimSpace(raw)))
+		if cat != "" {
+			blockCats = append(blockCats, cat)
+		}
+	}
+	return privacy.PolicyConfig{
+		Mode:                        privacy.PolicyMode(state.Mode),
+		BlockCategories:             blockCats,
+		MaxHighRiskBeforeBlock:      state.MaxHighRiskBeforeBlock,
+		PseudonymizeUnknownCategory: true,
+	}
+}
+
+func validPrivacyPolicyMode(mode string) bool {
+	switch privacy.PolicyMode(mode) {
+	case privacy.PolicyModeOff, privacy.PolicyModeStandard, privacy.PolicyModeStrict, privacy.PolicyModePermissive:
+		return true
+	default:
+		return false
+	}
+}
+
+func validPrivacyDecisionChoice(choice string) bool {
+	switch privacy.DecisionChoice(choice) {
+	case privacy.DecisionPseudonymizeAndSend, privacy.DecisionFallbackLocal, privacy.DecisionAbort:
+		return true
+	default:
+		return false
+	}
+}
+
+// hotOMLXClassifier invokes the loopback L2 local privacy classifier ONLY when
+// LocalClassifierEnabled is true AND an already-loaded ("hot") loopback model is
+// resident in RAM (preferring engine "omlx"). It NEVER triggers a cold model load.
+type hotOMLXClassifier struct {
+	controller *LocalAiController
+
+	mu         sync.Mutex
+	cachedURL  string
+	cachedMod  string
+	cachedWait time.Duration
+	client     *privacy.LocalClassifierClient
+}
+
+func (h *hotOMLXClassifier) Classify(ctx context.Context, text string) ([]privacy.Finding, error) {
+	if h == nil || h.controller == nil || strings.TrimSpace(text) == "" {
+		return nil, nil
+	}
+	h.controller.mu.RLock()
+	enabled := h.controller.policy.LocalClassifierEnabled
+	snapFn := h.controller.localModelsSnapshot
+	timeout := h.controller.classifierTimeout
+	h.controller.mu.RUnlock()
+
+	if !enabled || snapFn == nil {
+		return nil, nil
+	}
+	snap := snapFn()
+	baseURL, modelName, ok := selectHotLoopbackClassifierModel(snap)
+	if !ok {
+		// 24 GB Mac anti-OOM guard: never cold-load a model just to classify a cloud prompt.
+		return nil, nil
+	}
+	if timeout <= 0 {
+		timeout = hotOMLXClassifierTimeout
+	}
+	client, err := h.clientFor(baseURL, modelName, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return client.Classify(ctx, text)
+}
+
+func (h *hotOMLXClassifier) clientFor(baseURL, modelName string, timeout time.Duration) (*privacy.LocalClassifierClient, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.client != nil && h.cachedURL == baseURL && h.cachedMod == modelName && h.cachedWait == timeout {
+		return h.client, nil
+	}
+	client, err := privacy.NewLocalClassifierClient(privacy.LocalClassifierConfig{
+		BaseURL: baseURL,
+		Model:   modelName,
+		Timeout: timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	h.cachedURL = baseURL
+	h.cachedMod = modelName
+	h.cachedWait = timeout
+	h.client = client
+	return client, nil
+}
+
+func selectHotLoopbackClassifierModel(snap *wire.LocalModelsSnapshot) (baseURL, modelName string, ok bool) {
+	if snap == nil || !snap.Available || len(snap.Models) == 0 {
+		return "", "", false
+	}
+	var fallbackURL, fallbackModel string
+	for i := range snap.Models {
+		row := &snap.Models[i]
+		if row.State != "loaded" || row.Endpoint == nil {
+			continue
+		}
+		rawURL := strings.TrimSpace(row.Endpoint.BaseURL)
+		if !isLoopbackEndpointURL(rawURL) {
+			continue
+		}
+		served := servedModelNameForRow(row)
+		if strings.EqualFold(strings.TrimSpace(row.Engine), localmodels.EngineOMLX) {
+			return rawURL, served, true
+		}
+		if fallbackURL == "" {
+			fallbackURL = rawURL
+			fallbackModel = served
+		}
+	}
+	if fallbackURL != "" {
+		return fallbackURL, fallbackModel, true
+	}
+	return "", "", false
+}
+
+func servedModelNameForRow(row *wire.LocalModel) string {
+	if row == nil {
+		return "privacy-classifier"
+	}
+	if normalized := localmodels.NormalizeLocalPiModel(row.PiModel); normalized != "" {
+		if _, served, ok := strings.Cut(normalized, "/"); ok && strings.TrimSpace(served) != "" {
+			return strings.TrimSpace(served)
+		}
+	}
+	if id := strings.TrimSpace(row.ID); id != "" {
+		return id
+	}
+	if name := strings.TrimSpace(row.Name); name != "" {
+		return name
+	}
+	return "privacy-classifier"
+}
+
+func isLoopbackEndpointURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Vault exposes the volatile in-memory pseudonymization vault for BYOK proxy wiring.
@@ -166,7 +550,7 @@ func (c *LocalAiController) Execute(action string, rawPayload json.RawMessage) (
 				return nil, errors.New("invalid update_policy payload")
 			}
 		}
-		return c.updatePolicy(patch.Mode, patch.BlockCategories, patch.MaxHighRiskBeforeBlock, patch.LocalClassifierEnabled), nil
+		return c.updatePolicy(patch.Mode, patch.BlockCategories, patch.MaxHighRiskBeforeBlock, patch.LocalClassifierEnabled)
 	case "update_glossary":
 		var req struct {
 			Entries []LocalAiGlossaryEntry `json:"entries"`
@@ -195,7 +579,7 @@ func (c *LocalAiController) Execute(action string, rawPayload json.RawMessage) (
 		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.DecisionID) == "" {
 			return nil, errors.New("invalid submit_decision payload")
 		}
-		return c.submitDecision(req.DecisionID, req.Choice), nil
+		return c.submitDecision(req.DecisionID, req.Choice)
 	case "local_media_status", "local_media_models":
 		c.mu.RLock()
 		svc := c.localMedia
@@ -307,27 +691,49 @@ func (c *LocalAiController) airlockStatus() map[string]any {
 	}
 }
 
-func (c *LocalAiController) updatePolicy(mode *string, blockCats []string, maxHigh *int, localClassifier *bool) map[string]any {
+func (c *LocalAiController) updatePolicy(mode *string, blockCats []string, maxHigh *int, localClassifier *bool) (map[string]any, error) {
+	if mode != nil {
+		trimmedMode := strings.TrimSpace(*mode)
+		if !validPrivacyPolicyMode(trimmedMode) {
+			return nil, errors.New("invalid privacy policy mode")
+		}
+	}
+	if maxHigh != nil && *maxHigh < 0 {
+		return nil, errors.New("max_high_risk_before_block must be non-negative")
+	}
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if mode != nil && strings.TrimSpace(*mode) != "" {
+	if mode != nil {
 		c.policy.Mode = strings.TrimSpace(*mode)
 	}
 	if blockCats != nil {
 		c.policy.BlockCategories = append([]string(nil), blockCats...)
 	}
-	if maxHigh != nil && *maxHigh >= 0 {
+	if maxHigh != nil {
 		c.policy.MaxHighRiskBeforeBlock = *maxHigh
 	}
 	if localClassifier != nil {
 		c.policy.LocalClassifierEnabled = *localClassifier
 	}
-	return map[string]any{
+	c.policyEngine.UpdateConfig(toPrivacyPolicyConfig(c.policy))
+	if c.policy.LocalClassifierEnabled {
+		c.detector.SetLocalClassifier(c.l2Classifier)
+	} else {
+		c.detector.SetLocalClassifier(nil)
+	}
+	onChange := c.onAirlockPolicyChange
+	resp := map[string]any{
 		"mode":                       c.policy.Mode,
 		"block_categories":           append([]string(nil), c.policy.BlockCategories...),
 		"max_high_risk_before_block": c.policy.MaxHighRiskBeforeBlock,
 		"local_classifier_enabled":   c.policy.LocalClassifierEnabled,
 	}
+	c.mu.Unlock()
+
+	if onChange != nil {
+		go onChange()
+	}
+	return resp, nil
 }
 
 func (c *LocalAiController) updateGlossary(entries []LocalAiGlossaryEntry) map[string]any {
@@ -338,6 +744,24 @@ func (c *LocalAiController) updateGlossary(entries []LocalAiGlossaryEntry) map[s
 	} else {
 		c.glossary = append([]LocalAiGlossaryEntry(nil), entries...)
 	}
+	privacyEntries := make([]privacy.GlossaryEntry, 0, len(c.glossary))
+	for _, entry := range c.glossary {
+		term := strings.TrimSpace(entry.Term)
+		if term == "" {
+			continue
+		}
+		cat := privacy.EntityCategory(strings.ToUpper(strings.TrimSpace(entry.Category)))
+		if cat == "" {
+			cat = privacy.CategoryCustomTerm
+		}
+		privacyEntries = append(privacyEntries, privacy.GlossaryEntry{
+			Term:          term,
+			Category:      cat,
+			CaseSensitive: entry.CaseSensitive,
+			WholeWord:     entry.WholeWord,
+		})
+	}
+	c.detector.SetGlossary(privacyEntries)
 	return map[string]any{
 		"entries": append([]LocalAiGlossaryEntry{}, c.glossary...),
 	}
@@ -349,8 +773,23 @@ func (c *LocalAiController) purgeVault(sessionID string) map[string]any {
 	trimmed := strings.TrimSpace(sessionID)
 	if trimmed == "" || trimmed == "all" {
 		c.vault.PurgeAll()
+		c.overrides = nil
+		c.sessionID = generateOpaqueAirlockSessionID()
+		c.audit.SessionID = c.sessionID
 	} else {
 		c.vault.Purge(trimmed)
+		if len(c.overrides) > 0 {
+			kept := c.overrides[:0]
+			for _, ov := range c.overrides {
+				if ov.sessionID != trimmed {
+					kept = append(kept, ov)
+				}
+			}
+			for i := len(kept); i < len(c.overrides); i++ {
+				c.overrides[i] = approvedDecisionOverride{}
+			}
+			c.overrides = kept
+		}
 	}
 	c.audit.TotalMasked = 0
 	c.audit.TotalRehydrated = 0
@@ -362,25 +801,68 @@ func (c *LocalAiController) purgeVault(sessionID string) map[string]any {
 	}
 }
 
-func (c *LocalAiController) submitDecision(decisionID, choice string) map[string]any {
+func (c *LocalAiController) submitDecision(decisionID, choice string) (map[string]any, error) {
+	trimmedID := strings.TrimSpace(decisionID)
+	trimmedChoice := strings.TrimSpace(choice)
+	if trimmedID == "" {
+		return nil, errors.New("decision_id is required")
+	}
+	if !validPrivacyDecisionChoice(trimmedChoice) {
+		return nil, errors.New("invalid privacy decision choice")
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.pending, decisionID)
-	if _, exists := c.decisionsLog[decisionID]; !exists {
+	pending, exists := c.pending[trimmedID]
+	if !exists {
+		return nil, errors.New("unknown or already resolved decision_id")
+	}
+	delete(c.pending, trimmedID)
+	c.removePendingOrderLocked(trimmedID)
+
+	if _, logged := c.decisionsLog[trimmedID]; !logged {
 		if len(c.decisionsLog) >= maxLocalAiDecisionsLog && len(c.decisionsOrder) > 0 {
 			oldest := c.decisionsOrder[0]
 			c.decisionsOrder[0] = ""
 			c.decisionsOrder = c.decisionsOrder[1:]
 			delete(c.decisionsLog, oldest)
 		}
-		c.decisionsOrder = append(c.decisionsOrder, decisionID)
+		c.decisionsOrder = append(c.decisionsOrder, trimmedID)
 	}
-	c.decisionsLog[decisionID] = choice
-	c.audit.LastActivity = c.now().UTC().Format(time.RFC3339)
+	c.decisionsLog[trimmedID] = trimmedChoice
+
+	now := c.now()
+	c.pruneExpiredOverridesLocked(now)
+	if len(c.overrides) >= maxLocalAiOverrides {
+		copy(c.overrides, c.overrides[1:])
+		c.overrides[len(c.overrides)-1] = approvedDecisionOverride{}
+		c.overrides = c.overrides[:len(c.overrides)-1]
+	}
+	c.overrides = append(c.overrides, approvedDecisionOverride{
+		decisionID:   trimmedID,
+		sessionID:    pending.SessionID,
+		reason:       pending.Reason,
+		entityCounts: maps.Clone(pending.EntityCounts),
+		choice:       privacy.DecisionChoice(trimmedChoice),
+		expiresAt:    now.Add(localAiOverrideTTL),
+	})
+
+	c.audit.LastActivity = now.UTC().Format(time.RFC3339)
 	return map[string]any{
-		"decision_id": decisionID,
-		"choice":      choice,
+		"decision_id": trimmedID,
+		"choice":      trimmedChoice,
 		"resolved":    true,
+	}, nil
+}
+
+func (c *LocalAiController) removePendingOrderLocked(decisionID string) {
+	for i, id := range c.pendingOrder {
+		if id == decisionID {
+			copy(c.pendingOrder[i:], c.pendingOrder[i+1:])
+			c.pendingOrder[len(c.pendingOrder)-1] = ""
+			c.pendingOrder = c.pendingOrder[:len(c.pendingOrder)-1]
+			return
+		}
 	}
 }
 

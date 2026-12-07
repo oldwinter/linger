@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -758,6 +759,14 @@ func compareVersionNames(a, b string) int {
 	return strings.Compare(a, b)
 }
 
+// AirlockProvider supplies live Privacy Airlock configuration and activation
+// state so ModelSource routes outbound BYOK cloud traffic through the loopback
+// Airlock proxy whenever Airlock is enabled.
+type AirlockProvider interface {
+	AirlockConfig() *privacy.AirlockConfig
+	AirlockActive() bool
+}
+
 // ModelSourceOptions configures a ModelSource controller.
 type ModelSourceOptions struct {
 	// StateDirectory holds model-source.json, byok.json, and pi-home.
@@ -784,6 +793,9 @@ type ModelSourceOptions struct {
 	// can verify that an explicit local-model switch resolves to the requested
 	// model's pi_model instead of silently keeping another loaded model.
 	LibrarySnapshot func() *wire.LocalModelsSnapshot
+	// Airlock optionally provides live Privacy Airlock wiring for outbound BYOK
+	// cloud traffic.
+	Airlock AirlockProvider
 }
 
 // RuntimeModelOption is one model a Runtime offers, as Runtime discovery
@@ -814,7 +826,10 @@ type ModelSource struct {
 	mu                 sync.Mutex
 	settingsSyncMu     sync.RWMutex
 	settingsSyncMissed atomic.Bool
+	airlockMu          sync.RWMutex
+	airlock            AirlockProvider
 	byokProxy          *byokPathProxy
+	hasByokProxy       atomic.Bool
 	// waiting, when set, runs once a Run has noted when it started waiting
 	// for mu, so a test can release the lock after every Run waits on it.
 	waiting func()
@@ -867,7 +882,41 @@ func NewModelSource(options ModelSourceOptions) *ModelSource {
 		testTimeout:     testTimeout,
 		applyTimeout:    applyTimeout,
 		onApplied:       options.OnApplied,
+		airlock:         options.Airlock,
 	}
+}
+
+// SetAirlockProvider attaches or replaces the live Privacy Airlock provider.
+func (m *ModelSource) SetAirlockProvider(provider AirlockProvider) {
+	if m == nil {
+		return
+	}
+	m.airlockMu.Lock()
+	m.airlock = provider
+	m.airlockMu.Unlock()
+}
+
+func (m *ModelSource) airlockActive() bool {
+	if m == nil {
+		return false
+	}
+	m.airlockMu.RLock()
+	provider := m.airlock
+	m.airlockMu.RUnlock()
+	return provider != nil && provider.AirlockActive()
+}
+
+func (m *ModelSource) airlockConfig() *privacy.AirlockConfig {
+	if m == nil {
+		return nil
+	}
+	m.airlockMu.RLock()
+	provider := m.airlock
+	m.airlockMu.RUnlock()
+	if provider == nil || !provider.AirlockActive() {
+		return nil
+	}
+	return provider.AirlockConfig()
 }
 
 func (m *ModelSource) currentTool() *Tool {
@@ -882,6 +931,7 @@ func (m *ModelSource) Close() {
 	m.mu.Lock()
 	proxy := m.byokProxy
 	m.byokProxy = nil
+	m.hasByokProxy.Store(false)
 	m.mu.Unlock()
 	proxy.Close()
 }
@@ -1152,6 +1202,7 @@ func (m *ModelSource) stopByokProxyLocked() {
 		m.byokProxy.Close()
 		m.byokProxy = nil
 	}
+	m.hasByokProxy.Store(false)
 }
 
 func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
@@ -1241,22 +1292,28 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 
 func (m *ModelSource) ensureByokTargetLocked(creds ByokCredentials) (piBaseURL, piAPI string, gatewayURL *string, err error) {
 	piBaseURL, piAPI, direct := DirectPiByokTarget(creds)
-	if direct {
+	airlockActive := m.airlockActive()
+	if direct && !airlockActive {
 		m.stopByokProxyLocked()
 		return piBaseURL, piAPI, nil, nil
 	}
 	if !m.oneShot {
-		if m.byokProxy == nil || !m.byokProxy.Matches(creds) {
+		if m.byokProxy == nil || !m.byokProxy.Matches(creds, airlockActive) {
 			m.stopByokProxyLocked()
 			var transport http.RoundTripper
 			if m.httpClient != nil {
 				transport = m.httpClient.Transport
 			}
-			proxy, startErr := startByokPathProxy(creds, transport)
+			var airlockCfg *privacy.AirlockConfig
+			if airlockActive {
+				airlockCfg = m.airlockConfig()
+			}
+			proxy, startErr := startByokPathProxyWithAirlock(creds, transport, airlockCfg)
 			if startErr != nil {
 				return "", "", nil, startErr
 			}
 			m.byokProxy = proxy
+			m.hasByokProxy.Store(true)
 		}
 		gw := m.byokProxy.GatewayURL()
 		return m.byokProxy.PiBaseURL(creds.Protocol), piAPI, &gw, nil

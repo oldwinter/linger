@@ -25,6 +25,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 // SelfUpdater receives the Gateway signals that drive a Computer self-upgrade.
@@ -151,6 +152,16 @@ type LocalToolBinder interface {
 type localToolPrewarmer interface {
 	Prewarm(context.Context)
 }
+
+type localModelSnapshotProvider interface {
+	Snapshot() *wire.LocalModelsSnapshot
+}
+
+type airlockAwareModelSource interface {
+	SetAirlockProvider(provider localmodels.AirlockProvider)
+}
+
+const airlockGatewayReconcileTimeout = 10 * time.Second
 
 // computerUseController is optional: a LocalToolBinder that tracks active
 // desktop Computer Use apps and supports stopping them implements it.
@@ -377,6 +388,9 @@ type Daemon struct {
 	herdrCoreStreams         map[string]*herdrCoreAttachBridge
 	herdrCoreStreamsCloseGen uint64
 	herdrCoreStreamsWG       sync.WaitGroup
+	airlockReconcileMu       sync.Mutex
+	airlockReconcileCancel   context.CancelFunc
+	airlockReconcileWG       sync.WaitGroup
 	heartbeat                connectionHeartbeat
 	draining                 bool
 	closing                  bool
@@ -554,13 +568,71 @@ func New(options Options) (*Daemon, error) {
 			go d.PublishSubscriptionPool(snapshot)
 		})
 	}
-	if d.localAiControl != nil && d.localMedia != nil {
-		d.localAiControl.SetLocalMedia(d.localMedia)
+	if d.localAiControl != nil {
+		if d.localMedia != nil {
+			d.localAiControl.SetLocalMedia(d.localMedia)
+		}
+		if snapshotter, ok := d.localModels.(localModelSnapshotProvider); ok {
+			d.localAiControl.SetLocalModelsSnapshotter(snapshotter.Snapshot)
+		}
+		if airlockSource, ok := d.modelSource.(airlockAwareModelSource); ok {
+			airlockSource.SetAirlockProvider(d.localAiControl)
+			d.localAiControl.SetOnAirlockPolicyChange(func() {
+				d.reconcileAirlockGateway()
+			})
+		}
 	}
 	if options.LocalModelsKit != nil {
 		d.SetLocalModelsKitUpdater(options.LocalModelsKit)
 	}
 	return d, nil
+}
+
+// LocalAiControl exposes the Daemon's live Privacy Airlock and Compute Mesh
+// controller, or nil when disabled.
+func (d *Daemon) LocalAiControl() *LocalAiController {
+	if d == nil {
+		return nil
+	}
+	return d.localAiControl
+}
+
+func (d *Daemon) reconcileAirlockGateway() {
+	if d == nil || d.modelSource == nil {
+		return
+	}
+	d.admissionMu.Lock()
+	if d.closing {
+		d.admissionMu.Unlock()
+		return
+	}
+	d.airlockReconcileMu.Lock()
+	if d.airlockReconcileCancel != nil {
+		d.airlockReconcileCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), airlockGatewayReconcileTimeout)
+	d.airlockReconcileCancel = cancel
+	d.airlockReconcileWG.Add(1)
+	d.airlockReconcileMu.Unlock()
+	d.admissionMu.Unlock()
+
+	go func() {
+		defer d.airlockReconcileWG.Done()
+		defer cancel()
+		if err := d.modelSource.EnsureGateway(ctx, "pi"); err != nil && ctx.Err() == nil {
+			slog.Warn("privacy.airlock.gateway_reconcile_failed", "error", redact.Text(err.Error()))
+		}
+	}()
+}
+
+func (d *Daemon) cancelAirlockReconcile() {
+	d.airlockReconcileMu.Lock()
+	cancel := d.airlockReconcileCancel
+	d.airlockReconcileCancel = nil
+	d.airlockReconcileMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // LocalMedia exposes the Daemon's multimodal memory arbiter and loopback local
@@ -607,6 +679,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.localMedia != nil && d.stateDirectory != "" {
 		if mediaErr := d.localMedia.Start(); mediaErr != nil {
 			slog.Warn("local_media.gateway_start_failed", "error", mediaErr)
+		}
+	}
+	if d.localAiControl != nil && d.localAiControl.AirlockActive() {
+		if _, ok := d.modelSource.(airlockAwareModelSource); ok {
+			d.reconcileAirlockGateway()
 		}
 	}
 	defer func() {
@@ -833,6 +910,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
 	d.cancelWelcomeBootstrap()
+	d.cancelAirlockReconcile()
 	d.activeMu.Lock()
 	for _, active := range d.activeOperations {
 		if active.reason == "" {
@@ -880,6 +958,7 @@ func (d *Daemon) WaitForOperations() {
 	d.cleanupWG.Wait()
 	d.ttsStreamsWG.Wait()
 	d.herdrCoreStreamsWG.Wait()
+	d.airlockReconcileWG.Wait()
 }
 
 func mustJSON(value any) json.RawMessage {
