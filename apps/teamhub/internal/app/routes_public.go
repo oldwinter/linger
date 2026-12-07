@@ -439,5 +439,11 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets", nil, session, a.createPinnedWidget),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/pinned-widgets/:widgetId", nil, session, a.updatePinnedWidget),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/pinned-widgets/:widgetId", nil, session, a.deletePinnedWidget),
+		// Personal Life Waste Alchemy light edition (#05).
+		route(http.MethodGet, "/v0/tenants/:tenantId/life-alchemy/overview", httpapi.GetLifeAlchemyOverviewParams{}, session, a.getLifeAlchemyOverview),
+		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/tickets/generate", nil, session, a.generateLifeAlchemyTicket),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/life-alchemy/tickets/:ticketId", nil, session, a.updateLifeAlchemyTicket),
+		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/flashback/action", nil, session, a.recordLifeAlchemyFlashbackAction),
+		route(http.MethodPost, "/v0/tenants/:tenantId/life-alchemy/undercurrents/:experimentId/action", nil, session, a.applyLifeAlchemyUndercurrentAction),
 	}
 }

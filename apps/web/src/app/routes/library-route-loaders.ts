@@ -11,6 +11,7 @@ export type LibraryRouteKey =
   | "remembered"
   | "introduction"
   | "life"
+  | "life-alchemy"
   | "changed"
   | "carry-decision"
   | "up-next"
@@ -75,6 +76,11 @@ export async function loadLibraryRoute(
     case "life":
       return {
         Component: (await import("@/features/wiki/life-page")).LifePage,
+      };
+    case "life-alchemy":
+      return {
+        Component: (await import("@/features/life-alchemy/life-alchemy-page"))
+          .LifeAlchemyPage,
       };
     case "changed":
       return {

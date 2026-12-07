@@ -2801,6 +2801,162 @@ func (e JuryVoteStance) Valid() bool {
 	}
 }
 
+// Defines values for LifeFlashbackActionKind.
+const (
+	LifeFlashbackActionSaveNote LifeFlashbackActionKind = "save_note"
+	LifeFlashbackActionSkip     LifeFlashbackActionKind = "skip"
+)
+
+// Valid indicates whether the value is a known member of the LifeFlashbackActionKind enum.
+func (e LifeFlashbackActionKind) Valid() bool {
+	switch e {
+	case LifeFlashbackActionSaveNote:
+		return true
+	case LifeFlashbackActionSkip:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LifeFlashbackDistanceKind.
+const (
+	LifeFlashbackDistanceEarlier     LifeFlashbackDistanceKind = "earlier"
+	LifeFlashbackDistanceOneMonth    LifeFlashbackDistanceKind = "one_month"
+	LifeFlashbackDistanceOneYear     LifeFlashbackDistanceKind = "one_year"
+	LifeFlashbackDistanceSixMonths   LifeFlashbackDistanceKind = "six_months"
+	LifeFlashbackDistanceThreeMonths LifeFlashbackDistanceKind = "three_months"
+	LifeFlashbackDistanceTwoWeeks    LifeFlashbackDistanceKind = "two_weeks"
+)
+
+// Valid indicates whether the value is a known member of the LifeFlashbackDistanceKind enum.
+func (e LifeFlashbackDistanceKind) Valid() bool {
+	switch e {
+	case LifeFlashbackDistanceEarlier:
+		return true
+	case LifeFlashbackDistanceOneMonth:
+		return true
+	case LifeFlashbackDistanceOneYear:
+		return true
+	case LifeFlashbackDistanceSixMonths:
+		return true
+	case LifeFlashbackDistanceThreeMonths:
+		return true
+	case LifeFlashbackDistanceTwoWeeks:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LifeTicketSourceKind.
+const (
+	LifeTicketSourceDailyReport  LifeTicketSourceKind = "daily_report"
+	LifeTicketSourceMeeting      LifeTicketSourceKind = "meeting"
+	LifeTicketSourcePocketNote   LifeTicketSourceKind = "pocket_note"
+	LifeTicketSourceTrackingItem LifeTicketSourceKind = "tracking_item"
+	LifeTicketSourceWeeklyReport LifeTicketSourceKind = "weekly_report"
+	LifeTicketSourceWorkItem     LifeTicketSourceKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the LifeTicketSourceKind enum.
+func (e LifeTicketSourceKind) Valid() bool {
+	switch e {
+	case LifeTicketSourceDailyReport:
+		return true
+	case LifeTicketSourceMeeting:
+		return true
+	case LifeTicketSourcePocketNote:
+		return true
+	case LifeTicketSourceTrackingItem:
+		return true
+	case LifeTicketSourceWeeklyReport:
+		return true
+	case LifeTicketSourceWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LifeTicketStampKind.
+const (
+	LifeTicketStampArchive LifeTicketStampKind = "archive"
+	LifeTicketStampCompass LifeTicketStampKind = "compass"
+	LifeTicketStampLantern LifeTicketStampKind = "lantern"
+	LifeTicketStampPaper   LifeTicketStampKind = "paper"
+	LifeTicketStampSpark   LifeTicketStampKind = "spark"
+	LifeTicketStampSprout  LifeTicketStampKind = "sprout"
+)
+
+// Valid indicates whether the value is a known member of the LifeTicketStampKind enum.
+func (e LifeTicketStampKind) Valid() bool {
+	switch e {
+	case LifeTicketStampArchive:
+		return true
+	case LifeTicketStampCompass:
+		return true
+	case LifeTicketStampLantern:
+		return true
+	case LifeTicketStampPaper:
+		return true
+	case LifeTicketStampSpark:
+		return true
+	case LifeTicketStampSprout:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LifeUndercurrentActionKind.
+const (
+	LifeUndercurrentActionDismiss LifeUndercurrentActionKind = "dismiss"
+	LifeUndercurrentActionMute    LifeUndercurrentActionKind = "mute"
+	LifeUndercurrentActionTry     LifeUndercurrentActionKind = "try"
+)
+
+// Valid indicates whether the value is a known member of the LifeUndercurrentActionKind enum.
+func (e LifeUndercurrentActionKind) Valid() bool {
+	switch e {
+	case LifeUndercurrentActionDismiss:
+		return true
+	case LifeUndercurrentActionMute:
+		return true
+	case LifeUndercurrentActionTry:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LifeUndercurrentStatus.
+const (
+	LifeUndercurrentStatusCollecting LifeUndercurrentStatus = "collecting"
+	LifeUndercurrentStatusDismissed  LifeUndercurrentStatus = "dismissed"
+	LifeUndercurrentStatusMuted      LifeUndercurrentStatus = "muted"
+	LifeUndercurrentStatusSurfaced   LifeUndercurrentStatus = "surfaced"
+	LifeUndercurrentStatusTrying     LifeUndercurrentStatus = "trying"
+)
+
+// Valid indicates whether the value is a known member of the LifeUndercurrentStatus enum.
+func (e LifeUndercurrentStatus) Valid() bool {
+	switch e {
+	case LifeUndercurrentStatusCollecting:
+		return true
+	case LifeUndercurrentStatusDismissed:
+		return true
+	case LifeUndercurrentStatusMuted:
+		return true
+	case LifeUndercurrentStatusSurfaced:
+		return true
+	case LifeUndercurrentStatusTrying:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LiveActivityRiskTier.
 const (
 	LiveActivityRiskTierHigh   LiveActivityRiskTier = "high"
@@ -11572,6 +11728,15 @@ type FileSegment struct {
 	Type      string  `json:"type"`
 }
 
+// GenerateLifeTicketRequest defines model for GenerateLifeTicketRequest.
+type GenerateLifeTicketRequest struct {
+	// MonthKey Target month in YYYY-MM format (defaults to current UTC month).
+	MonthKey *string `json:"month_key,omitempty"`
+
+	// Redact Strong editorial masking flag (default true; secrets and paths are never restored).
+	Redact *bool `json:"redact,omitempty"`
+}
+
 // GitHubRepository defines model for GitHubRepository.
 type GitHubRepository struct {
 	DefaultBranch string `json:"default_branch"`
@@ -12301,6 +12466,183 @@ type LatestMessageSummary struct {
 
 	// RoomSeq Monotonically increasing sequence allocated within one Room.
 	RoomSeq RoomSeq `json:"room_seq"`
+}
+
+// LifeAlchemyOverviewResponse defines model for LifeAlchemyOverviewResponse.
+type LifeAlchemyOverviewResponse struct {
+	MaxTickets   int    `json:"max_tickets"`
+	Redacted     bool   `json:"redacted"`
+	ReferenceDay string `json:"reference_day"`
+
+	// SamplePreview True when the owner has no real generated ticket stubs yet and tickets contains one zero-privacy deterministic sample preview.
+	SamplePreview bool               `json:"sample_preview"`
+	SlowFlashback *LifeSlowFlashback `json:"slow_flashback,omitempty"`
+	Tickets       []LifeTicket       `json:"tickets"`
+
+	// Undercurrent Single quiet undercurrent state returned inside the overview payload. When fewer than 14 distinct active days have been collected, status is "collecting" and experiment is omitted.
+	Undercurrent LifeUndercurrentSummary `json:"undercurrent"`
+}
+
+// LifeFlashbackActionKind defines model for LifeFlashbackActionKind.
+type LifeFlashbackActionKind string
+
+// LifeFlashbackActionRequest defines model for LifeFlashbackActionRequest.
+type LifeFlashbackActionRequest struct {
+	Action        LifeFlashbackActionKind `json:"action"`
+	FlashbackDate *string                 `json:"flashback_date,omitempty"`
+
+	// NoteExcerpt Optional short scrubbed excerpt saved into today's Pocket Note when action is save_note.
+	NoteExcerpt *string `json:"note_excerpt,omitempty"`
+	SourceRef   string  `json:"source_ref"`
+}
+
+// LifeFlashbackActionResponse defines model for LifeFlashbackActionResponse.
+type LifeFlashbackActionResponse struct {
+	Action        LifeFlashbackActionKind `json:"action"`
+	FlashbackDate string                  `json:"flashback_date"`
+	SavedToPocket bool                    `json:"saved_to_pocket"`
+	SourceRef     string                  `json:"source_ref"`
+}
+
+// LifeFlashbackDistanceKind defines model for LifeFlashbackDistanceKind.
+type LifeFlashbackDistanceKind string
+
+// LifeSlowFlashback defines model for LifeSlowFlashback.
+type LifeSlowFlashback struct {
+	DaysAgo        int                       `json:"days_ago"`
+	DistanceKind   LifeFlashbackDistanceKind `json:"distance_kind"`
+	Excerpt        string                    `json:"excerpt"`
+	Redacted       bool                      `json:"redacted"`
+	RedactionCount int                       `json:"redaction_count"`
+	SourceDate     string                    `json:"source_date"`
+
+	// SourceKind Human personal record source category backing a ticket highlight or slow flashback.
+	SourceKind LifeTicketSourceKind `json:"source_kind"`
+	SourceRef  string               `json:"source_ref"`
+	Title      *string              `json:"title,omitempty"`
+}
+
+// LifeTicket defines model for LifeTicket.
+type LifeTicket struct {
+	FlippedNote string                `json:"flipped_note"`
+	GeneratedAt time.Time             `json:"generated_at"`
+	Highlights  []LifeTicketHighlight `json:"highlights"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id       Id     `json:"id"`
+	IsSample bool   `json:"is_sample"`
+	MonthKey string `json:"month_key"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId   Id                    `json:"owner_actor_id"`
+	Redacted       bool                  `json:"redacted"`
+	RedactedTitle  string                `json:"redacted_title"`
+	RedactionCount int                   `json:"redaction_count"`
+	SerialNo       string                `json:"serial_no"`
+	SourceRefs     []LifeTicketSourceRef `json:"source_refs"`
+
+	// StampKind Minimal woodcut-style stamp emblem embossed on a monthly ticket stub.
+	StampKind LifeTicketStampKind `json:"stamp_kind"`
+	StatsJson LifeTicketStats     `json:"stats_json"`
+	Subtitle  string              `json:"subtitle"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// Title Display title projected according to redact=true|false (secrets and paths never restored).
+	Title     string    `json:"title"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// LifeTicketHighlight defines model for LifeTicketHighlight.
+type LifeTicketHighlight struct {
+	Id         string `json:"id"`
+	SourceDate string `json:"source_date"`
+
+	// SourceKind Human personal record source category backing a ticket highlight or slow flashback.
+	SourceKind LifeTicketSourceKind `json:"source_kind"`
+	SourceRef  *string              `json:"source_ref,omitempty"`
+
+	// Text Permanently secret- and filesystem-path-scrubbed highlight line. When redact=true (default), names, handles, domains, amounts, and identifiers are also masked for safe sharing.
+	Text string `json:"text"`
+}
+
+// LifeTicketSourceKind Human personal record source category backing a ticket highlight or slow flashback.
+type LifeTicketSourceKind string
+
+// LifeTicketSourceRef defines model for LifeTicketSourceRef.
+type LifeTicketSourceRef struct {
+	SourceDate string `json:"source_date"`
+
+	// SourceKind Human personal record source category backing a ticket highlight or slow flashback.
+	SourceKind LifeTicketSourceKind `json:"source_kind"`
+
+	// SourceRef Opaque source reference (never a local filesystem path).
+	SourceRef string `json:"source_ref"`
+}
+
+// LifeTicketStampKind Minimal woodcut-style stamp emblem embossed on a monthly ticket stub.
+type LifeTicketStampKind string
+
+// LifeTicketStats defines model for LifeTicketStats.
+type LifeTicketStats struct {
+	ActiveDays    int `json:"active_days"`
+	DailyReports  int `json:"daily_reports"`
+	Meetings      int `json:"meetings"`
+	PocketNotes   int `json:"pocket_notes"`
+	TasksResolved int `json:"tasks_resolved"`
+	TrackingDone  int `json:"tracking_done"`
+	WeeklyReports int `json:"weekly_reports"`
+}
+
+// LifeUndercurrentActionKind defines model for LifeUndercurrentActionKind.
+type LifeUndercurrentActionKind string
+
+// LifeUndercurrentActionRequest defines model for LifeUndercurrentActionRequest.
+type LifeUndercurrentActionRequest struct {
+	Action LifeUndercurrentActionKind `json:"action"`
+
+	// FeedbackNote Optional quiet reflection note saved alongside the zero-penalty action.
+	FeedbackNote *string `json:"feedback_note,omitempty"`
+}
+
+// LifeUndercurrentExperiment defines model for LifeUndercurrentExperiment.
+type LifeUndercurrentExperiment struct {
+	EndsAt          *time.Time `json:"ends_at,omitempty"`
+	EvidenceDays    int        `json:"evidence_days"`
+	EvidenceSummary string     `json:"evidence_summary"`
+	FeedbackNote    string     `json:"feedback_note"`
+	Hypothesis      string     `json:"hypothesis"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id           Id                     `json:"id"`
+	PatternKey   string                 `json:"pattern_key"`
+	RequiredDays int                    `json:"required_days"`
+	Signal       LifeUndercurrentSignal `json:"signal"`
+	StartedAt    *time.Time             `json:"started_at,omitempty"`
+	Status       LifeUndercurrentStatus `json:"status"`
+	Title        string                 `json:"title"`
+	UpdatedAt    time.Time              `json:"updated_at"`
+}
+
+// LifeUndercurrentSignal defines model for LifeUndercurrentSignal.
+type LifeUndercurrentSignal struct {
+	EvidenceDays int      `json:"evidence_days"`
+	Metric       string   `json:"metric"`
+	PeakLabel    *string  `json:"peak_label,omitempty"`
+	Ratio        *float32 `json:"ratio,omitempty"`
+	RequiredDays int      `json:"required_days"`
+}
+
+// LifeUndercurrentStatus defines model for LifeUndercurrentStatus.
+type LifeUndercurrentStatus string
+
+// LifeUndercurrentSummary Single quiet undercurrent state returned inside the overview payload. When fewer than 14 distinct active days have been collected, status is "collecting" and experiment is omitted.
+type LifeUndercurrentSummary struct {
+	EvidenceDays int                         `json:"evidence_days"`
+	Experiment   *LifeUndercurrentExperiment `json:"experiment,omitempty"`
+	RequiredDays int                         `json:"required_days"`
+	Status       LifeUndercurrentStatus      `json:"status"`
 }
 
 // LiveActivityContentState Strictly content-free Live Activity lock-screen state payload. Must never carry raw chat, terminal, or diff text.
@@ -17236,6 +17578,16 @@ type UnifiedDocumentVersionRef struct {
 	VersionNumber int    `json:"version_number"`
 }
 
+// UpdateLifeTicketRequest defines model for UpdateLifeTicketRequest.
+type UpdateLifeTicketRequest struct {
+	// FlippedNote Short personal reflection stored on the back of the ticket stub.
+	FlippedNote *string `json:"flipped_note,omitempty"`
+	Redact      *bool   `json:"redact,omitempty"`
+
+	// StampKind Minimal woodcut-style stamp emblem embossed on a monthly ticket stub.
+	StampKind *LifeTicketStampKind `json:"stamp_kind,omitempty"`
+}
+
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
@@ -19092,6 +19444,13 @@ type GetNeedsYouInboxParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// GetLifeAlchemyOverviewParams defines parameters for GetLifeAlchemyOverview.
+type GetLifeAlchemyOverviewParams struct {
+	Redact *bool   `form:"redact,omitempty" json:"redact,omitempty"`
+	Months *int    `form:"months,omitempty" json:"months,omitempty"`
+	Day    *string `form:"day,omitempty" json:"day,omitempty"`
+}
+
 // ListLocalComputerSubscriptionAccountsParams defines parameters for ListLocalComputerSubscriptionAccounts.
 type ListLocalComputerSubscriptionAccountsParams struct {
 	Runtime *SubscriptionAccountRuntime `form:"runtime,omitempty" json:"runtime,omitempty"`
@@ -19697,6 +20056,18 @@ type SnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxSnoozeRequest
 
 // UnsnoozeNeedsYouInboxItemJSONRequestBody defines body for UnsnoozeNeedsYouInboxItem for application/json ContentType.
 type UnsnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxUnsnoozeRequest
+
+// RecordLifeAlchemyFlashbackActionJSONRequestBody defines body for RecordLifeAlchemyFlashbackAction for application/json ContentType.
+type RecordLifeAlchemyFlashbackActionJSONRequestBody = LifeFlashbackActionRequest
+
+// GenerateLifeAlchemyTicketJSONRequestBody defines body for GenerateLifeAlchemyTicket for application/json ContentType.
+type GenerateLifeAlchemyTicketJSONRequestBody = GenerateLifeTicketRequest
+
+// UpdateLifeAlchemyTicketJSONRequestBody defines body for UpdateLifeAlchemyTicket for application/json ContentType.
+type UpdateLifeAlchemyTicketJSONRequestBody = UpdateLifeTicketRequest
+
+// ApplyLifeAlchemyUndercurrentActionJSONRequestBody defines body for ApplyLifeAlchemyUndercurrentAction for application/json ContentType.
+type ApplyLifeAlchemyUndercurrentActionJSONRequestBody = LifeUndercurrentActionRequest
 
 // CreateLocalComputerEnrollmentJSONRequestBody defines body for CreateLocalComputerEnrollment for application/json ContentType.
 type CreateLocalComputerEnrollmentJSONRequestBody = LocalComputerEnrollmentCreateRequest

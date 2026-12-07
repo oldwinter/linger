@@ -220,6 +220,7 @@ type App struct {
 	agentPackages          agentPackageService
 	pinnedWidgets          pinnedWidgetService
 	agentPackagePreview    agentPackagePreviewService
+	lifeAlchemy            lifeAlchemyService
 	agentMessages          *agentmessages.Service
 	canvas                 *agentconnectedapps.Canvas
 	mailCanvas             *mailcanvas.Service
@@ -736,6 +737,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)
 	a.registerAgentPackages()
 	a.registerPinnedWidgets()
+	a.registerLifeAlchemy()
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)

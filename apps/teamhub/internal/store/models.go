@@ -1060,6 +1060,55 @@ type HerdrCoreTerminalAlert struct {
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
+type LifeFlashbackDismissal struct {
+	TenantID      string             `json:"tenant_id"`
+	OwnerActorID  string             `json:"owner_actor_id"`
+	FlashbackDate pgtype.Date        `json:"flashback_date"`
+	SourceRef     string             `json:"source_ref"`
+	Action        string             `json:"action"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+}
+
+type LifeTicket struct {
+	ID                     string             `json:"id"`
+	TenantID               string             `json:"tenant_id"`
+	OwnerActorID           string             `json:"owner_actor_id"`
+	MonthKey               string             `json:"month_key"`
+	SerialNo               string             `json:"serial_no"`
+	Title                  string             `json:"title"`
+	RedactedTitle          string             `json:"redacted_title"`
+	Subtitle               string             `json:"subtitle"`
+	StampKind              string             `json:"stamp_kind"`
+	StatsJson              []byte             `json:"stats_json"`
+	HighlightsJson         []byte             `json:"highlights_json"`
+	RedactedHighlightsJson []byte             `json:"redacted_highlights_json"`
+	SourceRefsJson         []byte             `json:"source_refs_json"`
+	RedactionCount         int32              `json:"redaction_count"`
+	FlippedNote            string             `json:"flipped_note"`
+	GeneratedAt            pgtype.Timestamptz `json:"generated_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type LifeUndercurrentExperiment struct {
+	ID              string             `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	OwnerActorID    string             `json:"owner_actor_id"`
+	PatternKey      string             `json:"pattern_key"`
+	Title           string             `json:"title"`
+	Hypothesis      string             `json:"hypothesis"`
+	EvidenceSummary string             `json:"evidence_summary"`
+	SignalJson      []byte             `json:"signal_json"`
+	EvidenceDays    int32              `json:"evidence_days"`
+	RequiredDays    int32              `json:"required_days"`
+	Status          string             `json:"status"`
+	StartedAt       pgtype.Timestamptz `json:"started_at"`
+	EndsAt          pgtype.Timestamptz `json:"ends_at"`
+	FeedbackNote    string             `json:"feedback_note"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type LocalBenchmarkSubmission struct {
 	ID                          string             `json:"id"`
 	SubmittedAt                 pgtype.Timestamptz `json:"submitted_at"`

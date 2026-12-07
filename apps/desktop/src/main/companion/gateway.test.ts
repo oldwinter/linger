@@ -1993,6 +1993,11 @@ describe("CompanionGateway end-to-end", () => {
       ["PATCH", "/v0/tenants/ten_1/pinned-widgets/pw_1"],
       ["DELETE", "/v0/tenants/ten_1/pinned-widgets/pw_1"],
       ["POST", "/v0/tenants/ten_1/agents/package-preview-chat"],
+      ["GET", "/v0/tenants/ten_1/life-alchemy/overview"],
+      ["POST", "/v0/tenants/ten_1/life-alchemy/tickets/generate"],
+      ["PATCH", "/v0/tenants/ten_1/life-alchemy/tickets/lt_1"],
+      ["POST", "/v0/tenants/ten_1/life-alchemy/flashback/action"],
+      ["POST", "/v0/tenants/ten_1/life-alchemy/undercurrents/lue_1/action"],
     ];
 
     for (const [method, allowedPath] of allowedTop3) {

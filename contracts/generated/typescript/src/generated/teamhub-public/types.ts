@@ -7100,6 +7100,109 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/life-alchemy/overview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the signed-in Human's Life Alchemy ticket wall, single slow flashback, and 14-day undercurrent state.
+     * @description Returns up to 6 recent monthly perforated receipt ticket stubs (or one zero-privacy sample preview when no real stubs exist yet), today's single cross-time slow_flashback card with source_ref, and the quiet single undercurrent card (status "collecting" with evidence_days whenever fewer than 14 distinct active days have accumulated). Strong editorial redaction is enabled by default (redact=true); raw secrets and filesystem paths are permanently stripped and never restored even when redact=false.
+     */
+    get: operations["getLifeAlchemyOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/tickets/generate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Deterministically generate or refresh one monthly ticket stub.
+     * @description Aggregates the signed-in Human's own Daily/Weekly reports, Pocket Notes, accessible finalized meetings, and Work Items (strictly excluding Agent memory journal logs), permanently scrubs secrets and filesystem paths before persistence, and silently refreshes trailing 14-day undercurrent evidence counts.
+     */
+    post: operations["generateLifeAlchemyTicket"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ticketId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update the back-of-stub reflection note or stamp emblem. */
+    patch: operations["updateLifeAlchemyTicket"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/flashback/action": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Skip today's slow flashback or save a scrubbed line to today's Pocket Note. */
+    post: operations["recordLifeAlchemyFlashbackAction"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        experimentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Apply a quiet, zero-penalty action (try, dismiss, or mute) to one 14-day undercurrent experiment. */
+    post: operations["applyLifeAlchemyUndercurrentAction"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -15448,6 +15551,180 @@ export interface components {
       message: components["schemas"]["Message"];
       verdict_card: components["schemas"]["JuryVerdictCard"];
       format: components["schemas"]["RoomJuryVerdictFormat"];
+    };
+    /**
+     * @description Minimal woodcut-style stamp emblem embossed on a monthly ticket stub.
+     * @enum {string}
+     */
+    LifeTicketStampKind:
+      | "paper"
+      | "compass"
+      | "lantern"
+      | "sprout"
+      | "archive"
+      | "spark";
+    LifeTicketStats: {
+      active_days: number;
+      daily_reports: number;
+      weekly_reports: number;
+      pocket_notes: number;
+      meetings: number;
+      tasks_resolved: number;
+      tracking_done: number;
+    };
+    /**
+     * @description Human personal record source category backing a ticket highlight or slow flashback.
+     * @enum {string}
+     */
+    LifeTicketSourceKind:
+      | "daily_report"
+      | "weekly_report"
+      | "pocket_note"
+      | "meeting"
+      | "work_item"
+      | "tracking_item";
+    LifeTicketHighlight: {
+      id: string;
+      /** @description Permanently secret- and filesystem-path-scrubbed highlight line. When redact=true (default), names, handles, domains, amounts, and identifiers are also masked for safe sharing. */
+      text: string;
+      source_kind: components["schemas"]["LifeTicketSourceKind"];
+      source_date: string;
+      source_ref?: string;
+    };
+    LifeTicketSourceRef: {
+      source_kind: components["schemas"]["LifeTicketSourceKind"];
+      source_date: string;
+      /** @description Opaque source reference (never a local filesystem path). */
+      source_ref: string;
+    };
+    LifeTicket: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      month_key: string;
+      serial_no: string;
+      /** @description Display title projected according to redact=true|false (secrets and paths never restored). */
+      title: string;
+      redacted_title: string;
+      subtitle: string;
+      stamp_kind: components["schemas"]["LifeTicketStampKind"];
+      stats_json: components["schemas"]["LifeTicketStats"];
+      highlights: components["schemas"]["LifeTicketHighlight"][];
+      source_refs: components["schemas"]["LifeTicketSourceRef"][];
+      redaction_count: number;
+      flipped_note: string;
+      is_sample: boolean;
+      redacted: boolean;
+      /** Format: date-time */
+      generated_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @enum {string} */
+    LifeFlashbackDistanceKind:
+      | "one_year"
+      | "six_months"
+      | "three_months"
+      | "one_month"
+      | "two_weeks"
+      | "earlier";
+    LifeSlowFlashback: {
+      source_ref: string;
+      source_kind: components["schemas"]["LifeTicketSourceKind"];
+      source_date: string;
+      distance_kind: components["schemas"]["LifeFlashbackDistanceKind"];
+      days_ago: number;
+      title?: string;
+      excerpt: string;
+      redacted: boolean;
+      redaction_count: number;
+    };
+    /** @enum {string} */
+    LifeUndercurrentStatus:
+      | "collecting"
+      | "surfaced"
+      | "trying"
+      | "dismissed"
+      | "muted";
+    LifeUndercurrentSignal: {
+      metric: string;
+      required_days: number;
+      evidence_days: number;
+      ratio?: number;
+      peak_label?: string;
+    };
+    LifeUndercurrentExperiment: {
+      id: components["schemas"]["Id"];
+      pattern_key: string;
+      title: string;
+      hypothesis: string;
+      evidence_summary: string;
+      evidence_days: number;
+      required_days: number;
+      status: components["schemas"]["LifeUndercurrentStatus"];
+      signal: components["schemas"]["LifeUndercurrentSignal"];
+      /** Format: date-time */
+      started_at?: string;
+      /** Format: date-time */
+      ends_at?: string;
+      feedback_note: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Single quiet undercurrent state returned inside the overview payload. When fewer than 14 distinct active days have been collected, status is "collecting" and experiment is omitted. */
+    LifeUndercurrentSummary: {
+      status: components["schemas"]["LifeUndercurrentStatus"];
+      evidence_days: number;
+      required_days: number;
+      experiment?: components["schemas"]["LifeUndercurrentExperiment"];
+    };
+    LifeAlchemyOverviewResponse: {
+      reference_day: string;
+      redacted: boolean;
+      /** @description True when the owner has no real generated ticket stubs yet and tickets contains one zero-privacy deterministic sample preview. */
+      sample_preview: boolean;
+      max_tickets: number;
+      tickets: components["schemas"]["LifeTicket"][];
+      slow_flashback?: components["schemas"]["LifeSlowFlashback"];
+      undercurrent: components["schemas"]["LifeUndercurrentSummary"];
+    };
+    GenerateLifeTicketRequest: {
+      /** @description Target month in YYYY-MM format (defaults to current UTC month). */
+      month_key?: string;
+      /**
+       * @description Strong editorial masking flag (default true; secrets and paths are never restored).
+       * @default true
+       */
+      redact: boolean;
+    };
+    UpdateLifeTicketRequest: {
+      /** @description Short personal reflection stored on the back of the ticket stub. */
+      flipped_note?: string;
+      stamp_kind?: components["schemas"]["LifeTicketStampKind"];
+      /** @default true */
+      redact: boolean;
+    };
+    /** @enum {string} */
+    LifeFlashbackActionKind: "skip" | "save_note";
+    LifeFlashbackActionRequest: {
+      source_ref: string;
+      action: components["schemas"]["LifeFlashbackActionKind"];
+      flashback_date?: string;
+      /** @description Optional short scrubbed excerpt saved into today's Pocket Note when action is save_note. */
+      note_excerpt?: string;
+    };
+    LifeFlashbackActionResponse: {
+      source_ref: string;
+      action: components["schemas"]["LifeFlashbackActionKind"];
+      flashback_date: string;
+      saved_to_pocket: boolean;
+    };
+    /** @enum {string} */
+    LifeUndercurrentActionKind: "try" | "dismiss" | "mute";
+    LifeUndercurrentActionRequest: {
+      action: components["schemas"]["LifeUndercurrentActionKind"];
+      /** @description Optional quiet reflection note saved alongside the zero-penalty action. */
+      feedback_note?: string;
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -28305,6 +28582,185 @@ export interface operations {
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
       /** @description Verdict payload blocked because potential credentials were detected. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getLifeAlchemyOverview: {
+    parameters: {
+      query?: {
+        redact?: boolean;
+        months?: number;
+        day?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Life Alchemy overview payload for the signed-in Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeAlchemyOverviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  generateLifeAlchemyTicket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["GenerateLifeTicketRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated or refreshed monthly ticket stub. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeTicket"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  updateLifeAlchemyTicket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ticketId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateLifeTicketRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated monthly ticket stub. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeTicket"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Input text was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  recordLifeAlchemyFlashbackAction: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LifeFlashbackActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Slow flashback action recorded. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeFlashbackActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Input text was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  applyLifeAlchemyUndercurrentAction: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        experimentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LifeUndercurrentActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated undercurrent experiment. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeUndercurrentExperiment"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Optional feedback_note was rejected because it contains potential secrets. */
       422: {
         headers: {
           [name: string]: unknown;
