@@ -949,7 +949,7 @@ function BindingRow({
     providerLabel(binding.provider, t),
     binding.workspace_id,
     t(m.bindingRouteLabel, { routeId: binding.relay_route_id }),
-    binding.credentials.has_signing_secret
+    binding.credentials?.has_signing_secret
       ? t(m.bindingSecretConfigured)
       : undefined,
   ]

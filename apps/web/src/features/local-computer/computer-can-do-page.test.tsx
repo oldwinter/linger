@@ -115,4 +115,37 @@ describe("What this Mac can do", () => {
       ),
     ).toBeVisible();
   });
+
+  it("renders unknown macOS permission, subject, and state enums without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", permissionsPath, () => ({
+      host: "desktop",
+      platform: "darwin",
+      subjects: [
+        {
+          permissions: [
+            {
+              id: "full_disk_access" as never,
+              prompt: "settings_only",
+              relaunch_required: false,
+              state: "restricted" as never,
+            },
+          ],
+          subject: "voice_helper" as never,
+        },
+      ],
+    }));
+    renderPage(runtime);
+
+    expect(
+      await screen.findByRole("heading", { name: "voice_helper" }),
+    ).toBeVisible();
+    expect(screen.getByText("full_disk_access")).toBeVisible();
+    expect(screen.getByText("restricted")).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: "Open Settings for full_disk_access",
+      }),
+    ).toBeVisible();
+  });
 });

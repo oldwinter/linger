@@ -373,7 +373,10 @@ export function VoiceSettingsPage() {
     policy?.soniox_key && policy.soniox_key.source !== "none",
   );
   const speechModels = useMemo(
-    () => (speechQuery.data?.available ? speechQuery.data.models : []),
+    () =>
+      speechQuery.data?.available && Array.isArray(speechQuery.data.models)
+        ? speechQuery.data.models
+        : [],
     [speechQuery.data],
   );
   const installedSpeechModels = useMemo(

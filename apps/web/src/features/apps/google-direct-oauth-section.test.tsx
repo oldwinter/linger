@@ -417,4 +417,52 @@ describe("GoogleDirectOAuthSection", () => {
     expect(matchesGoogleDirectQuery("direct")).toBe(true);
     expect(matchesGoogleDirectQuery("definitely-not-google")).toBe(false);
   });
+
+  it("falls back safely for unknown Google service enums, localizes future token expiry in zh-CN, and avoids internal privatefs jargon", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const futureExpiry = new Date(
+      Date.now() + 7 * 3_600_000 + 60_000,
+    ).toISOString();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/connectors/google-direct",
+      () => ({
+        account_email: "owner@example.com",
+        auth_mode: "direct_oauth" as const,
+        client_id: "123.apps.googleusercontent.com",
+        client_secret_configured: true,
+        configured: true,
+        connected: true,
+        guardrails: {
+          calendar_mutation_tier: "confirm_strict" as const,
+          drive_share_tier: "confirm_strict" as const,
+          send_email_tier: "confirm_strict" as const,
+        },
+        loopback_redirect_pattern: "http://127.0.0.1:<port>/oauth2/callback",
+        scopes: ["gmail.readonly" as const],
+        services: [
+          {
+            composio_connected: false,
+            direct_oauth_enabled: true,
+            effective_auth_mode: "direct_oauth" as const,
+            scopes: [],
+            service: "google_sheets" as never,
+          },
+        ],
+        status: "connected" as const,
+        storage_available: true,
+        tenant_id: runtime.seed.tenant.id,
+        token_expires_at: futureExpiry,
+        token_healthy: true,
+      }),
+    );
+
+    renderSection(runtime);
+
+    expect(await screen.findByText("google_sheets")).toBeVisible();
+    expect(screen.getByText(/7\u5c0f\u65f6\u540e/u)).toBeVisible();
+    expect(screen.queryByText(/hours ago|just now/i)).toBeNull();
+    expect(screen.queryByText(/privatefs/i)).toBeNull();
+  });
 });

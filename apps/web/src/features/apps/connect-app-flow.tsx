@@ -45,7 +45,10 @@ export function useConnectAppFlow() {
   const [keyRejected, setKeyRejected] = useState(false);
   const connection = useCreateExternalConnection({
     onKeyRejected: (appKey) => {
-      const app = catalog.data?.apps.find((item) => item.key === appKey);
+      const catalogApps = Array.isArray(catalog.data?.apps)
+        ? catalog.data.apps
+        : [];
+      const app = catalogApps.find((item) => item.key === appKey);
       if (!app) return;
       setKeyRejected(true);
       setSetupApp(app);
@@ -54,7 +57,7 @@ export function useConnectAppFlow() {
   const configured = catalog.data?.provider_configured === true;
 
   return {
-    canSaveKey: catalog.data?.provider_key.can_save === true,
+    canSaveKey: catalog.data?.provider_key?.can_save === true,
     configured,
     connection,
     /** Composio refused the current key; the dialog asks for a new one. */

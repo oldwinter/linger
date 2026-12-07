@@ -81,10 +81,13 @@ const PERMISSIVE_TTS_LICENSES = new Set(["MIT", "APACHE-2.0"]);
 export function requiresTtsLicenseDisclosure(
   model: TeamHubLocalTtsModel,
 ): boolean {
+  const normalizedLicense =
+    typeof model.license === "string" ? model.license.trim().toUpperCase() : "";
   return (
     Boolean(model.opt_in_only) ||
     Boolean(model.commercial_notice) ||
-    !PERMISSIVE_TTS_LICENSES.has(model.license.toUpperCase())
+    !normalizedLicense ||
+    !PERMISSIVE_TTS_LICENSES.has(normalizedLicense)
   );
 }
 

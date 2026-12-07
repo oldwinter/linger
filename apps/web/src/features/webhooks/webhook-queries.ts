@@ -205,6 +205,7 @@ export function formatWhereRuleSummary(rule: WebhookWhereRule): string {
 
 export function deliveryStatusPresentation(status: WebhookDeliveryStatus): {
   label: Message;
+  rawLabel?: string;
   tone: "danger" | "info" | "neutral" | "success" | "warning";
 } {
   switch (status) {
@@ -230,6 +231,15 @@ export function deliveryStatusPresentation(status: WebhookDeliveryStatus): {
       return { label: m.deliveryStatusPayloadInvalid, tone: "danger" };
     case "delivery_failed":
       return { label: m.deliveryStatusDeliveryFailed, tone: "danger" };
+    default: {
+      const rawValue: unknown = status;
+      const raw = typeof rawValue === "string" ? rawValue.trim() : "";
+      return {
+        label: m.deliveryStatusUnknown,
+        ...(raw ? { rawLabel: raw } : {}),
+        tone: "neutral",
+      };
+    }
   }
 }
 

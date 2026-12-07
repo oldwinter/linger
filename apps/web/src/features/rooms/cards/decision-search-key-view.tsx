@@ -111,7 +111,11 @@ export function SearchKeyDecision({
       <CardRow
         detail={shown && webSearchBackendDescription(shown, t)}
         icon={
-          <AppLogoTile name={target.name} url={webSearchBackendLogo(shownID)} />
+          <AppLogoTile
+            appKey={shownID}
+            name={target.name}
+            url={webSearchBackendLogo(shownID)}
+          />
         }
         title={
           <>
@@ -221,6 +225,7 @@ function OtherProviders({
             <li className="flex flex-col gap-1 py-2.5" key={backend.id}>
               <div className="flex min-w-0 items-center gap-2.5">
                 <AppLogoTile
+                  appKey={backend.id}
                   name={backend.name}
                   small
                   url={webSearchBackendLogo(backend.id)}

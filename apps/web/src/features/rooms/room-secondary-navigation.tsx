@@ -248,7 +248,7 @@ export function RoomSecondaryNavigation({
     staleTime: 60_000,
   });
   const shadowLine = rules.data
-    ? latestShadowLine(rules.data.divergences, Date.now())
+    ? latestShadowLine(rules.data.divergences, Date.now(), t)
     : undefined;
   const [localAgentDialogMode, setLocalAgentDialogMode] = useState<
     "create" | "import" | null

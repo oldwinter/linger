@@ -23,6 +23,11 @@ export const agentMcpServerMessages = defineMessages("agentMcpServers", {
   disableServer: "Disable {name}",
   removeServer: "Remove {name}",
   remove: "Remove",
+  removeConfirmTitle: "Remove MCP server “{name}”?",
+  removeConfirmDescription:
+    "Removing “{name}” permanently deletes its command, endpoint URL, and saved credentials for this Agent.",
+  removeConfirmAction: "Remove server",
+  removeFailed: "Could not remove the MCP server. Try again.",
   nameLabel: "Server name",
   namePlaceholder: "e.g. github-tools",
   transportLabel: "Transport",

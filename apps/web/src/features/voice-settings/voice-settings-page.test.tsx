@@ -1443,4 +1443,21 @@ describe("VoiceSettingsPage", () => {
     expect(screen.queryByRole("main")).toBeNull();
     expect(document.querySelectorAll("main")).toHaveLength(0);
   });
+
+  it("renders cleanly when /local-speech returns available: true with missing or null models", async () => {
+    const fixture = setupFixture({
+      view: {
+        available: true,
+        models: null as never,
+      },
+    });
+    renderVoicePage(fixture);
+
+    expect(
+      await screen.findByRole("region", { name: "Speech-to-text" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Voice" }),
+    ).toBeVisible();
+  });
 });

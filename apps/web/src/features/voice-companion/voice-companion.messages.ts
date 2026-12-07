@@ -86,6 +86,7 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   categoryJargon: "Jargon",
   categoryKeyFigure: "Key Figure",
   categoryRisk: "Risk & Question",
+  categoryOther: "Hint",
   pinToNotes: "Pin to notes",
   pinnedToNotes: "Pinned",
   pinnedNotesCount: "{count} pinned",
