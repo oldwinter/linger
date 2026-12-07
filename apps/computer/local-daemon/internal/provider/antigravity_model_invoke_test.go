@@ -299,16 +299,100 @@ func TestModelInvokerAntigravity(t *testing.T) {
 	})
 
 	t.Run("unknown_model_incompatible", func(t *testing.T) {
-		res := makeInvoker("model-invoke", nil).Invoke(t.Context(), ModelInvokeRequest{
+		metaPath := filepath.Join(t.TempDir(), "meta.json")
+		res := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_META": metaPath}).Invoke(t.Context(), ModelInvokeRequest{
 			RuntimeType:     "antigravity",
 			Mode:            ModelInvokeText,
-			Model:           "unknown-model",
+			Model:           "gemini-4-neon",
 			ReasoningEffort: "low",
 			Input:           "hello",
 			Timeout:         15 * time.Second,
 		})
 		if res.Outcome != ModelInvokeRuntimeIncompatible {
 			t.Fatalf("unknown_model result = %+v", res)
+		}
+		if strings.Contains(res.Reason, "ACP error") || strings.Contains(res.Reason, "-32602") {
+			t.Fatalf("unknown_model leaked raw ACP error: %q", res.Reason)
+		}
+		if !strings.Contains(res.Reason, "gemini-4-neon") || !strings.Contains(res.Reason, "gemini-pro, gemini-flash") {
+			t.Fatalf("unknown_model reason missing guidance: %q", res.Reason)
+		}
+		if _, statErr := os.Stat(metaPath); !os.IsNotExist(statErr) {
+			t.Fatalf("pre-validated unknown model spawned agy subprocess (meta exists: %v)", statErr)
+		}
+	})
+
+	t.Run("session_unknown_model_prevalidated_without_spawn", func(t *testing.T) {
+		recordPath := filepath.Join(t.TempDir(), "session-turns.jsonl")
+		invoker := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_RECORD": recordPath})
+		invoker.AntigravitySessions = &AntigravitySessions{Root: filepath.Join(t.TempDir(), "agy-sessions")}
+		defer invoker.Close()
+
+		res := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:     "antigravity",
+			Mode:            ModelInvokeStructured,
+			Model:           "gemini-4-neon",
+			ReasoningEffort: "low",
+			Instructions:    "Return JSON.",
+			Input:           "step 1",
+			OutputSchema:    json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+			SessionKey:      "wiki-task:unknown",
+			Timeout:         15 * time.Second,
+		})
+		if res.Outcome != ModelInvokeRuntimeIncompatible {
+			t.Fatalf("session unknown_model result = %+v", res)
+		}
+		if !strings.Contains(res.Reason, "gemini-4-neon") || !strings.Contains(res.Reason, "gemini-pro, gemini-flash") {
+			t.Fatalf("session unknown_model reason = %q", res.Reason)
+		}
+		if _, statErr := os.Stat(recordPath); !os.IsNotExist(statErr) {
+			t.Fatalf("pre-validated session unknown model spawned agy subprocess")
+		}
+	})
+
+	t.Run("dynamic_alias_allowed_when_catalog_empty", func(t *testing.T) {
+		invoker := makeInvoker("model-invoke", nil)
+		baseLookup := invoker.Lookup
+		invoker.Lookup = func(ctx context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			installed, ok, err := baseLookup(ctx, runtimeType)
+			installed.Models = nil
+			return installed, ok, err
+		}
+		res := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:     "antigravity",
+			Mode:            ModelInvokeText,
+			Model:           "custom:dynamic-alias",
+			ReasoningEffort: "low",
+			Input:           "hello",
+			Timeout:         15 * time.Second,
+		})
+		if res.Outcome != ModelInvokeCompleted || res.Model != "custom:dynamic-alias" {
+			t.Fatalf("dynamic alias result = %+v", res)
+		}
+	})
+
+	t.Run("syntax_invalid_model_rejected_when_catalog_empty", func(t *testing.T) {
+		metaPath := filepath.Join(t.TempDir(), "meta.json")
+		invoker := makeInvoker("model-invoke", map[string]string{"AGY_FAKE_META": metaPath})
+		baseLookup := invoker.Lookup
+		invoker.Lookup = func(ctx context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			installed, ok, err := baseLookup(ctx, runtimeType)
+			installed.Models = nil
+			return installed, ok, err
+		}
+		res := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:     "antigravity",
+			Mode:            ModelInvokeText,
+			Model:           "--bad-flag",
+			ReasoningEffort: "low",
+			Input:           "hello",
+			Timeout:         15 * time.Second,
+		})
+		if res.Outcome != ModelInvokeRuntimeIncompatible {
+			t.Fatalf("syntax invalid result = %+v", res)
+		}
+		if _, statErr := os.Stat(metaPath); !os.IsNotExist(statErr) {
+			t.Fatalf("syntax invalid model spawned agy subprocess")
 		}
 	})
 
@@ -390,12 +474,20 @@ func TestClassifyAntigravityModelInvokeFailure(t *testing.T) {
 			answer: native.Outcome{Status: "failed", Error: "dial tcp: ECONNREFUSED", ExitConfirmed: true},
 			want:   ModelInvokeRuntimeUnavailable,
 		},
+		{
+			name:   "model_not_offered strips raw ACP -32602",
+			answer: native.Outcome{Status: "failed", FailureCode: "model_not_offered", Error: "Antigravity ACP error -32602: Unknown model ID: gemini-4-neon", ExitConfirmed: true},
+			want:   ModelInvokeRuntimeIncompatible,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := classifyAntigravityModelInvokeFailure(tc.err, tc.answer)
 			if got.Outcome != tc.want {
 				t.Fatalf("got %+v, want %q", got, tc.want)
+			}
+			if tc.answer.FailureCode == "model_not_offered" && (strings.Contains(got.Reason, "ACP error") || strings.Contains(got.Reason, "-32602")) {
+				t.Fatalf("model_not_offered leaked raw ACP error: %q", got.Reason)
 			}
 		})
 	}

@@ -119,9 +119,13 @@ type Profile struct {
 }
 
 type RunSpec struct {
-	Dir                   string
-	Model                 string
-	DefaultModel          string
+	Dir          string
+	Model        string
+	DefaultModel string
+	// OfferedModels lists the model IDs last discovered for this Runtime; empty
+	// when discovery has no catalog. Used for diagnostics and user-facing
+	// guidance when a requested model is rejected.
+	OfferedModels         []string
 	Budget                time.Duration
 	ResumeID              string
 	AssignSessionID       string
@@ -217,14 +221,21 @@ type Outcome struct {
 	Diagnostics  RuntimeFailureDiagnostics
 	// FailureCode is a public failure code set only from a runtime-specific
 	// structured signal; empty leaves classification to Diagnostics.
-	FailureCode     string
-	Usage           map[string]TokenCount
-	LastUsage       map[string]TokenCount
-	CompactionCount *int64
-	NativeResume    *NativeResumeMeasurement
-	ExitConfirmed   bool
-	ExitUnconfirmed bool
-	ResumeRefused   bool
+	FailureCode string
+	// ModelRejected reports that the Runtime explicitly rejected the requested
+	// model ID itself (rather than a thinking level or other option), so the
+	// Daemon can evict stale cached catalog entries.
+	ModelRejected bool
+	// OfferedModelsCount records the number of offered models observed by the
+	// Runtime when FailureCode is model_not_offered, if known.
+	OfferedModelsCount *int
+	Usage              map[string]TokenCount
+	LastUsage          map[string]TokenCount
+	CompactionCount    *int64
+	NativeResume       *NativeResumeMeasurement
+	ExitConfirmed      bool
+	ExitUnconfirmed    bool
+	ResumeRefused      bool
 
 	// retrySafe is Codex-internal: the attempt may be retried once.
 	retrySafe bool

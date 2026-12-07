@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,6 +26,58 @@ func antigravityRequestedModel(model string) string {
 		return ""
 	}
 	return trimmed
+}
+
+func antigravityRuntimeModelIDs(models []RuntimeModel) []string {
+	if len(models) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(models))
+	for _, model := range models {
+		id := strings.TrimSpace(model.ID)
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// validateAntigravityInvokeModel rejects syntactically invalid model IDs and,
+// when the Runtime's live catalog is populated, unknown model IDs before
+// spawning a headless `agy` process. An empty catalog permits dynamic models
+// and custom aliases to pass through to `agy`.
+func validateAntigravityInvokeModel(requestedModel string, installed ModelInvokeRuntime) (ModelInvokeResult, bool) {
+	if requestedModel == "" {
+		return ModelInvokeResult{}, true
+	}
+	offered := antigravityRuntimeModelIDs(installed.Models)
+	if !native.ValidAntigravityModelID(requestedModel) {
+		slog.Warn("runner.model.invoke.model_not_offered",
+			"runtime_type", "antigravity",
+			"requested_model", requestedModel,
+			"offered_models_count", len(offered),
+			"source", "syntax",
+		)
+		return ModelInvokeResult{
+			Outcome: ModelInvokeRuntimeIncompatible,
+			Model:   requestedModel,
+			Reason:  native.FormatAntigravityModelNotOffered(requestedModel, offered),
+		}, false
+	}
+	if len(offered) > 0 && !slices.Contains(offered, requestedModel) {
+		slog.Warn("runner.model.invoke.model_not_offered",
+			"runtime_type", "antigravity",
+			"requested_model", requestedModel,
+			"offered_models_count", len(offered),
+			"source", "catalog",
+		)
+		return ModelInvokeResult{
+			Outcome: ModelInvokeRuntimeIncompatible,
+			Model:   requestedModel,
+			Reason:  native.FormatAntigravityModelNotOffered(requestedModel, offered),
+		}, false
+	}
+	return ModelInvokeResult{}, true
 }
 
 // antigravityModelInvokeEffort clamps requested against the catalog model's
@@ -76,6 +129,9 @@ func invokeAntigravityModel(
 	}
 	environment := modelInvokeEnvironment(installed.Environment, scratch)
 	requestedModel := antigravityRequestedModel(request.Model)
+	if rejected, ok := validateAntigravityInvokeModel(requestedModel, installed); !ok {
+		return rejected
+	}
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
 	var schema json.RawMessage
@@ -146,6 +202,9 @@ func (m ModelInvoker) antigravitySessionInvoke(
 	}
 	environment := modelInvokeEnvironment(installed.Environment, scratch)
 	requestedModel := antigravityRequestedModel(request.Model)
+	if rejected, ok := validateAntigravityInvokeModel(requestedModel, installed); !ok {
+		return rejected, true
+	}
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
@@ -242,7 +301,16 @@ func classifyAntigravityModelInvokeFailure(err error, answer native.Outcome) Mod
 		switch answer.FailureCode {
 		case "authentication_required":
 			return ModelInvokeResult{Outcome: ModelInvokeAuthRequired, Reason: "Antigravity sign-in is required"}
-		case "model_not_offered", "protocol_incompatible":
+		case "model_not_offered":
+			detail := strings.TrimSpace(answer.PublicDetail)
+			if detail == "" {
+				detail = strings.TrimSpace(answer.Error)
+			}
+			if detail == "" || strings.Contains(detail, "ACP error") || strings.Contains(detail, "-32602") {
+				detail = native.FormatAntigravityModelNotOffered("", nil)
+			}
+			return ModelInvokeResult{Outcome: ModelInvokeRuntimeIncompatible, Reason: truncateRunes(redact.Text(detail), 300)}
+		case "protocol_incompatible":
 			reason := truncateRunes(redact.Text(strings.TrimSpace(answer.Error)), 300)
 			if reason == "" {
 				reason = "Antigravity background model is not available"
