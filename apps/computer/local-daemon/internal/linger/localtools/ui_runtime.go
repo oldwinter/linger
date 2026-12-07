@@ -1819,7 +1819,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		if call.Namespace == "browser" && name == "browser_click" && structuredCode == "COMPUTER_TARGET_OCCLUDED" {
 			structuredOccluder = parseValidatedOccluder(structured.Occluder)
 		}
-		var callErr error = fmt.Errorf("UI tool failed: %s", text)
+		callErr := fmt.Errorf("UI tool failed: %s", text)
 		if structured.ErrorReason == "front_window_blocked" {
 			callErr = classifiedUIError{err: callErr, sentinels: []error{uiruntime.ErrFrontWindowBlocked}}
 		}

@@ -995,7 +995,6 @@ func (f *fakeLocalComputerManager) ActOnLocalModels(_ context.Context, cmd rooma
 }
 
 func TestActOnLocalComputerModelUpgradeEngineFlow(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	now := time.Now().UTC()
 	seen := now.Add(-5 * time.Second)
 	computer := agentruntimestate.LocalComputer{
