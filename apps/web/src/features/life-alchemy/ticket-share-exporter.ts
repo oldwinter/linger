@@ -143,6 +143,139 @@ function drawScallopedTicketPath(
   ctx.closePath();
 }
 
+function drawStampGlyph(
+  ctx: CanvasRenderingContext2D,
+  kind: LifeTicketStampKind,
+) {
+  ctx.save();
+  // Mirror StampEmblem 56x56 SVG geometry centered inside the r=31 canvas ring.
+  ctx.translate(0, -5);
+  ctx.scale(1.42, 1.42);
+  ctx.translate(-28, -24.5);
+  ctx.lineWidth = 1.55;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  switch (kind) {
+    case "compass":
+      ctx.beginPath();
+      ctx.arc(28, 24.5, 8.2, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(28, 18.2);
+      ctx.lineTo(30.8, 24.5);
+      ctx.lineTo(28, 30.8);
+      ctx.lineTo(25.2, 24.5);
+      ctx.closePath();
+      ctx.save();
+      ctx.globalAlpha *= 0.24;
+      ctx.fill();
+      ctx.restore();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(28, 24.5, 1.15, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    case "lantern":
+      ctx.beginPath();
+      ctx.moveTo(24, 16.5);
+      ctx.lineTo(32, 16.5);
+      ctx.moveTo(28, 18.5);
+      ctx.lineTo(28, 31);
+      ctx.moveTo(24.5, 33.2);
+      ctx.lineTo(31.5, 33.2);
+      ctx.moveTo(18.5, 24.5);
+      ctx.lineTo(20.3, 24.5);
+      ctx.moveTo(35.7, 24.5);
+      ctx.lineTo(37.5, 24.5);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(22.75, 18.5, 10.5, 12.5, 4.2);
+      ctx.stroke();
+      break;
+    case "sprout":
+      ctx.beginPath();
+      ctx.moveTo(28, 33.2);
+      ctx.lineTo(28, 22.4);
+      ctx.moveTo(22.5, 33.2);
+      ctx.lineTo(33.5, 33.2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(28, 26.5);
+      ctx.bezierCurveTo(23.2, 26.5, 20.4, 23.8, 20.4, 20);
+      ctx.bezierCurveTo(24.3, 20, 27.2, 22, 28, 26.5);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(28, 24.2);
+      ctx.bezierCurveTo(32.4, 24.2, 35, 21.8, 35, 18.4);
+      ctx.bezierCurveTo(31.4, 18.4, 28.8, 20.2, 28, 24.2);
+      ctx.closePath();
+      ctx.stroke();
+      break;
+    case "archive":
+      ctx.beginPath();
+      ctx.roundRect(19.75, 17.5, 16.5, 4.2, 1);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(21.2, 21.7);
+      ctx.lineTo(34.8, 21.7);
+      ctx.lineTo(34.8, 31.3);
+      ctx.quadraticCurveTo(34.8, 32.7, 33.4, 32.7);
+      ctx.lineTo(22.6, 32.7);
+      ctx.quadraticCurveTo(21.2, 32.7, 21.2, 31.3);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(25.4, 26.4);
+      ctx.lineTo(30.6, 26.4);
+      ctx.stroke();
+      break;
+    case "spark":
+      ctx.beginPath();
+      ctx.moveTo(28, 16);
+      ctx.lineTo(30.1, 22.4);
+      ctx.lineTo(36.5, 24.5);
+      ctx.lineTo(30.1, 26.6);
+      ctx.lineTo(28, 33);
+      ctx.lineTo(25.9, 26.6);
+      ctx.lineTo(19.5, 24.5);
+      ctx.lineTo(25.9, 22.4);
+      ctx.closePath();
+      ctx.save();
+      ctx.globalAlpha *= 0.18;
+      ctx.fill();
+      ctx.restore();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(35.5, 18.3, 1, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    case "paper":
+    default:
+      ctx.beginPath();
+      ctx.moveTo(21.5, 16.8);
+      ctx.lineTo(31, 16.8);
+      ctx.lineTo(34.5, 20.3);
+      ctx.lineTo(34.5, 32.8);
+      ctx.lineTo(21.5, 32.8);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(31, 16.8);
+      ctx.lineTo(31, 20.3);
+      ctx.lineTo(34.5, 20.3);
+      ctx.moveTo(24.2, 24);
+      ctx.lineTo(31.4, 24);
+      ctx.moveTo(24.2, 27.6);
+      ctx.lineTo(29.6, 27.6);
+      ctx.stroke();
+      break;
+  }
+
+  ctx.restore();
+}
+
 function drawStampSeal(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -170,13 +303,12 @@ function drawStampSeal(
   ctx.arc(0, 0, 31, 0, Math.PI * 2);
   ctx.stroke();
 
-  ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+  drawStampGlyph(ctx, kind);
+
+  ctx.font = "600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(kind.toUpperCase(), 0, -5);
-
-  ctx.font = "600 9px ui-monospace, SFMono-Regular, Menlo, monospace";
-  ctx.fillText(monthCode, 0, 12);
+  ctx.fillText(monthCode, 0, 17.5);
   ctx.restore();
 }
 
@@ -393,6 +525,9 @@ export async function renderTicketStubPngBlob(
 
   return await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {
+      // Release transient HiDPI backing store immediately once PNG bytes exist.
+      canvas.width = 0;
+      canvas.height = 0;
       if (!blob) {
         reject(new Error("Canvas PNG encoding returned empty blob."));
         return;

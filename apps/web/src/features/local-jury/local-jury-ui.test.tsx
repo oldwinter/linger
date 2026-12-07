@@ -424,6 +424,52 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     fireEvent.click(badge);
     expect(screen.getByText("Ping [EMAIL_1]")).toBeInTheDocument();
   });
+
+  it("hides fake $0.00 hero and progress bar when monthly savings usage is zero", async () => {
+    const baseOverview = makeOverview();
+    const zeroOverview: PrivacyRouterOverview = {
+      ...baseOverview,
+      savings: {
+        ...baseOverview.savings,
+        month_saved_usd: 0,
+        total_saved_tokens: 0,
+        local_offload_ratio_pct: 0,
+        month_cloud_spent_usd: 0,
+        total_local_calls: 0,
+        total_cloud_calls: 0,
+        total_escalated_calls: 0,
+        per_task: [],
+      },
+    };
+    const client = makePrivacyClient(zeroOverview);
+
+    render(
+      wrap(
+        <ComposerPrivacyShield
+          client={client}
+          computerId="comp_1"
+          draftBody=""
+          onOpenJury={vi.fn()}
+          roomId="room_zero"
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: /Privacy Airlock and savings controls/i,
+    });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("tab", { name: "Savings" }));
+
+    expect(screen.queryByText("$0.00")).toBeNull();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(
+      screen.getAllByText(
+        "No metered local or cloud calls recorded yet this month.",
+      ),
+    ).toHaveLength(1);
+  });
 });
 
 describe("MessageComposer layered slash menu", () => {

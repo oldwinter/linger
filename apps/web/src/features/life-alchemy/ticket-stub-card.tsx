@@ -117,6 +117,32 @@ function localizeTicketSubtitle(
   return ticket.subtitle;
 }
 
+function localizeSampleHighlightText(
+  isSample: boolean,
+  id: string,
+  text: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  if (!isSample) return text;
+  if (id === "hl_sample_01") return t(m.sampleHighlight1);
+  if (id === "hl_sample_02") return t(m.sampleHighlight2);
+  if (id === "hl_sample_03") return t(m.sampleHighlight3);
+  return text;
+}
+
+function localizeSampleFlippedNote(
+  ticket: LifeTicket,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  if (
+    ticket.is_sample &&
+    ticket.flipped_note.startsWith("Example back-of-stub reflection.")
+  ) {
+    return t(m.sampleFlippedNote);
+  }
+  return ticket.flipped_note;
+}
+
 export function TicketStubCard({
   ticket,
   onSaveAnnotation,
@@ -151,6 +177,11 @@ export function TicketStubCard({
   const generatedDay = ticket.generated_at.slice(0, 10);
   const displayTitle = localizeTicketTitle(ticket, t);
   const displaySubtitle = localizeTicketSubtitle(ticket, t);
+  const displayFlippedNote = localizeSampleFlippedNote(ticket, t);
+  const displayHighlights = ticket.highlights.map((item) => ({
+    ...item,
+    text: localizeSampleHighlightText(ticket.is_sample, item.id, item.text, t),
+  }));
 
   function handleToggleFlip() {
     setSaveError(null);
@@ -192,6 +223,8 @@ export function TicketStubCard({
       const blob = await renderTicketStubPngBlob(
         {
           ...ticket,
+          flipped_note: displayFlippedNote,
+          highlights: displayHighlights,
           subtitle: displaySubtitle,
           title: displayTitle,
         },
@@ -320,7 +353,7 @@ export function TicketStubCard({
               </p>
             ) : (
               <ul className="mt-2.5 space-y-2.5">
-                {ticket.highlights.slice(0, 6).map((item) => (
+                {displayHighlights.slice(0, 6).map((item) => (
                   <li className="life-alchemy-highlight-row" key={item.id}>
                     <div className="life-alchemy-highlight-meta tabular-nums">
                       <time dateTime={item.source_date}>
@@ -336,12 +369,12 @@ export function TicketStubCard({
             )}
           </div>
 
-          {ticket.flipped_note ? (
+          {displayFlippedNote ? (
             <blockquote className="life-alchemy-note-preview">
               <span className="life-alchemy-section-kicker">
                 {t(m.reflectionLabel)}
               </span>
-              <p className="mt-1">{ticket.flipped_note}</p>
+              <p className="mt-1">{displayFlippedNote}</p>
             </blockquote>
           ) : null}
         </div>

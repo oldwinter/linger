@@ -11,6 +11,7 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { createTeamHubTestSeed } from "@/test/teamhub-seed";
 
 import { AgentPackagePanel } from "./agent-package-panel";
+import { AgentPackageTrialModal } from "./agent-package-trial-modal";
 import { agentPackageMessages } from "./agent-package.messages";
 
 const defaultHuman = createTeamHubTestSeed().identity.actors[0]!;
@@ -645,6 +646,133 @@ describe("AgentPackagePanel", () => {
     });
     expect(onImported).toHaveBeenCalledOnce();
     expect(screen.queryByTestId("agent-package-trial-modal")).toBeNull();
+
+    queryClient.clear();
+  });
+
+  it("shows default starter chips for v1.0 archives, rejects oversized files before encoding, and shows an optimistic user bubble while trial reply is in-flight", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const v10Manifest = {
+      schema_version: "1.0",
+      package_kind: "linger-agent",
+      name: "Classic Concierge",
+      description: "Legacy package without tagline or demo prompts.",
+      has_memory: false,
+      memory_files: [],
+      skills: [],
+      schedules_count: 0,
+      mcp_servers_count: 0,
+    };
+
+    let releaseReply!: () => void;
+    const replyGate = new Promise<void>((resolve) => {
+      releaseReply = resolve;
+    });
+
+    runtime.server
+      .on("POST", "/v0/tenants/{tenantId}/agents/import-package", () => ({
+        dry_run: true,
+        blocked: false,
+        manifest: v10Manifest,
+        plan: {
+          comes: [{ kind: "agent", name: "Classic Concierge", detail: "" }],
+          stripped: [],
+          warnings: [],
+          required_connectors: [],
+        },
+        findings: [],
+      }))
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/package-preview-chat",
+        async () => {
+          await replyGate;
+          return {
+            manifest_summary: v10Manifest,
+            reply: "Classic concierge ready.",
+            turn_index: 1,
+            remaining_turns: 2,
+            max_turns: 3,
+            sandbox_guarantees: [
+              "zero_persistence",
+              "zero_tools",
+              "zero_personal_data",
+            ],
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentPackagePanel
+            mode="import"
+            onBack={vi.fn()}
+            onImported={vi.fn()}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const file = new File(
+      [new Uint8Array([80, 75, 3, 4, 9, 9])],
+      "classic.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByLabelText("Choose .linger-agent.zip file"), {
+      target: { files: [file] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Validate & Preview" }));
+
+    const card = await screen.findByTestId("agent-package-blind-box-card");
+    expect(card).toHaveTextContent("Introduce how you work in two sentences.");
+
+    // Clicking a default starter chip opens the trial modal and immediately shows the optimistic user bubble
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Introduce how you work in two sentences.",
+      }),
+    );
+    expect(
+      await screen.findByTestId("agent-package-trial-pending-user"),
+    ).toHaveTextContent("Introduce how you work in two sentences.");
+
+    releaseReply();
+    expect(await screen.findByText("Classic concierge ready.")).toBeVisible();
+    expect(screen.queryByTestId("agent-package-trial-pending-user")).toBeNull();
+
+    // Oversized file.size (>18 MB decoded ceiling) is rejected before calling file.arrayBuffer()
+    unmount();
+    const oversizedFile = new File(
+      [new Uint8Array([1, 2])],
+      "huge.linger-agent.zip",
+      {
+        type: "application/zip",
+      },
+    );
+    Object.defineProperty(oversizedFile, "size", { value: 20 * 1024 * 1024 });
+    const arrayBufferSpy = vi.spyOn(oversizedFile, "arrayBuffer");
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <AgentPackageTrialModal
+          canImport={false}
+          file={oversizedFile}
+          initialManifest={v10Manifest}
+          initialPrompt="Check archive size"
+          onClose={vi.fn()}
+          onConfirmImport={vi.fn()}
+          tenantId="tenant-northstar"
+        />
+      </TeamHubRuntimeProvider>,
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("exceeds the maximum size");
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
 
     queryClient.clear();
   });

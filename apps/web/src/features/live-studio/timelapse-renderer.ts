@@ -706,9 +706,11 @@ export function collectDeskAnchors(
 }
 
 function formatSimulatedClock(progress: number): string {
-  // 23:00 -> 06:30 = 450 minutes across progress [0, 1]
-  const totalMinutes =
-    (23 * 60 + Math.round(clamp01(progress) * 450)) % (24 * 60);
+  // Lock Act 1 opening at 23:00 (p <= 0.10) and Act 3 dawn finale at 06:30 (p >= 0.90).
+  const clamped = clamp01(progress);
+  const clockT =
+    clamped <= 0.1 ? 0 : clamped >= 0.9 ? 1 : (clamped - 0.1) / 0.8;
+  const totalMinutes = (23 * 60 + Math.round(clockT * 450)) % (24 * 60);
   const hh = String(Math.floor(totalMinutes / 60)).padStart(2, "0");
   const mm = String(totalMinutes % 60).padStart(2, "0");
   return `${hh}:${mm}`;
@@ -974,32 +976,35 @@ function drawPanoramicWindows(
 
   const starAlpha = clamp01(1 - (p - 0.35) / 0.4);
 
-  for (const win of windows) {
+  for (let winIdx = 0; winIdx < windows.length; winIdx += 1) {
+    const win = windows[winIdx]!;
     drawRoundedRect(ctx, win.x, winY, win.w, winH, Math.round(6 * scale));
     ctx.fillStyle = skyGrad;
     ctx.fill();
 
-    // Twinkling stars & crescent moon during night/pre-dawn
+    // Twinkling stars & single crescent moon (only in the first window for compact-loft)
     if (starAlpha > 0.04) {
       ctx.save();
-      ctx.globalAlpha = starAlpha * 0.9;
-      ctx.fillStyle = CINEMA_PALETTE.textPrimary;
-      const moonX = win.x + win.w * 0.18;
-      const moonY = winY + winH * 0.32;
-      const moonR = Math.max(4, 7 * scale);
-      ctx.beginPath();
-      ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = skyTop;
-      ctx.beginPath();
-      ctx.arc(
-        moonX + moonR * 0.42,
-        moonY - moonR * 0.22,
-        moonR * 0.88,
-        0,
-        Math.PI * 2,
-      );
-      ctx.fill();
+      if (winIdx === 0) {
+        ctx.globalAlpha = starAlpha * 0.9;
+        ctx.fillStyle = CINEMA_PALETTE.textPrimary;
+        const moonX = win.x + win.w * 0.18;
+        const moonY = winY + winH * 0.32;
+        const moonR = Math.max(4, 7 * scale);
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = skyTop;
+        ctx.beginPath();
+        ctx.arc(
+          moonX + moonR * 0.42,
+          moonY - moonR * 0.22,
+          moonR * 0.88,
+          0,
+          Math.PI * 2,
+        );
+        ctx.fill();
+      }
 
       const starSeeds = [0.34, 0.47, 0.61, 0.74, 0.86];
       starSeeds.forEach((sx, idx) => {

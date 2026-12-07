@@ -43,7 +43,10 @@ import {
   WEBM_VIDEO_BITS_PER_SECOND,
 } from "./timelapse-exporter";
 import { readTimelapseThemePalette } from "./timelapse-palette";
-import { createSampleTimelapseData } from "./timelapse-renderer";
+import {
+  createSampleTimelapseData,
+  renderTimelapseFrame,
+} from "./timelapse-renderer";
 import { createTimelapseSoundController } from "./timelapse-sound";
 import type { LiveStudioAgentEntry, LiveStudioHandoffEdge } from "./types";
 
@@ -528,14 +531,39 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
       "normal",
     );
 
-    // Clicking native midpoint <button> opens dark frosted Flight Pill with safe redacted text + Room link
+    // Hovering a hit arc previews Flight Pill temporarily and leaving clears the preview
+    const hitPaths = document.querySelectorAll(".live-studio-handoff-hit");
+    expect(hitPaths.length).toBeGreaterThan(0);
+    fireEvent.mouseEnter(hitPaths[0]!);
+    expect(screen.getByTestId("handoff-flight-pill")).toHaveAttribute(
+      "aria-label",
+      "Fox → Pelican",
+    );
+    fireEvent.mouseLeave(hitPaths[0]!);
+    expect(screen.queryByTestId("handoff-flight-pill")).toBeNull();
+
+    // Clicking native midpoint <button> locks dark frosted Flight Pill with safe redacted text + Room link
     fireEvent.click(screen.getByTestId("handoff-lane-btn-0"));
     const pill = screen.getByTestId("handoff-flight-pill");
+    expect(pill).toHaveAttribute("aria-label", "Fox → Pelican");
     expect(pill).toHaveTextContent("Fox → Pelican");
     expect(pill).not.toHaveTextContent("client-repo-alpha");
     expect(
       within(pill).getByTestId("handoff-flight-pill-room-link"),
     ).toHaveAttribute("href", "/t/tenant-1/rooms/room-collab/chat");
+
+    // Moving off the clicked arc or hovering another arc never steals or closes the clicked Flight Pill
+    fireEvent.mouseLeave(hitPaths[0]!);
+    expect(screen.getByTestId("handoff-flight-pill")).toHaveTextContent(
+      "Fox → Pelican",
+    );
+    if (hitPaths[1]) {
+      fireEvent.mouseEnter(hitPaths[1]);
+      expect(screen.getByTestId("handoff-flight-pill")).toHaveTextContent(
+        "Fox → Pelican",
+      );
+      fireEvent.mouseLeave(hitPaths[1]);
+    }
 
     // Pressing Esc dismisses Flight Pill
     fireEvent.keyDown(window, { key: "Escape" });
@@ -620,5 +648,53 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
     await enableBotFm();
     expect(onForcedMute).toHaveBeenCalledTimes(1);
     sound.dispose();
+  });
+
+  it("locks timelapse simulated clock at 23:00 during Act 1 opening and 06:30 during Act 3 dawn finale", () => {
+    const sample = createSampleTimelapseData();
+    const palette = readTimelapseThemePalette(null);
+    const labels = {
+      activeWindow: "4h 12m active",
+      brandMark: "LingerX",
+      dawnTitle: "Morning handoff ready",
+      idleReplayNote: "Standing by",
+      metrics: [],
+      redactedBadge: "Redacted",
+      titleNight: "While you slept",
+    };
+
+    const openingCtx = makeMockCanvas2d();
+    renderTimelapseFrame(openingCtx, {
+      aspectRatio: "16:9",
+      avatarImages: new Map(),
+      data: sample,
+      height: 540,
+      labels,
+      palette,
+      progress: 0.05,
+      redact: true,
+      width: 960,
+    });
+    const openingTexts = (
+      openingCtx.fillText as unknown as ReturnType<typeof vi.fn>
+    ).mock.calls.map((args) => String(args[0]));
+    expect(openingTexts).toContain("23:00");
+
+    const finaleCtx = makeMockCanvas2d();
+    renderTimelapseFrame(finaleCtx, {
+      aspectRatio: "16:9",
+      avatarImages: new Map(),
+      data: sample,
+      height: 540,
+      labels,
+      palette,
+      progress: 0.94,
+      redact: true,
+      width: 960,
+    });
+    const finaleTexts = (
+      finaleCtx.fillText as unknown as ReturnType<typeof vi.fn>
+    ).mock.calls.map((args) => String(args[0]));
+    expect(finaleTexts).toContain("06:30");
   });
 });

@@ -147,9 +147,18 @@ export async function exportTimelapseGif(
       width,
     });
     const imageData = ctx.getImageData(0, 0, width, height);
-    const ownedCopy = new Uint8ClampedArray(imageData.data.byteLength);
-    ownedCopy.set(imageData.data);
-    frameBuffers.push(ownedCopy.buffer);
+    const pixels = imageData.data;
+    if (
+      pixels.buffer instanceof ArrayBuffer &&
+      pixels.byteOffset === 0 &&
+      pixels.byteLength === pixels.buffer.byteLength
+    ) {
+      frameBuffers.push(pixels.buffer);
+    } else {
+      const ownedCopy = new Uint8ClampedArray(pixels.byteLength);
+      ownedCopy.set(pixels);
+      frameBuffers.push(ownedCopy.buffer);
+    }
     delaysMs.push(
       index === GIF_FRAME_COUNT - 1 ? GIF_FINAL_HOLD_MS : GIF_FRAME_DELAY_MS,
     );

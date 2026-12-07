@@ -123,6 +123,11 @@
   border-color: rgba(91, 184, 255, 0.58);
 }
 
+.live-studio-lane-toggle:focus-visible {
+  outline: 2px solid var(--cinema-needs-you);
+  outline-offset: 2px;
+}
+
 .live-studio-lane-toggle[data-lane-mode="xray"] {
   border-color: rgba(245, 184, 76, 0.58);
   background: rgba(245, 184, 76, 0.2);
@@ -186,6 +191,11 @@
 .live-studio-overflow-badge:hover {
   transform: translateY(-1px);
   border-color: rgba(245, 184, 76, 0.72);
+}
+
+.live-studio-overflow-badge:focus-visible {
+  outline: 2px solid var(--cinema-needs-you);
+  outline-offset: 2px;
 }
 
 /* Interactive 2.5D workstation hotspot positioned over SVG coordinates */
