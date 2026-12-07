@@ -115,9 +115,17 @@ type Snapshot struct {
 	HostProbes          map[string]HostProbeResult
 	CompanionHealth     *api.CompanionHealth
 	CompanionDevices    []api.CompanionDevice
-	EdgeStatus          edgemodel.EngineStatus
-	PendingHandoffs     int
-	Update              updater.Snapshot
+	EdgeStatus                 edgemodel.EngineStatus
+	PendingHandoffs            int
+	Update                     updater.Snapshot
+	StudioSnapshot             *api.LiveStudioSnapshotResponse
+	StudioErr                  string
+	StudioLoading              bool
+	StudioLastSyncedAt         time.Time
+	StudioTimelapse            *api.LiveStudioTimelapseResponse
+	StudioTimelapseErr         string
+	StudioTimelapseUnavailable bool
+	StudioTimelapseLoading     bool
 }
 
 // Options configures AppStore construction.
@@ -133,6 +141,7 @@ type Options struct {
 	PushExchanger           pushbridge.TokenExchanger
 	AndroidProgressNotifier pushbridge.AndroidProgressNotifier
 	RoomOrgSyncDebounce     time.Duration
+	StudioRefreshDebounce   time.Duration
 }
 
 // AppStore owns all runtime services and thread-safe application state.
@@ -251,6 +260,17 @@ type AppStore struct {
 	orgPutCancel         context.CancelFunc
 	orgGetCancel         context.CancelFunc
 	orgSyncWG            sync.WaitGroup
+
+	studioRefreshDebounce      time.Duration
+	studioRefreshTimer         *time.Timer
+	studioSnapshot             *api.LiveStudioSnapshotResponse
+	studioErr                  string
+	studioLoading              bool
+	studioLastSyncedAt         time.Time
+	studioTimelapse            *api.LiveStudioTimelapseResponse
+	studioTimelapseErr         string
+	studioTimelapseUnavailable bool
+	studioTimelapseLoading     bool
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -280,13 +300,18 @@ func NewAppStore(opts Options) *AppStore {
 	if orgDebounce <= 0 {
 		orgDebounce = DefaultRoomOrgSyncDebounce
 	}
+	studioDebounce := opts.StudioRefreshDebounce
+	if studioDebounce <= 0 {
+		studioDebounce = DefaultStudioRefreshDebounce
+	}
 	s := &AppStore{
-		cfg:               cfgStore,
-		dataDir:           opts.DataDir,
-		onNotify:          opts.OnNotify,
-		sessionTheme:      sessTheme,
-		sessionLang:       sessLang,
-		orgSyncDebounce:   orgDebounce,
+		cfg:                   cfgStore,
+		dataDir:               opts.DataDir,
+		onNotify:              opts.OnNotify,
+		sessionTheme:          sessTheme,
+		sessionLang:           sessLang,
+		orgSyncDebounce:       orgDebounce,
+		studioRefreshDebounce: studioDebounce,
 		phase:             PhaseDisconnected,
 		sseState:          realtime.StateDisconnected,
 		online:            true,
@@ -572,9 +597,17 @@ func (s *AppStore) Snapshot() Snapshot {
 		HostProbes:          probesCopy,
 		CompanionHealth:     healthCopy,
 		CompanionDevices:    append([]api.CompanionDevice(nil), s.companionDevices...),
-		EdgeStatus:          s.edgeModel.Status(),
-		PendingHandoffs:     s.pendingHandoffs + len(s.memHandoffs),
-		Update:              updateSnap,
+		EdgeStatus:                 s.edgeModel.Status(),
+		PendingHandoffs:            s.pendingHandoffs + len(s.memHandoffs),
+		Update:                     updateSnap,
+		StudioSnapshot:             cloneStudioSnapshot(s.studioSnapshot),
+		StudioErr:                  s.studioErr,
+		StudioLoading:              s.studioLoading,
+		StudioLastSyncedAt:         s.studioLastSyncedAt,
+		StudioTimelapse:            cloneStudioTimelapse(s.studioTimelapse),
+		StudioTimelapseErr:         s.studioTimelapseErr,
+		StudioTimelapseUnavailable: s.studioTimelapseUnavailable,
+		StudioTimelapseLoading:     s.studioTimelapseLoading,
 	}
 }
 
@@ -1214,6 +1247,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.connGen++
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
+	s.resetStudioStateLocked()
 	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
@@ -1442,6 +1476,7 @@ func (s *AppStore) Disconnect() {
 	s.mu.Lock()
 	s.connGen++
 	orgCancels := s.resetRoomOrgSyncLocked()
+	s.resetStudioStateLocked()
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
@@ -1544,6 +1579,8 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	var snoozedWorkItems []api.NeedsYouInboxWorkItemEntry
 	var needsYouDecisions []PendingDecisionItem
 	var snoozedDecisions []PendingDecisionItem
+	var studioSnap *api.LiveStudioSnapshotResponse
+	var studioSyncedAt time.Time
 
 	if tenantID != "" {
 		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
@@ -1600,6 +1637,10 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		if len(rooms) > 0 {
 			routines = fetchAllRoomRoutines(ctx, client, rooms)
 		}
+		if stSnap, stErr := client.GetLiveStudioSnapshot(ctx, tenantID); stErr == nil {
+			studioSnap = cloneStudioSnapshot(&stSnap)
+			studioSyncedAt = time.Now().UTC()
+		}
 	}
 	if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
 		docs = dp.Items
@@ -1652,6 +1693,11 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	s.snoozedWorkItems = snoozedWorkItems
 	s.needsYouDecisions = needsYouDecisions
 	s.snoozedDecisions = snoozedDecisions
+	if studioSnap != nil {
+		s.studioSnapshot = studioSnap
+		s.studioErr = ""
+		s.studioLastSyncedAt = studioSyncedAt
+	}
 	s.workItems = append([]api.WorkItem(nil), workItems...)
 	s.routines = append([]api.Routine(nil), routines...)
 	s.pocketNotes = append([]api.PocketNote(nil), notes...)

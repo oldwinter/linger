@@ -1096,6 +1096,7 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, ev api.RoomEventEnve
 		go func() {
 			_ = s.LoadRoomMessages(ctx, ev.RoomID, false)
 		}()
+		s.ScheduleStudioSnapshotRefresh()
 	case "agent_run.status_changed":
 		var p struct {
 			RunID        string `json:"run_id"`
@@ -1137,6 +1138,7 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, ev api.RoomEventEnve
 			s.rebuildWorkingRoomsLocked()
 			s.mu.Unlock()
 		}
+		s.ScheduleStudioSnapshotRefresh()
 	}
 }
 
