@@ -10,10 +10,12 @@ import {
 import {
   createBuiltInPersona,
   createCustomPersona,
+  JuryMemoryGuardError,
   listBuiltInPersonaPresets,
   type BuiltInPersonaPresetId,
   type CyberDebateOrchestrator,
   type DebatePersona,
+  type JuryPersonaProvider,
 } from "./cyber-debate.js";
 import {
   type SelfRefineDocument,
@@ -119,6 +121,15 @@ function readOptionalFiniteNumber(
   return value;
 }
 
+function parseOptionalProvider(
+  raw: unknown,
+  label: string,
+): JuryPersonaProvider | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === "local" || raw === "cloud") return raw;
+  throw new Error(`${label} must be "local" or "cloud"`);
+}
+
 function parsePersonasInput(raw: unknown): DebatePersona[] {
   if (!Array.isArray(raw)) {
     throw new Error("personas must be an array");
@@ -133,9 +144,14 @@ function parsePersonasInput(raw: unknown): DebatePersona[] {
     }
     const modelId = typeof item.modelId === "string" ? item.modelId : "";
     const presetId = typeof item.presetId === "string" ? item.presetId : "";
+    const provider = parseOptionalProvider(item.provider, "persona.provider");
     if (presetId && VALID_PRESETS.has(presetId as BuiltInPersonaPresetId)) {
       personas.push(
-        createBuiltInPersona(presetId as BuiltInPersonaPresetId, modelId),
+        createBuiltInPersona(
+          presetId as BuiltInPersonaPresetId,
+          modelId,
+          provider,
+        ),
       );
       continue;
     }
@@ -147,6 +163,7 @@ function parsePersonasInput(raw: unknown): DebatePersona[] {
         systemPrompt:
           typeof item.systemPrompt === "string" ? item.systemPrompt : "",
         modelId,
+        ...(provider ? { provider } : {}),
         focusTags: Array.isArray(item.focusTags)
           ? item.focusTags.filter(
               (tag): tag is string => typeof tag === "string",
@@ -175,6 +192,10 @@ export function createLocalArenaApp(
 
   app.get(`${prefix}/personas`, (context) => {
     return context.json({ presets: listBuiltInPersonaPresets() });
+  });
+
+  app.get(`${prefix}/guard`, (context) => {
+    return context.json(services.debateOrchestrator.getGuardStatus());
   });
 
   app.post(`${prefix}/debates`, async (context) => {
@@ -211,6 +232,10 @@ export function createLocalArenaApp(
           "moderatorModelId must be a string",
         );
       }
+      const moderatorProvider = parseOptionalProvider(
+        body.moderatorProvider,
+        "moderatorProvider",
+      );
       const rounds = readOptionalFiniteNumber(body.rounds, "rounds");
       const maxConcurrency = readOptionalFiniteNumber(
         body.maxConcurrency,
@@ -233,6 +258,7 @@ export function createLocalArenaApp(
           typeof body.moderatorModelId === "string"
             ? body.moderatorModelId
             : undefined,
+        ...(moderatorProvider ? { moderatorProvider } : {}),
         maxConcurrency,
         maxTokensPerTurn,
         maxTotalTokens,
@@ -240,6 +266,13 @@ export function createLocalArenaApp(
       });
       return context.json(result, 200);
     } catch (error) {
+      if (error instanceof JuryMemoryGuardError) {
+        return jsonError(
+          error.statusCode,
+          error.code,
+          sanitizeArenaErrorMessage(error),
+        );
+      }
       return jsonError(400, "debate_failed", sanitizeArenaErrorMessage(error));
     }
   });

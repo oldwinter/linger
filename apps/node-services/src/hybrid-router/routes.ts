@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 import type { HybridTaskRouter } from "./router.js";
+import type { HybridRouterRuntimeBridge } from "./runtime-bridge.js";
 import type { SavingsLedger } from "./savings-ledger.js";
 import {
   hasAsciiControlChars,
@@ -19,11 +20,13 @@ import {
 export interface HybridRouterRouteServices {
   readonly router: HybridTaskRouter;
   readonly ledger: SavingsLedger;
+  readonly runtimeBridge?: HybridRouterRuntimeBridge;
 }
 
 const MAX_LATENCY_BUDGET_MS = 3_600_000;
 const MAX_RETRY_OR_ERROR_THRESHOLD = 100;
 const MAX_MODEL_ID_LENGTH = 128;
+const MAX_REPORTED_MODEL_BYTES = 2 * 1024 ** 4;
 
 function jsonError(
   status: ContentfulStatusCode,
@@ -100,6 +103,9 @@ export function createHybridRouterApp(
         routing_policies: config.policies,
         savings: services.ledger.getSnapshot(),
         pricing_models: services.ledger.listPricingRates(),
+        ...(services.runtimeBridge
+          ? { runtime_availability: services.runtimeBridge.getAvailability() }
+          : {}),
       });
     } catch (error) {
       return jsonError(
@@ -256,6 +262,199 @@ export function createHybridRouterApp(
         sanitizeRouterErrorMessage(error),
       );
     }
+  });
+
+  app.post(`${prefix}/route`, async (context) => {
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
+    if (!isRecord(body) || !isHybridTaskKind(body.taskKind)) {
+      return jsonError(
+        400,
+        "invalid_task_kind",
+        "taskKind must be a valid hybrid task kind",
+      );
+    }
+    if (
+      body.localModelReady !== undefined &&
+      typeof body.localModelReady !== "boolean"
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "localModelReady must be a boolean",
+      );
+    }
+    if (
+      body.privacySensitive !== undefined &&
+      typeof body.privacySensitive !== "boolean"
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "privacySensitive must be a boolean",
+      );
+    }
+    if (
+      body.priority !== undefined &&
+      (typeof body.priority !== "number" ||
+        !Number.isFinite(body.priority) ||
+        body.priority < 0 ||
+        body.priority > 1_000)
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "priority must be a finite number in [0, 1000]",
+      );
+    }
+    for (const field of ["localModelId", "cloudModelId"] as const) {
+      const value = body[field];
+      if (value !== undefined) {
+        if (
+          typeof value !== "string" ||
+          value.trim().length === 0 ||
+          value.trim().length > MAX_MODEL_ID_LENGTH ||
+          hasAsciiControlChars(value) ||
+          isDangerousKey(value.trim())
+        ) {
+          return jsonError(
+            400,
+            "invalid_request",
+            `${field} must be a valid model identifier`,
+          );
+        }
+      }
+    }
+    const decision = services.router.route({
+      taskKind: body.taskKind,
+      ...(typeof body.localModelReady === "boolean"
+        ? { localModelReady: body.localModelReady }
+        : {}),
+      ...(typeof body.privacySensitive === "boolean"
+        ? { privacySensitive: body.privacySensitive }
+        : {}),
+      ...(typeof body.priority === "number"
+        ? { priority: Math.trunc(body.priority) }
+        : {}),
+      ...(typeof body.localModelId === "string"
+        ? { localModelId: body.localModelId.trim() }
+        : {}),
+      ...(typeof body.cloudModelId === "string"
+        ? { cloudModelId: body.cloudModelId.trim() }
+        : {}),
+    });
+    return context.json(decision, 200);
+  });
+
+  app.post(`${prefix}/availability`, async (context) => {
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
+    if (!isRecord(body)) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "Request body must be an object",
+      );
+    }
+    for (const field of [
+      "localModelAvailable",
+      "memoryArbiterYielded",
+      "privacyAirlockEnabled",
+    ] as const) {
+      if (body[field] !== undefined && typeof body[field] !== "boolean") {
+        return jsonError(400, "invalid_request", `${field} must be a boolean`);
+      }
+    }
+    if (
+      body.activeLocalModelId !== undefined &&
+      body.activeLocalModelId !== null
+    ) {
+      if (
+        typeof body.activeLocalModelId !== "string" ||
+        body.activeLocalModelId.trim().length === 0 ||
+        body.activeLocalModelId.trim().length > MAX_MODEL_ID_LENGTH ||
+        hasAsciiControlChars(body.activeLocalModelId) ||
+        isDangerousKey(body.activeLocalModelId.trim())
+      ) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "activeLocalModelId must be a valid model identifier or null",
+        );
+      }
+    }
+    if (
+      body.activeLocalModelBytes !== undefined &&
+      body.activeLocalModelBytes !== null
+    ) {
+      if (
+        typeof body.activeLocalModelBytes !== "number" ||
+        !Number.isFinite(body.activeLocalModelBytes) ||
+        body.activeLocalModelBytes < 0 ||
+        body.activeLocalModelBytes > MAX_REPORTED_MODEL_BYTES
+      ) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "activeLocalModelBytes must be a finite non-negative byte count or null",
+        );
+      }
+    }
+
+    if (services.runtimeBridge) {
+      const snapshot = services.runtimeBridge.updateAvailability({
+        ...(typeof body.localModelAvailable === "boolean"
+          ? { localModelAvailable: body.localModelAvailable }
+          : {}),
+        ...(typeof body.memoryArbiterYielded === "boolean"
+          ? { memoryArbiterYielded: body.memoryArbiterYielded }
+          : {}),
+        ...(typeof body.privacyAirlockEnabled === "boolean"
+          ? { privacyAirlockEnabled: body.privacyAirlockEnabled }
+          : {}),
+        ...(body.activeLocalModelId === null ||
+        typeof body.activeLocalModelId === "string"
+          ? { activeLocalModelId: body.activeLocalModelId }
+          : {}),
+        ...(body.activeLocalModelBytes === null ||
+        typeof body.activeLocalModelBytes === "number"
+          ? { activeLocalModelBytes: body.activeLocalModelBytes }
+          : {}),
+      });
+      return context.json(snapshot, 200);
+    }
+
+    if (typeof body.privacyAirlockEnabled === "boolean") {
+      services.router.setPrivacyAirlockEnabled(body.privacyAirlockEnabled);
+    }
+    const prev = services.router.getConfig().localModelAvailable;
+    const nextLocal =
+      typeof body.localModelAvailable === "boolean"
+        ? body.localModelAvailable
+        : prev;
+    const yielded = body.memoryArbiterYielded === true;
+    services.router.setLocalModelAvailable(nextLocal && !yielded);
+    const updatedConfig = services.router.getConfig();
+    return context.json(
+      {
+        localModelAvailable: nextLocal,
+        memoryArbiterYielded: yielded,
+        effectiveLocalAvailable: updatedConfig.localModelAvailable,
+        privacyAirlockEnabled: updatedConfig.privacyAirlockEnabled,
+        activeLocalModelId:
+          typeof body.activeLocalModelId === "string"
+            ? body.activeLocalModelId.trim()
+            : null,
+        activeLocalModelBytes:
+          typeof body.activeLocalModelBytes === "number"
+            ? Math.floor(body.activeLocalModelBytes)
+            : 0,
+        updatedAt: new Date().toISOString(),
+      },
+      200,
+    );
   });
 
   return app;

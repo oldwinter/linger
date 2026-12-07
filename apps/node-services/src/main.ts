@@ -11,6 +11,7 @@ import {
 import type { Flashback } from "./flashback.js";
 import type { ModelCall } from "./runtime-model-call.js";
 import { startHttpHost, type HttpHost } from "./http-host.js";
+import type { HybridRouterRuntimeBridge } from "./hybrid-router/index.js";
 import {
   mountLocalAiLabRoutes,
   type LocalAiLabHandle,
@@ -51,7 +52,11 @@ interface RoleHost extends ProcessControl {
   /** What a role hands to the roles that start after it. The agent role fills
    * modelCall after Memory and LLM Wiki have started, so they read it when
    * they call, and Memory's scheduler starts only from started(). */
-  readonly seams: { flashback?: Flashback; modelCall?: ModelCall };
+  readonly seams: {
+    flashback?: Flashback;
+    modelCall?: ModelCall;
+    hybridRouterBridge?: HybridRouterRuntimeBridge;
+  };
   /** Replaces the Agent Service's Room request timeout in process tests. */
   readonly agentRoomRequestTimeoutMs?: number;
 }
@@ -87,6 +92,7 @@ const roles = {
       ...host,
       http,
       ...(host.seams.flashback ? { flashback: host.seams.flashback } : {}),
+      hybridRouterBridge: () => host.seams.hybridRouterBridge,
       ...(host.agentRoomRequestTimeoutMs
         ? { roomRequestTimeoutMs: host.agentRoomRequestTimeoutMs }
         : {}),
@@ -348,6 +354,7 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
           logger,
           signal: control.signal,
         });
+        seams.hybridRouterBridge = localAiLab.runtimeBridge;
       }
       http?.finishStartup();
       if (http) logger.log("info", "host.listening", { url: http.url });

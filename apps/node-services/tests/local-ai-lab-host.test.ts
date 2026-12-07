@@ -369,7 +369,9 @@ describe("mountLocalAiLabRoutes", () => {
 
       await upstreamHit;
       expect(seenUpstreamUrl).toBe("/v1/chat/completions");
-      expect(seenCacheStoreHeader).toBe("off");
+      // Single-local multi-persona `/jury` opts into oMLX shared-prefix KV caching
+      // on juror turns by omitting X-oMLX-Cache-Store (Moderator synthesis keeps "off").
+      expect(seenCacheStoreHeader).toBeUndefined();
       const stopStartedAt = performance.now();
       await handle.stop();
       await httpHost.close();
@@ -378,6 +380,205 @@ describe("mountLocalAiLabRoutes", () => {
       expect(elapsedMs).toBeLessThan(2_500);
       await upstreamClosed;
       await debateFetch;
+    } finally {
+      mockLlm.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+    }
+  });
+
+  it("loads persisted savings across restart, flushes runtimeBridge on stop, and syncs availability to jury guard", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "linger-lab-sync-"));
+    tempDirs.push(dir);
+
+    const seenHeaders: {
+      isSynthesis: boolean;
+      cacheStore: string | string[] | undefined;
+    }[] = [];
+    const mockLlm = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model?: string;
+          response_format?: { type?: string };
+        };
+        const isSynthesis = payload.response_format?.type === "json_object";
+        seenHeaders.push({
+          isSynthesis,
+          cacheStore: req.headers["x-omlx-cache-store"],
+        });
+        const content = isSynthesis
+          ? JSON.stringify({
+              summary: "Proceed with single local model.",
+              consensus: ["Shared prefix saves KV memory."],
+              divergences: [],
+              recommendedNextSteps: ["Ship guardrails."],
+              votes: [
+                {
+                  personaId: "sharp_pm",
+                  stance: "support",
+                  headline: "Fast turnaround with one model.",
+                },
+                {
+                  personaId: "pragmatic_architect",
+                  stance: "support",
+                  headline: "Clean bounded memory envelope.",
+                },
+              ],
+            })
+          : "Concise juror reply.";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            model: payload.model ?? "local-qwen",
+            choices: [{ message: { content } }],
+            usage: { prompt_tokens: 50, completion_tokens: 25 },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => {
+      mockLlm.listen(0, "127.0.0.1", resolve);
+    });
+    const llmAddr = mockLlm.address();
+    if (!llmAddr || typeof llmAddr === "string") {
+      throw new Error("Mock LLM did not bind");
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      LINGER_SECRET_SEED: "test-local-ai-lab-sync-seed-0123456789",
+    };
+    const token = serviceCredential("node-services-internal", env)!;
+    const llmUrl = `http://127.0.0.1:${llmAddr.port}/v1/chat/completions`;
+
+    try {
+      const host1 = await startHttpHost({ host: "127.0.0.1", port: 0 });
+      const handle1 = await mountLocalAiLabRoutes({
+        http: host1,
+        logger: createJsonLogger({
+          service: "node-services-test",
+          level: "off",
+        }),
+        environment: env,
+        storageRoot: dir,
+        loopbackLlmUrl: llmUrl,
+        hostTotalMemoryBytes: 24 * 1024 ** 3,
+      });
+      host1.finishStartup();
+
+      // Propagate heavy resident local model (>11 GiB) via hybrid-router availability.
+      const availRes = await fetch(
+        `${host1.url}/internal/v1/hybrid-router/availability`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            localModelAvailable: true,
+            activeLocalModelId: "local-qwen-14b",
+            activeLocalModelBytes: 12 * 1024 ** 3,
+          }),
+        },
+      );
+      expect(availRes.status).toBe(200);
+
+      const guardRes = await fetch(
+        `${host1.url}/internal/v1/local-arena/guard`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(guardRes.status).toBe(200);
+      const guard = (await guardRes.json()) as {
+        constrained_24gb: boolean;
+        max_concurrency: number;
+        heavy_model_single_concurrency: boolean;
+      };
+      expect(guard.constrained_24gb).toBe(true);
+      expect(guard.heavy_model_single_concurrency).toBe(true);
+      expect(guard.max_concurrency).toBe(1);
+
+      // Run single-local multi-persona debate: jurors omit header, moderator sends "off".
+      const debateRes = await fetch(
+        `${host1.url}/internal/v1/local-arena/debates`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            topic: "KV cache reuse check",
+            personas: [
+              { presetId: "sharp_pm", modelId: "local-qwen-14b" },
+              { presetId: "pragmatic_architect", modelId: "local-qwen-14b" },
+            ],
+            rounds: 1,
+          }),
+        },
+      );
+      expect(debateRes.status).toBe(200);
+      const debateBody = (await debateRes.json()) as {
+        verdict_card: {
+          schema_version: number;
+          verdict_label: string;
+          memory_guard: { effective_concurrency: number };
+        };
+      };
+      expect(debateBody.verdict_card.schema_version).toBe(1);
+      expect(debateBody.verdict_card.verdict_label).toBe("consensus");
+      expect(debateBody.verdict_card.memory_guard.effective_concurrency).toBe(
+        1,
+      );
+      expect(
+        seenHeaders.filter((h) => !h.isSynthesis).map((h) => h.cacheStore),
+      ).toEqual([undefined, undefined]);
+      expect(
+        seenHeaders.filter((h) => h.isSynthesis).map((h) => h.cacheStore),
+      ).toEqual(["off"]);
+
+      // Record live usage via runtimeBridge and verify persistence survives stop() + remount.
+      handle1.runtimeBridge.recordModelInvokeUsage({
+        kind: "title",
+        runtimeType: "pi",
+        model: "localmodels-lib-qwen/local-qwen-14b",
+        outcome: "completed",
+        usage: {
+          input_tokens: 12_000,
+          cached_input_tokens: 0,
+          output_tokens: 3_000,
+        },
+      });
+      await handle1.stop();
+      await host1.close();
+
+      const host2 = await startHttpHost({ host: "127.0.0.1", port: 0 });
+      const handle2 = await mountLocalAiLabRoutes({
+        http: host2,
+        logger: createJsonLogger({
+          service: "node-services-test",
+          level: "off",
+        }),
+        environment: env,
+        storageRoot: dir,
+        loopbackLlmUrl: llmUrl,
+        hostTotalMemoryBytes: 24 * 1024 ** 3,
+      });
+      host2.finishStartup();
+
+      const overviewRes = await fetch(
+        `${host2.url}/internal/v1/hybrid-router/overview`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(overviewRes.status).toBe(200);
+      const overview = (await overviewRes.json()) as {
+        savings: { total_local_calls: number; month_saved_usd: number };
+      };
+      expect(overview.savings.total_local_calls).toBe(1);
+      expect(overview.savings.month_saved_usd).toBeGreaterThan(0);
+
+      await handle2.stop();
+      await host2.close();
     } finally {
       mockLlm.closeAllConnections?.();
       await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
