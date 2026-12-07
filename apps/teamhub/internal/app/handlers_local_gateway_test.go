@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -92,8 +93,8 @@ func TestDispatchLocalGatewayControlForwardsStructuredErrorAndResult(t *testing.
 	if err == nil {
 		t.Fatal("expected structured error for gemini takeover")
 	}
-	upErr, ok := err.(*localGatewayUpstreamError)
-	if !ok || upErr.Status != http.StatusConflict || upErr.Code != "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL" {
+	var upErr *localGatewayUpstreamError
+	if !errors.As(err, &upErr) || upErr.Status != http.StatusConflict || upErr.Code != "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL" {
 		t.Fatalf("unexpected error: %#v", err)
 	}
 }
