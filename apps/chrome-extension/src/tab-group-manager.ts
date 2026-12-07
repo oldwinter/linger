@@ -19,6 +19,8 @@ const VALID_GROUP_COLORS: readonly ChromeTabGroupColor[] = [
 ];
 const DEFAULT_GROUP_COLOR: ChromeTabGroupColor = "purple";
 const DEFAULT_GROUP_TITLE = "Linger";
+const TAKEOVER_GROUP_COLOR: ChromeTabGroupColor = "yellow";
+const TAKEOVER_GROUP_TITLE_SUFFIX = " \u00b7 You";
 const ORPHAN_COLOR: ChromeTabGroupColor = "grey";
 const STORAGE_KEY = "lingerClientGroupIds";
 
@@ -43,6 +45,7 @@ export class TabGroupManager {
   readonly #api: ChromeApi;
   readonly #registry: TabRegistry;
   readonly #sessions = new Map<OwnedTabSession, SessionGroupConfig>();
+  readonly #pausedSessions = new Set<OwnedTabSession>();
   readonly #windowGroups = new Map<number, number>();
   readonly #knownGroupIds = new Set<number>();
   #pendingGroupChanges: Promise<unknown> = Promise.resolve();
@@ -79,12 +82,29 @@ export class TabGroupManager {
     this.#sessions.set(session, { title, color, groupIds: new Set() });
   }
 
+  async setTakeoverPaused(
+    session: OwnedTabSession,
+    paused: boolean,
+  ): Promise<void> {
+    const config = this.#sessions.get(session);
+    if (!config) return;
+    if (paused) {
+      this.#pausedSessions.add(session);
+    } else {
+      this.#pausedSessions.delete(session);
+    }
+    for (const groupId of config.groupIds) {
+      await this.#syncGroupAppearance(groupId, config);
+    }
+  }
+
   async orphan(
     session: OwnedTabSession,
     releasedTabIds: readonly number[] = [],
   ): Promise<void> {
     const config = this.#sessions.get(session);
     this.#sessions.delete(session);
+    this.#pausedSessions.delete(session);
     if (!config) return;
 
     for (const groupId of config.groupIds) {
@@ -97,6 +117,7 @@ export class TabGroupManager {
             this.#api.tabs.ungroup([...releasedTabIds]),
           ).catch(() => {});
         }
+        await this.#syncGroupAppearance(groupId, config);
         continue;
       }
       this.#forgetGroup(groupId);
@@ -206,7 +227,7 @@ export class TabGroupManager {
         return;
       }
       const sole = this.#soleSessionInGroup(groupId);
-      if (sole && !sole.closed) {
+      if (sole && !sole.closed && !sole.pausedForTakeover) {
         // User dragged an existing tab into the Linger group; mark it as
         // user-created so revoking access detaches/ungroups without closing it.
         await this.#registry.transfer(latest, sole, {
@@ -217,6 +238,32 @@ export class TabGroupManager {
     } else if (owner && this.#sessions.has(owner)) {
       await this.#registry.release(tabId);
     }
+  }
+
+  async #syncGroupAppearance(
+    groupId: number,
+    fallback: SessionGroupConfig,
+  ): Promise<void> {
+    let anySession = false;
+    let allPaused = true;
+    let activeConfig: SessionGroupConfig | undefined;
+    for (const [session, cfg] of this.#sessions) {
+      if (!cfg.groupIds.has(groupId)) continue;
+      anySession = true;
+      if (!this.#pausedSessions.has(session)) {
+        allPaused = false;
+        activeConfig ??= cfg;
+      }
+    }
+    if (!anySession) return;
+    const base = activeConfig ?? fallback;
+    const color = allPaused ? TAKEOVER_GROUP_COLOR : base.color;
+    const title = allPaused
+      ? `${base.title}${TAKEOVER_GROUP_TITLE_SUFFIX}`
+      : base.title;
+    await this.#changeGroups(() =>
+      this.#api.tabGroups.update(groupId, { color, title }),
+    ).catch(() => {});
   }
 
   #hasActiveSessionInGroup(groupId: number): boolean {

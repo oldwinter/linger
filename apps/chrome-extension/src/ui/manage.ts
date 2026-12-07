@@ -1,6 +1,34 @@
 import type { ActiveSessionSummary } from "../connection-broker.js";
+import {
+  DEFAULT_TAKEOVER_DURATION_SEC,
+  MAX_TAKEOVER_DURATION_SEC,
+  TAKEOVER_EXTEND_STEP_SEC,
+} from "../constants.js";
 import type { PendingPairingSummary } from "../native-bridge.js";
 import type { StoredGrant } from "../storage.js";
+
+let manageCountdownTimer: ReturnType<typeof setInterval> | undefined;
+let manageUnloadBound = false;
+
+function clearManageCountdown(): void {
+  if (manageCountdownTimer !== undefined) {
+    clearInterval(manageCountdownTimer);
+    manageCountdownTimer = undefined;
+  }
+}
+
+function bindManageCleanup(): void {
+  if (
+    manageUnloadBound ||
+    typeof window === "undefined" ||
+    typeof window.addEventListener !== "function"
+  ) {
+    return;
+  }
+  manageUnloadBound = true;
+  window.addEventListener("pagehide", clearManageCountdown);
+  window.addEventListener("unload", clearManageCountdown);
+}
 
 interface ManageStateReply {
   readonly ok: boolean;
@@ -111,7 +139,15 @@ async function renderManagePage(): Promise<void> {
   }
 
   const sessions = state.sessions ?? [];
+  bindManageCleanup();
+  clearManageCountdown();
   sessionsList.replaceChildren();
+  const liveBadges: Array<{
+    readonly expiresAt: string;
+    readonly autoResume: boolean;
+    readonly pill: HTMLSpanElement;
+    readonly extendBtn: HTMLButtonElement;
+  }> = [];
   if (sessions.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted";
@@ -119,6 +155,120 @@ async function renderManagePage(): Promise<void> {
     sessionsList.appendChild(empty);
   } else {
     for (const session of sessions) {
+      const takeover = session.takeover;
+      const count = session.tabIds.length;
+      const tabSummary =
+        count === 1 ? "1 controlled tab" : `${String(count)} controlled tabs`;
+
+      if (takeover) {
+        const expiresMs = Date.parse(takeover.expiresAt);
+        const remainingSec = Number.isFinite(expiresMs)
+          ? Math.max(0, Math.ceil((expiresMs - Date.now()) / 1_000))
+          : Math.max(0, Math.ceil(takeover.remainingSec));
+        const isWaiting =
+          takeover.phase === "awaiting_handback" || remainingSec === 0;
+
+        const card = document.createElement("div");
+        card.className = "row-stack takeover";
+
+        const top = document.createElement("div");
+        top.className = "row-stack-top";
+
+        const info = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "row-title";
+        title.textContent = `${session.clientName} · You are in control`;
+        const sub = document.createElement("div");
+        sub.className = "takeover-banner-sub";
+        sub.textContent = `${tabSummary} · Debugger detached · Hand back when done`;
+        info.append(title, sub);
+
+        const pill = document.createElement("span");
+        pill.className = isWaiting
+          ? "takeover-countdown ready"
+          : "takeover-countdown";
+        pill.textContent = isWaiting ? "Ready" : `${String(remainingSec)}s`;
+
+        top.append(info, pill);
+        card.appendChild(top);
+
+        if (takeover.lastError) {
+          const errEl = document.createElement("div");
+          errEl.className = "takeover-banner-error";
+          errEl.textContent = takeover.lastError;
+          card.appendChild(errEl);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "row-actions";
+
+        const resumeBtn = document.createElement("button");
+        resumeBtn.className = "takeover-primary";
+        resumeBtn.type = "button";
+        resumeBtn.textContent = "Hand back";
+        resumeBtn.addEventListener("click", () => {
+          resumeBtn.disabled = true;
+          void chrome.runtime
+            .sendMessage({
+              type: "resumeHumanTakeover",
+              sessionId: session.id,
+              grantId: session.grantId,
+            })
+            .finally(() => {
+              void renderManagePage();
+            });
+        });
+
+        const extendBtn = document.createElement("button");
+        extendBtn.className = "takeover-secondary";
+        extendBtn.type = "button";
+        extendBtn.textContent = `+${String(TAKEOVER_EXTEND_STEP_SEC)}s`;
+        extendBtn.disabled = remainingSec >= MAX_TAKEOVER_DURATION_SEC;
+        extendBtn.addEventListener("click", () => {
+          extendBtn.disabled = true;
+          void chrome.runtime
+            .sendMessage({
+              type: "extendHumanTakeover",
+              sessionId: session.id,
+              grantId: session.grantId,
+              addSec: TAKEOVER_EXTEND_STEP_SEC,
+            })
+            .finally(() => {
+              void renderManagePage();
+            });
+        });
+
+        const stopBtn = document.createElement("button");
+        stopBtn.className = "danger";
+        stopBtn.type = "button";
+        stopBtn.textContent = "Stop";
+        stopBtn.addEventListener("click", () => {
+          stopBtn.disabled = true;
+          void chrome.runtime
+            .sendMessage({
+              type: "disconnectSession",
+              sessionId: session.id,
+              grantId: session.grantId,
+            })
+            .finally(() => {
+              void renderManagePage();
+            });
+        });
+
+        actions.append(resumeBtn, extendBtn, stopBtn);
+        card.appendChild(actions);
+        sessionsList.appendChild(card);
+        if (!isWaiting) {
+          liveBadges.push({
+            expiresAt: takeover.expiresAt,
+            autoResume: takeover.autoResume,
+            pill,
+            extendBtn,
+          });
+        }
+        continue;
+      }
+
       const row = document.createElement("div");
       row.className = "row";
 
@@ -128,10 +278,30 @@ async function renderManagePage(): Promise<void> {
       title.textContent = session.clientName;
       const sub = document.createElement("div");
       sub.className = "row-sub";
-      const count = session.tabIds.length;
-      sub.textContent =
-        count === 1 ? "1 controlled tab" : `${String(count)} controlled tabs`;
+      sub.textContent = tabSummary;
       info.append(title, sub);
+
+      const actions = document.createElement("div");
+      actions.className = "row-actions";
+
+      const takeoverBtn = document.createElement("button");
+      takeoverBtn.className = "popup-btn takeover-trigger";
+      takeoverBtn.type = "button";
+      takeoverBtn.textContent = `Take over ${String(DEFAULT_TAKEOVER_DURATION_SEC)}s`;
+      takeoverBtn.addEventListener("click", () => {
+        takeoverBtn.disabled = true;
+        void chrome.runtime
+          .sendMessage({
+            type: "startHumanTakeover",
+            sessionId: session.id,
+            grantId: session.grantId,
+            durationSec: DEFAULT_TAKEOVER_DURATION_SEC,
+            focusTab: true,
+          })
+          .finally(() => {
+            void renderManagePage();
+          });
+      });
 
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
@@ -144,11 +314,45 @@ async function renderManagePage(): Promise<void> {
             sessionId: session.id,
             grantId: session.grantId,
           })
-          .then(() => renderManagePage());
+          .finally(() => {
+            void renderManagePage();
+          });
       });
 
-      row.append(info, stopBtn);
+      actions.append(takeoverBtn, stopBtn);
+      row.append(info, actions);
       sessionsList.appendChild(row);
+    }
+    if (liveBadges.length > 0) {
+      manageCountdownTimer = setInterval(() => {
+        let anyActive = false;
+        let hitAutoResume = false;
+        for (const entry of liveBadges) {
+          const exp = Date.parse(entry.expiresAt);
+          const rem = Number.isFinite(exp)
+            ? Math.max(0, Math.ceil((exp - Date.now()) / 1_000))
+            : 0;
+          if (rem > 0) {
+            anyActive = true;
+            entry.pill.className = "takeover-countdown";
+            entry.pill.textContent = `${String(rem)}s`;
+            entry.extendBtn.disabled = rem >= MAX_TAKEOVER_DURATION_SEC;
+          } else {
+            entry.pill.className = "takeover-countdown ready";
+            entry.pill.textContent = "Ready";
+            entry.extendBtn.disabled = false;
+            if (entry.autoResume) {
+              hitAutoResume = true;
+            }
+          }
+        }
+        if (!anyActive) {
+          clearManageCountdown();
+          if (hitAutoResume) {
+            void renderManagePage();
+          }
+        }
+      }, 1_000);
     }
     if (sessions.length > 1) {
       const stopAllRow = document.createElement("div");

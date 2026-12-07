@@ -4,6 +4,7 @@ import {
 } from "./cdp-policy.js";
 import type { RelayChannel } from "./channel.js";
 import type { ChromeApi, ChromeDebuggee, ChromeTab } from "./chrome-types.js";
+import { TAKEOVER_BLOCKED_ERROR } from "./constants.js";
 import type { OwnedTab, OwnedTabSession } from "./owned-tab.js";
 import type { TabGroupOptions } from "./tab-group-manager.js";
 import type { TabRegistry } from "./tab-registry.js";
@@ -30,6 +31,7 @@ export class ClientSession implements OwnedTabSession {
   readonly #api: ChromeApi;
   readonly #channel: RelayChannel;
   readonly #registry: TabRegistry;
+  #pausedForTakeover = false;
   onClose?: () => void;
 
   constructor(
@@ -51,6 +53,14 @@ export class ClientSession implements OwnedTabSession {
     return this.#channel.closed;
   }
 
+  get pausedForTakeover(): boolean {
+    return this.#pausedForTakeover;
+  }
+
+  setPausedForTakeover(paused: boolean): void {
+    this.#pausedForTakeover = paused;
+  }
+
   close(reason?: string): void {
     this.#channel.close(reason);
   }
@@ -60,6 +70,7 @@ export class ClientSession implements OwnedTabSession {
   }
 
   tabClaimed(tab: ChromeTab): void {
+    if (this.#pausedForTakeover) return;
     this.#channel.sendEvent("chrome.tabs.onCreated", [tab]);
   }
 
@@ -76,6 +87,7 @@ export class ClientSession implements OwnedTabSession {
   }
 
   cdpEvent(source: ChromeDebuggee, method: string, params: unknown): void {
+    if (this.#pausedForTakeover) return;
     this.#channel.sendEvent("chrome.debugger.onEvent", [
       source,
       method,
@@ -88,6 +100,9 @@ export class ClientSession implements OwnedTabSession {
   }
 
   async #handleCommand(method: string, params: unknown[]): Promise<unknown> {
+    if (this.#pausedForTakeover) {
+      throw new Error(TAKEOVER_BLOCKED_ERROR);
+    }
     switch (method) {
       case "chrome.debugger.attach": {
         const [rawTarget, requiredVersion] = params;
@@ -148,11 +163,15 @@ export class ClientSession implements OwnedTabSession {
         } else {
           tab = await this.#api.tabs.create(createProps);
         }
-        if (this.#channel.closed) {
+        if (this.#channel.closed || this.#pausedForTakeover) {
           if (tab.id !== undefined) {
             await this.#api.tabs.remove(tab.id).catch(() => {});
           }
-          throw new Error("Session closed while creating tab");
+          throw new Error(
+            this.#pausedForTakeover
+              ? TAKEOVER_BLOCKED_ERROR
+              : "Session closed while creating tab",
+          );
         }
         this.#registry.claim(tab, this, {
           announce: false,

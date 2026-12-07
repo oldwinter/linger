@@ -53,8 +53,10 @@ class FakeElement {
   textContent = "";
   type = "";
   disabled = false;
+  checked = false;
   onclick: (() => void) | null = null;
   readonly children: FakeElement[] = [];
+  readonly attributes = new Map<string, string>();
   readonly #classes = new Set<string>();
   readonly #listeners = new Map<string, Array<() => void>>();
 
@@ -68,7 +70,18 @@ class FakeElement {
     contains: (name: string) => this.#classes.has(name),
   };
 
-  setAttribute(_name: string, _value: string): void {}
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+  }
+
+  findByAction(action: string): FakeElement | undefined {
+    if (this.attributes.get("data-action") === action) return this;
+    for (const child of this.children) {
+      const found = child.findByAction(action);
+      if (found) return found;
+    }
+    return undefined;
+  }
 
   append(...nodes: FakeElement[]): void {
     this.children.push(...nodes);
@@ -109,6 +122,7 @@ function createPopupDomFixture() {
     "pending-label",
     "pending-code",
     "open-pair-btn",
+    "takeover-section",
     "sessions-section",
     "sessions-list",
     "stop-all-divider",
@@ -457,7 +471,8 @@ describe("LingerExtensionController & popup", () => {
       const statusSub = elements.get("status-sub")!;
 
       expect(sessionsList.children).toHaveLength(2);
-      const stopOneBtn = sessionsList.children[0]!;
+      const stopOneBtn = sessionsList.children[0]!.findByAction("stop")!;
+      expect(stopOneBtn).toBeDefined();
 
       // 1. Rejection while stopping a single session disables while in-flight, then recovers cleanly.
       stopOneBtn.click();

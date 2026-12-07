@@ -740,6 +740,92 @@ export class LingerExtensionController {
         return { revoked: true, synced };
       }
 
+      case "startHumanTakeover": {
+        this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
+        const sessionId = readSafeMessageString(message["sessionId"]);
+        if (!sessionId) {
+          throw new Error("Missing session id");
+        }
+        const rawGrantId = readSafeMessageString(message["grantId"]);
+        const expectedGrantId = rawGrantId || undefined;
+        const rawDuration = message["durationSec"];
+        if (rawDuration !== undefined && typeof rawDuration !== "number") {
+          throw new Error("durationSec must be a number");
+        }
+        const rawAutoResume = message["autoResume"];
+        if (rawAutoResume !== undefined && typeof rawAutoResume !== "boolean") {
+          throw new Error("autoResume must be a boolean");
+        }
+        const rawFocusTab = message["focusTab"];
+        if (rawFocusTab !== undefined && typeof rawFocusTab !== "boolean") {
+          throw new Error("focusTab must be a boolean");
+        }
+        const takeover = await this.#broker.startHumanTakeover(sessionId, {
+          expectedGrantId,
+          durationSec: rawDuration,
+          autoResume: rawAutoResume,
+          focusTab: rawFocusTab,
+        });
+        return { takeover };
+      }
+
+      case "extendHumanTakeover": {
+        this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
+        const sessionId = readSafeMessageString(message["sessionId"]);
+        if (!sessionId) {
+          throw new Error("Missing session id");
+        }
+        const rawGrantId = readSafeMessageString(message["grantId"]);
+        const expectedGrantId = rawGrantId || undefined;
+        const rawAddSec = message["addSec"];
+        if (rawAddSec !== undefined && typeof rawAddSec !== "number") {
+          throw new Error("addSec must be a number");
+        }
+        const takeover = await this.#broker.extendHumanTakeover(sessionId, {
+          expectedGrantId,
+          addSec: rawAddSec,
+        });
+        return { takeover };
+      }
+
+      case "setTakeoverAutoResume": {
+        this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
+        const sessionId = readSafeMessageString(message["sessionId"]);
+        if (!sessionId) {
+          throw new Error("Missing session id");
+        }
+        const rawGrantId = readSafeMessageString(message["grantId"]);
+        const expectedGrantId = rawGrantId || undefined;
+        const autoResume = message["autoResume"];
+        if (typeof autoResume !== "boolean") {
+          throw new Error("autoResume must be a boolean");
+        }
+        const takeover = await this.#broker.setTakeoverAutoResume(
+          sessionId,
+          autoResume,
+          expectedGrantId,
+        );
+        return { takeover };
+      }
+
+      case "resumeHumanTakeover": {
+        this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
+        const sessionId = readSafeMessageString(message["sessionId"]);
+        if (!sessionId) {
+          throw new Error("Missing session id");
+        }
+        const rawGrantId = readSafeMessageString(message["grantId"]);
+        const expectedGrantId = rawGrantId || undefined;
+        const result = await this.#broker.resumeHumanTakeover(
+          sessionId,
+          expectedGrantId,
+        );
+        if (!result.resumed && result.error) {
+          throw new Error(result.error);
+        }
+        return { ...result };
+      }
+
       case "disconnectSession": {
         this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
         const sessionId = readSafeMessageString(message["sessionId"]);

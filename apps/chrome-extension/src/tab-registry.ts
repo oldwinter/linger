@@ -146,6 +146,11 @@ export class TabRegistry {
     if (session.closed) {
       throw new Error("Cannot claim a tab for a closed Agent session");
     }
+    if (session.pausedForTakeover) {
+      throw new Error(
+        "Cannot claim a tab while session is paused for human takeover",
+      );
+    }
     if (!isDebuggableTab(tab)) {
       throw new Error(
         `Cannot claim a tab on a restricted URL: ${tab.pendingUrl ?? tab.url ?? "unknown"}`,
@@ -214,7 +219,15 @@ export class TabRegistry {
   #onTabCreated(tab: ChromeTab): void {
     if (tab.openerTabId === undefined) return;
     const opener = this.#tabs.get(tab.openerTabId);
-    if (!opener || opener.session.closed || !isDebuggableTab(tab)) return;
+    if (
+      !opener ||
+      opener.session.closed ||
+      opener.pausedForTakeover ||
+      opener.session.pausedForTakeover ||
+      !isDebuggableTab(tab)
+    ) {
+      return;
+    }
     // Never inherit createdByExtension from the opener: Chrome sets openerTabId
     // for user-opened child tabs (Cmd/middle-click), which revoking access must
     // detach and ungroup rather than close.
