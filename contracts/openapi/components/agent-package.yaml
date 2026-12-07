@@ -83,6 +83,18 @@ components:
         include_skills:
           type: boolean
           description: Include explicitly bound Skill packages under skills/<name>/. Defaults to true.
+        tagline:
+          type: string
+          maxLength: 140
+          description: Optional v1.1 concise tagline displayed on blind-box preview cards.
+        demo_prompts:
+          type: array
+          maxItems: 3
+          description: Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
     AgentPackageCliExportRequest:
       type: object
       additionalProperties: false
@@ -153,6 +165,16 @@ components:
         description:
           type: string
           maxLength: 1000
+        tagline:
+          type: string
+          maxLength: 140
+        demo_prompts:
+          type: array
+          maxItems: 3
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
         avatar_key:
           type: string
           maxLength: 64
@@ -337,3 +359,69 @@ components:
           type: boolean
         import_mcp_servers:
           type: boolean
+    AgentPackagePreviewMessageRole:
+      type: string
+      enum: [user, assistant]
+      description: Allowed transcript roles in a stateless 3-turn sandbox preview.
+    AgentPackagePreviewMessage:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        role:
+          $ref: "#/components/schemas/AgentPackagePreviewMessageRole"
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+    AgentPackagePreviewChatRequest:
+      type: object
+      additionalProperties: false
+      required: [archive_base64, messages]
+      properties:
+        archive_base64:
+          type: string
+          minLength: 4
+          maxLength: 24000000
+          description: Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1).
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 5
+          description: >-
+            Alternating user/assistant preview messages ending with a user turn.
+            Server strictly enforces at most 3 user turns.
+          items:
+            $ref: "#/components/schemas/AgentPackagePreviewMessage"
+    AgentPackagePreviewChatResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - manifest_summary
+        - reply
+        - turn_index
+        - remaining_turns
+        - max_turns
+        - sandbox_guarantees
+      properties:
+        manifest_summary:
+          $ref: "#/components/schemas/AgentPackageManifestSummary"
+        reply:
+          type: string
+        turn_index:
+          type: integer
+          minimum: 1
+          maximum: 3
+        remaining_turns:
+          type: integer
+          minimum: 0
+          maximum: 2
+        max_turns:
+          type: integer
+          minimum: 1
+          maximum: 3
+        sandbox_guarantees:
+          type: array
+          items:
+            type: string
+            enum: [zero_persistence, zero_tools, zero_personal_data]

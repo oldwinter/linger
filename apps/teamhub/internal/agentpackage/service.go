@@ -35,6 +35,8 @@ type ExportOptions struct {
 	IncludeSkills     bool
 	IncludeSchedules  bool
 	IncludeMCPServers bool
+	Tagline           string
+	DemoPrompts       []string
 }
 
 // DefaultExportOptions returns export defaults (all portable sections included,
@@ -168,6 +170,8 @@ func (s *Service) ExportForSponsor(
 		ExportedAt:        time.Now().UTC().Truncate(time.Second),
 		Name:              actor.DisplayName,
 		Description:       registration.Description,
+		Tagline:           opts.Tagline,
+		DemoPrompts:       opts.DemoPrompts,
 		AvatarKey:         registration.AvatarKey.String,
 		SoulMarkdown:      registration.Instructions,
 		IncludeMemory:     opts.IncludeMemory,

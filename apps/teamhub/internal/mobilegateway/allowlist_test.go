@@ -44,6 +44,8 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v0/tenants/tenant_1/pinned-widgets"},
 		{"PATCH", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
 		{"DELETE", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
+		// Stateless 3-turn Agent package blind-box trial (export/import remain blocked).
+		{"POST", "/v0/tenants/tenant_1/agents/package-preview-chat"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -66,6 +68,8 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v0/me/desktop/handoff-state"},
 		{"POST", "/v0/tenants/ten_1/agents/ag_1/export-package"},
 		{"POST", "/v0/tenants/ten_1/agents/import-package"},
+		{"GET", "/v0/tenants/ten_1/agents/package-preview-chat"},
+		{"POST", "/v0/tenants/ten_1/agents/package-preview-chat/extra"},
 		// Sensitive Privacy Router sibling routes remain blocked on mobile.
 		{"PUT", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/glossary"},
 		{"DELETE", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/sessions/s1/vault"},

@@ -219,6 +219,7 @@ type App struct {
 	agents                 *agentregistry.Service
 	agentPackages          agentPackageService
 	pinnedWidgets          pinnedWidgetService
+	agentPackagePreview    agentPackagePreviewService
 	agentMessages          *agentmessages.Service
 	canvas                 *agentconnectedapps.Canvas
 	mailCanvas             *mailcanvas.Service
