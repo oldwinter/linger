@@ -76,11 +76,11 @@ func TestNotionLinksAreNotRestrictedLikeExternalImages(t *testing.T) {
 
 func TestNotionReferenceLinksMatchInlineLinks(t *testing.T) {
 	const url = "https://example.com/guide"
-	referenced, err := prepareNotionBody("[guide]: "+url+"\n\n[Read more][guide]", true)
+	referenced, err := PrepareNotionBody("[guide]: "+url+"\n\n[Read more][guide]", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inline, err := prepareNotionBody("[Read more]("+url+")", true)
+	inline, err := PrepareNotionBody("[Read more]("+url+")", true)
 	if err != nil {
 		t.Fatal(err)
 	}
