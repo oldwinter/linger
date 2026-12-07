@@ -1,8 +1,12 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
 import type { BuiltInPersonaPresetId } from "@/features/model-arena-forge/types";
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
 
 /** Matches TeamHub `internal/juryverdict.MaxTopicRunes` (PR #519). */
 export const MAX_JURY_TOPIC_RUNES = 500;
+/** Matches node-services `local-arena/cyber-debate.ts` `MIN_PERSONAS`. */
+export const MIN_JURY_PERSONAS = 2;
 export const MAX_JURY_SUMMARY_RUNES = 2000;
 export const MAX_JURY_LIST_ITEMS = 12;
 export const MAX_JURY_LIST_ITEM_RUNES = 400;
@@ -23,21 +27,17 @@ export type JuryVerdictLabel = "consensus" | "split" | "caution";
 export type JuryParseMode = "structured" | "fallback";
 export type JuryRoomCardFormat = "html_card" | "text_summary";
 
-export interface JuryMemoryGuardStatus {
-  readonly host_memory_bytes: number;
-  readonly host_memory_gib: number;
-  readonly constrained_16gb: boolean;
-  readonly constrained_24gb: boolean;
-  readonly active_debates: number;
-  readonly max_active_debates: number;
-  readonly effective_concurrency: number;
-  readonly max_distinct_local_models: number | null;
-  readonly active_local_model_id: string | null;
-  readonly active_local_model_bytes: number;
-  readonly default_max_tokens_per_turn: number;
-  readonly max_tokens_per_turn_cap: number;
-  readonly max_total_tokens_cap: number;
-  readonly shared_prefix_cache_enabled: boolean;
+/** Generated OpenAPI contract for `GET /v0/local-arena/guard` (`#07-B`/`#07-C`). */
+export type JuryMemoryGuardStatus =
+  components["schemas"]["JuryMemoryGuardStatus"];
+
+const BYTES_PER_GIB = 1024 ** 3;
+
+/** Converts `host_total_memory_bytes` to whole GiB, returning 0 when unknown. */
+export function guardHostMemoryGiB(guard: JuryMemoryGuardStatus): number {
+  const bytes = guard.host_total_memory_bytes;
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
+  return Math.round(bytes / BYTES_PER_GIB);
 }
 
 export interface JuryVerdictTallies {

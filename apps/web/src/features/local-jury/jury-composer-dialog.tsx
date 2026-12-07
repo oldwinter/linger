@@ -24,8 +24,10 @@ import { cn } from "@/lib/cn";
 import {
   createIdempotencyKey,
   createLocalJuryClient,
+  guardHostMemoryGiB,
   LocalJuryApiError,
   MAX_JURY_TOPIC_RUNES,
+  MIN_JURY_PERSONAS,
   normalizeVerdictCardForRoom,
   runeLength,
   sanitizeAndClipRunes,
@@ -72,6 +74,7 @@ type ComposerJuryMode = "single_local" | "hybrid";
 export interface JuryComposerDialogProps {
   readonly roomId: string;
   readonly initialTopic?: string;
+  readonly activeLocalModelId?: string;
   readonly airlockPolicyMode?: PrivacyPolicyMode;
   readonly airlockMaskedCount?: number;
   readonly client?: LocalJuryClient;
@@ -85,6 +88,7 @@ export interface JuryComposerDialogProps {
  * posts one collapsed traffic-light verdict card via `POST /v0/rooms/:id/jury-verdicts`.
  */
 export function JuryComposerDialog({
+  activeLocalModelId,
   airlockMaskedCount,
   airlockPolicyMode,
   client: clientOverride,
@@ -113,7 +117,9 @@ export function JuryComposerDialog({
   );
   const [contextText, setContextText] = useState("");
   const [mode, setMode] = useState<ComposerJuryMode>("single_local");
-  const [localModelId, setLocalModelId] = useState("");
+  const [localModelId, setLocalModelId] = useState(
+    () => activeLocalModelId?.trim() ?? "",
+  );
   const [cloudModelId, setCloudModelId] = useState("");
   const [selectedPresets, setSelectedPresets] = useState<
     readonly BuiltInPersonaPresetId[]
@@ -140,7 +146,6 @@ export function JuryComposerDialog({
       .then((status) => {
         if (controller.signal.aborted) return;
         setGuard(status);
-        setLocalModelId((prev) => prev || status.active_local_model_id || "");
         setGuardLoading(false);
       })
       .catch((error: unknown) => {
@@ -160,7 +165,7 @@ export function JuryComposerDialog({
   const topicLen = runeLength(topic.trim());
   const topicTooLong = topicLen > MAX_JURY_TOPIC_RUNES;
   const effectiveLocalModel =
-    localModelId.trim() || guard?.active_local_model_id || "local-default";
+    localModelId.trim() || activeLocalModelId?.trim() || "local-default";
 
   function formatError(error: unknown): string {
     if (error instanceof LocalJuryApiError) {
@@ -187,7 +192,7 @@ export function JuryComposerDialog({
 
   function togglePreset(presetId: BuiltInPersonaPresetId) {
     if (selectedPresets.includes(presetId)) {
-      if (selectedPresets.length <= 1) return;
+      if (selectedPresets.length <= MIN_JURY_PERSONAS) return;
       const next = selectedPresets.filter((item) => item !== presetId);
       setSelectedPresets(next);
       if (cloudPresetId === presetId && next[0]) {
@@ -208,7 +213,7 @@ export function JuryComposerDialog({
       setErrorText(t(m.juryErrorTopicTooLong, { max: MAX_JURY_TOPIC_RUNES }));
       return;
     }
-    if (selectedPresets.length === 0) {
+    if (selectedPresets.length < MIN_JURY_PERSONAS) {
       setErrorText(t(m.juryErrorPersonasRequired));
       return;
     }
@@ -357,7 +362,7 @@ export function JuryComposerDialog({
                 isRunning ||
                 topicLen === 0 ||
                 topicTooLong ||
-                selectedPresets.length === 0
+                selectedPresets.length < MIN_JURY_PERSONAS
               }
               onClick={() => void handleRunJury()}
               size="compact"
@@ -399,11 +404,11 @@ export function JuryComposerDialog({
                 {guard.constrained_24gb
                   ? t(m.juryGuardConstrained24, {
                       active: guard.max_active_debates,
-                      conc: guard.effective_concurrency,
+                      conc: guard.max_concurrency,
                     })
                   : t(m.juryGuardStandardHost, {
-                      gib: Math.round(guard.host_memory_gib),
-                      conc: guard.effective_concurrency,
+                      gib: guardHostMemoryGiB(guard),
+                      conc: guard.max_concurrency,
                     })}
               </span>
               {singleLocalLocked ? (
@@ -411,7 +416,8 @@ export function JuryComposerDialog({
                   {t(m.juryGuardSingleLocalLock)}
                 </StatusPill>
               ) : null}
-              {guard.shared_prefix_cache_enabled ? (
+              {mode === "single_local" &&
+              selectedPresets.length >= MIN_JURY_PERSONAS ? (
                 <StatusPill tone="success">
                   {t(m.juryGuardPrefixCacheOn)}
                 </StatusPill>
@@ -450,7 +456,11 @@ export function JuryComposerDialog({
               <span className="font-medium text-app-ink">
                 {t(m.juryFormatLabel)}
               </span>
-              <div className="inline-flex gap-1" role="group">
+              <div
+                aria-label={t(m.juryFormatLabel)}
+                className="inline-flex gap-1"
+                role="group"
+              >
                 {(
                   [
                     { id: "html_card", label: t(m.juryFormatHtmlCard) },
@@ -518,7 +528,11 @@ export function JuryComposerDialog({
                 <span className="text-xs font-medium text-app-ink">
                   {t(m.juryModeLabel)}
                 </span>
-                <div className="flex flex-wrap gap-1.5" role="group">
+                <div
+                  aria-label={t(m.juryModeLabel)}
+                  className="flex flex-wrap gap-1.5"
+                  role="group"
+                >
                   {(
                     [
                       { id: "single_local", label: t(m.juryModeSingleLocal) },
@@ -548,7 +562,11 @@ export function JuryComposerDialog({
                 <span className="text-xs font-medium text-app-ink">
                   {t(m.juryRoundsLabel)}
                 </span>
-                <div className="flex gap-1.5" role="group">
+                <div
+                  aria-label={t(m.juryRoundsLabel)}
+                  className="flex gap-1.5"
+                  role="group"
+                >
                   {([1, 2, 3] as const).map((count) => (
                     <button
                       aria-pressed={rounds === count}
@@ -659,7 +677,7 @@ export function JuryComposerDialog({
                   id={localModelFieldId}
                   onChange={(event) => setLocalModelId(event.target.value)}
                   placeholder={
-                    guard?.active_local_model_id || t(m.juryModelPlaceholder)
+                    activeLocalModelId?.trim() || t(m.juryModelPlaceholder)
                   }
                   type="text"
                   value={localModelId}

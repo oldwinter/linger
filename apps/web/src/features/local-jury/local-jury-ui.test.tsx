@@ -41,20 +41,20 @@ function wrap(children: ReactNode) {
 }
 
 const sampleGuard: JuryMemoryGuardStatus = {
-  host_memory_bytes: 24 * 1024 ** 3,
-  host_memory_gib: 24,
+  host_total_memory_bytes: 24 * 1024 ** 3,
   constrained_16gb: false,
   constrained_24gb: true,
-  active_debates: 0,
   max_active_debates: 1,
-  effective_concurrency: 2,
+  active_debates: 0,
+  max_concurrency: 2,
   max_distinct_local_models: 1,
-  active_local_model_id: "qwen3.5-9b",
   active_local_model_bytes: 6 * 1024 ** 3,
+  heavy_model_single_concurrency: false,
   default_max_tokens_per_turn: 384,
-  max_tokens_per_turn_cap: 512,
-  max_total_tokens_cap: 6000,
-  shared_prefix_cache_enabled: true,
+  hard_max_tokens_per_turn: 512,
+  default_max_total_tokens: 4000,
+  hard_max_total_tokens: 6000,
+  estimated_kv_budget_ceiling_mib: 307,
 };
 
 const sampleCard: JuryVerdictCard = {
@@ -233,6 +233,7 @@ describe("JuryComposerDialog", () => {
 
     render(
       <JuryComposerDialog
+        activeLocalModelId="qwen3.5-9b"
         client={client}
         initialTopic="Adopt single-card verdicts?"
         onClose={onClose}
@@ -242,9 +243,21 @@ describe("JuryComposerDialog", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText(/24 GB guard/)).toBeInTheDocument();
+      expect(
+        screen.getByText("24 GB guard · max 1 active · concurrency 2"),
+      ).toBeInTheDocument();
     });
+    expect(screen.queryByText(/undefined|NaN/i)).not.toBeInTheDocument();
+    expect(screen.getByText("oMLX prefix cache")).toBeInTheDocument();
     expect(screen.getByText("27 / 500")).toBeInTheDocument();
+
+    // MIN_JURY_PERSONAS = 2 prevents unchecking down to a single juror.
+    fireEvent.click(screen.getByRole("button", { name: /Sharp PM/i }));
+    expect(screen.getByText("Jurors (2 selected)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Paranoid Security/i }));
+    expect(screen.getByText("Jurors (2 selected)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Sharp PM/i }));
+    expect(screen.getByText("Jurors (3 selected)")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Run jury/i }));
 
@@ -304,6 +317,36 @@ describe("JuryComposerDialog", () => {
         screen.getByText(/Another jury deliberation is already running/i),
       ).toBeInTheDocument();
     });
+  });
+
+  it("renders GiB memory and max_concurrency cleanly on unconstrained hosts (>24 GiB)", async () => {
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue({
+        ...sampleGuard,
+        host_total_memory_bytes: 64 * 1024 ** 3,
+        constrained_24gb: false,
+        max_active_debates: 2,
+        max_concurrency: 4,
+        max_distinct_local_models: null,
+      }),
+      runDebate: vi.fn(),
+      postRoomVerdict: vi.fn(),
+    };
+
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Standard host guard display"
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText("64 GiB host · concurrency 4"),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/undefined|NaN/i)).not.toBeInTheDocument();
   });
 });
 

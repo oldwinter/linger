@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useDeferredValue,
   useMemo,
   useRef,
   useState,
@@ -228,6 +229,7 @@ export function RoomChatComposerSection({
     number | undefined
   >();
   const [liveDraftBody, setLiveDraftBody] = useState(initialDraft.body);
+  const deferredDraftBody = useDeferredValue(liveDraftBody);
   const [airlockOverview, setAirlockOverview] = useState<
     PrivacyRouterOverview | undefined
   >(undefined);
@@ -423,10 +425,10 @@ export function RoomChatComposerSection({
         composerHeaderAddon={
           airlockOverview &&
           airlockOverview.policy.mode !== "off" &&
-          liveDraftBody.length > 0 ? (
+          deferredDraftBody.length > 0 ? (
             <Suspense fallback={null}>
               <ComposerLiveAirlockBar
-                draftBody={liveDraftBody}
+                draftBody={deferredDraftBody}
                 overview={airlockOverview}
               />
             </Suspense>
@@ -437,7 +439,7 @@ export function RoomChatComposerSection({
         toolbarAddon={
           <Suspense fallback={null}>
             <ComposerPrivacyShield
-              draftBody={liveDraftBody}
+              draftBody={deferredDraftBody}
               onOpenJury={openJuryDialog}
               onOverviewSync={handleOverviewSync}
               roomId={roomId}
@@ -494,6 +496,10 @@ export function RoomChatComposerSection({
       {juryDialogState.open ? (
         <Suspense fallback={null}>
           <JuryComposerDialog
+            activeLocalModelId={
+              airlockOverview?.runtime_availability?.activeLocalModelId ??
+              undefined
+            }
             airlockMaskedCount={airlockOverview?.session_audit.total_masked}
             airlockPolicyMode={airlockOverview?.policy.mode}
             initialTopic={juryDialogState.seedTopic}

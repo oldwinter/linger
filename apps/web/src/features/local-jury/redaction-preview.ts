@@ -211,12 +211,12 @@ function scanGlossary(
   glossary: readonly GlossaryEntry[],
   out: RawSpan[],
 ): void {
-  const lowerInput = input.toLocaleLowerCase();
+  const lowerInput = input.toLowerCase();
   for (const entry of glossary) {
     const term = entry.term.trim();
     if (term.length < 2) continue;
     const haystack = entry.case_sensitive ? input : lowerInput;
-    const needle = entry.case_sensitive ? term : term.toLocaleLowerCase();
+    const needle = entry.case_sensitive ? term : term.toLowerCase();
     const wholeWord = entry.whole_word !== false;
     const asciiBounds =
       isAsciiWordChar(term[0] ?? "") &&

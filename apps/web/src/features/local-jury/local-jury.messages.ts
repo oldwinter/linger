@@ -114,7 +114,7 @@ export const localJuryMessages = defineMessages("localJury", {
   juryPostedNotice: "Posted verdict card to the room.",
   juryErrorTopicRequired: "Enter a topic before convening the jury.",
   juryErrorTopicTooLong: "Keep the topic within {max} characters.",
-  juryErrorPersonasRequired: "Select at least one juror persona.",
+  juryErrorPersonasRequired: "Select at least two juror personas.",
   juryErrorBusy:
     "Another jury deliberation is already running under the 24 GB memory guard. Wait for it to finish and retry.",
   juryErrorMultiLocalBlocked:
