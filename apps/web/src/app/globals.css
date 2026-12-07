@@ -2173,6 +2173,7 @@ a[href][aria-disabled="true"],
     right: 0;
     left: auto;
     margin: 0;
+    transform: none;
   }
 }
 
@@ -2607,7 +2608,7 @@ a[href][aria-disabled="true"],
 }
 
 /* Four 24px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
-.room-message-card[data-has-read-aloud="true"] {
+.room-message-card[data-has-reply="true"] {
   --message-actions-room: 112px;
 }
 
@@ -2677,6 +2678,22 @@ a[href][aria-disabled="true"],
 
 .room-message-body-line {
   position: relative;
+}
+
+/* Shrink non-bubbled message lines (cards, standalone files) to their content
+   width so side actions hug the card instead of floating at the lane edge. */
+.room-message-body-line:has(> .message-row-actions) {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-body-line:has(> .message-row-actions) {
+  margin-left: auto;
+}
+
+.room-message-body-main {
+  max-width: 100%;
 }
 
 .room-message-bubble {
@@ -2759,20 +2776,15 @@ a[href][aria-disabled="true"],
   color: inherit;
 }
 
-/* Actions sit beside the Message, top aligned with its first line of text,
+/* Actions sit beside the Message, vertically centered on its bubble or card,
    without changing its width or wrapping. */
 .room-message-body-line > .message-row-actions,
 .room-message-bubble > .message-row-actions {
   position: absolute;
-  top: 0;
+  top: 50%;
   left: 100%;
   margin: 0 0 0 4px;
   background: var(--app-surface);
-}
-
-/* Beside a bubble, the actions center on the bubble's height. */
-.room-message-bubble > .message-row-actions {
-  top: 50%;
   transform: translateY(-50%);
 }
 
@@ -4397,9 +4409,7 @@ button.question-choice:focus-visible {
 }
 
 .message-row:hover .message-row-actions,
-.message-row:focus-within .message-row-actions,
-.message-row[data-selected-context="true"] .message-row-actions,
-.message-row[data-reading-aloud="true"] .message-row-actions {
+.message-row:focus-within .message-row-actions {
   pointer-events: auto;
   opacity: 1;
 }
@@ -4410,60 +4420,6 @@ button.question-choice:focus-visible {
 .message-row-actions[data-text-copy-status] {
   pointer-events: auto;
   opacity: 1;
-}
-
-.message-row[data-reading-aloud="true"] .room-message-bubble {
-  box-shadow:
-    inset 2.5px 0 0 var(--app-info),
-    0 0 0 1px hsl(var(--town-info) / 0.24);
-  background: color-mix(
-    in srgb,
-    var(--room-bubble-background) 93%,
-    var(--app-info) 7%
-  );
-}
-
-.message-row-actions .message-inline-action-button.message-read-aloud-active {
-  background: hsl(var(--town-info) / 0.12);
-  color: var(--app-info);
-}
-
-.message-row-actions
-  .message-inline-action-button.message-read-aloud-active:hover {
-  background: hsl(var(--town-info) / 0.18);
-  color: var(--app-info);
-}
-
-@keyframes read-aloud-wave {
-  0%,
-  100% {
-    transform: scaleY(0.38);
-  }
-  50% {
-    transform: scaleY(1);
-  }
-}
-
-.read-aloud-wave-bar {
-  transform-origin: center bottom;
-}
-
-.read-aloud-wave-animated .read-aloud-wave-bar:nth-child(1) {
-  animation: read-aloud-wave 0.9s ease-in-out infinite;
-}
-
-.read-aloud-wave-animated .read-aloud-wave-bar:nth-child(2) {
-  animation: read-aloud-wave 0.9s ease-in-out 0.18s infinite;
-}
-
-.read-aloud-wave-animated .read-aloud-wave-bar:nth-child(3) {
-  animation: read-aloud-wave 0.9s ease-in-out 0.36s infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .read-aloud-wave-animated .read-aloud-wave-bar {
-    animation: none;
-  }
 }
 
 .room-message-author:hover {
@@ -4537,10 +4493,6 @@ button.question-choice:focus-visible {
   display: none;
 }
 
-.room-message-card[data-selected-context="true"] {
-  box-shadow: inset 0 0 0 1px var(--app-border-strong);
-}
-
 /* Reclaim the side action gutter whenever the chat column itself is narrow
    (for example at 1024px with expanded navigation or in a 3-column split with
    the right panel open), placing row actions below the message instead of
@@ -4548,6 +4500,10 @@ button.question-choice:focus-visible {
 @container (max-width: 560px) {
   .room-message-card,
   .room-message-card[data-has-read-aloud="true"] {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-card[data-has-reply="true"] {
     --message-actions-room: 0px;
   }
 
@@ -4576,11 +4532,13 @@ button.question-choice:focus-visible {
     right: 0;
     left: auto;
     margin: 0;
+    transform: none;
   }
 
   .room-message-body-line:has(> .message-row-actions) {
     flex-direction: column;
     align-items: flex-start;
+    width: 100%;
   }
 
   .room-message-card[data-current-actor="true"]
@@ -4751,7 +4709,7 @@ button.question-choice:focus-visible {
   }
 
   .room-message-card,
-  .room-message-card[data-has-read-aloud="true"] {
+  .room-message-card[data-has-reply="true"] {
     --message-actions-room: 0px;
   }
 
@@ -4779,6 +4737,7 @@ button.question-choice:focus-visible {
   .room-message-body-line:has(> .message-row-actions) {
     flex-direction: column;
     align-items: flex-start;
+    width: 100%;
   }
 
   .room-message-card[data-current-actor="true"]
@@ -4894,15 +4853,6 @@ button.question-choice:focus-visible {
     inset: 6px;
     border-radius: 8px;
     content: "";
-  }
-
-  .message-row-actions .message-inline-action-button.message-read-aloud-active {
-    color: var(--app-info);
-  }
-
-  .message-row-actions
-    .message-inline-action-button.message-read-aloud-active::before {
-    background: hsl(var(--town-info) / 0.14);
   }
 
   .message-row-actions

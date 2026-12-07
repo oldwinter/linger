@@ -36,8 +36,69 @@ var (
 	// ErrNoAutoContext marks a dispatched tool failure for which the guest
 	// runtime must not issue an automatic post-failure observation read.
 	ErrNoAutoContext = errors.New("UI auto-context suppressed")
-	errFrameTooLarge = errors.New("UI protocol frame exceeds byte limit")
+	// ErrFrontWindowBlocked marks an unsent key call rejected because another
+	// window of the same macOS application sits in front of the target window.
+	ErrFrontWindowBlocked = errors.New("UI target window is behind front window")
+	errFrameTooLarge      = errors.New("UI protocol frame exceeds byte limit")
 )
+
+type codedError struct {
+	err  error
+	code string
+}
+
+func (e codedError) Error() string     { return e.err.Error() }
+func (e codedError) Unwrap() error     { return e.err }
+func (e codedError) ErrorCode() string { return e.code }
+
+// WithErrorCode attaches a trusted structured UPPER_SNAKE error code to a
+// dispatched tool failure so the guest runtime classifies recovery from
+// structured metadata rather than untrusted prose.
+func WithErrorCode(err error, code string) error {
+	if err == nil || code == "" {
+		return err
+	}
+	return codedError{err: err, code: code}
+}
+
+// ErrorCode returns the trusted structured error code attached via
+// WithErrorCode, or an empty string if none is present.
+func ErrorCode(err error) string {
+	var ce interface{ ErrorCode() string }
+	if errors.As(err, &ce) {
+		return ce.ErrorCode()
+	}
+	return ""
+}
+
+type snapshotError struct {
+	err      error
+	snapshot string
+}
+
+func (e snapshotError) Error() string         { return e.err.Error() }
+func (e snapshotError) Unwrap() error         { return e.err }
+func (e snapshotError) ErrorSnapshot() string { return e.snapshot }
+
+// WithErrorSnapshot attaches a pre-captured view snapshot from the failing
+// driver call so the guest runtime attaches that exact snapshot generation
+// without issuing a second observation RPC.
+func WithErrorSnapshot(err error, snapshot string) error {
+	if err == nil || snapshot == "" {
+		return err
+	}
+	return snapshotError{err: err, snapshot: snapshot}
+}
+
+// ErrorSnapshot returns the pre-captured failure snapshot attached via
+// WithErrorSnapshot, or an empty string if none is present.
+func ErrorSnapshot(err error) string {
+	var se interface{ ErrorSnapshot() string }
+	if errors.As(err, &se) {
+		return se.ErrorSnapshot()
+	}
+	return ""
+}
 
 // Limits bound execution and protocol resources. RSSMiB is a supervised
 // threshold, not an operating-system hard memory limit.
@@ -70,8 +131,11 @@ type Options struct {
 	// QuickJSDirectory belongs to the verified Computer tool bundle.
 	QuickJSDirectory string
 	NodePath         string
-	Dispatch         func(context.Context, Call) (json.RawMessage, error)
-	Limits           Limits
+	// Platform overrides runtime.GOOS for OS-specific UI runtime behavior;
+	// empty defaults to runtime.GOOS.
+	Platform string
+	Dispatch func(context.Context, Call) (json.RawMessage, error)
+	Limits   Limits
 }
 
 // Result contains opaque JSON values. Image handles are resolved by the caller.
@@ -80,6 +144,9 @@ type Result struct {
 	Generation uint64
 	Value      json.RawMessage
 	Output     []json.RawMessage
+	// Expectation carries bounded structured JSON details when a script fails an
+	// expect assertion.
+	Expectation json.RawMessage
 }
 
 // Runtime serializes executions within one caller-owned lifetime.
@@ -106,7 +173,7 @@ func New(lifetime context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	life, cancel := context.WithCancel(lifetime)
-	return &Runtime{life: life, cancel: cancel, opts: opts, slot: make(chan struct{}, 1), generation: 1}, nil
+	return &Runtime{life: life, cancel: cancel, opts: opts, platform: opts.Platform, slot: make(chan struct{}, 1), generation: 1}, nil
 }
 
 func defaultLimits(l *Limits) error {
@@ -255,7 +322,7 @@ func (r *Runtime) Exec(hardCtx, schedulingCtx context.Context, code string) (res
 		}
 		switch msg.Type {
 		case "call":
-			if msg.ID != lastID+1 || msg.ID > uint64(r.opts.Limits.MaxCalls) || (msg.Namespace != "computer" && msg.Namespace != "browser" && msg.Namespace != "help") || (msg.Method == "" && msg.Namespace != "help") || len(msg.Method) > 256 || len(msg.Arguments) == 0 || !json.Valid(msg.Arguments) {
+			if msg.ID != lastID+1 || msg.ID > uint64(r.opts.Limits.MaxCalls) || (msg.Namespace != "computer" && msg.Namespace != "browser" && msg.Namespace != "help" && msg.Namespace != "visual") || (msg.Method == "" && msg.Namespace != "help") || len(msg.Method) > 256 || len(msg.Arguments) == 0 || !json.Valid(msg.Arguments) {
 				return result, errors.New("invalid UI callback request")
 			}
 			lastID = msg.ID
@@ -267,6 +334,15 @@ func (r *Runtime) Exec(hardCtx, schedulingCtx context.Context, code string) (res
 				reply := map[string]any{"type": "reply", "execution": execution, "id": msg.ID, "error": callErr.Error()}
 				if errors.Is(callErr, ErrNoAutoContext) {
 					reply["no_auto_context"] = true
+				}
+				if code := ErrorCode(callErr); code != "" {
+					reply["error_code"] = code
+				}
+				if snap := ErrorSnapshot(callErr); snap != "" {
+					reply["error_snapshot"] = snap
+				}
+				if errors.Is(callErr, ErrFrontWindowBlocked) {
+					reply["error_reason"] = "front_window_blocked"
 				}
 				err = c.send(hard, reply, r.opts.Limits.MaxProtocolBytes)
 			} else {
@@ -294,6 +370,9 @@ func (r *Runtime) Exec(hardCtx, schedulingCtx context.Context, code string) (res
 				if withinBudget {
 					result.Output = msg.Output
 				}
+				if isBoundedJSONObject(msg.Expectation, maxExpectationDetailBytes) {
+					result.Expectation = msg.Expectation
+				}
 				cleanScriptError = true
 				settledScriptError = msg.Settled && withinBudget
 				return result, fmt.Errorf("UI script failed: %s", msg.Error)
@@ -317,6 +396,25 @@ func (r *Runtime) Exec(hardCtx, schedulingCtx context.Context, code string) (res
 			return result, errors.New("unexpected UI protocol message")
 		}
 	}
+}
+
+const maxExpectationDetailBytes = 4096
+
+func isBoundedJSONObject(raw json.RawMessage, limit int) bool {
+	if len(raw) == 0 || len(raw) > limit || !json.Valid(raw) {
+		return false
+	}
+	for _, b := range raw {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func outputWithin(output []json.RawMessage, limit int) bool {
@@ -486,16 +584,17 @@ func (r *Runtime) reapContext(ctx context.Context, c *child) error {
 }
 
 type message struct {
-	Type      string            `json:"type"`
-	Execution uint64            `json:"execution"`
-	ID        uint64            `json:"id"`
-	Namespace string            `json:"namespace"`
-	Method    string            `json:"method"`
-	Arguments json.RawMessage   `json:"arguments"`
-	Value     json.RawMessage   `json:"value"`
-	Output    []json.RawMessage `json:"output"`
-	Error     string            `json:"error"`
-	Settled   bool              `json:"settled"`
+	Type        string            `json:"type"`
+	Execution   uint64            `json:"execution"`
+	ID          uint64            `json:"id"`
+	Namespace   string            `json:"namespace"`
+	Method      string            `json:"method"`
+	Arguments   json.RawMessage   `json:"arguments"`
+	Value       json.RawMessage   `json:"value"`
+	Output      []json.RawMessage `json:"output"`
+	Error       string            `json:"error"`
+	Expectation json.RawMessage   `json:"expectation"`
+	Settled     bool              `json:"settled"`
 }
 type child struct {
 	cmd       *exec.Cmd

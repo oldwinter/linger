@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import {
+  access,
+  constants as fsConstants,
   mkdir,
   mkdtemp,
   readFile,
@@ -7509,3 +7511,1677 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     await rm(root, { recursive: true, force: true });
   }
 }, 35_000);
+
+it("redacts secrets in occlusion errors and enforces label-guard, dialog-preemption, deadline, detach, and page-close checks in patched Playwright MCP", async (ctx) => {
+  const secretRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-preclick-"));
+  let srv: Server | null = null;
+  const sseClients = new Set<{
+    write: (chunk: string) => void;
+    end: () => void;
+  }>();
+  const broadcast = (event: string) => {
+    for (const client of sseClients) {
+      client.write(`data: ${event}\n\n`);
+    }
+  };
+  const longSecret = "LONG_SECRET_" + "X".repeat(69);
+  expect(longSecret.length).toBe(81);
+  try {
+    const profileDir = path.join(secretRoot, "profile");
+    await mkdir(profileDir, { recursive: true });
+    const secretsFile = path.join(secretRoot, "secrets.env");
+    await writeFile(
+      secretsFile,
+      `demo=SAMPLE_MARKER\nlong=${longSecret}\nnotdisp=not_dispatched\n`,
+      { mode: 0o600 },
+    );
+    const configFile = path.join(secretRoot, "mcp-config.json");
+    await writeFile(
+      configFile,
+      JSON.stringify({ snapshot: { mode: "full" } }),
+      { mode: 0o600 },
+    );
+
+    const port = await new Promise<number>((resolve, reject) => {
+      srv = createServer((req, res) => {
+        if (req.url === "/events") {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
+          });
+          res.write(": connected\n\n");
+          sseClients.add(res);
+          req.on("close", () => sseClients.delete(res));
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        if (req.url === "/secret-modal") {
+          res.end(
+            `<!doctype html><title>Secret Modal</title><style>.m{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10}#d{position:fixed;left:12px;top:12px}#save{position:fixed;left:160px;top:160px;width:120px;height:40px}</style><div class="m" role="dialog" aria-label="SAMPLE_MARKER"><button id="d">Dismiss SAMPLE_MARKER</button></div><button id="save">Save</button>`,
+          );
+          return;
+        }
+        if (req.url === "/long-secret-modal") {
+          res.end(
+            `<!doctype html><title>Long Secret</title><style>.m{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10}#d{position:fixed;left:12px;top:12px}#save{position:fixed;left:160px;top:160px;width:120px;height:40px}</style><div class="m" role="dialog" aria-label="${longSecret}"><button id="d">Close ${longSecret}</button></div><button id="save">Save</button>`,
+          );
+          return;
+        }
+        if (req.url === "/label-alert") {
+          res.end(
+            `<!doctype html><title>Label Alert</title><style>.box{position:relative;display:inline-block;width:140px;height:32px}.box input{position:absolute;inset:0;margin:0;width:100%;height:100%}.box label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#eef}</style><span class="box"><input id="c" type="checkbox"><label for="c" onclick="alert('LabelAlert')"><span>Alert Label</span></label></span><button id="sib" type="button" onclick="window.__sibClicks=(window.__sibClicks||0)+1">Sibling After Alert</button>`,
+          );
+          return;
+        }
+        if (req.url === "/label-iframe-parent") {
+          res.end(
+            `<!doctype html><title>Parent Frame</title><style>#ov{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.35)}iframe{position:fixed;left:20px;top:20px;width:220px;height:80px;border:0}</style><iframe src="/label-iframe-child"></iframe><div id="ov" role="dialog" aria-label="Parent Cover" onclick="window.__pClicks=(window.__pClicks||0)+1"></div>`,
+          );
+          return;
+        }
+        if (req.url === "/label-iframe-child") {
+          res.end(
+            `<!doctype html><style>.box{position:relative;display:inline-block;width:140px;height:32px}.box input{position:absolute;inset:0;margin:0;width:100%;height:100%}.box label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#eef}</style><span class="box"><input id="c" type="checkbox"><label for="c"><span>Frame Check</span></label></span>`,
+          );
+          return;
+        }
+        if (req.url === "/label-overlapped-by-control") {
+          res.end(
+            `<!doctype html><title>Label Overlapped By Control</title><style>.box{position:relative;display:inline-block;width:140px;height:32px}.box label{position:absolute;inset:0;z-index:1;display:flex;align-items:center;justify-content:center;background:#eef}.box input{position:absolute;inset:0;margin:0;width:100%;height:100%;z-index:2;opacity:0.5}</style><span class="box"><label id="lbl" for="c">Control Over Label</label><input id="c" type="checkbox"></span>`,
+          );
+          return;
+        }
+        if (req.url === "/label-preempt") {
+          res.end(
+            `<!doctype html><title>Label Preempt</title><script>window.__armed=true;window.__inAssociatedLabelClick=false;window.addEventListener("keydown",(e)=>{if(e.key==="Shift"&&window.__armed){window.__armed=false;window.__inAssociatedLabelClick=true;alert("LabelPreempt");}});</script><style>.box{position:relative;display:inline-block;width:140px;height:32px}.box input{position:absolute;inset:0;margin:0;width:100%;height:100%}.box label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#eef}</style><span class="box"><input id="c" type="checkbox"><label for="c"><span>Preempt Label</span></label></span><button id="sib" type="button" onclick="window.__sibClicks=(window.__sibClicks||0)+1;window.__sibAlt=Boolean(event.altKey);window.__sibShift=Boolean(event.shiftKey)">Sibling Ok</button>`,
+          );
+          return;
+        }
+        if (req.url === "/label-race-blocked") {
+          res.end(
+            `<!doctype html><title>Label Race Blocked</title><script>window.__lateOvClicks=0;window.addEventListener("keydown",(e)=>{if(e.key==="Shift"){document.getElementById("late-ov").style.display="block";}});</script><style>.box{position:relative;display:inline-block;width:140px;height:32px}.box input{position:absolute;inset:0;margin:0;width:100%;height:100%}.box label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#eef}#late-ov{display:none;position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.35)}</style><span class="box"><input id="c" type="checkbox"><label for="c"><span>Race Blocked Label</span></label></span><div id="late-ov" onclick="window.__lateOvClicks++"></div>`,
+          );
+          return;
+        }
+        if (req.url === "/label-race-parent") {
+          res.end(
+            `<!doctype html><title>Label Race Parent</title><script>window.__latePClicks=0;window.showLateOverlay=()=>{document.getElementById("late-p-ov").style.display="block";};window.addEventListener("keydown",(e)=>{if(e.key==="Shift")window.showLateOverlay();});</script><style>iframe{position:fixed;left:20px;top:20px;width:220px;height:80px;border:0}#late-p-ov{display:none;position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.35)}</style><iframe src="/label-race-child"></iframe><div id="late-p-ov" onclick="window.__latePClicks++"></div>`,
+          );
+          return;
+        }
+        if (req.url === "/label-race-child") {
+          res.end(
+            `<!doctype html><script>window.addEventListener("keydown",(e)=>{if(e.key==="Shift"&&window.parent&&window.parent.showLateOverlay)window.parent.showLateOverlay();});</script><style>.box{position:relative;display:inline-block;width:140px;height:32px}.box input{position:absolute;inset:0;margin:0;width:100%;height:100%}.box label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#eef}</style><span class="box"><input id="c" type="checkbox"><label for="c"><span>Race Frame Label</span></label></span>`,
+          );
+          return;
+        }
+        if (req.url === "/dup-page-closed") {
+          res.end(
+            `<!doctype html><title>Dup</title><button id="a">Page closed</button><button id="b">Page closed</button>`,
+          );
+          return;
+        }
+        if (req.url === "/preempt") {
+          res.end(
+            `<!doctype html><title>Dialog Preempt</title><button id="target">Hidden Target</button><div id="clicks">0</div><script>let n=0;document.getElementById("target").onclick=()=>{n++;document.getElementById("clicks").textContent=String(n);};const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="hide")document.getElementById("target").style.display="none";if(e.data==="alert")alert("Preempt");};</script>`,
+          );
+          return;
+        }
+        if (req.url === "/detach-wait") {
+          res.end(
+            `<!doctype html><title>Detach Wait</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="detach"){const el=document.getElementById("save");if(el)el.remove();}};</script>`,
+          );
+          return;
+        }
+        if (req.url === "/slow-query") {
+          res.end(
+            `<!doctype html><title>Slow Query</title><button id="target">Slow Target</button><div id="clicks">0</div><script>let n=0;document.getElementById("target").onclick=()=>{n++;document.getElementById("clicks").textContent=String(n);};const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="stall-alert"){const end=Date.now()+220;while(Date.now()<end){}alert("QueryPreempt");}if(e.data==="stall-only"){const end=Date.now()+1850;while(Date.now()<end){}}};</script>`,
+          );
+          return;
+        }
+        if (req.url === "/close-parent") {
+          res.end(
+            `<!doctype html><title>Close Parent</title><button id="open" onclick="window.open('/close-child','_blank')">Open Child</button>`,
+          );
+          return;
+        }
+        res.end(
+          `<!doctype html><title>Close Child</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="close")window.close();};</script>`,
+        );
+      });
+      srv.on("error", reject);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv!.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    const chromeCandidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/usr/bin/google-chrome",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+    ];
+    let chromeExe = "";
+    for (const c of chromeCandidates) {
+      const ok = await access(c, fsConstants.X_OK).then(
+        () => true,
+        () => false,
+      );
+      if (ok) {
+        chromeExe = c;
+        break;
+      }
+    }
+    if (!chromeExe) {
+      ctx.skip();
+      return;
+    }
+
+    const mcpCli = fileURLToPath(
+      new URL("../node_modules/@playwright/mcp/cli.js", import.meta.url),
+    );
+    const { spawn } = await import("node:child_process");
+    const child = spawn(
+      process.execPath,
+      [
+        mcpCli,
+        "--headless",
+        "--user-data-dir",
+        profileDir,
+        "--executable-path",
+        chromeExe,
+        "--config",
+        configFile,
+        "--output-dir",
+        secretRoot,
+        "--secrets",
+        secretsFile,
+      ],
+      { cwd: secretRoot, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let buf = "";
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    const responses = new Map<number, Record<string, unknown>>();
+    let notify: (() => void) | null = null;
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idxLine: number;
+      while ((idxLine = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idxLine).trim();
+        buf = buf.slice(idxLine + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (typeof msg.id === "number") {
+            responses.set(msg.id, msg);
+            notify?.();
+          }
+        } catch {
+          // ignore non-json
+        }
+      }
+    });
+    let reqId = 0;
+    const rpc = async (method: string, params: Record<string, unknown>) => {
+      const id = ++reqId;
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
+      );
+      const deadline = Date.now() + 12_000;
+      while (!responses.has(id)) {
+        if (child.exitCode !== null) {
+          throw new Error(
+            `MCP exited (${child.exitCode}) during ${method}: ${stderrBuf}`,
+          );
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`MCP RPC timeout: ${method}`);
+        }
+        await new Promise<void>((r) => {
+          notify = r;
+          setTimeout(r, 20);
+        });
+      }
+      return responses.get(id)! as {
+        result?: Record<string, unknown>;
+        error?: unknown;
+      };
+    };
+
+    const readSnapText = async (res: { result?: Record<string, unknown> }) => {
+      const raw = String(
+        ((res.result?.content as Array<{ text?: string }>) ?? [])[0]?.text ??
+          "",
+      );
+      const link = raw.match(/\[Snapshot\]\(([^)]+)\)/);
+      if (link?.[1]) {
+        return await readFile(path.resolve(secretRoot, link[1]), "utf8");
+      }
+      return raw;
+    };
+
+    const waitSseClient = async () => {
+      const deadline = Date.now() + 5_000;
+      while (sseClients.size === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(sseClients.size).toBeGreaterThan(0);
+    };
+
+    try {
+      await rpc("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1.0" },
+      });
+
+      // Verify browser_click advertises boolean force property in schema.
+      const listed = await rpc("tools/list", {});
+      const tools =
+        (listed.result?.tools as Array<{
+          name: string;
+          inputSchema?: { properties?: Record<string, unknown> };
+        }>) ?? [];
+      const clickTool = tools.find((t) => t.name === "browser_click");
+      expect(clickTool?.inputSchema?.properties?.force).toMatchObject({
+        type: "boolean",
+      });
+
+      // Short secret SAMPLE_MARKER must be redacted in error text, occluder, and snapshot,
+      // while protocol enum outcome="not_dispatched" stays intact even when a secret matches it.
+      const nav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/secret-modal` },
+      });
+      const navText = await readSnapText(nav);
+      const saveMatch = navText.match(/button "Save" \[ref=((?:f\d+)?e\d+)\]/);
+      expect(saveMatch).not.toBeNull();
+      const occ = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: saveMatch![1] },
+      });
+      expect(occ.result?.isError).toBe(true);
+      const occText = String(
+        ((occ.result?.content as Array<{ text?: string }>) ?? [])[0]?.text ??
+          "",
+      );
+      const occStruct = occ.result?.structuredContent as {
+        outcome?: string;
+        code?: string;
+        snapshot?: string;
+        occluder?: { name?: string; actions?: Array<{ name?: string }> };
+      };
+      expect(occStruct?.outcome).toBe("not_dispatched");
+      expect(occStruct?.code).toBe("COMPUTER_TARGET_OCCLUDED");
+      expect(occText).toContain("<secret>demo</secret>");
+      expect(occText).not.toContain("SAMPLE_MARKER");
+      expect(occStruct?.occluder?.name).toBe("<secret>demo</secret>");
+      expect(occStruct?.occluder?.actions?.[0]?.name).toBe(
+        "Dismiss <secret>demo</secret>",
+      );
+      expect(occStruct?.snapshot).toContain("<secret>demo</secret>");
+      expect(JSON.stringify(occStruct)).not.toContain("SAMPLE_MARKER");
+
+      // 81-char secret marker must be redacted BEFORE truncation to 80 chars.
+      const navLong = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/long-secret-modal` },
+      });
+      const navLongText = await readSnapText(navLong);
+      const saveLong = navLongText.match(
+        /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(saveLong).not.toBeNull();
+      const occLong = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: saveLong![1] },
+      });
+      expect(occLong.result?.isError).toBe(true);
+      const occLongText = String(
+        ((occLong.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      const occLongStruct = occLong.result?.structuredContent as {
+        outcome?: string;
+        code?: string;
+        snapshot?: string;
+        occluder?: { name?: string; actions?: Array<{ name?: string }> };
+      };
+      expect(occLongStruct?.outcome).toBe("not_dispatched");
+      expect(occLongStruct?.code).toBe("COMPUTER_TARGET_OCCLUDED");
+      expect(occLongText).toContain("<secret>long</secret>");
+      expect(occLongText).not.toContain("LONG_SECRET_");
+      expect(occLongStruct?.occluder?.name).toBe("<secret>long</secret>");
+      expect(occLongStruct?.occluder?.actions?.[0]?.name).toBe(
+        "Close <secret>long</secret>",
+      );
+      expect(JSON.stringify(occLongStruct)).not.toContain("LONG_SECRET_");
+
+      // Associated label whose onclick opens alert() must synchronously disarm its
+      // capture listeners before onclick runs so sibling clicks are never blocked.
+      const navLblAlert = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/label-alert` },
+      });
+      const navLblAlertText = await readSnapText(navLblAlert);
+      const chkAlert = navLblAlertText.match(
+        /checkbox "Alert Label" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      const sibAlert = navLblAlertText.match(
+        /button "Sibling After Alert" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(chkAlert).not.toBeNull();
+      expect(sibAlert).not.toBeNull();
+      await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: chkAlert![1] },
+      });
+      await rpc("tools/call", {
+        name: "browser_handle_dialog",
+        arguments: { accept: true },
+      });
+      const sibAlertRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: sibAlert![1] },
+      });
+      expect(sibAlertRes.result?.isError).not.toBe(true);
+      const capCheck = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function:
+            '() => ({ sibClicks: window.__sibClicks || 0, checked: Boolean(document.getElementById("c")?.checked) })',
+        },
+      });
+      const capText = String(
+        ((capCheck.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      expect(capText).toContain('"sibClicks": 1');
+      expect(capText).toContain('"checked": true');
+
+      // Associated label inside an iframe covered by a parent-page overlay must
+      // fail with COMPUTER_TARGET_OCCLUDED and zero parent overlay clicks.
+      const navLblFrame = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/label-iframe-parent` },
+      });
+      const navLblFrameText = await readSnapText(navLblFrame);
+      const chkFrame = navLblFrameText.match(
+        /checkbox "Frame Check" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(chkFrame).not.toBeNull();
+      const frameOcc = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: chkFrame![1] },
+      });
+      expect(frameOcc.result?.isError).toBe(true);
+      const frameOccStruct = frameOcc.result?.structuredContent as {
+        outcome?: string;
+        code?: string;
+      };
+      expect(frameOccStruct?.outcome).toBe("not_dispatched");
+      expect(frameOccStruct?.code).toBe("COMPUTER_TARGET_OCCLUDED");
+      const pClicksRes = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: { function: "() => window.__pClicks || 0" },
+      });
+      const pClicksText = String(
+        ((pClicksRes.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      expect(pClicksText).toContain("0");
+
+      // Clicking a <label for="c"> overlapped by its own <input id="c"> must
+      // match via targetLabel.control without self-blocking in clickThroughAssociatedLabel.
+      await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/label-overlapped-by-control`,
+        },
+      });
+      const lblClick = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: 'label[for="c"]' },
+      });
+      expect(lblClick.result?.isError).not.toBe(true);
+      const lblChecked = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function: '() => Boolean(document.getElementById("c")?.checked)',
+        },
+      });
+      expect(
+        String(
+          ((lblChecked.result?.content as Array<{ text?: string }>) ?? [])[0]
+            ?.text ?? "",
+        ),
+      ).toContain("true");
+
+      // Modal dialog opening strictly inside clickThroughAssociatedLabel (on Shift keydown
+      // after checkClickTargetActionable completes and the capture guard is installed, right
+      // before page.mouse.click) must abort the shared ProgressController with
+      // outcome=not_dispatched, zero phantom clicks after dialog dismissal, and an
+      // immediately clickable sibling button (proving zero leaked capture listeners).
+      const navLblPreempt = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/label-preempt` },
+      });
+      const navLblPreemptText = await readSnapText(navLblPreempt);
+      const chkPreempt = navLblPreemptText.match(
+        /checkbox "Preempt Label" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      const sibMatch = navLblPreemptText.match(
+        /button "Sibling Ok" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(chkPreempt).not.toBeNull();
+      expect(sibMatch).not.toBeNull();
+      const lblPreemptRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: chkPreempt![1], modifiers: ["Alt", "Shift"] },
+      });
+      expect(lblPreemptRes.result?.isError).toBe(true);
+      const lblPreemptStruct = lblPreemptRes.result?.structuredContent as {
+        outcome?: string;
+      };
+      expect(lblPreemptStruct?.outcome).toBe("not_dispatched");
+      await rpc("tools/call", {
+        name: "browser_handle_dialog",
+        arguments: { accept: true },
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      const sibClick = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: sibMatch![1] },
+      });
+      expect(sibClick.result?.isError).not.toBe(true);
+      const lblPreemptAfter = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function:
+            '() => ({ entered: window.__inAssociatedLabelClick, checked: Boolean(document.getElementById("c")?.checked), sibClicks: window.__sibClicks || 0, sibAlt: window.__sibAlt, sibShift: window.__sibShift })',
+        },
+      });
+      const lblPreemptAfterText = String(
+        ((lblPreemptAfter.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      expect(lblPreemptAfterText).toContain('"entered": true');
+      expect(lblPreemptAfterText).toContain('"checked": false');
+      expect(lblPreemptAfterText).toContain('"sibClicks": 1');
+      expect(lblPreemptAfterText).toContain('"sibAlt": false');
+      expect(lblPreemptAfterText).toContain('"sibShift": false');
+
+      // Same-frame overlay appearing after pre-check and before mouse.click is
+      // intercepted and cancelled by the capture guard (blocked=true, received=0),
+      // so it reports COMPUTER_TARGET_OCCLUDED with outcome=not_dispatched.
+      const navRaceBlocked = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/label-race-blocked` },
+      });
+      const navRaceBlockedText = await readSnapText(navRaceBlocked);
+      const chkRaceBlocked = navRaceBlockedText.match(
+        /checkbox "Race Blocked Label" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(chkRaceBlocked).not.toBeNull();
+      const raceBlockedRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: chkRaceBlocked![1], modifiers: ["Shift"] },
+      });
+      expect(raceBlockedRes.result?.isError).toBe(true);
+      const raceBlockedStruct = raceBlockedRes.result?.structuredContent as {
+        code?: string;
+        outcome?: string;
+      };
+      expect(raceBlockedStruct?.code).toBe("COMPUTER_TARGET_OCCLUDED");
+      expect(raceBlockedStruct?.outcome).toBe("not_dispatched");
+      const raceBlockedAfter = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function:
+            '() => ({ ovClicks: window.__lateOvClicks || 0, checked: Boolean(document.getElementById("c")?.checked) })',
+        },
+      });
+      const raceBlockedAfterText = String(
+        ((raceBlockedAfter.result?.content as Array<{ text?: string }>) ??
+          [])[0]?.text ?? "",
+      );
+      expect(raceBlockedAfterText).toContain('"ovClicks": 0');
+      expect(raceBlockedAfterText).toContain('"checked": false');
+
+      // Parent-frame overlay appearing after pre-check and before mouse.click absorbs
+      // real dispatched pointer input outside the guarded child frame (received=0,
+      // blocked=false), so it must report COMPUTER_ACTION_UNKNOWN with outcome=unknown.
+      const navRaceParent = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/label-race-parent` },
+      });
+      const navRaceParentText = await readSnapText(navRaceParent);
+      const chkRaceParent = navRaceParentText.match(
+        /checkbox "Race Frame Label" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(chkRaceParent).not.toBeNull();
+      const raceParentRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: chkRaceParent![1], modifiers: ["Shift"] },
+      });
+      expect(raceParentRes.result?.isError).toBe(true);
+      const raceParentStruct = raceParentRes.result?.structuredContent as {
+        code?: string;
+        outcome?: string;
+      };
+      expect(raceParentStruct?.code).toBe("COMPUTER_ACTION_UNKNOWN");
+      expect(raceParentStruct?.outcome).toBe("unknown");
+      const raceParentAfter = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function:
+            '() => ({ pClicks: window.__latePClicks || 0, childChecked: Boolean(document.querySelector("iframe")?.contentDocument?.getElementById("c")?.checked) })',
+        },
+      });
+      const raceParentAfterText = String(
+        ((raceParentAfter.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      expect(raceParentAfterText).toContain('"pClicks": 1');
+      expect(raceParentAfterText).toContain('"childChecked": false');
+
+      // Strict-mode duplicate locator containing text "Page closed" on an open
+      // page must NOT be misclassified as BROWSER_DISCONNECTED.
+      await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/dup-page-closed` },
+      });
+      const dupRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: "button" },
+      });
+      expect(dupRes.result?.isError).toBe(true);
+      const dupText = String(
+        ((dupRes.result?.content as Array<{ text?: string }>) ?? [])[0]?.text ??
+          "",
+      );
+      const dupStruct = dupRes.result?.structuredContent as
+        | { code?: string }
+        | undefined;
+      expect(dupStruct?.code).not.toBe("BROWSER_DISCONNECTED");
+      expect(dupText).not.toContain("BROWSER_DISCONNECTED");
+
+      // JS alert opening during the 50ms hidden visibility wait must return
+      // isError=true, outcome=not_dispatched, and zero dispatched clicks.
+      const nav2 = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/preempt` },
+      });
+      await waitSseClient();
+      const nav2Text = await readSnapText(nav2);
+      const tgtMatch = nav2Text.match(
+        /button "Hidden Target" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(tgtMatch).not.toBeNull();
+      broadcast("hide");
+      await new Promise((r) => setTimeout(r, 30));
+      setTimeout(() => broadcast("alert"), 20);
+      const preempt = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: tgtMatch![1] },
+      });
+      expect(preempt.result?.isError).toBe(true);
+      const preemptStruct = preempt.result?.structuredContent as {
+        outcome?: string;
+      };
+      expect(preemptStruct?.outcome).toBe("not_dispatched");
+      await rpc("tools/call", {
+        name: "browser_handle_dialog",
+        arguments: { accept: true },
+      });
+      const clicksCheck = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function: '() => document.getElementById("clicks")?.textContent',
+        },
+      });
+      const clicksText = String(
+        ((clicksCheck.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      expect(clicksText).toContain('"0"');
+
+      // Target detached during the 80ms occlusion settle wait must stop dispatch
+      // with COMPUTER_STALE_SNAPSHOT and outcome=not_dispatched.
+      const nav3 = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/detach-wait` },
+      });
+      await waitSseClient();
+      const nav3Text = await readSnapText(nav3);
+      const saveDetach = nav3Text.match(
+        /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(saveDetach).not.toBeNull();
+      setTimeout(() => broadcast("detach"), 25);
+      const detachedRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: saveDetach![1] },
+      });
+      expect(detachedRes.result?.isError).toBe(true);
+      const detachedStruct = detachedRes.result?.structuredContent as {
+        outcome?: string;
+        code?: string;
+      };
+      expect(detachedStruct?.outcome).toBe("not_dispatched");
+      expect(detachedStruct?.code).toBe("COMPUTER_STALE_SNAPSHOT");
+
+      // JS alert opening while element-handle lookup is stalled must abort the
+      // pre-check immediately with outcome=not_dispatched and zero clicks.
+      const navSlow = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/slow-query` },
+      });
+      await waitSseClient();
+      const navSlowText = await readSnapText(navSlow);
+      const slowTarget = navSlowText.match(
+        /button "Slow Target" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(slowTarget).not.toBeNull();
+      broadcast("stall-alert");
+      await new Promise((r) => setTimeout(r, 15));
+      const slowStart = Date.now();
+      const slowRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: slowTarget![1] },
+      });
+      expect(Date.now() - slowStart).toBeLessThan(1_500);
+      expect(slowRes.result?.isError).toBe(true);
+      const slowStruct = slowRes.result?.structuredContent as {
+        outcome?: string;
+      };
+      expect(slowStruct?.outcome).toBe("not_dispatched");
+      await rpc("tools/call", {
+        name: "browser_handle_dialog",
+        arguments: { accept: true },
+      });
+      const slowClicks = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function: '() => document.getElementById("clicks")?.textContent',
+        },
+      });
+      const slowClicksText = String(
+        ((slowClicks.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      expect(slowClicksText).toContain('"0"');
+
+      // Without any modal dialog, a >1.5s lookup stall must stop at the 1.5s
+      // pre-check budget with COMPUTER_STALE_SNAPSHOT, outcome=not_dispatched, and 0 clicks.
+      broadcast("stall-only");
+      await new Promise((r) => setTimeout(r, 15));
+      const timeoutStart = Date.now();
+      const timeoutRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: slowTarget![1] },
+      });
+      expect(Date.now() - timeoutStart).toBeLessThan(1_850);
+      expect(timeoutRes.result?.isError).toBe(true);
+      const timeoutStruct = timeoutRes.result?.structuredContent as {
+        outcome?: string;
+        code?: string;
+      };
+      expect(timeoutStruct?.outcome).toBe("not_dispatched");
+      expect(timeoutStruct?.code).toBe("COMPUTER_STALE_SNAPSHOT");
+      await new Promise((r) => setTimeout(r, 500));
+      const timeoutClicks = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: {
+          function: '() => document.getElementById("clicks")?.textContent',
+        },
+      });
+      const timeoutClicksText = String(
+        ((timeoutClicks.result?.content as Array<{ text?: string }>) ?? [])[0]
+          ?.text ?? "",
+      );
+      expect(timeoutClicksText).toContain('"0"');
+
+      // Page closed during the 80ms occlusion settle wait must preserve
+      // BROWSER_DISCONNECTED and outcome=not_dispatched.
+      const nav4 = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: { url: `http://127.0.0.1:${port}/close-parent` },
+      });
+      const nav4Text = await readSnapText(nav4);
+      const openChild = nav4Text.match(
+        /button "Open Child" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(openChild).not.toBeNull();
+      await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: openChild![1] },
+      });
+      await waitSseClient();
+      await rpc("tools/call", {
+        name: "browser_tabs",
+        arguments: { action: "select", index: 1 },
+      });
+      const childSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: {},
+      });
+      const childText = await readSnapText(childSnap);
+      const saveClose = childText.match(
+        /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(saveClose).not.toBeNull();
+      setTimeout(() => broadcast("close"), 25);
+      const closedRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: saveClose![1] },
+      });
+      expect(closedRes.result?.isError).toBe(true);
+      const closedStruct = closedRes.result?.structuredContent as {
+        outcome?: string;
+        code?: string;
+      };
+      expect(closedStruct?.outcome).toBe("not_dispatched");
+      expect(closedStruct?.code).toBe("BROWSER_DISCONNECTED");
+    } finally {
+      for (const client of sseClients) client.end();
+      await rpc("tools/call", { name: "browser_close", arguments: {} }).catch(
+        () => {},
+      );
+      if (child.exitCode === null) {
+        child.stdin.end();
+        child.kill("SIGTERM");
+        await Promise.race([
+          new Promise<void>((r) => child.once("exit", () => r())),
+          new Promise<void>((r) => setTimeout(r, 2_000)),
+        ]);
+        if (child.exitCode === null) {
+          child.kill("SIGKILL");
+          await new Promise<void>((r) => child.once("exit", () => r()));
+        }
+      }
+    }
+  } finally {
+    if (srv) {
+      await new Promise<void>((r) => srv!.close(() => r()));
+    }
+    await rm(secretRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+  }
+}, 60_000);
+
+it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, display:contents, protruding children, iframes, and ref clickability", async (ctx) => {
+  const workRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-viewport-"));
+  let srv: Server | null = null;
+  let crossSrv: Server | null = null;
+  try {
+    const profileDir = path.join(workRoot, "profile");
+    await mkdir(profileDir, { recursive: true });
+    const secretsFile = path.join(workRoot, "secrets.env");
+    await writeFile(secretsFile, "vpsec=VP_TOP_SECRET_991\n", { mode: 0o600 });
+    const configFile = path.join(workRoot, "mcp-config.json");
+    await writeFile(
+      configFile,
+      JSON.stringify({ snapshot: { mode: "explicit" } }),
+      { mode: 0o600 },
+    );
+
+    const crossPort = await new Promise<number>((resolve, reject) => {
+      crossSrv = createServer((req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        if (req.url === "/visible-frame") {
+          res.end(
+            `<!doctype html><title>Visible Frame</title><style>body{margin:0}#in-btn{display:block;margin:8px}#deep-btn{display:block;margin-top:2400px}</style><button id="in-btn" onclick="this.textContent='Frame Clicked'">Visible Frame Btn</button><button id="deep-btn">Hidden Inner Frame Btn</button>`,
+          );
+          return;
+        }
+        if (req.url === "/rotated-frame") {
+          res.end(
+            `<!doctype html><title>Rotated Frame</title><style>body{margin:0;position:relative;width:200px;height:200px}#top-half{position:absolute;top:12px;left:12px}#bottom-half{position:absolute;top:140px;left:12px}</style><button id="top-half">Rotated Offscreen Half</button><button id="bottom-half">Rotated Visible Half</button>`,
+          );
+          return;
+        }
+        res.end(
+          `<!doctype html><title>Offscreen Frame</title><button id="off-btn">Offscreen Frame Btn</button>`,
+        );
+      });
+      crossSrv.on("error", reject);
+      crossSrv.listen(0, "127.0.0.1", () => {
+        const addr = crossSrv!.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    const longRowsHtml = Array.from(
+      { length: 2200 },
+      (_, idx) =>
+        `<div class="row" style="height:28px;line-height:28px"><button type="button" onclick="window.__clicked=this.textContent">Row ${idx + 1} Action</button><span>Detail item ${idx + 1} description text</span></div>`,
+    ).join("");
+
+    const port = await new Promise<number>((resolve, reject) => {
+      srv = createServer((req, res) => {
+        if (req.url === "/svg-frame") {
+          res.writeHead(200, {
+            "content-type": "image/svg+xml; charset=utf-8",
+          });
+          res.end(
+            `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80"><text x="10" y="30">Vector Frame</text></svg>`,
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        if (req.url === "/long") {
+          res.end(
+            `<!doctype html><title>Long Catalog VP_TOP_SECRET_991</title><style>body{margin:0;font-family:sans-serif}.sticky{position:sticky;top:0;height:36px;background:#fff;z-index:5}</style><header class="sticky"><button id="sticky-btn" onclick="window.__sticky=(window.__sticky||0)+1">Sticky Header Action</button><button id="top-btn" onclick="window.__top=(window.__top||0)+1">Top Action VP_TOP_SECRET_991</button></header><main>${longRowsHtml}</main><footer><button id="footer-btn" onclick="window.__footer=(window.__footer||0)+1">Footer Submit</button></footer>`,
+          );
+          return;
+        }
+        if (req.url === "/css-matrix") {
+          res.end(
+            `<!doctype html><title>CSS Matrix</title><style>
+              body{margin:0;min-height:5000px}
+              #contents-wrap{display:contents}
+              #protrude-parent{position:absolute;top:-500px;left:0;width:240px;height:100px;overflow:visible}
+              #protrude-btn{position:relative;top:540px}
+              #far-overflow-no-cb{position:absolute;top:4000px;left:0;width:300px;height:200px;overflow:hidden}
+              #fixed-modal{position:fixed;top:24px;left:240px;width:260px;height:120px;background:#fff;border:1px solid #333;z-index:20}
+              #clipped-abs-btn{position:absolute;top:-3940px;left:20px}
+              #far-transform-cb{position:absolute;top:4000px;left:400px;width:300px;height:200px;overflow:hidden;transform:translateZ(0)}
+              #clipped-fixed-modal{position:fixed;top:0;left:0;width:200px;height:100px}
+              #shadow-far{position:absolute;top:4200px;left:0;width:200px;height:100px}
+              #vis-iframe{position:absolute;top:180px;left:12px;width:320px;height:140px;border:0}
+              #off-iframe{position:absolute;top:4500px;left:12px;width:320px;height:140px;border:0}
+            </style>
+            <div id="contents-wrap"><button id="contents-btn" onclick="window.__contents=1">Inside Display Contents</button></div>
+            <div id="protrude-parent"><button id="protrude-btn" onclick="window.__protrude=1">Protruding Visible</button></div>
+            <div id="far-overflow-no-cb">
+              <div id="fixed-modal" role="dialog" aria-label="Floating Modal">
+                <button id="accept-modal" onclick="window.__modal=(window.__modal||0)+1;document.getElementById('fixed-modal').style.display='none'">Accept Modal</button>
+              </div>
+              <button id="clipped-abs-btn">Clipped Absolute Ghost</button>
+            </div>
+            <div id="far-transform-cb">
+              <div id="clipped-fixed-modal" role="dialog" aria-label="Clipped Transform Dialog">
+                <button id="clipped-fixed-btn">Clipped Fixed Ghost</button>
+              </div>
+            </div>
+            <div id="shadow-far"></div>
+            <iframe id="vis-iframe" src="http://127.0.0.1:${crossPort}/visible-frame"></iframe>
+            <iframe id="off-iframe" src="http://127.0.0.1:${crossPort}/offscreen-frame"></iframe>
+            <script>
+              const sh = document.getElementById("shadow-far").attachShadow({ mode: "open" });
+              sh.innerHTML = '<button id="sh-fixed" style="position:fixed;top:160px;left:420px" onclick="window.__shadowFixed=1">Shadow Fixed Action</button>';
+            </script>`,
+          );
+          return;
+        }
+        if (req.url === "/edge-cases") {
+          res.end(
+            `<!doctype html><title>Viewport Edge Cases</title><style>
+              body{margin:0;min-height:5000px;font-family:sans-serif}
+              #scroll-box{position:relative;top:10px;left:10px;width:260px;height:100px;overflow:auto;border:1px solid #333}
+              #scroll-top-btn{display:block;margin:8px}
+              #scroll-hidden-btn{display:block;margin-top:150px}
+              #owned-hidden-btn{display:block;margin-top:40px}
+              #far-clip-wrap{position:absolute;top:4000px;left:0;width:260px;height:120px;overflow:hidden}
+              #fixed-offscreen-wrapper{position:fixed;top:-120px;left:300px;width:200px;height:20px;overflow:visible}
+              #fixed-escaped-child{position:relative;top:180px}
+              #contents-tf-wrap{display:contents;transform:translateZ(0)}
+              #contents-fixed-btn{position:fixed;top:130px;left:300px}
+              #rotated-iframe{position:absolute;top:-100px;left:540px;width:200px;height:200px;border:0;transform:rotate(180deg)}
+              #protrude-text-box{position:absolute;top:-14px;left:780px;width:220px;height:10px;overflow:visible;font-size:18px;line-height:28px}
+              #tall-text-box{position:relative;margin-top:160px;height:4000px}
+              #tall-spacer{height:3800px}
+            </style>
+            <div id="owner-header" aria-owns="owned-hidden-btn"><button>Owner Header Action</button></div>
+            <div id="scroll-box">
+              <button id="scroll-top-btn">Scroll Top Visible</button>
+              <button id="scroll-hidden-btn">Scroll Hidden Below</button>
+              <button id="owned-hidden-btn">Owned Hidden In Scroll</button>
+            </div>
+            <div id="far-clip-wrap">
+              <div id="fixed-offscreen-wrapper">
+                <button id="fixed-escaped-child" onclick="this.textContent='Escaped Fixed Clicked'">Escaped Fixed Child</button>
+              </div>
+              <div id="contents-tf-wrap">
+                <button id="contents-fixed-btn" onclick="this.textContent='Contents Fixed Clicked'">Contents Fixed Escape</button>
+              </div>
+            </div>
+            <iframe id="rotated-iframe" src="http://127.0.0.1:${crossPort}/rotated-frame"></iframe>
+            <div id="protrude-text-box">Protruding Visible Text</div>
+            <div id="tall-text-box">Tall Top Visible Text<div id="tall-spacer"></div>Tall Bottom Offscreen Text</div>`,
+          );
+          return;
+        }
+        if (req.url === "/co-located-prune") {
+          res.end(
+            `<!doctype html><title>Co-Located Fixed And Iframe</title><style>
+              body{margin:0;min-height:5000px}
+              #far-container{position:absolute;top:4000px;left:0;width:300px;height:200px;overflow:hidden}
+              #fixed-co-btn{position:fixed;top:20px;left:20px}
+              #clipped-child-frame{width:240px;height:120px;border:0}
+            </style>
+            <div id="far-container">
+              <button id="fixed-co-btn">Fixed Co-Located</button>
+              <iframe id="clipped-child-frame" src="http://127.0.0.1:${crossPort}/offscreen-frame"></iframe>
+            </div>`,
+          );
+          return;
+        }
+        if (req.url === "/scaled-and-toplayer") {
+          res.end(
+            `<!doctype html><title>Scaled Border And Top Layer</title><style>
+              body{margin:0;min-height:5000px}
+              #scaled-box{position:absolute;top:10px;left:10px;width:80px;height:80px;border:20px solid #333;overflow:hidden;transform-origin:top left;transform:scale(0.5);box-sizing:content-box}
+              #scaled-visible-btn{position:absolute;top:2px;left:2px;width:16px;height:16px;padding:0;font-size:8px}
+              #scaled-hidden-btn{position:absolute;top:240px;left:2px}
+              #far-tf-modal-host{position:absolute;top:4000px;left:0;width:240px;height:120px;overflow:hidden;transform:translateZ(0)}
+            </style>
+            <div id="scaled-box">
+              <button id="scaled-visible-btn">Scaled Border Visible</button>
+              <button id="scaled-hidden-btn">Scaled Border Hidden</button>
+            </div>
+            <div id="far-tf-modal-host">
+              <dialog id="native-top-dialog"><button id="top-layer-btn">Top Layer Modal Confirm</button></dialog>
+            </div>
+            <script>document.getElementById("native-top-dialog").showModal();</script>`,
+          );
+          return;
+        }
+        if (req.url === "/co-located-text") {
+          res.end(
+            `<!doctype html><title>Co-Located Fixed And Text</title><style>
+              body{margin:0;min-height:5000px}
+              #far-text-container{position:absolute;top:4000px;left:0;width:300px;height:120px;overflow:hidden}
+              #fixed-over-copy{position:fixed;top:24px;left:24px}
+            </style>
+            <div id="far-text-container">Clipped Container Copy<button id="fixed-over-copy">Fixed Over Copy</button></div>`,
+          );
+          return;
+        }
+        if (req.url === "/challenge-offscreen") {
+          const benignFrames = Array.from(
+            { length: 70 },
+            (_, idx) =>
+              `<iframe src="http://127.0.0.1:${crossPort}/offscreen-frame?n=${idx + 1}" style="width:120px;height:40px;border:0"></iframe>`,
+          ).join("");
+          res.end(
+            `<!doctype html><title>Page With Offscreen Challenge</title><style>
+              body{margin:0;min-height:5000px}
+              #far-tf{position:absolute;top:4000px;left:0;width:300px;height:200px;overflow:hidden;transform:translateZ(0)}
+              #challenge-frame{width:240px;height:120px;border:0}
+            </style>
+            <button>Visible Content Action</button>
+            <div id="far-tf">
+              ${benignFrames}
+              <iframe id="secret-frame" src="http://127.0.0.1:${crossPort}/offscreen-frame?token=VP_TOP_SECRET_991"></iframe>
+              <iframe id="challenge-frame" src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b"></iframe>
+            </div>`,
+          );
+          return;
+        }
+        if (req.url === "/occluded-long") {
+          res.end(
+            `<!doctype html><title>Occluded Long Page</title><style>
+              body{margin:0;font-family:sans-serif}
+              #target-btn{position:relative;z-index:1;margin:24px;width:220px;height:48px}
+              #overlay-dialog{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center}
+              #overlay-card{background:#fff;padding:24px;border:1px solid #222}
+            </style>
+            <button id="target-btn">Behind Modal Action</button>
+            <main>${longRowsHtml}</main>
+            <div id="overlay-dialog" role="dialog" aria-label="Blocking Notice">
+              <div id="overlay-card"><button id="dismiss-modal">Dismiss Blocking Modal</button></div>
+            </div>`,
+          );
+          return;
+        }
+        if (req.url === "/empty-and-svg-iframes") {
+          res.end(
+            `<!doctype html><title>Empty And SVG Iframes</title>
+            <button id="fast-main">Fast Main Action</button>
+            <iframe id="empty-sandbox" sandbox srcdoc="" width="200" height="80"></iframe>
+            <iframe id="svg-child" src="/svg-frame" width="200" height="80"></iframe>`,
+          );
+          return;
+        }
+        res.end("<!doctype html><title>Empty</title>");
+      });
+      srv.on("error", reject);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv!.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    const chromeCandidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/usr/bin/google-chrome",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+    ];
+    let chromeExe = "";
+    for (const c of chromeCandidates) {
+      const ok = await access(c, fsConstants.X_OK).then(
+        () => true,
+        () => false,
+      );
+      if (ok) {
+        chromeExe = c;
+        break;
+      }
+    }
+    if (!chromeExe) {
+      ctx.skip();
+      return;
+    }
+
+    const mcpCli = fileURLToPath(
+      new URL("../node_modules/@playwright/mcp/cli.js", import.meta.url),
+    );
+    const { spawn } = await import("node:child_process");
+    const child = spawn(
+      process.execPath,
+      [
+        mcpCli,
+        "--headless",
+        "--user-data-dir",
+        profileDir,
+        "--executable-path",
+        chromeExe,
+        "--config",
+        configFile,
+        "--output-dir",
+        workRoot,
+        "--secrets",
+        secretsFile,
+      ],
+      { cwd: workRoot, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let buf = "";
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    const responses = new Map<number, Record<string, unknown>>();
+    let notify: (() => void) | null = null;
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idxLine: number;
+      while ((idxLine = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idxLine).trim();
+        buf = buf.slice(idxLine + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (typeof msg.id === "number") {
+            responses.set(msg.id, msg);
+            notify?.();
+          }
+        } catch {
+          // ignore non-json
+        }
+      }
+    });
+    let reqId = 0;
+    const rpc = async (method: string, params: Record<string, unknown>) => {
+      const id = ++reqId;
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
+      );
+      const deadline = Date.now() + 20_000;
+      while (!responses.has(id)) {
+        if (child.exitCode !== null) {
+          throw new Error(`MCP exited ${child.exitCode}: ${stderrBuf}`);
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`MCP timeout for ${method}: ${stderrBuf}`);
+        }
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 50);
+          notify = () => {
+            clearTimeout(t);
+            notify = null;
+            resolve();
+          };
+        });
+      }
+      const msg = responses.get(id)!;
+      responses.delete(id);
+      return msg as {
+        result?: {
+          isError?: boolean;
+          content?: Array<{ type: string; text?: string }>;
+          structuredContent?: {
+            code?: string;
+            snapshot?: string;
+            occluder?: { ref?: string; name?: string };
+          };
+          _meta?: {
+            viewportObservation?: string;
+            frameURLs?: string[];
+            viewportScope?: {
+              mode?: string;
+              complete?: boolean;
+              pruned?: boolean;
+              omitted?: number;
+              above?: number;
+              below?: number;
+              snapshot?: string;
+            };
+          };
+        };
+      };
+    };
+
+    try {
+      await rpc("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "viewport-test", version: "1.0" },
+      });
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        }) + "\n",
+      );
+
+      // 1. Verify tools/list advertises scope enum on browser_snapshot and browser_navigate.
+      const listed = (await rpc("tools/list", {})) as {
+        result?: {
+          tools?: Array<{
+            name: string;
+            inputSchema?: {
+              properties?: Record<string, { enum?: string[] }>;
+            };
+          }>;
+        };
+      };
+      for (const toolName of [
+        "browser_snapshot",
+        "browser_navigate",
+        "browser_click",
+      ]) {
+        const tool = listed.result?.tools?.find((t) => t.name === toolName);
+        expect(tool?.inputSchema?.properties?.scope?.enum).toEqual([
+          "viewport",
+          "full",
+        ]);
+      }
+
+      // 2. Navigate long page (2200 rows) with scope: "viewport" vs full vs default slice.
+      const navVpStart = performance.now();
+      const navVp = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/long`,
+          scope: "viewport",
+        },
+      });
+      const navVpMs = performance.now() - navVpStart;
+      expect(navVp.result?.isError).not.toBe(true);
+      const navVpText = navVp.result?.content?.[0]?.text ?? "";
+      const navVpMeta = navVp.result?._meta?.viewportScope;
+      expect(navVpMeta?.mode).toBe("viewport");
+      expect(navVpMeta?.omitted ?? 0).toBeGreaterThan(1500);
+      expect(navVpMeta?.above).toBe(0);
+      expect(navVpMeta?.below ?? 0).toBeGreaterThan(1500);
+      expect(navVpMeta?.snapshot).toBeUndefined();
+      expect(navVpText).toContain("Sticky Header Action");
+      expect(navVpText).toContain("Row 1 Action");
+      expect(navVpText).not.toContain("Row 2000 Action");
+      expect(navVpText).not.toContain("Footer Submit");
+      expect(navVpText).not.toContain("[box=");
+      expect(navVpText).not.toContain("VP_TOP_SECRET_991");
+
+      // Measure scope: "viewport" vs scope: "full" snapshot bytes & latency.
+      const vpSnapStart = performance.now();
+      const vpSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { scope: "viewport" },
+      });
+      const vpSnapMs = performance.now() - vpSnapStart;
+      const vpSnapText = vpSnap.result?.content?.[0]?.text ?? "";
+      expect(vpSnap.result?._meta?.viewportScope?.mode).toBe("viewport");
+      expect(vpSnap.result?._meta?.viewportScope?.omitted ?? 0).toBeGreaterThan(
+        1500,
+      );
+      expect(vpSnap.result?._meta?.viewportObservation).toBeTruthy();
+
+      // Verify viewportObservation from scope: "viewport" authorizes browser_take_screenshot.
+      const vpShot = await rpc("tools/call", {
+        name: "browser_take_screenshot",
+        arguments: {
+          type: "png",
+          expectedObservation: vpSnap.result?._meta?.viewportObservation,
+        },
+      });
+      expect(vpShot.result?.isError).not.toBe(true);
+      expect(
+        vpShot.result?.content?.some((part) => part.type === "image"),
+      ).toBe(true);
+
+      const fullSnapStart = performance.now();
+      const fullSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { scope: "full" },
+      });
+      const fullSnapMs = performance.now() - fullSnapStart;
+      const fullSnapText = fullSnap.result?.content?.[0]?.text ?? "";
+      expect(fullSnap.result?._meta?.viewportScope).toBeUndefined();
+      expect(fullSnapText).toContain("Row 1 Action");
+      expect(fullSnapText).toContain("Row 2000 Action");
+      expect(fullSnapText).toContain("Footer Submit");
+      expect(vpSnapText.length).toBeLessThan(fullSnapText.length * 0.15);
+      // Confirm real speedup (and log measured latency for visibility).
+      expect(vpSnapMs).toBeLessThan(fullSnapMs);
+      void navVpMs;
+
+      // Default browser_snapshot({}) returns whole-page content + redacted viewport slice metadata with zero [box=...] strings.
+      const defaultSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: {},
+      });
+      const defaultText = defaultSnap.result?.content?.[0]?.text ?? "";
+      const defaultVp = defaultSnap.result?._meta?.viewportScope;
+      expect(defaultText).toContain("Row 2000 Action");
+      expect(defaultText).toContain("Footer Submit");
+      expect(defaultText).not.toContain("[box=");
+      expect(defaultVp?.mode).toBe("slice");
+      expect(defaultVp?.omitted ?? 0).toBeGreaterThan(1500);
+      expect(defaultVp?.snapshot ?? "").toContain("Row 1 Action");
+      expect(defaultVp?.snapshot ?? "").not.toContain("Row 2000 Action");
+      expect(defaultVp?.snapshot ?? "").not.toContain("Footer Submit");
+      expect(defaultVp?.snapshot ?? "").not.toContain("VP_TOP_SECRET_991");
+
+      // Click a ref obtained from scope: "viewport" snapshot.
+      const vpSnap2 = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { scope: "viewport" },
+      });
+      const topMatch = (vpSnap2.result?.content?.[0]?.text ?? "").match(
+        /button "Row 1 Action" \[ref=(e\d+)\]/,
+      );
+      expect(topMatch).not.toBeNull();
+      const clickRes = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: topMatch![1], scope: "viewport" },
+      });
+      expect(clickRes.result?.isError).not.toBe(true);
+      expect(clickRes.result?._meta?.viewportScope?.mode).toBe("viewport");
+      const clickedEval = await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: { function: "() => window.__clicked" },
+      });
+      expect(clickedEval.result?.content?.[0]?.text ?? "").toContain(
+        "Row 1 Action",
+      );
+
+      // Scroll to bottom: sticky header + Footer Submit visible, above > 1500.
+      await rpc("tools/call", {
+        name: "browser_evaluate",
+        arguments: { function: "() => window.scrollTo(0, 999999)" },
+      });
+      const bottomVp = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { scope: "viewport" },
+      });
+      const bottomText = bottomVp.result?.content?.[0]?.text ?? "";
+      expect(bottomVp.result?._meta?.viewportScope?.above ?? 0).toBeGreaterThan(
+        1500,
+      );
+      expect(bottomText).toContain("Sticky Header Action");
+      expect(bottomText).toContain("Footer Submit");
+      expect(bottomText).not.toContain("Row 1 Action");
+
+      // 3. CSS safety matrix: fixed modal inside off-viewport ancestor, transform+overflow clipping, display:contents, protruding child, shadow DOM fixed, and visible vs off-viewport iframes.
+      const cssNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/css-matrix`,
+          scope: "viewport",
+        },
+      });
+      expect(cssNav.result?.isError).not.toBe(true);
+      const cssVpText = cssNav.result?.content?.[0]?.text ?? "";
+      // Must preserve:
+      expect(cssVpText).toContain("Floating Modal");
+      expect(cssVpText).toContain("Accept Modal");
+      expect(cssVpText).toContain("Inside Display Contents");
+      expect(cssVpText).toContain("Protruding Visible");
+      expect(cssVpText).toContain("Shadow Fixed Action");
+      expect(cssVpText).toContain("Visible Frame Btn");
+      // Must prune:
+      expect(cssVpText).not.toContain("Clipped Fixed Ghost");
+      expect(cssVpText).not.toContain("Clipped Absolute Ghost");
+      expect(cssVpText).not.toContain("Hidden Inner Frame Btn");
+      expect(cssVpText).not.toContain("Offscreen Frame Btn");
+
+      // Default slice must satisfy the exact same CSS safety matrix while full content retains all nodes.
+      const cssDefault = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: {},
+      });
+      const cssFullText = cssDefault.result?.content?.[0]?.text ?? "";
+      const cssSliceText =
+        cssDefault.result?._meta?.viewportScope?.snapshot ?? "";
+      expect(cssFullText).toContain("Offscreen Frame Btn");
+      expect(cssFullText).toContain("Hidden Inner Frame Btn");
+      expect(cssSliceText).toContain("Floating Modal");
+      expect(cssSliceText).toContain("Accept Modal");
+      expect(cssSliceText).toContain("Inside Display Contents");
+      expect(cssSliceText).toContain("Protruding Visible");
+      expect(cssSliceText).toContain("Shadow Fixed Action");
+      expect(cssSliceText).toContain("Visible Frame Btn");
+      expect(cssSliceText).not.toContain("Clipped Fixed Ghost");
+      expect(cssSliceText).not.toContain("Clipped Absolute Ghost");
+      expect(cssSliceText).not.toContain("Hidden Inner Frame Btn");
+      expect(cssSliceText).not.toContain("Offscreen Frame Btn");
+
+      // Clicking the preserved position:fixed modal button AND visible cross-origin iframe button via viewport-scoped refs succeeds!
+      const cssVpAgain = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { scope: "viewport" },
+      });
+      const cssVpAgainText = cssVpAgain.result?.content?.[0]?.text ?? "";
+      const modalBtnMatch = cssVpAgainText.match(
+        /button "Accept Modal" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(modalBtnMatch).not.toBeNull();
+      const modalClick = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: modalBtnMatch![1], scope: "viewport" },
+      });
+      expect(modalClick.result?.isError).not.toBe(true);
+      const modalAfterText = modalClick.result?.content?.[0]?.text ?? "";
+      expect(modalAfterText.split("### Snapshot")[1] ?? "").not.toContain(
+        "Accept Modal",
+      );
+      const frameBtnMatch = modalAfterText.match(
+        /button "Visible Frame Btn" \[ref=((?:f\d+)?e\d+)\]/,
+      );
+      expect(frameBtnMatch).not.toBeNull();
+      const frameClick = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: frameBtnMatch![1], scope: "viewport" },
+      });
+      expect(frameClick.result?.isError).not.toBe(true);
+      expect(frameClick.result?.content?.[0]?.text ?? "").toContain(
+        "Frame Clicked",
+      );
+
+      // 8. Partially visible scroll container, aria-owns physical clip, off-screen
+      //    fixed wrapper with visible overflowing child, display:contents+transform
+      //    non-containing-block, 180-deg rotated iframe, and text overflow/slicing.
+      const edgeNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/edge-cases`,
+          scope: "viewport",
+        },
+      });
+      expect(edgeNav.result?.isError).not.toBe(true);
+      const edgeVpYaml =
+        (edgeNav.result?.content?.[0]?.text ?? "").split("### Snapshot")[1] ??
+        "";
+      expect(edgeVpYaml).toContain("Scroll Top Visible");
+      expect(edgeVpYaml).not.toContain("Scroll Hidden Below");
+      expect(edgeVpYaml).not.toContain("Owned Hidden In Scroll");
+      expect(edgeVpYaml).toContain("Escaped Fixed Child");
+      expect(edgeVpYaml).toContain("Contents Fixed Escape");
+      expect(edgeVpYaml).toContain("Rotated Visible Half");
+      expect(edgeVpYaml).toContain("Protruding Visible Text");
+      expect(edgeVpYaml).toContain("Tall Top Visible Text");
+      expect(edgeVpYaml).not.toContain("Tall Bottom Offscreen Text");
+
+      const edgeDefaultSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: {},
+      });
+      expect(edgeDefaultSnap.result?.isError).not.toBe(true);
+      const edgeDefaultFull = edgeDefaultSnap.result?.content?.[0]?.text ?? "";
+      const edgeDefaultSlice =
+        edgeDefaultSnap.result?._meta?.viewportScope?.snapshot ?? "";
+      expect(edgeDefaultFull).toContain("Scroll Hidden Below");
+      expect(edgeDefaultFull).toContain("Tall Bottom Offscreen Text");
+      expect(edgeDefaultSlice).toContain("Scroll Top Visible");
+      expect(edgeDefaultSlice).not.toContain("Scroll Hidden Below");
+      expect(edgeDefaultSlice).not.toContain("Owned Hidden In Scroll");
+      expect(edgeDefaultSlice).toContain("Escaped Fixed Child");
+      expect(edgeDefaultSlice).toContain("Contents Fixed Escape");
+      expect(edgeDefaultSlice).toContain("Rotated Visible Half");
+      expect(edgeDefaultSlice).toContain("Protruding Visible Text");
+      expect(edgeDefaultSlice).toContain("Tall Top Visible Text");
+      expect(edgeDefaultSlice).not.toContain("Tall Bottom Offscreen Text");
+
+      // Click escaped fixed child and display:contents+transform fixed button to verify live refs.
+      const escapedRef = edgeVpYaml.match(
+        /button "Escaped Fixed Child"[^\n]*\[ref=((?:f\d+)?e\d+)\]/,
+      )?.[1];
+      expect(escapedRef).toBeTruthy();
+      const escapedClick = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: escapedRef, scope: "viewport" },
+      });
+      expect(escapedClick.result?.isError).not.toBe(true);
+      expect(escapedClick.result?.content?.[0]?.text ?? "").toContain(
+        "Escaped Fixed Clicked",
+      );
+
+      const contentsFixedRef = (
+        escapedClick.result?.content?.[0]?.text ?? ""
+      ).match(
+        /button "Contents Fixed Escape"[^\n]*\[ref=((?:f\d+)?e\d+)\]/,
+      )?.[1];
+      expect(contentsFixedRef).toBeTruthy();
+      const contentsFixedClick = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: contentsFixedRef, scope: "viewport" },
+      });
+      expect(contentsFixedClick.result?.isError).not.toBe(true);
+      expect(contentsFixedClick.result?.content?.[0]?.text ?? "").toContain(
+        "Contents Fixed Clicked",
+      );
+
+      // Explicit target + scope: "viewport" combination must fail loudly.
+      const scrollTopRef = edgeVpYaml.match(
+        /button "Scroll Top Visible"[^\n]*\[ref=((?:f\d+)?e\d+)\]/,
+      )?.[1];
+      expect(scrollTopRef).toBeTruthy();
+      const invalidTargetScope = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { target: scrollTopRef, scope: "viewport" },
+      });
+      expect(invalidTargetScope.result?.isError).toBe(true);
+      expect(invalidTargetScope.result?.content?.[0]?.text ?? "").toContain(
+        "target",
+      );
+
+      // 9. Off-screen container with co-located visible fixed button and skipped iframe
+      //    must report omitted > 0 and pruned=true / complete=false.
+      const coNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/co-located-prune`,
+          scope: "viewport",
+        },
+      });
+      expect(coNav.result?.isError).not.toBe(true);
+      const coYaml =
+        (coNav.result?.content?.[0]?.text ?? "").split("### Snapshot")[1] ?? "";
+      expect(coYaml).toContain("Fixed Co-Located");
+      expect(coYaml).not.toContain("Offscreen Frame Btn");
+      expect(coNav.result?._meta?.viewportScope?.pruned).toBe(true);
+      expect(coNav.result?._meta?.viewportScope?.complete).toBe(false);
+      expect(coNav.result?._meta?.viewportScope?.omitted ?? 0).toBeGreaterThan(
+        0,
+      );
+
+      // 9b. Scaled bordered overflow container does not over-shrink clip rect, and
+      //     native <dialog>.showModal() top-layer element escapes transform+overflow clip.
+      const scaledNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/scaled-and-toplayer`,
+          scope: "viewport",
+        },
+      });
+      expect(scaledNav.result?.isError).not.toBe(true);
+      const scaledVpYaml =
+        (scaledNav.result?.content?.[0]?.text ?? "").split("### Snapshot")[1] ??
+        "";
+      expect(scaledVpYaml).toContain("Scaled Border Visible");
+      expect(scaledVpYaml).not.toContain("Scaled Border Hidden");
+      expect(scaledVpYaml).toContain("Top Layer Modal Confirm");
+      const scaledDefaultSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: {},
+      });
+      const scaledDefaultSlice =
+        scaledDefaultSnap.result?._meta?.viewportScope?.snapshot ?? "";
+      expect(scaledDefaultSlice).toContain("Scaled Border Visible");
+      expect(scaledDefaultSlice).not.toContain("Scaled Border Hidden");
+      expect(scaledDefaultSlice).toContain("Top Layer Modal Confirm");
+
+      // 9c. Off-screen container with clipped direct text + visible fixed button still
+      //     reports pruned=true, complete=false, and omitted > 0.
+      const coTextNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/co-located-text`,
+          scope: "viewport",
+        },
+      });
+      expect(coTextNav.result?.isError).not.toBe(true);
+      const coTextYaml =
+        (coTextNav.result?.content?.[0]?.text ?? "").split("### Snapshot")[1] ??
+        "";
+      expect(coTextYaml).toContain("Fixed Over Copy");
+      expect(coTextYaml).not.toContain("Clipped Container Copy");
+      expect(coTextNav.result?._meta?.viewportScope?.pruned).toBe(true);
+      expect(coTextNav.result?._meta?.viewportScope?.complete).toBe(false);
+      expect(
+        coTextNav.result?._meta?.viewportScope?.omitted ?? 0,
+      ).toBeGreaterThan(0);
+
+      // 10. Off-viewport challenge iframe after 70+ benign iframes inside a
+      //     transform-clipped subtree still surfaces in _meta.frameURLs without
+      //     truncation, and configured secrets in iframe URLs are redacted.
+      const botNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/challenge-offscreen`,
+          scope: "viewport",
+        },
+      });
+      expect(botNav.result?.isError).not.toBe(true);
+      const botFrameURLs = botNav.result?._meta?.frameURLs ?? [];
+      expect(botFrameURLs.length).toBeGreaterThanOrEqual(72);
+      expect(
+        botFrameURLs.some((u) =>
+          u.includes("challenges.cloudflare.com/cdn-cgi/challenge-platform"),
+        ),
+      ).toBe(true);
+      expect(botFrameURLs.some((u) => u.includes("VP_TOP_SECRET_991"))).toBe(
+        false,
+      );
+      expect(botFrameURLs.some((u) => u.includes("token=<secret>"))).toBe(true);
+
+      // 11. Long page occlusion error attaches a viewport-scoped snapshot containing
+      //     the blocking modal rather than dumping thousands of off-viewport rows.
+      const occNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/occluded-long`,
+          scope: "viewport",
+        },
+      });
+      expect(occNav.result?.isError).not.toBe(true);
+      const occYaml =
+        (occNav.result?.content?.[0]?.text ?? "").split("### Snapshot")[1] ??
+        "";
+      const behindRef = occYaml.match(
+        /button "Behind Modal Action"[^\n]*\[ref=((?:f\d+)?e\d+)\]/,
+      )?.[1];
+      expect(behindRef).toBeTruthy();
+      const occClick = await rpc("tools/call", {
+        name: "browser_click",
+        arguments: { target: behindRef, scope: "viewport" },
+      });
+      expect(occClick.result?.isError).toBe(true);
+      expect(occClick.result?.structuredContent?.code).toBe(
+        "COMPUTER_TARGET_OCCLUDED",
+      );
+      const occSnap = occClick.result?.structuredContent?.snapshot ?? "";
+      expect(occSnap).toContain("Dismiss Blocking Modal");
+      expect(occSnap).toContain("- Viewport:");
+      expect(occSnap.length).toBeLessThan(15_000);
+
+      // 12. Empty/sandboxed and SVG/XML iframes complete viewport snapshot fast
+      //     without retry polling, and stale target selectors fail immediately.
+      const iframeNav = await rpc("tools/call", {
+        name: "browser_navigate",
+        arguments: {
+          url: `http://127.0.0.1:${port}/empty-and-svg-iframes`,
+          scope: "viewport",
+        },
+      });
+      expect(iframeNav.result?.isError).not.toBe(true);
+      const iframeSnapStart = performance.now();
+      const iframeSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { scope: "viewport" },
+      });
+      const iframeSnapMs = performance.now() - iframeSnapStart;
+      expect(iframeSnap.result?.isError).not.toBe(true);
+      expect(iframeSnap.result?.content?.[0]?.text ?? "").toContain(
+        "Fast Main Action",
+      );
+      expect(iframeSnapMs).toBeLessThan(1_000);
+
+      const staleStart = performance.now();
+      const staleSnap = await rpc("tools/call", {
+        name: "browser_snapshot",
+        arguments: { target: "e999999" },
+      });
+      const staleMs = performance.now() - staleStart;
+      expect(staleSnap.result?.isError).toBe(true);
+      expect(staleMs).toBeLessThan(1_000);
+    } finally {
+      await rpc("tools/call", { name: "browser_close", arguments: {} }).catch(
+        () => {},
+      );
+      if (child.exitCode === null) {
+        child.stdin.end();
+        child.kill("SIGTERM");
+        await Promise.race([
+          new Promise<void>((r) => child.once("exit", () => r())),
+          new Promise<void>((r) => setTimeout(r, 2_000)),
+        ]);
+        if (child.exitCode === null) {
+          child.kill("SIGKILL");
+          await new Promise<void>((r) => child.once("exit", () => r()));
+        }
+      }
+    }
+  } finally {
+    if (srv) await new Promise<void>((r) => srv!.close(() => r()));
+    if (crossSrv) await new Promise<void>((r) => crossSrv!.close(() => r()));
+    await rm(workRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+  }
+}, 60_000);

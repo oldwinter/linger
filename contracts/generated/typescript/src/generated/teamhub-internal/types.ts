@@ -3048,7 +3048,7 @@ export interface components {
     };
     LocalModelAvailability: {
       downloadable: boolean;
-      /** @description Present only when downloadable is false. */
+      /** @description Why the model cannot be downloaded, or why a downloadable model cannot currently fit in memory (MEMORY_INSUFFICIENT). */
       reason?: components["schemas"]["LocalModelAvailabilityReason"];
     };
     /**
@@ -3296,6 +3296,38 @@ export interface components {
       /** Format: int64 */
       context_delta_tokens: number;
     };
+    /**
+     * @description Live in-place inference engine upgrade overlay managed by the Local Computer Daemon while the model row keeps its underlying serving state.
+     * @enum {string}
+     */
+    LocalModelEngineUpgradeState:
+      | "staging"
+      | "waiting_for_idle"
+      | "restarting"
+      | "rolled_back"
+      | "failed";
+    /** @description Per-model inference engine drift and in-place upgrade state reported after a decoupled localmodels kit update. Sent only when service_features declares local_models_engine_upgrade. */
+    LocalModelEngineUpdate: {
+      available: boolean;
+      upgradeable: boolean;
+      installed_version?: string;
+      target_version?: string;
+      installed_label?: string;
+      target_label?: string;
+      /** @description Structured machine-readable blocker code such as cuda_driver_update_required, unsupported_platform, glibc_too_old, missing_host_library, insufficient_disk, model_retired, or weights_changed. */
+      blocked_reason?: string;
+      /** Format: int64 */
+      download_bytes?: number;
+      /** Format: int64 */
+      disk_delta_bytes?: number;
+      reuses_weights?: boolean;
+      requires_restart?: boolean;
+      release_notes?: string;
+      upgrade_state?: components["schemas"]["LocalModelEngineUpgradeState"];
+      progress?: components["schemas"]["LocalModelDownloadProgress"];
+      error?: components["schemas"]["LocalModelError"];
+      deferred?: boolean;
+    };
     /** @description One validated chat model of the catalog on this platform and its state on this Computer. Sizes are bytes; readers format them. */
     LocalModel: {
       id: components["schemas"]["LocalModelId"];
@@ -3404,6 +3436,8 @@ export interface components {
       quality_score?: number;
       /** @description Estimated single-stream decode speed on this host; absent when unknown. */
       estimated_tokens_per_second?: number;
+      /** @description Optional per-model inference engine drift and in-place upgrade status reported by decoupled localmodels kits. Sent only when service_features declares local_models_engine_upgrade. */
+      engine_update?: components["schemas"]["LocalModelEngineUpdate"];
     };
     /** @description Present only when localmodels debug mode (tiny or simulate) is active on the Computer. config_path is shown only to the Computer owner. */
     LocalModelsDebugInfo: {
@@ -3461,6 +3495,10 @@ export interface components {
       channel?: string;
       current_version?: string;
       current_origin?: components["schemas"]["LocalModelsKitOrigin"];
+      /** @description Installed inference and voice runtime engine versions included in the Computer's active localmodels kit (for example llama.cpp, polystrata, whisper.cpp, speech.cpp). Sent only when service_features declares local_models_kit_current_engines. */
+      current_engines?: {
+        [key: string]: string;
+      };
       available_version?: string;
       available_engines?: {
         [key: string]: string;

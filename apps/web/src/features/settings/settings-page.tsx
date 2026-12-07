@@ -225,7 +225,7 @@ export function SettingsLayout() {
         </nav>
         <SaveDiagnosticsButton className="shrink-0 md:mt-3" />
       </aside>
-      <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
+      <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense
           fallback={
             <SettingsSectionLoading

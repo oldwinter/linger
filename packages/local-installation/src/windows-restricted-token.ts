@@ -38,6 +38,40 @@ public static class LingerWithoutAdministrators {
   }
   [StructLayout(LayoutKind.Sequential)]
   struct ProcessInformation { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct JobObjectBasicLimitInformation {
+    public long PerProcessUserTimeLimit;
+    public long PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize;
+    public UIntPtr MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass;
+    public uint SchedulingClass;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct IoCounters {
+    public ulong ReadOperationCount;
+    public ulong WriteOperationCount;
+    public ulong OtherOperationCount;
+    public ulong ReadTransferCount;
+    public ulong WriteTransferCount;
+    public ulong OtherTransferCount;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct JobObjectExtendedLimitInformation {
+    public JobObjectBasicLimitInformation BasicLimitInformation;
+    public IoCounters IoInfo;
+    public UIntPtr ProcessMemoryLimit;
+    public UIntPtr JobMemoryLimit;
+    public UIntPtr PeakProcessMemoryUsed;
+    public UIntPtr PeakJobMemoryUsed;
+  }
+
+  const uint CREATE_SUSPENDED = 0x00000004u;
+  const int JobObjectExtendedLimitInfoClass = 9;
+  const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000u;
 
   [DllImport("advapi32.dll", SetLastError = true)]
   static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
@@ -50,6 +84,18 @@ public static class LingerWithoutAdministrators {
   static extern bool CreateProcessAsUserW(IntPtr token, string application, StringBuilder commandLine,
     IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment,
     string directory, ref StartupInfoEx startup, out ProcessInformation process);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateJobObjectW(IntPtr jobAttributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JobObjectExtendedLimitInformation info, uint length);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateProcess(IntPtr process, uint exitCode);
   [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
   [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetHandleInformation(IntPtr handle, out uint flags);
@@ -128,51 +174,91 @@ public static class LingerWithoutAdministrators {
     IntPtr stdErr = GetStdHandle(-12);
     IntPtr[] inheritList = CollectStdHandles(stdIn, stdOut, stdErr);
     StartupInfoEx startup = new StartupInfoEx();
-    startup.StartupInfo.cb = Marshal.SizeOf(typeof(StartupInfoEx));
+    bool inheritHandles = inheritList.Length > 0;
+    startup.StartupInfo.cb = inheritHandles
+      ? Marshal.SizeOf(typeof(StartupInfoEx))
+      : Marshal.SizeOf(typeof(StartupInfo));
+    // Bind the child and every descendant it spawns to a non-inheritable Job
+    // Object (lpJobAttributes = NULL so children never keep the job handle
+    // open despite inheritHandles = true). Closing this handle when the wrapper
+    // is terminated or exits atomically terminates postgres and all forked
+    // backend processes without PPID-snapshot races.
+    IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+    if (job == IntPtr.Zero) {
+      int jobError = Marshal.GetLastWin32Error();
+      CloseHandle(restricted);
+      throw new Win32Exception(jobError);
+    }
     IntPtr attrList = IntPtr.Zero;
     bool attrListInitialized = false;
     GCHandle listPin = default(GCHandle);
-    bool inheritHandles = inheritList.Length > 0;
     uint creationFlags = 0;
     ProcessInformation child = new ProcessInformation();
-    bool started = false;
-    int error = 0;
+    bool assigned = false;
     try {
-      if (inheritHandles) {
-        startup.StartupInfo.dwFlags = 0x100;
-        startup.StartupInfo.hStdInput = stdIn;
-        startup.StartupInfo.hStdOutput = stdOut;
-        startup.StartupInfo.hStdError = stdErr;
-        IntPtr attrSize = IntPtr.Zero;
-        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
-        if (attrSize == IntPtr.Zero) throw new Win32Exception();
-        attrList = Marshal.AllocHGlobal(attrSize);
-        if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize)) throw new Win32Exception();
-        attrListInitialized = true;
-        listPin = GCHandle.Alloc(inheritList, GCHandleType.Pinned);
-        // Restrict inheritance strictly to stdio handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-        if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)0x00020002, listPin.AddrOfPinnedObject(),
-          (IntPtr)(inheritList.Length * IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
-          throw new Win32Exception();
-        startup.lpAttributeList = attrList;
-        creationFlags = 0x00080000;
+      JobObjectExtendedLimitInformation limits = new JobObjectExtendedLimitInformation();
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      if (!SetInformationJobObject(job, JobObjectExtendedLimitInfoClass, ref limits, (uint)Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation)))) {
+        throw new Win32Exception(Marshal.GetLastWin32Error());
       }
-      started = CreateProcessAsUserW(restricted, null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero,
-        inheritHandles, creationFlags, IntPtr.Zero, null, ref startup, out child);
-      error = Marshal.GetLastWin32Error();
+      bool started = false;
+      int error = 0;
+      try {
+        if (inheritHandles) {
+          startup.StartupInfo.dwFlags = 0x100;
+          startup.StartupInfo.hStdInput = stdIn;
+          startup.StartupInfo.hStdOutput = stdOut;
+          startup.StartupInfo.hStdError = stdErr;
+          IntPtr attrSize = IntPtr.Zero;
+          InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+          if (attrSize == IntPtr.Zero) throw new Win32Exception();
+          attrList = Marshal.AllocHGlobal(attrSize);
+          if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize)) throw new Win32Exception();
+          attrListInitialized = true;
+          listPin = GCHandle.Alloc(inheritList, GCHandleType.Pinned);
+          // Restrict inheritance strictly to stdio handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+          if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)0x00020002, listPin.AddrOfPinnedObject(),
+            (IntPtr)(inheritList.Length * IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+            throw new Win32Exception();
+          startup.lpAttributeList = attrList;
+          creationFlags = 0x00080000;
+        }
+        started = CreateProcessAsUserW(restricted, null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero,
+          inheritHandles, creationFlags | CREATE_SUSPENDED, IntPtr.Zero, null, ref startup, out child);
+        error = Marshal.GetLastWin32Error();
+      } finally {
+        if (listPin.IsAllocated) listPin.Free();
+        if (attrListInitialized) DeleteProcThreadAttributeList(attrList);
+        if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+        if (restricted != IntPtr.Zero) {
+          CloseHandle(restricted);
+          restricted = IntPtr.Zero;
+        }
+      }
+      if (!started) throw new Win32Exception(error);
+      if (!AssignProcessToJobObject(job, child.hProcess)) {
+        int assignError = Marshal.GetLastWin32Error();
+        TerminateProcess(child.hProcess, 1);
+        throw new Win32Exception(assignError);
+      }
+      assigned = true;
+      if (ResumeThread(child.hThread) == 0xFFFFFFFFu) {
+        int resumeError = Marshal.GetLastWin32Error();
+        throw new Win32Exception(resumeError);
+      }
+      CloseHandle(child.hThread);
+      child.hThread = IntPtr.Zero;
+      WaitForSingleObject(child.hProcess, 0xFFFFFFFFu);
+      int code;
+      GetExitCodeProcess(child.hProcess, out code);
+      return code;
     } finally {
-      if (listPin.IsAllocated) listPin.Free();
-      if (attrListInitialized) DeleteProcThreadAttributeList(attrList);
-      if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
-      CloseHandle(restricted);
+      if (restricted != IntPtr.Zero) CloseHandle(restricted);
+      if (assigned) TerminateJobObject(job, 1);
+      if (child.hThread != IntPtr.Zero) CloseHandle(child.hThread);
+      if (child.hProcess != IntPtr.Zero) CloseHandle(child.hProcess);
+      CloseHandle(job);
     }
-    if (!started) throw new Win32Exception(error);
-    CloseHandle(child.hThread);
-    WaitForSingleObject(child.hProcess, 0xFFFFFFFF);
-    int code;
-    GetExitCodeProcess(child.hProcess, out code);
-    CloseHandle(child.hProcess);
-    return code;
   }
 }
 '@

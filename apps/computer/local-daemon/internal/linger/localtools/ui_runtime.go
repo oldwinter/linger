@@ -5,12 +5,15 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -62,9 +65,22 @@ type deliveredWindowFrame struct {
 	frameFingerprint
 }
 
+type viewportImageScope struct {
+	rect image.Rectangle
+	full bool
+}
+
 type retainedImage struct {
-	part   json.RawMessage
-	window deliveredWindowFrame
+	part          json.RawMessage
+	window        deliveredWindowFrame
+	rawBytes      []byte
+	sourceImageID string
+	logicalW      int
+	logicalH      int
+	deliveredW    int
+	deliveredH    int
+	viewportObs   string
+	viewportScope viewportImageScope
 }
 
 // uiExecution keeps script state for one Operation and execution lease.
@@ -82,24 +98,32 @@ type uiExecution struct {
 	blocked   map[string]bool
 	receipts  []uiDispatchReceipt
 	// driverFailed records that a driver call of this execution failed.
-	driverFailed   bool
-	lastDriverErr  error
-	lastDriverCode string
+	driverFailed       bool
+	lastDriverErr      error
+	lastDriverCode     string
+	lastDriverOccluder json.RawMessage
 	// browserDispatched records whether this execution dispatched a browser call
 	// past token validation; pure pre-dispatch JS throws keep an already
 	// delivered viewportObservation valid for the next retry.
-	browserDispatched   bool
-	viewportObservation string
-	viewportImageID     string
-	viewportDelivered   bool
+	browserDispatched      bool
+	visualTransformed      bool
+	viewportObservation    string
+	viewportImageIDs       map[string]viewportImageScope
+	viewportDelivered      bool
+	viewportDeliveredFull  bool
+	viewportDeliveredRects []image.Rectangle
 	// unknown keeps every unknown-outcome receipt for the Operation; a lost
 	// response or a reset must not hide which action may have applied.
-	unknown     []uiDispatchReceipt
-	lastResults map[string]json.RawMessage
-	images      map[string]retainedImage
-	delivered   deliveredWindowFrame
-	imageBytes  int
-	generation  uint64
+	unknown             []uiDispatchReceipt
+	lastResults         map[string]json.RawMessage
+	images              map[string]retainedImage
+	delivered           deliveredWindowFrame
+	imageBytes          int
+	zoomSourceBytes     int
+	zoomSourceOrder     []string
+	windowGeometries    map[string]windowGeometry
+	windowGeometryOrder []string
+	generation          uint64
 	// Loop guard across ui_exec calls (intentionally NOT cleared by ui_reset).
 	lastFailCodeHash string
 	lastFailErrSig   string
@@ -127,7 +151,7 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		return errors.New("managed UI JavaScript runtime is unavailable")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}}
+	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, goos: m.goos}
 	for _, endpoint := range endpoints {
 		if endpoint.Name != "computer" && endpoint.Name != "browser" {
 			cancel()
@@ -136,13 +160,13 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		u.endpoints[endpoint.Name] = endpoint
 	}
 	modules := filepath.Dir(filepath.Dir(filepath.Dir(m.options.PlaywrightEntry)))
-	engine, err := uiruntime.New(ctx, uiruntime.Options{NodePath: m.options.NodePath, QuickJSDirectory: filepath.Join(modules, "quickjs-wasi"), Dispatch: u.dispatch, Limits: uiruntime.Limits{MaxWallTime: 9 * time.Minute, MaxReturnedTextBytes: maxReturnedTextBytes}})
+	engine, err := uiruntime.New(ctx, uiruntime.Options{NodePath: m.options.NodePath, QuickJSDirectory: filepath.Join(modules, "quickjs-wasi"), Platform: u.targetOS(), Dispatch: u.dispatch, Limits: uiruntime.Limits{MaxWallTime: 9 * time.Minute, MaxReturnedTextBytes: maxReturnedTextBytes}})
 	if err != nil {
 		cancel()
 		return err
 	}
 	u.engine = engine
-	server, err := openToolServer(ctx, identity, unifiedUITools(), u.call, unifiedToolTimeout)
+	server, err := openToolServer(ctx, identity, unifiedUIToolsForOS(u.targetOS()), u.call, unifiedToolTimeout)
 	if err != nil {
 		return errors.Join(err, u.close())
 	}
@@ -157,13 +181,17 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 }
 
 func unifiedUITools() []tool {
+	return unifiedUIToolsForOS(runtime.GOOS)
+}
+
+func unifiedUIToolsForOS(goos string) []tool {
 	return []tool{
 		{
 			Name:        "ui_exec",
-			Description: uiExecDescription(runtime.GOOS),
+			Description: uiExecDescription(goos),
 			InputSchema: schema(map[string]any{
 				"code": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536, "description": "Async JavaScript body. Put repeated decisions in a for loop: inspect v.text, stop on completion or ambiguity, derive values from that view, then assign each awaited action back to v. " +
-					"Return what you read, e.g. return v.text. Do not yield between known stages. Single-step tasks need no loop."},
+					"Return what you read, e.g. return v (or extracted data). Do not yield between known stages. Single-step tasks need no loop."},
 				"timeout_ms": map[string]any{"type": "integer", "minimum": minUIExecutionBudget.Milliseconds(), "maximum": 540000},
 			}, "code"),
 		},
@@ -275,7 +303,9 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	u.driverFailed = false
 	u.lastDriverErr = nil
 	u.lastDriverCode = ""
+	u.lastDriverOccluder = nil
 	u.browserDispatched = false
+	u.visualTransformed = false
 	u.lastResults = map[string]json.RawMessage{}
 	u.syncImageGeneration(u.engine.Generation(), false)
 	result, err := u.engine.Exec(ctx, scheduling, input.Code)
@@ -285,7 +315,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	if len(u.receipts) > 0 {
 		u.anyDriverAction = true
 	}
-	hasRetainedImage := outputHasRetainedImage(result.Output)
+	hasRetainedImage := outputHasRetainedImage(result.Output) || u.visualTransformed
 	isPureHelp := u.helpCalled && isPureUIHelpScript(input.Code)
 	// console.log() and plain-text ui.emit() populate result.Output without
 	// executing any browser/desktop action; only driver receipts, retained
@@ -345,16 +375,27 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		summary["error"] = err.Error()
 		strippedErrMsg := stripAutoViewContext(err.Error())
 		errCode := ""
+		var errOccluder json.RawMessage
 		classErr := err
-		if u.driverFailed && u.lastDriverErr != nil {
+		trustedExpectation := normalizeBoundedExpectation(result.Expectation)
+		hasTrustedExpectation := len(trustedExpectation) > 0
+		if hasTrustedExpectation {
+			errCode = "COMPUTER_EXPECTATION_FAILED"
+		} else if u.driverFailed && u.lastDriverErr != nil {
 			driverMsg := strings.TrimSpace(u.lastDriverErr.Error())
 			if driverMsg != "" && strings.Contains(strippedErrMsg, driverMsg) {
 				classErr = u.lastDriverErr
 				errCode = u.lastDriverCode
+				errOccluder = u.lastDriverOccluder
 			}
 		}
 		if errCode == "" {
-			errCode = extractUIErrorCode(strippedErrMsg)
+			extracted := extractUIErrorCode(strippedErrMsg)
+			// Only the runtime's private expectation payload may establish
+			// COMPUTER_EXPECTATION_FAILED; plain guest throws keep generic error attribution.
+			if extracted != "COMPUTER_EXPECTATION_FAILED" {
+				errCode = extracted
+			}
 		}
 		if errCode == "" && isUnknownActionError(classErr) {
 			errCode = "COMPUTER_ACTION_UNKNOWN"
@@ -363,10 +404,17 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if errCode != "" {
 			summary["error_code"] = errCode
 		}
-		summary["last_results"] = compactLastResults(u.lastResults)
-		// A failed driver call, catalog miss, UI_NO_ACTION, or UI_LOOP_GUARD carries
-		// its own guidance; only a JavaScript runtime throw gets the concise script-fix hint.
-		if !u.driverFailed && errCode != "UI_NO_ACTION" && errCode != "UI_LOOP_GUARD" && errCode != "COMPUTER_KEYS_REFUSED" && !strings.Contains(strippedErrMsg, uiMethodUnavailablePrefix) {
+		if errCode == "COMPUTER_TARGET_OCCLUDED" && len(errOccluder) > 0 {
+			summary["occluder"] = json.RawMessage(errOccluder)
+		}
+		if hasTrustedExpectation {
+			summary["expectation"] = trustedExpectation
+		}
+		summary["last_results"] = compactLastResults(u.lastResults, hasTrustedExpectation)
+		// A failed driver call, catalog miss, expectation mismatch, UI_NO_ACTION, or
+		// UI_LOOP_GUARD carries its own guidance; only a JavaScript runtime throw gets
+		// the concise script-fix hint.
+		if !u.driverFailed && errCode != "UI_NO_ACTION" && errCode != "UI_LOOP_GUARD" && errCode != "COMPUTER_KEYS_REFUSED" && errCode != "COMPUTER_EXPECTATION_FAILED" && !strings.Contains(strippedErrMsg, uiMethodUnavailablePrefix) {
 			if stateReset {
 				summary["hint"] = "The script threw a JS error (not an OS permission problem or site block), and state was already reset—do not call ui_reset. Helpers: ui.page(url?) for browsers; ui.app(name) or ui.window(pid,window_id).observe() for desktop apps; ui.help() for schemas. Confirmed receipts already ran."
 			} else {
@@ -386,13 +434,15 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	expandedBytes := 0
 	hasImage := false
 	deliveredViewport := false
+	deliveredViewportFull := false
+	var deliveredViewportRects []image.Rectangle
 	lastWindow := u.delivered
 	emittedTextBytes := 0
 	expand := func(outputs []json.RawMessage) bool {
 		for _, output := range outputs {
 			var outputHasImage bool
 			candidate := lastWindow
-			parts, expandErr := u.expandContent(output, 0, &outputHasImage, &deliveredViewport, &candidate, &emittedTextBytes)
+			parts, expandErr := u.expandContent(output, 0, &outputHasImage, &deliveredViewport, &deliveredViewportFull, &deliveredViewportRects, &candidate, &emittedTextBytes)
 			for _, part := range parts {
 				expandedBytes += len(part)
 			}
@@ -439,9 +489,15 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		summary["value"] = dedupVal
 		shown = maps.Clone(summary)
 		shown["value"] = shownVal
+	} else if obsText, dedupVal, shownVal, ok := compactReturnedSoftExpect(result.Value); ok {
+		plain, _ := json.Marshal(map[string]string{"type": "text", "text": obsText})
+		content = append(content, plain)
+		summary["value"] = dedupVal
+		shown = maps.Clone(summary)
+		shown["value"] = shownVal
 	}
-	encoded, _ := json.Marshal(shown)
-	text, _ := json.Marshal(map[string]string{"type": "text", "text": string(encoded)})
+	encoded, _ := marshalJSONNoEscapeHTML(shown)
+	text, _ := marshalJSONNoEscapeHTML(map[string]string{"type": "text", "text": string(encoded)})
 	content = append(content, text)
 	reply := map[string]any{"isError": err != nil, "content": content}
 	// Codex gives the model structuredContent in place of content, which
@@ -449,23 +505,27 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	if !hasImage {
 		reply["structuredContent"] = summary
 	}
-	encodedReply, encodeErr := json.Marshal(reply)
+	encodedReply, encodeErr := marshalJSONNoEscapeHTML(reply)
 	if encodeErr == nil && err == nil {
 		u.delivered = lastWindow
 		if deliveredViewport {
 			u.viewportDelivered = true
+			u.viewportDeliveredFull = deliveredViewportFull
+			u.viewportDeliveredRects = deliveredViewportRects
 		}
 	} else {
 		if u.browserDispatched {
 			u.viewportObservation = ""
 			u.viewportDelivered = false
+			u.viewportDeliveredFull = false
+			u.viewportDeliveredRects = nil
 		}
 		if hasImage {
 			// A partial error response cannot establish which frames were shown.
 			u.delivered = deliveredWindowFrame{}
 		}
 	}
-	u.viewportImageID = ""
+	u.viewportImageIDs = nil
 	return encodedReply, encodeErr
 }
 
@@ -486,6 +546,10 @@ func decodeUI[T any](data []byte, result *T) error {
 // duplicate text parts already included in text, and returns the verbatim text
 // alongside deduplicated summary and shown JSON values.
 func compactReturnedObservation(raw json.RawMessage) (obsText string, dedupVal, shownVal json.RawMessage, ok bool) {
+	return compactReturnedObservationWithCap(raw, maxReturnedTextBytes, false, false)
+}
+
+func compactReturnedObservationWithCap(raw json.RawMessage, limit int, strictCap, redactSensitive bool) (obsText string, dedupVal, shownVal json.RawMessage, ok bool) {
 	if !bytes.HasPrefix(raw, []byte("{")) {
 		return "", nil, nil, false
 	}
@@ -504,10 +568,20 @@ func compactReturnedObservation(raw json.RawMessage) (obsText string, dedupVal, 
 	if !hasContent && !hasMeta && !hasWindow && !hasURL && len(obj) != 1 {
 		return "", nil, nil, false
 	}
-	cappedText := capReturnedText(obsText, maxReturnedTextBytes)
+	forceFocused := redactSensitive && hasFocusedSensitiveDesktopRowText(obsText)
+	effectiveText := obsText
+	if redactSensitive {
+		effectiveText = redactSensitiveSnapshotTextWithFocus(effectiveText, forceFocused)
+	}
+	var cappedText string
+	if strictCap {
+		cappedText = capReturnedTextStrict(effectiveText, limit)
+	} else {
+		cappedText = capReturnedText(effectiveText, limit)
+	}
 	dedupObj := maps.Clone(obj)
 	if cappedText != obsText {
-		dedupObj["text"], _ = json.Marshal(cappedText)
+		dedupObj["text"], _ = marshalJSONNoEscapeHTML(cappedText)
 	}
 	if hasContent {
 		var parts []json.RawMessage
@@ -520,39 +594,171 @@ func compactReturnedObservation(raw json.RawMessage) (obsText string, dedupVal, 
 				Type string `json:"type"`
 				Text string `json:"text"`
 			}
-			if json.Unmarshal(part, &textPart) == nil && textPart.Type == "text" && textPart.Text != "" && strings.Contains(obsText, textPart.Text) {
-				continue
+			if json.Unmarshal(part, &textPart) == nil && textPart.Type == "text" && textPart.Text != "" {
+				partText := textPart.Text
+				if redactSensitive {
+					partText = redactSensitiveSnapshotTextWithFocus(partText, forceFocused)
+				}
+				if strings.Contains(obsText, textPart.Text) || strings.Contains(effectiveText, partText) {
+					continue
+				}
+				if partText != textPart.Text {
+					if enc, err := marshalJSONNoEscapeHTML(map[string]string{"type": "text", "text": partText}); err == nil {
+						kept = append(kept, enc)
+						continue
+					}
+				}
 			}
 			kept = append(kept, part)
 		}
 		if len(kept) == 0 {
 			delete(dedupObj, "content")
 		} else {
-			dedupObj["content"], _ = json.Marshal(kept)
+			dedupObj["content"], _ = marshalJSONNoEscapeHTML(kept)
 		}
 	}
-	dedupEncoded, err := json.Marshal(dedupObj)
+	if redactSensitive {
+		if rawSC, hasSC := dedupObj["structuredContent"]; hasSC {
+			var scObj map[string]any
+			if json.Unmarshal(rawSC, &scObj) == nil && scObj != nil {
+				if _, changed := redactSensitiveAnyValue(scObj, false, forceFocused); changed {
+					if encSC, err := marshalJSONNoEscapeHTML(scObj); err == nil {
+						dedupObj["structuredContent"] = encSC
+					}
+				}
+			}
+		}
+		if rawMeta, hasMeta := dedupObj["_meta"]; hasMeta {
+			var metaObj map[string]any
+			if json.Unmarshal(rawMeta, &metaObj) == nil && metaObj != nil {
+				if redactSensitiveMetaMap(metaObj, forceFocused) {
+					if len(metaObj) == 0 {
+						delete(dedupObj, "_meta")
+					} else if encMeta, err := marshalJSONNoEscapeHTML(metaObj); err == nil {
+						dedupObj["_meta"] = encMeta
+					}
+				}
+			}
+		}
+	}
+	dedupEncoded, err := marshalJSONNoEscapeHTML(dedupObj)
 	if err != nil {
 		return "", nil, nil, false
 	}
 	shownObj := maps.Clone(dedupObj)
 	shownObj["text"] = json.RawMessage(`"returned text shown above"`)
-	shownEncoded, err := json.Marshal(shownObj)
+	shownEncoded, err := marshalJSONNoEscapeHTML(shownObj)
 	if err != nil {
 		return "", nil, nil, false
 	}
 	return cappedText, json.RawMessage(dedupEncoded), json.RawMessage(shownEncoded), true
 }
 
+func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// normalizeBoundedExpectation validates result.Expectation as a JSON object and
+// guarantees the final UTF-8 JSON encoding stays within 4096 bytes, falling back
+// to a minimal truncated diagnostic object instead of dropping the field.
+func normalizeBoundedExpectation(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !bytes.HasPrefix(trimmed, []byte("{")) || !json.Valid(trimmed) {
+		return nil
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(trimmed, &parsed); err != nil || parsed == nil {
+		return nil
+	}
+	if encoded, err := marshalJSONNoEscapeHTML(parsed); err == nil && len(encoded) <= 4096 {
+		return json.RawMessage(encoded)
+	}
+	minimal := map[string]any{
+		"expected":  map[string]any{"truncated": true},
+		"actual":    map[string]any{"truncated": true},
+		"diff":      []map[string]any{{"field": "expect", "expected": "[truncated]", "actual": "[truncated]"}},
+		"alerts":    []string{},
+		"truncated": true,
+	}
+	if elapsed, ok := parsed["elapsed_ms"]; ok {
+		minimal["elapsed_ms"] = elapsed
+	}
+	encoded, err := marshalJSONNoEscapeHTML(minimal)
+	if err != nil || len(encoded) > 4096 {
+		return json.RawMessage(`{"expected":{"truncated":true},"actual":{"truncated":true},"diff":[],"alerts":[],"truncated":true}`)
+	}
+	return json.RawMessage(encoded)
+}
+
+// compactReturnedSoftExpect detects a returned {ok, view, expected, ...} soft
+// expect result and applies the same 12 KiB output cap and text deduplication
+// to nested view.text that top-level returned views receive.
+func compactReturnedSoftExpect(raw json.RawMessage) (obsText string, dedupVal, shownVal json.RawMessage, ok bool) {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		return "", nil, nil, false
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return "", nil, nil, false
+	}
+	var okFlag bool
+	rawOK, hasOK := obj["ok"]
+	rawView, hasView := obj["view"]
+	_, hasExpected := obj["expected"]
+	if !hasOK || !hasView || !hasExpected || json.Unmarshal(rawOK, &okFlag) != nil {
+		return "", nil, nil, false
+	}
+	viewText, dedupView, shownView, matched := compactReturnedObservationWithCap(rawView, maxReturnedTextBytes, true, !okFlag)
+	if !matched {
+		return "", nil, nil, false
+	}
+	dedupObj := maps.Clone(obj)
+	dedupObj["view"] = dedupView
+	dedupEncoded, err := marshalJSONNoEscapeHTML(dedupObj)
+	if err != nil {
+		return "", nil, nil, false
+	}
+	shownObj := maps.Clone(obj)
+	shownObj["view"] = shownView
+	shownEncoded, err := marshalJSONNoEscapeHTML(shownObj)
+	if err != nil {
+		return "", nil, nil, false
+	}
+	return viewText, json.RawMessage(dedupEncoded), json.RawMessage(shownEncoded), true
+}
+
 func isWindowTreeText(text string) bool {
 	return strings.HasPrefix(text, "window_id=") || strings.HasPrefix(text, `Window "`)
 }
 
-func isImportantMiddleTreeLine(line string) bool {
+func isHighPriorityMiddleTreeLine(line string) bool {
 	return strings.Contains(line, "[focused]") ||
 		strings.Contains(line, "[selected]") ||
-		strings.Contains(line, "AXTextField") ||
-		strings.Contains(line, "AXComboBox") ||
+		strings.Contains(line, "[checked]") ||
+		strings.Contains(line, "[expanded]") ||
+		strings.Contains(line, "[active]") ||
+		strings.Contains(line, "[default]") ||
+		strings.Contains(line, " focused ") ||
+		strings.Contains(line, " focused]") ||
+		strings.Contains(line, " selected ") ||
+		strings.Contains(line, " selected]") ||
+		strings.Contains(line, "(focused") ||
+		strings.Contains(line, "(selected") ||
+		strings.Contains(line, "(checked") ||
+		strings.Contains(line, "(expanded") ||
+		strings.Contains(line, "(active") ||
+		strings.Contains(line, "(default") ||
+		strings.Contains(line, "id=OKButton") ||
+		strings.Contains(line, "id=CancelButton") ||
+		strings.Contains(line, "id=NewFolderButton") ||
+		strings.Contains(line, "id=saveAsNameTextField") ||
+		strings.Contains(line, "id=PathTextField") ||
 		strings.Contains(line, "AXSheet") ||
 		strings.Contains(line, "AXDefaultButton") ||
 		strings.Contains(line, `AXButton "Save`) ||
@@ -562,6 +768,12 @@ func isImportantMiddleTreeLine(line string) bool {
 		strings.Contains(line, `AXButton "New Folder"`) ||
 		strings.Contains(line, `Edit "File name`) ||
 		strings.Contains(line, `Button "Save"`)
+}
+
+func isImportantMiddleTreeLine(line string) bool {
+	return isHighPriorityMiddleTreeLine(line) ||
+		strings.Contains(line, "AXTextField") ||
+		strings.Contains(line, "AXComboBox")
 }
 
 // compactWindowTreeText keeps the window header and leading controls, high-signal
@@ -610,15 +822,34 @@ func compactWindowTreeText(text string, limit int) string {
 		return ""
 	}
 
-	var midKeep []string
+	keepFlags := make([]bool, tailStart-headEnd)
 	midBytes := 0
+	// Pass 1 reserves midBudget for stateful/dialog/action lines so long runs
+	// of ordinary AXTextField file rows cannot starve OKButton or selected rows.
+	for i := headEnd; i < tailStart; i++ {
+		line := lines[i]
+		if isHighPriorityMiddleTreeLine(line) && midBytes+len(line)+1 <= midBudget {
+			keepFlags[i-headEnd] = true
+			midBytes += len(line) + 1
+		}
+	}
+	for i := headEnd; i < tailStart; i++ {
+		if keepFlags[i-headEnd] {
+			continue
+		}
+		line := lines[i]
+		if isImportantMiddleTreeLine(line) && midBytes+len(line)+1 <= midBudget {
+			keepFlags[i-headEnd] = true
+			midBytes += len(line) + 1
+		}
+	}
+	var midKeep []string
 	omittedLines := 0
 	omittedBytes := 0
 	for i := headEnd; i < tailStart; i++ {
 		line := lines[i]
-		if isImportantMiddleTreeLine(line) && midBytes+len(line)+1 <= midBudget {
+		if keepFlags[i-headEnd] {
 			midKeep = append(midKeep, line)
-			midBytes += len(line) + 1
 			continue
 		}
 		omittedLines++
@@ -670,18 +901,409 @@ func capReturnedText(text string, limit int) string {
 	return text[:cut] + fmt.Sprintf("\n...(truncated %d bytes; inspect deeper lines via v.text inside ui_exec)", len(text)-cut)
 }
 
-func compactLastResults(results map[string]json.RawMessage) map[string]json.RawMessage {
+// capReturnedTextStrict guarantees the returned string including its truncation
+// notice fits within limit UTF-8 bytes.
+func capReturnedTextStrict(text string, limit int) string {
+	if limit <= 0 || len(text) <= limit {
+		return text
+	}
+	if limit >= 1024 && isWindowTreeText(text) {
+		if compacted := compactWindowTreeText(text, limit); compacted != "" && len(compacted) <= limit {
+			return compacted
+		}
+	}
+	suffixFor := func(omitted int) string {
+		return fmt.Sprintf("\n...(truncated %d bytes; inspect deeper lines via v.text inside ui_exec)", omitted)
+	}
+	maxSuffix := len(suffixFor(len(text)))
+	bodyLimit := limit - maxSuffix
+	if bodyLimit <= 0 {
+		cut := limit
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		return text[:cut]
+	}
+	cut := bodyLimit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	if nl := strings.LastIndexByte(text[:cut], '\n'); nl > bodyLimit/2 {
+		cut = nl
+	}
+	suffix := suffixFor(len(text) - cut)
+	for cut > 0 && cut+len(suffix) > limit {
+		cut--
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		suffix = suffixFor(len(text) - cut)
+	}
+	return text[:cut] + suffix
+}
+
+var (
+	uiSensitiveFieldPattern  = regexp.MustCompile(`(?i)\b(?:password|passwd|passcode|secret|otp|pin|cvv|cvc|token|api[\s_-]?key|access[\s_-]?key|private[\s_-]?key|auth[\s_-]?key|credit[\s_-]?card|card[\s_-]?number|security[\s_-]?code|ssn|credentials?|axsecuretextfield|password\s+text)\b`)
+	uiQuotedStringPattern    = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+	uiSingleQuotedListItem   = regexp.MustCompile(`^(\s*-\s+)'(?:[^']|'')*'(\s*)$`)
+	uiFocusedAttrPattern     = regexp.MustCompile(`(?i)(?:\(|\[)[^)\]]*\bfocused\b[^)\]]*(?:\)|\])`)
+	uiDesktopEqValPattern    = regexp.MustCompile(`(\s=\s+)("(?:[^"\\]|\\.)*"|[^\s()\[\]]+)`)
+	uiDesktopAttrValPattern  = regexp.MustCompile(`(\bvalue=)("(?:[^"\\]|\\.)*"|[^\s\]]+)`)
+	uiDesktopRowHeaderPrefix = regexp.MustCompile(`^(\s*(?:[-+~]\s+)?\[\d+\]\*?\s+[^\s"=(\[\]]+(?:\s+(?:menu\s+item|button|box|item|tab|bar|cell|text))?)(?:\s+("(?:[^"\\]|\\.)*"))?`)
+)
+
+func redactPageLineScalar(line string) string {
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+	}
+	prefix := line[:indent]
+	body := line[indent:]
+	if !strings.HasPrefix(body, "- ") {
+		return line
+	}
+	if strings.HasPrefix(body, "- '") {
+		idx := 3
+		for idx < len(body) {
+			if body[idx] == '\'' {
+				if idx+1 < len(body) && body[idx+1] == '\'' {
+					idx += 2
+					continue
+				}
+				break
+			}
+			idx++
+		}
+		if idx+1 < len(body) && body[idx+1] == ':' && strings.TrimSpace(body[idx+2:]) != "" {
+			return prefix + body[:idx+2] + " [redacted]"
+		}
+		return line
+	}
+	inQuotes := false
+	esc := false
+	brackets := 0
+	for i := 2; i < len(body); i++ {
+		ch := body[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if inQuotes {
+			if ch == '\\' {
+				esc = true
+			} else if ch == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inQuotes = true
+		case '[':
+			brackets++
+		case ']':
+			if brackets > 0 {
+				brackets--
+			}
+		case ':':
+			if brackets == 0 && strings.TrimSpace(body[i+1:]) != "" {
+				return prefix + body[:i+1] + " [redacted]"
+			}
+			if brackets == 0 {
+				return line
+			}
+		}
+	}
+	return line
+}
+
+func pageLineHeaderBeforeColon(trimmed string) string {
+	if !strings.HasPrefix(trimmed, "- ") {
+		return ""
+	}
+	body := trimmed[2:]
+	if strings.HasPrefix(body, "'") {
+		idx := 1
+		for idx < len(body) {
+			if body[idx] == '\'' {
+				if idx+1 < len(body) && body[idx+1] == '\'' {
+					idx += 2
+					continue
+				}
+				return body[1:idx]
+			}
+			idx++
+		}
+		return body
+	}
+	inQuotes := false
+	esc := false
+	brackets := 0
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if inQuotes {
+			if ch == '\\' {
+				esc = true
+			} else if ch == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inQuotes = true
+		case '[':
+			brackets++
+		case ']':
+			if brackets > 0 {
+				brackets--
+			}
+		case ':':
+			if brackets == 0 {
+				return body[:i]
+			}
+		}
+	}
+	return body
+}
+
+func redactSensitiveJSONObjectMap(obj map[string]any, force, forceFocused bool) bool {
+	changed := false
+	role, _ := obj["role"].(string)
+	name, _ := obj["name"].(string)
+	label, _ := obj["label"].(string)
+	desc, _ := obj["description"].(string)
+	id, _ := obj["id"].(string)
+	winTitle, _ := obj["window"].(string)
+	title, _ := obj["title"].(string)
+	sens := force || uiSensitiveFieldPattern.MatchString(role+" "+name+" "+label+" "+desc+" "+id)
+	if sens {
+		for _, field := range []string{"value", "text_tail", "text"} {
+			if s, ok := obj[field].(string); ok && s != "" && s != "[redacted]" {
+				obj[field] = "[redacted]"
+				changed = true
+			}
+		}
+	}
+	winSens := force || uiSensitiveFieldPattern.MatchString(winTitle+" "+title)
+	if focused, ok := obj["focused"].(map[string]any); ok {
+		if redactSensitiveJSONObjectMap(focused, winSens || forceFocused, false) {
+			changed = true
+		}
+	}
+	if elements, ok := obj["elements"].([]any); ok {
+		for _, item := range elements {
+			if elem, ok := item.(map[string]any); ok {
+				if redactSensitiveJSONObjectMap(elem, winSens, false) {
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func hasFocusedSensitiveDesktopRowText(text string) bool {
+	if text == "" || strings.Contains(text, "### Snapshot") || strings.Contains(text, "[ref=") {
+		return false
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if uiFocusedAttrPattern.MatchString(line) && uiDesktopRowHeaderPrefix.MatchString(line) && uiSensitiveFieldPattern.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactSensitiveSnapshotText(text string) string {
+	return redactSensitiveSnapshotTextWithFocus(text, false)
+}
+
+func redactSensitiveSnapshotTextWithFocus(text string, forceFocused bool) string {
+	if text == "" {
+		return text
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	sensitiveIndent := -1
+	isPage := strings.Contains(text, "### Snapshot") || strings.Contains(text, "[ref=")
+	hasFocusedSensitiveRow := forceFocused || (!isPage && hasFocusedSensitiveDesktopRowText(text))
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+			var obj map[string]any
+			if json.Unmarshal([]byte(trimmed), &obj) == nil && obj != nil {
+				if redactSensitiveJSONObjectMap(obj, false, hasFocusedSensitiveRow) {
+					if enc, err := marshalJSONNoEscapeHTML(obj); err == nil {
+						lines[i] = string(enc)
+					}
+				}
+			}
+			continue
+		}
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' {
+			indent++
+		}
+		if sensitiveIndent >= 0 && trimmed != "" && indent <= sensitiveIndent {
+			sensitiveIndent = -1
+		}
+		if isPage {
+			if sensitiveIndent >= 0 {
+				redacted := redactPageLineScalar(line)
+				redacted = uiQuotedStringPattern.ReplaceAllString(redacted, `"[redacted]"`)
+				redacted = uiSingleQuotedListItem.ReplaceAllString(redacted, `$1'[redacted]'$2`)
+				lines[i] = redacted
+				continue
+			}
+			if strings.HasPrefix(trimmed, "- ") {
+				header := pageLineHeaderBeforeColon(trimmed)
+				if header != "" && uiSensitiveFieldPattern.MatchString(header) {
+					sensitiveIndent = indent
+					lines[i] = redactPageLineScalar(line)
+				}
+			}
+			continue
+		}
+		if sensitiveIndent >= 0 {
+			redacted := uiDesktopEqValPattern.ReplaceAllString(line, `$1"[redacted]"`)
+			redacted = uiDesktopAttrValPattern.ReplaceAllString(redacted, `$1[redacted]`)
+			redacted = uiQuotedStringPattern.ReplaceAllString(redacted, `"[redacted]"`)
+			lines[i] = redacted
+			continue
+		}
+		if m := uiDesktopRowHeaderPrefix.FindStringSubmatch(line); m != nil && uiSensitiveFieldPattern.MatchString(line) {
+			sensitiveIndent = indent
+			redacted := uiDesktopEqValPattern.ReplaceAllString(line, `$1"[redacted]"`)
+			redacted = uiDesktopAttrValPattern.ReplaceAllString(redacted, `$1[redacted]`)
+			lines[i] = redacted
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func redactSensitiveAnyValue(val any, force, forceFocused bool) (any, bool) {
+	switch typed := val.(type) {
+	case string:
+		if force {
+			if typed != "" && typed != "[redacted]" {
+				return "[redacted]", true
+			}
+			return typed, false
+		}
+		next := redactSensitiveSnapshotTextWithFocus(typed, forceFocused)
+		if next == typed {
+			trimmed := strings.TrimSpace(typed)
+			if strings.HasPrefix(trimmed, "- ") && !uiDesktopRowHeaderPrefix.MatchString(trimmed) {
+				if header := pageLineHeaderBeforeColon(trimmed); header != "" && uiSensitiveFieldPattern.MatchString(header) {
+					next = redactPageLineScalar(typed)
+				}
+			}
+		}
+		return next, next != typed
+	case []any:
+		changed := false
+		for i, item := range typed {
+			next, itemChanged := redactSensitiveAnyValue(item, force, forceFocused)
+			if itemChanged {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := redactSensitiveJSONObjectMap(typed, force, forceFocused)
+		for k, item := range typed {
+			keySens := force || uiSensitiveFieldPattern.MatchString(k)
+			next, itemChanged := redactSensitiveAnyValue(item, keySens, forceFocused)
+			if itemChanged {
+				typed[k] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return val, false
+	}
+}
+
+func redactSensitiveMetaMap(meta map[string]any, forceFocused bool) bool {
+	if meta == nil {
+		return false
+	}
+	changed := false
+	if _, ok := meta["viewportScope"]; ok {
+		delete(meta, "viewportScope")
+		changed = true
+	}
+	if _, ok := meta["frameURLs"]; ok {
+		delete(meta, "frameURLs")
+		changed = true
+	}
+	if _, nestedChanged := redactSensitiveAnyValue(meta, false, forceFocused); nestedChanged {
+		changed = true
+	}
+	return changed
+}
+
+func redactSensitiveLastResultObject(obj map[string]any) {
+	forceFocused := false
+	if t, ok := obj["text"].(string); ok && hasFocusedSensitiveDesktopRowText(t) {
+		forceFocused = true
+	}
+	if parts, ok := obj["content"].([]any); ok {
+		for _, p := range parts {
+			if part, ok := p.(map[string]any); ok {
+				if t, ok := part["text"].(string); ok && hasFocusedSensitiveDesktopRowText(t) {
+					forceFocused = true
+					break
+				}
+			}
+		}
+		for i, p := range parts {
+			part, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := part["text"].(string); ok && t != "" {
+				part["text"] = redactSensitiveSnapshotTextWithFocus(t, forceFocused)
+				parts[i] = part
+			}
+		}
+		obj["content"] = parts
+	}
+	if t, ok := obj["text"].(string); ok && t != "" {
+		obj["text"] = redactSensitiveSnapshotTextWithFocus(t, forceFocused)
+	}
+	if sc, ok := obj["structuredContent"].(map[string]any); ok {
+		redactSensitiveAnyValue(sc, false, forceFocused)
+	}
+	if meta, ok := obj["_meta"].(map[string]any); ok {
+		redactSensitiveMetaMap(meta, forceFocused)
+		if len(meta) == 0 {
+			delete(obj, "_meta")
+		}
+	}
+}
+
+func compactLastResults(results map[string]json.RawMessage, redactSensitive bool) map[string]json.RawMessage {
 	if len(results) == 0 {
 		return results
 	}
 	out := make(map[string]json.RawMessage, len(results))
 	for k, raw := range results {
-		if len(raw) <= maxLastResultTextBytes {
+		if !redactSensitive && len(raw) <= maxLastResultTextBytes {
 			out[k] = raw
 			continue
 		}
 		var obj map[string]any
-		if json.Unmarshal(raw, &obj) == nil {
+		if json.Unmarshal(raw, &obj) == nil && obj != nil {
+			if redactSensitive {
+				redactSensitiveLastResultObject(obj)
+			}
 			if parts, ok := obj["content"].([]any); ok {
 				for i, p := range parts {
 					part, ok := p.(map[string]any)
@@ -695,14 +1317,26 @@ func compactLastResults(results map[string]json.RawMessage) map[string]json.RawM
 				}
 				obj["content"] = parts
 			}
-			if encoded, err := json.Marshal(obj); err == nil && len(encoded) <= maxLastResultTextBytes*3 {
-				out[k] = encoded
+			if encoded, err := marshalJSONNoEscapeHTML(obj); err == nil {
+				if len(encoded) <= maxLastResultTextBytes*3 {
+					out[k] = encoded
+					continue
+				}
+				preview, _ := marshalJSONNoEscapeHTML(map[string]any{
+					"truncated": true,
+					"preview":   capReturnedText(string(encoded), maxLastResultTextBytes),
+				})
+				out[k] = preview
 				continue
 			}
 		}
-		preview, _ := json.Marshal(map[string]any{
+		rawStr := string(raw)
+		if redactSensitive {
+			rawStr = redactSensitiveSnapshotText(rawStr)
+		}
+		preview, _ := marshalJSONNoEscapeHTML(map[string]any{
 			"truncated": true,
-			"preview":   capReturnedText(string(raw), maxLastResultTextBytes),
+			"preview":   capReturnedText(rawStr, maxLastResultTextBytes),
 		})
 		out[k] = preview
 	}
@@ -762,9 +1396,102 @@ func stripAutoViewContext(message string) string {
 }
 
 var uiErrorCodePattern = regexp.MustCompile(`\b(?:COMPUTER|BROWSER|UI|FILE_URL)_[A-Z0-9_]+\b`)
+var exactUIErrorCodePattern = regexp.MustCompile(`^(?:COMPUTER|BROWSER|UI|FILE_URL)_[A-Z0-9_]+$`)
+
+func exactUIErrorCode(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if exactUIErrorCodePattern.MatchString(trimmed) {
+		return trimmed
+	}
+	return ""
+}
+
+func escalationSeverity(escalation string) int {
+	switch escalation {
+	case "stop":
+		return 4
+	case "ask_user":
+		return 3
+	case "use_different_tool":
+		return 2
+	default:
+		return 1
+	}
+}
 
 func extractUIErrorCode(message string) string {
-	return uiErrorCodePattern.FindString(stripAutoViewContext(message))
+	matches := uiErrorCodePattern.FindAllString(stripAutoViewContext(message), -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	best := matches[0]
+	bestRank := escalationSeverity(classifyUIEscalation(nil, best))
+	for _, cand := range matches[1:] {
+		if rank := escalationSeverity(classifyUIEscalation(nil, cand)); rank > bestRank {
+			best = cand
+			bestRank = rank
+		}
+	}
+	return best
+}
+
+type uiOccluderAction struct {
+	Role string `json:"role,omitempty"`
+	Name string `json:"name,omitempty"`
+	Ref  string `json:"ref,omitempty"`
+}
+
+type uiOccluder struct {
+	Role       string             `json:"role,omitempty"`
+	Name       string             `json:"name,omitempty"`
+	Ref        string             `json:"ref,omitempty"`
+	Tag        string             `json:"tag,omitempty"`
+	DialogRole string             `json:"dialog_role,omitempty"`
+	DialogName string             `json:"dialog_name,omitempty"`
+	DialogRef  string             `json:"dialog_ref,omitempty"`
+	Actions    []uiOccluderAction `json:"actions,omitempty"`
+}
+
+func parseValidatedOccluder(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > 4096 || trimmed[0] != '{' {
+		return nil
+	}
+	var parsed uiOccluder
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return nil
+	}
+	parsed.Role = strings.TrimSpace(parsed.Role)
+	parsed.Name = strings.TrimSpace(parsed.Name)
+	parsed.Ref = strings.TrimSpace(parsed.Ref)
+	parsed.Tag = strings.TrimSpace(parsed.Tag)
+	parsed.DialogRole = strings.TrimSpace(parsed.DialogRole)
+	parsed.DialogName = strings.TrimSpace(parsed.DialogName)
+	parsed.DialogRef = strings.TrimSpace(parsed.DialogRef)
+	if parsed.Role == "" {
+		return nil
+	}
+	if len(parsed.Actions) > 0 {
+		validActions := make([]uiOccluderAction, 0, min(len(parsed.Actions), 3))
+		for _, act := range parsed.Actions {
+			act.Role = strings.TrimSpace(act.Role)
+			act.Name = strings.TrimSpace(act.Name)
+			act.Ref = strings.TrimSpace(act.Ref)
+			if act.Role == "" {
+				continue
+			}
+			validActions = append(validActions, act)
+			if len(validActions) == 3 {
+				break
+			}
+		}
+		parsed.Actions = validActions
+	}
+	encoded, err := json.Marshal(parsed)
+	if err != nil || len(encoded) > 4096 {
+		return nil
+	}
+	return encoded
 }
 
 func isUnknownActionError(err error) bool {
@@ -829,6 +1556,7 @@ func classifyUIEscalation(err error, code string) string {
 			code == "COMPUTER_TARGET_REQUIRED",
 			code == "COMPUTER_TARGET_NOT_FOUND",
 			code == "COMPUTER_TARGET_AMBIGUOUS",
+			code == "COMPUTER_TARGET_OCCLUDED",
 			code == "COMPUTER_TARGET_UNREADABLE",
 			code == "COMPUTER_WINDOW_NOT_FOUND",
 			code == "COMPUTER_WINDOW_AMBIGUOUS",
@@ -838,7 +1566,8 @@ func classifyUIEscalation(err error, code string) string {
 			code == "COMPUTER_MULTI_APP_SCRIPT",
 			code == "COMPUTER_VIEW_UNAVAILABLE",
 			code == "COMPUTER_TAB_CHANGED",
-			code == "COMPUTER_DEEPLINK_BLOCKED":
+			code == "COMPUTER_DEEPLINK_BLOCKED",
+			code == "COMPUTER_EXPECTATION_FAILED":
 			return "retry"
 		}
 	}
@@ -871,11 +1600,13 @@ func normalizeUIErrorSignature(message string) string {
 
 func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output json.RawMessage, err error) {
 	structuredCode := ""
+	var structuredOccluder json.RawMessage
 	skipDriverFailed := false
 	defer func() {
 		if err != nil && !skipDriverFailed {
 			u.driverFailed = true
 			u.lastDriverErr = err
+			u.lastDriverOccluder = structuredOccluder
 			if structuredCode != "" {
 				u.lastDriverCode = structuredCode
 			} else if code := extractUIErrorCode(err.Error()); code != "" {
@@ -894,6 +1625,10 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	if call.Namespace == "help" {
 		u.helpCalled = true
 		return u.help(ctx, call.Method)
+	}
+	if call.Namespace == "visual" {
+		skipDriverFailed = true
+		return u.handleVisualCall(call.Method, call.Arguments)
 	}
 	endpoint, ok := u.endpoints[call.Namespace]
 	if !ok {
@@ -929,7 +1664,31 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	// Consume the previous observation on any browser call that proceeds to
 	// dispatch. A bound call rejected before dispatch with a mismatched token
 	// never reaches the browser and must not consume a different valid token.
+	if call.Namespace == "browser" && validObject {
+		if rawScope, hasScope := object["scope"]; hasScope {
+			var scopeVal string
+			if json.Unmarshal(rawScope, &scopeVal) == nil && (scopeVal == "viewport" || scopeVal == "full") {
+				if !catalogMethodSupportsStringEnumValue(methods, name, "scope", scopeVal) {
+					delete(object, "scope")
+					if encodedArgs, marshalErr := json.Marshal(object); marshalErr == nil {
+						call.Arguments = encodedArgs
+					}
+				}
+			}
+		}
+	}
+	if call.Namespace == "browser" && name == "browser_click" && validObject && hasTrueBoolArg(object, "force") {
+		if !catalogMethodSupportsBoolProperty(methods, "browser_click", "force") {
+			u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
+			structuredCode = "COMPUTER_UNAVAILABLE"
+			return nil, classifiedUIError{
+				err:       uiruntime.WithErrorCode(errors.New("COMPUTER_UNAVAILABLE: connected browser driver does not advertise browser_click force capability; dismiss the occluding overlay or update the browser driver"), "COMPUTER_UNAVAILABLE"),
+				sentinels: []error{uiruntime.ErrNoAutoContext},
+			}
+		}
+	}
 	if call.Namespace == "browser" {
+		rawCallArgs := call.Arguments
 		token, bound := object["expectedObservation"]
 		if call.Method == "mouse_click_xy" && !bound {
 			if u.viewportObservation == "" || !u.viewportDelivered {
@@ -947,8 +1706,20 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 				return nil, errViewportExpired
 			}
 		}
+		if call.Method == "mouse_click_xy" {
+			x, y, canonicalArgs, parseErr := parseStrictMouseClickXY(rawCallArgs, u.viewportObservation)
+			if parseErr != nil {
+				u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
+				return nil, parseErr
+			}
+			if !u.viewportDeliveredFull && !pointInAnyRect(x, y, u.viewportDeliveredRects) {
+				u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
+				return nil, errors.New("click coordinates fall outside the delivered zoomed viewport region; capture the full viewport or zoom into the target region first")
+			}
+			call.Arguments = canonicalArgs
+		}
 		u.browserDispatched = true
-		u.viewportObservation, u.viewportImageID, u.viewportDelivered = "", "", false
+		u.viewportObservation, u.viewportImageIDs, u.viewportDelivered, u.viewportDeliveredFull, u.viewportDeliveredRects = "", nil, false, false, nil
 	}
 	if call.Namespace == "computer" && name == "launch_app" {
 		var launchArgs map[string]any
@@ -1011,8 +1782,11 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		return nil, classifiedUIError{err: errors.New("COMPUTER_ACTION_UNKNOWN: UI tool returned an invalid result; outcome unknown"), sentinels: []error{errUnknownActionOutcome}}
 	}
 	var structured struct {
-		Outcome string `json:"outcome"`
-		Code    string `json:"code"`
+		Outcome     string          `json:"outcome"`
+		Code        string          `json:"code"`
+		Occluder    json.RawMessage `json:"occluder"`
+		Snapshot    string          `json:"snapshot"`
+		ErrorReason string          `json:"error_reason"`
 	}
 	_ = json.Unmarshal(envelope.Structured, &structured)
 	coordinate := name == "browser_mouse_click_xy"
@@ -1025,7 +1799,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		u.receipts[index].Status = "confirmed"
 		return json.RawMessage(`{"content":[{"type":"text","text":"Click delivered; viewport observation unavailable."}],"visual_status":"unavailable"}`), nil
 	}
-	if envelope.IsError || (coordinate && structured.Outcome == "not_dispatched") {
+	if envelope.IsError || structured.Outcome == "not_dispatched" {
 		u.receipts[index].Status = "failed"
 		if structured.Outcome == "not_dispatched" {
 			u.receipts[index].Status = "not_dispatched"
@@ -1039,10 +1813,27 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		if len(text) > 4000 {
 			text = text[:4000]
 		}
-		if code := extractUIErrorCode(structured.Code); code != "" {
+		if code := exactUIErrorCode(structured.Code); code != "" {
 			structuredCode = code
 		}
-		return nil, fmt.Errorf("UI tool failed: %s", text)
+		if call.Namespace == "browser" && name == "browser_click" && structuredCode == "COMPUTER_TARGET_OCCLUDED" {
+			structuredOccluder = parseValidatedOccluder(structured.Occluder)
+		}
+		var callErr error = fmt.Errorf("UI tool failed: %s", text)
+		if structured.ErrorReason == "front_window_blocked" {
+			callErr = classifiedUIError{err: callErr, sentinels: []error{uiruntime.ErrFrontWindowBlocked}}
+		}
+		if structuredCode != "" {
+			callErr = uiruntime.WithErrorCode(callErr, structuredCode)
+		}
+		if call.Namespace == "browser" && name == "browser_click" && structuredCode == "COMPUTER_TARGET_OCCLUDED" && strings.TrimSpace(structured.Snapshot) != "" {
+			snap := strings.TrimSpace(structured.Snapshot)
+			if len(snap) > 16384 {
+				snap = snap[:16384]
+			}
+			callErr = uiruntime.WithErrorSnapshot(callErr, snap)
+		}
+		return nil, callErr
 	}
 	u.receipts[index].Status = "confirmed"
 	delete(u.lastResults, endpoint.Name)
@@ -1074,10 +1865,119 @@ func hasRawArrayValue(object map[string]json.RawMessage, key string) bool {
 	return len(trimmed) > 0 && trimmed[0] == '['
 }
 
+func hasTrueBoolArg(object map[string]json.RawMessage, key string) bool {
+	raw, ok := object[key]
+	if !ok {
+		return false
+	}
+	var flag bool
+	return json.Unmarshal(raw, &flag) == nil && flag
+}
+
 func catalogHasMethod(methods []tool, name string) bool {
 	for _, method := range methods {
 		if method.Name == name {
 			return true
+		}
+	}
+	return false
+}
+
+func catalogMethodSupportsStringEnumValue(methods []tool, methodName, propName, value string) bool {
+	for _, method := range methods {
+		if method.Name != methodName || len(method.InputSchema) == 0 {
+			continue
+		}
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		}
+		if json.Unmarshal(method.InputSchema, &schema) != nil {
+			return false
+		}
+		raw, ok := schema.Properties[propName]
+		if !ok {
+			return false
+		}
+		var propSchema struct {
+			Type  any     `json:"type"`
+			Const *string `json:"const"`
+			Enum  []any   `json:"enum"`
+		}
+		if json.Unmarshal(raw, &propSchema) != nil {
+			return false
+		}
+		if propSchema.Const != nil {
+			return *propSchema.Const == value
+		}
+		if len(propSchema.Enum) > 0 {
+			for _, item := range propSchema.Enum {
+				if s, isStr := item.(string); isStr && s == value {
+					return true
+				}
+			}
+			return false
+		}
+		switch t := propSchema.Type.(type) {
+		case string:
+			return t == "string"
+		case []any:
+			for _, item := range t {
+				if s, isStr := item.(string); isStr && s == "string" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func catalogMethodSupportsBoolProperty(methods []tool, methodName, propName string) bool {
+	for _, method := range methods {
+		if method.Name != methodName || len(method.InputSchema) == 0 {
+			continue
+		}
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		}
+		if json.Unmarshal(method.InputSchema, &schema) != nil {
+			return false
+		}
+		raw, ok := schema.Properties[propName]
+		if !ok {
+			return false
+		}
+		var propSchema struct {
+			Type  any   `json:"type"`
+			Const *bool `json:"const"`
+			Enum  []any `json:"enum"`
+		}
+		if json.Unmarshal(raw, &propSchema) != nil {
+			return false
+		}
+		if propSchema.Const != nil {
+			return *propSchema.Const
+		}
+		if len(propSchema.Enum) > 0 {
+			for _, item := range propSchema.Enum {
+				if b, isBool := item.(bool); isBool && b {
+					return true
+				}
+			}
+			return false
+		}
+		switch t := propSchema.Type.(type) {
+		case string:
+			return t == "boolean"
+		case []any:
+			for _, item := range t {
+				if s, isStr := item.(string); isStr && s == "boolean" {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
 		}
 	}
 	return false
@@ -1183,13 +2083,17 @@ func (u *uiExecution) syncImageGeneration(generation uint64, preserveViewport bo
 		return
 	}
 	u.generation = generation
-	u.viewportImageID = ""
+	u.viewportImageIDs = nil
 	if !preserveViewport {
-		u.viewportObservation, u.viewportDelivered = "", false
+		u.viewportObservation, u.viewportDelivered, u.viewportDeliveredFull, u.viewportDeliveredRects = "", false, false, nil
 	}
 	u.images = map[string]retainedImage{}
 	u.delivered = deliveredWindowFrame{}
 	u.imageBytes = 0
+	u.zoomSourceBytes = 0
+	u.zoomSourceOrder = nil
+	u.windowGeometries = nil
+	u.windowGeometryOrder = nil
 }
 
 func (u *uiExecution) availableNamespaces() []string {
@@ -1404,16 +2308,314 @@ func (u *uiExecution) rpc(ctx context.Context, endpoint mcpproxy.ToolEndpoint, m
 	return envelope.Result, nil
 }
 
-func (u *uiExecution) retainImages(raw json.RawMessage, call uiruntime.Call) (json.RawMessage, error) {
-	if call.Namespace == "browser" {
-		raw = compactScreenshots(raw)
+func pointInAnyRect(x, y int, rects []image.Rectangle) bool {
+	for _, r := range rects {
+		if x >= r.Min.X && x < r.Max.X && y >= r.Min.Y && y < r.Max.Y {
+			return true
+		}
 	}
+	return false
+}
+
+const maxRetainedWindowGeometries = 16
+
+// parseStrictMouseClickXY validates top-level mouse_click_xy JSON arguments
+// with exact case-sensitive key uniqueness (rejecting mixed-case aliases such
+// as "X"/"Y" or duplicate keys) and rebuilds canonical lowercase arguments so
+// the driver receives the exact coordinates verified against delivered crops.
+func parseStrictMouseClickXY(raw json.RawMessage, expectedObs string) (int, int, json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return 0, 0, nil, errors.New("mouse_click_xy arguments must be a JSON object")
+	}
+	seenExact := map[string]bool{}
+	seenFold := map[string]string{}
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		keyTok, kErr := dec.Token()
+		if kErr != nil {
+			return 0, 0, nil, errors.New("invalid mouse_click_xy arguments")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return 0, 0, nil, errors.New("invalid mouse_click_xy argument key")
+		}
+		lower := strings.ToLower(key)
+		if seenExact[key] {
+			return 0, 0, nil, fmt.Errorf("duplicate mouse_click_xy field %q", key)
+		}
+		if prev, dupFold := seenFold[lower]; dupFold {
+			return 0, 0, nil, fmt.Errorf("ambiguous mouse_click_xy fields %q and %q", prev, key)
+		}
+		if (lower == "x" && key != "x") || (lower == "y" && key != "y") || (lower == "expectedobservation" && key != "expectedObservation") {
+			return 0, 0, nil, fmt.Errorf("mouse_click_xy field %q must use canonical casing", key)
+		}
+		seenExact[key] = true
+		seenFold[lower] = key
+		var val json.RawMessage
+		if vErr := dec.Decode(&val); vErr != nil {
+			return 0, 0, nil, errors.New("invalid mouse_click_xy field value")
+		}
+		fields[key] = val
+	}
+	if endTok, endErr := dec.Token(); endErr != nil || endTok != json.Delim('}') {
+		return 0, 0, nil, errors.New("malformed mouse_click_xy arguments")
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return 0, 0, nil, errors.New("trailing data in mouse_click_xy arguments")
+	}
+	parseCoord := func(key string) (int, error) {
+		rawVal, ok := fields[key]
+		if !ok {
+			return 0, fmt.Errorf("mouse_click_xy requires integer %q", key)
+		}
+		trimmed := bytes.TrimSpace(rawVal)
+		if len(trimmed) == 0 || trimmed[0] == '"' {
+			return 0, fmt.Errorf("mouse_click_xy %q must be a nonnegative JSON integer", key)
+		}
+		d := json.NewDecoder(bytes.NewReader(trimmed))
+		d.UseNumber()
+		tok, err := d.Token()
+		num, isNum := tok.(json.Number)
+		if err != nil || !isNum || d.Decode(new(any)) != io.EOF {
+			return 0, fmt.Errorf("mouse_click_xy %q must be a nonnegative JSON integer", key)
+		}
+		v, err := strconv.ParseInt(num.String(), 10, 64)
+		if err != nil || v < 0 || v > math.MaxInt32 {
+			return 0, fmt.Errorf("mouse_click_xy %q must be a nonnegative JSON integer", key)
+		}
+		return int(v), nil
+	}
+	x, err := parseCoord("x")
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	y, err := parseCoord("y")
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	fields["x"], _ = json.Marshal(x)
+	fields["y"], _ = json.Marshal(y)
+	if expectedObs != "" {
+		fields["expectedObservation"], _ = json.Marshal(expectedObs)
+	}
+	canonical, err := json.Marshal(fields)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return x, y, canonical, nil
+}
+
+func (u *uiExecution) storeWindowGeometry(geom windowGeometry) {
+	if geom.SnapshotID == "" || geom.Bounds.Width <= 0 || geom.Bounds.Height <= 0 {
+		return
+	}
+	if u.windowGeometries == nil {
+		u.windowGeometries = map[string]windowGeometry{}
+	}
+	if _, exists := u.windowGeometries[geom.SnapshotID]; !exists {
+		for len(u.windowGeometryOrder) >= maxRetainedWindowGeometries {
+			old := u.windowGeometryOrder[0]
+			u.windowGeometryOrder = u.windowGeometryOrder[1:]
+			delete(u.windowGeometries, old)
+		}
+		u.windowGeometryOrder = append(u.windowGeometryOrder, geom.SnapshotID)
+	}
+	u.windowGeometries[geom.SnapshotID] = geom
+}
+
+func (u *uiExecution) resolveWindowElementCrop(token string, logicalW, logicalH int) (*visualRect, error) {
+	colon := strings.LastIndexByte(token, ':')
+	if colon <= 0 || colon >= len(token)-1 {
+		return nil, errors.New("invalid element_token; observe again or pass explicit {x, y, width, height} to v.zoom()")
+	}
+	snapID := token[:colon]
+	idx, err := strconv.Atoi(token[colon+1:])
+	if err != nil {
+		return nil, errors.New("invalid element index in element_token")
+	}
+	geom, ok := u.windowGeometries[snapID]
+	if !ok || geom.Bounds.Width <= 0 || geom.Bounds.Height <= 0 {
+		return nil, errors.New("control bounding box is unavailable for this snapshot; observe with {full: true} or pass explicit {x, y, width, height} to v.zoom()")
+	}
+	for _, el := range geom.Elements {
+		if el.Index != idx {
+			continue
+		}
+		relX := el.X - geom.Bounds.X
+		relY := el.Y - geom.Bounds.Y
+		sx := 1.0
+		sy := 1.0
+		if logicalW > 0 && logicalH > 0 {
+			sx = float64(logicalW) / geom.Bounds.Width
+			sy = float64(logicalH) / geom.Bounds.Height
+		}
+		return &visualRect{
+			X:      int(math.Round(relX * sx)),
+			Y:      int(math.Round(relY * sy)),
+			Width:  max(1, int(math.Round(el.W*sx))),
+			Height: max(1, int(math.Round(el.H*sy))),
+		}, nil
+	}
+	return nil, errors.New("control bounding box is unavailable for this element; observe with {full: true} or pass explicit {x, y, width, height} to v.zoom()")
+}
+
+func (u *uiExecution) storeZoomSource(id string, raw []byte) {
+	if len(raw) == 0 || len(raw) > maxZoomSourceBytes {
+		return
+	}
+	img, ok := u.images[id]
+	if !ok {
+		return
+	}
+	for len(u.zoomSourceOrder) > 0 && u.zoomSourceBytes+len(raw) > maxZoomSourceBytes {
+		oldID := u.zoomSourceOrder[0]
+		u.zoomSourceOrder = u.zoomSourceOrder[1:]
+		if old, exists := u.images[oldID]; exists && len(old.rawBytes) > 0 {
+			u.zoomSourceBytes -= len(old.rawBytes)
+			old.rawBytes = nil
+			u.images[oldID] = old
+		}
+	}
+	if u.zoomSourceBytes < 0 {
+		u.zoomSourceBytes = 0
+	}
+	img.rawBytes = raw
+	u.images[id] = img
+	u.zoomSourceBytes += len(raw)
+	u.zoomSourceOrder = append(u.zoomSourceOrder, id)
+}
+
+func (u *uiExecution) handleVisualCall(method string, rawArgs json.RawMessage) (json.RawMessage, error) {
+	if method != "transform" {
+		return nil, fmt.Errorf("UI method is unavailable: visual.%s", method)
+	}
+	var req visualTransformRequest
+	if err := decodeUI(rawArgs, &req); err != nil {
+		return nil, fmt.Errorf("invalid visual.transform arguments: %w", err)
+	}
+	if strings.TrimSpace(req.ImageID) == "" {
+		return nil, errors.New("visual.transform requires a non-empty image_id")
+	}
+	src, ok := u.images[req.ImageID]
+	if !ok || len(src.part) == 0 {
+		return nil, errors.New("UI image handle is stale or unavailable; capture or observe again")
+	}
+	// Always read pixels from the clean un-annotated root capture so chaining
+	// capture({som:true}).zoom(...) or zoom(...).zoom(...) never double-draws
+	// overlays or misinterprets sub-crop coordinates.
+	rootID := req.ImageID
+	pixelSrc := src
+	if src.sourceImageID != "" {
+		if root, exists := u.images[src.sourceImageID]; exists && len(root.part) > 0 {
+			rootID = src.sourceImageID
+			pixelSrc = root
+		} else {
+			return nil, errors.New("UI image handle is stale or unavailable; capture or observe again")
+		}
+	}
+	srcBytes := pixelSrc.rawBytes
+	if len(srcBytes) == 0 {
+		var imgPart struct {
+			Data string `json:"data"`
+		}
+		if json.Unmarshal(pixelSrc.part, &imgPart) == nil && imgPart.Data != "" {
+			if decoded, err := base64.StdEncoding.DecodeString(imgPart.Data); err == nil {
+				srcBytes = decoded
+			}
+		}
+	}
+	if req.Crop == nil && strings.TrimSpace(req.ElementToken) != "" {
+		resolvedCrop, resolveErr := u.resolveWindowElementCrop(strings.TrimSpace(req.ElementToken), pixelSrc.logicalW, pixelSrc.logicalH)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		req.Crop = resolvedCrop
+	}
+	res, err := renderVisualTransform(srcBytes, pixelSrc.logicalW, pixelSrc.logicalH, req)
+	if err != nil {
+		return nil, err
+	}
+	if u.imageBytes+len(res.ImagePart) > uiImageBudget {
+		return nil, errors.New("Image omitted: the UI image budget is exhausted. Call ui_reset to capture more images.")
+	}
+	u.visualTransformed = true
+	newID := rand.Text()
+	entry := retainedImage{
+		part:          res.ImagePart,
+		sourceImageID: rootID,
+		logicalW:      res.LogicalWidth,
+		logicalH:      res.LogicalHeight,
+		deliveredW:    res.DeliveredWidth,
+		deliveredH:    res.DeliveredHeight,
+	}
+	var meta map[string]any
+	rootScope, validRoot := u.viewportImageIDs[rootID]
+	if _, validReq := u.viewportImageIDs[req.ImageID]; validReq && validRoot && u.viewportObservation != "" && pixelSrc.viewportObs == u.viewportObservation {
+		newScope := viewportImageScope{rect: res.LogicalCrop, full: req.Crop == nil && rootScope.full}
+		if !newScope.full && !rootScope.rect.Empty() {
+			newScope.rect = res.LogicalCrop.Intersect(rootScope.rect)
+		}
+		if !newScope.rect.Empty() {
+			if u.viewportImageIDs == nil {
+				u.viewportImageIDs = map[string]viewportImageScope{}
+			}
+			u.viewportImageIDs[newID] = newScope
+			entry.viewportObs = src.viewportObs
+			entry.viewportScope = newScope
+			meta = map[string]any{
+				"viewportObservation": src.viewportObs,
+				"viewportPixels":      true,
+			}
+		}
+	}
+	u.images[newID] = entry
+	u.imageBytes += len(res.ImagePart)
+	structured := map[string]any{
+		"logical_width":  res.LogicalWidth,
+		"logical_height": res.LogicalHeight,
+		"image_width":    res.DeliveredWidth,
+		"image_height":   res.DeliveredHeight,
+		"crop": map[string]int{
+			"x":      res.LogicalCrop.Min.X,
+			"y":      res.LogicalCrop.Min.Y,
+			"width":  res.LogicalCrop.Dx(),
+			"height": res.LogicalCrop.Dy(),
+		},
+		"som": res.HasSOM,
+	}
+	if res.HasSOM {
+		structured["grid_cols"] = res.GridCols
+		structured["grid_rows"] = res.GridRows
+	}
+	payload := map[string]any{
+		"content": []any{
+			map[string]string{"type": "text", "text": res.LegendText},
+			map[string]string{"type": "image", "image_id": newID},
+		},
+		"structuredContent": structured,
+	}
+	if meta != nil {
+		payload["_meta"] = meta
+	}
+	return json.Marshal(payload)
+}
+
+func (u *uiExecution) retainImages(raw json.RawMessage, call uiruntime.Call) (json.RawMessage, error) {
 	var result map[string]json.RawMessage
 	if json.Unmarshal(raw, &result) != nil {
 		return nil, errors.New("invalid UI result")
 	}
 	var content []json.RawMessage
 	if len(result["content"]) == 0 {
+		if result["_window_geometry"] != nil {
+			delete(result, "_window_geometry")
+			if cleaned, mErr := json.Marshal(result); mErr == nil {
+				return cleaned, nil
+			}
+		}
 		return raw, nil
 	}
 	if err := json.Unmarshal(result["content"], &content); err != nil {
@@ -1425,17 +2627,43 @@ func (u *uiExecution) retainImages(raw json.RawMessage, call uiruntime.Call) (js
 		WindowID int64 `json:"window_id"`
 		Visual   string
 	}
+	if geomRaw := result["_window_geometry"]; geomRaw != nil {
+		delete(result, "_window_geometry")
+		var geom windowGeometry
+		if json.Unmarshal(geomRaw, &geom) == nil {
+			u.storeWindowGeometry(geom)
+		}
+	} else if call.Namespace == "computer" && len(result["structuredContent"]) > 0 {
+		var sc struct {
+			SnapshotID   string             `json:"snapshot_id"`
+			WindowBounds *cuaWindowBounds   `json:"window_bounds"`
+			Elements     []cuaElementRecord `json:"elements"`
+		}
+		if json.Unmarshal(result["structuredContent"], &sc) == nil && sc.SnapshotID != "" && sc.WindowBounds != nil && sc.WindowBounds.Width > 0 && sc.WindowBounds.Height > 0 {
+			elems := make([]windowElementGeometry, 0, len(sc.Elements))
+			for _, el := range sc.Elements {
+				if el.Frame == nil || el.Frame.W <= 0 || el.Frame.H <= 0 {
+					continue
+				}
+				elems = append(elems, windowElementGeometry{Index: el.ElementIndex, X: el.Frame.X, Y: el.Frame.Y, W: el.Frame.W, H: el.Frame.H})
+			}
+			u.storeWindowGeometry(windowGeometry{SnapshotID: sc.SnapshotID, Bounds: *sc.WindowBounds, Elements: elems})
+		}
+	}
 	if frame := result["_window_frame"]; frame != nil {
 		delete(result, "_window_frame")
 		if call.Namespace == "computer" && call.Method == "click" && json.Unmarshal(call.Arguments, &options) == nil && json.Unmarshal(frame, &window.frameFingerprint) == nil {
 			window.pid, window.windowID = options.PID, options.WindowID
 		}
 	}
-	var meta struct{ ViewportPixels bool }
+	var meta struct {
+		ViewportObservation string `json:"viewportObservation"`
+		ViewportPixels      bool   `json:"viewportPixels"`
+	}
 	if call.Namespace == "browser" && call.Method == "take_screenshot" {
 		_ = json.Unmarshal(result["_meta"], &meta)
 	}
-	kept := content[:0]
+	kept := make([]json.RawMessage, 0, len(content))
 	for _, part := range content {
 		var kind struct{ Type string }
 		if json.Unmarshal(part, &kind) != nil {
@@ -1458,6 +2686,30 @@ func (u *uiExecution) retainImages(raw json.RawMessage, call uiruntime.Call) (js
 				continue
 			}
 		}
+		var info imageScaleInfo
+		var rawSource []byte
+		var scaleNote string
+		var decodedOK bool
+		var prepErr error
+		switch {
+		case call.Namespace == "browser":
+			part, info, rawSource, scaleNote, decodedOK, prepErr = prepareOptimalImagePart(part, optimalScreenshotMaxEdge, "browser", meta.ViewportPixels)
+		default:
+			// Scale wide (>1280px) desktop frames for delivery after retaining
+			// full logical source bytes for zoom crops (cua_images already fingerprinted).
+			part, info, rawSource, scaleNote, decodedOK, prepErr = prepareOptimalImagePart(part, optimalScreenshotMaxEdge, "desktop", false)
+		}
+		if prepErr != nil {
+			if window.Pixels != "" {
+				result["visual_status"] = json.RawMessage(`"unavailable"`)
+			}
+			note, _ := json.Marshal(map[string]string{
+				"type": "text",
+				"text": "Image omitted: " + prepErr.Error() + ". Capture a smaller viewport or region.",
+			})
+			kept = append(kept, note)
+			continue
+		}
 		if u.imageBytes+len(part) > uiImageBudget {
 			if window.Pixels != "" {
 				result["visual_status"] = json.RawMessage(`"unavailable"`)
@@ -1467,11 +2719,35 @@ func (u *uiExecution) retainImages(raw json.RawMessage, call uiruntime.Call) (js
 			continue
 		}
 		id := rand.Text()
-		if meta.ViewportPixels {
-			u.viewportImageID = id
+		entry := retainedImage{
+			part:       part,
+			window:     window,
+			logicalW:   info.LogicalWidth,
+			logicalH:   info.LogicalHeight,
+			deliveredW: info.ImageWidth,
+			deliveredH: info.ImageHeight,
 		}
-		u.images[id] = retainedImage{part, window}
+		if meta.ViewportPixels {
+			scope := viewportImageScope{full: true}
+			if decodedOK && info.LogicalWidth > 0 && info.LogicalHeight > 0 {
+				scope.rect = image.Rect(0, 0, info.LogicalWidth, info.LogicalHeight)
+			}
+			if u.viewportImageIDs == nil {
+				u.viewportImageIDs = map[string]viewportImageScope{}
+			}
+			u.viewportImageIDs[id] = scope
+			entry.viewportObs = meta.ViewportObservation
+			entry.viewportScope = scope
+		}
+		u.images[id] = entry
 		u.imageBytes += len(part)
+		if decodedOK && len(rawSource) > 0 {
+			u.storeZoomSource(id, rawSource)
+		}
+		if scaleNote != "" {
+			notePart, _ := json.Marshal(map[string]string{"type": "text", "text": scaleNote})
+			kept = append(kept, notePart)
+		}
 		handle, _ := json.Marshal(map[string]string{"type": "image", "image_id": id})
 		kept = append(kept, handle)
 	}
@@ -1526,7 +2802,7 @@ func capEmittedText(text string, emittedTextBytes *int) (string, bool) {
 	return capped, true
 }
 
-func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, deliveredViewport *bool, lastWindow *deliveredWindowFrame, emittedTextBytes *int) ([]json.RawMessage, error) {
+func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, deliveredViewport, deliveredViewportFull *bool, deliveredViewportRects *[]image.Rectangle, lastWindow *deliveredWindowFrame, emittedTextBytes *int) ([]json.RawMessage, error) {
 	if depth > 1 {
 		return nil, errors.New("UI content envelopes cannot be nested")
 	}
@@ -1559,8 +2835,13 @@ func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, de
 			return nil, errors.New("UI image handle is stale or unavailable")
 		}
 		*hasImage = true
-		if object.ImageID == u.viewportImageID {
+		if scope, ok := u.viewportImageIDs[object.ImageID]; ok {
 			*deliveredViewport = true
+			if scope.full {
+				*deliveredViewportFull = true
+			} else if !scope.rect.Empty() {
+				*deliveredViewportRects = append(*deliveredViewportRects, scope.rect)
+			}
 		}
 		if image.window.Pixels != "" {
 			*lastWindow = image.window
@@ -1570,7 +2851,7 @@ func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, de
 	if object.Content != nil {
 		var out []json.RawMessage
 		for _, c := range object.Content {
-			parts, err := u.expandContent(c, depth+1, hasImage, deliveredViewport, lastWindow, emittedTextBytes)
+			parts, err := u.expandContent(c, depth+1, hasImage, deliveredViewport, deliveredViewportFull, deliveredViewportRects, lastWindow, emittedTextBytes)
 			if err != nil {
 				return nil, err
 			}

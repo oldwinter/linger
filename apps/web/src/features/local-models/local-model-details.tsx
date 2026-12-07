@@ -6,7 +6,7 @@ import {
   LinkSquare02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
+import { sameLocalPiModel } from "@linger/service-kit/local-pi-model";
 import { NVIDIA_DRIVER_GUIDE_URL } from "@linger/service-kit/nvidia-driver";
 
 import { Button } from "@/components/ui/button";
@@ -28,18 +28,22 @@ import {
   usedByAgentNames,
 } from "./local-model-agents";
 import { engineNameCopy } from "./local-model-engine";
+import { LocalModelEngineUpgradeSection } from "./local-model-engine-upgrade";
 import {
   baselineSavingsCopy,
   capabilityCopy,
   concurrencyCopy,
   degradedDetailCopy,
+  downloadOnlyDetailCopy,
   engineHintCopy,
+  isMemoryLoadErrorCode,
   modelErrorCopy,
   modelNoteCopy,
   offloadModeCopy,
   pressureWarningCopy,
   quantDisplayCopy,
   quantMethodHintCopy,
+  standbyMemoryShortfallCopy,
   unavailableCopy,
 } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
@@ -49,7 +53,9 @@ import {
   contextLabel,
   downloadStopped,
   formatGigabytes,
+  hasMemoryFitShortfall,
   isModelOnComputer,
+  isStandbyNoRoomModel,
   joinList,
   memoryReclaimable,
   modelCapabilities,
@@ -180,9 +186,8 @@ function gatewayFactValue(
   computer: TeamHubLocalComputerPage["items"][number] | undefined,
   t: Translate,
 ): ReactNode {
-  const entryPiModel = normalizeLocalPiModel(entry.model.pi_model);
   // The direct connection label when Pi details are unavailable.
-  if (!computer || !entryPiModel) return t(m.gatewayDirect);
+  if (!computer || !entry.model.pi_model?.trim()) return t(m.gatewayDirect);
   const piRuntime = computer.runtimes.find((runtime) => runtime.type === "pi");
   if (!piRuntime) {
     return (
@@ -193,10 +198,9 @@ function gatewayFactValue(
   }
   if (piRuntime.status === "ready") {
     if (
-      piRuntime.models.some((item) => {
-        const itemPiModel = normalizeLocalPiModel(item.id);
-        return Boolean(itemPiModel) && itemPiModel === entryPiModel;
-      })
+      piRuntime.models.some((item) =>
+        sameLocalPiModel(item.id, entry.model.pi_model),
+      )
     ) {
       return (
         <span className="inline-flex items-center gap-1.5">
@@ -320,10 +324,12 @@ export function ModelFacts({
   hasPrimaryAssignAction = false,
   isLocalDesktop = false,
   onAssignAgent,
+  onCancelEngineUpgrade,
   onForceLoad,
   onRecheck,
   onRetryLoad,
   onUpdateDriver,
+  onUpgradeEngine,
   rechecking = false,
   view,
 }: {
@@ -335,10 +341,12 @@ export function ModelFacts({
   hasPrimaryAssignAction?: boolean;
   isLocalDesktop?: boolean;
   onAssignAgent?: (agent: AssignableLocalModelAgent) => void;
+  onCancelEngineUpgrade?: () => void;
   onForceLoad?: () => void;
   onRecheck?: () => void;
   onRetryLoad?: () => void;
   onUpdateDriver?: () => void;
+  onUpgradeEngine?: () => void;
   rechecking?: boolean;
   view: LocalModelsView;
 }) {
@@ -400,8 +408,13 @@ export function ModelFacts({
     model.memory_bytes > pool.total_bytes;
   const computerId = view.computer.computer_id;
   const usedNames = usedByAgentNames(entry, assignableAgents, computerId);
+  const standbyNoRoom = status === "idle" && isStandbyNoRoomModel(model);
+  const standbyMemoryShortfall = standbyNoRoom && hasMemoryFitShortfall(model);
   const standbyUsedNote =
-    status === "idle" && !model.note && usedNames.length > 0;
+    status === "idle" &&
+    !model.note &&
+    !standbyMemoryShortfall &&
+    usedNames.length > 0;
   const unassigned = assignableAgents.filter(
     (agent) => !isAgentUsingModel(entry, agent, computerId),
   );
@@ -426,23 +439,28 @@ export function ModelFacts({
   const useInlineMemoryOn = Boolean(
     (onComputer && pool) || pool?.kind === "gpu",
   );
-  const unavailableMemoryReason =
-    status === "unavailable" &&
+  const memoryShortfallReason =
+    (status === "unavailable" ||
+      status === "download_only" ||
+      standbyMemoryShortfall) &&
     model.availability.reason?.code === "MEMORY_INSUFFICIENT"
       ? model.availability.reason
       : undefined;
   const memoryCapacityBytes =
-    pool?.total_bytes ?? unavailableMemoryReason?.have_bytes;
+    pool?.total_bytes ?? memoryShortfallReason?.have_bytes;
   const memoryGauge =
     memoryCapacityBytes && memoryCapacityBytes > 0
       ? {
           ratio: model.memory_bytes / memoryCapacityBytes,
           tone:
-            unavailableMemoryReason || model.memory_bytes > memoryCapacityBytes
-              ? ("danger" as const)
-              : model.memory_bytes / memoryCapacityBytes > 0.8
-                ? ("warning" as const)
-                : ("ok" as const),
+            status === "download_only" || standbyMemoryShortfall
+              ? ("warning" as const)
+              : memoryShortfallReason ||
+                  model.memory_bytes > memoryCapacityBytes
+                ? ("danger" as const)
+                : model.memory_bytes / memoryCapacityBytes > 0.8
+                  ? ("warning" as const)
+                  : ("ok" as const),
         }
       : undefined;
   const driverUpdateBlocked =
@@ -468,8 +486,10 @@ export function ModelFacts({
     status === "loaded"
       ? pressureWarningCopy(model.memory_pressure_warning, t)
       : undefined;
-  const loadNoRoomError =
-    model.error?.code === "LOAD_NO_ROOM" ? model.error : undefined;
+  const memoryLoadError =
+    !stopped && isMemoryLoadErrorCode(model.error?.code)
+      ? model.error
+      : undefined;
 
   return (
     <div className="space-y-4">
@@ -506,11 +526,11 @@ export function ModelFacts({
                 <span>{modelErrorCopy(model.error, t)}</span>
               </p>
             ) : null}
-            {loadNoRoomError &&
+            {memoryLoadError &&
             !disabled &&
             (onRecheck ||
               onRetryLoad ||
-              (loadNoRoomError.can_force && onForceLoad)) ? (
+              (memoryLoadError.can_force && onForceLoad)) ? (
               <div className="flex flex-wrap items-center gap-2">
                 {onRecheck ? (
                   <Button
@@ -527,7 +547,7 @@ export function ModelFacts({
                     {t(commonMessages.retry)}
                   </Button>
                 ) : null}
-                {loadNoRoomError.can_force === true && onForceLoad ? (
+                {memoryLoadError.can_force === true && onForceLoad ? (
                   <Button
                     onClick={onForceLoad}
                     size="compact"
@@ -590,7 +610,55 @@ export function ModelFacts({
           </div>
         </div>
       ) : null}
-      {model.note ? (
+      {status === "download_only" && !model.error ? (
+        <div
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--app-status-warning-border)]/70 bg-[var(--app-status-warning-surface)]/75 px-3.5 py-2.5 text-xs leading-relaxed text-foreground"
+          data-download-only-warning=""
+          role="status"
+        >
+          <Icon
+            className="mt-0.5 shrink-0 text-app-warning"
+            icon={Alert02Icon}
+            size={14}
+          />
+          <p className="min-w-0 flex-1">{downloadOnlyDetailCopy(model, t)}</p>
+        </div>
+      ) : null}
+      {standbyMemoryShortfall ? (
+        <div
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--app-status-warning-border)]/70 bg-[var(--app-status-warning-surface)]/75 px-3.5 py-2.5 text-xs leading-relaxed text-foreground"
+          data-standby-shortfall=""
+          role="status"
+        >
+          <Icon
+            className="mt-0.5 shrink-0 text-app-warning"
+            icon={Alert02Icon}
+            size={14}
+          />
+          <div className="min-w-0 flex-1 space-y-2">
+            <p>{standbyMemoryShortfallCopy(model, t)}</p>
+            {!disabled && (onRecheck || onRetryLoad) ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {onRecheck ? (
+                  <Button
+                    loading={rechecking}
+                    onClick={onRecheck}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(m.recheckMemory)}
+                  </Button>
+                ) : null}
+                {onRetryLoad ? (
+                  <Button onClick={onRetryLoad} size="compact" tone="secondary">
+                    {t(m.actionLoad)}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : model.note ? (
         <div
           className="flex items-start gap-2.5 rounded-xl bg-[var(--app-status-warning-surface)]/75 px-3.5 py-2.5 text-xs leading-relaxed text-app-warning"
           role="status"
@@ -712,6 +780,15 @@ export function ModelFacts({
           ) : null}
         </div>
       ) : null}
+
+      <LocalModelEngineUpgradeSection
+        disabled={disabled}
+        entry={entry}
+        onCancelEngineUpgrade={onCancelEngineUpgrade}
+        onUpdateDriver={onUpdateDriver}
+        onUpgradeEngine={onUpgradeEngine}
+        view={view}
+      />
 
       <ModelStorageFact
         isLocalDesktop={isLocalDesktop}

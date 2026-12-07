@@ -20,6 +20,7 @@ import {
 import { SessionFactIndex } from "../../src/memory/session-fact-index.js";
 import {
   factUserMessage,
+  normalizeExtractedFacts,
   type ExtractedFact,
 } from "../../src/memory/session-fact-extraction.js";
 import { readTimelineEvents } from "../../src/memory/graph-visualization.js";
@@ -502,6 +503,92 @@ describe.runIf(Boolean(databaseUrl))("Session facts in PostgreSQL", () => {
     expect(stored[0]!.n).toBe(windows.length);
     expect(first.extracted).toBe(windows.length);
     expect((await repeating.syncAgent(identity.agent_id)).extracted).toBe(0);
+  });
+
+  it("stores a fact whose model date is not a calendar day without that date", async () => {
+    await publishRaw(morning);
+    // "Some day in April" and a day past the month's end, as a model writes them.
+    const dated = new SessionFactIndex({
+      sql: indexSql,
+      extract: async (batch) =>
+        new Map(
+          batch.map(({ window }) => [
+            window.sha256,
+            normalizeExtractedFacts({
+              facts: [
+                { ...shoes, occurred_start: "2026-04-00" },
+                { ...shoes, occurred_end: "2026-04-31" },
+              ],
+            }),
+          ]),
+        ),
+    });
+    expect(await dated.syncAgent(identity.agent_id)).toMatchObject({
+      extracted: 1,
+      facts: 2,
+      failed: 0,
+    });
+    expect(
+      await sql<
+        { occurred_start: string | null; occurred_end: string | null }[]
+      >`
+        SELECT occurred_start::text, occurred_end::text
+        FROM memory_index.session_facts ORDER BY ordinal`,
+    ).toEqual([
+      { occurred_start: null, occurred_end: null },
+      { occurred_start: "2026-04-01", occurred_end: "2026-04-01" },
+    ]);
+  });
+
+  it("keeps the other windows when one window's facts cannot be stored", async () => {
+    await publishRaw(
+      ["First", "Second", "Third"]
+        .map(
+          (label, index) =>
+            `## 2026-05-24T0${index + 1}:00:00.000Z · Ann\n\n${long(label)}\n`,
+        )
+        .join("\n"),
+    );
+    // A fact type the table refuses, as an extraction that skips
+    // normalizeExtractedFacts could return it.
+    const refused = {
+      ...dog,
+      fact_type: "opinion",
+    } as unknown as ExtractedFact;
+    let refuse = true;
+    const partial = new SessionFactIndex({
+      sql: indexSql,
+      extract: async (batch) =>
+        new Map(
+          batch.map(({ window }) => [
+            window.sha256,
+            // The first window fails after one of its facts was written.
+            refuse && window.text.includes("First") ? [dog, refused] : [dog],
+          ]),
+        ),
+    });
+    expect(await partial.syncAgent(identity.agent_id)).toMatchObject({
+      windows: 2,
+      extracted: 1,
+      facts: 1,
+      failed: 1,
+    });
+    expect(partial.failures().items).toMatchObject([
+      { failed_windows: 1, last_error_kind: "unknown" },
+    ]);
+    // Nothing of the refused window stayed; the later window was stored.
+    const stored = await sql<{ windows: number }[]>`
+      SELECT count(DISTINCT window_sha256)::int AS windows
+      FROM memory_index.session_facts`;
+    expect(stored[0]!.windows).toBe(1);
+    // Only the refused window is asked again.
+    refuse = false;
+    expect(await partial.syncAgent(identity.agent_id)).toMatchObject({
+      extracted: 1,
+      facts: 1,
+      failed: 0,
+    });
+    expect(partial.failures().total).toBe(0);
   });
 
   it("extracts only changed windows and re-binds kept facts to a new Raw version", async () => {

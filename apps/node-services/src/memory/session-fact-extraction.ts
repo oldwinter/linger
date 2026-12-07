@@ -140,14 +140,16 @@ Content:
 ${window.text}`;
 }
 
+/** The calendar day a model's date starts with. A model also writes days that
+ * do not exist, such as `2026-04-00` for some day in April; those give no day,
+ * since the `date` column they are stored in refuses them. */
 const isoDay = (value: unknown): string | undefined => {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}/u.test(value))
     return undefined;
   const day = value.slice(0, 10);
-  const year = Number(day.slice(0, 4));
-  if (year < 1) return undefined;
   const parsed = new Date(`${day}T00:00:00Z`);
-  return Number.isFinite(parsed.getTime()) &&
+  return day >= "0001" &&
+    Number.isFinite(parsed.getTime()) &&
     parsed.toISOString().slice(0, 10) === day
     ? day
     : undefined;

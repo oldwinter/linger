@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	codexConfigName  = "config.toml"
-	codexConfigLimit = 32 << 20
+	codexConfigName           = "config.toml"
+	codexConfigLimit          = 32 << 20
+	codexDefaultModelProvider = "openai"
 	// codexOAuthStoreKey selects where Codex keeps MCP OAuth credentials.
 	codexOAuthStoreKey = "mcp_oauth_credentials_store"
 )
@@ -238,11 +239,21 @@ func codexMCPHash(raw json.RawMessage) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// codexNormalizeModelProvider returns the trimmed model_provider, defaulting
+// empty to Codex's built-in "openai" provider.
+func codexNormalizeModelProvider(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return codexDefaultModelProvider
+	}
+	return value
+}
+
 // codexBindingFingerprint certifies that a loaded thread was bound under
 // the same inputs: the declared ones and the digest of the configuration
 // the Daemon projected. A file Codex writes into its home later is not an
 // input. Empty means "never reuse".
-func codexBindingFingerprint(home, configDigest string, spec RunSpec) string {
+func codexBindingFingerprint(home, configDigest, modelProvider string, launchConfigArgs []string, spec RunSpec) string {
 	if strings.TrimSpace(home) == "" {
 		return ""
 	}
@@ -271,6 +282,11 @@ func codexBindingFingerprint(home, configDigest string, spec RunSpec) string {
 	field(fmt.Sprintf("%t:%t:%t", reviewHook, stopHook, readOnlySweep))
 	field(spec.ShellTextHook)
 	field(configDigest)
+	field(codexNormalizeModelProvider(modelProvider))
+	field(fmt.Sprint(len(launchConfigArgs)))
+	for _, arg := range launchConfigArgs {
+		field(arg)
+	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
 

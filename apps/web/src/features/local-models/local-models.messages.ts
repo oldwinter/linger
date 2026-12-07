@@ -26,25 +26,6 @@ export const localModelsMessages = defineMessages("localModels", {
   computerClearFilters: "Clear filters",
   memoryFree: "{free} free",
   recheckMemory: "Recheck memory",
-  downloadSourceLabel: "Download source",
-  downloadSourcePrefix: "Source:",
-  downloadSourceResolvedInline: "· {mirror}",
-  downloadSourceAuto: "Auto",
-  downloadSourceAutoHint: "Picks the fastest mirror automatically",
-  downloadSourceAutoUsing: "Using {mirror}",
-  downloadSourceAutoUsingDetected: "Using {mirror} (detected)",
-  downloadSourceCn: "ModelScope",
-  downloadSourceCnHint: "China mirror",
-  downloadSourceGlobal: "Hugging Face",
-  downloadSourceGlobalHint: "Official global hub",
-  downloadSourceRedetect: "Re-detect",
-  downloadSourceRedetecting: "Detecting…",
-  downloadSourceRedetectTooltip: "Re-detect fastest mirror",
-  downloadSourceRedetectAutoOnly: "Available in Auto mode",
-  downloadSourceEnvForced: "SIMPLEX_REGION overrides this setting.",
-  downloadSourceErrorOffline: "This computer is offline.",
-  downloadSourceErrorFailed: "The download source could not be changed.",
-  downloadSourceErrorNetwork: "The download source could not be reached.",
   downloadSourceModelscope: "ModelScope",
   downloadSourceHuggingface: "Hugging Face",
   downloadSourceCustom: "Custom",
@@ -121,6 +102,7 @@ export const localModelsMessages = defineMessages("localModels", {
 
   // A model row.
   statusAvailable: "Not downloaded",
+  statusDownloadOnly: "Download only",
   statusDownloading: "Downloading",
   statusFailed: "Couldn't load",
   statusIdle: "Standby",
@@ -157,6 +139,7 @@ export const localModelsMessages = defineMessages("localModels", {
   variantLabelWithEngine: "{quant} · {engine}",
   variantOptionDetail: "{label} · {detail}",
   noRoomYet: "no room to load yet",
+  downloadsToStandby: "downloads to standby",
   standbyAutoLoad: "loads automatically",
   lowMemoryModePill: "Low-memory mode",
   lowMemoryModePillPosture: "Low-memory mode · {posture}",
@@ -175,11 +158,15 @@ export const localModelsMessages = defineMessages("localModels", {
     "Loaded under high memory pressure — closing unused apps improves responsiveness.",
   usedByNames: "Used by {names}",
   actionDownload: "Download",
+  actionDownloadOnly: "Download only",
   actionResumeDownload: "Resume download",
   actionLoad: "Load",
   actionLoadAnyway: "Load Anyway",
   actionUnload: "Unload",
   downloadModel: "Download {name}",
+  downloadOnlyModel: "Download {name} only",
+  downloadOnlyButtonHint:
+    "Downloads weights to standby without loading into memory.",
   cancelModel: "Cancel {name}",
   resumeDownloadModel: "Resume download {name}",
   removeModel: "Remove {name}",
@@ -541,6 +528,40 @@ export const localModelsMessages = defineMessages("localModels", {
   shortUnknownError: "unexpected error",
   noteNoRoomToLoad:
     "It downloaded, but there wasn't enough free {place} to load it. Load it when there is room.",
+  shortLoadNeedsVramSize: "Needs {need} VRAM to load",
+  shortLoadNeedsVram: "Not enough VRAM to load",
+  shortLoadNeedsRamSize: "Needs {need} RAM to load",
+  shortLoadNeedsRam: "Not enough system memory to load",
+  shortLoadNeedsMemorySize: "Needs {need} memory to load",
+  shortLoadNeedsMemory: "Not enough memory to load",
+  downloadOnlyVramSizes:
+    "Not enough GPU memory (VRAM) right now (needs {need}, {have} available). Downloads to standby — free VRAM to load it later.",
+  downloadOnlyVram:
+    "Not enough GPU memory (VRAM) right now. Downloads to standby — free VRAM to load it later.",
+  downloadOnlyRamSizes:
+    "Not enough system memory (RAM) right now (needs {need}, {have} available). Downloads to standby — free memory to load it later.",
+  downloadOnlyRam:
+    "Not enough system memory (RAM) right now. Downloads to standby — free memory to load it later.",
+  downloadOnlyMemorySizes:
+    "Not enough memory right now (needs {need}, {have} available). Downloads to standby — free memory to load it later.",
+  downloadOnlyMemoryNeedOnly:
+    "Needs {need} of memory to load. Downloads to standby — free memory to load it later.",
+  downloadOnlyMemory:
+    "Not enough memory right now. Downloads to standby — free memory to load it later.",
+  standbyShortfallVramSizes:
+    "Downloaded and waiting in standby — needs {need} of GPU memory (VRAM), {have} available. Free VRAM, then click Load.",
+  standbyShortfallVram:
+    "Downloaded and waiting in standby — not enough GPU memory (VRAM) right now. Free VRAM, then click Load.",
+  standbyShortfallRamSizes:
+    "Downloaded and waiting in standby — needs {need} of system memory (RAM), {have} available. Free memory, then click Load.",
+  standbyShortfallRam:
+    "Downloaded and waiting in standby — not enough system memory (RAM) right now. Free memory, then click Load.",
+  standbyShortfallMemorySizes:
+    "Downloaded and waiting in standby — needs {need} of memory, {have} available. Free memory, then click Load.",
+  standbyShortfallMemoryNeedOnly:
+    "Downloaded and waiting in standby — needs {need} of memory to load. Free memory, then click Load.",
+  standbyShortfallMemory:
+    "Downloaded and waiting in standby — not enough memory right now. Free memory, then click Load.",
 
   // Why a model can't be downloaded to this Computer.
   shortNeedsDisk: "needs more disk",
@@ -671,6 +692,8 @@ export const localModelsMessages = defineMessages("localModels", {
   driverDialogReadGuide: "Read step-by-step guide",
   driverDialogReadyBanner:
     "Your NVIDIA driver now meets the requirement. You can download this model now.",
+  driverDialogReadyUpgradeBanner:
+    "Your NVIDIA driver now meets the requirement. You can upgrade this model's engine now.",
   driverDialogLaunchFailed:
     "Couldn't launch {app} automatically. Use Download from NVIDIA instead.",
   driverDialogCopyFailed: "Couldn't copy to clipboard.",
@@ -858,9 +881,15 @@ export const localModelsMessages = defineMessages("localModels", {
 
   // Decoupled localmodels kit updates.
   kitUpdateBannerRegion: "Local models engine update",
-  kitUpdateAvailableTitle: "Local models engine {version} is available",
-  kitUpdateAvailableTitleGeneric: "A local models engine update is available",
-  kitUpdateDownloadSize: "{size} download",
+  kitUpdateAvailableTitle: "Engine update available",
+  kitUpdateAvailableSummaryFallback:
+    "Faster local inference and runtime stability improvements.",
+  kitUpdateActionDetails: "Details",
+  kitUpdateIncludedComponents: {
+    one: "Included runtime component ({count})",
+    other: "Included runtime components ({count})",
+  },
+  kitUpdateDetailsHeading: "Update details",
   kitUpdateActionUpdate: "Update",
   kitUpdateActionUpdating: "Updating…",
   kitUpdateActionCheck: "Check for updates",
@@ -869,21 +898,21 @@ export const localModelsMessages = defineMessages("localModels", {
   kitUpdateActionRollback: "Roll back to previous",
   kitUpdateActionRollingBack: "Rolling back…",
   kitUpdateActionDismiss: "Dismiss",
-  kitUpdateIncompatibleTitle:
-    "Local models engine {version} requires a newer version of LingerX",
-  kitUpdateIncompatibleTitleGeneric:
-    "A local models engine update requires a newer version of LingerX",
+  kitUpdateIncompatibleTitle: "Engine update requires a newer LingerX",
   kitUpdateIncompatibleBody:
-    "Update LingerX to {minVersion} or newer to install this local models engine update.",
+    "Update LingerX to {minVersion} or newer to install this update.",
   kitUpdateIncompatibleBodyGeneric:
-    "Update LingerX on this computer to install this local models engine update.",
-  kitUpdateDownloadingTitle: "Downloading local models engine {version}…",
-  kitUpdateDownloadingTitleGeneric: "Downloading local models engine update…",
+    "Update LingerX on this computer to install this update.",
+  kitUpdateDownloadingTitle: "Downloading engine update…",
   kitUpdateDownloadProgress: "{downloaded} / {total}",
-  kitUpdateVerifyingTitle: "Verifying local models engine update…",
-  kitUpdateWaitingForJobsTitle:
-    "Waiting for active local model tasks to finish before switching…",
-  kitUpdateActivatingTitle: "Activating new local models engine…",
+  kitUpdateVerifyingTitle: "Verifying engine update…",
+  kitUpdateVerifyingBody: "Checking package integrity before activating.",
+  kitUpdateWaitingForJobsTitle: "Waiting for active tasks to finish…",
+  kitUpdateWaitingForJobsBody:
+    "Running models stay active and switch automatically once idle.",
+  kitUpdateActivatingTitle: "Activating updated engine…",
+  kitUpdateActivatingBody:
+    "Applying the updated runtime without restarting LingerX.",
   kitUpdateRolledBackTitle:
     "Rolled back local models engine from {from} to {to}",
   kitUpdateRolledBackTitleGeneric:
@@ -905,7 +934,7 @@ export const localModelsMessages = defineMessages("localModels", {
     "Revert to the previous version and skip the current version until a newer release is available.",
   kitRollbackConfirmAction: "Confirm rollback",
   kitRollbackCancelAction: "Cancel",
-  kitUpdateFailedTitle: "Local models engine update failed",
+  kitUpdateFailedTitle: "Engine update failed",
   kitUpdateFailedBody:
     "The update could not finish on this computer. Try again.",
   kitDetailsHeading: "Local models engine",
@@ -914,6 +943,16 @@ export const localModelsMessages = defineMessages("localModels", {
   kitDetailsStatus: "Status",
   kitDetailsLastChecked: "Last checked",
   kitDetailsLastUpdated: "Last updated",
+  kitDetailsRuntimeEngines: "Runtime engines",
+  kitDetailsRuntimeEnginesSublabel: "Installed versions on this computer",
+  kitDetailsRuntimeEnginesInstalled: {
+    one: "{count} installed",
+    other: "{count} installed",
+  },
+  kitDetailsEngineGroupText: "Text inference",
+  kitDetailsEngineGroupVoice: "Voice & audio",
+  kitDetailsCopyVersions: "Copy versions",
+  kitDetailsCopiedVersions: "Copied",
   kitOriginBundled: "Bundled",
   kitOriginActive: "Updated",
   kitOriginDev: "Dev",
@@ -950,6 +989,70 @@ export const localModelsMessages = defineMessages("localModels", {
     "This computer didn't confirm in time. Check the status in a moment.",
   kitRefusalServiceUnavailable:
     "LingerX couldn't reach this computer. Try again.",
+
+  // In-place per-model inference engine upgrades.
+  refusalEngineUpgradeUnsupported:
+    "This computer's local models engine doesn't support in-place upgrades yet. Update the local models engine first.",
+  refusalModelBusy:
+    "This model is answering a request right now. Wait for the reply to finish or stop active tasks before upgrading.",
+  refusalAgentHasActiveRuns:
+    "Active Agent runs are using this model right now.",
+  engineUpgradeTooltip: "{installed} — {target} available",
+  engineUpgradeTooltipGeneric: "{installed} — Engine update available",
+  engineUpgradeHeading: "Engine update",
+  engineUpgradeVersionTransition: "{installed} → {target}",
+  engineUpgradeActionTo: "Upgrade to {version}",
+  engineUpgradeActionGeneric: "Upgrade engine",
+  engineUpgradeActionRestart: "Restart to update",
+  engineUpgradeDownloadSize: "{size} download",
+  engineUpgradeWeightsPreserved:
+    "Model weights are preserved (no re-download).",
+  engineUpgradeStagingTitle: "Downloading engine…",
+  engineUpgradeStagingProgress: "{downloaded} / {total}",
+  engineUpgradeStagingProgressSpeed: "{downloaded} / {total} · {speed}/s",
+  engineUpgradeWaitingTitle: "Waiting for current reply to finish…",
+  engineUpgradeRestartingTitle: "Restarting engine…",
+  engineUpgradeRolledBackTitle:
+    "Couldn't start {target}; reverted to {installed}.",
+  engineUpgradeRolledBackTitleGeneric:
+    "Couldn't start the new engine; reverted to the previous working engine.",
+  engineUpgradeFailedTitle: "Engine upgrade couldn't finish.",
+  engineUpgradeBlockedDriver:
+    "Engine {version} requires a newer NVIDIA graphics driver on this computer.",
+  engineUpgradeBlockedDriverGeneric:
+    "The newer engine requires an updated NVIDIA graphics driver on this computer.",
+  engineUpgradeBlockedPlatform:
+    "This engine update isn't supported on this computer's platform.",
+  engineUpgradeBlockedGlibc:
+    "This computer's system C library (glibc) is too old for the new engine.",
+  engineUpgradeBlockedHostLibrary:
+    "This computer is missing a required system runtime library for the new engine.",
+  engineUpgradeBlockedDisk:
+    "Free up disk space on this computer before upgrading this engine.",
+  engineUpgradeBlockedRetired:
+    "This model is retired and can no longer receive engine upgrades.",
+  engineUpgradeBlockedWeightsChanged:
+    "This update requires updated model weights; remove and re-download the model to switch.",
+  engineUpgradeBlockedGeneric:
+    "This engine update can't be installed on this computer right now.",
+  upgradeEngineDialogTitle: "Upgrade engine for {name}?",
+  upgradeEngineDialogBusyTitle: "{name} is currently answering a reply",
+  upgradeEngineDialogRestartNote:
+    "The model will restart briefly to switch to the updated engine. Model weights are preserved (no re-download).",
+  upgradeEngineDialogAffected: {
+    one: "Used by {names}. It will briefly reconnect during restart.",
+    other: "Used by {names}. They will briefly reconnect during restart.",
+  },
+  upgradeEngineDialogBusyAgents: {
+    one: "{names} is currently replying with this model. Choose whether to upgrade after the reply finishes or stop active tasks now.",
+    other:
+      "{names} are currently replying with this model. Choose whether to upgrade after their replies finish or stop active tasks now.",
+  },
+  upgradeEngineDialogBusyGeneric:
+    "This model is currently answering an active request. Choose whether to upgrade after the reply finishes or stop active tasks now.",
+  upgradeEngineDialogNoDownload: "Engine already staged — no download needed.",
+  upgradeEngineConfirmAfterReply: "Upgrade after current reply",
+  upgradeEngineConfirmForceNow: "Stop active tasks & upgrade now",
 
   // What freeing memory other apps hold would unlock.
 });
