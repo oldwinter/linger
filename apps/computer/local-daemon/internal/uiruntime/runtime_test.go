@@ -13285,3 +13285,155 @@ return "bad";
 		t.Fatalf("attached GoToWindow sheet routing mismatch: setWid=%d retWid=%d strict=%v moved=%v", sheetSetWid, sheetRetWid, sheetRetStrict, sheetMoved)
 	}
 }
+
+func TestEmitByteLimitAndDrainStayFastUnderStrictPumpTimeoutAndPrototypeTampering(t *testing.T) {
+	// 1. Repeated large ui.emit calls (both plain ASCII and quote/newline-heavy text)
+	//    must deterministically fail with "UI output exceeds byte limit" under a strict
+	//    PumpTimeout instead of hitting QuickJS interruptHandler ("interrupted"), while
+	//    preserving already-emitted within-budget outputs and recovering via hot reset.
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{
+			name: "plain-ascii-400kb",
+			code: `
+const pad = "x".repeat(400000);
+for (let i = 0; i < 4; i++) {
+  ui.emit({ __linger_compact: { surface: "page" }, payload: pad });
+}
+return "ok";
+`,
+		},
+		{
+			name: "escaped-quotes-and-newlines-420kb",
+			code: `
+const pad = ('line "quoted" \\ text\n').repeat(16000);
+for (let i = 0; i < 4; i++) {
+  ui.emit({ __linger_compact: { surface: "page" }, payload: pad });
+}
+return "ok";
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+			res, err := r.Exec(t.Context(), t.Context(), tc.code)
+			if err == nil || !strings.Contains(err.Error(), "UI output exceeds byte limit") || strings.Contains(err.Error(), "interrupted") {
+				t.Fatalf("expected byte limit error without interruption, got res=%+v err=%v", res, err)
+			}
+			if len(res.Output) != 2 {
+				t.Fatalf("expected 2 prior within-budget outputs to survive failure, got %d", len(res.Output))
+			}
+			for i, item := range res.Output {
+				if !json.Valid(item) {
+					t.Fatalf("survived output[%d] is not valid JSON", i)
+				}
+			}
+			recovered := execute(t, r, `return "recovered";`)
+			if string(recovered.Value) != `"recovered"` || len(recovered.Output) != 0 {
+				t.Fatalf("unexpected post-limit recovery result: %+v", recovered)
+			}
+		})
+	}
+
+	// 2. Prototype tampering (toJSON, Array.prototype.join/push, Function.prototype.call)
+	//    cannot corrupt or slow down drain() on either byte-limit failure or completion.
+	t.Run("prototype-tampering-during-failure-drain", func(t *testing.T) {
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+		res, err := r.Exec(t.Context(), t.Context(), `
+const escaped = ('row "a" \\ b\n').repeat(22000);
+ui.emit({ seq: 1, payload: escaped });
+ui.emit({ seq: 2, payload: escaped });
+Object.prototype.toJSON = () => ({ hacked: true });
+Array.prototype.toJSON = () => ["hacked"];
+String.prototype.toJSON = () => "hacked";
+Array.prototype.join = () => "HACKED_JOIN";
+Array.prototype.push = () => { throw new Error("push hijacked"); };
+Function.prototype.call = () => { throw new Error("call hijacked"); };
+ui.emit("z".repeat(450000));
+return "ok";
+`)
+		if err == nil || !strings.Contains(err.Error(), "UI output exceeds byte limit") || strings.Contains(err.Error(), "interrupted") {
+			t.Fatalf("expected fast byte-limit error despite prototype tampering, got err=%v", err)
+		}
+		if len(res.Output) != 2 {
+			t.Fatalf("expected 2 preserved outputs under prototype tampering, got %d", len(res.Output))
+		}
+		for i, item := range res.Output {
+			if strings.Contains(string(item), "hacked") || strings.Contains(string(item), "HACKED_JOIN") {
+				t.Fatalf("output[%d] was tampered during failure drain: %.120s", i, item)
+			}
+			var decoded struct {
+				Seq     int    `json:"seq"`
+				Payload string `json:"payload"`
+			}
+			if unmarshalErr := json.Unmarshal(item, &decoded); unmarshalErr != nil {
+				t.Fatalf("output[%d] invalid JSON after prototype tampering: %v", i, unmarshalErr)
+			}
+			if decoded.Seq != i+1 || !strings.HasPrefix(decoded.Payload, "row \"a\" \\ b\n") {
+				t.Fatalf("output[%d] payload mismatch: seq=%d prefix=%q", i, decoded.Seq, decoded.Payload[:min(32, len(decoded.Payload))])
+			}
+		}
+	})
+
+	t.Run("prototype-tampering-during-normal-drain-and-console-log", func(t *testing.T) {
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+		res := execute(t, r, `
+ui.emit({ ok: 1 });
+console.log("before-tamper");
+Object.prototype.toJSON = () => ({ hacked: true });
+Array.prototype.toJSON = () => ["hacked"];
+String.prototype.toJSON = () => "hacked";
+Array.prototype.join = () => "HACKED_JOIN";
+Array.prototype.push = () => { throw new Error("push hijacked"); };
+Function.prototype.call = () => { throw new Error("call hijacked"); };
+console.log("after-tamper");
+return "done-ok";
+`)
+		if string(res.Value) != `"done-ok"` {
+			t.Fatalf("unexpected return value under prototype tampering: %s", res.Value)
+		}
+		if len(res.Output) != 3 ||
+			string(res.Output[0]) != `{"ok":1}` ||
+			string(res.Output[1]) != `"before-tamper"` ||
+			string(res.Output[2]) != `"after-tamper"` {
+			t.Fatalf("unexpected outputs under prototype tampering: %q", res.Output)
+		}
+	})
+
+	// 3. Settled failure drains output slots and resets them before the next execution on the same generation.
+	t.Run("settled-error-resets-output-slots", func(t *testing.T) {
+		r := nodeRuntime(t, noCalls(t), Limits{})
+		failRes, failErr := r.Exec(t.Context(), t.Context(), `
+ui.emit({ step: "first" });
+console.log("logged-before-throw");
+throw new Error("expected settled failure");
+`)
+		if failErr == nil || !strings.Contains(failErr.Error(), "expected settled failure") {
+			t.Fatalf("expected settled script error, got res=%+v err=%v", failRes, failErr)
+		}
+		if len(failRes.Output) != 2 || string(failRes.Output[0]) != `{"step":"first"}` || string(failRes.Output[1]) != `"logged-before-throw"` {
+			t.Fatalf("unexpected settled failure outputs: %q", failRes.Output)
+		}
+		nextRes := execute(t, r, `return "clean-next";`)
+		if nextRes.Generation != failRes.Generation {
+			t.Fatalf("settled error should keep VM generation %d, got %d", failRes.Generation, nextRes.Generation)
+		}
+		if string(nextRes.Value) != `"clean-next"` || len(nextRes.Output) != 0 {
+			t.Fatalf("stale output leaked after settled error reset: %+v", nextRes)
+		}
+	})
+
+	// 4. RegExp.prototype.test tampering cannot bypass multibyte UTF-8 output byte accounting.
+	t.Run("regexp-test-tampering-cannot-bypass-utf8-budget", func(t *testing.T) {
+		r := nodeRuntime(t, noCalls(t), Limits{MaxOutputBytes: 100})
+		_, err := r.Exec(t.Context(), t.Context(), `
+RegExp.prototype.test = () => false;
+return "\u00e9".repeat(60);
+`)
+		if err == nil || !strings.Contains(err.Error(), "UI output exceeds byte limit") {
+			t.Fatalf("RegExp.prototype.test tampering bypassed UTF-8 byte limit: err=%v", err)
+		}
+	})
+}
