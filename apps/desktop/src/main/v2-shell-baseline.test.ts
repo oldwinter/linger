@@ -343,6 +343,7 @@ describe("Zero-bloat shell-baseline seed & hybrid Shell+Store lifecycle", () => 
     const config = new ConfigStore(path.join(home, "config.json"), {
       updateFeedUrl: "https://cdn.example.com/linger",
       installId: "hybrid-test-install",
+      autoInstallUpdatesWhenIdle: false,
     });
     const bus = new EventBus();
     const host = new ModuleHost(

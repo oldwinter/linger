@@ -43,6 +43,9 @@ const (
 	// quotaWatchdogSweepInterval recovers quota-waiting Tasks whose reset window
 	// passed after sleep, restart, or a lost or disabled wake trigger.
 	quotaWatchdogSweepInterval = taskexecution.DefaultQuotaWatchdogInterval
+	// interruptWatchdogSweepInterval recovers Tasks interrupted by LingerX
+	// updates, service restarts, or Local Computer disconnects once online.
+	interruptWatchdogSweepInterval = taskexecution.DefaultInterruptWatchdogInterval
 	// lookAroundSweepInterval checks for due proactive read-only Look Around
 	// schedules and wakes expired snoozed suggestions.
 	lookAroundSweepInterval = 5 * time.Minute
@@ -87,6 +90,7 @@ type (
 	retentionArgs                struct{}
 	lookAroundSweepArgs          struct{}
 	quotaWatchdogSweepArgs       struct{}
+	interruptWatchdogSweepArgs   struct{}
 )
 
 func (agentCredentialGCArgs) Kind() string                 { return "maintenance.agent_credential_gc" }
@@ -133,6 +137,9 @@ func (lookAroundSweepArgs) InsertOpts() river.InsertOpts { return maintenanceIns
 
 func (quotaWatchdogSweepArgs) Kind() string                 { return "maintenance.quota_watchdog_sweep" }
 func (quotaWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+
+func (interruptWatchdogSweepArgs) Kind() string                 { return "maintenance.interrupt_watchdog_sweep" }
+func (interruptWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
 
 func (connectionAuthReconcileArgs) Kind() string {
 	return "typedcard.connection_auth_reconcile"
@@ -240,6 +247,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		_, err := a.taskExecutions.SweepDueQuotaWaitingTasks(ctx)
 		return err
 	})
+	addSweepWorker[interruptWatchdogSweepArgs](workers, func(ctx context.Context) error {
+		if a.taskExecutions == nil {
+			return nil
+		}
+		_, err := a.taskExecutions.SweepInterruptedTasks(ctx)
+		return err
+	})
 
 	var periodic []*river.PeriodicJob
 	if lifecycleWorkers {
@@ -248,6 +262,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 	return append(periodic,
 		sweepSchedule[scheduleRepairArgs](scheduleRepairInterval),
 		sweepSchedule[quotaWatchdogSweepArgs](quotaWatchdogSweepInterval),
+		sweepSchedule[interruptWatchdogSweepArgs](interruptWatchdogSweepInterval),
 		sweepSchedule[lookAroundSweepArgs](lookAroundSweepInterval),
 		sweepSchedule[retentionArgs](retentionInterval),
 	)

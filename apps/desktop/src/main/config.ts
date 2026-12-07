@@ -107,6 +107,9 @@ const desktopConfig = z.object({
     .enum(["stable", "beta", "canary"])
     .default("stable")
     .catch("stable"),
+  // Automatically apply verified updates once running tasks and voice sessions
+  // stay idle past the quiet debounce window.
+  autoInstallUpdatesWhenIdle: z.boolean().default(true).catch(true),
   // Stable anonymous identifier used for deterministic rollout bucketing (0..99).
   installId: z.string().min(1).max(128).optional().catch(undefined),
   // Last app version whose What's New release notes were acknowledged by the user.
@@ -179,6 +182,17 @@ export function allowLoopbackUpdateFeed(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return env.LINGER_ALLOW_LOOPBACK_TEST_FEED === "1";
+}
+
+/**
+ * Whether downloaded updates should automatically install once running tasks
+ * and voice sessions remain idle past the quiet debounce window. Defaults to
+ * true when omitted on legacy or partial test config snapshots.
+ */
+export function isAutoInstallUpdatesWhenIdle(
+  config: Partial<Pick<DesktopConfig, "autoInstallUpdatesWhenIdle">>,
+): boolean {
+  return config.autoInstallUpdatesWhenIdle !== false;
 }
 
 export function hasSessionBusAddress(
