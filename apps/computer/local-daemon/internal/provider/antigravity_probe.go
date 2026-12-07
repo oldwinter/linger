@@ -14,10 +14,12 @@ import (
 // answers session/new with ACP's authentication-required error when neither
 // a Google sign-in nor a Gemini API key is available.
 func probeAntigravityAuthentication(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
-	ctx, cancel := context.WithTimeout(ctx, boundedAuthTimeout(timeout))
+	effectiveTimeout := boundedAuthTimeout(timeout)
+	started := time.Now()
+	probeCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 	defer cancel()
 	probe, err := native.ProbeAntigravityWithOptions(
-		ctx,
+		probeCtx,
 		native.NewInvocation(executable, nil).WithEnvironment(environment),
 		native.AntigravityProbeOptions{
 			TempBase:           options.tempBase,
@@ -33,12 +35,19 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 				Message: "Antigravity diagnostic environment could not be prepared",
 			}
 		}
-		slog.Warn("runner.runtime_auth.probe_failed", "runtime_type", "antigravity", "error", redact.Text(err.Error()))
+		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+		canceled := !timedOut && (errors.Is(err, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled))
+		logAuthProbeFailure("antigravity", options.attempt, time.Since(started), effectiveTimeout, timedOut, canceled, err)
 		message := "Antigravity authentication could not be verified"
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if timedOut {
 			message = "Antigravity authentication check timed out"
 		}
-		return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: message}
+		return runtimeProbeOutcome{
+			Status:   "error",
+			Code:     "RUNTIME_DIAGNOSTIC_FAILED",
+			Message:  message,
+			timedOut: timedOut,
+		}
 	}
 	if probe.AuthenticationRequired {
 		return runtimeProbeOutcome{Status: "authentication_required", Code: "RUNTIME_AUTHENTICATION_REQUIRED", Message: "Open agy and sign in with Google, or set GEMINI_API_KEY, as the Computer user"}

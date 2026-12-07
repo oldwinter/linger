@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"os"
 	"reflect"
@@ -91,6 +92,13 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	prevManaged := maps.Clone(activeDiscovery.ManagedPaths)
 	prevBundled := maps.Clone(activeDiscovery.BundledPaths)
 	transientFailures := make(map[string]int)
+	backoff := newRuntimeProbeBackoff()
+	seedBackoffNow := time.Now()
+	for _, diagnostic := range current.Diagnostics {
+		if diagnostic.Status == "error" && diagnostic.authProbeTimedOut {
+			backoff.recordFailure(diagnostic.Type, true, seedBackoffNow, options.RefreshInterval)
+		}
+	}
 	termCache := options.TerminalEnvironment
 	if termCache == nil && options.Discover == nil {
 		termCache = NewTerminalEnvironmentCache()
@@ -123,6 +131,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					return err
 				}
 			} else {
+				updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, time.Now(), options.RefreshInterval)
 				merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 				shaped := shape(merged)
 				if err := options.OnChanged(shaped); err != nil {
@@ -162,9 +171,37 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		executablesChanged := runtimeExecutablesChanged(current.Diagnostics)
 		var next DiscoveryResult
 		var err error
-		if (requested || envChanged || tick%options.FullRefreshEveryTicks == 0 || executablesChanged) &&
+		forceFull := requested || envChanged || executablesChanged
+		if (forceFull || tick%options.FullRefreshEveryTicks == 0) &&
 			(options.FullRefreshAllowed == nil || options.FullRefreshAllowed()) {
-			next, err = discover(ctx, activeDiscovery, executablesChanged)
+			if forceFull {
+				backoff.resetAll()
+				next, err = discover(ctx, activeDiscovery, executablesChanged)
+				if err == nil {
+					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, time.Now(), options.RefreshInterval)
+				}
+			} else {
+				now := time.Now()
+				dueRuntimes, anySkipped := filterDueDiscoveryRuntimes(activeDiscovery, current.Diagnostics, backoff, now)
+				switch {
+				case !anySkipped:
+					next, err = discover(ctx, activeDiscovery, false)
+					if err == nil {
+						updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, time.Now(), options.RefreshInterval)
+					}
+				case len(dueRuntimes) == 0:
+					next = current
+				default:
+					targeted := activeDiscovery
+					targeted.Runtimes = dueRuntimes
+					var found DiscoveryResult
+					found, err = discover(ctx, targeted, false)
+					if err == nil {
+						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, dueRuntimes, envChanged, time.Now(), options.RefreshInterval)
+						next = MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
+					}
+				}
+			}
 			if err == nil {
 				requested = false
 				prevEnv = maps.Clone(activeDiscovery.Environment)
@@ -174,8 +211,12 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				next = retainReadyRuntimesDuringTransientFailures(current, published, next, transientFailures, envChanged)
 			}
 		} else {
-			next, err = refreshRuntimeAuthentication(ctx, current, activeDiscovery, tick%options.FullRefreshEveryTicks == 0)
+			var probedTypes []string
+			next, probedTypes, err = refreshRuntimeAuthenticationWithBackoff(ctx, current, activeDiscovery, tick%options.FullRefreshEveryTicks == 0, backoff, time.Now())
 			if err == nil {
+				if len(probedTypes) > 0 {
+					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, probedTypes, envChanged, time.Now(), options.RefreshInterval)
+				}
 				if options.RuntimeBusy != nil && options.RuntimeBusy() {
 					next = retainReadyRuntimesDuringInconclusiveProbes(current, published, next)
 				}
@@ -186,10 +227,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			// active Operations to finish.
 			if err == nil {
 				if changed := changedInstallations(ctx, next.Diagnostics, activeDiscovery, termCache); len(changed) > 0 {
+					for _, kind := range changed {
+						backoff.reset(kind)
+					}
 					targeted := activeDiscovery
 					targeted.Runtimes = changed
 					var found DiscoveryResult
 					if found, err = discover(ctx, targeted, false); err == nil {
+						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, changed, envChanged, time.Now(), options.RefreshInterval)
 						next = withRuntimeDiagnostics(next, found.Diagnostics, changed)
 					}
 				}
@@ -243,6 +288,19 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			continue
 		}
 		sameExecutable := !runtimeExecutableChanged(*previous) && previous.ExecutablePath == diagnostics[index].ExecutablePath
+		// An inconclusive probe timeout on a previously verified ready Runtime
+		// proves slowness rather than logout: retain the cached ready state
+		// with degraded provenance while backoff schedules retries. A definite
+		// authentication_required result never sets authProbeTimedOut and
+		// transitions immediately.
+		if !envChanged && sameExecutable && publishedReady(current, published, diagnostics[index].Type) &&
+			diagnostics[index].Status == "error" && diagnostics[index].authProbeTimedOut {
+			retained := *previous
+			retained.authProbeDegraded = true
+			diagnostics[index] = retained
+			delete(failures, diagnostics[index].Type)
+			continue
+		}
 		transient := false
 		if publishedReady(current, published, diagnostics[index].Type) {
 			switch diagnostics[index].Status {
@@ -269,6 +327,9 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			delete(failures, diagnostics[index].Type)
 		} else {
 			delete(failures, diagnostics[index].Type)
+			if diagnostics[index].Status == "ready" {
+				diagnostics[index].authProbeDegraded = false
+			}
 		}
 		// Keep the last known model list when a non-catalog error (such as an
 		// auth probe timeout during full discovery) fails for the same
@@ -311,18 +372,110 @@ func findRuntimeDiagnostic(diagnostics []RuntimeDiagnostic, runtimeType string) 
 	return nil
 }
 
+func filterDueDiscoveryRuntimes(options DiscoveryOptions, current []RuntimeDiagnostic, backoff *runtimeProbeBackoff, now time.Time) (due []string, anySkipped bool) {
+	candidates := options.Runtimes
+	if len(candidates) == 0 {
+		candidates = AllRuntimeTypes()
+		for _, diagnostic := range current {
+			if !slices.Contains(candidates, diagnostic.Type) {
+				candidates = append(candidates, diagnostic.Type)
+			}
+		}
+	}
+	due = make([]string, 0, len(candidates))
+	for _, kind := range candidates {
+		if backoff.shouldSkip(kind, now) {
+			anySkipped = true
+			continue
+		}
+		due = append(due, kind)
+	}
+	return due, anySkipped
+}
+
+func updateBackoffForDiagnostics(
+	backoff *runtimeProbeBackoff,
+	current, published DiscoveryResult,
+	observed []RuntimeDiagnostic,
+	onlyTypes []string,
+	envChanged bool,
+	now time.Time,
+	refreshInterval time.Duration,
+) {
+	if backoff == nil {
+		return
+	}
+	for _, diagnostic := range observed {
+		if len(onlyTypes) > 0 && !slices.Contains(onlyTypes, diagnostic.Type) {
+			continue
+		}
+		switch {
+		case diagnostic.Status == "ready":
+			if backoff.recordSuccess(diagnostic.Type) {
+				slog.Info("runner.runtime_auth.probe_recovered", "runtime_type", diagnostic.Type)
+			}
+		case diagnostic.Status == "authentication_required":
+			backoff.recordAuthRequired(diagnostic.Type)
+		case diagnostic.Status == "error" && (diagnostic.authProbeTimedOut || diagnostic.authProbeFailed):
+			previous := findRuntimeDiagnostic(current.Diagnostics, diagnostic.Type)
+			retainedReady := false
+			if !envChanged && previous != nil && !runtimeExecutableChanged(*previous) &&
+				previous.ExecutablePath == diagnostic.ExecutablePath &&
+				publishedReady(current, published, diagnostic.Type) &&
+				diagnostic.authProbeTimedOut {
+				retainedReady = true
+			}
+			attempt, delay, exhausted := backoff.recordFailure(diagnostic.Type, diagnostic.authProbeTimedOut, now, refreshInterval)
+			switch {
+			case exhausted:
+				slog.Warn("runner.runtime_auth.probe_backoff_exhausted",
+					"runtime_type", diagnostic.Type,
+					"attempt", attempt,
+					"max_attempts", maxConsecutiveAuthProbeTimeouts,
+					"retained_ready", retainedReady,
+				)
+			case delay > 0:
+				slog.Warn("runner.runtime_auth.probe_backoff",
+					"runtime_type", diagnostic.Type,
+					"reason", probeFailureReason(diagnostic.authProbeTimedOut, false),
+					"attempt", attempt,
+					"backoff_ms", delay.Milliseconds(),
+					"retained_ready", retainedReady,
+				)
+			}
+		default:
+			backoff.reset(diagnostic.Type)
+		}
+	}
+}
+
+// RefreshRuntimeAuthentication re-probes authentication for ready and
+// authentication-required Runtimes in current without repeating full discovery.
 func RefreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, options DiscoveryOptions) (DiscoveryResult, error) {
 	return refreshRuntimeAuthentication(ctx, current, options, false)
+}
+
+func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, options DiscoveryOptions, retryFailed bool) (DiscoveryResult, error) {
+	result, _, err := refreshRuntimeAuthenticationWithBackoff(ctx, current, options, retryFailed, nil, time.Now())
+	return result, err
 }
 
 // A full discovery cannot run during an active operation. Retry only previously
 // verified executables whose authentication probe failed, at the slower full
 // discovery cadence, so a transient error can recover without restarting.
-func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, options DiscoveryOptions, retryFailed bool) (DiscoveryResult, error) {
+func refreshRuntimeAuthenticationWithBackoff(
+	ctx context.Context,
+	current DiscoveryResult,
+	options DiscoveryOptions,
+	retryFailed bool,
+	backoff *runtimeProbeBackoff,
+	now time.Time,
+) (DiscoveryResult, []string, error) {
 	diagnostics := append([]RuntimeDiagnostic(nil), current.Diagnostics...)
+	var probedTypes []string
 	for index := range diagnostics {
 		if err := ctx.Err(); err != nil {
-			return DiscoveryResult{}, context.Cause(ctx)
+			return DiscoveryResult{}, nil, context.Cause(ctx)
 		}
 		diagnostic := diagnostics[index]
 		if runtimeExecutableChanged(diagnostic) {
@@ -341,6 +494,9 @@ func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, 
 		if !policy.authenticationRefresh || policy.authenticationProbe == nil {
 			continue
 		}
+		if backoff.shouldSkip(diagnostic.Type, now) {
+			continue
+		}
 		environment := maps.Clone(options.Environment)
 		if diagnostic.ExecutionPath != "" {
 			if environment == nil {
@@ -348,12 +504,16 @@ func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, 
 			}
 			environment["PATH"] = diagnostic.ExecutionPath
 		}
-		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options)
+		attempt := backoff.nextAttempt(diagnostic.Type)
+		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt)
+		probedTypes = append(probedTypes, diagnostic.Type)
 		diagnostic.Status = outcome.Status
 		diagnostic.authProbeFailed = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
+		diagnostic.authProbeTimedOut = diagnostic.authProbeFailed && outcome.timedOut
 		diagnostic.CheckedAt = time.Now().UTC()
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
+			diagnostic.authProbeDegraded = false
 		} else {
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 		}
@@ -366,13 +526,13 @@ func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, 
 			}
 			cancel()
 			if diagnostic.ModelCatalogError != "" {
-				diagnostic.Status, diagnostic.authProbeFailed = "error", false
+				diagnostic.Status, diagnostic.authProbeFailed, diagnostic.authProbeTimedOut = "error", false, false
 				diagnostic.Error = &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: diagnostic.ModelCatalogError}
 			}
 		}
 		diagnostics[index] = diagnostic
 	}
-	return DiscoveryResult{Diagnostics: diagnostics, Installations: InstallationsFromDiagnostics(diagnostics)}, nil
+	return DiscoveryResult{Diagnostics: diagnostics, Installations: InstallationsFromDiagnostics(diagnostics)}, probedTypes, nil
 }
 
 // carryOrResolveModelLinks reuses Link and ContextWindow from previousModels by
@@ -415,11 +575,12 @@ func hasResolvedModelLinks(models []RuntimeModel) bool {
 	return true
 }
 
-func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions) runtimeProbeOutcome {
+func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int) runtimeProbeOutcome {
 	budget := boundedAuthTimeout(options.Timeout)
 	probeOpts := probeOptions{
 		runtimeHomeRoot: options.RuntimeHomeRoot,
 		tempBase:        options.TempBase,
+		attempt:         attempt,
 		skipAntigravityContextWindows: diagnostic.Type == "antigravity" &&
 			diagnostic.Status == "ready" &&
 			hasResolvedModelLinks(diagnostic.Models),
