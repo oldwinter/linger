@@ -61,6 +61,13 @@ import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 import type { WorkspaceGrantsModule } from "./workspace-grants.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
+import {
+  MAX_PINNED_CARD_HTML_BYTES,
+  MAX_PINNED_CARD_OPACITY,
+  MAX_PINNED_CARD_TITLE_CHARS,
+  MIN_PINNED_CARD_OPACITY,
+} from "../shared/pinned-cards.js";
+import type { DesktopPinnedCardsHost } from "./pinned-cards.js";
 
 export interface DesktopMobileCompanionHost {
   state(): MobileCompanionState;
@@ -117,6 +124,51 @@ const grantIdInput = z
   .min(1)
   .max(128)
   .refine(noControlChars, "Invalid grant id");
+const pinnedCardIdInput = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,128}$/, "Invalid pinned card id");
+const pinnedCardSizePresetInput = z.enum(["compact", "medium", "wide"]);
+const pinnedCardTitleInput = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MAX_PINNED_CARD_TITLE_CHARS)
+  .refine(noControlChars, "Invalid pinned card title");
+const pinnedCardHtmlInput = z
+  .string()
+  .min(1)
+  .refine((v) => !v.includes("\u0000"), "Invalid HTML fragment")
+  .refine(
+    (v) => Buffer.byteLength(v, "utf8") <= MAX_PINNED_CARD_HTML_BYTES,
+    "HTML fragment exceeds 128 KiB",
+  );
+const pinnedCardOpacityInput = z
+  .number()
+  .finite()
+  .min(MIN_PINNED_CARD_OPACITY)
+  .max(MAX_PINNED_CARD_OPACITY);
+const pinnedCardOpenInput = z
+  .object({
+    widgetId: pinnedCardIdInput,
+    sourceRoomId: pinnedCardIdInput,
+    sourceMessageId: pinnedCardIdInput,
+    title: pinnedCardTitleInput,
+    htmlFragment: pinnedCardHtmlInput,
+    sizePreset: pinnedCardSizePresetInput.optional(),
+    opacity: pinnedCardOpacityInput.optional(),
+    alwaysOnTop: z.boolean().optional(),
+    replaceWidgetId: pinnedCardIdInput.optional(),
+  })
+  .strict();
+const pinnedCardUpdateInput = z
+  .object({
+    title: pinnedCardTitleInput.optional(),
+    htmlFragment: pinnedCardHtmlInput.optional(),
+    sizePreset: pinnedCardSizePresetInput.optional(),
+    opacity: pinnedCardOpacityInput.optional(),
+    alwaysOnTop: z.boolean().optional(),
+  })
+  .strict();
 // Electron's badge is a count on the app icon, so it takes only a small
 // non-negative integer.
 const badgeCountInput = z.number().int().min(0).max(1_000_000);
@@ -440,6 +492,7 @@ export class DesktopIpcModule implements Module {
     "HerdrCoreBridge",
     "AmbientSentinel",
     "ScreenRecall",
+    "PinnedCards",
   ];
   readonly #badge: DesktopBadgeHost | undefined;
   readonly #defaultDisplayName: string;
@@ -455,6 +508,7 @@ export class DesktopIpcModule implements Module {
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
   readonly #mobileCompanion: DesktopMobileCompanionHost | undefined;
+  readonly #pinnedCards: DesktopPinnedCardsHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -471,6 +525,7 @@ export class DesktopIpcModule implements Module {
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
     mobileCompanion?: DesktopMobileCompanionHost;
+    pinnedCards?: DesktopPinnedCardsHost;
   }) {
     this.#badge = options.badge;
     this.#defaultDisplayName = options.defaultDisplayName;
@@ -485,6 +540,7 @@ export class DesktopIpcModule implements Module {
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
     this.#mobileCompanion = options.mobileCompanion;
+    this.#pinnedCards = options.pinnedCards;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -979,6 +1035,26 @@ export class DesktopIpcModule implements Module {
       });
     }
 
+    const pinnedCards = this.#pinnedCards;
+    if (pinnedCards) {
+      handleMainFrame(IPC.pinnedCardsList, () => pinnedCards.list());
+      handleMainFrame(IPC.pinnedCardsOpen, (request) =>
+        pinnedCards.open(
+          pinnedCardOpenInput.parse(rejectForbiddenKeys(request)),
+        ),
+      );
+      handleMainFrame(IPC.pinnedCardsUpdate, (widgetId, patch) =>
+        pinnedCards.update(
+          pinnedCardIdInput.parse(widgetId),
+          pinnedCardUpdateInput.parse(rejectForbiddenKeys(patch)),
+        ),
+      );
+      handleMainFrame(IPC.pinnedCardsClose, (widgetId) =>
+        pinnedCards.close(pinnedCardIdInput.parse(widgetId)),
+      );
+      handleMainFrame(IPC.pinnedCardsCloseAll, () => pinnedCards.closeAll());
+    }
+
     const sendToWindow = (channel: string, payload: unknown): void => {
       const contents = windows.webContents();
       const serverUrl = ctx.config.get().serverUrl;
@@ -1041,6 +1117,13 @@ export class DesktopIpcModule implements Module {
                 IPC.mobileCompanionStateEvent,
                 mobileCompanion.state(),
               ),
+            ),
+          ]
+        : []),
+      ...(pinnedCards
+        ? [
+            ctx.bus.on("pinned-cards.changed", () =>
+              sendToWindow(IPC.pinnedCardsStateEvent, pinnedCards.list()),
             ),
           ]
         : []),

@@ -1,0 +1,121 @@
+tenantPinnedWidgets:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Pinned Widgets]
+    operationId: listPinnedWidgets
+    summary: List the signed-in Human's pinned live cards in a Tenant.
+    description: >-
+      Returns up to 20 active pinned live cards owned by the authenticated Human
+      Actor in the specified Tenant, ordered newest first, together with cloud
+      and Desktop floating window capacity limits.
+    responses:
+      "200":
+        description: Active pinned live cards for the signed-in Human.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/PinnedWidgetListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Pinned Widgets]
+    operationId: createPinnedWidget
+    summary: Pin an interactive chat HTML card for Web, Desktop, and Mobile sync.
+    description: >-
+      Saves a personal pinned live card linked to a conversation Message the
+      caller can read. Enforces a maximum of 20 active cards per owner, 3
+      desktop-pinned floating windows per owner, a 128 KiB UTF-8 ceiling on
+      html_fragment, and secret scanning on summary_json.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/CreatePinnedWidgetRequest"
+    responses:
+      "201":
+        description: Pinned live card created.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/PinnedWidget"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Structured summary_json was rejected because it contains potential secrets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+tenantPinnedWidget:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: widgetId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Pinned Widgets]
+    operationId: updatePinnedWidget
+    summary: Update metadata, size preset, summary, or Desktop pin state of a pinned live card.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/UpdatePinnedWidgetRequest"
+    responses:
+      "200":
+        description: Updated pinned live card.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/PinnedWidget"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Structured summary_json was rejected because it contains potential secrets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+  delete:
+    tags: [Pinned Widgets]
+    operationId: deletePinnedWidget
+    summary: Remove a pinned live card owned by the signed-in Human.
+    responses:
+      "204":
+        description: Pinned live card deleted.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

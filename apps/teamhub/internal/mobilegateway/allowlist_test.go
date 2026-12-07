@@ -39,6 +39,11 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"GET", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router"},
 		{"PATCH", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router/policy"},
 		{"POST", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router/decisions/dec_1"},
+		// Personal Pinned Live Cards mobile routes.
+		{"GET", "/v0/tenants/tenant_1/pinned-widgets"},
+		{"POST", "/v0/tenants/tenant_1/pinned-widgets"},
+		{"PATCH", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
+		{"DELETE", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -82,6 +87,10 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v1/voice-companion/meeting-coach/mode"},
 		{"POST", "/v1/voice-companion/meeting-coach/cards/c1/pin"},
 		{"DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"},
+		// Unexpected methods or nested paths under pinned-widgets stay blocked.
+		{"PUT", "/v0/tenants/ten_1/pinned-widgets/pw_1"},
+		{"GET", "/v0/tenants/ten_1/pinned-widgets/pw_1/extra"},
+		{"DELETE", "/v0/tenants/ten_1/pinned-widgets"},
 		// Path traversal, duplicate slashes, trailing slashes, encoded delimiters, and control chars.
 		{"GET", "///v0/me///"},
 		{"GET", "/v0/me/"},

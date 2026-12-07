@@ -1702,6 +1702,21 @@ type PersonalWiki struct {
 	PublishedAt         pgtype.Timestamptz `json:"published_at"`
 }
 
+type PinnedWidget struct {
+	ID              string             `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	OwnerActorID    string             `json:"owner_actor_id"`
+	SourceRoomID    string             `json:"source_room_id"`
+	SourceMessageID string             `json:"source_message_id"`
+	Title           string             `json:"title"`
+	HtmlFragment    string             `json:"html_fragment"`
+	SummaryJson     []byte             `json:"summary_json"`
+	SizePreset      string             `json:"size_preset"`
+	DesktopPinned   bool               `json:"desktop_pinned"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type PocketNote struct {
 	TenantID     string             `json:"tenant_id"`
 	OwnerActorID string             `json:"owner_actor_id"`

@@ -218,6 +218,7 @@ type App struct {
 	mobileRelaySync        sync.Mutex
 	agents                 *agentregistry.Service
 	agentPackages          agentPackageService
+	pinnedWidgets          pinnedWidgetService
 	agentMessages          *agentmessages.Service
 	canvas                 *agentconnectedapps.Canvas
 	mailCanvas             *mailcanvas.Service
@@ -733,6 +734,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.collaboration = collaboration.New(a.pool, a.artifacts, a.documents, a.typedCards, a.signingKey, a.logger)
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)
 	a.registerAgentPackages()
+	a.registerPinnedWidgets()
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)

@@ -270,6 +270,23 @@ const api: LingerDesktopApi = {
   piRuntime: {
     prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
   },
+  pinnedCards: {
+    list: () => ipcRenderer.invoke(IPC.pinnedCardsList),
+    open: (request) => ipcRenderer.invoke(IPC.pinnedCardsOpen, request),
+    update: (widgetId, patch) =>
+      ipcRenderer.invoke(IPC.pinnedCardsUpdate, widgetId, patch),
+    close: (widgetId) => ipcRenderer.invoke(IPC.pinnedCardsClose, widgetId),
+    closeAll: () => ipcRenderer.invoke(IPC.pinnedCardsCloseAll),
+    onChange: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: unknown) => {
+        callback(state as Parameters<typeof callback>[0]);
+      };
+      ipcRenderer.on(IPC.pinnedCardsStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.pinnedCardsStateEvent, listener);
+      };
+    },
+  },
   ...(process.platform === "darwin"
     ? {
         permissions: {
