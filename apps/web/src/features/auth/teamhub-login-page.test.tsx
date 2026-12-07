@@ -720,21 +720,27 @@ describe("TeamHubLoginPage in the desktop app", () => {
     );
   });
 
-  it("renders the inline Linger wordmark with currentColor letterforms and an uninverted brand dot", () => {
+  it("renders the inline LingerX wordmark with X glyph, currentColor letterforms, and an uninverted brand dot", () => {
     renderAuthenticationPage({});
     const wordmark = screen.getByRole("img", { name: "LingerX" });
     expect(wordmark.tagName.toLowerCase()).toBe("svg");
     expect(wordmark).toHaveClass("auth-brand-wordmark");
+    expect(wordmark).toHaveAttribute("viewBox", "-3 -3 1480 386");
 
     const paths = [...wordmark.querySelectorAll("path")];
     const dotPaths = paths.filter(
       (path) => path.getAttribute("data-wordmark-dot") === "true",
+    );
+    const xPaths = paths.filter(
+      (path) => path.getAttribute("data-wordmark-x") === "true",
     );
     const letterPaths = paths.filter(
       (path) => path.getAttribute("data-wordmark-dot") !== "true",
     );
     expect(dotPaths).toHaveLength(1);
     expect(dotPaths[0]).toHaveClass("auth-brand-wordmark-dot");
+    expect(xPaths).toHaveLength(1);
+    expect(xPaths[0]).toHaveAttribute("fill", "currentColor");
     expect(letterPaths.length).toBeGreaterThan(0);
     for (const path of letterPaths) {
       expect(path).toHaveAttribute("fill", "currentColor");

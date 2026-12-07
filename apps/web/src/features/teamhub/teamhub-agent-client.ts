@@ -13,20 +13,24 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
           params: { path: { tenantId } },
         }),
       );
+      const items = Array.isArray(page?.items) ? page.items : [];
       return {
         ...page,
-        items: page.items.map((computer) => ({
+        items: items.map((computer) => ({
           ...computer,
-          runtimes: computer.runtimes.filter(
-            ({ type }) =>
-              type === "codex" ||
-              type === "claude" ||
-              type === "pi" ||
-              type === "antigravity" ||
-              type === "gemini" ||
-              type === "cursor" ||
-              type === "opencode" ||
-              type === "hermes",
+          runtimes: (Array.isArray(computer?.runtimes)
+            ? computer.runtimes
+            : []
+          ).filter(
+            (runtime) =>
+              runtime?.type === "codex" ||
+              runtime?.type === "claude" ||
+              runtime?.type === "pi" ||
+              runtime?.type === "antigravity" ||
+              runtime?.type === "gemini" ||
+              runtime?.type === "cursor" ||
+              runtime?.type === "opencode" ||
+              runtime?.type === "hermes",
           ),
         })),
       };

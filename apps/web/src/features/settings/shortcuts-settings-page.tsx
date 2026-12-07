@@ -45,6 +45,7 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Jump to a room, meeting, or library place": m.actionJump,
   "Search in current room": m.actionSearchInRoom,
   "Toggle Action Center": m.actionToggleActionCenter,
+  "Open a new Side Chat in the current direct chat": m.actionOpenSideChat,
   [QUICK_NOTE_ACTION]: m.actionOpenQuickNote,
   "Close the active sidebar tab, or collapse the sidebar": m.actionCloseSidebar,
   "Reopen the last closed sidebar tab": m.actionReopenSidebar,

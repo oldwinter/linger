@@ -18,6 +18,7 @@ vi.mock("electron", () => ({
   },
 }));
 
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import {
   MAX_PINNED_CARD_HTML_BYTES,
   MAX_PINNED_CARD_WINDOWS,
@@ -234,16 +235,31 @@ describe("pinned-cards security helpers", () => {
     expect(headers["X-Custom"]).toEqual(["keep"]);
   });
 
-  it("escapes title in generated document while embedding CSP meta", () => {
+  it("escapes title in generated document while embedding CSP meta and localizing chrome copy", () => {
     const doc = buildPinnedCardDocument({
       title: `<script>alert("x")</script>`,
       sourceRoomId: "room_1",
       sourceMessageId: "msg_1",
       htmlFragment: "<div>ok</div>",
     });
+    expect(doc).toContain('<html lang="en">');
     expect(doc).toContain(`content="${PINNED_CARD_CSP}"`);
     expect(doc).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;");
     expect(doc).toContain('href="lingerx://room/room_1?message=msg_1"');
+    expect(doc).toContain(">Open in Room</a>");
+
+    const zhDoc = buildPinnedCardDocument(
+      {
+        title: "Focus Timer",
+        sourceRoomId: "room_1",
+        sourceMessageId: "msg_1",
+        htmlFragment: "<div>ok</div>",
+      },
+      "zh-CN",
+    );
+    expect(zhDoc).toContain('<html lang="zh-CN">');
+    expect(zhDoc).toContain(`>${zhCN.pinnedCards.openInRoom}</a>`);
+    expect(zhDoc).not.toContain(">Open in Room</a>");
   });
 });
 
@@ -506,5 +522,154 @@ describe("PinnedCardWindowManager", () => {
     expect(manager.list().items).toHaveLength(1);
     createdWindows[0]!.emitClosed();
     expect(manager.list().items).toHaveLength(0);
+  });
+
+  it("serves localized zh-CN chrome HTML when getLanguage reports zh-CN", async () => {
+    const fakeSes = createFakeSession();
+    const manager = new PinnedCardWindowManager({
+      headless: false,
+      getLanguage: () => "zh-CN",
+      getSession: () => fakeSes.ses,
+      getWorkArea: () => ({ x: 0, y: 0, width: 1440, height: 900 }),
+      getBackgroundColor: () => "#ffffff",
+      createWindow: () => createFakeWindow().handle,
+    });
+    manager.start();
+
+    await manager.open({
+      widgetId: "pw_zh",
+      sourceRoomId: "room_1",
+      sourceMessageId: "msg_1",
+      title: "Daily Card",
+      htmlFragment: "<p>hello</p>",
+    });
+    const res = await fakeSes.getProtocolHandler()!(
+      new Request(`${PINNED_CARD_ORIGIN}/pw_zh`),
+    );
+    const html = await res.text();
+    expect(html).toContain('<html lang="zh-CN">');
+    expect(html).toContain(`>${zhCN.pinnedCards.openInRoom}</a>`);
+  });
+
+  it("guards against window destruction during async loadURL in open() and update()", async () => {
+    const fakeSes = createFakeSession();
+    const createdWindows: ReturnType<typeof createFakeWindow>[] = [];
+    const manager = new PinnedCardWindowManager({
+      headless: false,
+      getSession: () => fakeSes.ses,
+      getWorkArea: () => ({ x: 0, y: 0, width: 1440, height: 900 }),
+      getBackgroundColor: () => "#ffffff",
+      createWindow: () => {
+        const win = createFakeWindow();
+        createdWindows.push(win);
+        return win.handle;
+      },
+    });
+    manager.start();
+
+    // 1. Existing card destroyed while re-open loadURL() is in flight.
+    await manager.open({
+      widgetId: "pw_race_existing",
+      sourceRoomId: "room_1",
+      sourceMessageId: "msg_1",
+      title: "Race Card",
+      htmlFragment: "<div>v1</div>",
+    });
+    const existingWin = createdWindows[0]!;
+    let releaseReload!: () => void;
+    vi.mocked(existingWin.handle.loadURL).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseReload = resolve;
+        }),
+    );
+    vi.mocked(existingWin.handle.show).mockImplementation(() => {
+      if (existingWin.handle.isDestroyed()) {
+        throw new TypeError("Object has been destroyed");
+      }
+    });
+    vi.mocked(existingWin.handle.focus).mockImplementation(() => {
+      if (existingWin.handle.isDestroyed()) {
+        throw new TypeError("Object has been destroyed");
+      }
+    });
+
+    const reopenPromise = manager.open({
+      widgetId: "pw_race_existing",
+      sourceRoomId: "room_1",
+      sourceMessageId: "msg_1",
+      title: "Race Card v2",
+      htmlFragment: "<div>v2</div>",
+    });
+    // User closes the window before loadURL resolves.
+    existingWin.emitClosed();
+    releaseReload();
+
+    const reopenResult = await reopenPromise;
+    expect(reopenResult).toMatchObject({ ok: false, code: "UNAVAILABLE" });
+    expect(existingWin.handle.show).not.toHaveBeenCalled();
+    expect(existingWin.handle.focus).not.toHaveBeenCalled();
+    expect(manager.list().items).toHaveLength(0);
+
+    // 2. Existing card destroyed while update() loadURL() is in flight.
+    await manager.open({
+      widgetId: "pw_race_update",
+      sourceRoomId: "room_1",
+      sourceMessageId: "msg_2",
+      title: "Update Card",
+      htmlFragment: "<div>v1</div>",
+    });
+    const updateWin = createdWindows[1]!;
+    let releaseUpdate!: () => void;
+    vi.mocked(updateWin.handle.loadURL).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseUpdate = resolve;
+        }),
+    );
+    const updatePromise = manager.update("pw_race_update", {
+      htmlFragment: "<div>v2</div>",
+    });
+    updateWin.emitClosed();
+    releaseUpdate();
+
+    expect(await updatePromise).toBeNull();
+    expect(manager.list().items).toHaveLength(0);
+
+    // 3. New card destroyed while initial loadURL() is in flight.
+    let releaseInitial!: () => void;
+    const manager2 = new PinnedCardWindowManager({
+      headless: false,
+      getSession: () => fakeSes.ses,
+      getWorkArea: () => ({ x: 0, y: 0, width: 1440, height: 900 }),
+      getBackgroundColor: () => "#ffffff",
+      createWindow: () => {
+        const win = createFakeWindow();
+        vi.mocked(win.handle.loadURL).mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseInitial = resolve;
+            }),
+        );
+        createdWindows.push(win);
+        return win.handle;
+      },
+    });
+    manager2.start();
+    const initialPromise = manager2.open({
+      widgetId: "pw_race_new",
+      sourceRoomId: "room_1",
+      sourceMessageId: "msg_3",
+      title: "New Card",
+      htmlFragment: "<div>v1</div>",
+    });
+    createdWindows[2]!.emitClosed();
+    releaseInitial();
+
+    expect(await initialPromise).toMatchObject({
+      ok: false,
+      code: "UNAVAILABLE",
+    });
+    expect(manager2.list().items).toHaveLength(0);
   });
 });

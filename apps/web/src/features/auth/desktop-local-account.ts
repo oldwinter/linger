@@ -16,24 +16,28 @@ export interface DesktopLocalAccount {
 }
 
 function desktopLocalAccount(): DesktopLocalAccount | undefined {
-  return typeof window === "undefined"
-    ? undefined
-    : (window as { lingerDesktop?: { localAccount?: DesktopLocalAccount } })
-        .lingerDesktop?.localAccount;
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { localAccount?: DesktopLocalAccount } }
+  ).lingerDesktop?.localAccount;
+  return typeof candidate?.available === "function" &&
+    typeof candidate?.signIn === "function"
+    ? candidate
+    : undefined;
 }
 
 export async function syncDesktopLocalAccountEmail(): Promise<void> {
   const api = desktopLocalAccount();
-  if (!api?.syncEmail) return;
-  await api.syncEmail().catch(() => undefined);
+  if (typeof api?.syncEmail !== "function") return;
+  await Promise.resolve(api.syncEmail()).catch(() => undefined);
 }
 
 export async function syncDesktopLocalAccountPassword(
   password: string,
 ): Promise<void> {
   const api = desktopLocalAccount();
-  if (!api?.syncPassword) return;
-  await api.syncPassword(password).catch(() => undefined);
+  if (typeof api?.syncPassword !== "function") return;
+  await Promise.resolve(api.syncPassword(password)).catch(() => undefined);
 }
 
 // How often the page asks again whether the desktop can still sign it in:

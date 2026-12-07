@@ -88,26 +88,27 @@ export function getTimelapseEventDisplayText(
  * and strictly never format `$0.00` for `local_savings_usd`.
  */
 export function buildTimelapseMetricItems(
-  summary: LiveStudioTimelapseSummary,
+  summary: Partial<LiveStudioTimelapseSummary> | null | undefined,
   formatters: TimelapseMetricFormatters,
 ): TimelapseMetricItem[] {
   const items: TimelapseMetricItem[] = [];
-  if (summary.completed_work_items > 0) {
+  if (!summary) return items;
+  if ((summary.completed_work_items ?? 0) > 0) {
     items.push({
       id: "completed_work_items",
-      text: formatters.completedItems(summary.completed_work_items),
+      text: formatters.completedItems(summary.completed_work_items!),
     });
   }
-  if (summary.merged_prs > 0) {
+  if ((summary.merged_prs ?? 0) > 0) {
     items.push({
       id: "merged_prs",
-      text: formatters.mergedPrs(summary.merged_prs),
+      text: formatters.mergedPrs(summary.merged_prs!),
     });
   }
-  if (summary.look_around_sweeps > 0) {
+  if ((summary.look_around_sweeps ?? 0) > 0) {
     items.push({
       id: "look_around_sweeps",
-      text: formatters.lookAroundSweeps(summary.look_around_sweeps),
+      text: formatters.lookAroundSweeps(summary.look_around_sweeps!),
     });
   }
   if (
@@ -120,10 +121,10 @@ export function buildTimelapseMetricItems(
       text: formatters.localSavings(summary.local_savings_usd.toFixed(2)),
     });
   }
-  if (summary.quota_waits > 0) {
+  if ((summary.quota_waits ?? 0) > 0) {
     items.push({
       id: "quota_waits",
-      text: formatters.quotaWaits(summary.quota_waits),
+      text: formatters.quotaWaits(summary.quota_waits!),
     });
   }
   return items;
@@ -1490,9 +1491,9 @@ export function renderTimelapseFrame(
   const scale = Math.min(width, height) / 540;
   const pad = Math.round(20 * scale);
 
+  const events = Array.isArray(data?.events) ? data.events : [];
   const anchors =
-    options.anchors ??
-    collectDeskAnchors(data.events, width, height, aspectRatio);
+    options.anchors ?? collectDeskAnchors(events, width, height, aspectRatio);
   const layoutVariant: StudioLayoutVariant =
     anchors.length <= 3 ? "compact-loft" : "open-studio";
 
@@ -1528,7 +1529,6 @@ export function renderTimelapseFrame(
   drawPanoramicWindows(ctx, width, height, p, palette, layoutVariant);
 
   // Reconstruct concurrent multi-desk persistent state tracks across all events
-  const events = data.events;
   const act2Span = 0.52; // 0.20 -> 0.72
   const activeEventIndex =
     events.length === 0

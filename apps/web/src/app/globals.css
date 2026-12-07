@@ -484,13 +484,13 @@ a[href][aria-disabled="true"],
 
 .auth-brand-wordmark {
   display: block;
-  width: 8rem;
+  width: 9.6rem;
   height: auto;
   color: #141414;
 }
 
 .auth-brand-wordmark-dot {
-  fill: #fda946;
+  fill: #38bdf8;
 }
 
 .linger-brand-mark {
@@ -6353,8 +6353,8 @@ button.question-choice:focus-visible {
   border-color: hsl(var(--town-border));
 }
 
-/* Keep the Linger wordmark letterforms light in Town Dark without inverting the
-   warm amber brand dot (#fda946). */
+/* Keep the LingerX wordmark letterforms light in Town Dark without inverting the
+   electric cyan brand dot (#38bdf8). */
 :root[data-theme="dark"] .auth-brand-wordmark {
   color: var(--app-ink);
 }

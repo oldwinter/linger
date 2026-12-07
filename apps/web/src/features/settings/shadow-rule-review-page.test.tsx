@@ -279,4 +279,11 @@ describe("Review new rules", () => {
     ).toBeVisible();
     expect(screen.getByText("Travel receipts")).toBeVisible();
   });
+
+  it("renders the empty review state instead of crashing when rule-book arrays are omitted", async () => {
+    renderReview({} as unknown as TeamHubProactiveRuleBook);
+    expect(
+      await screen.findByRole("heading", { name: "No new rules to review." }),
+    ).toBeVisible();
+  });
 });

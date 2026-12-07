@@ -71,6 +71,9 @@ export const phonesMessages = defineMessages("phones", {
   relayOff: "Off",
   relayToggle: "Use {name}",
   removeRelay: "Remove {name}",
+  removeRelayTitle: "Remove {name}?",
+  removeRelayDescription:
+    "This computer will stop linking through {url}. You can add it again anytime.",
   relayUrlLabel: "Add a node",
   addRelay: "Add",
   invalidRelayUrl:

@@ -32,9 +32,9 @@ export function RuleNextPage() {
   const [error, setError] = useState<string | null>(null);
   const book = rules.data;
   const rule = book ? ruleFromBook(book, ruleId) : undefined;
-  const changes = (book?.divergences ?? []).filter(
-    (divergence) => divergence.rule_id === ruleId,
-  );
+  const changes = (
+    Array.isArray(book?.divergences) ? book.divergences : []
+  ).filter((divergence) => divergence.rule_id === ruleId);
   const rulesPath = `/t/${encodeURIComponent(tenantId)}/settings/my-rules`;
 
   const decide = async () => {

@@ -30,6 +30,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { preloadStudioAvatars } from "./avatar-preloader";
 import { liveStudioMessages as m } from "./live-studio.messages";
+import { normalizeLiveStudioTimelapse } from "./queries";
 import type { TimelapseExportStage } from "./timelapse-exporter";
 import {
   readTimelapseThemePalette,
@@ -149,12 +150,15 @@ export function StudioTimelapsePanel({
       }),
     [t],
   );
-  const hasLiveEvents = Boolean(data && data.events.length > 0);
-  const effectiveData = hasLiveEvents
-    ? data!
-    : previewSample
-      ? sampleData
-      : undefined;
+  const normalizedLiveData = useMemo(() => {
+    if (!data || !Array.isArray(data.events) || data.events.length === 0) {
+      return undefined;
+    }
+    return normalizeLiveStudioTimelapse(data);
+  }, [data]);
+  const hasLiveEvents = Boolean(normalizedLiveData);
+  const effectiveData =
+    normalizedLiveData ?? (previewSample ? sampleData : undefined);
 
   const dimensions = TIMELAPSE_DIMENSIONS[aspectRatio];
 
@@ -178,7 +182,7 @@ export function StudioTimelapsePanel({
   const canvasLabels = useMemo<TimelapseCanvasLabels>(() => {
     const activeWindow = effectiveData
       ? formatTimelapseTitleWindow(
-          effectiveData.summary.active_duration_sec,
+          effectiveData.summary?.active_duration_sec ?? 0,
           (hours, mins) => t(m.canvasActiveWindow, { hours, mins }),
         )
       : t(m.canvasActiveWindow, { hours: 0, mins: 0 });

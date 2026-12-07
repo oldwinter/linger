@@ -8,6 +8,10 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AccountSettingsPage } from "./account-settings-page";
+import {
+  isDefaultDisplayName,
+  isDefaultLoginEmail,
+} from "./account-profile-hero";
 
 function renderAccountSettings() {
   const runtime = createTestTeamHubRuntime();
@@ -58,5 +62,53 @@ describe("AccountSettingsPage appearance", () => {
     fireEvent.click(systemRadio);
     expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("system");
+  });
+
+  it("handles missing account name/email and missing identity actors without crashing", async () => {
+    expect(isDefaultDisplayName(undefined)).toBe(false);
+    expect(isDefaultDisplayName(null)).toBe(false);
+    expect(isDefaultLoginEmail(undefined)).toBe(false);
+    expect(isDefaultLoginEmail(null)).toBe(false);
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/account-profile", () => ({
+        avatar_image: null,
+        background_image: null,
+        email: null,
+        id: "acc_partial",
+        name: undefined,
+      }))
+      .on("GET", "/v0/me", () => ({
+        account: { id: "acc_partial" },
+        actors: null,
+      }));
+    const router = createMemoryRouter(
+      [
+        {
+          element: <AccountSettingsPage />,
+          path: "/t/:tenantId/settings/account",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/settings/account"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("region", { name: "Profile appearance" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Copy sign-in account" }),
+    ).toBeNull();
   });
 });

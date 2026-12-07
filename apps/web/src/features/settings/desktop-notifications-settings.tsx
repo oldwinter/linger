@@ -93,7 +93,11 @@ export function DesktopNotificationsSettings({
         ) : null}
       </div>
       <p className="mt-3 text-sm text-muted-foreground">
-        {t(statusCopy[permission])}
+        {t(
+          Object.hasOwn(statusCopy, permission)
+            ? statusCopy[permission]
+            : m.notificationsUnsupported,
+        )}
       </p>
       {permission === "granted" ? (
         pausedUntil ? (

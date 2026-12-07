@@ -699,4 +699,62 @@ describe("My Rules", () => {
       ).toBeNull(),
     );
   });
+
+  it("renders empty states instead of crashing when rule-book arrays are omitted", async () => {
+    renderPage((runtime) => {
+      runtime.server.on("GET", rulesPath, () => ({}));
+    });
+
+    expect(await screen.findByText(/No rules yet\./u)).toBeVisible();
+    expect(screen.getByText("No clues right now.")).toBeVisible();
+  });
+
+  it("degrades unknown clue/divergence enums and missing mandate event_source safely", async () => {
+    renderPage((runtime) => {
+      runtime.server.on("GET", rulesPath, () => ({
+        ...book,
+        clues: [
+          {
+            kind: "invoice",
+            leaning: "future_leaning" as "remind_directly",
+            matter: "Quarterly tax",
+            seen: 2,
+            time: "morning",
+          },
+        ],
+        divergences: [
+          {
+            created_at: "2026-11-04T08:00:00Z",
+            guideline_version: 2,
+            id: "psd_future",
+            matter: "Cloud spend",
+            rule_id: book.rules[1]!.id,
+            shadow_action: "future_shadow" as "track",
+            taken_action: "future_taken" as "notify",
+          },
+        ],
+        mandates: [
+          {
+            event_source: undefined as unknown as string,
+            number: 42,
+            revoked: false,
+            rule_id: book.rules[0]!.id,
+            strength: "create",
+            title: "Check client reply",
+            work_item_id: "wi_missing_source",
+          },
+        ],
+      }));
+    });
+
+    expect(await screen.findByText(/future_leaning · seen 2/u)).toBeVisible();
+    expect(
+      screen.getByText(
+        "Cloud spend: would future_shadow, Another Me chose to future_taken",
+      ),
+    ).toBeVisible();
+    const mandateItem = screen.getByText("Check client reply").closest("li")!;
+    expect(mandateItem).toHaveTextContent("#42 Check client reply: created");
+    expect(mandateItem).not.toHaveTextContent("{source}");
+  });
 });

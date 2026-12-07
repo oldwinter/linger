@@ -122,8 +122,9 @@ export function ShadowRuleReviewPage() {
     setIndex((current) => current + 1);
   }
 
+  const ruleList = Array.isArray(rules.data?.rules) ? rules.data.rules : [];
   const currentId = visit?.[index];
-  const current = rules.data?.rules.find((rule) => rule.id === currentId);
+  const current = ruleList.find((rule) => rule.id === currentId);
   const finished = visit !== undefined && (visit.length === 0 || !currentId);
   const leftInShadow =
     visit !== undefined
@@ -186,8 +187,7 @@ export function ShadowRuleReviewPage() {
             <ul className="list-disc pl-5 text-sm text-foreground">
               {promoted.map((ruleId) => (
                 <li className="[overflow-wrap:anywhere]" key={ruleId}>
-                  {rules.data.rules.find((rule) => rule.id === ruleId)?.text ??
-                    ruleId}
+                  {ruleList.find((rule) => rule.id === ruleId)?.text ?? ruleId}
                 </li>
               ))}
             </ul>
