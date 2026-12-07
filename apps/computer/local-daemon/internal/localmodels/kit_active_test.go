@@ -786,3 +786,72 @@ func TestBundledBaselinePersistsAcrossRetirementCorruptionAndPrune(t *testing.T)
 	}
 	_ = v3Dir
 }
+
+func TestActiveKitRecordSourceValidationAndLegacyCompat(t *testing.T) {
+	signer := newTestKitSigner(t, "source-test-key", 0x55)
+	toolsRoot := t.TempDir()
+	sha := strings.Repeat("c", 64)
+	commit := strings.Repeat("d", 40)
+	kitDir, _, _, manifestSHA := createFakeKitDir(t, toolsRoot, sha, "0.1.0.dev120", commit)
+	raw, sig := buildSignedTestManifest(t, signer, KitChannelNext, "0.1.0.dev120", sha, commit, manifestSHA, "0.2.2")
+
+	// Invalid source must be rejected on write.
+	if err := WriteActiveKitRecord(toolsRoot, ActiveKitRecord{
+		Schema:      ActiveKitRecordSchema,
+		ManifestRaw: string(raw),
+		Signature:   sig,
+		Target:      CurrentKitTarget(),
+		KitDir:      kitDir,
+		UpdatedAt:   "2026-12-07T00:00:00Z",
+		Source:      KitManifestSource("bogus"),
+	}); err == nil {
+		t.Fatal("expected WriteActiveKitRecord to reject invalid source")
+	}
+
+	// Legacy active.json without source field remains readable and reports EffectiveSource() == unknown.
+	if err := WriteActiveKitRecord(toolsRoot, ActiveKitRecord{
+		Schema:      ActiveKitRecordSchema,
+		ManifestRaw: string(raw),
+		Signature:   sig,
+		Target:      CurrentKitTarget(),
+		KitDir:      kitDir,
+		UpdatedAt:   "2026-12-07T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("WriteActiveKitRecord legacy: %v", err)
+	}
+	verified, err := ReadVerifiedActiveKit(toolsRoot, VerifyKitManifestOptions{
+		PublicKeys:    signer.publicKeys(),
+		LingerVersion: "0.2.5",
+	})
+	if err != nil {
+		t.Fatalf("ReadVerifiedActiveKit legacy: %v", err)
+	}
+	if verified.Record.EffectiveSource() != KitManifestSourceUnknown {
+		t.Fatalf("expected legacy source=unknown, got %q", verified.Record.EffectiveSource())
+	}
+
+	// Explicit channel/npm source round-trips through active.json.
+	for _, src := range []KitManifestSource{KitManifestSourceChannel, KitManifestSourceNpm, KitManifestSourceDirect} {
+		if err := WriteActiveKitRecord(toolsRoot, ActiveKitRecord{
+			Schema:      ActiveKitRecordSchema,
+			ManifestRaw: string(raw),
+			Signature:   sig,
+			Target:      CurrentKitTarget(),
+			KitDir:      kitDir,
+			UpdatedAt:   "2026-12-07T00:00:00Z",
+			Source:      src,
+		}); err != nil {
+			t.Fatalf("WriteActiveKitRecord source=%s: %v", src, err)
+		}
+		got, err := ReadVerifiedActiveKit(toolsRoot, VerifyKitManifestOptions{
+			PublicKeys:    signer.publicKeys(),
+			LingerVersion: "0.2.5",
+		})
+		if err != nil {
+			t.Fatalf("ReadVerifiedActiveKit source=%s: %v", src, err)
+		}
+		if got.Record.EffectiveSource() != src {
+			t.Fatalf("expected source=%s, got %q", src, got.Record.EffectiveSource())
+		}
+	}
+}
