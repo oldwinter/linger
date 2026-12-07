@@ -57,6 +57,7 @@ type OperationSpec struct {
 	WorkingDirectory     string
 	Model                string
 	DefaultModel         string
+	OfferedModels        []string
 	LocalEngine          string
 	Prompt               string
 	ResumeSessionID      string
@@ -211,7 +212,13 @@ type Result struct {
 	// ModelLoadFailed says the Daemon could not load a local model before
 	// the Runtime started. The cause is this Computer's resources, not a
 	// provider refusing the model, so the model is not rejected.
-	ModelLoadFailed    bool
+	ModelLoadFailed bool
+	// ModelRejected says the Runtime explicitly rejected the requested model
+	// ID itself, so the Daemon can evict stale catalog entries.
+	ModelRejected bool
+	// OfferedModelsCount records the offered-model count observed by the
+	// Runtime when FailureCode is model_not_offered, if known.
+	OfferedModelsCount *int
 	NativeResume       *native.NativeResumeMeasurement
 	LastUsage          map[string]native.TokenCount
 	CompactionCount    *int64
@@ -1000,6 +1007,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			SharedTaskLink:        permission.CodexTaskLink{Path: spec.SharedTask.WritableTaskLink, Target: spec.SharedTask.WritableTaskRoot},
 			Model:                 spec.Model,
 			DefaultModel:          spec.DefaultModel,
+			OfferedModels:         slices.Clone(spec.OfferedModels),
 			PrepareOnly:           spec.OperationKind == operationMCPPrepareKind || spec.OperationKind == operationProviderPrepareKind,
 			WarmMCP:               spec.OperationKind == operationMCPPrepareKind,
 			MCPReady:              spec.MCPReady,
@@ -1215,6 +1223,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		result := Result{
 			Diagnostics:        providerResult.Diagnostics,
 			FailureCode:        providerResult.FailureCode,
+			ModelRejected:      providerResult.ModelRejected,
+			OfferedModelsCount: providerResult.OfferedModelsCount,
 			CleanupConfirmed:   providerResult.ExitConfirmed,
 			CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			Status:             providerResult.Status,

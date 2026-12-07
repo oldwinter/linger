@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
@@ -136,5 +137,48 @@ func TestResolveThreeTierEndpointFailoverAndPinning(t *testing.T) {
 	)
 	if err != nil || res.Target.Via != "relay" || len(visited) != 1 || visited[0] != "relay" {
 		t.Fatalf("pinned relay route failed: res=%+v visited=%v err=%v", res, visited, err)
+	}
+}
+
+func TestParseRelayPairingURIUTF8SafeNameTruncation(t *testing.T) {
+	kp, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cjkUnit := "\u4e2d\u6587\u5de5\u4f5c\u5ba4\u4e3b\u673a\u540d" // 8 CJK runes = 24 bytes
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"cjk_144_bytes", strings.Repeat(cjkUnit, 6)},
+		{"emoji_161_bytes", "M" + strings.Repeat("\U0001f680", 40)},
+		{"mixed_cjk_emoji", "Studio-" + strings.Repeat("\u5de5\u4f5c\u5ba4\U0001f389", 15)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			uri, err := FormatRelayPairingURI(RelayPairingPayload{
+				Version: 1,
+				Name:    tc.raw,
+				HostKey: relaytransport.EncodeKey(kp.Public),
+				Invite:  "inv_utf8_test_01",
+				Relay:   "wss://relay.heylinger.com",
+			})
+			if err != nil {
+				t.Fatalf("FormatRelayPairingURI: %v", err)
+			}
+			got, err := ParseRelayPairingURI(uri)
+			if err != nil {
+				t.Fatalf("ParseRelayPairingURI: %v", err)
+			}
+			if !utf8.ValidString(got.Name) {
+				t.Fatalf("ParseRelayPairingURI produced invalid UTF-8 name: %x", []byte(got.Name))
+			}
+			if len(got.Name) == 0 || len(got.Name) > 128 {
+				t.Fatalf("len(got.Name) = %d, want 1..128", len(got.Name))
+			}
+			if !strings.HasPrefix(tc.raw, got.Name) {
+				t.Fatalf("truncated name %q is not a clean rune prefix of input", got.Name)
+			}
+		})
 	}
 }

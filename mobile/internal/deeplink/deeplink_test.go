@@ -95,6 +95,38 @@ func TestParseSupportedDeepLinks(t *testing.T) {
 				EventID: "evt_100",
 			},
 		},
+		{
+			name: "room_with_desktop_pinned_card_message",
+			raw:  "lingerx://room/room_1?message=msg_1",
+			want: deeplink.Link{
+				Kind:      deeplink.KindRoom,
+				RawURI:    "lingerx://room/room_1?message=msg_1",
+				RoomID:    "room_1",
+				MessageID: "msg_1",
+			},
+		},
+		{
+			name: "room_with_host_and_message",
+			raw:  "lingerx://room/room_abc-123?host_id=host_mac_1&message=msg_99",
+			want: deeplink.Link{
+				Kind:      deeplink.KindRoom,
+				RawURI:    "lingerx://room/room_abc-123?host_id=host_mac_1&message=msg_99",
+				RoomID:    "room_abc-123",
+				HostID:    "host_mac_1",
+				MessageID: "msg_99",
+			},
+		},
+		{
+			name: "room_with_matching_event_and_message",
+			raw:  "lingerx://room/room_1?event_id=msg_7&message=msg_7",
+			want: deeplink.Link{
+				Kind:      deeplink.KindRoom,
+				RawURI:    "lingerx://room/room_1?event_id=msg_7&message=msg_7",
+				RoomID:    "room_1",
+				EventID:   "msg_7",
+				MessageID: "msg_7",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -173,6 +205,18 @@ func TestBuildersRoundTrip(t *testing.T) {
 	}
 	if bad := deeplink.BuildRoomURI("../bad", "host_1", ""); bad != "" {
 		t.Fatalf("expected invalid room ID to return empty URI, got %q", bad)
+	}
+
+	roomMsgURI := deeplink.BuildRoomMessageURI("room_ops", "msg_42", "host_1")
+	gotRoomMsg, err := deeplink.Parse(roomMsgURI)
+	if err != nil {
+		t.Fatalf("Parse(BuildRoomMessageURI): %v", err)
+	}
+	if gotRoomMsg.Kind != deeplink.KindRoom || gotRoomMsg.RoomID != "room_ops" || gotRoomMsg.MessageID != "msg_42" || gotRoomMsg.HostID != "host_1" {
+		t.Fatalf("unexpected room message round-trip: %+v", gotRoomMsg)
+	}
+	if bad := deeplink.BuildRoomMessageURI("room_ops", "bad$msg", "host_1"); bad != "" {
+		t.Fatalf("expected invalid message ID to return empty URI, got %q", bad)
 	}
 
 	talkURI := deeplink.BuildTalkURI("host_1", "How is the build?", "action_button")
@@ -329,6 +373,16 @@ func TestParseFailClosedEdgeCasesAndErrorReasons(t *testing.T) {
 		{"unknown_action_param_briefing", "lingerx://briefing?action=delete", deeplink.ReasonUnknownRoute, "handoff.deeplink.unknown_action"},
 		{"unknown_param_talk", "lingerx://talk?auto_send=true", deeplink.ReasonUnknownParam, "handoff.deeplink.invalid_target"},
 		{"unknown_param_room", "lingerx://room/room_1?extra=1", deeplink.ReasonUnknownParam, "handoff.deeplink.invalid_target"},
+		{"unknown_param_room_with_message", "lingerx://room/room_1?message=msg_1&extra=1", deeplink.ReasonUnknownParam, "handoff.deeplink.invalid_target"},
+		{"unknown_action_param_room", "lingerx://room/room_1?message=msg_1&action=delete", deeplink.ReasonUnknownRoute, "handoff.deeplink.unknown_action"},
+		{"empty_room_message", "lingerx://room/room_1?message=", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"invalid_room_message_chars", "lingerx://room/room_1?message=bad$msg", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"invalid_room_message_space", "lingerx://room/room_1?message=bad%20id", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"duplicate_room_message", "lingerx://room/room_1?message=msg_1&message=msg_2", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"duplicate_room_message_case", "lingerx://room/room_1?message=msg_1&MESSAGE=msg_1", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"conflicting_room_event_and_message", "lingerx://room/room_1?event_id=evt_1&message=msg_2", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"room_extra_segments_with_message", "lingerx://room/room_1/extra?message=msg_1", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"room_message_with_fragment", "lingerx://room/room_1?message=msg_1#frag", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
 		{"briefing_extra_segments", "lingerx://briefing/brf_1/extra", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
 	}
 

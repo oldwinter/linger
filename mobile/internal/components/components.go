@@ -394,33 +394,53 @@ func avatarInitials(name string) string {
 
 // ConnectionHealthChip renders a quiet, borderless capsule transport status indicator inside a >=44pt touch target.
 func ConnectionHealthChip(c *ui.Context, hostName string, connected, tlsPinned, plainHTTP bool, rttMs int, onTap func()) ui.Element {
+	return connectionHealthChipStyled(c, hostName, connected, tlsPinned, plainHTTP, rttMs, onTap, false, false)
+}
+
+// ConnectionHealthChipCompact renders a tighter transport status pill for busy
+// narrow top bars (e.g. TabLive at <=414px) while preserving the >=44pt touch
+// target and full accessible label. When dotOnly is true (e.g. <360px), the
+// capsule condenses to a compact status dot + shield indicator so the screen
+// title remains fully legible without truncation.
+func ConnectionHealthChipCompact(c *ui.Context, hostName string, connected, tlsPinned, plainHTTP bool, rttMs int, onTap func(), dotOnly bool) ui.Element {
+	return connectionHealthChipStyled(c, hostName, connected, tlsPinned, plainHTTP, rttMs, onTap, true, dotOnly)
+}
+
+func connectionHealthChipStyled(c *ui.Context, hostName string, connected, tlsPinned, plainHTTP bool, rttMs int, onTap func(), compact, dotOnly bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	tone := ToneWarning
-	label := i18n.T("conn.badge.disconnected")
+	baseLabel := i18n.T("conn.badge.disconnected")
 	if connected {
 		switch {
 		case tlsPinned:
 			tone = ToneSuccess
-			label = i18n.T("conn.badge.tls_pinned")
+			baseLabel = i18n.T("conn.badge.tls_pinned")
 		case plainHTTP:
 			tone = ToneWarning
-			label = i18n.T("conn.badge.plain_http")
+			baseLabel = i18n.T("conn.badge.plain_http")
 		default:
 			tone = ToneInfo
-			label = i18n.T("conn.badge.https")
-		}
-		if rttMs > 0 {
-			label = i18n.Tf("conn.badge.with_rtt", map[string]any{"label": label, "ms": fmt.Sprintf("%d", rttMs)})
+			baseLabel = i18n.T("conn.badge.https")
 		}
 	} else if hostName != "" {
 		tone = ToneWarning
-		label = i18n.T("conn.badge.reconnecting")
+		baseLabel = i18n.T("conn.badge.reconnecting")
+	}
+	fullLabel := baseLabel
+	if connected && rttMs > 0 {
+		fullLabel = i18n.Tf("conn.badge.with_rtt", map[string]any{"label": baseLabel, "ms": fmt.Sprintf("%d", rttMs)})
+	}
+	visibleLabel := fullLabel
+	if compact {
+		// In compact header bars, omit the trailing RTT suffix from visual chrome
+		// (while keeping it in the accessible label) so the title never truncates.
+		visibleLabel = baseLabel
 	}
 	_, dotCol := toneColors(t, tone)
 	chip := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
 		AlignItems(ui.Center).Justify(ui.End).Shrink(0).
-		Role(ui.RoleButton).Label(i18n.Tf("conn.badge.a11y", map[string]any{"label": label}))
+		Role(ui.RoleButton).Label(i18n.Tf("conn.badge.a11y", map[string]any{"label": fullLabel}))
 	chip.Children(func() {
 		bg := t.Surface
 		if t.Dark {
@@ -429,15 +449,35 @@ func ConnectionHealthChip(c *ui.Context, hostName string, connected, tlsPinned, 
 		if chip.Pressed() {
 			bg = t.SurfacePressed
 		}
-		inner := ui.Row(c).Height(30).Padding(0, 11).Radius(999).Background(bg).
-			Border(1, ex.SubtleBorder).AlignItems(ui.Center).Gap(6.5)
+		padX := float32(11)
+		gap := float32(6.5)
+		fontSize := float32(12)
+		if compact {
+			padX = 8
+			gap = 5
+			fontSize = 11.5
+		}
+		if dotOnly {
+			padX = 9
+			gap = 4
+		}
+		inner := ui.Row(c).Height(30).Padding(0, padX).Radius(999).Background(bg).
+			Border(1, ex.SubtleBorder).AlignItems(ui.Center).Gap(gap)
 		inner.Children(func() {
 			ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(dotCol).Shrink(0)
+			if dotOnly {
+				icon := theme.IconAlert
+				if connected && !plainHTTP {
+					icon = theme.IconShield
+				}
+				theme.IconBox(c, 13, dotCol, icon)
+				return
+			}
 			txtCol := t.TextMuted
 			if connected {
 				txtCol = t.Text
 			}
-			ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(txtCol).NoWrap()
+			ui.Text(c, visibleLabel).FontSize(fontSize).FontWeight(500).TextColor(txtCol).NoWrap()
 		})
 	})
 	if chip.Clicked() && onTap != nil {

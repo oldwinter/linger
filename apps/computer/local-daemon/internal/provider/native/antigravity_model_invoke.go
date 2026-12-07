@@ -652,6 +652,18 @@ func invokeAntigravityModelAttempt(
 	apiKeyFallback bool,
 ) (outcome Outcome, reportedModel string, sawAuth bool, err error) {
 	started := time.Now()
+	if opts.Model != "" && opts.Model != antigravityDefaultModel && !ValidAntigravityModelID(opts.Model) {
+		msg := FormatAntigravityModelNotOffered(opts.Model, nil)
+		return Outcome{
+			Status:        statusFailed,
+			FailureCode:   "model_not_offered",
+			Error:         msg,
+			PublicDetail:  msg,
+			ModelRejected: true,
+			ExitConfirmed: true,
+			ElapsedMs:     time.Since(started).Milliseconds(),
+		}, opts.Model, false, nil
+	}
 	program, err := antigravityResolveProgram(profile.Program)
 	if err != nil {
 		return Outcome{}, "", false, err
@@ -821,6 +833,12 @@ func invokeAntigravityModelAttempt(
 			}
 		}
 		out := failed(code, message)
+		if code == "model_not_offered" {
+			friendly := FormatAntigravityModelNotOffered(opts.Model, nil)
+			out.Error = friendly
+			out.PublicDetail = friendly
+			out.ModelRejected = true
+		}
 		out.Diagnostics = diag
 		attachUsage(&out, nil)
 		return out, reportedModel, code == "authentication_required", nil
@@ -832,6 +850,12 @@ func invokeAntigravityModelAttempt(
 			message = "Antigravity model invocation failed: " + finalResult.Status
 		}
 		out := failed(code, message)
+		if code == "model_not_offered" {
+			friendly := FormatAntigravityModelNotOffered(opts.Model, nil)
+			out.Error = friendly
+			out.PublicDetail = friendly
+			out.ModelRejected = true
+		}
 		out.Diagnostics = diag
 		attachUsage(&out, finalResult.Usage)
 		return out, reportedModel, code == "authentication_required", nil

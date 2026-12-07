@@ -102,9 +102,6 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	} else if result.Status != "completed" {
 		terminalType = protocol.EventOperationFailed
 		classified := provider.ClassifyExecutionFailure(spec.Provider, spec.CodexVersion, result.Status, result.FailureCode, result.Diagnostics)
-		if d.onModelUnavailable != nil && spec.Model != "" && !result.ModelLoadFailed && classified.Code == "model_unavailable" {
-			d.onModelUnavailable(spec.Provider, spec.Model)
-		}
 		if classified.Code == "model_not_offered" {
 			offered := d.offeredRuntimeModels(spec.Provider)
 			slog.Warn("runner.model_not_offered",
@@ -116,6 +113,10 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 				"reason", classifyModelNotOfferedReason(spec.Provider, spec.Model, spec.ThinkingLevel, offered),
 			)
 		}
+		if d.onModelUnavailable != nil && spec.Model != "" && !result.ModelLoadFailed &&
+			(classified.Code == "model_unavailable" || (classified.Code == "model_not_offered" && result.ModelRejected)) {
+			d.onModelUnavailable(spec.Provider, spec.Model)
+		}
 		if classified.Code == "authentication_required" && d.isByokRun(spec) {
 			result.FailureCode = "byok_authentication_failed"
 		}
@@ -125,6 +126,13 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		"provider", spec.Provider, "status", terminalType, "provider_status", result.Status,
 		"scheduler_yield_requested", yieldRequested, "failure_code", result.FailureCode,
 		"error", receiptReason(redact.Text(result.Error)),
+	}
+	if result.FailureCode == "model_not_offered" {
+		offeredCount := len(spec.OfferedModels)
+		if result.OfferedModelsCount != nil {
+			offeredCount = *result.OfferedModelsCount
+		}
+		finishLogArgs = append(finishLogArgs, "requested_model", spec.Model, "offered_models_count", offeredCount)
 	}
 	if result.QuotaLimit != nil {
 		retryAfterSec := max(int64(0), int64(time.Until(result.QuotaLimit.ResetsAt).Round(time.Second)/time.Second))

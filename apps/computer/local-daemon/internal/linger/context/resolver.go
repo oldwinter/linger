@@ -334,10 +334,17 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		developerInstructions,
 		daemonStaticGuides,
 	)
+	offeredModels := make([]string, 0, len(installation.Models))
+	for _, model := range installation.Models {
+		if id := strings.TrimSpace(model.ID); id != "" && !slices.Contains(offeredModels, id) {
+			offeredModels = append(offeredModels, id)
+		}
+	}
 	spec := provider.OperationSpec{
 		OperationKind: request.Kind, Provider: command.RuntimeType,
 		ExecutablePath: installation.ExecutablePath, WorkingDirectory: workingDirectory,
 		Model: request.Runtime.Model, DefaultModel: installation.DefaultModel,
+		OfferedModels:     offeredModels,
 		Prompt:            request.Input.Text,
 		ExecutionRunRef:   strings.TrimSpace(request.RunContext.ExecutionRunRef),
 		ResumeAfterYield:  request.RunContext.ResumeAfterYield,
