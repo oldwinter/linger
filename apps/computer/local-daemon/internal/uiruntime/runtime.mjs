@@ -1727,41 +1727,21 @@ const bridgeBytecode =
   const defineProperty = Object.defineProperty;
   const hasOwn = Object.prototype.hasOwnProperty;
   const dateNow = Date.now;
-  const arrayShift = Array.prototype.shift;
-  const arrayPush = Array.prototype.push;
+  const toStr = String;
+  const arrayShift = Function.prototype.call.bind(Array.prototype.shift);
+  const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+  const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
   const regExpTest = Function.prototype.call.bind(RegExp.prototype.test);
   const objKeys = Object.keys;
   const arrIsArray = Array.isArray;
   const numIsFinite = Number.isFinite;
-  const regExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
-  const strCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
   const strSlice = Function.prototype.call.bind(String.prototype.slice);
   const strStartsWith = Function.prototype.call.bind(String.prototype.startsWith);
-  const safeJsonHex = '0123456789abcdef';
-  const safeJsonEscapeString = str => {
-    const re = /[\\\\"\\x00-\\x1f]/g;
-    let match = regExpExec(re, str);
-    if (!match) return '"' + str + '"';
-    let out = '"';
-    let start = 0;
-    while (match) {
-      const idx = match.index;
-      if (idx > start) out += strSlice(str, start, idx);
-      const code = strCharCodeAt(str, idx);
-      if (code === 0x22) out += '\\\\"';
-      else if (code === 0x5c) out += '\\\\\\\\';
-      else if (code === 0x08) out += '\\\\b';
-      else if (code === 0x0c) out += '\\\\f';
-      else if (code === 0x0a) out += '\\\\n';
-      else if (code === 0x0d) out += '\\\\r';
-      else if (code === 0x09) out += '\\\\t';
-      else out += '\\\\u00' + safeJsonHex[(code >> 4) & 15] + safeJsonHex[code & 15];
-      start = idx + 1;
-      match = regExpExec(re, str);
-    }
-    if (start < str.length) out += strSlice(str, start);
-    return out + '"';
-  };
+  const strIncludes = Function.prototype.call.bind(String.prototype.includes);
+  const nonAsciiRe = /[^\\x00-\\x7f]/;
+  // Intrinsic JSON.stringify on a primitive string executes natively in QuickJS
+  // without invoking Object/String/Array.prototype.toJSON or any guest callbacks.
+  const safeJsonEscapeString = str => stringify(typeof str === 'string' ? str : toStr(str));
   const safeJsonStringify = value => {
     if (value === null) return 'null';
     const t = typeof value;
@@ -1794,12 +1774,13 @@ const bridgeBytecode =
     return 'null';
   };
   const pending = new Map();
-  let queue = [], outputs = [], outputSize = 0, next = 0;
+  let queue = [], outputJsonSlots = [], outputSize = 0, next = 0;
   let active = false, completed = false, finalValue = undefined, lastHelpValue = undefined, failure = '', failureExpectation = null, resourceFailure = false, epoch = 0;
-  const maxCalls = ${limits.maxCalls}, maxOutput = ${limits.maxOutputBytes}, maxFrame = ${limits.maxProtocolBytes}, maxReturnedText = ${limits.maxReturnedTextBytes || 8192};
+  const maxCalls = ${limits.maxCalls}, maxOutput = ${limits.maxOutputBytes}, maxConsoleBytes = Math.floor(maxOutput / 4), maxFrame = ${limits.maxProtocolBytes}, maxReturnedText = ${limits.maxReturnedTextBytes || 8192};
   ${sharedBridgeHelpersSource}
   const utf8ByteLength = str => {
-    if (!/[^\\x00-\\x7f]/.test(str)) return str.length;
+    if (!str.length) return 0;
+    if (str.length <= 256 && !regExpTest(nonAsciiRe, str)) return str.length;
     return __hostUtf8Bytes(str);
   };
   const platform = ${JSON.stringify(String(limits.platform || ""))};
@@ -1837,11 +1818,11 @@ const bridgeBytecode =
   const estimateExpandedDisplayBytes = (val, serialized, precomputedBytes, depth = 0) => {
     if (depth > 1) return 0;
     if (typeof val === 'string') return utf8ByteLength(val);
-    if (!val || typeof val !== 'object' || Array.isArray(val)) {
-      return precomputedBytes !== null ? precomputedBytes : utf8ByteLength(serialized ?? stringify(val));
+    if (!val || typeof val !== 'object' || arrIsArray(val)) {
+      return precomputedBytes !== null ? precomputedBytes : utf8ByteLength(serialized ?? safeJsonStringify(val));
     }
     if (val.type === 'image') return 0;
-    if (Array.isArray(val.content)) {
+    if (arrIsArray(val.content)) {
       let sum = 0;
       for (let i = 0; i < val.content.length; i++) {
         sum += estimateExpandedDisplayBytes(val.content[i], null, null, depth + 1);
@@ -1852,7 +1833,7 @@ const bridgeBytecode =
     if (val.type === 'text' && typeof val.text === 'string') {
       return utf8ByteLength(val.text);
     }
-    return precomputedBytes !== null ? precomputedBytes : utf8ByteLength(serialized ?? stringify(val));
+    return precomputedBytes !== null ? precomputedBytes : utf8ByteLength(serialized ?? safeJsonStringify(val));
   };
   const replaceSingleContentTextPart = (contentArr, rawPartText, nextPartText, rawPartIndex = -1) => {
     if (!Array.isArray(contentArr)) return contentArr;
@@ -1994,7 +1975,7 @@ const bridgeBytecode =
   const clone = value => {
     const text = stringify(value);
     if (text === undefined) return null;
-    if (utf8ByteLength(text) > maxFrame) {
+    if (text.length > maxFrame || (text.length * 3 > maxFrame && utf8ByteLength(text) > maxFrame)) {
       resourceFailure = true;
       throw new Error('UI value exceeds byte limit');
     }
@@ -2074,7 +2055,7 @@ const bridgeBytecode =
     execSleepTotalMs += clamped;
     const id = -(++sleepSeq);
     const promise = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
-    arrayPush.call(queue, { type: 'sleep', id, ms: clamped });
+    arrayPush(queue, { type: 'sleep', id, ms: clamped });
     return promise;
   };
   const call = (owner, namespace, method, args) => {
@@ -2144,7 +2125,7 @@ const bridgeBytecode =
       },
       reject
     }));
-    arrayPush.call(queue, { type: 'call', id, namespace, method, arguments: argumentsValue });
+    arrayPush(queue, { type: 'call', id, namespace, method, arguments: argumentsValue });
     return promise;
   };
   const namespace = (owner, name) => new Proxy(Object.create(null), {
@@ -9507,23 +9488,39 @@ const bridgeBytecode =
       if (owner !== epoch || !active || completed) throw new Error('UI execution is not active');
       const isPreCompacted = Boolean(value && typeof value === 'object' && wmHas(viewCompactWire, value));
       const materialized = materializeWireView(value);
-      const copy = clone(materialized);
-      const serialized = stringify(copy);
+      const rawSerialized = stringify(materialized);
+      const serialized = rawSerialized === undefined ? 'null' : rawSerialized;
+      if (serialized.length > maxFrame) {
+        resourceFailure = true;
+        throw new Error('UI value exceeds byte limit');
+      }
       if (outputSize + serialized.length > maxOutput) {
+        if (serialized.length * 3 > maxFrame && utf8ByteLength(serialized) > maxFrame) {
+          resourceFailure = true;
+          throw new Error('UI value exceeds byte limit');
+        }
         failure = 'UI output exceeds byte limit'; resourceFailure = true; throw new Error(failure);
       }
       const size = utf8ByteLength(serialized);
+      if (size > maxFrame) {
+        resourceFailure = true;
+        throw new Error('UI value exceeds byte limit');
+      }
       if (outputSize + size > maxOutput) {
         failure = 'UI output exceeds byte limit'; resourceFailure = true; throw new Error(failure);
       }
       if (emittedDisplayBytes <= maxReturnedText) {
-        const itemDisplayBytes = estimateExpandedDisplayBytes(copy, serialized, size, 0);
+        let itemDisplayBytes = size;
+        const firstChar = serialized[0];
+        if (firstChar === '{' || (firstChar === '"' && size <= maxReturnedText * 6 + 2)) {
+          itemDisplayBytes = estimateExpandedDisplayBytes(parse(serialized), serialized, size, 0);
+        }
         if (!isPreCompacted && emittedDisplayBytes + itemDisplayBytes <= maxReturnedText) {
-          arrayPush.call(uncompactedOutputSlots, serialized);
+          arrayPush(uncompactedOutputSlots, serialized);
         }
         emittedDisplayBytes += itemDisplayBytes;
       }
-      outputSize += size; arrayPush.call(outputs, copy);
+      outputSize += size; arrayPush(outputJsonSlots, serialized);
     }
     });
     return ui;
@@ -9535,14 +9532,25 @@ const bridgeBytecode =
   let consoleBytes = 0;
   const log = (...values) => {
     if (!active || completed) return;
-    const line = values.map(value => {
-      if (typeof value === 'string') return value;
-      if (value instanceof Error) return errorText(value);
-      try { return stringify(value) ?? String(value); } catch { return String(value); }
-    }).join(' ');
-    const size = utf8ByteLength(stringify(line));
-    if (consoleBytes + size > Math.floor(maxOutput / 4) || outputSize + size > maxOutput) return;
-    consoleBytes += size; outputSize += size; emittedDisplayBytes += utf8ByteLength(line); arrayPush.call(outputs, line);
+    const parts = [];
+    for (let i = 0; i < values.length; i++) {
+      const value = values[i];
+      if (typeof value === 'string') arrayPush(parts, value);
+      else if (value instanceof Error) arrayPush(parts, errorText(value));
+      else {
+        try { arrayPush(parts, stringify(value) ?? toStr(value)); } catch { arrayPush(parts, toStr(value)); }
+      }
+    }
+    const line = arrayJoin(parts, ' ');
+    if (consoleBytes + line.length + 2 > maxConsoleBytes || outputSize + line.length + 2 > maxOutput) return;
+    const serializedLine = stringify(line);
+    const size = utf8ByteLength(serializedLine);
+    if (consoleBytes + size > maxConsoleBytes || outputSize + size > maxOutput) return;
+    consoleBytes += size; outputSize += size;
+    if (emittedDisplayBytes <= maxReturnedText) {
+      emittedDisplayBytes += line.length > maxReturnedText ? line.length : utf8ByteLength(line);
+    }
+    arrayPush(outputJsonSlots, serializedLine);
   };
   Object.defineProperty(globalThis, 'console', { value: Object.freeze({ log, info: log, warn: log, error: log, debug: log }) });
   Object.defineProperty(globalThis, '__uiBridge', { value: Object.freeze({
@@ -9551,7 +9559,7 @@ const bridgeBytecode =
     },
     start(fn) {
       if (active || pending.size) throw new Error('UI runtime is busy');
-      queue = []; outputs = []; outputSize = 0; consoleBytes = 0; next = 0;
+      queue = []; outputJsonSlots = []; outputSize = 0; consoleBytes = 0; next = 0;
       uncompactedOutputSlots = []; emittedDisplayBytes = 0;
       execSleepCount = 0; execSleepTotalMs = 0;
       completed = false; failure = ''; failureExpectation = null; resourceFailure = false; finalValue = undefined; lastHelpValue = undefined; active = true;
@@ -9565,7 +9573,7 @@ const bridgeBytecode =
           text === 'UI sleep budget exceeded' ||
           text === 'UI output exceeds byte limit' ||
           text === 'UI value exceeds byte limit' ||
-          text.startsWith('InternalError:')
+          strStartsWith(text, 'InternalError:')
         ) {
           resourceFailure = true;
         }
@@ -9598,7 +9606,7 @@ const bridgeBytecode =
         const errText = failure;
         const expDetail = failureExpectation;
         const settled = !resourceFailure && !strStartsWith(errText, 'InternalError:') && pending.size === 0 && queue.length === 0;
-        const out = outputs;
+        const outJson = '[' + arrayJoin(outputJsonSlots, ',') + ']';
         lastHelpValue = undefined;
         if (settled) {
           active = false;
@@ -9606,7 +9614,7 @@ const bridgeBytecode =
           finalValue = undefined;
           failure = '';
           failureExpectation = null;
-          outputs = [];
+          outputJsonSlots = [];
           uncompactedOutputSlots = [];
           emittedDisplayBytes = 0;
           outputSize = 0;
@@ -9617,7 +9625,7 @@ const bridgeBytecode =
           doneJson += ',"expectation":' + expDetail;
         }
         if (settled) doneJson += ',"settled":true';
-        doneJson += ',"output":' + safeJsonStringify(out) + ',"human_session":' + safeJsonStringify(humanPageSession) + '}';
+        doneJson += ',"output":' + outJson + ',"human_session":' + safeJsonStringify(humanPageSession) + '}';
         return doneJson;
       }
       if (completed) {
@@ -9626,49 +9634,75 @@ const bridgeBytecode =
         if (resolvedFinal && typeof resolvedFinal === 'object' && wmHas(appHandleLastView, resolvedFinal)) {
           const latestView = wmGet(appHandleLastView, resolvedFinal)();
           if (latestView) resolvedFinal = latestView;
-        } else if (resolvedFinal === undefined && outputs.length === 0 && lastHelpValue !== undefined) {
+        } else if (resolvedFinal === undefined && outputJsonSlots.length === 0 && lastHelpValue !== undefined) {
           resolvedFinal = lastHelpValue;
         }
         const finalWasPreCompacted = Boolean(resolvedFinal && typeof resolvedFinal === 'object' && wmHas(viewCompactWire, resolvedFinal));
         resolvedFinal = materializeWireView(resolvedFinal);
-        const value = clone(resolvedFinal);
-        const serializedValue = stringify(value);
-        if (outputSize + serializedValue.length > maxOutput || outputSize + utf8ByteLength(serializedValue) > maxOutput) {
+        const rawSerializedValue = stringify(resolvedFinal);
+        const serializedValue = rawSerializedValue === undefined ? 'null' : rawSerializedValue;
+        if (serializedValue.length > maxFrame) {
+          resourceFailure = true;
+          throw new Error('UI value exceeds byte limit');
+        }
+        if (outputSize + serializedValue.length > maxOutput) {
+          if (serializedValue.length * 3 > maxFrame && utf8ByteLength(serializedValue) > maxFrame) {
+            resourceFailure = true;
+            throw new Error('UI value exceeds byte limit');
+          }
+          resourceFailure = true;
           throw new Error('UI output exceeds byte limit');
         }
-        const out = outputs;
-        const valueFitsModelCap =
-          !finalWasPreCompacted &&
-          (typeof value !== 'string' || (value.length <= maxReturnedText && utf8ByteLength(value) <= maxReturnedText)) &&
-          !(value && typeof value === 'object' && typeof value.text === 'string' && (value.text.length > maxReturnedText || utf8ByteLength(value.text) > maxReturnedText));
-        const uncompactedSerializedOutputs = uncompactedOutputSlots.length > 0 ? uncompactedOutputSlots.join('\\n') : '';
-        for (const entry of windowRowCaches.values()) {
-          if (!entry.snapshotId || !entry.canDeliverComplete || !entry.deliveryText) continue;
-          const encodedBody = stringify(entry.deliveryText).slice(1, -1);
-          if (!encodedBody) continue;
-          if (
-            (valueFitsModelCap && serializedValue.includes(encodedBody)) ||
-            (uncompactedSerializedOutputs && uncompactedSerializedOutputs.includes(encodedBody))
-          ) {
-            entry.deliveredToModel = true;
+        const valueSize = utf8ByteLength(serializedValue);
+        if (valueSize > maxFrame) {
+          resourceFailure = true;
+          throw new Error('UI value exceeds byte limit');
+        }
+        if (outputSize + valueSize > maxOutput) {
+          resourceFailure = true;
+          throw new Error('UI output exceeds byte limit');
+        }
+        const outJson = '[' + arrayJoin(outputJsonSlots, ',') + ']';
+        if (windowRowCaches.size > 0) {
+          let valueFitsModelCap = !finalWasPreCompacted;
+          if (valueFitsModelCap) {
+            const firstChar = serializedValue[0];
+            if (firstChar === '"') {
+              if (valueSize > maxReturnedText * 6 + 2) {
+                valueFitsModelCap = false;
+              } else {
+                const parsedStr = parse(serializedValue);
+                valueFitsModelCap = parsedStr.length <= maxReturnedText && utf8ByteLength(parsedStr) <= maxReturnedText;
+              }
+            } else if (firstChar === '{') {
+              const parsedVal = parse(serializedValue);
+              valueFitsModelCap = !(parsedVal && typeof parsedVal === 'object' && typeof parsedVal.text === 'string' && (parsedVal.text.length > maxReturnedText || utf8ByteLength(parsedVal.text) > maxReturnedText));
+            }
+          }
+          const uncompactedSerializedOutputs = uncompactedOutputSlots.length > 0 ? arrayJoin(uncompactedOutputSlots, '\\n') : '';
+          for (const entry of windowRowCaches.values()) {
+            if (!entry.snapshotId || !entry.canDeliverComplete || !entry.deliveryText) continue;
+            const encodedBody = strSlice(safeJsonEscapeString(entry.deliveryText), 1, -1);
+            if (!encodedBody) continue;
+            if (
+              (valueFitsModelCap && strIncludes(serializedValue, encodedBody)) ||
+              (uncompactedSerializedOutputs && strIncludes(uncompactedSerializedOutputs, encodedBody))
+            ) {
+              entry.deliveredToModel = true;
+            }
           }
         }
         finalValue = undefined;
-        outputs = [];
+        outputJsonSlots = [];
         outputSize = 0;
         consoleBytes = 0;
         lastHelpValue = undefined;
         uncompactedOutputSlots = [];
         emittedDisplayBytes = 0;
         active = false;
-        return stringify({
-          type: 'done',
-          value,
-          output: out,
-          human_session: humanPageSession,
-        });
+        return '{"type":"done","value":' + serializedValue + ',"output":' + outJson + ',"human_session":' + safeJsonStringify(humanPageSession) + '}';
       }
-      if (queue.length) return safeJsonStringify(arrayShift.call(queue));
+      if (queue.length) return safeJsonStringify(arrayShift(queue));
       return '';
     }
   }) });
