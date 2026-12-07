@@ -21,13 +21,90 @@ const (
 	// OMLXRequestIDHeader is the request correlation header returned by oMLX.
 	OMLXRequestIDHeader = "X-oMLX-Request-ID"
 
-	// OMLXProfileFast is the zero-memory oMLX profile suffix for non-thinking turns.
+	// OMLXProfileFast is the oMLX profile suffix for non-thinking turns.
+	// Note (CD-06): In oMLX v0.8.5, `<model>:fast` is NOT a built-in alias out
+	// of the box (direct requests return HTTP 404 unless explicitly provisioned
+	// via POST /admin/api/models/{id}/profiles with display_name +
+	// expose_as_model: true). Prefer per-request reasoning_effort="none" by
+	// default for zero-setup fast routing.
 	OMLXProfileFast = "fast"
-	// OMLXProfileThink is the zero-memory oMLX profile suffix for deep reasoning turns.
+	// OMLXProfileThink is the oMLX profile suffix for deep reasoning turns.
+	// Like OMLXProfileFast, it requires explicit profile provisioning before use
+	// as a `<model>:think` model ID; per-request reasoning_effort /
+	// chat_template_kwargs work natively without provisioning.
 	OMLXProfileThink = "think"
+
+	// OMLXFastPathReasoningEffort is the zero-setup OpenAI-compatible request
+	// parameter value that disables thinking on oMLX v0.8.5 without requiring a
+	// provisioned `:fast` profile alias.
+	OMLXFastPathReasoningEffort = "none"
 
 	omlxMinOutputSoftCap = uint64(2048)
 )
+
+// OMLXProfileCreateRequest is the oMLX v0.8.5 admin payload for
+// POST /admin/api/models/{id}/profiles. Both Name and DisplayName are required
+// by oMLX's strict Pydantic validator (omitting display_name returns HTTP 422),
+// and ExposeAsModel=true is required for `<model>:<name>` routing.
+type OMLXProfileCreateRequest struct {
+	Name          string         `json:"name"`
+	DisplayName   string         `json:"display_name"`
+	ExposeAsModel bool           `json:"expose_as_model"`
+	Settings      map[string]any `json:"settings,omitempty"`
+}
+
+// IsQwen35Model reports whether modelID or configModelType identifies a
+// Qwen3.5 family model (hybrid GDN + attention architecture).
+func IsQwen35Model(modelID, configModelType string) bool {
+	cfgLower := strings.ToLower(strings.TrimSpace(configModelType))
+	if strings.Contains(cfgLower, "qwen3_5") || strings.Contains(cfgLower, "qwen3.5") || strings.Contains(cfgLower, "qwen35") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(lower, "qwen3.5") || strings.Contains(lower, "qwen3_5") || strings.Contains(lower, "qwen35") || strings.Contains(lower, "qwen-3.5")
+}
+
+// IsOMLXHybridGDNModel reports whether modelID uses non-sliceable Gated
+// DeltaNet (GDN) recurrent layers (such as Qwen3.5 / Qwen3.6) that require
+// two minimal divergent warmup turns to pin a shared boundary snapshot right
+// at len(system) (CD-10).
+func IsOMLXHybridGDNModel(modelID string) bool {
+	if IsQwen35Model(modelID, "") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(lower, "qwen3.6") || strings.Contains(lower, "qwen3_6") || strings.Contains(lower, "qwen36") || strings.Contains(lower, "gdn")
+}
+
+// OMLXFastPathProfileRequest returns a valid oMLX v0.8.5 profile creation
+// request for explicitly provisioning `<model>:fast` when desired.
+func OMLXFastPathProfileRequest(profile OMLXFamilyProfile) OMLXProfileCreateRequest {
+	return OMLXProfileCreateRequest{
+		Name:          OMLXProfileFast,
+		DisplayName:   "Fast (No Thinking)",
+		ExposeAsModel: true,
+		Settings: map[string]any{
+			"enable_thinking": false,
+			"temperature":     profile.FastSampling.Temperature,
+			"top_p":           profile.FastSampling.TopP,
+		},
+	}
+}
+
+// OMLXThinkPathProfileRequest returns a valid oMLX v0.8.5 profile creation
+// request for explicitly provisioning `<model>:think` when desired.
+func OMLXThinkPathProfileRequest(profile OMLXFamilyProfile) OMLXProfileCreateRequest {
+	return OMLXProfileCreateRequest{
+		Name:          OMLXProfileThink,
+		DisplayName:   "Think (Deep Reasoning)",
+		ExposeAsModel: true,
+		Settings: map[string]any{
+			"enable_thinking": true,
+			"temperature":     profile.ThinkSampling.Temperature,
+			"top_p":           profile.ThinkSampling.TopP,
+		},
+	}
+}
 
 // OMLXSamplingDefaults holds recommended sampling parameters for one oMLX
 // reasoning mode on a 24 GB Apple Silicon host.
@@ -204,7 +281,12 @@ func ParseOMLXProfileModelID(modelID string) (baseModel, profile string) {
 }
 
 // ResolveOMLXProfileModelID maps a base model ID and requested oMLX profile
-// ("fast" or "think") onto the zero-memory `<model>:<profile>` served ID.
+// ("fast" or "think") onto the `<model>:<profile>` served ID.
+// Note (CD-06): `<model>:fast` and `<model>:think` are not built-in defaults in
+// oMLX v0.8.5 and return HTTP 404 unless provisioned via
+// POST /admin/api/models/{id}/profiles (with display_name + expose_as_model:
+// true). Prefer per-request reasoning_effort="none" unless the caller knows the
+// profile has been provisioned.
 // Unknown or empty profiles return the base model ID without a profile suffix.
 func ResolveOMLXProfileModelID(modelID, profile string) string {
 	base, _ := ParseOMLXProfileModelID(modelID)

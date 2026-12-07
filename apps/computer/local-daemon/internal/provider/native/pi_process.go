@@ -71,6 +71,9 @@ type piProcess struct {
 	// canSyncMCP marks a process launched with the managed extension and MCP
 	// tool allowlist, so attach can synchronize MCP servers before a Run.
 	canSyncMCP bool
+	// deferExternalMCP tracks the external-MCP deferral regime (context window
+	// <= 64K) last synchronized onto this resident Pi process (P1-9).
+	deferExternalMCP bool
 
 	// cancel ends the process context, which outlives every caller.
 	cancel context.CancelFunc

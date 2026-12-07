@@ -1358,7 +1358,8 @@ func (m *ModelSource) materializeByokLocked(creds ByokCredentials, previousPaths
 
 func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
 	tool := m.currentTool()
-	if tool == nil || !tool.installed() {
+	hasSource := (tool != nil && tool.installed()) || (m.library != nil && m.library.HasAnySource())
+	if !hasSource {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:    CodeToolNotInstalled,
 			Message: "The localmodels tool is not installed on this Computer.",

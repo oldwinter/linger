@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -51,15 +53,28 @@ const (
 	// its internal 5s graceful shutdown cleanly before force termination.
 	OMLXDefaultGracefulShutdownTimeout = 10 * time.Second
 
-	omlxBasePathEnvKey       = "OMLX_BASE_PATH"
-	omlx24GiBThresholdBytes  = uint64(26) << 30
-	omlx48GiBThresholdBytes  = uint64(48) << 30
-	defaultOMLXContextTokens = uint64(32768)
-	defaultOMLXProbeTimeout  = 5 * time.Second
-	maxOMLXModelsBodyBytes   = 1 << 20
+	omlxBasePathEnvKey               = "OMLX_BASE_PATH"
+	omlx24GiBThresholdBytes          = uint64(26) << 30
+	omlx48GiBThresholdBytes          = uint64(48) << 30
+	omlx24GiBHeavyModelBytes         = (uint64(7) << 30) / 2 // 3.5 GiB
+	omlxMaxPinnedAuxModelBytes       = uint64(2) << 30       // 2 GiB
+	omlx24GiBNativeContextClampAbove = uint64(65536)
+	omlx24GiBHeavyClampedContext     = uint64(32768)
+	omlx24GiBSmallClampedContext     = uint64(65536)
+	defaultOMLXContextTokens         = uint64(32768)
+	defaultOMLXProbeTimeout          = 5 * time.Second
+	defaultOMLXLoadTimeout           = 2 * time.Minute
+	defaultOMLXSettingsTimeout       = 2 * time.Second
+	defaultOMLXUnloadPollInterval    = 150 * time.Millisecond
+	defaultOMLXUnloadDrainTimeout    = 8 * time.Second
+	defaultOMLXLoadPollInterval      = 250 * time.Millisecond
+	maxOMLXModelsBodyBytes           = 1 << 20
 )
 
-var omlxModelIDSanitizer = regexp.MustCompile(`[^A-Za-z0-9._:-]+`)
+var (
+	omlxModelIDSanitizer  = regexp.MustCompile(`[^A-Za-z0-9._:-]+`)
+	omlxParamCountPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d+(?:\.\d+)?)b(?:$|[^a-z0-9])`)
+)
 
 // LocalModelBackend represents a pluggable local inference engine backend (such
 // as oMLX) that can supply snapshots, Pi specs, health checks, and capability
@@ -85,6 +100,68 @@ type BackendAuthProvider interface {
 type IdleUnloadableBackend interface {
 	HandlesModel(model wire.LocalModel) bool
 	UnloadModel(ctx context.Context, modelID string) error
+}
+
+// LoadableBackend is an optional interface implemented by pluggable backends
+// that support loading a downloaded/standby model into memory on demand.
+type LoadableBackend interface {
+	HandlesModel(model wire.LocalModel) bool
+	LoadModel(ctx context.Context, modelID string) error
+}
+
+// PinnedModelBackend is an optional interface implemented by pluggable backends
+// that track engine-level pinned models exempt from automatic idle unloading.
+type PinnedModelBackend interface {
+	IsModelPinned(modelID string) bool
+}
+
+// OMLXRuntimeDescriptor is the v1 runtime descriptor atomically persisted at
+// <stateDir>/local-models/omlx-runtime.json (0600) so sibling local services
+// (such as node-services retrieval/decision routing) share the active loopback
+// oMLX instance and discovered model IDs without spawning a duplicate engine.
+type OMLXRuntimeDescriptor struct {
+	Version        int    `json:"version"`
+	BaseURL        string `json:"base_url"`
+	APIKey         string `json:"api_key"`
+	APIKeyFile     string `json:"api_key_file"`
+	ChatModel      string `json:"chat_model"`
+	EmbeddingModel string `json:"embedding_model"`
+	RerankModel    string `json:"rerank_model"`
+	DecisionModel  string `json:"decision_model"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+func (d OMLXRuntimeDescriptor) sameContent(other OMLXRuntimeDescriptor) bool {
+	return d.Version == other.Version &&
+		d.BaseURL == other.BaseURL &&
+		d.APIKey == other.APIKey &&
+		d.APIKeyFile == other.APIKeyFile &&
+		d.ChatModel == other.ChatModel &&
+		d.EmbeddingModel == other.EmbeddingModel &&
+		d.RerankModel == other.RerankModel &&
+		d.DecisionModel == other.DecisionModel
+}
+
+type omlxHTTPStatusError struct {
+	op         string
+	statusCode int
+}
+
+func (e *omlxHTTPStatusError) Error() string {
+	return fmt.Sprintf("omlx %s returned HTTP %d", e.op, e.statusCode)
+}
+
+func isOMLXIgnorableSettingsStatus(err error) bool {
+	var statusErr *omlxHTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch statusErr.statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
 }
 
 // OMLXMemoryGuard specifies adaptive memory-guard and cache limits derived for
@@ -140,7 +217,10 @@ type OMLXConfig struct {
 	BaseURL                 string
 	APIKey                  string
 	APIKeyFile              string
+	NoHFCache               bool
 	TotalMemoryBytes        uint64
+	MaxContextTokens        uint64
+	RuntimeDescriptorPath   string
 	MemoryGuardMode         string
 	MemoryGuardGB           int
 	MaxConcurrentRequests   int
@@ -149,6 +229,8 @@ type OMLXConfig struct {
 	GracefulShutdownTimeout time.Duration
 	StallTimeout            time.Duration
 	RequestTimeout          time.Duration
+	UnloadPollInterval      time.Duration
+	UnloadDrainTimeout      time.Duration
 	HTTPClient              *http.Client
 	Now                     func() time.Time
 	ExtraArgs               []string
@@ -204,6 +286,7 @@ func (c OMLXConfig) Validate() error {
 		}
 		for _, blocked := range []string{
 			"--host", "--bind", "--listen", "--port",
+			"--base-path", "--api-key", "--no-hf-cache",
 			"--model-dir", "--memory-guard", "--memory-guard-gb",
 			"--max-concurrent-requests", "--hot-cache-max-size",
 			"--paged-ssd-cache-max-size",
@@ -283,8 +366,20 @@ func (c OMLXConfig) EffectiveGracefulShutdownTimeout() time.Duration {
 	return OMLXDefaultGracefulShutdownTimeout
 }
 
+func (c OMLXConfig) resolvedAPIKey() string {
+	apiKey := strings.TrimSpace(c.APIKey)
+	if apiKey == "" && strings.TrimSpace(c.APIKeyFile) != "" {
+		if resolved := readLocalAPIKey(c.APIKeyFile); resolved != defaultDirectAPIKey {
+			apiKey = resolved
+		}
+	}
+	return apiKey
+}
+
 // ServeArgs builds the headless oMLX CLI invocation enforcing loopback binding,
-// adaptive 24 GB memory guards, concurrency caps, and bounded SSD KV caching.
+// isolated --base-path (CD-11), authenticated --api-key for /admin/api/* (CD-01),
+// optional --no-hf-cache isolation, adaptive 24 GB memory guards, concurrency
+// caps, and bounded SSD KV caching.
 func (c OMLXConfig) ServeArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -296,9 +391,30 @@ func (c OMLXConfig) ServeArgs() ([]string, error) {
 		"--host", c.EffectiveHost(),
 		"--port", strconv.Itoa(c.EffectivePort()),
 	}
+	// Pass --base-path explicitly in addition to OMLX_BASE_PATH env so wrapper
+	// scripts such as ~/.omlx/bin/omlx cannot silently redirect state into the
+	// user's standalone oMLX installation (CD-11).
+	if basePath := strings.TrimSpace(c.BasePath); basePath != "" {
+		args = append(args, "--base-path", filepath.Clean(basePath))
+	}
 	if modelDir := strings.TrimSpace(c.ModelDir); modelDir != "" {
 		args = append(args, "--model-dir", filepath.Clean(modelDir))
 	}
+	// CD-01: oMLX v0.8.5 rejects every /admin/api/* call with HTTP 401 unless
+	// started with an explicit --api-key.
+	if apiKey := c.resolvedAPIKey(); apiKey != "" {
+		args = append(args, "--api-key", apiKey)
+	}
+	if c.NoHFCache {
+		args = append(args, "--no-hf-cache")
+	}
+	// Note: In oMLX v0.8.5, supplying --memory-guard-gb 15 overrides
+	// --memory-guard safe into tier=custom (ceiling=15GB, soft=13.5GB,
+	// hard=14.5GB). On live 24 GiB Macs with busy compressed RAM (~6.5 GiB
+	// active + ~6.4 GiB compressed), passing --memory-guard safe ALONE causes
+	// oMLX to compute final_ceiling ~969 MB and reject loads with HTTP 507, so
+	// keeping --memory-guard-gb 15 is required for deterministic loading on
+	// <= 24 GiB hosts.
 	if guard.Mode != "" {
 		args = append(args, "--memory-guard", guard.Mode)
 	}
@@ -367,18 +483,27 @@ func (c OMLXConfig) BuildServeCommand(ctx context.Context, baseEnv map[string]st
 // OMLXBackend implements LocalModelBackend for a headless or loopback-attached
 // oMLX inference server without depending on the external localmodels kit.
 type OMLXBackend struct {
-	cfg       OMLXConfig
-	baseURL   string
-	apiKey    string
-	client    *http.Client
-	telemetry *OMLXTelemetryClient
-	now       func() time.Time
+	cfg        OMLXConfig
+	baseURL    string
+	apiKey     string
+	client     *http.Client
+	loadClient *http.Client
+	telemetry  *OMLXTelemetryClient
+	now        func() time.Time
 
-	mu           sync.Mutex
-	cmd          *exec.Cmd
-	exited       chan struct{}
-	running      bool
-	servedModels map[string]string
+	mu                    sync.Mutex
+	cmd                   *exec.Cmd
+	exited                chan struct{}
+	running               bool
+	servedModels          map[string]string
+	configModelTypes      map[string]string
+	pinnedModels          map[string]bool
+	attemptedPinModels    map[string]bool
+	tunedA8Models         map[string]bool
+	lastDescriptor        OMLXRuntimeDescriptor
+	hasDescriptor         bool
+	lastWrittenDescriptor OMLXRuntimeDescriptor
+	hasWrittenDescriptor  bool
 }
 
 // NewOMLXBackend constructs an OMLXBackend validated for direct loopback use.
@@ -387,17 +512,13 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 	if err != nil {
 		return nil, err
 	}
-	apiKey := strings.TrimSpace(cfg.APIKey)
-	if apiKey == "" && strings.TrimSpace(cfg.APIKeyFile) != "" {
-		if resolved := readLocalAPIKey(cfg.APIKeyFile); resolved != defaultDirectAPIKey {
-			apiKey = resolved
-		}
-	}
+	apiKey := cfg.resolvedAPIKey()
 	timeout := cfg.RequestTimeout
 	if timeout <= 0 {
 		timeout = defaultOMLXProbeTimeout
 	}
 	httpClient := wrapDirectLoopbackHTTPClient(cfg.HTTPClient, timeout)
+	loadClient := wrapDirectLoopbackHTTPClient(cfg.HTTPClient, max(timeout, defaultOMLXLoadTimeout))
 	nowFunc := cfg.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -414,13 +535,18 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		return nil, err
 	}
 	return &OMLXBackend{
-		cfg:          cfg,
-		baseURL:      baseURL,
-		apiKey:       apiKey,
-		client:       httpClient,
-		telemetry:    telemetryClient,
-		now:          nowFunc,
-		servedModels: make(map[string]string),
+		cfg:                cfg,
+		baseURL:            baseURL,
+		apiKey:             apiKey,
+		client:             httpClient,
+		loadClient:         loadClient,
+		telemetry:          telemetryClient,
+		now:                nowFunc,
+		servedModels:       make(map[string]string),
+		configModelTypes:   make(map[string]string),
+		pinnedModels:       make(map[string]bool),
+		attemptedPinModels: make(map[string]bool),
+		tunedA8Models:      make(map[string]bool),
 	}, nil
 }
 
@@ -636,8 +762,127 @@ func (b *OMLXBackend) resolveServedModelID(modelID string) string {
 	return trimmed
 }
 
+// IsModelPinned reports whether the last oMLX snapshot observed modelID (wire
+// or served) with pinned / is_pinned enabled.
+func (b *OMLXBackend) IsModelPinned(modelID string) bool {
+	if b == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return false
+	}
+	b.mu.Lock()
+	pinned := b.pinnedModels[trimmed]
+	if !pinned {
+		if served := b.servedModels[trimmed]; served != "" {
+			pinned = b.pinnedModels[served]
+		}
+	}
+	b.mu.Unlock()
+	return pinned
+}
+
+// RuntimeDescriptor returns the most recently computed v1 runtime descriptor
+// (chat, embedding, rerank, and decision model IDs plus loopback connection).
+func (b *OMLXBackend) RuntimeDescriptor() (OMLXRuntimeDescriptor, bool) {
+	if b == nil {
+		return OMLXRuntimeDescriptor{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastDescriptor, b.hasDescriptor
+}
+
+func (b *OMLXBackend) unloadPollInterval() time.Duration {
+	if b != nil && b.cfg.UnloadPollInterval > 0 {
+		return b.cfg.UnloadPollInterval
+	}
+	return defaultOMLXUnloadPollInterval
+}
+
+func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
+	if b != nil && b.cfg.UnloadDrainTimeout > 0 {
+		return b.cfg.UnloadDrainTimeout
+	}
+	return defaultOMLXUnloadDrainTimeout
+}
+
+// LoadModel loads a standby oMLX model into unified memory via
+// POST /admin/api/models/{id}/load, falling back to POST /v1/models/{id}/load
+// when the admin endpoint returns HTTP 401 or 404. On darwin/arm64, Qwen3.5
+// models receive a best-effort a8_prefill_enabled=true setting beforehand.
+func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	served := b.resolveServedModelID(modelID)
+	if served == "" {
+		return errors.New("omlx load requires a model ID")
+	}
+
+	b.mu.Lock()
+	cfgModelType := b.configModelTypes[served]
+	if cfgModelType == "" {
+		cfgModelType = b.configModelTypes[strings.TrimSpace(modelID)]
+	}
+	alreadyTuned := b.tunedA8Models[served]
+	b.mu.Unlock()
+	if !alreadyTuned && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && IsQwen35Model(served, cfgModelType) {
+		b.mu.Lock()
+		b.tunedA8Models[served] = true
+		b.mu.Unlock()
+		tuneCtx, cancel := context.WithTimeout(ctx, defaultOMLXSettingsTimeout)
+		_ = b.EnsureQwen35A8Prefill(tuneCtx, served, cfgModelType)
+		cancel()
+	}
+
+	escaped := url.PathEscape(served)
+	statusCode, err := b.postModelLifecycle(ctx, b.loadClient, b.baseURL+"/admin/api/models/"+escaped+"/load")
+	if err != nil {
+		return errors.New("omlx load request failed")
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound {
+		statusCode, err = b.postModelLifecycle(ctx, b.loadClient, b.baseURL+"/v1/models/"+escaped+"/load")
+		if err != nil {
+			return errors.New("omlx load request failed")
+		}
+	}
+	if statusCode == http.StatusAccepted {
+		return b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true)
+	}
+	if statusCode < 200 || statusCode >= 300 {
+		return &omlxHTTPStatusError{op: "load", statusCode: statusCode}
+	}
+	return nil
+}
+
+func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, error) {
+	if validatedLoopbackURL(endpoint) == "" {
+		return 0, errors.New("refusing non-loopback omlx lifecycle request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	if b.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	}
+	ApplyOMLXCacheStoreOffHeader(req.Header)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
 // UnloadModel requests oMLX to unload model weights from unified RAM while
 // preserving paged SSD KV prefix cache blocks on disk for fast reload.
+// HTTP 404 and HTTP 400 ("not loaded") are treated as idempotent success.
+// HTTP 202 Accepted async draining polls GET /v1/models/status (150ms interval,
+// 8s cap) until loaded == false so MemoryArbiter never races active Metal RAM.
 func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
@@ -662,37 +907,111 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	if err != nil {
 		return errors.New("omlx unload request failed")
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-	}()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
 	if resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
+	if resp.StatusCode == http.StatusBadRequest && isOMLXAlreadyUnloadedBody(body) {
+		return nil
+	}
+	if resp.StatusCode == http.StatusAccepted {
+		return b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("omlx unload returned HTTP %d", resp.StatusCode)
+		return &omlxHTTPStatusError{op: "unload", statusCode: resp.StatusCode}
 	}
 	return nil
 }
 
-// ConfigureModelIdleTTL pushes an engine-level idle_ttl setting (in seconds) to
-// oMLX's loopback admin API so oMLX unloads idle weights while preserving SSD KV.
-func (b *OMLXBackend) ConfigureModelIdleTTL(ctx context.Context, modelID string, ttl time.Duration) error {
+func isOMLXAlreadyUnloadedBody(body []byte) bool {
+	lower := strings.ToLower(strings.TrimSpace(string(body)))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "not loaded") ||
+		strings.Contains(lower, "not currently loaded") ||
+		strings.Contains(lower, "already unloaded") ||
+		strings.Contains(lower, "no loaded model")
+}
+
+func (b *OMLXBackend) waitModelLoadedState(
+	ctx context.Context,
+	servedID string,
+	wantLoaded bool,
+	interval time.Duration,
+	maxWait time.Duration,
+	allowUnsupported bool,
+) error {
+	if interval <= 0 {
+		interval = defaultOMLXUnloadPollInterval
+	}
+	if maxWait <= 0 {
+		maxWait = defaultOMLXUnloadDrainTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	wireID := normalizeOMLXWireModelID(servedID)
+	check := func() (done bool, supported bool) {
+		entries, _, ok, _ := b.fetchModelsStatus(waitCtx, "/v1/models/status")
+		if !ok {
+			entries, _, ok, _ = b.fetchModelsStatus(waitCtx, "/admin/api/models")
+		}
+		if !ok {
+			return false, false
+		}
+		for _, entry := range entries {
+			entryID := strings.TrimSpace(entry.ID)
+			if entryID == servedID || (wireID != "" && normalizeOMLXWireModelID(entryID) == wireID) {
+				return entry.Loaded == wantLoaded, true
+			}
+		}
+		return !wantLoaded, true
+	}
+
+	if done, supported := check(); done || (!supported && allowUnsupported) {
+		return nil
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-waitCtx.Done():
+			if wantLoaded {
+				return errors.New("omlx load timed out waiting for model to become loaded")
+			}
+			return errors.New("omlx unload drain timed out waiting for model to unload")
+		case <-ticker.C:
+			if done, supported := check(); done || (!supported && allowUnsupported) {
+				return nil
+			}
+		}
+	}
+}
+
+// ConfigureModelSettings sends a partial model-settings patch to oMLX's
+// loopback PUT /admin/api/models/{id}/settings endpoint.
+func (b *OMLXBackend) ConfigureModelSettings(ctx context.Context, modelID string, patch map[string]any) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
-		return errors.New("omlx idle ttl requires a model ID")
+		return errors.New("omlx settings requires a model ID")
 	}
-	seconds := max(0, int(ttl.Seconds()))
+	if len(patch) == 0 {
+		return nil
+	}
 	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(served) + "/settings"
 	if validatedLoopbackURL(endpoint) == "" {
 		return errors.New("refusing non-loopback omlx settings request")
 	}
-	encoded, err := json.Marshal(map[string]int{"idle_ttl": seconds})
+	encoded, err := json.Marshal(patch)
 	if err != nil {
-		return errors.New("encode omlx idle ttl settings")
+		return errors.New("encode omlx model settings")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(encoded))
 	if err != nil {
@@ -712,9 +1031,56 @@ func (b *OMLXBackend) ConfigureModelIdleTTL(ctx context.Context, modelID string,
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("omlx settings returned HTTP %d", resp.StatusCode)
+		return &omlxHTTPStatusError{op: "settings", statusCode: resp.StatusCode}
 	}
 	return nil
+}
+
+// ConfigureModelIdleTTL pushes an engine-level ttl_seconds setting to oMLX's
+// loopback admin API so oMLX unloads idle weights while preserving SSD KV.
+// Note (CD-02): oMLX v0.8.5 uses strict extra="forbid" validation and requires
+// "ttl_seconds" (legacy "idle_ttl" returns HTTP 422).
+func (b *OMLXBackend) ConfigureModelIdleTTL(ctx context.Context, modelID string, ttl time.Duration) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	if strings.TrimSpace(b.resolveServedModelID(modelID)) == "" {
+		return errors.New("omlx idle ttl requires a model ID")
+	}
+	seconds := max(0, int(ttl.Seconds()))
+	return b.ConfigureModelSettings(ctx, modelID, map[string]any{"ttl_seconds": seconds})
+}
+
+// PinLightweightAuxiliaryModel pins lightweight (<= 2 GiB) embedding/reranker
+// models in oMLX via {"is_pinned": true} (CD-09) so LLM prefill never evicts
+// retrieval models into cold reloads. HTTP 401/403/404/422 are skipped cleanly.
+func (b *OMLXBackend) PinLightweightAuxiliaryModel(ctx context.Context, modelID string, sizeBytes uint64) error {
+	if sizeBytes > omlxMaxPinnedAuxModelBytes {
+		return nil
+	}
+	err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"is_pinned": true})
+	if err != nil && isOMLXIgnorableSettingsStatus(err) {
+		return nil
+	}
+	return err
+}
+
+// EnsureQwen35A8Prefill enables oMLX's Apple Silicon INT8/A8 prefill path
+// ({"a8_prefill_enabled": true}) for Qwen3.5 models on darwin/arm64 hosts.
+// HTTP 401/403/404/422 are ignored gracefully so loading is never blocked.
+func (b *OMLXBackend) EnsureQwen35A8Prefill(ctx context.Context, modelID, configModelType string) error {
+	return b.ensureQwen35A8PrefillForPlatform(ctx, modelID, configModelType, runtime.GOOS, runtime.GOARCH)
+}
+
+func (b *OMLXBackend) ensureQwen35A8PrefillForPlatform(ctx context.Context, modelID, configModelType, goos, goarch string) error {
+	if goos != "darwin" || goarch != "arm64" || !IsQwen35Model(modelID, configModelType) {
+		return nil
+	}
+	err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"a8_prefill_enabled": true})
+	if err != nil && isOMLXIgnorableSettingsStatus(err) {
+		return nil
+	}
+	return err
 }
 
 // MicroProbe runs a minimal 1-token chat completion with X-oMLX-Cache-Store: off
@@ -761,6 +1127,39 @@ func (b *OMLXBackend) WarmupPrefix(ctx context.Context, modelID, systemPrompt st
 	return b.postChatCompletion(ctx, payload, false)
 }
 
+// WarmupPrefixForked runs two minimal divergent max_tokens=1 warmup requests
+// ("a" and "b", without X-oMLX-Cache-Store: off) for hybrid GDN models such as
+// Qwen3.5 so oMLX creates a shared recurrent boundary snapshot right at
+// len(system) (CD-10). Non-GDN models issue a single "." warmup turn.
+func (b *OMLXBackend) WarmupPrefixForked(ctx context.Context, modelID, systemPrompt string) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	servedModel := strings.TrimSpace(modelID)
+	if servedModel == "" || strings.TrimSpace(systemPrompt) == "" {
+		return errors.New("omlx prefix warmup requires model ID and system prompt")
+	}
+	prompts := []string{"."}
+	if IsOMLXHybridGDNModel(servedModel) {
+		prompts = []string{"a", "b"}
+	}
+	for _, userPrompt := range prompts {
+		payload := map[string]any{
+			"model":      servedModel,
+			"max_tokens": 1,
+			"stream":     false,
+			"messages": []map[string]string{
+				{"role": "system", "content": systemPrompt},
+				{"role": "user", "content": userPrompt},
+			},
+		}
+		if err := b.postChatCompletion(ctx, payload, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *OMLXBackend) postChatCompletion(ctx context.Context, payload map[string]any, cacheStoreOff bool) error {
 	endpoint := b.baseURL + "/v1/chat/completions"
 	if validatedLoopbackURL(endpoint) == "" {
@@ -795,19 +1194,385 @@ func (b *OMLXBackend) postChatCompletion(ctx context.Context, payload map[string
 	return nil
 }
 
-type omlxModelListEntry struct {
-	ID            string   `json:"id"`
-	OwnedBy       string   `json:"owned_by"`
-	ContextLength uint64   `json:"context_length"`
-	MaxModelLen   uint64   `json:"max_model_len"`
-	Vision        bool     `json:"vision"`
-	Modalities    []string `json:"modalities"`
-	Quantization  string   `json:"quantization"`
-	MemoryBytes   uint64   `json:"memory_bytes"`
+type omlxCatalogEntry struct {
+	ID                    string
+	OwnedBy               string
+	ModelType             string
+	EngineType            string
+	ConfigModelType       string
+	Loaded                bool
+	IsLoading             bool
+	Pinned                bool
+	ContextLength         uint64
+	MaxModelLen           uint64
+	Vision                bool
+	Modalities            []string
+	Quantization          string
+	Parameters            string
+	MemoryBytes           uint64
+	ActualSize            uint64
+	ResidentEstimatedSize uint64
+	EstimatedSize         uint64
+	DiskSize              uint64
 }
 
-// Snapshot queries oMLX's loopback /v1/models and telemetry endpoints and
-// returns a contract-valid LocalModelsSnapshot plus DirectPiModelSpecs.
+func (e omlxCatalogEntry) effectiveMemoryBytes(loaded bool) uint64 {
+	if loaded {
+		for _, candidate := range []uint64{e.ActualSize, e.ResidentEstimatedSize, e.MemoryBytes, e.EstimatedSize, e.DiskSize} {
+			if candidate > 0 {
+				return candidate
+			}
+		}
+		return 0
+	}
+	for _, candidate := range []uint64{e.EstimatedSize, e.ResidentEstimatedSize, e.MemoryBytes, e.ActualSize, e.DiskSize} {
+		if candidate > 0 {
+			return candidate
+		}
+	}
+	return 0
+}
+
+func (e omlxCatalogEntry) effectiveContextTokens() uint64 {
+	if e.ContextLength > 0 {
+		return e.ContextLength
+	}
+	return e.MaxModelLen
+}
+
+type rawOMLXCatalogEntry struct {
+	ID                    string   `json:"id"`
+	Name                  string   `json:"name"`
+	OwnedBy               string   `json:"owned_by"`
+	ModelType             string   `json:"model_type"`
+	Type                  string   `json:"type"`
+	EngineType            string   `json:"engine_type"`
+	ConfigModelType       string   `json:"config_model_type"`
+	Status                string   `json:"status"`
+	State                 string   `json:"state"`
+	Loaded                *bool    `json:"loaded"`
+	IsLoaded              *bool    `json:"is_loaded"`
+	IsLoading             *bool    `json:"is_loading"`
+	Loading               *bool    `json:"loading"`
+	Pinned                *bool    `json:"pinned"`
+	IsPinned              *bool    `json:"is_pinned"`
+	ContextLength         *float64 `json:"context_length"`
+	MaxModelLen           *float64 `json:"max_model_len"`
+	Vision                bool     `json:"vision"`
+	SupportsVision        bool     `json:"supports_vision"`
+	Modalities            []string `json:"modalities"`
+	Quantization          string   `json:"quantization"`
+	Parameters            string   `json:"parameters"`
+	ParameterSize         string   `json:"parameter_size"`
+	MemoryBytes           *float64 `json:"memory_bytes"`
+	ActualSize            *float64 `json:"actual_size"`
+	ResidentEstimatedSize *float64 `json:"resident_estimated_size"`
+	EstimatedSize         *float64 `json:"estimated_size"`
+	DiskSize              *float64 `json:"disk_size"`
+	FileSize              *float64 `json:"file_size"`
+	SizeBytes             *float64 `json:"size_bytes"`
+	Config                *struct {
+		ModelType string `json:"model_type"`
+	} `json:"config"`
+}
+
+func floatPtrToUint64(v *float64) uint64 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || *v <= 0 {
+		return 0
+	}
+	if *v >= float64(math.MaxUint64) {
+		return math.MaxUint64
+	}
+	return uint64(*v)
+}
+
+func (r rawOMLXCatalogEntry) toCatalogEntry(defaultLoaded bool) omlxCatalogEntry {
+	id := strings.TrimSpace(r.ID)
+	if id == "" {
+		id = strings.TrimSpace(r.Name)
+	}
+	modelType := strings.TrimSpace(r.ModelType)
+	if modelType == "" {
+		modelType = strings.TrimSpace(r.Type)
+	}
+	cfgModelType := strings.TrimSpace(r.ConfigModelType)
+	if cfgModelType == "" && r.Config != nil {
+		cfgModelType = strings.TrimSpace(r.Config.ModelType)
+	}
+	statusLower := strings.ToLower(strings.TrimSpace(r.Status))
+	if statusLower == "" {
+		statusLower = strings.ToLower(strings.TrimSpace(r.State))
+	}
+	loaded := defaultLoaded
+	switch {
+	case r.Loaded != nil:
+		loaded = *r.Loaded
+	case r.IsLoaded != nil:
+		loaded = *r.IsLoaded
+	case statusLower == "loaded" || statusLower == "ready" || statusLower == "running":
+		loaded = true
+	case statusLower == "idle" || statusLower == "unloaded" || statusLower == "loading" || statusLower == "stopped":
+		loaded = false
+	}
+	isLoading := false
+	switch {
+	case r.IsLoading != nil:
+		isLoading = *r.IsLoading
+	case r.Loading != nil:
+		isLoading = *r.Loading
+	case statusLower == "loading":
+		isLoading = true
+	}
+	pinned := (r.Pinned != nil && *r.Pinned) || (r.IsPinned != nil && *r.IsPinned)
+	params := strings.TrimSpace(r.Parameters)
+	if params == "" {
+		params = strings.TrimSpace(r.ParameterSize)
+	}
+	diskSize := floatPtrToUint64(r.DiskSize)
+	if diskSize == 0 {
+		diskSize = floatPtrToUint64(r.FileSize)
+	}
+	if diskSize == 0 {
+		diskSize = floatPtrToUint64(r.SizeBytes)
+	}
+	return omlxCatalogEntry{
+		ID:                    id,
+		OwnedBy:               strings.TrimSpace(r.OwnedBy),
+		ModelType:             modelType,
+		EngineType:            strings.TrimSpace(r.EngineType),
+		ConfigModelType:       cfgModelType,
+		Loaded:                loaded,
+		IsLoading:             isLoading,
+		Pinned:                pinned,
+		ContextLength:         floatPtrToUint64(r.ContextLength),
+		MaxModelLen:           floatPtrToUint64(r.MaxModelLen),
+		Vision:                r.Vision || r.SupportsVision,
+		Modalities:            r.Modalities,
+		Quantization:          strings.TrimSpace(r.Quantization),
+		Parameters:            params,
+		MemoryBytes:           floatPtrToUint64(r.MemoryBytes),
+		ActualSize:            floatPtrToUint64(r.ActualSize),
+		ResidentEstimatedSize: floatPtrToUint64(r.ResidentEstimatedSize),
+		EstimatedSize:         floatPtrToUint64(r.EstimatedSize),
+		DiskSize:              diskSize,
+	}
+}
+
+func decodeOMLXModelsStatus(body []byte) ([]omlxCatalogEntry, uint64, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, 0, false
+	}
+	var rawEntries []rawOMLXCatalogEntry
+	var poolUsedBytes uint64
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &rawEntries); err != nil {
+			return nil, 0, false
+		}
+	case '{':
+		var doc struct {
+			Models          json.RawMessage `json:"models"`
+			Data            json.RawMessage `json:"data"`
+			ModelMemoryUsed *float64        `json:"model_memory_used"`
+			MemoryUsed      *float64        `json:"memory_used"`
+			UsedBytes       *float64        `json:"used_bytes"`
+			MemoryPressure  *struct {
+				CurrentBytes *float64 `json:"current_bytes"`
+			} `json:"memory_pressure"`
+		}
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return nil, 0, false
+		}
+		var listRaw []byte
+		if m := bytes.TrimSpace(doc.Models); len(m) > 0 && string(m) != "null" {
+			listRaw = m
+		} else if d := bytes.TrimSpace(doc.Data); len(d) > 0 && string(d) != "null" {
+			listRaw = d
+		} else {
+			return nil, 0, false
+		}
+		if err := json.Unmarshal(listRaw, &rawEntries); err != nil {
+			return nil, 0, false
+		}
+		for _, candidate := range []*float64{doc.ModelMemoryUsed, doc.MemoryUsed, doc.UsedBytes} {
+			if v := floatPtrToUint64(candidate); v > poolUsedBytes {
+				poolUsedBytes = v
+			}
+		}
+		if doc.MemoryPressure != nil {
+			if v := floatPtrToUint64(doc.MemoryPressure.CurrentBytes); v > poolUsedBytes {
+				poolUsedBytes = v
+			}
+		}
+	default:
+		return nil, 0, false
+	}
+	entries := make([]omlxCatalogEntry, 0, len(rawEntries))
+	for _, raw := range rawEntries {
+		entry := raw.toCatalogEntry(false)
+		if entry.ID == "" {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return entries, poolUsedBytes, true
+}
+
+func decodeOMLXLegacyModelsList(body []byte) ([]omlxCatalogEntry, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	var doc struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return nil, false
+	}
+	dataRaw := bytes.TrimSpace(doc.Data)
+	if len(dataRaw) == 0 || string(dataRaw) == "null" {
+		return nil, false
+	}
+	var rawEntries []rawOMLXCatalogEntry
+	if err := json.Unmarshal(dataRaw, &rawEntries); err != nil {
+		return nil, false
+	}
+	entries := make([]omlxCatalogEntry, 0, len(rawEntries))
+	for _, raw := range rawEntries {
+		entry := raw.toCatalogEntry(true)
+		if entry.ID == "" {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return entries, true
+}
+
+func classifyOMLXModelRole(modelType, engineType, modelID string) string {
+	classifyToken := func(raw string, strictUnknown bool) string {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if lower == "" {
+			return ""
+		}
+		switch lower {
+		case "llm", "text", "chat", "causal_lm", "mlx-lm", "mlx_lm":
+			return "llm"
+		case "vlm", "vision", "multimodal", "mlx-vlm", "mlx_vlm":
+			return "vlm"
+		case "embedding", "embeddings", "embed":
+			return "embedding"
+		case "reranker", "rerank", "cross_encoder", "cross-encoder":
+			return "reranker"
+		case "decision", "classifier", "router", "systemone":
+			return "decision"
+		case "audio_tts", "tts":
+			return "audio_tts"
+		case "audio_stt", "stt", "asr", "whisper":
+			return "audio_stt"
+		case "audio_sts", "sts", "speech_to_speech":
+			return "audio_sts"
+		case "ocr":
+			return "ocr"
+		case "markitdown", "document":
+			return "markitdown"
+		}
+		switch {
+		case strings.Contains(lower, "embed"):
+			return "embedding"
+		case strings.Contains(lower, "rerank"):
+			return "reranker"
+		case strings.Contains(lower, "decision"):
+			return "decision"
+		case strings.Contains(lower, "audio_tts") || strings.Contains(lower, "tts"):
+			return "audio_tts"
+		case strings.Contains(lower, "audio_stt") || strings.Contains(lower, "stt") || strings.Contains(lower, "asr") || strings.Contains(lower, "whisper"):
+			return "audio_stt"
+		case strings.Contains(lower, "audio_sts") || strings.Contains(lower, "sts"):
+			return "audio_sts"
+		case strings.Contains(lower, "ocr"):
+			return "ocr"
+		case strings.Contains(lower, "markitdown"):
+			return "markitdown"
+		case strings.Contains(lower, "vlm") || strings.Contains(lower, "vision"):
+			return "vlm"
+		case strings.Contains(lower, "llm") || strings.Contains(lower, "mlx-lm") || strings.Contains(lower, "mlx_lm"):
+			return "llm"
+		}
+		if strictUnknown {
+			return "other"
+		}
+		return ""
+	}
+	if role := classifyToken(modelType, true); role != "" {
+		return role
+	}
+	if role := classifyToken(engineType, false); role != "" {
+		return role
+	}
+	lowerID := strings.ToLower(strings.TrimSpace(modelID))
+	switch {
+	case strings.Contains(lowerID, "embedding") || strings.Contains(lowerID, "-embed") || strings.Contains(lowerID, "embed-"):
+		return "embedding"
+	case strings.Contains(lowerID, "reranker") || strings.Contains(lowerID, "rerank"):
+		return "reranker"
+	case strings.Contains(lowerID, "markitdown"):
+		return "markitdown"
+	case strings.Contains(lowerID, "-ocr") || strings.Contains(lowerID, "ocr-") || strings.HasSuffix(lowerID, "/ocr"):
+		return "ocr"
+	case strings.Contains(lowerID, "whisper"):
+		return "audio_stt"
+	}
+	// Preserve backward compatibility with minimal /v1/models mock fixtures that
+	// omit model_type and engine_type.
+	return "llm"
+}
+
+func parseOMLXParameterBillions(parameters, modelID string) float64 {
+	for _, candidate := range []string{parameters, modelID} {
+		if m := omlxParamCountPattern.FindStringSubmatch(candidate); len(m) == 2 {
+			if parsed, err := strconv.ParseFloat(m[1], 64); err == nil && parsed > 0 {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+// clampOMLXContextTokens protects <= 24 GiB unified-memory hosts from huge
+// native context declarations (for example Qwen3.5-9B reporting 262144) so
+// <= 64K minimal prompts, deferred external MCP loading, and rolling compaction
+// actually activate (P1-7). explicitMax (LINGER_OMLX_MAX_CONTEXT_TOKENS)
+// overrides the automatic 24 GiB clamp while remaining bounded by native length.
+func clampOMLXContextTokens(nativeTokens, totalMemoryBytes, modelBytes uint64, modelID, parameters string, explicitMax uint64) uint64 {
+	if nativeTokens == 0 {
+		nativeTokens = defaultOMLXContextTokens
+	}
+	if explicitMax > 0 {
+		if nativeTokens > explicitMax {
+			return explicitMax
+		}
+		return nativeTokens
+	}
+	if totalMemoryBytes == 0 || totalMemoryBytes > UnifiedMemory24GiBThresholdBytes || nativeTokens <= omlx24GiBNativeContextClampAbove {
+		return nativeTokens
+	}
+	paramB := parseOMLXParameterBillions(parameters, modelID)
+	if modelBytes >= omlx24GiBHeavyModelBytes || paramB >= 7.0 {
+		return omlx24GiBHeavyClampedContext
+	}
+	if (paramB > 0 && paramB <= 4.0) || (paramB == 0 && modelBytes > 0 && modelBytes < omlx24GiBHeavyModelBytes) {
+		return omlx24GiBSmallClampedContext
+	}
+	return omlx24GiBHeavyClampedContext
+}
+
+// Snapshot queries oMLX's loopback /v1/models/status (falling back to
+// /admin/api/models, then /v1/models) and telemetry endpoints, filters out
+// non-LLM auxiliary models from Pi chat exposure, applies 24 GiB context
+// clamping, updates <stateDir>/local-models/omlx-runtime.json atomically when
+// configured, and returns a contract-valid LocalModelsSnapshot plus
+// DirectPiModelSpecs for loaded models.
 func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
 	if b == nil {
 		return wire.LocalModelsSnapshot{}, nil, errors.New("omlx backend is nil")
@@ -820,7 +1585,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("omlx backend unhealthy: %s", health.Reason)
 	}
 
-	entries, err := b.listModels(ctx)
+	entries, statusPoolUsedBytes, hasLoadedFlag, err := b.listCatalogModels(ctx)
 	if err != nil {
 		return wire.LocalModelsSnapshot{}, nil, err
 	}
@@ -839,7 +1604,26 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	specs := make([]DirectPiModelSpec, 0, len(entries))
 	seenIDs := make(map[string]struct{}, len(entries))
 	servedByWireID := make(map[string]string, len(entries))
-	var usedPoolBytes uint64
+	configTypes := make(map[string]string, len(entries))
+	pinnedByID := make(map[string]bool, len(entries))
+
+	var (
+		usedPoolBytes        uint64
+		firstChatModel       string
+		loadedChatModel      string
+		firstEmbeddingModel  string
+		loadedEmbeddingModel string
+		firstRerankModel     string
+		loadedRerankModel    string
+		firstDecisionModel   string
+		loadedDecisionModel  string
+	)
+	type pinCandidate struct {
+		servedID  string
+		wireID    string
+		sizeBytes uint64
+	}
+	var pinCandidates []pinCandidate
 
 	for _, entry := range entries {
 		servedID := strings.TrimSpace(entry.ID)
@@ -847,6 +1631,60 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			continue
 		}
 		wireID := normalizeOMLXWireModelID(servedID)
+		if entry.Pinned {
+			pinnedByID[servedID] = true
+			if wireID != "" {
+				pinnedByID[wireID] = true
+			}
+		}
+		if entry.ConfigModelType != "" {
+			configTypes[servedID] = entry.ConfigModelType
+			if wireID != "" {
+				configTypes[wireID] = entry.ConfigModelType
+			}
+		}
+
+		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, servedID)
+		if role != "llm" && role != "vlm" {
+			switch role {
+			case "embedding":
+				if firstEmbeddingModel == "" {
+					firstEmbeddingModel = servedID
+				}
+				if entry.Loaded && loadedEmbeddingModel == "" {
+					loadedEmbeddingModel = servedID
+				}
+			case "reranker":
+				if firstRerankModel == "" {
+					firstRerankModel = servedID
+				}
+				if entry.Loaded && loadedRerankModel == "" {
+					loadedRerankModel = servedID
+				}
+			case "decision":
+				if firstDecisionModel == "" {
+					firstDecisionModel = servedID
+				}
+				if entry.Loaded && loadedDecisionModel == "" {
+					loadedDecisionModel = servedID
+				}
+			}
+			if hasLoadedFlag && entry.Loaded {
+				usedPoolBytes += entry.effectiveMemoryBytes(true)
+			}
+			if hasLoadedFlag && b.apiKey != "" && (role == "embedding" || role == "reranker") && !entry.Pinned {
+				size := entry.effectiveMemoryBytes(entry.Loaded)
+				if size > 0 && size <= omlxMaxPinnedAuxModelBytes {
+					pinCandidates = append(pinCandidates, pinCandidate{
+						servedID:  servedID,
+						wireID:    wireID,
+						sizeBytes: size,
+					})
+				}
+			}
+			continue
+		}
+
 		if wireID == "" {
 			continue
 		}
@@ -855,16 +1693,39 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 		seenIDs[wireID] = struct{}{}
 
-		contextTokens := entry.ContextLength
-		if contextTokens == 0 {
-			contextTokens = entry.MaxModelLen
+		state := "loaded"
+		if hasLoadedFlag {
+			switch {
+			case entry.Loaded:
+				state = "loaded"
+			case entry.IsLoading:
+				state = "loading"
+			default:
+				state = "idle"
+			}
 		}
-		if contextTokens == 0 {
-			contextTokens = defaultOMLXContextTokens
+		if firstChatModel == "" {
+			firstChatModel = servedID
 		}
+		if state == "loaded" && loadedChatModel == "" {
+			loadedChatModel = servedID
+		}
+
+		memBytes := entry.effectiveMemoryBytes(state == "loaded")
+		if state == "loaded" {
+			usedPoolBytes += memBytes
+		}
+		contextTokens := clampOMLXContextTokens(
+			entry.effectiveContextTokens(),
+			b.cfg.TotalMemoryBytes,
+			memBytes,
+			servedID,
+			entry.Parameters,
+			b.cfg.MaxContextTokens,
+		)
 		family := DetectOMLXModelFamily(servedID, "")
 		profile := ResolveOMLXProfile(servedID, family, contextTokens)
-		vision := entry.Vision || slices.ContainsFunc(entry.Modalities, func(m string) bool {
+		vision := role == "vlm" || entry.Vision || slices.ContainsFunc(entry.Modalities, func(m string) bool {
 			return strings.EqualFold(strings.TrimSpace(m), "vision") || strings.EqualFold(strings.TrimSpace(m), "image")
 		})
 		providerID := localPiProviderID("omlx-" + wireID)
@@ -883,7 +1744,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 
 		var promptTPS *float64
 		var genTPS *float64
-		if stats != nil {
+		if stats != nil && state == "loaded" {
 			if stats.AvgPrefillTPS > 0 {
 				v := stats.AvgPrefillTPS
 				promptTPS = &v
@@ -903,8 +1764,6 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			offload = "cpu"
 		}
 
-		memBytes := entry.MemoryBytes
-		usedPoolBytes += memBytes
 		rowConcurrency := memBudget.MaxSafeConcurrency(memBytes, baseConcurrency)
 		if rowConcurrency == 0 {
 			rowConcurrency = 1
@@ -937,6 +1796,10 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		if quant == "" {
 			quant = "MLX"
 		}
+		var endpoint *wire.LocalModelEndpoint
+		if state == "loaded" {
+			endpoint = &wire.LocalModelEndpoint{BaseURL: v1URL}
+		}
 
 		row := wire.LocalModel{
 			ID:                    wireID,
@@ -945,17 +1808,18 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			Description:           "Served locally via oMLX.",
 			Quant:                 quant,
 			QuantMethod:           "mlx",
+			Parameters:            clip(strings.TrimSpace(entry.Parameters), 32),
 			ContextTokens:         min(contextTokens, maxWireInteger),
 			Vision:                vision,
 			MemoryBytes:           min(memBytes, maxWireInteger),
 			Fit:                   fit,
 			Pool:                  poolID,
 			OffloadMode:           offload,
-			State:                 "loaded",
+			State:                 state,
 			FitsNow:               fitsNow,
 			MemoryPressureWarning: pressureWarning,
 			Availability:          wire.LocalModelAvailability{Downloadable: true},
-			Endpoint:              &wire.LocalModelEndpoint{BaseURL: v1URL},
+			Endpoint:              endpoint,
 			PiModel:               piModel,
 			Family:                family,
 			Publisher:             clip(strings.TrimSpace(entry.OwnedBy), 120),
@@ -974,27 +1838,111 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		models = append(models, row)
 		servedByWireID[wireID] = servedID
 
-		spec := DirectPiModelSpec{
-			Provider:      providerID,
-			Model:         servedID,
-			PiModel:       piModel,
-			Name:          clip(servedID, 120),
-			API:           "openai-completions",
-			BaseURL:       v1URL,
-			ContextTokens: contextTokens,
-			Vision:        vision,
-			Efforts:       slices.Clone(profile.Efforts),
-			DefaultEffort: profile.DefaultEffort,
-			APIKeyFile:    strings.TrimSpace(b.cfg.APIKeyFile),
-			Engine:        EngineOMLX,
-			Family:        family,
+		if state == "loaded" {
+			spec := DirectPiModelSpec{
+				Provider:      providerID,
+				Model:         servedID,
+				PiModel:       piModel,
+				Name:          clip(servedID, 120),
+				API:           "openai-completions",
+				BaseURL:       v1URL,
+				ContextTokens: contextTokens,
+				Vision:        vision,
+				Efforts:       slices.Clone(profile.Efforts),
+				DefaultEffort: profile.DefaultEffort,
+				APIKeyFile:    strings.TrimSpace(b.cfg.APIKeyFile),
+				APIKey:        b.apiKey,
+				Engine:        EngineOMLX,
+				Family:        family,
+			}
+			specs = append(specs, spec)
 		}
-		specs = append(specs, spec)
 	}
 
+	// Best-effort pin newly discovered lightweight (<= 2 GiB) embedding/reranker
+	// models once per process so LLM prefill never evicts them (CD-09).
+	for _, cand := range pinCandidates {
+		b.mu.Lock()
+		alreadyAttempted := b.attemptedPinModels[cand.servedID]
+		if !alreadyAttempted {
+			b.attemptedPinModels[cand.servedID] = true
+		}
+		b.mu.Unlock()
+		if alreadyAttempted {
+			continue
+		}
+		pinCtx, cancel := context.WithTimeout(ctx, min(time.Second, defaultOMLXSettingsTimeout))
+		err := b.ConfigureModelSettings(pinCtx, cand.servedID, map[string]any{"is_pinned": true})
+		cancel()
+		if err == nil {
+			pinnedByID[cand.servedID] = true
+			if cand.wireID != "" {
+				pinnedByID[cand.wireID] = true
+			}
+		}
+	}
+
+	if statusPoolUsedBytes > usedPoolBytes {
+		usedPoolBytes = statusPoolUsedBytes
+	}
+
+	chatModel := loadedChatModel
+	if chatModel == "" {
+		chatModel = firstChatModel
+	}
+	embeddingModel := loadedEmbeddingModel
+	if embeddingModel == "" {
+		embeddingModel = firstEmbeddingModel
+	}
+	rerankModel := loadedRerankModel
+	if rerankModel == "" {
+		rerankModel = firstRerankModel
+	}
+	decisionModel := loadedDecisionModel
+	if decisionModel == "" {
+		decisionModel = firstDecisionModel
+	}
+	if decisionModel == "" {
+		decisionModel = chatModel
+	}
+	descriptor := OMLXRuntimeDescriptor{
+		Version:        1,
+		BaseURL:        b.baseURL,
+		APIKey:         b.apiKey,
+		APIKeyFile:     strings.TrimSpace(b.cfg.APIKeyFile),
+		ChatModel:      chatModel,
+		EmbeddingModel: embeddingModel,
+		RerankModel:    rerankModel,
+		DecisionModel:  decisionModel,
+		UpdatedAt:      now.UTC().Format(time.RFC3339),
+	}
+
+	var shouldWriteDescriptor bool
+	descriptorPath := strings.TrimSpace(b.cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
 	b.servedModels = servedByWireID
+	b.configModelTypes = configTypes
+	b.pinnedModels = pinnedByID
+	b.lastDescriptor = descriptor
+	b.hasDescriptor = true
+	if descriptorPath != "" && (!b.hasWrittenDescriptor || !b.lastWrittenDescriptor.sameContent(descriptor)) {
+		shouldWriteDescriptor = true
+	}
 	b.mu.Unlock()
+
+	if shouldWriteDescriptor {
+		if encoded, encErr := json.MarshalIndent(descriptor, "", "  "); encErr == nil {
+			encoded = append(encoded, '\n')
+			if writeErr := writePrivateFileAtomic(descriptorPath, encoded); writeErr != nil {
+				slog.Warn("local_models.omlx_runtime_descriptor_write_failed", "error", writeErr)
+			} else {
+				b.mu.Lock()
+				b.lastWrittenDescriptor = descriptor
+				b.hasWrittenDescriptor = true
+				b.mu.Unlock()
+			}
+		}
+	}
 
 	var pools []wire.LocalModelPool
 	if b.cfg.TotalMemoryBytes > 0 {
@@ -1006,7 +1954,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 		holders := make([]wire.LocalModelPoolHolder, 0, len(models))
 		for _, m := range models {
-			if m.MemoryBytes > 0 {
+			if m.State == "loaded" && m.MemoryBytes > 0 {
 				holders = append(holders, wire.LocalModelPoolHolder{
 					Kind:  "model",
 					ID:    m.ID,
@@ -1043,7 +1991,67 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	return snapshot, specs, nil
 }
 
-func (b *OMLXBackend) listModels(ctx context.Context) ([]omlxModelListEntry, error) {
+func (b *OMLXBackend) listCatalogModels(ctx context.Context) (entries []omlxCatalogEntry, poolUsedBytes uint64, hasLoadedFlag bool, err error) {
+	if entries, poolUsedBytes, ok, fetchErr := b.fetchModelsStatus(ctx, "/v1/models/status"); fetchErr != nil {
+		return nil, 0, false, fetchErr
+	} else if ok {
+		return entries, poolUsedBytes, true, nil
+	}
+	if entries, poolUsedBytes, ok, fetchErr := b.fetchModelsStatus(ctx, "/admin/api/models"); fetchErr != nil {
+		return nil, 0, false, fetchErr
+	} else if ok {
+		return entries, poolUsedBytes, true, nil
+	}
+	legacy, legacyErr := b.listLegacyModels(ctx)
+	if legacyErr != nil {
+		return nil, 0, false, legacyErr
+	}
+	return legacy, 0, false, nil
+}
+
+func (b *OMLXBackend) fetchModelsStatus(ctx context.Context, path string) ([]omlxCatalogEntry, uint64, bool, error) {
+	endpoint := b.baseURL + path
+	if validatedLoopbackURL(endpoint) == "" {
+		return nil, 0, false, errors.New("refusing non-loopback omlx models request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, false, errors.New("build omlx models request")
+	}
+	if b.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	}
+	ApplyOMLXCacheStoreOffHeader(req.Header)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return nil, 0, false, nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed ||
+		resp.StatusCode == http.StatusNotImplemented || resp.StatusCode == http.StatusUnauthorized ||
+		resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, 0, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, 0, false, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes+1))
+	if err != nil {
+		return nil, 0, false, errors.New("read omlx models response")
+	}
+	if len(body) > maxOMLXModelsBodyBytes {
+		return nil, 0, false, errors.New("omlx models response exceeded size cap")
+	}
+	entries, poolUsed, ok := decodeOMLXModelsStatus(body)
+	if !ok {
+		return nil, 0, false, nil
+	}
+	return entries, poolUsed, true, nil
+}
+
+func (b *OMLXBackend) listLegacyModels(ctx context.Context) ([]omlxCatalogEntry, error) {
 	endpoint := b.baseURL + "/v1/models"
 	if validatedLoopbackURL(endpoint) == "" {
 		return nil, errors.New("refusing non-loopback omlx models request")
@@ -1071,13 +2079,11 @@ func (b *OMLXBackend) listModels(ctx context.Context) ([]omlxModelListEntry, err
 	if len(body) > maxOMLXModelsBodyBytes {
 		return nil, errors.New("omlx models response exceeded size cap")
 	}
-	var doc struct {
-		Data []omlxModelListEntry `json:"data"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
+	entries, ok := decodeOMLXLegacyModelsList(body)
+	if !ok {
 		return nil, errors.New("decode omlx models response")
 	}
-	return doc.Data, nil
+	return entries, nil
 }
 
 func normalizeOMLXWireModelID(servedID string) string {

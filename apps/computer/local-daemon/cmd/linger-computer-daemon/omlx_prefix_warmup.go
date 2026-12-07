@@ -178,8 +178,18 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		}{name: "linger-alter-ego", prefix: alterEgoPrefix})
 	}
 
-	opts := native.PiOMLXWarmupOptions{
+	baseOpts := native.PiOMLXWarmupOptions{
 		ContextWindow: int(min(target.ContextTokens, uint64(math.MaxInt))),
+	}
+	// CD-10: Hybrid GDN models (Qwen3.5/Qwen3.6) have non-sliceable recurrent
+	// state. Two minimal divergent max_tokens=1 turns ("a" and "b", without
+	// X-oMLX-Cache-Store: off) sharing the exact same static system prompt force
+	// oMLX to materialize a shared GDN boundary snapshot right at len(system),
+	// giving turn 1 real dialog 98%+ prefix hit rates (~230ms TTFT).
+	prompts := []string{""}
+	forkedGDN := localmodels.IsOMLXHybridGDNModel(target.ModelID) || localmodels.IsOMLXHybridGDNModel(target.PiModel)
+	if forkedGDN {
+		prompts = []string{"a", "b"}
 	}
 	for _, entry := range entries {
 		assembled := lingercontext.AssembleWarmupSystemPrompt(entry.prefix, guides)
@@ -190,10 +200,17 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		if err := os.WriteFile(instructionsPath, []byte(assembled), 0o600); err != nil {
 			return false, fmt.Errorf("write oMLX prefix warm-up instructions: %w", err)
 		}
-		entryProfile := profile
-		entryProfile.TaskID = "prefix-warmup:" + entry.name
-		if err := run(warmupCtx, entryProfile, workDir, instructionsPath, target.PiModel, mcpConfig, opts); err != nil {
-			return false, err
+		for _, userPrompt := range prompts {
+			entryProfile := profile
+			entryProfile.TaskID = "prefix-warmup:" + entry.name
+			opts := baseOpts
+			if forkedGDN {
+				entryProfile.TaskID += ":" + userPrompt
+				opts.Prompt = userPrompt
+			}
+			if err := run(warmupCtx, entryProfile, workDir, instructionsPath, target.PiModel, mcpConfig, opts); err != nil {
+				return false, err
+			}
 		}
 	}
 	return true, nil
