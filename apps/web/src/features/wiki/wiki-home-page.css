@@ -303,7 +303,7 @@
 .life-alchemy-page {
   --la-paper: #faf6ee;
   --la-paper-back: #f3ecdf;
-  --la-desk-notch: var(--app-bg, #ffffff);
+  --la-desk-notch: var(--app-canvas, #fcfcf9);
   --la-ink: #1a1816;
   --la-muted: #5c5347;
   --la-border: #cbbba1;
@@ -337,7 +337,7 @@
 [data-theme="dark"] .life-alchemy-page {
   --la-paper: #1e1c1a;
   --la-paper-back: #25221f;
-  --la-desk-notch: var(--app-bg, #121110);
+  --la-desk-notch: var(--app-canvas, #161614);
   --la-ink: #f2efe9;
   --la-muted: #b5aca0;
   --la-border: #474038;

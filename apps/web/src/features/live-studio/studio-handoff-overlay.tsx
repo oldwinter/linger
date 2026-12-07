@@ -316,11 +316,11 @@ export function StudioHandoffOverlay({
                   event.stopPropagation();
                   onActiveLaneChange(isSelected ? null : lane.edgeIndex);
                 }}
-                onMouseEnter={() => onActiveLaneChange(lane.edgeIndex)}
+                onMouseEnter={() => setHoveredLaneIndex(lane.edgeIndex)}
                 onMouseLeave={() => {
-                  if (activeLaneIndex === lane.edgeIndex) {
-                    onActiveLaneChange(null);
-                  }
+                  setHoveredLaneIndex((prev) =>
+                    prev === lane.edgeIndex ? null : prev,
+                  );
                 }}
               />
 
@@ -475,6 +475,10 @@ export function StudioHandoffOverlay({
       {/* Living Flight Pill: expands ONLY for the single hovered/focused/selected lane */}
       {activeLane ? (
         <div
+          aria-label={t(m.handoffFlightPillRoute, {
+            from: activeLane.fromName,
+            to: activeLane.toName,
+          })}
           className="live-studio-flight-pill"
           data-flight-pill-for={activeLane.edgeIndex}
           data-placement={activeLane.geo.midpoint.y < 165 ? "below" : "above"}
@@ -485,7 +489,7 @@ export function StudioHandoffOverlay({
           }}
           role="dialog"
           style={{
-            left: `${clampPercent((activeLane.geo.midpoint.x / STAGE_WIDTH) * 100, 19, 81)}%`,
+            left: `${clampPercent((activeLane.geo.midpoint.x / STAGE_WIDTH) * 100, 34, 66)}%`,
             top: `${clampPercent((activeLane.geo.midpoint.y / STAGE_HEIGHT) * 100, 14, 86)}%`,
           }}
         >

@@ -228,7 +228,8 @@ export type DesktopUpdateState =
       readonly progress?: {
         readonly bytesDownloaded: number;
         readonly bytesTotal: number;
-        readonly changedModules: readonly string[];
+        readonly bytesPerSecond?: number;
+        readonly changedModules?: readonly string[];
       };
     }
   | { readonly kind: "failed"; readonly error: string };
@@ -346,6 +347,10 @@ export interface LingerDesktopApi {
     installNow?(): Promise<void>;
     // Cancel a deferred "waiting for tasks" update and return to ready.
     cancelWait?(): Promise<void>;
+    // Cancel an active shell update check or download and remove its partial file.
+    cancelDownload?(): Promise<void>;
+    // Open the validated release download page in the system browser.
+    openDownloadPage?(): Promise<void>;
     // Try Again after a failure.
     check(): Promise<void>;
     // V2 modular incremental update controls.
@@ -625,6 +630,8 @@ export const IPC = {
   updateInstall: "update.install",
   updateInstallNow: "update.install-now",
   updateCancelWait: "update.cancel-wait",
+  updateCancelDownload: "update.cancel-download",
+  updateOpenDownloadPage: "update.open-download-page",
   updateCheck: "update.check",
   updateInfo: "update.info",
   updateSetChannel: "update.set-channel",

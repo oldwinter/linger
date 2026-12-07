@@ -1955,6 +1955,7 @@ func resolveStartupLocalModelsToolWithKeys(
 			"version", resolution.Active.Manifest.Version,
 			"channel", resolution.Active.Manifest.Channel,
 			"sequence", resolution.Active.Manifest.Sequence,
+			"source", resolution.Active.Record.EffectiveSource(),
 			"kit_dir", resolution.Active.KitDir,
 		)
 	case resolution.RetiredStale:

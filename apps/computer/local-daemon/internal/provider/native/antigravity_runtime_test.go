@@ -2,10 +2,12 @@ package native
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,27 +236,88 @@ func TestAntigravityAnswersADeniedPermissionReview(t *testing.T) {
 	}
 }
 
-func TestAntigravityReportsAnUnknownRetainedSessionAsNotFound(t *testing.T) {
+func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
 	for _, mode := range []string{"unknown-session", "load-error"} {
 		t.Run(mode, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			var logMu sync.Mutex
 			h := newAgyHarness(t, mode, nil)
-			run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ExposeTurnStarted: true})
+			base := h.runtime.(*antigravityRuntime).profile
+			base.Logger = slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			rt := newAntigravityRuntime(base)
+			run, err := rt.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ResumeRequired: true, ExposeTurnStarted: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			events, outcome := drainAgy(t, run)
-			if outcome.Status != statusFailed || outcome.FailureCode != "session_not_found" || !outcome.ResumeRefused || outcome.SessionID != "" {
-				t.Fatalf("outcome=%+v", outcome)
+			if outcome.Status != statusCompleted || outcome.SessionID != "fake-session" || outcome.FailureCode != "" {
+				t.Fatalf("outcome=%+v, want completed self-healed session fake-session", outcome)
 			}
-			// The Run started on the retained session before agy refused it.
-			if len(events) != 1 || events[0].Kind != EventStatus || events[0].SessionID != "moved-session" {
-				t.Fatalf("events=%+v", events)
+			if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.Error, "-32603") {
+				t.Fatalf("outcome leaked raw ACP error: %+v", outcome)
 			}
-			if requests := h.requests(t); len(requests["session/prompt"]) != 0 {
-				t.Fatalf("requests=%v", requests)
+			var starts []Event
+			for _, ev := range events {
+				if ev.Kind == EventStatus && ev.TurnID != "" {
+					starts = append(starts, ev)
+				}
+			}
+			// Early-started run emits a single turn-started event before self-healing;
+			// outcome.SessionID carries the replacement session ID.
+			if len(starts) != 1 || starts[0].SessionID != "moved-session" {
+				t.Fatalf("starts=%+v, want single early start on moved-session", starts)
+			}
+			requests := h.requests(t)
+			if len(requests["session/load"]) != 1 || len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 1 {
+				t.Fatalf("requests=%v, want 1 session/load, 1 session/new, 1 session/prompt", requests)
+			}
+			logMu.Lock()
+			gotLog := logBuf.String()
+			logMu.Unlock()
+			if !strings.Contains(gotLog, "antigravity.session.dropped_stale_created_new") ||
+				!strings.Contains(gotLog, "dropped stale session -> created new") {
+				t.Fatalf("expected stale-session drop log, got:\n%s", gotLog)
 			}
 		})
 	}
+}
+
+func TestAntigravityPreservesRealAuthAndPermissionErrorsOnSessionResume(t *testing.T) {
+	t.Run("load_permission_error_not_swallowed", func(t *testing.T) {
+		h := newAgyHarness(t, "load-permission-error", nil)
+		run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "existing-session"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode == "session_not_found" {
+			t.Fatalf("outcome=%+v, want non-session_not_found failure", outcome)
+		}
+		if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.PublicDetail, "-32603") {
+			t.Fatalf("PublicDetail leaked raw ACP error: %q", outcome.PublicDetail)
+		}
+		if requests := h.requests(t); len(requests["session/new"]) != 0 || len(requests["session/prompt"]) != 0 {
+			t.Fatalf("permission error must not fall back to session/new: %v", requests)
+		}
+	})
+
+	t.Run("fallback_session_new_failure_sanitizes_public_detail", func(t *testing.T) {
+		h := newAgyHarness(t, "load-and-new-error", nil)
+		run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "stale-session"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed {
+			t.Fatalf("outcome=%+v, want failed", outcome)
+		}
+		if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.PublicDetail, "-32603") {
+			t.Fatalf("PublicDetail leaked raw ACP error: %q", outcome.PublicDetail)
+		}
+		if requests := h.requests(t); len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 0 {
+			t.Fatalf("requests=%v, want single fallback session/new attempt and no prompt", requests)
+		}
+	})
 }
 
 func TestAntigravityReportsStructuredFailures(t *testing.T) {
@@ -659,18 +722,18 @@ func TestAntigravityStartsAResumedRunBeforeTheSessionLoads(t *testing.T) {
 	drainAgy(t, run)
 }
 
-func TestAntigravityReturnsSessionNotFoundWhenResumedSessionIsMissing(t *testing.T) {
+func TestAntigravitySelfHealsWhenResumedSessionReplaysNoPrompts(t *testing.T) {
 	h := newAgyHarness(t, "unknown-session", nil)
 	run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ExposeTurnStarted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, outcome := drainAgy(t, run)
-	if outcome.Status != statusFailed || outcome.FailureCode != "session_not_found" {
-		t.Fatalf("outcome=%+v, want failed session_not_found", outcome)
+	if outcome.Status != statusCompleted || outcome.SessionID != "fake-session" || outcome.FailureCode != "" {
+		t.Fatalf("outcome=%+v, want completed self-healed session fake-session", outcome)
 	}
-	if requests := h.requests(t); len(requests["session/new"]) != 0 || len(requests["session/prompt"]) != 0 {
-		t.Fatalf("requests=%v, want no silent session/new or session/prompt", requests)
+	if requests := h.requests(t); len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 1 {
+		t.Fatalf("requests=%v, want single fallback session/new and session/prompt", requests)
 	}
 }
 

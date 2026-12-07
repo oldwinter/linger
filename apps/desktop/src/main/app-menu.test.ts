@@ -637,4 +637,72 @@ describe("AppMenuModule", () => {
 
     await host.stop("quit");
   });
+
+  it("rebuilds the macOS app menu only once across 500 downloading shell progress updates", async () => {
+    const setMenu = vi.fn();
+    let shellState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "downloading";
+          readonly version: string;
+          readonly progress: {
+            readonly bytesDownloaded: number;
+            readonly bytesTotal: number;
+            readonly bytesPerSecond: number;
+          };
+        }
+      | { readonly kind: "ready"; readonly version: string } = { kind: "idle" };
+    const bus = new EventBus();
+    const menuModule = new AppMenuModule({
+      platform: "darwin",
+      setMenu,
+      quit: vi.fn(),
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("Updater"),
+          state: () => shellState,
+          check: vi.fn(),
+          install: vi.fn(),
+        } as never,
+        { ...stubModule("QuickNote"), show: vi.fn() } as never,
+        { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          openLogs: vi.fn(),
+          save: vi.fn(),
+        } as never,
+        menuModule,
+      ],
+      {},
+      bus,
+    );
+
+    await host.start();
+    setMenu.mockClear();
+
+    for (let i = 0; i < 500; i += 1) {
+      shellState = {
+        kind: "downloading",
+        version: "0.3.6",
+        progress: {
+          bytesDownloaded: (i + 1) * 16_384,
+          bytesTotal: 500 * 16_384,
+          bytesPerSecond: 65_536,
+        },
+      };
+      bus.emit("update.changed", "downloading");
+    }
+    expect(setMenu).toHaveBeenCalledTimes(1);
+
+    shellState = { kind: "ready", version: "0.3.6" };
+    bus.emit("update.changed", "ready");
+    expect(setMenu).toHaveBeenCalledTimes(2);
+
+    await host.stop("quit");
+  });
 });

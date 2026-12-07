@@ -9,8 +9,23 @@ export type AgentPackageBlockedResponse =
   components["schemas"]["AgentPackageBlockedResponse"];
 export type AgentPackageImportResponse =
   components["schemas"]["AgentPackageImportResponse"];
+export type AgentPackageManifestSummary =
+  components["schemas"]["AgentPackageManifestSummary"];
 export type AgentPackageSecretFinding =
   components["schemas"]["AgentPackageSecretFinding"];
+export type AgentPackagePreviewMessage =
+  components["schemas"]["AgentPackagePreviewMessage"];
+export type AgentPackagePreviewChatResponse =
+  components["schemas"]["AgentPackagePreviewChatResponse"];
+export type AgentPackageSandboxGuarantee =
+  AgentPackagePreviewChatResponse["sandbox_guarantees"][number];
+
+export const MAX_AGENT_PACKAGE_PREVIEW_TURNS = 3;
+export const MAX_AGENT_PACKAGE_TAGLINE_CHARS = 140;
+export const MAX_AGENT_PACKAGE_DEMO_PROMPTS = 3;
+export const MAX_AGENT_PACKAGE_DEMO_PROMPT_CHARS = 200;
+export const MAX_AGENT_PACKAGE_PREVIEW_MESSAGE_CHARS = 2000;
+export const MAX_AGENT_PACKAGE_ARCHIVE_BASE64_CHARS = 24_000_000;
 
 export type AgentPackageExportOutcome =
   | {
@@ -28,6 +43,16 @@ export type AgentPackageImportOutcome =
   | {
       blocked: false;
       response: AgentPackageImportResponse;
+    }
+  | {
+      blocked: true;
+      response: AgentPackageBlockedResponse;
+    };
+
+export type AgentPackagePreviewChatOutcome =
+  | {
+      blocked: false;
+      response: AgentPackagePreviewChatResponse;
     }
   | {
       blocked: true;
@@ -159,6 +184,67 @@ export async function importAgentPackage(
     return {
       blocked: false,
       response: result.data as AgentPackageImportResponse,
+    };
+  } catch (error) {
+    const blocked = extractBlockedResponse(error);
+    if (blocked) {
+      return { blocked: true, response: blocked };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Encodes a binary .linger-agent.zip File to standard base64 using fixed-size
+ * chunks so large archives never trigger call-stack overflow.
+ */
+export async function encodeArchiveFileToBase64(file: File): Promise<string> {
+  const buffer =
+    typeof file.arrayBuffer === "function"
+      ? await file.arrayBuffer()
+      : await new Response(file).arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    let chunk = "";
+    for (let i = 0; i < slice.length; i += 1) {
+      chunk += String.fromCharCode(slice[i]!);
+    }
+    parts.push(chunk);
+  }
+  return btoa(parts.join(""));
+}
+
+/**
+ * Runs one stateless, zero-permission sandbox trial turn against a v1.0 or v1.1
+ * .linger-agent.zip archive. Server enforces at most 3 user turns.
+ */
+export async function previewChatAgentPackage(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  input: {
+    archiveBase64: string;
+    messages: readonly AgentPackagePreviewMessage[];
+  },
+  signal?: AbortSignal,
+): Promise<AgentPackagePreviewChatOutcome> {
+  try {
+    const result = await client.api.POST(
+      "/v0/tenants/{tenantId}/agents/package-preview-chat",
+      {
+        params: { path: { tenantId } },
+        body: {
+          archive_base64: input.archiveBase64,
+          messages: [...input.messages],
+        },
+        signal,
+      },
+    );
+    return {
+      blocked: false,
+      response: result.data as AgentPackagePreviewChatResponse,
     };
   } catch (error) {
     const blocked = extractBlockedResponse(error);

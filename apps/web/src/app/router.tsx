@@ -906,6 +906,11 @@ function createLibraryRoute(): RouteObject {
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
+        lazy: lazyLibraryRoute("pinned-cards"),
+        path: "pinned-cards",
+      },
+      {
+        ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("week"),
         path: "week",
       },
@@ -942,6 +947,19 @@ function createSettingsRoute(): RouteObject {
     );
   }
 
+  function openModelArena({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): never {
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(
+      `/t/${tenantId}/settings/model-arena${new URL(request.url).search}`,
+    );
+  }
+
   return {
     children: [
       { index: true, loader: openProfile },
@@ -959,7 +977,8 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("phones"), path: "phones" },
       { lazy: lazySettingsRoute("voice"), path: "voice" },
       { lazy: lazySettingsRoute("system"), path: "system" },
-      { lazy: lazySettingsRoute("local-arena"), path: "local-arena" },
+      // Retired Silicon Arena & Mesh route redirects to Arena & LoRA Forge.
+      { loader: openModelArena, path: "local-arena" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
       { lazy: lazySettingsRoute("ambient-recall"), path: "ambient-recall" },
       { lazy: lazySettingsRoute("voice-companion"), path: "voice-companion" },

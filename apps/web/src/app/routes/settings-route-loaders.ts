@@ -13,7 +13,6 @@ export type SettingsRouteKey =
   | "phones"
   | "voice"
   | "system"
-  | "local-arena"
   | "privacy-router"
   | "ambient-recall"
   | "voice-companion"
@@ -86,11 +85,6 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/system-monitor/system-monitor-page")
         ).SystemMonitorPage,
-      };
-    case "local-arena":
-      return {
-        Component: (await import("@/features/local-arena/local-arena-page"))
-          .LocalArenaPage,
       };
     case "privacy-router":
       return {

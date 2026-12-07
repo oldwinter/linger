@@ -138,6 +138,9 @@ type Screen struct {
 	searchKeyDelSheet       bool
 	searchKeyDelBackendID   string
 	searchKeyDelBackendName string
+
+	// Privacy Airlock & Savings Cockpit (#07, strictly RAM-only; never touches SQLite).
+	privacyRouter privacyRouterState
 	sonioxKeyInput          string
 	xaiKeyInput             string
 	voiceKeyBusy            string
@@ -271,6 +274,32 @@ func (s *Screen) Refresh(ctx context.Context) {
 			vp = pol
 			hasVP = true
 		}
+		// Best-effort RAM-only refresh for #07 Privacy Airlock & Savings (never written to SQLite).
+		var prOv *api.PrivacyRouterOverview
+		var prCompID, prCompName string
+		if comps, err := client.ListLocalComputers(ctx, tenantID); err == nil {
+			if cid, cname := pickPrimaryComputer(comps); cid != "" {
+				if ov, err := client.GetPrivacyRouterOverview(ctx, tenantID, cid); err == nil {
+					cp := ov
+					prOv = &cp
+					prCompID = cid
+					prCompName = cname
+				}
+			}
+		}
+		if prOv != nil {
+			s.mu.Lock()
+			if s.clientLocked() == client {
+				if s.privacyRouter.lastClient == nil {
+					s.privacyRouter.lastClient = client
+				}
+				s.privacyRouter.computerID = prCompID
+				s.privacyRouter.computerName = prCompName
+				s.privacyRouter.overview = prOv
+				s.privacyRouter.errMsg = ""
+			}
+			s.mu.Unlock()
+		}
 	}
 
 	extApps, _ := client.ListExternalApps(ctx)
@@ -351,6 +380,7 @@ func (s *Screen) ViewRoutedSection(c *ui.Context, section int, active bool) {
 }
 
 func (s *Screen) renderSection(c *ui.Context, section int, showInlineBack bool) {
+	s.syncPrivacyRouterClientChanged()
 	t := c.Theme()
 
 	s.mu.Lock()
@@ -425,6 +455,7 @@ func (s *Screen) renderSection(c *ui.Context, section int, showInlineBack bool) 
 	s.viewDisconnectConfirmSheet(c)
 	s.viewDeleteSearchKeyConfirmSheet(c)
 	s.viewClearCacheConfirmSheet(c)
+	s.viewPrivacyRouterSheets(c)
 }
 
 func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {

@@ -95,7 +95,23 @@ import { sideChatMessages } from "../side-chat/side-chat.messages";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
+import { useVolatileAirlockMessage } from "@/features/local-jury/volatile-airlock-store";
 import { MessageMarkdown } from "./message-markdown";
+
+const MessageAirlockDualViewBadge = lazy(async () => ({
+  default: (await import("@/features/local-jury/composer-privacy-shield"))
+    .MessageAirlockDualViewBadge,
+}));
+
+function OwnMessageAirlockSlot({ messageId }: { readonly messageId: string }) {
+  const record = useVolatileAirlockMessage(messageId);
+  if (!record) return null;
+  return (
+    <Suspense fallback={null}>
+      <MessageAirlockDualViewBadge messageId={messageId} />
+    </Suspense>
+  );
+}
 import { MessageReactionBar } from "./message-reactions/message-reaction-bar";
 import { MessageReactionPicker } from "./message-reactions/message-reaction-picker";
 import {
@@ -621,6 +637,11 @@ function ConversationMessageRow({
         <MessageHtmlFragment
           html={block.segment.html}
           key={`html-fragment:${block.segment.content}:${block.segment.html.length}:${block.segment.html.slice(0, 32)}`}
+          pinContext={{
+            tenantId,
+            sourceRoomId: message.room_id,
+            sourceMessageId: message.id,
+          }}
           title={block.segment.content}
         />
       );
@@ -911,6 +932,9 @@ function ConversationMessageRow({
           </div>
           {bubbled ? null : messageActions}
         </div>
+        {isOwn && message.author.kind === "human" ? (
+          <OwnMessageAirlockSlot messageId={message.id} />
+        ) : null}
         {onOpenThread && message.thread && message.thread.reply_count > 0 ? (
           <ThreadReplyPreview
             message={message}

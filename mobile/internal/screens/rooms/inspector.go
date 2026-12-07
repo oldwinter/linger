@@ -278,6 +278,18 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 					}
 
 				case 2:
+					if ctl.nav.OnOpenPinnedCards != nil {
+						pwCount := len(snap.PinnedWidgets)
+						wallLbl := i18n.T("pinned.open_wall_btn")
+						if pwCount > 0 {
+							wallLbl = i18n.Tf("pinned.open_wall_count", map[string]any{"count": pwCount})
+						}
+						openWallBtn := components.CompactSecondaryButton(c, wallLbl, theme.IconPin, false)
+						if openWallBtn.Clicked() {
+							ctl.inspectorOpen = false
+							ctl.nav.OnOpenPinnedCards("")
+						}
+					}
 					components.SectionCard(c, i18n.Tf("inspector.pins_title", map[string]any{"count": len(pins)}), "", nil, func() {
 						if len(pins) == 0 {
 							ui.Text(c, i18n.T("inspector.pins_empty")).FontSize(13).TextColor(t.TextMuted)

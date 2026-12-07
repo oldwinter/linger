@@ -58,9 +58,10 @@ type Deps struct {
 	Window           *mygo.Window
 	OnOpenRoom       func(roomID string)
 	OnOpenWorkItem   func(workItemID string)
-	OnOpenPocketNote func(noteDate string)
-	OnOpenRoutine    func(routineID, roomID string)
-	ShowToast        func(msg string)
+	OnOpenPocketNote  func(noteDate string)
+	OnOpenRoutine     func(routineID, roomID string)
+	OnOpenPinnedCards func(widgetID string)
+	ShowToast         func(msg string)
 	OnNotify         func()
 	Share            func(mygo.ShareOptions) error
 	OpenFile         func(mygo.OpenDialogOptions) ([]string, error)
@@ -180,6 +181,9 @@ type Screen struct {
 	voiceAudioStatus   string
 	voiceAudioPlaying  bool
 	voiceAudioLoaded   bool
+
+	// Life Waste Alchemy (#05) strictly RAM-only state (never written to SQLite).
+	alchemy lifeAlchemyState
 }
 
 // New constructs a Library screen controller.
@@ -188,6 +192,7 @@ func New(deps Deps) *Screen {
 		deps:      deps,
 		graphZoom: mobile.ZoomState{Scale: 1},
 	}
+	s.initLifeAlchemyDefaults()
 	s.hydrateOfflineCache(context.Background())
 	return s
 }
@@ -207,6 +212,7 @@ func (s *Screen) Close() {
 	s.voiceStreamCancel = nil
 	player := s.audioPlayer
 	s.audioPlayer = nil
+	s.alchemy.resetLocked()
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -381,6 +387,12 @@ func (s *Screen) Refresh(ctx context.Context) {
 		}
 	}
 
+	// #05 Life Waste Alchemy overview stays strictly in memory (redact=true, no-store).
+	var alchemyPtr *api.LifeAlchemyOverviewResponse
+	if ov, err := client.GetLifeAlchemyOverview(ctx, tenantID, api.LifeAlchemyOverviewOptions{}); err == nil {
+		alchemyPtr = &ov
+	}
+
 	s.mu.Lock()
 	s.loading = false
 	if len(rooms) > 0 {
@@ -411,6 +423,15 @@ func (s *Screen) Refresh(ctx context.Context) {
 	if activeCapPtr != nil {
 		s.activeCapture = activeCapPtr
 	}
+	if alchemyPtr != nil && s.clientLocked() == client {
+		if s.alchemy.lastClient == nil {
+			s.alchemy.lastClient = client
+		}
+		if s.alchemy.redact {
+			s.alchemy.overview = alchemyPtr
+			s.alchemy.errMsg = ""
+		}
+	}
 	if firstErr != nil {
 		s.syncError = api.PresentError(firstErr)
 	} else {
@@ -424,6 +445,7 @@ func (s *Screen) Refresh(ctx context.Context) {
 func (s *Screen) View(c *ui.Context) {
 	s.drainPending()
 	s.syncStoreFallback()
+	s.syncAlchemyClientChanged()
 
 	t := c.Theme()
 	m := layout.Of(c)
@@ -520,6 +542,7 @@ func (s *Screen) View(c *ui.Context) {
 	s.viewWikiPageDetailSheet(c)
 	s.viewMemoryDetailSheet(c)
 	s.viewVoiceCaptureSheet(c)
+	s.viewLifeAlchemySheet(c)
 }
 
 var searchFilterKeys = []string{

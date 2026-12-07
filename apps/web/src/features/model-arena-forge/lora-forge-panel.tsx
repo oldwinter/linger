@@ -288,6 +288,10 @@ export function LoraForgePanel({
 
   return (
     <div className="space-y-5" data-arena-panel="lora-forge">
+      <div data-lora-experimental-notice="true">
+        <FormFeedback tone="info">{t(m.forgeExperimentalNotice)}</FormFeedback>
+      </div>
+
       {errorMessage ? (
         <FormFeedback tone="danger">{errorMessage}</FormFeedback>
       ) : null}

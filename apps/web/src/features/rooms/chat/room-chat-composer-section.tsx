@@ -1,5 +1,16 @@
-import { lazy, Suspense, useMemo, useState, type ComponentProps } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react";
 
+import { localJuryMessages } from "@/features/local-jury/local-jury.messages";
+import type { PrivacyRouterOverview } from "@/features/privacy-router/api";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
@@ -7,10 +18,14 @@ import { useT } from "@/i18n/use-translation";
 
 import { RoomArchivedBanner } from "../room-archived-banner";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
-import { roomDocumentsQueryKey } from "../room-queries";
+import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
-import { MessageComposer } from "./message-composer";
-import type { MessageDocumentOption } from "./message-composer-references";
+import { MessageComposer, type MessageComposition } from "./message-composer";
+import {
+  parseSlashCommandSubmission,
+  type ComposerSlashCommand,
+  type MessageDocumentOption,
+} from "./message-composer-references";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
@@ -22,6 +37,21 @@ import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 
 const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
+}));
+
+const ComposerPrivacyShield = lazy(async () => ({
+  default: (await import("@/features/local-jury/composer-privacy-shield"))
+    .ComposerPrivacyShield,
+}));
+
+const ComposerLiveAirlockBar = lazy(async () => ({
+  default: (await import("@/features/local-jury/composer-privacy-shield"))
+    .ComposerLiveAirlockBar,
+}));
+
+const JuryComposerDialog = lazy(async () => ({
+  default: (await import("@/features/local-jury/jury-composer-dialog"))
+    .JuryComposerDialog,
 }));
 
 const EMPTY_DOCUMENT_OPTIONS: MessageDocumentOption[] = [];
@@ -77,6 +107,7 @@ export function RoomChatComposerSection({
     navigation,
     onDocumentQueryChange,
     onLoadMoreDocuments,
+    queryClient,
     room,
     roomDocuments,
     roomId,
@@ -197,6 +228,85 @@ export function RoomChatComposerSection({
   const [dismissedDocsErrorKey, setDismissedDocsErrorKey] = useState<
     number | undefined
   >();
+  const [liveDraftBody, setLiveDraftBody] = useState(initialDraft.body);
+  const deferredDraftBody = useDeferredValue(liveDraftBody);
+  const [airlockOverview, setAirlockOverview] = useState<
+    PrivacyRouterOverview | undefined
+  >(undefined);
+  const airlockOverviewRef = useRef<PrivacyRouterOverview | undefined>(
+    undefined,
+  );
+  const handleOverviewSync = useCallback(
+    (next: PrivacyRouterOverview | undefined) => {
+      airlockOverviewRef.current = next;
+      setAirlockOverview(next);
+    },
+    [],
+  );
+  const [juryDialogState, setJuryDialogState] = useState<{
+    readonly open: boolean;
+    readonly seedTopic: string;
+  }>({ open: false, seedTopic: "" });
+
+  const openJuryDialog = useCallback((seedTopic?: string) => {
+    setJuryDialogState({ open: true, seedTopic: seedTopic ?? "" });
+  }, []);
+
+  const slashCommands = useMemo<readonly ComposerSlashCommand[]>(
+    () => [
+      {
+        id: "jury",
+        command: t(localJuryMessages.slashJuryCommand),
+        title: t(localJuryMessages.slashJuryTitle),
+        description: t(localJuryMessages.slashJuryDescription),
+        hint: t(localJuryMessages.slashJuryHint),
+        keywords: ["jury", "debate", "vote", "verdict", "arena"],
+        onSelect: (remainder) => openJuryDialog(remainder),
+      },
+    ],
+    [openJuryDialog, t],
+  );
+
+  const handleSend = useCallback(
+    (composition: MessageComposition) => {
+      const matched = parseSlashCommandSubmission(
+        composition.body,
+        slashCommands,
+      );
+      if (
+        matched &&
+        composition.files.length === 0 &&
+        !(composition.documentContexts?.length ?? 0)
+      ) {
+        setLiveDraftBody("");
+        matched.command.onSelect(matched.remainder);
+        return;
+      }
+      const snapshotOverview = airlockOverviewRef.current;
+      const originalBody = composition.body;
+      const upstreamCommitted = composition.onCommitted;
+      if (snapshotOverview && snapshotOverview.policy.mode !== "off") {
+        return sendMessage({
+          ...composition,
+          onCommitted: (messageId: string) => {
+            upstreamCommitted?.(messageId);
+            void import("@/features/local-jury/composer-privacy-shield").then(
+              ({ recordSentAirlockPreview }) => {
+                recordSentAirlockPreview({
+                  messageId,
+                  roomId,
+                  originalText: originalBody,
+                  overview: snapshotOverview,
+                });
+              },
+            );
+          },
+        });
+      }
+      return sendMessage(composition);
+    },
+    [roomId, sendMessage, slashCommands],
+  );
   if (!shareableDocuments.isError && dismissedDocsErrorKey !== undefined) {
     setDismissedDocsErrorKey(undefined);
   }
@@ -303,6 +413,7 @@ export function RoomChatComposerSection({
         onLoadMoreDocuments={onLoadMoreDocuments}
         roomMemberIds={roomMemberIds}
         onDraftStateChange={(draft) => {
+          setLiveDraftBody(draft.body);
           const stored = readRoomComposerDraft(draftScope);
           writeRoomComposerDraft(draftScope, {
             ...draft,
@@ -311,6 +422,31 @@ export function RoomChatComposerSection({
             voiceMaterials: stored.voiceMaterials,
           });
         }}
+        composerHeaderAddon={
+          airlockOverview &&
+          airlockOverview.policy.mode !== "off" &&
+          deferredDraftBody.length > 0 ? (
+            <Suspense fallback={null}>
+              <ComposerLiveAirlockBar
+                draftBody={deferredDraftBody}
+                overview={airlockOverview}
+              />
+            </Suspense>
+          ) : undefined
+        }
+        slashCommands={slashCommands}
+        slashSectionLabel={t(localJuryMessages.slashSectionRoomActions)}
+        toolbarAddon={
+          <Suspense fallback={null}>
+            <ComposerPrivacyShield
+              draftBody={deferredDraftBody}
+              onOpenJury={openJuryDialog}
+              onOverviewSync={handleOverviewSync}
+              roomId={roomId}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        }
         onVoiceModePresentation={updateVoiceLiveDraft}
         onCancelAttachment={delivery.cancelAttachment}
         onOpenDocumentContext={navigation.openDocumentContext}
@@ -335,7 +471,7 @@ export function RoomChatComposerSection({
             </Suspense>
           ) : undefined
         }
-        onSend={sendMessage}
+        onSend={handleSend}
         isVoiceDraftCurrent={(expected) =>
           readRoomComposerDraft(draftScope).body === expected
         }
@@ -357,6 +493,26 @@ export function RoomChatComposerSection({
         selectedContextMessages={interactions.selectedContextMessages}
         skillOptions={skillOptions}
       />
+      {juryDialogState.open ? (
+        <Suspense fallback={null}>
+          <JuryComposerDialog
+            activeLocalModelId={
+              airlockOverview?.runtime_availability?.activeLocalModelId ??
+              undefined
+            }
+            airlockMaskedCount={airlockOverview?.session_audit.total_masked}
+            airlockPolicyMode={airlockOverview?.policy.mode}
+            initialTopic={juryDialogState.seedTopic}
+            onClose={() => setJuryDialogState({ open: false, seedTopic: "" })}
+            onPosted={() => {
+              void queryClient.invalidateQueries({
+                queryKey: roomMessagesQueryKey(tenantId, roomId),
+              });
+            }}
+            roomId={roomId}
+          />
+        </Suspense>
+      ) : null}
     </RoomComposerDock>
   );
 }

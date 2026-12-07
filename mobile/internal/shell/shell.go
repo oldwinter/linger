@@ -24,6 +24,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/screens/connect"
 	"github.com/oldwinter/linger/mobile/internal/screens/library"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
+	"github.com/oldwinter/linger/mobile/internal/screens/pinnedcards"
 	"github.com/oldwinter/linger/mobile/internal/screens/quicktalk"
 	"github.com/oldwinter/linger/mobile/internal/screens/rooms"
 	"github.com/oldwinter/linger/mobile/internal/screens/settings"
@@ -56,6 +57,7 @@ type Shell struct {
 	voiceScr     *voiceScreen.Screen
 	briefingScr  *briefing.Screen
 	quickTalkScr *quicktalk.Screen
+	pinnedScr    *pinnedcards.Screen
 	systemDark   func() bool
 
 	mu             sync.Mutex
@@ -140,6 +142,7 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenEdgeAssistant:       s.OpenEdgeAssistant,
 		OnOpenDocument:            s.OpenLibraryDocument,
 		OnOpenRoutine:             s.OpenRoutine,
+		OnOpenPinnedCards:         s.OpenPinnedCards,
 		ShellHandlesOfflineBanner: true,
 	})
 	s.liveCtl = live.NewController(store, live.NavigationHooks{
@@ -186,10 +189,11 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		Store:            store,
 		OnOpenRoom:       s.OpenRoom,
 		OnOpenWorkItem:   s.OpenWorkItem,
-		OnOpenPocketNote: s.OpenPocketNote,
-		OnOpenRoutine:    s.OpenRoutine,
-		ShowToast:        s.ShowToast,
-		OnNotify:         store.Notify,
+		OnOpenPocketNote:  s.OpenPocketNote,
+		OnOpenRoutine:     s.OpenRoutine,
+		OnOpenPinnedCards: s.OpenPinnedCards,
+		ShowToast:         s.ShowToast,
+		OnNotify:          store.Notify,
 	})
 	s.settingsScr = settings.New(settings.Deps{
 		Store:         store,
@@ -237,6 +241,11 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		},
 		OnOpenRoom: s.OpenRoom,
 		ShowToast:  s.ShowToast,
+	})
+	s.pinnedScr = pinnedcards.New(pinnedcards.Deps{
+		Store:      store,
+		OnOpenRoom: s.OpenRoom,
+		ShowToast:  s.ShowToastWithTone,
 	})
 	store.SetOnQuickAskFlushed(func(count int) {
 		if count > 0 {
@@ -289,6 +298,9 @@ func (s *Shell) Close() {
 	if s.quickTalkScr != nil {
 		s.quickTalkScr.Close()
 	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.Close()
+	}
 }
 
 // SetTabHooks registers optional override renderers for Tabs 3/4/5.
@@ -304,6 +316,9 @@ func (s *Shell) SetWindow(w *mygo.Window) {
 	s.roomsCtl.SetWindow(w)
 	if s.libraryScr != nil {
 		s.libraryScr.SetWindow(w)
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.SetWindow(w)
 	}
 }
 
@@ -387,6 +402,23 @@ func (s *Shell) BriefingScreen() *briefing.Screen { return s.briefingScr }
 
 // QuickTalkScreen returns the Pocket Handoff Quick-Talk intercom screen controller.
 func (s *Shell) QuickTalkScreen() *quicktalk.Screen { return s.quickTalkScr }
+
+// PinnedCardsScreen returns the Pinned Live Cards Wall screen controller.
+func (s *Shell) PinnedCardsScreen() *pinnedcards.Screen { return s.pinnedScr }
+
+// OpenPinnedCards presents the Pinned Live Cards Wall modal sheet, optionally
+// focusing widgetID when opened from a chat card or lingerx://widget/<id> deep link.
+func (s *Shell) OpenPinnedCards(widgetID string) {
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.MinimizeIfOpen()
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.Open(widgetID)
+	}
+}
 
 func (s *Shell) authenticateBiometric(ctx context.Context, reason string) error {
 	s.mu.Lock()
@@ -502,6 +534,9 @@ func (s *Shell) dispatchParsedDeepLink(link deeplink.Link) bool {
 		return true
 	case deeplink.KindApproval:
 		s.OpenApprovalFocus(link.DecisionID, link.RoomID)
+		return true
+	case deeplink.KindWidget:
+		s.OpenPinnedCards(link.WidgetID)
 		return true
 	default:
 		return false
@@ -642,6 +677,9 @@ func (s *Shell) resetScreensForHostChange() {
 	}
 	if s.quickTalkScr != nil {
 		s.quickTalkScr.ResetForHostChange()
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.ResetForHostChange()
 	}
 }
 
@@ -1117,6 +1155,9 @@ func (s *Shell) View(c *ui.Context) {
 		if s.quickTalkScr != nil {
 			s.quickTalkScr.ViewSheet(c, snap)
 		}
+		if s.pinnedScr != nil {
+			s.pinnedScr.View(c, snap)
+		}
 		s.viewHostSwitcherSheet(c, snap)
 		s.viewEdgeAssistantSheet(c, snap)
 		return
@@ -1141,6 +1182,9 @@ func (s *Shell) View(c *ui.Context) {
 	}
 	if s.quickTalkScr != nil {
 		s.quickTalkScr.ViewSheet(c, snap)
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.View(c, snap)
 	}
 	s.viewHostSwitcherSheet(c, snap)
 	s.viewEdgeAssistantSheet(c, snap)

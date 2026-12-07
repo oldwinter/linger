@@ -155,6 +155,15 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   undercurrentNotesTitle: "Short notes cluster near finished work",
   undercurrentNotesHypothesis:
     "Days with brief Pocket Notes often overlap with completed tasks. Keeping notes short before wrapping up may make handoffs lighter.",
+  undercurrentNotesEvidence:
+    "{notes} Pocket Notes alongside {finished} finished items in the latest stub window.",
+  sampleHighlight1:
+    "Trimmed one recurring checklist down to three quiet morning steps.",
+  sampleHighlight2:
+    "Wrapped [title] review early and parked open follow-ups for next week.",
+  sampleHighlight3: "Closed [ref] after writing a two-line note in [path].",
+  sampleFlippedNote:
+    "Example back-of-stub reflection. Press stamp to compile your own month.",
   weekdaySunday: "Sunday",
   weekdayMonday: "Monday",
   weekdayTuesday: "Tuesday",

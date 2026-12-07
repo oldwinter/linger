@@ -198,6 +198,16 @@ describe("LifeAlchemyPage (#05 light)", () => {
     ).not.toBeInTheDocument();
     expect(seenRedact).toEqual(["true"]);
 
+    // Escape also dismisses the inline unredact confirmation strip.
+    fireEvent.click(screen.getByTestId("life-alchemy-redact-toggle"));
+    expect(
+      screen.getByTestId("life-alchemy-unredact-confirm"),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByTestId("life-alchemy-unredact-confirm"),
+    ).not.toBeInTheDocument();
+
     // Confirm triggers redact=false.
     fireEvent.click(screen.getByTestId("life-alchemy-redact-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "Show labels" }));
@@ -381,7 +391,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
       "secret or credential",
     );
 
-    // Switch stamp + save clean note.
+    // Switch stamp + save clean note (card stays flipped without remounting and shows status).
     fireEvent.click(screen.getByRole("button", { name: "Sprout" }));
     fireEvent.change(textarea, { target: { value: "Calm steady sprint." } });
     fireEvent.click(screen.getByRole("button", { name: "Save back" }));
@@ -389,6 +399,8 @@ describe("LifeAlchemyPage (#05 light)", () => {
       expect(currentTicket.flipped_note).toBe("Calm steady sprint.");
       expect(currentTicket.stamp_kind).toBe("sprout");
     });
+    expect(screen.getByLabelText("Margin reflection")).toBeVisible();
+    expect(screen.getByText("Saved to this stub.")).toBeVisible();
 
     // Undercurrent try -> mute.
     const uc = screen.getByTestId("life-alchemy-undercurrent");

@@ -33,6 +33,7 @@ type NavigationHooks struct {
 	OnOpenEdgeAssistant       func()
 	OnOpenDocument            func(docID string)
 	OnOpenRoutine             func(routineID, roomID string)
+	OnOpenPinnedCards         func(widgetID string)
 	ShellHandlesOfflineBanner bool
 }
 
@@ -90,6 +91,7 @@ type Controller struct {
 	secretOverride     map[string]string
 	polishPreview      map[string]*edgemodel.DraftGuardResult
 	polishUndo         map[string]string
+	jury               juryRoomState
 	mentionSheetOpen   bool
 	skillSheetOpen     bool
 	msgActionSheetOpen bool
@@ -109,7 +111,10 @@ type Controller struct {
 	htmlOpen    bool
 	htmlTitle   string
 	htmlContent string
+	htmlRoomID  string
+	htmlMsgID   string
 	htmlWebView *mygo.WebView
+	pinningKeys map[string]bool
 
 	// Mail Canvas modal
 	mailOpen  bool
@@ -200,6 +205,7 @@ func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 		chatSearchOpen:     map[string]bool{},
 		chatSearchQuery:    map[string]*string{},
 		focusedPinByRoom:   map[string]*api.Message{},
+		pinningKeys:        map[string]bool{},
 	}
 }
 
@@ -246,6 +252,9 @@ func (ctl *Controller) SetWindow(w *mygo.Window) {
 // Close releases any native WebViews or resources owned by the Rooms controller.
 func (ctl *Controller) Close() {
 	ctl.destroyHTMLWebView()
+	ctl.mu.Lock()
+	ctl.jury.resetLocked()
+	ctl.mu.Unlock()
 }
 
 // SetFilter selects one of the 5 Room list filters (0=All,1=Unread,2=Working,3=Direct,4=Rooms).

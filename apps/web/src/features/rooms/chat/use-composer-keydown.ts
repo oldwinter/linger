@@ -1,5 +1,6 @@
 import type { KeyboardEvent } from "react";
 
+import type { ComposerSlashCommand } from "./message-composer-references";
 import type { ComposerDraft } from "./use-composer-draft";
 import type { ComposerHistory } from "./use-composer-history";
 import {
@@ -16,6 +17,7 @@ export interface ComposerKeyDownInput {
   draft: ComposerDraft;
   history: ComposerHistory;
   insertion: ComposerReferenceInsertion;
+  onSelectSlashCommand?: (command: ComposerSlashCommand) => void;
   picker: ComposerPicker;
   quoteReply: ComposerQuoteReply;
   sending: ComposerSend;
@@ -30,6 +32,7 @@ export function useComposerKeyDown({
   draft: { isComposing },
   history: { step },
   insertion: { insertAtPickerItem, insertSkill },
+  onSelectSlashCommand,
   picker: {
     activeMentionIndex,
     activePickerLength,
@@ -37,13 +40,16 @@ export function useComposerKeyDown({
     atPickerItems,
     availableMentionTabs,
     matchingSkills,
+    matchingSlashCommands,
     mentionQuery,
     mentionTab,
     selectablePickerIndices,
     setMentionSelection,
     setMentionTab,
     setSkillQuery,
+    setSlashCommandQuery,
     skillQuery,
+    slashCommandQuery,
   },
   quoteReply: { dismissQuoteReply, stagedQuoteReply },
   sending: { send },
@@ -53,7 +59,9 @@ export function useComposerKeyDown({
       return;
     }
 
-    if ((mentionQuery || skillQuery) && activePickerLength) {
+    const pickerOpen = Boolean(mentionQuery || skillQuery || slashCommandQuery);
+
+    if (pickerOpen && activePickerLength) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
         setMentionSelection(
@@ -83,6 +91,9 @@ export function useComposerKeyDown({
         event.preventDefault();
         if (skillQuery) {
           insertSkill(matchingSkills[activeMentionIndex]!);
+        } else if (slashCommandQuery) {
+          const selected = matchingSlashCommands[activeMentionIndex];
+          if (selected) onSelectSlashCommand?.(selected);
         } else {
           insertAtPickerItem(atPickerItems[activeMentionIndex]!);
         }
@@ -112,22 +123,24 @@ export function useComposerKeyDown({
     }
 
     if (
-      (mentionQuery || skillQuery) &&
+      pickerOpen &&
       (event.key === "Home" ||
         event.key === "End" ||
-        (Boolean(skillQuery) &&
+        (Boolean(skillQuery || slashCommandQuery) &&
           (event.key === "ArrowLeft" || event.key === "ArrowRight")))
     ) {
       applyMentionQuery(null);
       setSkillQuery(null);
+      setSlashCommandQuery(null);
       return;
     }
 
-    if (event.key === "Escape" && (mentionQuery || skillQuery)) {
+    if (event.key === "Escape" && pickerOpen) {
       event.preventDefault();
       event.stopPropagation();
       applyMentionQuery(null);
       setSkillQuery(null);
+      setSlashCommandQuery(null);
       return;
     }
 
@@ -151,6 +164,7 @@ export function useComposerKeyDown({
       (event.key === "ArrowUp" || event.key === "ArrowDown") &&
       !mentionQuery &&
       !skillQuery &&
+      !slashCommandQuery &&
       !event.altKey &&
       !event.ctrlKey &&
       !event.metaKey &&

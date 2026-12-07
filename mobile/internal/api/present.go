@@ -76,6 +76,11 @@ func presentErrorMessage(err error) string {
 		}
 	}
 
+	var blockedErr *AgentPackageBlockedError
+	if errors.As(err, &blockedErr) {
+		return i18n.T("err.package_secret_blocked")
+	}
+
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return presentAPIErrorMessage(apiErr)
@@ -113,9 +118,17 @@ func PresentErrorDetail(err error) string {
 	if err == nil {
 		return ""
 	}
+	var blockedErr *AgentPackageBlockedError
+	if errors.As(err, &blockedErr) {
+		return ""
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		if apiErr.IsPairingError() || apiErr.IsUnauthenticated() || apiErr.IsConflict() {
+		code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+		if apiErr.IsPairingError() || apiErr.IsUnauthenticated() || apiErr.IsConflict() ||
+			code == "SENSITIVE_INPUT_BLOCKED" || code == "UNDERCURRENT_COLLECTING" ||
+			code == "SENSITIVE_VERDICT_BLOCKED" || code == "JURY_BUSY" ||
+			code == "MULTI_LOCAL_MODEL_BLOCKED" || code == "CLOUD_CALLER_UNAVAILABLE" {
 			return ""
 		}
 		return redactSensitiveErrorText(strings.TrimSpace(apiErr.Message))
@@ -214,6 +227,34 @@ func presentAPIErrorMessage(e *APIError) string {
 		return i18n.T("err.pairing_session_unavailable")
 	case "PUSH_SERVICE_NOT_ALLOWED":
 		return i18n.T("err.push_service_not_allowed")
+	case "SENSITIVE_INPUT_BLOCKED":
+		return i18n.T("err.sensitive_input_blocked")
+	case "UNDERCURRENT_COLLECTING":
+		return i18n.T("err.undercurrent_collecting")
+	case "LIFE_ALCHEMY_NOT_FOUND":
+		return i18n.T("err.not_found")
+	case "PINNED_WIDGET_LIMIT_REACHED":
+		return i18n.T("err.pinned_widget_limit")
+	case "DESKTOP_PIN_LIMIT_REACHED":
+		return i18n.T("err.desktop_pin_limit")
+	case "SENSITIVE_SUMMARY_BLOCKED":
+		return i18n.T("err.sensitive_summary_blocked")
+	case "TRIAL_TURN_LIMIT_REACHED":
+		return i18n.T("err.trial_turn_limit")
+	case "PREVIEW_RATE_LIMITED":
+		return i18n.T("err.preview_rate_limited")
+	case "PREVIEW_BUSY":
+		return i18n.T("err.preview_busy")
+	case "PREVIEW_MODEL_UNAVAILABLE":
+		return i18n.T("err.preview_model_unavailable")
+	case "SENSITIVE_VERDICT_BLOCKED":
+		return i18n.T("err.sensitive_verdict_blocked")
+	case "JURY_BUSY":
+		return i18n.T("err.jury_busy")
+	case "MULTI_LOCAL_MODEL_BLOCKED":
+		return i18n.T("err.jury_multi_local_blocked")
+	case "CLOUD_CALLER_UNAVAILABLE":
+		return i18n.T("err.jury_cloud_unavailable")
 	}
 	if isPairingInvalidCodeMessage(e) {
 		return i18n.T("err.pairing_invalid_code")

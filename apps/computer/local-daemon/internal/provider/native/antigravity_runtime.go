@@ -677,28 +677,7 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 		return AntigravityHookResponse{InjectSteps: steps}
 
 	case "PreToolUse":
-		if t.compaction {
-			return AntigravityHookResponse{Decision: "deny", Reason: "Tools are disabled during compaction."}
-		}
-		if isAntigravityReadOnlySweep(t.profile, t.spec) {
-			return t.evaluateReadOnlySweepPreToolUse(req)
-		}
-		if t.spec.ShellTextHook != "" && runtime.GOOS != "windows" && req.ToolCall != nil {
-			toolName := strings.ToLower(strings.TrimSpace(req.ToolCall.Name))
-			if toolName == "" || toolName == "run_command" {
-				cmd, _ := req.ToolCall.Args["CommandLine"].(string)
-				if cmd == "" {
-					cmd, _ = req.ToolCall.Args["command"].(string)
-				}
-				if cmd != "" && permission.ShellTextRewritten(cmd) {
-					if t.profile.Logger != nil {
-						t.profile.Logger.Info("antigravity.hook.shell_text_denied", "session_id", req.ConversationID, "tool_name", req.ToolCall.Name)
-					}
-					return AntigravityHookResponse{Decision: "deny", Reason: permission.ShellTextMessage}
-				}
-			}
-		}
-		return AntigravityHookResponse{Decision: "allow"}
+		return t.evaluatePreToolUse(req)
 
 	case "Stop":
 		if t.compaction {
@@ -788,6 +767,51 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 	return AntigravityHookResponse{}
 }
 
+func (t *antigravityTurn) evaluatePreToolUse(req AntigravityHookRequest) AntigravityHookResponse {
+	if t.compaction {
+		return AntigravityHookResponse{Decision: "deny", Reason: "Tools are disabled during compaction."}
+	}
+	if isAntigravityReadOnlySweep(t.profile, t.spec) {
+		return t.evaluateReadOnlySweepPreToolUse(req)
+	}
+	if t.spec.ShellTextHook != "" && runtime.GOOS != "windows" && req.ToolCall != nil {
+		toolName := strings.ToLower(strings.TrimSpace(req.ToolCall.Name))
+		if toolName == "" || toolName == "run_command" {
+			cmd, _ := req.ToolCall.Args["CommandLine"].(string)
+			if cmd == "" {
+				cmd, _ = req.ToolCall.Args["command"].(string)
+			}
+			if cmd != "" && permission.ShellTextRewritten(cmd) {
+				if t.profile.Logger != nil {
+					t.profile.Logger.Info("antigravity.hook.shell_text_denied", "session_id", req.ConversationID, "tool_name", req.ToolCall.Name)
+				}
+				return AntigravityHookResponse{Decision: "deny", Reason: permission.ShellTextMessage}
+			}
+		}
+	}
+	return AntigravityHookResponse{Decision: "allow"}
+}
+
+// onChildHook handles lifecycle callbacks emitted by child/subagent
+// conversations spawned inside this turn's `agy acp` process. Tool calls still
+// enforce the parent turn's PreToolUse policy, while PreInvocation and Stop do
+// not consume the parent turn's steers, phase transitions, or StopHook.
+func (t *antigravityTurn) onChildHook(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
+	if req.HookEventName == "PreToolUse" {
+		return t.evaluatePreToolUse(req)
+	}
+	return AntigravityHookResponse{}
+}
+
+func (t *antigravityTurn) logSessionEvent(level slog.Level, msg string, attrs ...any) {
+	if t.profile.Logger != nil {
+		t.profile.Logger.Log(context.Background(), level, msg, attrs...)
+	}
+	if def := slog.Default(); def != nil && def != t.profile.Logger {
+		def.Log(context.Background(), level, msg, attrs...)
+	}
+}
+
 func (t *antigravityTurn) park(outcome Outcome) bool {
 	p := t.proc
 	t.mu.Lock()
@@ -854,6 +878,63 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	failed := func(code, message string) Outcome {
 		return Outcome{Status: statusFailed, FailureCode: code, Error: message, PublicDetail: message, ElapsedMs: time.Since(started).Milliseconds()}
 	}
+	failedWithErr := func(fallbackPublic, internalMessage string, err error) Outcome {
+		code, diag := acpErrorFailure(err)
+		return Outcome{
+			Status:       statusFailed,
+			FailureCode:  code,
+			Error:        internalMessage,
+			PublicDetail: acpPublicErrorMessage(fallbackPublic, err),
+			Diagnostics:  diag,
+			ElapsedMs:    time.Since(started).Milliseconds(),
+		}
+	}
+	buildSessionParams := func(mcpServers []any, resumeID string) map[string]any {
+		if mcpServers == nil {
+			mcpServers = []any{}
+		}
+		params := map[string]any{"cwd": spec.Dir, "mcpServers": mcpServers}
+		if spec.SystemPrompt != "" {
+			params["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": spec.SystemPrompt}}}
+		}
+		if resumeID != "" {
+			params["sessionId"] = resumeID
+		}
+		return params
+	}
+	openNewSession := func(mcpServers []any, staleID, staleReason string) (acpSession, *Outcome) {
+		raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
+			return conn.call(t.runCtx, "session/new", buildSessionParams(mcpServers, ""))
+		})
+		if acpNeedsAuth(err) {
+			out := failed("authentication_required", "Antigravity sign-in is required")
+			return acpSession{}, &out
+		}
+		if err != nil {
+			fallback := "Antigravity could not start a new session"
+			if staleID != "" {
+				fallback = "Antigravity could not start a new session after the previous session expired"
+			}
+			out := failedWithErr(fallback, "Antigravity session/new failed: "+err.Error(), err)
+			return acpSession{}, &out
+		}
+		var session acpSession
+		if json.Unmarshal(raw, &session) != nil || session.SessionID == "" {
+			out := failed("", "Antigravity session/new returned no session")
+			return acpSession{}, &out
+		}
+		if staleID != "" {
+			t.logSessionEvent(slog.LevelWarn, "antigravity.session.dropped_stale_created_new",
+				"provider", "antigravity",
+				"stale_session_id", staleID,
+				"new_session_id", session.SessionID,
+				"reason", "session_not_found",
+				"cause", staleReason,
+				"detail", "dropped stale session -> created new",
+			)
+		}
+		return session, nil
+	}
 	// A resumed session is known before agy loads it, which takes seconds,
 	// so the Run starts now; a new session reports its id once agy names it.
 	resumed := spec.ResumeID != ""
@@ -878,55 +959,86 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			caps = t.proc.caps
 			spec.Readiness.session(resumed)
 		}
-		method := "session/new"
-		if resumed {
+		var session acpSession
+		if !resumed {
+			var failOut *Outcome
+			session, failOut = openNewSession(servers, "", "")
+			if failOut != nil {
+				return *failOut
+			}
+		} else {
+			method := "session/load"
 			if caps.SessionResume {
 				method = "session/resume"
-			} else {
-				method = "session/load"
 			}
-		}
-		params := map[string]any{"cwd": spec.Dir, "mcpServers": servers}
-		if spec.SystemPrompt != "" {
-			params["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": spec.SystemPrompt}}}
-		}
-		if resumed {
-			params["sessionId"] = spec.ResumeID
-		}
-		raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
-			return conn.call(t.runCtx, method, params)
-		})
-		if acpNeedsAuth(err) {
-			return failed("authentication_required", "Antigravity sign-in is required")
-		}
-		refusal := ""
-		var refused *acpError
-		switch {
-		case resumed && errors.As(err, &refused):
-			refusal = "Antigravity could not load session " + spec.ResumeID + ": " + err.Error()
-		case err != nil:
-			return failed("", "Antigravity "+method+" failed: "+err.Error())
-		case method == "session/load":
-			t.mu.Lock()
-			replayed := t.replayedPrompts
-			t.mu.Unlock()
-			// session/load accepts an id Antigravity never stored and only the
-			// prompt fails. A stored session holds at least the prompt of the
-			// turn that made it, so a load that replays no prompt found no
-			// session.
-			if replayed == 0 {
-				refusal = "Antigravity has no stored session " + spec.ResumeID
+			params := buildSessionParams(servers, spec.ResumeID)
+			raw, err := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
+				return conn.call(t.runCtx, method, params)
+			})
+			if acpNeedsAuth(err) {
+				return failed("authentication_required", "Antigravity sign-in is required")
 			}
-		}
-		if refusal != "" {
-			return t.resumeRefused(failed("session_not_found", refusal))
-		}
-		var session acpSession
-		if json.Unmarshal(raw, &session) != nil || session.SessionID == "" {
-			if !resumed {
-				return failed("", "Antigravity "+method+" returned no session")
+			staleReason := ""
+			if method == "session/resume" && acpIsSessionNotFound(err) {
+				// Follow ACP's recovery hint ("retry, or load it with session/load")
+				// once before discarding the session so stored history survives a
+				// cold session/resume read error after restart.
+				t.mu.Lock()
+				t.replayedPrompts = 0
+				t.mu.Unlock()
+				loadRaw, loadErr := acpOpenSession(t.runCtx, conn, t.profile.Env, func() (json.RawMessage, error) {
+					return conn.call(t.runCtx, "session/load", buildSessionParams(servers, spec.ResumeID))
+				})
+				if acpNeedsAuth(loadErr) {
+					return failed("authentication_required", "Antigravity sign-in is required")
+				}
+				switch {
+				case loadErr == nil:
+					t.mu.Lock()
+					replayed := t.replayedPrompts
+					t.mu.Unlock()
+					if replayed > 0 {
+						raw = loadRaw
+						t.logSessionEvent(slog.LevelInfo, "antigravity.session.recovered_via_load",
+							"provider", "antigravity",
+							"session_id", spec.ResumeID,
+							"replayed_prompts", replayed,
+						)
+					} else {
+						staleReason = "session_load_empty_replay"
+					}
+				case acpIsSessionNotFound(loadErr):
+					staleReason = "session_resume_and_load_not_found"
+				default:
+					return failedWithErr("Antigravity could not load the previous session", "Antigravity session/load failed: "+loadErr.Error(), loadErr)
+				}
+			} else if err != nil {
+				if acpIsSessionNotFound(err) {
+					staleReason = method + "_not_found"
+				} else {
+					return failedWithErr("Antigravity could not resume the previous session", "Antigravity "+method+" failed: "+err.Error(), err)
+				}
+			} else if method == "session/load" {
+				t.mu.Lock()
+				replayed := t.replayedPrompts
+				t.mu.Unlock()
+				// session/load accepts an id Antigravity never stored and only the
+				// prompt fails. A stored session holds at least the prompt of the
+				// turn that made it, so a load that replays no prompt found no
+				// session.
+				if replayed == 0 {
+					staleReason = "session_load_empty_replay"
+				}
 			}
-			session.SessionID = spec.ResumeID
+			if staleReason != "" {
+				var failOut *Outcome
+				session, failOut = openNewSession(servers, spec.ResumeID, staleReason)
+				if failOut != nil {
+					return *failOut
+				}
+			} else if json.Unmarshal(raw, &session) != nil || session.SessionID == "" {
+				session.SessionID = spec.ResumeID
+			}
 		}
 		sessionID = session.SessionID
 		if t.adopted {
@@ -939,6 +1051,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.mu.Unlock()
 		t.proc.mu.Lock()
 		t.proc.sessionID = sessionID
+		t.proc.sessionMCPServers = slices.Clone(servers)
 		t.proc.systemPromptHash = antigravityPromptHash(spec.SystemPrompt)
 		t.proc.defaultModel = defaultModel
 		t.proc.defaultEffort = defaultEffort
@@ -971,6 +1084,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	} else {
 		t.proc.mu.Lock()
 		sessionID = t.proc.sessionID
+		savedMCPServers := slices.Clone(t.proc.sessionMCPServers)
 		currentPromptHash := t.proc.systemPromptHash
 		defaultModel := t.proc.defaultModel
 		defaultEffort := t.proc.defaultEffort
@@ -1000,23 +1114,42 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			if acpNeedsAuth(err) {
 				return failed("authentication_required", "Antigravity sign-in is required")
 			}
-			var refused *acpError
-			if errors.As(err, &refused) {
-				return t.resumeRefused(failed("session_not_found", "Antigravity could not resume session "+sessionID+": "+err.Error()))
+			if acpIsSessionNotFound(err) {
+				freshSession, failOut := openNewSession(savedMCPServers, sessionID, "resident_session_resume_not_found")
+				if failOut != nil {
+					return *failOut
+				}
+				sessionID = freshSession.SessionID
+				defaultModel = acpConfigValue(freshSession.ConfigOptions, "model")
+				defaultEffort = acpConfigValue(freshSession.ConfigOptions, "thought_level")
+				appliedModel = defaultModel
+				appliedEffort = defaultEffort
+				explicitModelSet = false
+				explicitEffortSet = false
+				t.proc.mu.Lock()
+				t.proc.sessionID = sessionID
+				t.proc.systemPromptHash = wantPromptHash
+				t.proc.defaultModel = defaultModel
+				t.proc.defaultEffort = defaultEffort
+				t.proc.appliedModel = appliedModel
+				t.proc.appliedEffort = appliedEffort
+				t.proc.explicitModelSet = false
+				t.proc.explicitEffortSet = false
+				t.proc.mu.Unlock()
+			} else if err != nil {
+				return failedWithErr("Antigravity could not update the active session", "Antigravity session/resume failed: "+err.Error(), err)
+			} else {
+				var session acpSession
+				if json.Unmarshal(raw, &session) == nil && len(session.ConfigOptions) > 0 {
+					appliedModel = acpConfigValue(session.ConfigOptions, "model")
+					appliedEffort = acpConfigValue(session.ConfigOptions, "thought_level")
+				}
+				t.proc.mu.Lock()
+				t.proc.systemPromptHash = wantPromptHash
+				t.proc.appliedModel = appliedModel
+				t.proc.appliedEffort = appliedEffort
+				t.proc.mu.Unlock()
 			}
-			if err != nil {
-				return failed("", "Antigravity session/resume failed: "+err.Error())
-			}
-			var session acpSession
-			if json.Unmarshal(raw, &session) == nil && len(session.ConfigOptions) > 0 {
-				appliedModel = acpConfigValue(session.ConfigOptions, "model")
-				appliedEffort = acpConfigValue(session.ConfigOptions, "thought_level")
-			}
-			t.proc.mu.Lock()
-			t.proc.systemPromptHash = wantPromptHash
-			t.proc.appliedModel = appliedModel
-			t.proc.appliedEffort = appliedEffort
-			t.proc.mu.Unlock()
 		}
 		t.mu.Lock()
 		t.sessionID = sessionID
@@ -1073,7 +1206,15 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	}
 
 	if t.hookEP != nil {
-		unreg := t.hookEP.Register(sessionID, t.onHook)
+		isolatedStoreRoot := ""
+		if cleanAntigravityRuntimeHome(spec.RuntimeHome) != "" {
+			isolatedStoreRoot = antigravityAppDataDir(spec.RuntimeHome, t.profile.Env)
+		}
+		unreg := t.hookEP.RegisterWithScope(sessionID, t.onHook, antigravityHookScope{
+			isolatedStoreRoot: isolatedStoreRoot,
+			workspaceDir:      spec.Dir,
+			childHandler:      t.onChildHook,
+		})
 		t.mu.Lock()
 		t.unregisterHook = unreg
 		t.mu.Unlock()
@@ -1113,7 +1254,12 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			return promptFailed("", "Antigravity exited before the turn finished", RuntimeFailureDiagnostics{})
 		}
 		code, diag := acpErrorFailure(err)
-		return promptFailed(code, "Antigravity session/prompt failed: "+err.Error(), diag)
+		outcome := promptFailed(code, "Antigravity session/prompt failed: "+err.Error(), diag)
+		var rpc *acpError
+		if errors.As(err, &rpc) {
+			outcome.PublicDetail = acpPublicErrorMessage("Antigravity could not complete the turn", err)
+		}
+		return outcome
 	}
 	results := make(chan acpPromptResult, 8)
 	var activeGen uint64 = 1
@@ -1495,13 +1641,6 @@ func (t *antigravityTurn) started(sessionID string, at time.Time) {
 	}
 	reused := t.reused
 	t.emit(Event{Kind: EventStatus, Status: "running", TurnID: t.turnID, SessionID: sessionID, ProcessReused: &reused, SentAt: at})
-}
-
-// resumeRefused marks an outcome whose retained session Antigravity does
-// not hold.
-func (t *antigravityTurn) resumeRefused(outcome Outcome) Outcome {
-	outcome.ResumeRefused = true
-	return outcome
 }
 
 func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {

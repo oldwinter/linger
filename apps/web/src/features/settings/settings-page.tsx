@@ -4,7 +4,6 @@ import {
   AiChipIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
-  Award01Icon,
   EyeIcon,
   Idea01Icon,
   KeyboardIcon,
@@ -200,11 +199,6 @@ export function SettingsLayout() {
               className="flex shrink-0 items-center gap-1 md:flex-col md:items-stretch md:gap-0.5"
               role="group"
             >
-              <SettingsLink
-                icon={<Icon icon={Award01Icon} size={14} />}
-                label={t(settingsMessages.localArena)}
-                to="local-arena"
-              />
               <SettingsLink
                 icon={<Icon icon={Shield01Icon} size={14} />}
                 label={t(settingsMessages.privacyRouter)}

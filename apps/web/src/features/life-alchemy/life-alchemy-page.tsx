@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useParams } from "react-router";
 
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
@@ -56,6 +56,18 @@ export function LifeAlchemyPage() {
   // requires an explicit inline two-step confirmation (never window.confirm).
   const [redact, setRedact] = useState(true);
   const [confirmingUnredact, setConfirmingUnredact] = useState(false);
+
+  useEffect(() => {
+    if (!confirmingUnredact) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setConfirmingUnredact(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [confirmingUnredact]);
   const [notice, setNotice] = useState<{
     text: string;
     isError: boolean;
@@ -299,7 +311,7 @@ export function LifeAlchemyPage() {
                 {data.tickets.map((ticket) => (
                   <TicketStubCard
                     isSaving={updateTicket.isPending}
-                    key={`${ticket.id}-${ticket.updated_at}-${ticket.redacted ? "r" : "u"}`}
+                    key={ticket.id}
                     onSaveAnnotation={handleSaveTicketAnnotation}
                     onStatusNotice={showNotice}
                     ticket={ticket}

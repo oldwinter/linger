@@ -35,18 +35,37 @@ import { authMessages } from "./auth.messages";
 
 interface UpdateActionPresentation {
   readonly label: string;
-  readonly run: "install" | "installNow" | "cancelWait" | "check";
+  readonly run:
+    | "install"
+    | "installNow"
+    | "cancelWait"
+    | "cancelDownload"
+    | "openDownloadPage"
+    | "check";
 }
 
 interface UpdatePresentation {
   // One line under the version; none while nothing is happening.
   readonly status?: string;
+  readonly progressPercent?: number;
+  readonly progressDetail?: string;
   readonly tone?: "danger";
   // A full error for the tooltip when the line is cut short.
   readonly detail?: string;
   readonly actions?: readonly UpdateActionPresentation[];
   // An update waits for the person: the avatar carries a dot.
   readonly attention: boolean;
+}
+
+function formatTransferBytes(bytes: number): string {
+  const safe = Math.max(0, bytes);
+  if (safe < 1024) return `${Math.round(safe)} B`;
+  const kb = safe / 1024;
+  if (kb < 1024) return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(gb >= 10 ? 1 : 2)} GB`;
 }
 
 // What the account menu shows for the desktop app's updater state.
@@ -61,13 +80,70 @@ function updatePresentation(
   switch (state?.kind) {
     case "checking":
       return { status: t(accountMenuMessages.checking), attention: false };
-    case "downloading":
+    case "downloading": {
+      const progress = state.progress;
+      const hasProgress =
+        progress !== undefined &&
+        Number.isFinite(progress.bytesTotal) &&
+        progress.bytesTotal > 0 &&
+        Number.isFinite(progress.bytesDownloaded);
+      const actions: readonly UpdateActionPresentation[] | undefined =
+        isServiceUpdate
+          ? undefined
+          : [
+              {
+                label: t(accountMenuMessages.cancelDownload),
+                run: "cancelDownload",
+              },
+              {
+                label: t(accountMenuMessages.downloadInBrowser),
+                run: "openDownloadPage",
+              },
+            ];
+      if (!hasProgress) {
+        return {
+          status: isServiceUpdate
+            ? t(accountMenuMessages.serviceDownloading)
+            : t(accountMenuMessages.downloading, { version: state.version }),
+          ...(actions ? { actions } : {}),
+          attention: false,
+        };
+      }
+      const clamped = Math.min(
+        progress.bytesTotal,
+        Math.max(0, progress.bytesDownloaded),
+      );
+      const percent = Math.min(
+        100,
+        Math.max(0, Math.round((clamped / progress.bytesTotal) * 100)),
+      );
+      const downloaded = formatTransferBytes(clamped);
+      const total = formatTransferBytes(progress.bytesTotal);
+      const speed = progress.bytesPerSecond;
+      const progressDetail =
+        speed !== undefined && Number.isFinite(speed) && speed >= 1
+          ? t(accountMenuMessages.downloadProgressDetailWithSpeed, {
+              downloaded,
+              total,
+              speed: `${formatTransferBytes(speed)}/s`,
+            })
+          : t(accountMenuMessages.downloadProgressDetail, {
+              downloaded,
+              total,
+            });
       return {
         status: isServiceUpdate
-          ? t(accountMenuMessages.serviceDownloading)
-          : t(accountMenuMessages.downloading, { version: state.version }),
+          ? t(accountMenuMessages.serviceDownloadingProgress, { percent })
+          : t(accountMenuMessages.downloadingProgress, {
+              version: state.version,
+              percent,
+            }),
+        progressPercent: percent,
+        progressDetail,
+        ...(actions ? { actions } : {}),
         attention: false,
       };
+    }
     case "ready":
       return {
         status: isServiceUpdate
@@ -125,7 +201,13 @@ function updatePresentation(
         status: t(accountMenuMessages.failed, { error: state.error }),
         tone: "danger",
         detail: state.error,
-        actions: [{ label: t(accountMenuMessages.tryAgain), run: "check" }],
+        actions: [
+          { label: t(accountMenuMessages.tryAgain), run: "check" },
+          {
+            label: t(accountMenuMessages.downloadInBrowser),
+            run: "openDownloadPage",
+          },
+        ],
         attention: false,
       };
     default:
@@ -169,12 +251,17 @@ export function AccountMenu({
               ? desktop.installNow
               : action.run === "cancelWait"
                 ? desktop.cancelWait
-                : desktop.check;
+                : action.run === "cancelDownload"
+                  ? desktop.cancelDownload
+                  : action.run === "openDownloadPage"
+                    ? desktop.openDownloadPage
+                    : desktop.check;
         if (!handler) return [];
         const icon =
-          action.run === "cancelWait"
+          action.run === "cancelWait" || action.run === "cancelDownload"
             ? Cancel01Icon
-            : desktop.state?.kind === "available"
+            : action.run === "openDownloadPage" ||
+                desktop.state?.kind === "available"
               ? Download04Icon
               : RefreshIcon;
         return [
@@ -227,6 +314,7 @@ export function AccountMenu({
                   <p
                     className={cn(
                       "truncate",
+                      update.progressPercent !== undefined && "tabular-nums",
                       update.tone === "danger"
                         ? "text-app-danger"
                         : "text-app-ink",
@@ -234,6 +322,29 @@ export function AccountMenu({
                     title={update.detail ?? update.status}
                   >
                     {update.status}
+                  </p>
+                ) : null}
+                {update.progressPercent !== undefined ? (
+                  <div
+                    aria-label={update.status}
+                    aria-valuemax={100}
+                    aria-valuemin={0}
+                    aria-valuenow={update.progressPercent}
+                    className="mt-1 h-1 w-full overflow-hidden rounded-full bg-app-hover"
+                    role="progressbar"
+                  >
+                    <div
+                      className="h-full rounded-full bg-app-ink transition-[width] duration-200"
+                      style={{ width: `${update.progressPercent}%` }}
+                    />
+                  </div>
+                ) : null}
+                {update.progressDetail ? (
+                  <p
+                    className="mt-0.5 truncate text-xs text-app-muted tabular-nums"
+                    title={update.progressDetail}
+                  >
+                    {update.progressDetail}
                   </p>
                 ) : null}
               </div>

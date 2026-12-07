@@ -2,15 +2,28 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import tls from "node:tls";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { updateFetch } from "./update-fetch.js";
+import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 
-const servers: http.Server[] = [];
+const servers: (http.Server | net.Server)[] = [];
+const openSockets = new Set<net.Socket>();
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
+] as const;
+const savedProxyEnv = new Map<string, string | undefined>();
 
 const serve = async (handler: http.RequestListener): Promise<string> => {
   const server = http.createServer(handler);
@@ -37,6 +50,11 @@ const slowRead = async (response: Response): Promise<Buffer> => {
 };
 
 beforeEach(() => {
+  savedProxyEnv.clear();
+  for (const key of PROXY_ENV_KEYS) {
+    savedProxyEnv.set(key, process.env[key]);
+    delete process.env[key];
+  }
   vi.stubGlobal("fetch", () => {
     throw new Error("updateFetch must not use the global fetch");
   });
@@ -44,8 +62,17 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllGlobals();
+  for (const [key, value] of savedProxyEnv.entries()) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  savedProxyEnv.clear();
+  for (const sock of openSockets) sock.destroy();
+  openSockets.clear();
   for (const server of servers.splice(0)) {
-    server.closeAllConnections();
+    if ("closeAllConnections" in server) {
+      server.closeAllConnections();
+    }
     await new Promise((resolve) => server.close(resolve));
   }
 });
@@ -225,5 +252,287 @@ describe("updateFetch", () => {
         httpsSpy.mockRestore();
       }
     }
+  });
+
+  it("forwards allowlisted Range headers across redirects, copies content-range/accept-ranges, and enforces idleTimeoutMs", async () => {
+    expect(DEFAULT_UPDATE_IDLE_TIMEOUT_MS).toBe(90_000);
+    const seenRanges: (string | undefined)[] = [];
+    const seenAuth: (string | undefined)[] = [];
+    const payload = Buffer.from("0123456789abcdef");
+    const target = await serve((req, res) => {
+      if (req.url === "/redirect") {
+        res.writeHead(302, { location: "/asset" });
+        res.end();
+        return;
+      }
+      seenRanges.push(req.headers.range);
+      seenAuth.push(req.headers.authorization);
+      if (req.headers.range === "bytes=6-") {
+        const slice = payload.subarray(6);
+        res.writeHead(206, {
+          "accept-ranges": "bytes",
+          "content-range": `bytes 6-${payload.length - 1}/${payload.length}`,
+          "content-length": String(slice.length),
+        });
+        res.end(slice);
+        return;
+      }
+      res.writeHead(200, { "content-length": String(payload.length) });
+      res.end(payload);
+    });
+
+    const partial = await updateFetch(new URL(`${target}/redirect`), {
+      headers: {
+        Range: "bytes=6-",
+        Authorization: "Bearer must-not-forward",
+      },
+    });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("accept-ranges")).toBe("bytes");
+    expect(partial.headers.get("content-range")).toBe("bytes 6-15/16");
+    expect(await partial.text()).toBe("6789abcdef");
+    expect(seenRanges).toEqual(["bytes=6-"]);
+    expect(seenAuth).toEqual([undefined]);
+
+    await expect(
+      updateFetch(new URL(`${target}/asset`), {
+        headers: { range: "bytes=0-\r\nX-Injected: 1" },
+      }),
+    ).rejects.toThrow("Invalid update request header range");
+
+    const stalled = await serve((_req, _res) => {
+      // Intentionally hang without writing headers.
+    });
+    await expect(
+      updateFetch(new URL(`${stalled}/hang`), { idleTimeoutMs: 60 }),
+    ).rejects.toThrow("/hang timed out");
+  });
+
+  it("routes HTTP via env proxy with NO_PROXY bypass, tunnels HTTPS via HTTP CONNECT, and falls back from dead proxy to DIRECT", async () => {
+    const proxiedPaths: string[] = [];
+    const proxyAuths: (string | undefined)[] = [];
+    const httpTarget = await serve((req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`direct:${req.url}`);
+    });
+    const proxyServer = http.createServer((req, res) => {
+      proxiedPaths.push(req.url ?? "");
+      proxyAuths.push(req.headers["proxy-authorization"]);
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`via-proxy:${req.url}`);
+    });
+    const connectAuthorities: string[] = [];
+    const connectAuths: (string | undefined)[] = [];
+    proxyServer.on("connect", (req, clientSocket) => {
+      const sock = clientSocket as net.Socket;
+      openSockets.add(sock);
+      sock.once("close", () => openSockets.delete(sock));
+      connectAuthorities.push(req.url ?? "");
+      connectAuths.push(req.headers["proxy-authorization"]);
+      sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      sock.once("data", (raw) => {
+        const text = raw.toString("utf8");
+        const body = text.startsWith("GET /pkg")
+          ? "tunneled-https-body"
+          : "unexpected";
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+        );
+      });
+    });
+    servers.push(proxyServer);
+    await new Promise<void>((resolve) =>
+      proxyServer.listen(0, "127.0.0.1", resolve),
+    );
+    const proxyPort = (proxyServer.address() as AddressInfo).port;
+
+    // 1. Explicit HTTP_PROXY with Basic auth.
+    const proxied = await updateFetch(new URL(`${httpTarget}/release`), {
+      env: { HTTP_PROXY: `http://alice:s3cr3t@127.0.0.1:${proxyPort}` },
+    });
+    expect(await proxied.text()).toBe(`via-proxy:${httpTarget}/release`);
+    expect(proxiedPaths).toEqual([`${httpTarget}/release`]);
+    expect(proxyAuths).toEqual([
+      `Basic ${Buffer.from("alice:s3cr3t").toString("base64")}`,
+    ]);
+
+    // 2. NO_PROXY bypass goes direct.
+    const bypassed = await updateFetch(new URL(`${httpTarget}/bypass`), {
+      env: {
+        HTTP_PROXY: `http://127.0.0.1:${proxyPort}`,
+        NO_PROXY: "example.com, 127.0.0.1",
+      },
+    });
+    expect(await bypassed.text()).toBe("direct:/bypass");
+
+    // 3. HTTPS CONNECT tunnel sends target authority & verifies TLS options.
+    const tlsOptionsSeen: Array<{
+      servername?: string;
+      rejectUnauthorized?: boolean;
+    }> = [];
+    const tlsSpy = vi.spyOn(tls, "connect").mockImplementation(((
+      options: tls.ConnectionOptions,
+    ) => {
+      tlsOptionsSeen.push({
+        servername: options.servername,
+        rejectUnauthorized: options.rejectUnauthorized,
+      });
+      return options.socket as tls.TLSSocket;
+    }) as never);
+    try {
+      const tunneled = await updateFetch(
+        new URL("https://releases.example.com/pkg"),
+        {
+          env: { HTTPS_PROXY: `http://bob:pw@127.0.0.1:${proxyPort}` },
+        },
+      );
+      expect(tunneled.status).toBe(200);
+      expect(await tunneled.text()).toBe("tunneled-https-body");
+      expect(connectAuthorities).toEqual(["releases.example.com:443"]);
+      expect(connectAuths).toEqual([
+        `Basic ${Buffer.from("bob:pw").toString("base64")}`,
+      ]);
+      expect(tlsOptionsSeen).toEqual([
+        { servername: "releases.example.com", rejectUnauthorized: true },
+      ]);
+    } finally {
+      tlsSpy.mockRestore();
+    }
+
+    // 4. PAC chain falls back to DIRECT when first proxy refuses connection.
+    const deadServer = net.createServer();
+    await new Promise<void>((resolve) =>
+      deadServer.listen(0, "127.0.0.1", resolve),
+    );
+    const deadPort = (deadServer.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => deadServer.close(() => resolve()));
+    const fallback = await updateFetch(new URL(`${httpTarget}/fallback`), {
+      resolveProxy: async () => `PROXY 127.0.0.1:${deadPort}; DIRECT`,
+    });
+    expect(await fallback.text()).toBe("direct:/fallback");
+  });
+
+  it("re-resolves proxy on every redirect hop and still refuses SSRF redirects behind a proxy", async () => {
+    const resolvedUrls: string[] = [];
+    const finalServer = await serve((req, res) => {
+      res.writeHead(200);
+      res.end(`final:${req.url}`);
+    });
+    const hopServer = await serve((_req, res) => {
+      res.writeHead(302, { location: `${finalServer}/bin` });
+      res.end();
+    });
+    const hopRes = await updateFetch(new URL(`${hopServer}/start`), {
+      resolveProxy: async (rawUrl) => {
+        resolvedUrls.push(rawUrl);
+        return "DIRECT";
+      },
+    });
+    expect(await hopRes.text()).toBe("final:/bin");
+    expect(resolvedUrls).toEqual([`${hopServer}/start`, `${finalServer}/bin`]);
+
+    // Proxy serving a 302 from public HTTPS origin to loopback target is blocked.
+    const ssrfProxy = http.createServer();
+    ssrfProxy.on("connect", (_req, clientSocket) => {
+      const sock = clientSocket as net.Socket;
+      openSockets.add(sock);
+      sock.once("close", () => openSockets.delete(sock));
+      sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      sock.once("data", () => {
+        sock.end(
+          "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:8443/internal\r\nConnection: close\r\n\r\n",
+        );
+      });
+    });
+    servers.push(ssrfProxy);
+    await new Promise<void>((resolve) =>
+      ssrfProxy.listen(0, "127.0.0.1", resolve),
+    );
+    const ssrfProxyPort = (ssrfProxy.address() as AddressInfo).port;
+    const tlsSpy = vi
+      .spyOn(tls, "connect")
+      .mockImplementation(
+        ((options: tls.ConnectionOptions) =>
+          options.socket as tls.TLSSocket) as never,
+      );
+    try {
+      await expect(
+        updateFetch(new URL("https://releases.example.com/start"), {
+          resolveProxy: async () => `PROXY 127.0.0.1:${ssrfProxyPort}`,
+        }),
+      ).rejects.toThrow("Refusing update redirect to restricted host");
+    } finally {
+      tlsSpy.mockRestore();
+    }
+  });
+
+  it("tunnels requests over RFC 1928 SOCKS5 CONNECT", async () => {
+    const target = await serve((req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`socks-ok:${req.url}`);
+    });
+    const targetUrl = new URL(`${target}/payload`);
+    const seenCommands: number[] = [];
+    let relayedBytes = 0;
+
+    const socksServer = net.createServer((client) => {
+      openSockets.add(client);
+      client.once("close", () => openSockets.delete(client));
+      let stage: "greeting" | "request" | "piped" = "greeting";
+      let buf = Buffer.alloc(0);
+      client.on("data", (chunk: Buffer) => {
+        if (stage === "piped") {
+          relayedBytes += chunk.length;
+          return;
+        }
+        buf = Buffer.concat([buf, chunk]);
+        if (stage === "greeting" && buf.length >= 3) {
+          expect(buf[0]).toBe(0x05);
+          expect(buf[1]).toBe(0x01);
+          expect(buf[2]).toBe(0x00);
+          buf = buf.subarray(3);
+          stage = "request";
+          client.write(Buffer.from([0x05, 0x00]));
+        }
+        if (stage === "request" && buf.length >= 10) {
+          expect(buf[0]).toBe(0x05);
+          seenCommands.push(buf[1]!);
+          const atyp = buf[3];
+          expect(atyp).toBe(0x01);
+          const host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+          const port = buf.readUInt16BE(8);
+          const extra = buf.subarray(10);
+          stage = "piped";
+          const upstream = net.connect({ host, port }, () => {
+            openSockets.add(upstream);
+            upstream.once("close", () => openSockets.delete(upstream));
+            client.write(
+              Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]),
+            );
+            if (extra.length > 0) {
+              relayedBytes += extra.length;
+              upstream.write(extra);
+            }
+            client.pipe(upstream);
+            upstream.pipe(client);
+          });
+          upstream.on("error", () => client.destroy());
+          client.on("error", () => upstream.destroy());
+        }
+      });
+    });
+    servers.push(socksServer);
+    await new Promise<void>((resolve) =>
+      socksServer.listen(0, "127.0.0.1", resolve),
+    );
+    const socksPort = (socksServer.address() as AddressInfo).port;
+
+    const response = await updateFetch(targetUrl, {
+      resolveProxy: async () => `SOCKS5 127.0.0.1:${socksPort}`,
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("socks-ok:/payload");
+    expect(seenCommands).toEqual([0x01]);
+    expect(relayedBytes).toBeGreaterThan(0);
   });
 });

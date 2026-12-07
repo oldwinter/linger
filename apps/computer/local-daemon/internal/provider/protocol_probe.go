@@ -31,6 +31,7 @@ type runtimeProbeOutcome struct {
 	Code             string
 	Message          string
 	protocolVerified bool
+	timedOut         bool
 	// catalog is the model list an authentication probe already read, so
 	// discovery does not start the Runtime a second time for it.
 	catalog *native.ModelList
@@ -41,6 +42,7 @@ type probeOptions struct {
 	tempBase                      string
 	skipModelCatalog              bool
 	skipAntigravityContextWindows bool
+	attempt                       int
 }
 
 type probePreparationError struct {
@@ -65,23 +67,37 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 	policy := runtimeDetectionPolicies[runtimeType]
 	authentication := runtimeProbeOutcome{Status: "ready"}
 	if policy.authenticationBeforeProtocol && policy.authenticationProbe != nil {
-		authentication = probeRuntimeAuthentication(ctx, runtimeType, executable, environment, timeout, options)
+		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeout(timeout))
+		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, timeout, options)
+		authCancel()
 		if authentication.Status != "ready" {
 			return authentication
 		}
 	}
-	if err := probeRuntimeProtocol(ctx, runtimeType, executable, environment, timeout, options.tempBase); err != nil {
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Runtime protocol handshake could not be completed within its deadline"}
+	protoCtx, protoCancel := context.WithTimeout(ctx, timeout)
+	protoErr := probeRuntimeProtocol(protoCtx, runtimeType, executable, environment, timeout, options.tempBase)
+	protoTimedOut := errors.Is(protoErr, context.DeadlineExceeded) || errors.Is(protoCtx.Err(), context.DeadlineExceeded)
+	protoEnded := protoCtx.Err() != nil
+	protoCancel()
+	if protoErr != nil {
+		if protoEnded || errors.Is(protoErr, context.DeadlineExceeded) || errors.Is(protoErr, context.Canceled) {
+			return runtimeProbeOutcome{
+				Status:   "error",
+				Code:     "RUNTIME_DIAGNOSTIC_FAILED",
+				Message:  "Runtime protocol handshake could not be completed within its deadline",
+				timedOut: protoTimedOut,
+			}
 		}
 		var prepErr *probePreparationError
-		if errors.As(err, &prepErr) {
+		if errors.As(protoErr, &prepErr) {
 			return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Antigravity diagnostic environment could not be prepared"}
 		}
 		return runtimeProbeOutcome{Status: "incompatible", Code: "RUNTIME_INCOMPATIBLE", Message: "Runtime protocol handshake failed"}
 	}
 	if !policy.authenticationBeforeProtocol && policy.authenticationProbe != nil {
-		authentication = probeRuntimeAuthentication(ctx, runtimeType, executable, environment, timeout, options)
+		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeout(timeout))
+		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, timeout, options)
+		authCancel()
 	}
 	authentication.protocolVerified = true
 	return authentication
@@ -199,12 +215,14 @@ func protocolProbeResponseMatches(runtimeType string, response map[string]any) b
 	}
 }
 
-func probeCodexAuthentication(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, _ probeOptions) runtimeProbeOutcome {
+func probeCodexAuthentication(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
 	initialize := `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"linger-computer-doctor","version":"1.0.0"},"capabilities":null}}` + "\n"
 	var accountResponse map[string]any
 	initialized := false
 	rpcFailed := false
-	_, _, err := runBoundedProbeExchange(ctx, executable, codexProbeArgs(), environment, initialize, boundedAuthTimeout(timeout), func(response map[string]any) (string, bool) {
+	effectiveTimeout := boundedAuthTimeout(timeout)
+	started := time.Now()
+	_, _, err := runBoundedProbeExchange(ctx, executable, codexProbeArgs(), environment, initialize, effectiveTimeout, func(response map[string]any) (string, bool) {
 		if response["id"] == float64(1) && !initialized {
 			rpcFailed = response["error"] != nil
 			if !protocolProbeResponseMatches("codex", response) || rpcFailed {
@@ -224,6 +242,11 @@ func probeCodexAuthentication(ctx context.Context, executable string, environmen
 	// Keep diagnostics categorical: process errors and RPC payloads can contain
 	// credentials, provider responses, or local paths.
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if timedOut {
+			logAuthProbeFailure("codex", options.attempt, time.Since(started), effectiveTimeout, true, false, err)
+		}
+		failure.timedOut = timedOut
 		failure.Message = "Codex authentication probe timed out or was canceled"
 		return failure
 	}
@@ -270,12 +293,14 @@ func probeClaudeAuthentication(ctx context.Context, executable string, environme
 }
 
 func probeClaudeAuthStatus(ctx context.Context, executable string, prepared map[string]string, timeout time.Duration) runtimeProbeOutcome {
-	stdout, _, err := runBoundedProbe(ctx, executable, []string{"auth", "status", "--json"}, native.ClaudeEnvironment(prepared), "", boundedAuthTimeout(timeout))
+	effectiveTimeout := boundedAuthTimeout(timeout)
+	stdout, _, err := runBoundedProbe(ctx, executable, []string{"auth", "status", "--json"}, native.ClaudeEnvironment(prepared), "", effectiveTimeout)
+	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 	var status struct {
 		LoggedIn *bool `json:"loggedIn"`
 	}
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &status) != nil || status.LoggedIn == nil {
-		return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Claude authentication status could not be verified"}
+		return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Claude authentication status could not be verified", timedOut: timedOut}
 	}
 	if *status.LoggedIn && err == nil {
 		return runtimeProbeOutcome{Status: "ready"}
@@ -399,6 +424,14 @@ func (b *boundedProbeBuffer) String() string {
 }
 
 func probeRuntimeAuthentication(ctx context.Context, runtimeType, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
+	key := authProbeFlightKey(runtimeType, executable, environment, timeout, options)
+	outcome, _ := defaultAuthProbeFlight.do(ctx, key, func(flightCtx context.Context) runtimeProbeOutcome {
+		return runRuntimeAuthenticationProbe(flightCtx, runtimeType, executable, environment, timeout, options)
+	})
+	return outcome
+}
+
+func runRuntimeAuthenticationProbe(ctx context.Context, runtimeType, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
 	outcome := runtimeDetectionPolicies[runtimeType].authenticationProbe(ctx, executable, environment, timeout, options)
 	if runtimeType != "claude" || outcome.Status != "ready" || options.runtimeHomeRoot == "" {
 		return outcome
