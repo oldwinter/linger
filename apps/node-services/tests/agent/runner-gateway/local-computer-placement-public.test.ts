@@ -2009,21 +2009,15 @@ describe("RunnerGateway", () => {
     greeting.runtimes = ["pi"];
     greeting.runtime_diagnostics = runtimeDiagnostics({
       ready: ["pi"],
-    }).map((diag) =>
-      diag.type === "pi"
-        ? {
-            ...diag,
-            models: [
-              {
-                id: "localmodels-lib-inkling/inkling",
-                label: "Inkling",
-                allowed_reasoning_effort: ["none", "low", "medium", "high"],
-                default_reasoning_effort: "medium",
-              },
-            ],
-          }
-        : diag,
-    );
+    });
+    greeting.runtime_diagnostics.find(({ type }) => type === "pi")!.models = [
+      {
+        id: "localmodels-lib-inkling/inkling",
+        label: "Inkling",
+        allowed_reasoning_effort: ["none", "low", "medium", "high"],
+        default_reasoning_effort: "medium",
+      },
+    ];
     const connection = await gateway.acceptConnection(
       authenticatedPrincipal(),
       greeting,
