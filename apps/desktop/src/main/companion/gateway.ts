@@ -66,6 +66,8 @@ export interface CompanionGatewayOptions {
   readonly keepAliveTimeoutMs?: number;
   readonly bodyReadTimeoutMs?: number;
   readonly upstreamHeaderTimeoutMs?: number;
+  /** Optional per-route upstream response-header timeout overrides. */
+  readonly routeUpstreamHeaderTimeouts?: readonly UpstreamHeaderTimeoutRule[];
   readonly wsHandshakeTimeoutMs?: number;
   readonly stopTimeoutMs?: number;
 }
@@ -88,8 +90,35 @@ const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 const DEFAULT_BODY_READ_TIMEOUT_MS = 15_000;
-const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 15_000;
+export interface UpstreamHeaderTimeoutRule {
+  readonly method: string;
+  readonly pattern: string;
+  readonly timeoutMs: number;
+}
+
+export const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 15_000;
+export const JURY_DEBATE_UPSTREAM_HEADER_TIMEOUT_MS = 120_000;
+export const PACKAGE_PREVIEW_UPSTREAM_HEADER_TIMEOUT_MS = 35_000;
 const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+/**
+ * Synchronous local-inference endpoints legitimately hold response headers
+ * longer than the default 15s companion gateway timeout (matching TeamHub's
+ * 120s local-arena proxy and 30s sandbox trial completer + margin).
+ */
+export const DEFAULT_ROUTE_UPSTREAM_HEADER_TIMEOUTS: readonly UpstreamHeaderTimeoutRule[] =
+  [
+    {
+      method: "POST",
+      pattern: "/v0/local-arena/debates",
+      timeoutMs: JURY_DEBATE_UPSTREAM_HEADER_TIMEOUT_MS,
+    },
+    {
+      method: "POST",
+      pattern: "/v0/tenants/:/agents/package-preview-chat",
+      timeoutMs: PACKAGE_PREVIEW_UPSTREAM_HEADER_TIMEOUT_MS,
+    },
+  ];
 const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 
 const STRIPPED_UPSTREAM_HEADERS = new Set([
@@ -485,6 +514,88 @@ export function normalizeRequestPath(
   return { ok: true, pathname: collapsed, encodedPath, search };
 }
 
+interface CompiledRouteTimeout extends AllowedV0Route {
+  readonly timeoutMs: number;
+}
+
+const COMPILED_DEFAULT_ROUTE_TIMEOUTS: readonly CompiledRouteTimeout[] =
+  DEFAULT_ROUTE_UPSTREAM_HEADER_TIMEOUTS.map((rule) => ({
+    method: rule.method.trim().toUpperCase(),
+    segments: rule.pattern.replace(/^\/+|\/+$/gu, "").split("/"),
+    timeoutMs: rule.timeoutMs,
+  }));
+
+function matchesRouteSegments(
+  normalizedMethod: string,
+  segments: readonly string[],
+  route: AllowedV0Route,
+): boolean {
+  if (route.method !== normalizedMethod) return false;
+  if (route.segments.length !== segments.length) return false;
+  for (let i = 0; i < route.segments.length; i += 1) {
+    const part = route.segments[i]!;
+    if (part === ":") {
+      if (!segments[i]) return false;
+      continue;
+    }
+    if (part !== segments[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves the upstream response-header timeout for a proxied request, applying
+ * longer per-route limits for synchronous local inference routes (`/jury`
+ * debates: 120s; agent package blind-box trial: 35s) unless explicitly disabled
+ * or overridden via gateway options.
+ */
+export function resolveUpstreamHeaderTimeoutMs(
+  method: string,
+  pathname: string,
+  options?: {
+    readonly upstreamHeaderTimeoutMs?: number;
+    readonly routeUpstreamHeaderTimeouts?: readonly UpstreamHeaderTimeoutRule[];
+  },
+): number {
+  const baseOverride = options?.upstreamHeaderTimeoutMs;
+  if (baseOverride === 0) return 0;
+
+  const fallback =
+    baseOverride !== undefined &&
+    Number.isFinite(baseOverride) &&
+    baseOverride > 0
+      ? baseOverride
+      : DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS;
+
+  const trimmed = pathname.replace(/^\/+|\/+$/gu, "");
+  if (!trimmed) return fallback;
+  const normalizedMethod = method.trim().toUpperCase();
+  const segments = trimmed.split("/");
+
+  const rules: readonly CompiledRouteTimeout[] | undefined =
+    options?.routeUpstreamHeaderTimeouts
+      ? options.routeUpstreamHeaderTimeouts.map((rule) => ({
+          method: rule.method.trim().toUpperCase(),
+          segments: rule.pattern.replace(/^\/+|\/+$/gu, "").split("/"),
+          timeoutMs: rule.timeoutMs,
+        }))
+      : baseOverride === undefined
+        ? COMPILED_DEFAULT_ROUTE_TIMEOUTS
+        : undefined;
+
+  if (rules) {
+    for (const rule of rules) {
+      if (matchesRouteSegments(normalizedMethod, segments, rule)) {
+        if (rule.timeoutMs === 0) return 0;
+        if (Number.isFinite(rule.timeoutMs) && rule.timeoutMs > 0) {
+          return rule.timeoutMs;
+        }
+      }
+    }
+  }
+  return fallback;
+}
+
 export function isAllowedV0Route(method: string, pathname: string): boolean {
   if (
     (!pathname.startsWith("/v0/") &&
@@ -508,27 +619,9 @@ export function isAllowedV0Route(method: string, pathname: string): boolean {
       return false;
     }
   }
-  for (const route of ALLOWED_V0_ROUTES) {
-    if (route.method !== normalizedMethod) continue;
-    if (route.segments.length !== segments.length) continue;
-    let matched = true;
-    for (let i = 0; i < route.segments.length; i += 1) {
-      const part = route.segments[i]!;
-      if (part === ":") {
-        if (!segments[i]) {
-          matched = false;
-          break;
-        }
-        continue;
-      }
-      if (part !== segments[i]) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) return true;
-  }
-  return false;
+  return ALLOWED_V0_ROUTES.some((route) =>
+    matchesRouteSegments(normalizedMethod, segments, route),
+  );
 }
 
 export function isForbiddenV0Path(pathname: string, method?: string): boolean {
@@ -1705,10 +1798,12 @@ export class CompanionGateway {
       this.#untrackConnection(connId);
     };
 
-    const headerTimeoutMs =
-      this.#options.upstreamHeaderTimeoutMs ??
-      DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS;
-    if (headerTimeoutMs > 0) {
+    const headerTimeoutMs = resolveUpstreamHeaderTimeoutMs(
+      req.method ?? "GET",
+      pathname,
+      this.#options,
+    );
+    if (headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)) {
       headerTimer = setTimeout(() => {
         if (cleanedUp || res.headersSent) return;
         cleanup();
@@ -1721,6 +1816,7 @@ export class CompanionGateway {
           "Upstream TeamHub response timed out.",
         );
       }, headerTimeoutMs);
+      headerTimer.unref?.();
     }
 
     upstreamReq.on("response", (reply) => {

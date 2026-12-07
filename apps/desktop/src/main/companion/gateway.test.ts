@@ -16,8 +16,13 @@ import {
   ALLOWED_V0_ROUTE_SPECS,
   buildUpstreamHeaders,
   CompanionGateway,
+  DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS,
   isAllowedV0Route,
+  JURY_DEBATE_UPSTREAM_HEADER_TIMEOUT_MS,
+  PACKAGE_PREVIEW_UPSTREAM_HEADER_TIMEOUT_MS,
   readJsonBody,
+  resolveUpstreamHeaderTimeoutMs,
+  type UpstreamHeaderTimeoutRule,
 } from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 import { computeSpkiFingerprint, ensureTlsMaterial } from "./tls.js";
@@ -148,6 +153,7 @@ describe("CompanionGateway end-to-end", () => {
       readonly maxSseTotal?: number;
       readonly bodyReadTimeoutMs?: number;
       readonly upstreamHeaderTimeoutMs?: number;
+      readonly routeUpstreamHeaderTimeouts?: readonly UpstreamHeaderTimeoutRule[];
       readonly wsHandshakeTimeoutMs?: number;
       readonly getHerdrCoreBridge?: () => HerdrCoreLocalBridge | undefined;
       readonly workspaceRoots?: readonly {
@@ -246,6 +252,9 @@ describe("CompanionGateway end-to-end", () => {
         : {}),
       ...(options.upstreamHeaderTimeoutMs !== undefined
         ? { upstreamHeaderTimeoutMs: options.upstreamHeaderTimeoutMs }
+        : {}),
+      ...(options.routeUpstreamHeaderTimeouts !== undefined
+        ? { routeUpstreamHeaderTimeouts: options.routeUpstreamHeaderTimeouts }
         : {}),
       ...(options.wsHandshakeTimeoutMs !== undefined
         ? { wsHandshakeTimeoutMs: options.wsHandshakeTimeoutMs }
@@ -2360,5 +2369,117 @@ describe("CompanionGateway end-to-end", () => {
     const stalledResponse = await stalledClosed;
     expect(stalledResponse).toContain("408");
     expect(stalledResponse).toContain("REQUEST_TIMEOUT");
+  });
+
+  it("applies longer per-route upstream header timeouts for /jury debates (120s) and package-preview-chat (35s)", async () => {
+    expect(
+      resolveUpstreamHeaderTimeoutMs("POST", "/v0/local-arena/debates"),
+    ).toBe(JURY_DEBATE_UPSTREAM_HEADER_TIMEOUT_MS);
+    expect(
+      resolveUpstreamHeaderTimeoutMs(
+        "POST",
+        "/v0/tenants/ten_1/agents/package-preview-chat",
+      ),
+    ).toBe(PACKAGE_PREVIEW_UPSTREAM_HEADER_TIMEOUT_MS);
+    expect(resolveUpstreamHeaderTimeoutMs("GET", "/v0/local-arena/guard")).toBe(
+      DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS,
+    );
+    expect(
+      resolveUpstreamHeaderTimeoutMs("GET", "/v0/local-arena/debates"),
+    ).toBe(DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS);
+    expect(
+      resolveUpstreamHeaderTimeoutMs(
+        "POST",
+        "/v0/tenants/ten_1/agents/package-preview-chat/extra",
+      ),
+    ).toBe(DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS);
+    expect(resolveUpstreamHeaderTimeoutMs("GET", "/v0/rooms/room_1")).toBe(
+      DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS,
+    );
+    expect(
+      resolveUpstreamHeaderTimeoutMs("POST", "/v0/local-arena/debates", {
+        upstreamHeaderTimeoutMs: 0,
+      }),
+    ).toBe(0);
+    expect(
+      resolveUpstreamHeaderTimeoutMs("POST", "/v0/local-arena/debates", {
+        upstreamHeaderTimeoutMs: 500,
+      }),
+    ).toBe(500);
+
+    const timers: NodeJS.Timeout[] = [];
+    const h = await createHarness({
+      tls: false,
+      upstreamHeaderTimeoutMs: 60,
+      routeUpstreamHeaderTimeouts: [
+        {
+          method: "POST",
+          pattern: "/v0/local-arena/debates",
+          timeoutMs: 350,
+        },
+        {
+          method: "POST",
+          pattern: "/v0/tenants/:/agents/package-preview-chat",
+          timeoutMs: 300,
+        },
+      ],
+      teamhubHandler: (req, res) => {
+        const delayMs =
+          req.url === "/v0/local-arena/debates?hang=1" ? 600 : 140;
+        const timer = setTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, url: req.url }));
+        }, delayMs);
+        timer.unref();
+        timers.push(timer);
+      },
+    });
+    const paired = await pairOne(h);
+
+    try {
+      const slowDefault = await requestRaw({
+        tls: false,
+        port: h.port,
+        method: "GET",
+        path: "/v0/rooms/room_slow",
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(slowDefault.status).toBe(504);
+      expect(slowDefault.body).toContain("UPSTREAM_TIMEOUT");
+
+      const slowDebate = await requestRaw({
+        tls: false,
+        port: h.port,
+        method: "POST",
+        path: "/v0/local-arena/debates",
+        headers: { authorization: `Bearer ${paired.token}` },
+        body: "{}",
+      });
+      expect(slowDebate.status).toBe(200);
+
+      const slowPreview = await requestRaw({
+        tls: false,
+        port: h.port,
+        method: "POST",
+        path: "/v0/tenants/ten_1/agents/package-preview-chat",
+        headers: { authorization: `Bearer ${paired.token}` },
+        body: "{}",
+      });
+      expect(slowPreview.status).toBe(200);
+
+      const hungDebate = await requestRaw({
+        tls: false,
+        port: h.port,
+        method: "POST",
+        path: "/v0/local-arena/debates?hang=1",
+        headers: { authorization: `Bearer ${paired.token}` },
+        body: "{}",
+      });
+      expect(hungDebate.status).toBe(504);
+      expect(hungDebate.body).toContain("UPSTREAM_TIMEOUT");
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+    }
   });
 });
