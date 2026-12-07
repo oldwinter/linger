@@ -72,8 +72,8 @@ const eventsOf = (logs: readonly Logged[], event: string) =>
   logs.filter((entry) => entry.event === event);
 
 describe("restart Context restore orchestration", () => {
-  it("restores most recent first, with at most four in flight", async () => {
-    const keys = Array.from({ length: 10 }, (_, index) =>
+  it("restores most recent first, with at most twenty in flight", async () => {
+    const keys = Array.from({ length: 25 }, (_, index) =>
       keyOf(`room-${index}`),
     );
     let inFlight = 0;
@@ -95,20 +95,20 @@ describe("restart Context restore orchestration", () => {
       }),
     });
     const running = restoreRecentlyUsedContexts(deps);
-    await vi.waitFor(() => expect(started).toHaveLength(4));
-    expect(maxInFlight).toBe(4);
+    await vi.waitFor(() => expect(started).toHaveLength(20));
+    expect(maxInFlight).toBe(20);
     while (started.length < keys.length || resolvers.length > 0) {
       await vi.waitFor(() => expect(resolvers.length).toBeGreaterThan(0));
       resolvers.shift()!();
     }
     await running;
     expect(started).toEqual(keys);
-    expect(maxInFlight).toBe(4);
+    expect(maxInFlight).toBe(20);
     expect(
       eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
     ).toMatchObject({
-      candidateCount: 10,
-      restoredCount: 10,
+      candidateCount: 25,
+      restoredCount: 25,
       skippedCount: 0,
       ineligibleCount: 0,
       offlineCount: 0,
