@@ -109,10 +109,15 @@ func (q *Queries) DeleteRoomRemindersByID(ctx context.Context, ids []string) ([]
 }
 
 const getRoomRoutineListener = `-- name: GetRoomRoutineListener :one
-SELECT id, tenant_id, room_id, routine_id, ordinal, kind, connection_id, poll_cursor, poll_next_at, poll_interval_seconds, created_at, updated_at
-FROM room_routine_listeners
-WHERE id=$1::text
-FOR UPDATE
+SELECT listener.id, listener.tenant_id, listener.room_id, listener.routine_id, listener.ordinal, listener.kind, listener.connection_id, listener.poll_cursor, listener.poll_next_at, listener.poll_interval_seconds, listener.created_at, listener.updated_at
+FROM room_routine_listeners listener
+JOIN rooms room
+  ON room.id=listener.room_id
+ AND room.tenant_id=listener.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE listener.id=$1::text
+FOR UPDATE OF listener
 `
 
 func (q *Queries) GetRoomRoutineListener(ctx context.Context, id string) (RoomRoutineListener, error) {
@@ -244,6 +249,11 @@ const listDueListenerPolls = `-- name: ListDueListenerPolls :many
 SELECT listener.id, listener.tenant_id, listener.room_id, listener.routine_id, listener.ordinal, listener.kind, listener.connection_id, listener.poll_cursor, listener.poll_next_at, listener.poll_interval_seconds, listener.created_at, listener.updated_at, reminder.enabled AS routine_enabled
 FROM room_routine_listeners listener
 JOIN room_reminders reminder ON reminder.id=listener.routine_id
+JOIN rooms room
+  ON room.id=listener.room_id
+ AND room.tenant_id=listener.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE listener.poll_next_at IS NOT NULL
   AND listener.poll_next_at<=clock_timestamp()
 ORDER BY listener.poll_next_at, listener.id
@@ -382,6 +392,26 @@ func (q *Queries) LockInvalidRoutineListeners(ctx context.Context) ([]string, er
 		return nil, err
 	}
 	return items, nil
+}
+
+const resumeArchivedRoomRoutineListeners = `-- name: ResumeArchivedRoomRoutineListeners :exec
+UPDATE room_routine_listeners
+SET poll_next_at=clock_timestamp(),
+    updated_at=clock_timestamp()
+WHERE room_id=$1::text
+  AND tenant_id=$2::text
+  AND poll_next_at IS NOT NULL
+  AND poll_next_at<clock_timestamp()
+`
+
+type ResumeArchivedRoomRoutineListenersParams struct {
+	RoomID   string `json:"room_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) ResumeArchivedRoomRoutineListeners(ctx context.Context, arg ResumeArchivedRoomRoutineListenersParams) error {
+	_, err := q.db.Exec(ctx, resumeArchivedRoomRoutineListeners, arg.RoomID, arg.TenantID)
+	return err
 }
 
 const resumeRoomRoutineListeners = `-- name: ResumeRoomRoutineListeners :exec

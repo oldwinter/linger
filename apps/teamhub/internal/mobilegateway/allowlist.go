@@ -115,6 +115,7 @@ var mobileRoutes = []struct {
 	{"PUT", "/v0/tenants/:/sidebar-organization"},
 	{"POST", "/v0/tenants/:/rooms"},
 	{"PATCH", "/v0/rooms/:"},
+	{"PUT", "/v0/rooms/:/archive"},
 	{"PUT", "/v0/rooms/:/pin"},
 	{"GET", "/v0/rooms/:/pins"},
 	{"PUT", "/v0/rooms/:/messages/:/pin"},

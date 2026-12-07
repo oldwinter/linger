@@ -72,6 +72,10 @@ func roomModel(room store.Room, creator store.Actor) httpapi.Room {
 		value := room.Description.String
 		model.Description = &value
 	}
+	if room.ArchivedAt.Valid {
+		archivedAt := room.ArchivedAt.Time
+		model.ArchivedAt = &archivedAt
+	}
 	return model
 }
 
@@ -93,10 +97,6 @@ func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive bo
 	if room.ForkedFromMessageID.Valid {
 		forked := room.ForkedFromMessageID.String
 		model.ForkedFromMessageId = &forked
-	}
-	if room.ArchivedAt.Valid {
-		archived := room.ArchivedAt.Time
-		model.ArchivedAt = &archived
 	}
 	return model
 }
@@ -165,6 +165,10 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 	if row.PinnedAt.Valid {
 		pinnedAt := row.PinnedAt.Time
 		model.PinnedAt = &pinnedAt
+	}
+	if row.ArchivedAt.Valid {
+		archivedAt := row.ArchivedAt.Time
+		model.ArchivedAt = &archivedAt
 	}
 	if previewLen := min(len(row.MemberPreviewIds), len(row.MemberPreviewKinds), len(row.MemberPreviewNames)); previewLen > 0 {
 		preview := make([]httpapi.ActorRef, 0, previewLen)

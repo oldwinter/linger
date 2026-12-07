@@ -23,7 +23,17 @@ export interface MarkAllRoomsReadReport {
 export function markAllRoomsReadTargets(
   rooms: readonly TeamHubRoomListItem[],
 ): RoomMarkReadTarget[] {
+  const archivedRoomIds = new Set<string>();
+  for (const room of rooms) {
+    if (room.archived_at) archivedRoomIds.add(room.id);
+  }
   return rooms.flatMap((room) => {
+    if (
+      room.archived_at ||
+      (room.parent_room_id && archivedRoomIds.has(room.parent_room_id))
+    ) {
+      return [];
+    }
     const throughRoomSeq = roomMarkReadCursor(room);
     return throughRoomSeq === undefined
       ? []

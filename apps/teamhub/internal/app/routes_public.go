@@ -134,6 +134,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/rooms/:roomId/messages/:messageId/pin", nil, session, a.deleteMessagePin),
 		route(http.MethodPut, "/v0/rooms/:roomId/messages/:messageId/pin", nil, session, a.putMessagePin),
 		route(http.MethodGet, "/v0/rooms/:roomId/pins", nil, session, a.listMessagePins),
+		route(http.MethodPut, "/v0/rooms/:roomId/archive", nil, session, a.updateRoomArchive),
 		route(http.MethodPut, "/v0/rooms/:roomId/participation", nil, session, a.setRoomParticipation),
 		route(http.MethodPut, "/v0/rooms/:roomId/pin", nil, session, a.updateRoomPin),
 		route(http.MethodPost, "/v0/rooms/:roomId/presence", nil, session, a.notifyRoomPresence),

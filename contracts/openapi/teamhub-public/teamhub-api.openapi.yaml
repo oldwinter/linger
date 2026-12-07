@@ -2633,6 +2633,44 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/rooms/{roomId}/archive:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    put:
+      tags: [Rooms]
+      operationId: updateRoomArchive
+      summary: Archive or restore a Room as a current owner.
+      description: >-
+        Archiving marks a Room read-only, suppresses its unread attention counts, pauses its
+        scheduled Routines and listeners, and keeps full history, files, documents, and search
+        access intact without revoking memberships. Restoring clears the archive timestamp and
+        safely advances past-due recurring Routines to their next future window (closing expired
+        one-shot Routines without backfilling). Idempotent: repeating archive keeps the original
+        archived_at, and restoring an active Room returns 200 without emitting another event.
+        Threads, Work Rooms, and active Direct Rooms cannot be archived.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/domain.yaml#/components/schemas/RoomArchiveUpdateRequest'
+      responses:
+        '200':
+          description: Current Room state after archiving or restoring.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/domain.yaml#/components/schemas/Room'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/rooms/{roomId}/messages/{messageId}:
     parameters:
       - $ref: '#/components/parameters/RoomId'

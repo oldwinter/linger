@@ -14,7 +14,8 @@ JOIN active_room_members member
  AND member.actor_id = sqlc.arg(owner_actor_id)::text
 WHERE room.id = sqlc.arg(room_id)::text
   AND room.tenant_id = sqlc.arg(tenant_id)::text
-  AND room.deleted_at IS NULL;
+  AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL;
 
 -- name: ValidateWebhookTargetAgent :one
 SELECT actor.id

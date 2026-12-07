@@ -205,6 +205,7 @@ WHERE id = $4::text
       WHERE room.id = room_reminders.room_id
         AND room.tenant_id = room_reminders.tenant_id
         AND room.deleted_at IS NULL
+        AND room.archived_at IS NULL
   )
   AND EXISTS (
       SELECT 1

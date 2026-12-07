@@ -144,4 +144,8 @@ FROM room_events e
 JOIN messages m ON m.id = e.resource_id
 JOIN actors author ON author.id = m.author_actor_id
 JOIN rooms r ON r.id = e.room_id
-WHERE e.event_id = $1 AND e.event_type = 'message.created' AND r.deleted_at IS NULL;
+LEFT JOIN rooms parent_room ON parent_room.id = r.parent_room_id AND parent_room.deleted_at IS NULL
+WHERE e.event_id = $1 AND e.event_type = 'message.created'
+  AND r.deleted_at IS NULL
+  AND r.archived_at IS NULL
+  AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL);

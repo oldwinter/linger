@@ -3,6 +3,8 @@ import { useRoomRenderTiming } from "./room-render-timing";
 import {
   Add01Icon,
   AlertCircleIcon,
+  Archive02Icon,
+  ArchiveRestoreIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
@@ -91,6 +93,7 @@ import {
 } from "./working-now";
 import { RecordingEntry } from "./voice-control/recording-entry";
 import { roomListMessages } from "./room-list.messages";
+import { useRoomArchive } from "./use-room-archive";
 import { useNavReorderFlip } from "./use-nav-reorder-flip";
 import {
   useWorkingClock,
@@ -335,7 +338,11 @@ export function RoomSecondaryNavigation({
     const runningSet = new Set(runningRoomIds);
     let extraRooms = 0;
     for (const room of rooms) {
-      if (runningSet.has(room.id) && !taskCoveredRoomIds.has(room.id)) {
+      if (
+        !room.archived_at &&
+        runningSet.has(room.id) &&
+        !taskCoveredRoomIds.has(room.id)
+      ) {
         extraRooms += 1;
       }
     }
@@ -403,21 +410,35 @@ export function RoomSecondaryNavigation({
     ),
   );
   const anotherMeRoom = rooms.find((room) => room.id === anotherMeRoomId);
+  const allChats = rooms.filter(
+    (room) =>
+      room.kind === "room" ||
+      (room.kind === "direct" &&
+        room.id !== anotherMeRoomId &&
+        room.direct_peer?.kind === "agent"),
+  );
   const chats = pinnedFirst(
-    rooms
-      .filter(
-        (room) =>
-          room.kind === "room" ||
-          (room.kind === "direct" &&
-            room.id !== anotherMeRoomId &&
-            room.direct_peer?.kind === "agent"),
-      )
+    allChats
+      .filter((room) => !room.archived_at)
       .sort(
         (left, right) =>
           Date.parse(right.latest_message?.created_at ?? right.created_at) -
           Date.parse(left.latest_message?.created_at ?? left.created_at),
       ),
   );
+  const archivedChats = allChats
+    .filter((room) => Boolean(room.archived_at))
+    .sort(
+      (left, right) =>
+        Date.parse(right.archived_at ?? right.updated_at) -
+        Date.parse(left.archived_at ?? left.updated_at),
+    );
+  const roomArchive = useRoomArchive(tenant.id, { showErrorToast: true });
+  const canArchiveOrRestoreRoom = (room: TeamHubRoomListItem) =>
+    (room.kind === "direct" && room.direct_peer_active === false) ||
+    (room.kind === "room" &&
+      Boolean(actorId) &&
+      room.created_by.id === actorId);
   const roomPin = useRoomPin(tenant.id);
   const markAllRead = useMarkAllRoomsRead(tenant.id);
   // Every chat row can acknowledge a cursor, including a filtered-out or
@@ -1175,6 +1196,16 @@ export function RoomSecondaryNavigation({
                                       markReadThrough={roomMarkReadCursor(room)}
                                       muted={muted}
                                       name={room.name}
+                                      onArchive={
+                                        canArchiveOrRestoreRoom(room)
+                                          ? () =>
+                                              roomArchive.mutate({
+                                                archived: true,
+                                                roomId: room.id,
+                                                roomName: room.name,
+                                              })
+                                          : undefined
+                                      }
                                       organization={organizationActions}
                                       roomId={room.id}
                                       roomSnoozed={isRoomSnoozed(
@@ -1270,6 +1301,16 @@ export function RoomSecondaryNavigation({
                                     }
                                     markReadThrough={roomMarkReadCursor(room)}
                                     name={name}
+                                    onArchive={
+                                      canArchiveOrRestoreRoom(room)
+                                        ? () =>
+                                            roomArchive.mutate({
+                                              archived: true,
+                                              roomId: room.id,
+                                              roomName: name,
+                                            })
+                                        : undefined
+                                    }
                                     onTogglePin={() => togglePin(room)}
                                     organization={organizationActions}
                                     pinned={Boolean(room.pinned_at)}
@@ -1335,6 +1376,23 @@ export function RoomSecondaryNavigation({
                 rooms={snoozedChats}
                 unpinFailed={unpinFailed}
               />
+              {filterMode === "all" ? (
+                <ArchivedRoomsSection
+                  activeRoomId={activeRoomId}
+                  canRestore={canArchiveOrRestoreRoom}
+                  onNavigate={completeNavigation}
+                  onRestore={(room, roomName) =>
+                    roomArchive.mutate({
+                      archived: false,
+                      roomId: room.id,
+                      roomName,
+                    })
+                  }
+                  restoring={roomArchive.isPending}
+                  rooms={archivedChats}
+                  tenantId={tenant.id}
+                />
+              ) : null}
             </NavSection>
           </>
         )}
@@ -1540,6 +1598,114 @@ function SnoozedRoomsLine({
         </>
       ) : null}
     </div>
+  );
+}
+
+function ArchivedRoomsSection({
+  activeRoomId,
+  canRestore,
+  onNavigate,
+  onRestore,
+  restoring,
+  rooms,
+  tenantId,
+}: {
+  activeRoomId?: string;
+  canRestore: (room: TeamHubRoomListItem) => boolean;
+  onNavigate: (event: MouseEvent<HTMLAnchorElement>, roomId: string) => void;
+  onRestore: (room: TeamHubRoomListItem, roomName: string) => void;
+  restoring: boolean;
+  rooms: TeamHubRoomListItem[];
+  tenantId: string;
+}) {
+  const t = useT();
+  const [expanded, setExpanded] = useState(false);
+  if (rooms.length === 0) return null;
+  return (
+    <section
+      aria-label={t(roomListMessages.sectionArchived)}
+      className="pt-0.5"
+      data-testid="sidebar-archived-section"
+    >
+      <button
+        aria-expanded={expanded}
+        className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs leading-4 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-voice-risk="never"
+        onClick={() => setExpanded((value) => !value)}
+        type="button"
+      >
+        <Icon
+          className={`size-3.5 shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`}
+          icon={ArrowDown01Icon}
+          size={14}
+        />
+        <Icon className="size-3.5 shrink-0" icon={Archive02Icon} size={13} />
+        <span className="truncate">
+          {t(roomListMessages.archivedSectionToggle, { count: rooms.length })}
+        </span>
+      </button>
+      {expanded ? (
+        <ul className="mt-0.5 space-y-0.5 pb-1">
+          {rooms.map((room) => {
+            const label =
+              room.kind === "direct" && room.direct_peer
+                ? room.direct_peer.display_name
+                : room.name;
+            const active = room.id === activeRoomId;
+            return (
+              <li
+                className={cn(
+                  "group/archived flex items-center gap-1 rounded-lg px-2 py-1 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
+                  active && "bg-muted text-foreground",
+                )}
+                key={room.id}
+              >
+                <Link
+                  aria-current={active ? "page" : undefined}
+                  aria-label={label}
+                  className="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  draggable={false}
+                  onClick={(event) => onNavigate(event, room.id)}
+                  to={`/t/${tenantId}/rooms/${room.id}/chat`}
+                >
+                  {room.kind === "direct" && room.direct_peer ? (
+                    <ActorAvatar
+                      actorId={room.direct_peer.id}
+                      kind={room.direct_peer.kind}
+                      name={label}
+                      size="nav"
+                    />
+                  ) : (
+                    <RoomAvatar
+                      members={spokenRoomFace(
+                        room.member_preview ?? [],
+                        room.latest_message?.author,
+                      )}
+                    />
+                  )}
+                  <span className="min-w-0 flex-1 truncate text-xs leading-4 font-medium">
+                    {label}
+                  </span>
+                </Link>
+                {canRestore(room) ? (
+                  <button
+                    aria-label={`${t(roomListMessages.restoreRoomAction)} ${label}`}
+                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-foreground/5 hover:text-foreground group-hover/archived:opacity-100 group-focus-within/archived:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                    data-voice-risk="never"
+                    disabled={restoring}
+                    onClick={() => onRestore(room, label)}
+                    title={t(roomListMessages.restoreRoomAction)}
+                    type="button"
+                  >
+                    <Icon icon={ArchiveRestoreIcon} size={14} />
+                  </button>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </section>
   );
 }
 

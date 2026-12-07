@@ -340,6 +340,8 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusConflict, "CONFLICT", "Reminder was updated by another request")
 	case errors.Is(err, reminder.ErrLimitReached):
 		a.writeError(c, http.StatusConflict, "REMINDER_LIMIT_REACHED", "this Room already has the maximum number of Reminders")
+	case errors.Is(err, reminder.ErrRoomArchived):
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before managing or running Routines.")
 	default:
 		a.internalError(c, action, err)
 	}

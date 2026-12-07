@@ -14181,6 +14181,9 @@ type MessageSearchPage struct {
 
 // MessageSearchRoom defines model for MessageSearchRoom.
 type MessageSearchRoom struct {
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id   Id       `json:"id"`
 	Kind RoomKind `json:"kind"`
@@ -15314,6 +15317,12 @@ type Room struct {
 	UpdatedAt Timestamp `json:"updated_at"`
 }
 
+// RoomArchiveUpdateRequest defines model for RoomArchiveUpdateRequest.
+type RoomArchiveUpdateRequest struct {
+	// Archived true to archive the Room; false to restore it.
+	Archived bool `json:"archived"`
+}
+
 // RoomBackgroundTask defines model for RoomBackgroundTask.
 type RoomBackgroundTask struct {
 	CreatedAt time.Time `json:"created_at"`
@@ -15507,6 +15516,9 @@ type RoomKind string
 
 // RoomListItem Room metadata plus the current Human's durable attention projection. The latest message is omitted until the Room has a Message. Counts exclude Messages authored by the caller and clear only through an explicit monotonic read-state update. Thread rooms are included for current parent Room members who opened the Thread, posted a non-seed reply, or were mentioned.
 type RoomListItem struct {
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt        Timestamp `json:"created_at"`
 	CreatedBy        ActorRef  `json:"created_by"`
@@ -19547,6 +19559,9 @@ type UpdateMobileRelayNodeJSONRequestBody = UpdateMobileRelayNodeRequest
 
 // UpdateRoomJSONRequestBody defines body for UpdateRoom for application/json ContentType.
 type UpdateRoomJSONRequestBody = RoomUpdateRequest
+
+// UpdateRoomArchiveJSONRequestBody defines body for UpdateRoomArchive for application/json ContentType.
+type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest
 
 // CreateRoomDocumentJSONRequestBody defines body for CreateRoomDocument for application/json ContentType.
 type CreateRoomDocumentJSONRequestBody = ContextDocumentCreateRequest

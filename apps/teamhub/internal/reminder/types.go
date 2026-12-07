@@ -48,6 +48,8 @@ var (
 	// Routine. Its install sweep would put a deleted one back, so it goes only
 	// when the Human revokes AnotherMe's access to the app.
 	ErrAppListener = errors.New("an app listener Routine can only be paused or resumed")
+	// ErrRoomArchived reports a Routine write or manual run against an archived Room.
+	ErrRoomArchived = errors.New("restore this Room before managing or running Routines")
 )
 
 // Schedule is the Agent-facing Routine schedule shape.
@@ -75,6 +77,7 @@ type Authority struct {
 	TenantID  string
 	RoomID    string
 	ActorID   string
+	Archived  bool
 	Principal *agentcredential.Principal
 }
 

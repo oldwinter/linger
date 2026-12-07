@@ -62,6 +62,15 @@ func (q *Queries) DeletePendingWake(ctx context.Context, id string) error {
 	return err
 }
 
+const deleteRoomUndeliveredWakes = `-- name: DeleteRoomUndeliveredWakes :exec
+DELETE FROM proactive_pending_wakes WHERE room_id=$1::text AND delivered_at IS NULL
+`
+
+func (q *Queries) DeleteRoomUndeliveredWakes(ctx context.Context, roomID string) error {
+	_, err := q.db.Exec(ctx, deleteRoomUndeliveredWakes, roomID)
+	return err
+}
+
 const getAnotherMeDirectRoomAgent = `-- name: GetAnotherMeDirectRoomAgent :one
 SELECT direct.direct_agent_actor_id::text AS agent_actor_id, direct.direct_human_actor_id::text AS human_actor_id
 FROM rooms direct
@@ -136,7 +145,13 @@ func (q *Queries) GetConversationWindowProgress(ctx context.Context, roomID stri
 }
 
 const getPendingWakeRoom = `-- name: GetPendingWakeRoom :one
-SELECT room_id, delivered_at FROM proactive_pending_wakes WHERE id=$1::text
+SELECT wake.room_id, wake.delivered_at
+FROM proactive_pending_wakes wake
+JOIN rooms room
+  ON room.id=wake.room_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE wake.id=$1::text
 `
 
 type GetPendingWakeRoomRow struct {
@@ -337,9 +352,14 @@ func (q *Queries) ListRoomConversationWindow(ctx context.Context, arg ListRoomCo
 }
 
 const listUndeliveredWakes = `-- name: ListUndeliveredWakes :many
-SELECT id, tenant_id, room_id, author_actor_id, agent_actor_id, body, tracking_item_id, created_at, delivered_at, source, message_id, connection_grant, fired_routine_id, fired_routine_instruction, local_computer_id, deliver_at, urgent, webhook_endpoint_id FROM proactive_pending_wakes
-WHERE room_id=$1::text AND delivered_at IS NULL
-ORDER BY created_at, id
+SELECT wake.id, wake.tenant_id, wake.room_id, wake.author_actor_id, wake.agent_actor_id, wake.body, wake.tracking_item_id, wake.created_at, wake.delivered_at, wake.source, wake.message_id, wake.connection_grant, wake.fired_routine_id, wake.fired_routine_instruction, wake.local_computer_id, wake.deliver_at, wake.urgent, wake.webhook_endpoint_id
+FROM proactive_pending_wakes wake
+JOIN rooms room
+  ON room.id=wake.room_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE wake.room_id=$1::text AND wake.delivered_at IS NULL
+ORDER BY wake.created_at, wake.id
 `
 
 func (q *Queries) ListUndeliveredWakes(ctx context.Context, roomID string) ([]ProactivePendingWake, error) {

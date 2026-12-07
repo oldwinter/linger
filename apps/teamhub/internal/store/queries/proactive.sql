@@ -128,6 +128,7 @@ JOIN rooms room ON room.tenant_id=registration.tenant_id
   AND room.direct_human_actor_id=registration.represented_human_actor_id
   AND room.direct_agent_actor_id=registration.actor_id
   AND room.deletion_started_at IS NULL
+  AND room.archived_at IS NULL
 JOIN external_connection_agent_grants d ON d.agent_actor_id=registration.actor_id AND d.tenant_id=registration.tenant_id
   AND d.represented_human_actor_id=registration.represented_human_actor_id AND d.status='active'
 JOIN external_connections c ON c.id=d.connection_id AND c.status='active'

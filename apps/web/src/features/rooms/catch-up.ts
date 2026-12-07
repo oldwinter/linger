@@ -31,7 +31,7 @@ export function beginCatchUp(
   return {
     index: 0,
     rooms: rooms.flatMap((room) => {
-      if (room.kind === "thread") return [];
+      if (room.kind === "thread" || room.archived_at) return [];
       if (room.unread_message_count === 0 && room.unread_mention_count === 0) {
         return [];
       }

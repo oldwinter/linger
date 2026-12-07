@@ -1,5 +1,6 @@
 -- name: ResolveReminderHumanRoomAuthority :one
-SELECT room.tenant_id, caller.id AS actor_id, membership.role
+SELECT room.tenant_id, caller.id AS actor_id, membership.role,
+       (room.archived_at IS NOT NULL)::boolean AS room_archived
 FROM rooms room
 JOIN actors caller
   ON caller.tenant_id=room.tenant_id
@@ -125,11 +126,13 @@ JOIN rooms room ON room.id=reminder.room_id AND room.tenant_id=reminder.tenant_i
 WHERE reminder.id=sqlc.arg(id)::text
   AND reminder.enabled
   AND reminder.next_run_at=sqlc.arg(due_at)::timestamptz
-  AND room.deleted_at IS NULL;
+  AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL;
 
 -- name: LockDueRoomReminderOccurrence :one
--- Locks one scheduled occurrence. An edited, paused, deleted, or already advanced
--- Reminder has no row at this due time, so its stale job does nothing.
+-- Locks one scheduled occurrence. An edited, paused, deleted, archived, or
+-- already advanced Reminder has no row at this due time, so its stale job does
+-- nothing.
 SELECT reminder.*
 FROM room_reminders reminder
 JOIN rooms room ON room.id=reminder.room_id AND room.tenant_id=reminder.tenant_id
@@ -137,6 +140,7 @@ WHERE reminder.id=sqlc.arg(id)::text
   AND reminder.enabled
   AND reminder.next_run_at=sqlc.arg(due_at)::timestamptz
   AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL
 FOR UPDATE OF reminder;
 
 -- name: ListOverdueRoomReminderOccurrences :many
@@ -146,7 +150,19 @@ JOIN rooms room ON room.id=reminder.room_id AND room.tenant_id=reminder.tenant_i
 WHERE reminder.enabled
   AND reminder.next_run_at<clock_timestamp()-interval '2 minutes'
   AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL
 ORDER BY reminder.next_run_at, reminder.id;
+
+-- name: ListEnabledRoomRemindersForRestore :many
+-- Locks enabled Routines in a Room being restored so past-due occurrences can
+-- advance cleanly before the Room becomes active again.
+SELECT *
+FROM room_reminders
+WHERE room_id=sqlc.arg(room_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND enabled
+ORDER BY id
+FOR UPDATE;
 
 -- name: LockRoomReminder :one
 -- NO KEY UPDATE still lets a listener poll record deliveries, which reference
@@ -178,7 +194,8 @@ WHERE id=sqlc.arg(id)::text
 RETURNING *;
 
 -- name: ResolveReminderAgentRoomAuthority :one
-SELECT room.tenant_id, caller.id AS actor_id, membership.role
+SELECT room.tenant_id, caller.id AS actor_id, membership.role,
+       (room.archived_at IS NOT NULL)::boolean AS room_archived
 FROM rooms room
 JOIN actors caller
   ON caller.tenant_id=room.tenant_id
@@ -330,6 +347,7 @@ JOIN rooms room
   ON room.id = reminder.room_id
  AND room.tenant_id = reminder.tenant_id
  AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
   AND reminder.cadence_kind = 'once_wait'
   AND reminder.enabled
@@ -351,6 +369,7 @@ JOIN rooms room
   ON room.id = reminder.room_id
  AND room.tenant_id = reminder.tenant_id
  AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE reminder.id = sqlc.arg(id)::text
   AND reminder.tenant_id = sqlc.arg(tenant_id)::text
   AND reminder.cadence_kind = 'once_wait'
@@ -403,6 +422,7 @@ JOIN rooms room
   ON room.id = reminder.room_id
  AND room.tenant_id = reminder.tenant_id
  AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
   AND reminder.cadence_kind = 'once_wait'
   AND reminder.enabled

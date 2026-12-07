@@ -6,6 +6,8 @@ import {
   useSuspenseQuery,
 } from "@tanstack/react-query";
 import {
+  Archive02Icon,
+  ArchiveRestoreIcon,
   Clock01Icon,
   Delete02Icon,
   FileAddIcon,
@@ -100,6 +102,7 @@ import {
 } from "./room-queries";
 import { selectAutoOpenMessageFile } from "./auto-open-message-file";
 import { RoomDeleteDialog } from "./room-delete-dialog";
+import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 import { stepOutPath } from "./step-out";
 import { useRoomPanelSidebar } from "./use-room-panel-sidebar";
 import { useRoomPresence } from "./use-room-presence";
@@ -668,6 +671,7 @@ function RoomSurfaceContent({
             >
               <RoomHeader
                 currentActorId={currentActorId}
+                currentActorIsOwner={currentActorIsOwner}
                 directAgent={directAgent}
                 directAgentAvailability={directAgentAvailability}
                 initialRoomSeq={initialRoomSeq}
@@ -781,6 +785,7 @@ function RoomSurfaceContent({
                   }
                   panelTabRevision={panelTabRevision}
                   panelVisible={panelVisible}
+                  roomArchived={Boolean(room.archived_at)}
                   roomId={roomId}
                   roomName={roomTitle}
                   directPeer={
@@ -974,6 +979,7 @@ function RoomHeader({
   canDeleteDeletedAgentRoom,
   creatingSideChat,
   currentActorId,
+  currentActorIsOwner,
   directAgent,
   directAgentAvailability,
   initialRoomSeq,
@@ -1004,6 +1010,7 @@ function RoomHeader({
   canDeleteDeletedAgentRoom: boolean;
   creatingSideChat: boolean;
   currentActorId?: string;
+  currentActorIsOwner: boolean;
   directAgent?: TeamHubTenantAgent;
   directAgentAvailability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
   initialRoomSeq: number;
@@ -1033,8 +1040,11 @@ function RoomHeader({
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const { runningRoomIds } = useRoomActivity(tenantId, true);
+  const archiveRoom = useRoomArchive(tenantId, { showErrorToast: true });
   const t = useT();
   const isDirectRoom = room.kind === "direct";
+  const isArchived = Boolean(room.archived_at);
+  const canManageArchive = currentActorIsOwner && isArchivableRoom(room);
   const headerPeer =
     room.direct_peer?.kind === "agent" ? room.direct_peer : undefined;
   const headerRef = useRef<HTMLElement>(null);
@@ -1200,6 +1210,14 @@ function RoomHeader({
             {t(roomSurfaceMessages.roomDeleted)}
           </span>
         ) : null}
+        {isArchived ? (
+          <span
+            className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+            data-testid="room-header-archived-badge"
+          >
+            {t(roomSurfaceMessages.roomArchived)}
+          </span>
+        ) : null}
       </div>
       <div
         className={cn(
@@ -1265,14 +1283,32 @@ function RoomHeader({
         {!compact && canDeleteDeletedAgentRoom ? (
           <Button
             data-voice-risk="never"
-            aria-label={t(roomSurfaceMessages.deleteRoom)}
+            aria-label={t(
+              isArchived
+                ? roomSurfaceMessages.restoreRoom
+                : roomSurfaceMessages.archiveRoom,
+            )}
             className="!rounded-lg border-0 text-app-muted"
-            onClick={onOpenDelete}
+            disabled={archiveRoom.isPending}
+            onClick={() =>
+              archiveRoom.mutate({
+                archived: !isArchived,
+                roomId,
+                roomName: room.name,
+              })
+            }
             size="compactIcon"
-            title={t(roomSurfaceMessages.deleteRoom)}
+            title={t(
+              isArchived
+                ? roomSurfaceMessages.restoreRoom
+                : roomSurfaceMessages.archiveRoom,
+            )}
             tone="ghost"
           >
-            <Icon icon={Delete02Icon} size={16} />
+            <Icon
+              icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
+              size={16}
+            />
           </Button>
         ) : null}
         <RoomHeaderMenu
@@ -1288,8 +1324,30 @@ function RoomHeader({
                 ]
               : []),
             ...roomActions,
-            ...(compact && canDeleteDeletedAgentRoom
+            ...(canManageArchive
               ? [
+                  {
+                    disabled: archiveRoom.isPending,
+                    icon: (
+                      <Icon
+                        icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
+                        size={14}
+                      />
+                    ),
+                    label: t(
+                      isArchived
+                        ? roomSurfaceMessages.restoreRoom
+                        : roomSurfaceMessages.archiveRoom,
+                    ),
+                    onSelect: () =>
+                      archiveRoom.mutate({
+                        archived: !isArchived,
+                        roomId,
+                        roomName: room.name,
+                      }),
+                    separatorBefore: true,
+                    voiceRisk: "never" as const,
+                  },
                   {
                     danger: true,
                     icon: <Icon icon={Delete02Icon} size={14} />,

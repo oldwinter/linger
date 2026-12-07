@@ -500,12 +500,13 @@ func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideCha
 		return httpapi.SideChatSummary{}, err
 	}
 	updated, err := queries.UpdateSideChatRoom(ctx, store.UpdateSideChatRoomParams{
-		SideChatID:   sideChatID,
-		ParentRoomID: parent.ID,
-		SetTitle:     setTitle,
-		Title:        nextTitle,
-		SetArchived:  setArchived,
-		Archived:     archivedValue,
+		SideChatID:        sideChatID,
+		ParentRoomID:      parent.ID,
+		SetTitle:          setTitle,
+		Title:             nextTitle,
+		SetArchived:       setArchived,
+		Archived:          archivedValue,
+		ArchivedByActorID: parent.DirectHumanActorID.String,
 	})
 	if err != nil {
 		return httpapi.SideChatSummary{}, err
@@ -631,10 +632,11 @@ func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChat
 
 	if request.Archive != nil && *request.Archive {
 		updated, archiveErr := queries.UpdateSideChatRoom(ctx, store.UpdateSideChatRoomParams{
-			SideChatID:   sideChat.ID,
-			ParentRoomID: parent.ID,
-			SetArchived:  true,
-			Archived:     true,
+			SideChatID:        sideChat.ID,
+			ParentRoomID:      parent.ID,
+			SetArchived:       true,
+			Archived:          true,
+			ArchivedByActorID: parent.DirectHumanActorID.String,
 		})
 		if archiveErr != nil {
 			return httpapi.SideChatRecapResult{}, internal("archive Side Chat after recap", archiveErr)

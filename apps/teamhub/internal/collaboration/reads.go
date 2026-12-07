@@ -149,6 +149,16 @@ func (s *Service) GetRoom(ctx context.Context, accountID, roomID string) (httpap
 	thread, threadErr := s.queries.GetThreadRoomByRoomID(ctx, room.ID)
 	if threadErr == nil {
 		model = threadRoomModel(room, creator, thread.ParentRoomID, thread.RootMessageID)
+		if model.ArchivedAt == nil {
+			archivedAt, archiveErr := s.queries.GetEffectiveRoomArchivedAt(ctx, room.ID)
+			if archiveErr != nil && !errors.Is(archiveErr, pgx.ErrNoRows) {
+				return httpapi.Room{}, internal("resolve Thread archive state", archiveErr)
+			}
+			if archiveErr == nil && archivedAt.Valid {
+				value := archivedAt.Time
+				model.ArchivedAt = &value
+			}
+		}
 	} else if !errors.Is(threadErr, pgx.ErrNoRows) {
 		return httpapi.Room{}, internal("resolve Thread room", threadErr)
 	}

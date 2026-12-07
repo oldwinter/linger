@@ -64,6 +64,7 @@ interface RoomTaskSidebarImplProps {
   panelTabRevision?: number;
   panelVisible?: boolean;
   initiallyOpen?: boolean;
+  roomArchived?: boolean;
   roomId: string;
   roomName: string;
   tenantId: string;
@@ -87,6 +88,7 @@ export function RoomTaskSidebarImpl({
   panelTabRevision = 0,
   panelVisible = true,
   initiallyOpen,
+  roomArchived = false,
   roomId,
   roomName,
   tenantId,
@@ -355,6 +357,7 @@ export function RoomTaskSidebarImpl({
           : undefined
       }
       open={panelVisible}
+      roomArchived={roomArchived}
       roomId={roomId}
       roomMembers={members.items.map((member) => member.actor)}
       roomName={roomName}

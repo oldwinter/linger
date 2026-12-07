@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Archive02Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   CheckmarkCircle02Icon,
@@ -64,6 +65,7 @@ export function RemindersPanel({
   hidden = false,
   includeMessageOnly = false,
   mentionOptions,
+  roomArchived = false,
   roomId,
   tenantId,
 }: {
@@ -73,6 +75,8 @@ export function RemindersPanel({
   /** In a 1:1 DM with an Agent, keep message-only routines visible too. */
   includeMessageOnly?: boolean;
   mentionOptions: TeamHubActorRef[];
+  /** Whether the parent Room is archived (Routines are paused and read-only). */
+  roomArchived?: boolean;
   roomId: string;
   tenantId: string;
 }) {
@@ -113,9 +117,12 @@ export function RemindersPanel({
         loading={listQuery.isPending}
         mentionOptions={mentionOptions}
         onRetry={() => void listQuery.refetch()}
+        roomArchived={roomArchived}
         routines={routines}
         tenantId={tenantId}
-        onCreate={() => setOpenId("new")}
+        onCreate={() => {
+          if (!roomArchived) setOpenId("new");
+        }}
         onOpen={setOpenId}
       />
       {openId === "new" || open ? (
@@ -170,6 +177,7 @@ function RoutineAgenda({
   onCreate,
   onOpen,
   onRetry,
+  roomArchived = false,
   routines,
   tenantId,
 }: {
@@ -181,6 +189,7 @@ function RoutineAgenda({
   onCreate: () => void;
   onOpen: (id: string) => void;
   onRetry: () => void;
+  roomArchived?: boolean;
   routines: TeamHubRoutine[];
   tenantId: string;
 }) {
@@ -222,6 +231,7 @@ function RoutineAgenda({
     ? `${mergeCandidate.keep.id}:${mergeCandidate.drop.map((routine) => routine.id).join(",")}`
     : null;
   const showMergeNotice =
+    !roomArchived &&
     mergeCandidate !== undefined &&
     mergeCandidateKey !== null &&
     !dismissedMergeKeys.includes(mergeCandidateKey);
@@ -349,6 +359,16 @@ function RoutineAgenda({
         <p className="px-1.5 text-sm text-destructive" role="alert">
           {actionError}
         </p>
+      ) : null}
+      {roomArchived ? (
+        <div
+          className="mx-1.5 flex items-center gap-2 rounded-xl border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-muted-foreground"
+          data-testid="routines-room-archived-notice"
+          role="status"
+        >
+          <Icon className="shrink-0" icon={Archive02Icon} size={14} />
+          <span>{t(m.roomArchivedNotice)}</span>
+        </div>
       ) : null}
       {showMergeNotice && mergeCandidate && mergeCandidateKey ? (
         <div
@@ -570,7 +590,8 @@ function RoutineAgenda({
       ) : null}
       <SettingsGroup>
         <button
-          className="block w-full text-left transition-colors duration-150 hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none"
+          className="block w-full text-left transition-colors duration-150 hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+          disabled={roomArchived}
           onClick={onCreate}
           type="button"
         >

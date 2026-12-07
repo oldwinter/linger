@@ -64,10 +64,17 @@ func (s *Service) CreateOrGetMessageThread(ctx context.Context, accountID, paren
 		if modelErr != nil {
 			return httpapi.ThreadRoom{}, false, modelErr
 		}
+		if thread.Room.ArchivedAt == nil && parent.ArchivedAt.Valid {
+			archivedAt := parent.ArchivedAt.Time
+			thread.Room.ArchivedAt = &archivedAt
+		}
 		return thread, false, tx.Commit(ctx)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return httpapi.ThreadRoom{}, false, err
+	}
+	if parent.ArchivedAt.Valid {
+		return httpapi.ThreadRoom{}, false, ErrRoomArchived
 	}
 	room, err := queries.CreateRoom(ctx, store.CreateRoomParams{
 		ID: idgen.New("room"), TenantID: parent.TenantID, Name: threadRoomName(parent.Name),

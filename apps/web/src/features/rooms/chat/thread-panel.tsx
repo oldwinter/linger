@@ -32,6 +32,7 @@ import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
+import { RoomArchivedBanner } from "../room-archived-banner";
 import { useRoomOutletContext } from "../room-connectivity";
 
 import { createRoomCardDecisionController } from "../cards/room-card-decision-controller";
@@ -525,6 +526,9 @@ function ThreadPanelContent({
         filePreviewError={filePreviewError}
         outboxError={conversation.delivery.outboxError}
         parentRoom={parentRoom.data}
+        parentRoomIsOwner={Boolean(
+          currentActorId && rowContext.ownerIds.has(currentActorId),
+        )}
       >
         <MessageComposer
           ariaLabel={t(chatMessages.replyInThread)}
@@ -576,12 +580,14 @@ function ThreadReplyDock({
   filePreviewError,
   outboxError,
   parentRoom,
+  parentRoomIsOwner = false,
 }: PropsWithChildren<{
   /** Present once the Thread Room exists. */
   dock?: ComponentProps<typeof AgentStreamingStatusDock>;
   filePreviewError?: string;
   outboxError?: string;
   parentRoom?: TeamHubRoom;
+  parentRoomIsOwner?: boolean;
 }>) {
   const [dismissedOutboxError, setDismissedOutboxError] = useState<
     string | undefined
@@ -595,6 +601,26 @@ function ThreadReplyDock({
         {filePreviewError}
       </p>
     ) : null;
+  }
+  if (parentRoom?.archived_at) {
+    const isActiveSideChat = Boolean(
+      parentRoom.side_chat_of_room_id &&
+      parentRoom.direct_peer_active !== false,
+    );
+    return (
+      <>
+        {filePreviewError ? (
+          <p className="px-3 pb-1 text-xs text-app-danger" role="alert">
+            {filePreviewError}
+          </p>
+        ) : null}
+        <RoomArchivedBanner
+          compact
+          owner={parentRoomIsOwner && !isActiveSideChat}
+          room={parentRoom}
+        />
+      </>
+    );
   }
   return (
     <div className="room-composer-dock shrink-0 px-3">
@@ -789,6 +815,11 @@ function useThreadRowContext(
       ),
       memberIds: new Set((members ?? []).map((member) => member.actor.id)),
       mentionableIds: new Set(mentionOptions.map((actor) => actor.id)),
+      ownerIds: new Set(
+        (members ?? []).flatMap((member) =>
+          member.role === "owner" ? [member.actor.id] : [],
+        ),
+      ),
       presentationActors: mergePresentationActors(
         (members ?? []).map((member) => member.actor),
         actors ?? [],

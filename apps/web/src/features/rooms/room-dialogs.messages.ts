@@ -13,9 +13,11 @@ export const roomDialogMessages = defineMessages("roomDialogs", {
     "TeamHub did not confirm whether this Room was created. Check your Rooms before you retry.",
   deleteRoom: "Delete Room",
   deleteRoomDescription:
-    "<name>{name}</name> will be deleted. Every member will lose access to this Room. Its messages, files, and history will no longer be available.",
+    "<name>{name}</name> will be deleted. Every member will lose access to this Room. Its messages, files, and history will no longer be available. Permanent deletion also removes search access.",
   deleteDirectRoomDescription:
-    "<name>{name}</name> will be deleted. Its messages, files, and history will no longer be available.",
+    "<name>{name}</name> will be deleted. Its messages, files, and history will no longer be available. Permanent deletion also removes search access.",
+  archiveInsteadHint: "Want to keep messages searchable and restore anytime?",
+  archiveInstead: "Archive instead",
   deleteUnconfirmed:
     "TeamHub did not confirm whether this Room was deleted. Check your Rooms before you retry.",
   removeAgentTitle: "Remove {name}?",

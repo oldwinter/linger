@@ -65,6 +65,13 @@ func (s *Service) CreateMessage(ctx context.Context, accountID, roomID string, r
 	if !roomParticipationAllowed(ctx, queries, accountID, roomID) {
 		return idempotency.Result{}, ErrRoomParticipationLeft
 	}
+	archivedAt, err := queries.GetEffectiveRoomArchivedAt(ctx, room.ID)
+	if err != nil {
+		return idempotency.Result{}, err
+	}
+	if archivedAt.Valid {
+		return idempotency.Result{}, ErrRoomArchived
+	}
 	peerActive, err := queries.DirectRoomPeerIsActive(ctx, room.ID)
 	if err != nil {
 		return idempotency.Result{}, err

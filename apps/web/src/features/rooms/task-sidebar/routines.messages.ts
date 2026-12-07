@@ -142,6 +142,8 @@ export const routinesMessages = defineMessages("routines", {
   updateFailed: "Could not update routine.",
   sameMinuteMergeNotice:
     "{count} routines share the same schedule at {time}. Merge them or keep them separate.",
+  roomArchivedNotice:
+    "This Room is archived. Routines are paused until you restore it.",
   mergeRoutines: "Merge",
   mergingRoutines: "Merging…",
   mergeFailed: "Could not merge routines.",
