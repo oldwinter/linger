@@ -346,16 +346,39 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 						if title == "" {
 							title = i18n.T("chat.html_widget_title")
 						}
+						pinnedWidget, isPinned := snap.FindPinnedWidgetBySource(roomID, m.ID)
+						pinKey := roomID + ":" + m.ID
+						ctl.mu.Lock()
+						pinning := ctl.pinningKeys[pinKey]
+						ctl.mu.Unlock()
 						ui.Row(c.Key(si)).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).
-							AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+							AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Wrap().Children(func() {
 							ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 								ui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(t.Text)
 								ui.Text(c, i18n.T("chat.html_widget_subtitle")).FontSize(12).TextColor(t.TextMuted)
 							})
-							prevBtn := components.CompactSecondaryButton(c, i18n.T("chat.preview_btn"), nil, false)
-							if prevBtn.Clicked() {
-								ctl.openHTMLPreview(title, seg.HTML)
-							}
+							ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+								pinLbl := i18n.T("pinned.chat_pin_btn")
+								if isPinned {
+									pinLbl = i18n.T("pinned.chat_pinned_btn")
+								} else if pinning {
+									pinLbl = i18n.T("pinned.chat_pinning_btn")
+								}
+								pinBtn := components.CompactSecondaryButton(c, pinLbl, theme.IconPin, pinning || snap.ActiveHost == nil)
+								if pinBtn.Clicked() {
+									if isPinned {
+										if ctl.nav.OnOpenPinnedCards != nil {
+											ctl.nav.OnOpenPinnedCards(pinnedWidget.ID)
+										}
+									} else {
+										ctl.pinHTMLFragmentAsync(roomID, m.ID, title, seg.HTML)
+									}
+								}
+								prevBtn := components.CompactSecondaryButton(c, i18n.T("chat.preview_btn"), nil, false)
+								if prevBtn.Clicked() {
+									ctl.openHTMLPreviewForMessage(roomID, m.ID, title, seg.HTML)
+								}
+							})
 						})
 					}
 				}
@@ -1134,8 +1157,14 @@ func (ctl *Controller) destroyHTMLWebView() {
 }
 
 func (ctl *Controller) openHTMLPreview(title, html string) {
+	ctl.openHTMLPreviewForMessage("", "", title, html)
+}
+
+func (ctl *Controller) openHTMLPreviewForMessage(roomID, msgID, title, html string) {
 	ctl.destroyHTMLWebView()
 	ctl.mu.Lock()
+	ctl.htmlRoomID = strings.TrimSpace(roomID)
+	ctl.htmlMsgID = strings.TrimSpace(msgID)
 	ctl.htmlTitle = title
 	ctl.htmlContent = html
 	ctl.htmlOpen = true
@@ -1172,11 +1201,35 @@ func (ctl *Controller) viewHTMLPreviewSheet(c *ui.Context) {
 		ctl.mu.Lock()
 		title := ctl.htmlTitle
 		html := ctl.htmlContent
+		htmlRoomID := ctl.htmlRoomID
+		htmlMsgID := ctl.htmlMsgID
+		pinning := htmlRoomID != "" && htmlMsgID != "" && ctl.pinningKeys[htmlRoomID+":"+htmlMsgID]
 		wv := ctl.htmlWebView
 		ctl.mu.Unlock()
+		snap := ctl.store.Snapshot()
+		pinnedWidget, isPinned := snap.FindPinnedWidgetBySource(htmlRoomID, htmlMsgID)
 		ui.Column(c).Fill().Padding(10, 14, 16, 14).Gap(8).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 				ui.Text(c, title).FontSize(16).Bold().TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+				if htmlRoomID != "" && htmlMsgID != "" && strings.TrimSpace(html) != "" {
+					lbl := i18n.T("pinned.chat_pin_btn")
+					if isPinned {
+						lbl = i18n.T("pinned.chat_pinned_btn")
+					} else if pinning {
+						lbl = i18n.T("pinned.chat_pinning_btn")
+					}
+					if components.CompactSecondaryButton(c, lbl, theme.IconPin, pinning || snap.ActiveHost == nil).Clicked() {
+						if isPinned {
+							ctl.htmlOpen = false
+							ctl.destroyHTMLWebView()
+							if ctl.nav.OnOpenPinnedCards != nil {
+								ctl.nav.OnOpenPinnedCards(pinnedWidget.ID)
+							}
+						} else {
+							ctl.pinHTMLFragmentAsync(htmlRoomID, htmlMsgID, title, html)
+						}
+					}
+				}
 				if components.SecondaryTouchButton(c, i18n.T("common.close"), false).Clicked() {
 					ctl.htmlOpen = false
 					ctl.destroyHTMLWebView()
@@ -1194,6 +1247,53 @@ func (ctl *Controller) viewHTMLPreviewSheet(c *ui.Context) {
 	if wasOpen && !ctl.htmlOpen {
 		ctl.destroyHTMLWebView()
 	}
+}
+
+func (ctl *Controller) pinHTMLFragmentAsync(roomID, msgID, title, htmlFragment string) {
+	roomID = strings.TrimSpace(roomID)
+	msgID = strings.TrimSpace(msgID)
+	if roomID == "" || msgID == "" || strings.TrimSpace(htmlFragment) == "" {
+		return
+	}
+	pinKey := roomID + ":" + msgID
+	ctl.mu.Lock()
+	if ctl.pinningKeys == nil {
+		ctl.pinningKeys = map[string]bool{}
+	}
+	if ctl.pinningKeys[pinKey] {
+		ctl.mu.Unlock()
+		return
+	}
+	ctl.pinningKeys[pinKey] = true
+	ctl.sendErrors[roomID] = ""
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+
+	summary := api.BuildSafePinnedWidgetSummary(title, htmlFragment)
+	preset := api.PinnedWidgetSizeMedium
+	desktop := false
+	req := api.CreatePinnedWidgetRequest{
+		SourceRoomID:    roomID,
+		SourceMessageID: msgID,
+		Title:           title,
+		HTMLFragment:    htmlFragment,
+		SummaryJSON:     &summary,
+		SizePreset:      &preset,
+		DesktopPinned:   &desktop,
+	}
+
+	go func() {
+		_, err := ctl.store.CreatePinnedWidget(context.Background(), req)
+		ctl.mu.Lock()
+		delete(ctl.pinningKeys, pinKey)
+		if err != nil {
+			ctl.sendErrors[roomID] = api.PresentError(err)
+		} else {
+			ctl.inlineNotice = i18n.T("pinned.created_toast")
+		}
+		ctl.mu.Unlock()
+		ctl.store.Notify()
+	}()
 }
 
 // OpenMailCanvas fetches and opens the Mail Canvas sheet for documentID.

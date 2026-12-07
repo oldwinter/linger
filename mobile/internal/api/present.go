@@ -76,6 +76,11 @@ func presentErrorMessage(err error) string {
 		}
 	}
 
+	var blockedErr *AgentPackageBlockedError
+	if errors.As(err, &blockedErr) {
+		return i18n.T("err.package_secret_blocked")
+	}
+
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return presentAPIErrorMessage(apiErr)
@@ -111,6 +116,10 @@ func presentErrorMessage(err error) string {
 // text without duplicating PresentError's copy.
 func PresentErrorDetail(err error) string {
 	if err == nil {
+		return ""
+	}
+	var blockedErr *AgentPackageBlockedError
+	if errors.As(err, &blockedErr) {
 		return ""
 	}
 	var apiErr *APIError
@@ -222,6 +231,20 @@ func presentAPIErrorMessage(e *APIError) string {
 		return i18n.T("err.undercurrent_collecting")
 	case "LIFE_ALCHEMY_NOT_FOUND":
 		return i18n.T("err.not_found")
+	case "PINNED_WIDGET_LIMIT_REACHED":
+		return i18n.T("err.pinned_widget_limit")
+	case "DESKTOP_PIN_LIMIT_REACHED":
+		return i18n.T("err.desktop_pin_limit")
+	case "SENSITIVE_SUMMARY_BLOCKED":
+		return i18n.T("err.sensitive_summary_blocked")
+	case "TRIAL_TURN_LIMIT_REACHED":
+		return i18n.T("err.trial_turn_limit")
+	case "PREVIEW_RATE_LIMITED":
+		return i18n.T("err.preview_rate_limited")
+	case "PREVIEW_BUSY":
+		return i18n.T("err.preview_busy")
+	case "PREVIEW_MODEL_UNAVAILABLE":
+		return i18n.T("err.preview_model_unavailable")
 	}
 	if isPairingInvalidCodeMessage(e) {
 		return i18n.T("err.pairing_invalid_code")

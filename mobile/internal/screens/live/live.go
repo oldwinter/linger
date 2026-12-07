@@ -87,6 +87,7 @@ type Controller struct {
 	newAgentDesc    string
 	newAgentInstr   string
 	newAgentModel   string
+	pkgTrial        packageTrialState
 
 	// Confirmation ActionSheets for destructive/disruptive Live Ops actions
 	stopRunConfirmOpen    bool
@@ -255,6 +256,9 @@ func (ctl *Controller) Close() {
 	ctl.mu.Lock()
 	ctl.closed = true
 	cancel := ctl.bgCancel
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -330,6 +334,9 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.timelapseLastTick = time.Time{}
 	ctl.timelapseUnredacted = false
 	ctl.timelapseAspect = "16:9"
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if triageCancel != nil {
 		triageCancel()
@@ -346,6 +353,7 @@ func (ctl *Controller) ResetForHostChange() {
 		ctl.studioSheetOpen = false
 		ctl.timelapseSheetOpen = false
 		ctl.timelapseUnredactConfirmOpen = false
+		ctl.pkgTrial.open = false
 	})
 }
 
@@ -420,6 +428,9 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.timelapseLastTick = time.Time{}
 	ctl.timelapseUnredacted = false
 	ctl.timelapseAspect = "16:9"
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -620,6 +631,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.viewApprovalFocusSheet(c, snap)
 	ctl.viewStudioFullScreenSheet(c, snap)
 	ctl.viewStudioTimelapseSheet(c, snap)
+	ctl.viewPackageTrialSheet(c, snap)
 }
 
 func (ctl *Controller) viewBriefingEntryCard(c *ui.Context) {

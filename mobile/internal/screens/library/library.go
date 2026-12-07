@@ -58,9 +58,10 @@ type Deps struct {
 	Window           *mygo.Window
 	OnOpenRoom       func(roomID string)
 	OnOpenWorkItem   func(workItemID string)
-	OnOpenPocketNote func(noteDate string)
-	OnOpenRoutine    func(routineID, roomID string)
-	ShowToast        func(msg string)
+	OnOpenPocketNote  func(noteDate string)
+	OnOpenRoutine     func(routineID, roomID string)
+	OnOpenPinnedCards func(widgetID string)
+	ShowToast         func(msg string)
 	OnNotify         func()
 	Share            func(mygo.ShareOptions) error
 	OpenFile         func(mygo.OpenDialogOptions) ([]string, error)
