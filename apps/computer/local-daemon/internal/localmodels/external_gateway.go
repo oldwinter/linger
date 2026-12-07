@@ -63,7 +63,7 @@ const (
 	// ExternalGatewayProxyPlaceholderAPIKey is written into shared pi-home/models.json
 	// when requests transit ExternalGatewayProxy, which injects the real per-Operation
 	// attribution header server-side.
-	ExternalGatewayProxyPlaceholderAPIKey = "magpie-lingerx-proxy"
+	ExternalGatewayProxyPlaceholderAPIKey = "magpie-lingerx-proxy" //nolint:gosec // G101: non-secret placeholder sentinel, not a credential
 
 	// ExternalGatewayFallbackFailFast refuses automatic cross-source fallback.
 	ExternalGatewayFallbackFailFast = "fail_fast"

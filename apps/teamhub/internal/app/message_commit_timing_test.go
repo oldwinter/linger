@@ -14,7 +14,6 @@ import (
 )
 
 func TestRecordMessageCommitTiming(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	t.Run("records a valid probe after commit", func(t *testing.T) {
 		var logs bytes.Buffer
 		a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}

@@ -97,7 +97,6 @@ func TestSanitizeAndValidateLocalSpeechSnapshot(t *testing.T) {
 }
 
 func TestUpdateVoiceSettingsRejectsMalformedAndNullJSON(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	application := &App{}
 	for _, tc := range []struct {
 		name string
@@ -126,7 +125,6 @@ func TestUpdateVoiceSettingsRejectsMalformedAndNullJSON(t *testing.T) {
 }
 
 func TestRecordAgentRuntimeLocalSpeechWakesVoiceWorkersOnlyOnTransitionToAvailable(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	woke := make(chan struct{}, 4)
 	var storedAvailable bool
 	application := &App{
@@ -200,7 +198,6 @@ func TestRecordAgentRuntimeLocalSpeechWakesVoiceWorkersOnlyOnTransitionToAvailab
 // models, and the voice workers hear of no local ASR even with
 // VOICE_LOCAL_ASR_URL set.
 func TestLocalSpeechOffHidesLocalSpeech(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name        string
 		localSpeech bool
@@ -252,7 +249,6 @@ func TestLocalSpeechOffHidesLocalSpeech(t *testing.T) {
 // off (or voice media cannot start), registerVoice keeps local speech off even
 // when LINGER_LOCAL_SPEECH is on.
 func TestRegisterVoiceDisablesLocalSpeechWhenMediaOff(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name               string
 		mediaEnabled       bool

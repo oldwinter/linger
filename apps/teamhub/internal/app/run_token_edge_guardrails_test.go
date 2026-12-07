@@ -15,7 +15,6 @@ import (
 )
 
 func TestPostConnectorCardBlockedDuringReadOnlySweep(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	app := &App{
 		agentAuth: stubConnectorAuthorizer{
 			auth: agentauth.Authorization{
@@ -56,7 +55,6 @@ func TestPostConnectorCardBlockedDuringReadOnlySweep(t *testing.T) {
 }
 
 func TestConnectAgentWebBackendBlockedDuringReadOnlySweep(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	app := &App{
 		agentAuth: stubConnectorAuthorizer{
 			auth: agentauth.Authorization{
@@ -92,7 +90,6 @@ func TestConnectAgentWebBackendBlockedDuringReadOnlySweep(t *testing.T) {
 }
 
 func TestWriteAgentRoutineErrorMapsPolicyForbiddenTo403(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -122,7 +119,6 @@ func TestWriteAgentRoutineErrorMapsPolicyForbiddenTo403(t *testing.T) {
 }
 
 func TestCreateLookAroundSuggestionBlockedInExternalNonOwnerContext(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	app := &App{
 		agentAuth: stubConnectorAuthorizer{
 			auth: agentauth.Authorization{

@@ -105,7 +105,6 @@ func TestSampleSystemTelemetryViewStates(t *testing.T) {
 }
 
 func TestWriteSystemTelemetryFailureMapping(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	application := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	run := func(err error) (int, httpapi.ErrorResponse) {
 		recorder := httptest.NewRecorder()

@@ -149,12 +149,17 @@ describe("realtime session rules", () => {
 
 describe("localTimeRule", () => {
   it("gives the process-zone date and flags the hours after midnight", () => {
-    const rule = localTimeRule(new Date("2026-10-14T16:34:00Z"));
+    const afterMidnight = new Date(2026, 9, 15, 0, 34);
+    const offset = -afterMidnight.getTimezoneOffset();
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const utcOffset = `UTC${offset < 0 ? "-" : "+"}${Math.floor(Math.abs(offset) / 60)}${Math.abs(offset) % 60 ? `:${pad(Math.abs(offset) % 60)}` : ""}`;
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const rule = localTimeRule(afterMidnight);
     expect(rule).toContain("2026-10-15 00:34");
-    expect(rule).toContain("Asia/Shanghai, UTC+8");
+    expect(rule).toContain(`${zone}, ${utcOffset}`);
     expect(rule).toContain("Thursday");
     expect(rule).toContain("past midnight");
-    expect(localTimeRule(new Date("2026-10-15T02:00:00Z"))).not.toContain(
+    expect(localTimeRule(new Date(2026, 9, 15, 10, 0))).not.toContain(
       "past midnight",
     );
   });

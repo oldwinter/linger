@@ -74,7 +74,6 @@ func (b *syncBuffer) String() string {
 
 func newVoiceKeyTestApp(t *testing.T, cfg voicekey.Config, check voiceKeyCheck) (*App, *syncBuffer) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	if check == nil {

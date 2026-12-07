@@ -57,9 +57,9 @@ var ErrPinnedWidgetHTMLTooLarge = errors.New("api: pinned widget html_fragment e
 
 // PinnedWidgetSummaryMetric is one secret-free structured metric projected on a pinned live card.
 type PinnedWidgetSummaryMetric struct {
-	Label string                  `json:"label"`
-	Value string                  `json:"value"`
-	Tone  PinnedWidgetMetricTone  `json:"tone,omitempty"`
+	Label string                 `json:"label"`
+	Value string                 `json:"value"`
+	Tone  PinnedWidgetMetricTone `json:"tone,omitempty"`
 }
 
 // PinnedWidgetSummary is the structured, secret-free summary synced across Web, Desktop, and Mobile.
@@ -139,13 +139,13 @@ func NormalizePinnedWidgetMetricTone(tone PinnedWidgetMetricTone) PinnedWidgetMe
 }
 
 var (
-	htmlHiddenBlockRe  = regexp.MustCompile(`(?is)<(script|style|noscript|template|svg)[^>]*>.*?</(script|style|noscript|template|svg)>`)
-	htmlCommentRe      = regexp.MustCompile(`(?s)<!--.*?-->`)
-	htmlTagRe          = regexp.MustCompile(`(?s)<[^>]+>`)
-	secretKeyPrefixRe  = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,})\b`)
-	secretPEMBlockRe   = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	secretAssignRe     = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?key|password|passwd|private[_-]?key|client[_-]?secret)\s*[:=]\s*[^\s,;'"` + "`" + `]{4,}`)
-	secretLocalPathRe  = regexp.MustCompile(`(?:^|[\s(])(?:/Users/[^\s),;"']+|/home/[^\s),;"']+|[A-Za-z]:\\Users\\[^\s),;"']+)`)
+	htmlHiddenBlockRe = regexp.MustCompile(`(?is)<(script|style|noscript|template|svg)[^>]*>.*?</(script|style|noscript|template|svg)>`)
+	htmlCommentRe     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	htmlTagRe         = regexp.MustCompile(`(?s)<[^>]+>`)
+	secretKeyPrefixRe = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,})\b`)
+	secretPEMBlockRe  = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	secretAssignRe    = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?key|password|passwd|private[_-]?key|client[_-]?secret)\s*[:=]\s*[^\s,;'"` + "`" + `]{4,}`)
+	secretLocalPathRe = regexp.MustCompile(`(?:^|[\s(])(?:/Users/[^\s),;"']+|/home/[^\s),;"']+|[A-Za-z]:\\Users\\[^\s),;"']+)`)
 )
 
 // ScrubPinnedWidgetText strips control characters, common credential patterns,

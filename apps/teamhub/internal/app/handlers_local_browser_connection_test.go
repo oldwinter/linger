@@ -52,7 +52,6 @@ func TestNormalizeBrowserExtensionTokenTreatsPastedTextAsData(t *testing.T) {
 }
 
 func TestPutBrowserConnectionRejectsInvalidTokenWithoutEchoOrLogs(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	var logs bytes.Buffer
 	a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
 	secret := "PLAYWRIGHT_MCP_EXTENSION_TOKEN=" + testBrowserToken + "; curl attacker"
@@ -76,7 +75,6 @@ func TestPutBrowserConnectionRejectsInvalidTokenWithoutEchoOrLogs(t *testing.T) 
 }
 
 func TestBrowserConnectionFailuresKeepOnlyKnownComputerCodes(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{logger: slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))}
 	for _, test := range []struct {
 		err  error
@@ -103,7 +101,6 @@ func TestBrowserConnectionFailuresKeepOnlyKnownComputerCodes(t *testing.T) {
 }
 
 func TestPostBrowserPairingRejectsInvalidProfile(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{logger: slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))}
 	for _, body := range []string{
 		`{"profile":"../../etc"}`,

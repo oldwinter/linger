@@ -9,7 +9,6 @@ import (
 )
 
 func TestMessageActivitiesRequireSession(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	context.Request = httptest.NewRequest(http.MethodGet, "/v0/rooms/room-1/messages/message-1/activities", nil)

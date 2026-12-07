@@ -131,7 +131,6 @@ func TestNonImmutableContentWritersIgnoreIfNoneMatch(t *testing.T) {
 }
 
 func TestImmutableContentRoutesRequireSessionBeforeRevalidation(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.CookieName = "teamhub_session"
 	})}
