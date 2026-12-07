@@ -7,7 +7,7 @@ const srcRoot = fileURLToPath(new URL("../", import.meta.url));
 const featuresRoot = join(srcRoot, "features");
 
 const FORBIDDEN_PLACEHOLDER_TOKEN =
-  /\bplaceholder:text-(?:muted-foreground|app-muted)\b/u;
+  /\bplaceholder:text-(?:muted-foreground|app-muted|app-subtle)\b/u;
 const BLOCKING_BROWSER_DIALOG =
   /\b(?:window|globalThis)\.(?:confirm|alert|prompt)\s*\(/u;
 const ARBITRARY_HEX_CLASS = /\b(?:bg|text|border)-\[#[0-9a-fA-F]{3,8}\b/u;
@@ -34,13 +34,13 @@ const NATURE_FAMILIES = [
 ] as const;
 
 describe("design-system guardrails", () => {
-  it("uses placeholder:text-app-placeholder instead of muted text tokens", async () => {
+  it("uses placeholder:text-app-placeholder instead of muted or subtle text tokens", async () => {
     const violations = await scanFiles(srcRoot, /\.tsx$/u, (file, text) =>
       matchingLines(file, text, FORBIDDEN_PLACEHOLDER_TOKEN),
     );
     expect(
       violations,
-      "Use `placeholder:text-app-placeholder` instead of `placeholder:text-muted-foreground` or `placeholder:text-app-muted`.",
+      "Use `placeholder:text-app-placeholder` instead of `placeholder:text-muted-foreground`, `placeholder:text-app-muted`, or `placeholder:text-app-subtle`.",
     ).toEqual([]);
   });
 
@@ -381,6 +381,18 @@ describe("design-system guardrail detectors", () => {
       '<div className="motion-safe:animate-spin animate-pulse" />',
     ].join("\n");
     expect(findUngatedInfiniteAnimations(sample)).toEqual([3, 4, 5]);
+  });
+
+  it("forbids muted and subtle placeholder tokens while allowing placeholder:text-app-placeholder", () => {
+    const sample = [
+      '<input className="placeholder:text-app-placeholder" />',
+      '<input className="placeholder:text-muted-foreground" />',
+      '<textarea className="placeholder:text-app-muted" />',
+      '<textarea className="placeholder:text-app-subtle" />',
+    ].join("\n");
+    expect(
+      matchingLines("sample.tsx", sample, FORBIDDEN_PLACEHOLDER_TOKEN),
+    ).toEqual(["sample.tsx:2", "sample.tsx:3", "sample.tsx:4"]);
   });
 });
 

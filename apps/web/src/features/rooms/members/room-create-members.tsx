@@ -239,6 +239,9 @@ export function RoomCreateMembers({
             className="min-h-9 w-full shrink-0 rounded-md bg-transparent px-2 text-sm outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
             onChange={(event) => setSearch(event.target.value)}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                return;
+              }
               if (event.key === "Enter") event.preventDefault();
             }}
             placeholder={t(m.searchMembersPlaceholder)}

@@ -970,7 +970,7 @@ export function RoomSecondaryNavigation({
               {manualOrderNoticeVisible &&
               organization.sortMode === "manual" ? (
                 <div
-                  className="flex items-center justify-between gap-2 rounded-lg bg-app-hover/80 px-2.5 py-1.5 text-2xs text-app-muted"
+                  className="flex items-center justify-between gap-2 rounded-lg bg-app-hover/80 px-2.5 py-1.5 text-xs text-app-muted"
                   data-testid="manual-order-notice"
                   role="status"
                 >
@@ -987,12 +987,12 @@ export function RoomSecondaryNavigation({
                     </button>
                     <button
                       aria-label={t(roomListMessages.dismissSortNotice)}
-                      className="flex size-4 items-center justify-center rounded-sm text-app-muted transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex size-6 items-center justify-center rounded-sm text-app-muted transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       data-voice-close
                       onClick={() => setManualOrderNoticeVisible(false)}
                       type="button"
                     >
-                      <Icon icon={Cancel01Icon} size={11} />
+                      <Icon icon={Cancel01Icon} size={12} />
                     </button>
                   </div>
                 </div>

@@ -635,6 +635,7 @@ function RailLink({
         active ? "text-app-ink" : "text-app-muted"
       }`}
       onClick={onNavigate}
+      title={label}
       to={to}
     >
       {icon}

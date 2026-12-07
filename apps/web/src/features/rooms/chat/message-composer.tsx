@@ -2385,7 +2385,8 @@ function SlashCommandMenu({
   onSelectionChange: (index: number) => void;
   sectionLabel?: string;
 }) {
-  const heading = sectionLabel ?? "Room actions";
+  const t = useT();
+  const heading = sectionLabel ?? t(composerMessages.roomActions);
   const selected = items[activeIndex];
   return (
     <div

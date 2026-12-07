@@ -576,7 +576,7 @@ async function resolveRoomDocumentLink(
       document.status !== "active" ||
       !document.capabilities.use_as_context
     ) {
-      throw new Error("Document is not eligible for this Room.");
+      throw new Error(translate(composerMessages.documentNotEligibleForRoom));
     }
     if (link.bindToRoom) {
       const bound = await teamHubData(
@@ -597,7 +597,9 @@ async function resolveRoomDocumentLink(
           )
         )
       ) {
-        throw new Error("Document binding was not established.");
+        throw new Error(
+          translate(composerMessages.documentBindingNotEstablished),
+        );
       }
       await queryClient.invalidateQueries({
         queryKey: roomDocumentsQueryKey(tenantId, roomId),

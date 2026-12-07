@@ -75,6 +75,7 @@ export function TeamHubLoginPage({
       <AuthenticationForm
         authentication={authentication}
         onAttemptStart={clearExpiredNotice}
+        submitTone={localAccount ? "secondary" : "primary"}
       />
     </AuthShell>
   );
@@ -104,7 +105,7 @@ function LocalAccountSignIn({
           void authentication.signInWithDesktopAccount(account);
         }}
         size="large"
-        tone="secondary"
+        tone="primary"
         type="button"
       >
         {desktopSubmitting ? null : <Icon icon={ComputerIcon} size={16} />}
@@ -122,9 +123,11 @@ function LocalAccountSignIn({
 function AuthenticationForm({
   authentication,
   onAttemptStart,
+  submitTone = "primary",
 }: {
   authentication: AuthenticationController;
   onAttemptStart: () => void;
+  submitTone?: "primary" | "secondary";
 }) {
   const {
     email,
@@ -180,7 +183,7 @@ function AuthenticationForm({
         loading={credentialsSubmitting}
         size="large"
         type="submit"
-        tone="primary"
+        tone={submitTone}
       >
         <span>{t(m.logIn)}</span>
         {credentialsSubmitting ? null : (
@@ -219,7 +222,9 @@ function PasswordField({
       suffix={
         <button
           aria-label={t(visible ? m.hidePassword : m.showPassword)}
-          className="grid size-8 place-items-center rounded-md text-app-muted outline-none hover:bg-app-hover hover:text-app-ink focus-visible:ring-2 focus-visible:ring-ring"
+          aria-pressed={visible}
+          className="grid size-8 place-items-center rounded-md text-app-muted outline-none hover:bg-app-hover hover:text-app-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          disabled={disabled}
           onClick={() => setVisible((current) => !current)}
           type="button"
         >
