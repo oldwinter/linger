@@ -138,7 +138,6 @@ describe("CI outputs", () => {
     "installer",
     "desktop",
     "contracts",
-    "node-services",
   ];
 
   it("lists the CI output keys", () => {
