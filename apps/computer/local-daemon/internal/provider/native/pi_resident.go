@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -140,4 +142,66 @@ func piFileFingerprint(path string) (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// StopParkedPiResidentsForManagedDir stops parked Pi resident processes bound
+// to agentDir (Linger's managed pi-home/.pi/agent) or launched with a
+// localmodels provider endpoint/model so an unloaded local model server port
+// is never reused on a subsequent turn. Remote personal Pi residents stay warm.
+func StopParkedPiResidentsForManagedDir(agentDir, reason string) (int, error) {
+	if reason == "" {
+		reason = "local_model_unloaded"
+	}
+	targetDir := canonicalPiAgentDir(agentDir)
+	return piResidents.stopWhere(reason, func(p *piProcess) bool {
+		if targetDir != "" && samePiAgentDir(p.agentDir, targetDir) {
+			return true
+		}
+		for providerID := range p.providerEndpoints {
+			if piIsLocalModelsProvider(providerID) {
+				return true
+			}
+		}
+		return p.shape != nil && piShapeArgsUseLocalModel(p.shape.args)
+	}, slog.Default())
+}
+
+func canonicalPiAgentDir(dir string) string {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func samePiAgentDir(left, right string) bool {
+	a, b := canonicalPiAgentDir(left), canonicalPiAgentDir(right)
+	if a == "" || b == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func piShapeArgsUseLocalModel(joinedArgs string) bool {
+	if joinedArgs == "" {
+		return false
+	}
+	parts := strings.Split(joinedArgs, "\x00")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] != "--model" {
+			continue
+		}
+		providerID, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(parts[i+1])), "/")
+		if piIsLocalModelsProvider(providerID) {
+			return true
+		}
+	}
+	return false
 }

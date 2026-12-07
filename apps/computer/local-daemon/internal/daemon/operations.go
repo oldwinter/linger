@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
@@ -102,6 +105,17 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		if d.onModelUnavailable != nil && spec.Model != "" && !result.ModelLoadFailed && classified.Code == "model_unavailable" {
 			d.onModelUnavailable(spec.Provider, spec.Model)
 		}
+		if classified.Code == "model_not_offered" {
+			offered := d.offeredRuntimeModels(spec.Provider)
+			slog.Warn("runner.model_not_offered",
+				"operation_id", command.OperationID,
+				"runtime_type", spec.Provider,
+				"requested_model", redact.Text(spec.Model),
+				"requested_thinking", spec.ThinkingLevel,
+				"offered_models", len(offered),
+				"reason", classifyModelNotOfferedReason(spec.Provider, spec.Model, spec.ThinkingLevel, offered),
+			)
+		}
 		if classified.Code == "authentication_required" && d.isByokRun(spec) {
 			result.FailureCode = "byok_authentication_failed"
 		}
@@ -173,6 +187,73 @@ func (d *Daemon) handleOperationCancel(command protocol.Command) error {
 		active.cancel()
 	}
 	return nil
+}
+
+type offeredRuntimeModel struct {
+	ID                     string   `json:"id"`
+	AllowedReasoningEffort []string `json:"allowed_reasoning_effort"`
+}
+
+func (d *Daemon) offeredRuntimeModels(runtimeType string) []offeredRuntimeModel {
+	if d == nil || runtimeType == "" {
+		return nil
+	}
+	d.inventoryMu.RLock()
+	raw := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	d.inventoryMu.RUnlock()
+	if len(raw) == 0 {
+		return nil
+	}
+	var diagnostics []struct {
+		Type   string                `json:"type"`
+		Models []offeredRuntimeModel `json:"models"`
+	}
+	if json.Unmarshal(raw, &diagnostics) != nil {
+		return nil
+	}
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type == runtimeType {
+			return diagnostic.Models
+		}
+	}
+	return nil
+}
+
+func classifyModelNotOfferedReason(runtimeType, requestedModel, requestedThinking string, offered []offeredRuntimeModel) string {
+	if len(offered) == 0 {
+		return "catalog_empty"
+	}
+	target := strings.TrimSpace(requestedModel)
+	if runtimeType == "pi" {
+		target = localmodels.NormalizeLocalPiModel(target)
+	}
+	if target == "" {
+		return "runtime_rejected"
+	}
+	idx := slices.IndexFunc(offered, func(model offeredRuntimeModel) bool {
+		id := strings.TrimSpace(model.ID)
+		if runtimeType == "pi" {
+			id = localmodels.NormalizeLocalPiModel(id)
+		}
+		return id == target
+	})
+	if idx < 0 {
+		return "model_missing"
+	}
+	thinking := strings.ToLower(strings.TrimSpace(requestedThinking))
+	if thinking == "off" {
+		thinking = "none"
+	}
+	if thinking != "" && len(offered[idx].AllowedReasoningEffort) > 0 && !slices.ContainsFunc(offered[idx].AllowedReasoningEffort, func(effort string) bool {
+		normalized := strings.ToLower(strings.TrimSpace(effort))
+		if normalized == "off" {
+			normalized = "none"
+		}
+		return normalized == thinking
+	}) {
+		return "thinking_unsupported"
+	}
+	return "runtime_rejected"
 }
 
 func (d *Daemon) activeOperationIDs() []string {

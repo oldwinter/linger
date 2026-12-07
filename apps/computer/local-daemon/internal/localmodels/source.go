@@ -343,7 +343,6 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 	overlay := ReadOverlay(stateDir)
 	gwState, _ := ReadExternalGatewayState(stateDir)
 	piTakenOverByGateway := ExternalGatewayTakesOverRuntime(gwState, "pi")
-	userHome := localworkspace.EnvLookup(base, "HOME")
 	if overlay == nil {
 		for key, value := range result {
 			if strings.EqualFold(key, "PI_CODING_AGENT_DIR") && isManagedProfilePath(stateDir, value, "byok-home") {
@@ -352,7 +351,7 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 		}
 		if piTakenOverByGateway && managedPiProfileHasActiveProviders(stateDir, nil) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
-		} else if managedPiProfileHasActiveProviders(stateDir, nil) && !managedPiMissingUserProviders(stateDir, userHome) {
+		} else if managedPiProfileHasActiveProviders(stateDir, nil) && !managedPiMissingPersonalProfile(base, stateDir) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result
@@ -367,12 +366,11 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 			return result
 		}
-		// In subscription + pi mode, leave the user's personal ~/.pi/agent
-		// visible so their Pi subscription auth works; explicit local or BYOK
-		// Operations inject managed pi-home per Operation instead. Likewise,
-		// avoid shadowing personal ~/.pi/agent providers when they have not yet
-		// been merged read-only into pi-home (Issue #497).
-		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) && !managedPiMissingUserProviders(stateDir, userHome) {
+		// Leave the user's personal ~/.pi/agent visible in subscription + pi
+		// mode and whenever personal Pi models or auth.json are not covered by
+		// pi-home (Issue #497). Explicit local or BYOK Operations inject
+		// managed pi-home per Operation instead.
+		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) && !managedPiMissingPersonalProfile(base, stateDir) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result

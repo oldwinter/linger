@@ -180,7 +180,9 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   failureRateLimited: "Hit the model's rate limit or quota.",
   failureModelUnavailable: "Its account can't use the selected model.",
   failureModelNotOffered:
-    "Its computer doesn't offer the selected model or effort.",
+    "Its computer doesn't offer the selected model. Switch models or check Settings › Models.",
+  failureReasoningEffortNotOffered:
+    "The selected model doesn't support the selected effort. Choose another effort in Agent settings.",
   failureLocalModelUnavailable:
     "Couldn't load its local model. Check Settings › Models.",
   failureModelGatewayUnavailable:

@@ -181,7 +181,7 @@ func (t *piTurn) park(began time.Time) bool {
 	t.mu.Lock()
 	clean := t.failure == "" && t.sawAssistant && t.steering == nil
 	t.mu.Unlock()
-	if p.shape == nil || !clean || p.res.isStopping() || t.runCtx.Err() != nil || !p.alive() || !piResidents.enabled() {
+	if p.shape == nil || !clean || p.res.isStopping() || t.runCtx.Err() != nil || !p.alive() || !piResidents.enabled() || p.modelsConfigStale() {
 		return false
 	}
 	// Steer admission is closed, so no new input can overtake the probe.
