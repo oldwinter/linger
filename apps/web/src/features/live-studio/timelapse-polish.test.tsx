@@ -327,8 +327,7 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
     );
 
     const overlay = screen.getByTestId("handoff-arcs-overlay");
-    expect(overlay.getAttribute("class")).toContain("hidden");
-    expect(overlay.getAttribute("class")).toContain("lg:block");
+    expect(overlay).toHaveAttribute("data-lane-mode", "smart");
 
     const nyDesk = screen.getByTestId("studio-desk-actor-ny");
     expect(

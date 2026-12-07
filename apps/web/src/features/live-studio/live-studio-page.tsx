@@ -253,8 +253,10 @@ export function LiveStudioPage() {
                 );
               }}
               quotaResetAt={snapshot.quota_reset_at}
+              redact={redactTimelapse}
               reducedMotion={reducedMotion}
               selectedActorId={selectedAgent?.actor_id}
+              tenantId={tenantId}
               visible={visible}
             />
 

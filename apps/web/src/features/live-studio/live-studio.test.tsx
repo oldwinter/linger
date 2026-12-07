@@ -269,17 +269,15 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       /Next quota window in \d{2}:\d{2}/,
     );
 
-    // 1. Idle: truly still (no data-motion on avatar tile) + static zZ badge
-    const idleDesk = screen.getByTestId("studio-desk-actor-idle");
-    expect(idleDesk).toHaveAttribute("data-state", "idle");
-    expect(within(idleDesk).getByTestId("idle-zz-badge")).toHaveTextContent(
-      "zZ",
+    // Adaptive 2.0 seating ranks Top 6 active Agents onto 2.5D hero desks
+    // and preserves remaining Agents in the accessible roster strip + overflow badge.
+    expect(screen.getByTestId("studio-overflow-badge")).toHaveTextContent(
+      "+2 more",
     );
-    expect(
-      idleDesk.querySelector(".agent-avatar-tile")?.getAttribute("data-motion"),
-    ).toBeNull();
+    expect(screen.getByTestId("studio-roster-actor-idle")).toBeVisible();
+    expect(screen.getByTestId("studio-roster-actor-done")).toBeVisible();
 
-    // 2. Working: native motion ("prowl") active + single "!" visual pop + robot vacuum compacting
+    // 1. Working: native motion ("prowl") active + single "!" visual pop + robot vacuum compacting
     const workingDesk = screen.getByTestId("studio-desk-actor-working");
     expect(workingDesk).toHaveAttribute("data-motion-family", "prowl");
     expect(
@@ -290,28 +288,63 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(within(workingDesk).getByTestId("working-cue-pop")).toBeVisible();
     expect(within(workingDesk).getByTestId("robot-vacuum")).toBeVisible();
 
-    // 3. Look Around: magnifying glass badge + patrol lane
+    // 2. Look Around: magnifying glass badge + patrol lane
     const lookDesk = screen.getByTestId("studio-desk-actor-look");
     expect(within(lookDesk).getByTestId("look-around-badge")).toBeVisible();
     expect(lookDesk.querySelector('[data-patrol="true"]')).not.toBeNull();
 
-    // 4. Needs You: elevated warm sign badge
+    // 3. Needs You: elevated warm sign badge
     const needsYouDesk = screen.getByTestId("studio-desk-actor-needs-you");
     expect(within(needsYouDesk).getByTestId("needs-you-sign")).toBeVisible();
 
-    // 5. Error smoke gate: error_streak >= 3 shows monitor smoke; error_streak === 2 does NOT
+    // 4. Error smoke gate: error_streak >= 3 shows monitor smoke; error_streak === 2 does NOT
     const smokeDesk = screen.getByTestId("studio-desk-actor-error-smoke");
     expect(within(smokeDesk).getByTestId("monitor-smoke")).toBeVisible();
     const minorErrorDesk = screen.getByTestId("studio-desk-actor-error-minor");
     expect(within(minorErrorDesk).queryByTestId("monitor-smoke")).toBeNull();
 
-    // 6. Done: 1.4s restrained confetti burst
+    // 5. Luminous Handoff Lanes connect seated Agents cleanly with origami planes
+    expect(screen.getAllByTestId("handoff-arc").length).toBeGreaterThanOrEqual(
+      1,
+    );
+    expect(
+      screen.getAllByTestId("handoff-paper-plane").length,
+    ).toBeGreaterThanOrEqual(1);
+  });
+
+  it("renders idle stillness (zZ) and done 1.4s confetti burst on 2.5D hero desks for 6-Agent studios", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const full = makeSevenStateSnapshot();
+    const sixAgentSnapshot: LiveStudioSnapshotResponse = {
+      ...full,
+      agents: full.agents.filter(
+        (a) =>
+          a.actor_id !== "actor-error-minor" && a.actor_id !== "actor-quota",
+      ),
+      studio_lighting: "day",
+    };
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/studio/snapshot",
+        () => sixAgentSnapshot,
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", ({ query }) =>
+        makeOvernightTimelapse(query.get("redact") !== "false"),
+      );
+
+    renderStudio(runtime);
+    const idleDesk = await screen.findByTestId("studio-desk-actor-idle");
+    expect(idleDesk).toHaveAttribute("data-state", "idle");
+    expect(within(idleDesk).getByTestId("idle-zz-badge")).toHaveTextContent(
+      "zZ",
+    );
+    expect(
+      idleDesk.querySelector(".agent-avatar-tile")?.getAttribute("data-motion"),
+    ).toBeNull();
+
     const doneDesk = screen.getByTestId("studio-desk-actor-done");
     expect(within(doneDesk).getByTestId("done-confetti")).toBeVisible();
-
-    // 7. Paper plane handoffs capped at 6 simultaneous arcs
-    expect(screen.getAllByTestId("handoff-arc")).toHaveLength(6);
-    expect(screen.getAllByTestId("handoff-paper-plane")).toHaveLength(6);
   });
 
   it("opens in-place approval drawer for standard needs_you decisions and updates state on Approve", async () => {
@@ -928,7 +961,7 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     const snapshot = makeSevenStateSnapshot();
     const longRoleSnapshot: LiveStudioSnapshotResponse = {
       ...snapshot,
-      agents: snapshot.agents.map((agent, idx) =>
+      agents: snapshot.agents.slice(0, 3).map((agent, idx) =>
         idx === 0
           ? {
               ...agent,
@@ -950,25 +983,18 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
 
     renderStudio(runtime);
     const desk = await screen.findByTestId("studio-desk-actor-idle");
-    const grid = screen.getByTestId("studio-desk-grid");
+    const stage = screen.getByTestId("studio-diorama-stage");
 
-    expect(desk.className).toContain("min-w-0");
     const roleNode = within(desk).getByText(/Turns questions and source/i);
     expect(roleNode.className).toContain("truncate");
-    expect(roleNode.parentElement?.className).toContain("min-w-0");
-    expect(roleNode.parentElement?.parentElement?.className).toContain(
-      "min-w-0",
-    );
-    expect(roleNode.parentElement?.parentElement?.className).toContain(
-      "flex-1",
-    );
+    expect(roleNode.className).toContain("min-w-0");
+    expect(roleNode.className).toContain("flex-1");
+    expect(stage).toHaveAttribute("data-layout-variant", "compact-loft");
 
-    // Closed drawer uses 3 columns at lg+; opening the drawer widens cards to 2 columns until 2xl+.
-    expect(grid.className).toContain("lg:grid-cols-3");
+    // Clicking the semantic hotspot opens the in-place drawer cleanly while preserving the 2.5D stage + roster strip.
     fireEvent.click(desk);
     await screen.findByTestId("live-studio-approval-drawer");
-    expect(grid.className).toContain("2xl:grid-cols-3");
-    expect(grid.className).not.toContain("lg:grid-cols-3");
+    expect(screen.getByTestId("studio-roster-strip")).toBeVisible();
   });
 
   it("uses WCAG AA dark-mode danger text tokens on Live Studio error and unredact alerts", async () => {

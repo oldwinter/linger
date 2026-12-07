@@ -9,6 +9,8 @@ import {
   RefreshIcon,
   Shield01Icon,
   ViewOffIcon,
+  VolumeHighIcon,
+  VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
 import {
   type Ref,
@@ -26,7 +28,9 @@ import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 
+import { preloadStudioAvatars } from "./avatar-preloader";
 import { liveStudioMessages as m } from "./live-studio.messages";
+import type { TimelapseExportStage } from "./timelapse-exporter";
 import {
   readTimelapseThemePalette,
   subscribeThemePaletteChanges,
@@ -34,6 +38,7 @@ import {
 import {
   buildTimelapseMetricItems,
   collectDeskAnchors,
+  countTimelapseOverflowActors,
   createSampleTimelapseData,
   createTimelapseBackdropCanvas,
   formatTimelapseTitleWindow,
@@ -42,6 +47,10 @@ import {
   TIMELAPSE_DURATION_MS,
   type TimelapseCanvasLabels,
 } from "./timelapse-renderer";
+import {
+  createTimelapseSoundController,
+  type TimelapseSoundController,
+} from "./timelapse-sound";
 import type {
   LiveStudioTimelapseResponse,
   TimelapseAspectRatio,
@@ -81,21 +90,32 @@ export function StudioTimelapsePanel({
   const sectionRef = useRef<HTMLElement>(null);
   const rafRef = useRef<number | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
-  const progressRef = useRef(reducedMotion ? 0.92 : 0.45);
+  const progressRef = useRef(reducedMotion ? 0.94 : 0.45);
   const backdropCacheRef = useRef<{
     readonly canvas: HTMLCanvasElement;
     readonly key: string;
   } | null>(null);
   const wasHiddenRef = useRef(!visible);
+  const soundRef = useRef<TimelapseSoundController | null>(null);
+  const lastSoundBeatRef = useRef<{
+    dawnPlayed: boolean;
+    lastTickStep: number;
+  }>({ dawnPlayed: false, lastTickStep: -1 });
 
   const [aspectRatio, setAspectRatio] = useState<TimelapseAspectRatio>("16:9");
   const [previewSample, setPreviewSample] = useState(false);
   const [confirmingUnredact, setConfirmingUnredact] = useState(false);
   const [playing, setPlaying] = useState(false);
-  const [progress, setProgress] = useState(() => (reducedMotion ? 0.92 : 0.45));
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [progress, setProgress] = useState(() => (reducedMotion ? 0.94 : 0.45));
   const [themeTick, setThemeTick] = useState(0);
+  const [avatarImages, setAvatarImages] = useState<
+    ReadonlyMap<string, HTMLImageElement | null>
+  >(() => new Map());
 
   const [exportingKind, setExportingKind] = useState<ExportKind | null>(null);
+  const [exportStage, setExportStage] =
+    useState<TimelapseExportStage>("frames");
   const [exportPercent, setExportPercent] = useState(0);
   const [exportMessage, setExportMessage] = useState<{
     readonly tone: "error" | "info" | "success";
@@ -111,13 +131,19 @@ export function StudioTimelapsePanel({
         compactingRedacted: t(m.sampleCompactingRedacted),
         doneLabel: t(m.sampleDoneLabel),
         doneRedacted: t(m.sampleDoneRedacted),
+        errorLabel: t(m.sampleErrorLabel),
+        errorRedacted: t(m.sampleErrorRedacted),
         handoffLabel: t(m.sampleHandoffLabel),
         handoffRedacted: t(m.sampleHandoffRedacted),
+        inspectorName: t(m.sampleInspectorName),
         lookAroundLabel: t(m.sampleLookAroundLabel),
         lookAroundRedacted: t(m.sampleLookAroundRedacted),
+        needsYouLabel: t(m.sampleNeedsYouLabel),
+        needsYouRedacted: t(m.sampleNeedsYouRedacted),
         quotaLabel: t(m.sampleQuotaLabel),
         quotaRedacted: t(m.sampleQuotaRedacted),
         reviewerName: t(m.sampleReviewerName),
+        runnerName: t(m.sampleRunnerName),
         workingLabel: t(m.sampleWorkingLabel),
         workingRedacted: t(m.sampleWorkingRedacted),
       }),
@@ -143,6 +169,12 @@ export function StudioTimelapsePanel({
     });
   }, [effectiveData, t]);
 
+  const overflowCount = useMemo(
+    () =>
+      effectiveData ? countTimelapseOverflowActors(effectiveData.events) : 0,
+    [effectiveData],
+  );
+
   const canvasLabels = useMemo<TimelapseCanvasLabels>(() => {
     const activeWindow = effectiveData
       ? formatTimelapseTitleWindow(
@@ -156,10 +188,30 @@ export function StudioTimelapsePanel({
       dawnTitle: t(m.canvasDawnTitle),
       idleReplayNote: t(m.canvasIdleReplayNote),
       metrics,
+      overflowBadge:
+        overflowCount > 0
+          ? t(m.studioOverflowBadge, { count: overflowCount })
+          : undefined,
       redactedBadge: t(m.canvasRedactedBadge),
       titleNight: t(m.canvasTitleNight),
     };
-  }, [effectiveData, metrics, t]);
+  }, [effectiveData, metrics, overflowCount, t]);
+
+  // Manage optional muted-by-default soundscape synchronized with Bot FM exclusive audio.
+  useEffect(() => {
+    const controller = createTimelapseSoundController(() => {
+      setSoundEnabled(false);
+    });
+    soundRef.current = controller;
+    return () => {
+      controller.dispose();
+      soundRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    soundRef.current?.setEnabled(soundEnabled && !reducedMotion);
+  }, [reducedMotion, soundEnabled]);
 
   const startReplay = useCallback(() => {
     sectionRef.current?.scrollIntoView?.({
@@ -168,10 +220,11 @@ export function StudioTimelapsePanel({
     });
     if (reducedMotion) {
       setPlaying(false);
-      progressRef.current = 0.95;
-      setProgress(0.95);
+      progressRef.current = 0.94;
+      setProgress(0.94);
       return;
     }
+    lastSoundBeatRef.current = { dawnPlayed: false, lastTickStep: -1 };
     progressRef.current = 0;
     setProgress(0);
     setPlaying(true);
@@ -185,7 +238,6 @@ export function StudioTimelapsePanel({
     [startReplay],
   );
 
-  // Cache live CSS palette tokens and refresh only on Town Light/Dark theme changes.
   const palette = useMemo(
     () =>
       themeTick >= 0
@@ -207,6 +259,21 @@ export function StudioTimelapsePanel({
     [aspectRatio, dimensions.height, dimensions.width, effectiveData],
   );
 
+  // Preload same-origin `/agent-avatars/<figure>.webp` portraits for all seated Agents.
+  useEffect(() => {
+    if (!deskAnchors || deskAnchors.length === 0) return;
+    const controller = new AbortController();
+    void preloadStudioAvatars(
+      deskAnchors.map((a) => a.figure),
+      { signal: controller.signal },
+    ).then((loaded) => {
+      if (!controller.signal.aborted) {
+        setAvatarImages(loaded);
+      }
+    });
+    return () => controller.abort();
+  }, [deskAnchors]);
+
   const paintFrame = useCallback(
     (frameProgress: number) => {
       if (!effectiveData) return;
@@ -215,7 +282,9 @@ export function StudioTimelapsePanel({
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      const backdropKey = `${dimensions.width}x${dimensions.height}|${palette.canvas}|${palette.border}`;
+      const layoutVariant =
+        (deskAnchors?.length ?? 0) <= 3 ? "compact-loft" : "open-studio";
+      const backdropKey = `${dimensions.width}x${dimensions.height}|${layoutVariant}|${palette.canvas}`;
       let backdropCanvas: HTMLCanvasElement | null;
       if (backdropCacheRef.current?.key === backdropKey) {
         backdropCanvas = backdropCacheRef.current.canvas;
@@ -224,6 +293,7 @@ export function StudioTimelapsePanel({
           dimensions.width,
           dimensions.height,
           palette,
+          layoutVariant,
         );
         backdropCacheRef.current = backdropCanvas
           ? { canvas: backdropCanvas, key: backdropKey }
@@ -233,6 +303,7 @@ export function StudioTimelapsePanel({
       renderTimelapseFrame(ctx, {
         anchors: deskAnchors,
         aspectRatio,
+        avatarImages,
         backdropCanvas,
         data: effectiveData,
         height: dimensions.height,
@@ -245,6 +316,7 @@ export function StudioTimelapsePanel({
     },
     [
       aspectRatio,
+      avatarImages,
       canvasLabels,
       deskAnchors,
       dimensions.height,
@@ -268,21 +340,19 @@ export function StudioTimelapsePanel({
     return subscribeThemePaletteChanges(() => setThemeTick((tick) => tick + 1));
   }, [visible]);
 
-  // Repaint immediately when data, aspect, redaction, labels, or theme change.
+  // Repaint immediately when data, avatars, aspect, redaction, labels, or theme change.
   useEffect(() => {
     if (!effectiveData) return;
     paintFrame(progressRef.current);
   }, [effectiveData, paintFrame]);
 
-  // Repaint when scrubbing or stepping while paused (rAF paints directly while playing).
+  // Repaint when scrubbing or stepping while paused.
   useEffect(() => {
     if (playing || !effectiveData) return;
     paintFrame(progress);
   }, [effectiveData, paintFrame, playing, progress]);
 
-  // Playback requestAnimationFrame loop: paints Canvas directly at 60-120fps and
-  // throttles React scrubber/clock updates to 1% (100ms) steps. Halts when hidden
-  // or reducedMotion is active.
+  // Smooth rAF playback loop with optional muted-by-default soundscape triggers.
   useEffect(() => {
     if (!playing || !visible || reducedMotion || !effectiveData) {
       if (rafRef.current !== null) {
@@ -298,6 +368,19 @@ export function StudioTimelapsePanel({
       const deltaMs = Math.max(0, Math.min(120, now - lastTime));
       lastTime = now;
       const next = progressRef.current + deltaMs / TIMELAPSE_DURATION_MS;
+
+      if (soundEnabled && soundRef.current) {
+        const beatStep = Math.floor(next * 14);
+        if (next < 0.72 && beatStep > lastSoundBeatRef.current.lastTickStep) {
+          lastSoundBeatRef.current.lastTickStep = beatStep;
+          soundRef.current.playTick();
+        }
+        if (next >= 0.72 && !lastSoundBeatRef.current.dawnPlayed) {
+          lastSoundBeatRef.current.dawnPlayed = true;
+          soundRef.current.playDawnChord();
+        }
+      }
+
       if (next >= 1) {
         progressRef.current = 1;
         paintFrame(1);
@@ -323,7 +406,14 @@ export function StudioTimelapsePanel({
         rafRef.current = null;
       }
     };
-  }, [effectiveData, paintFrame, playing, reducedMotion, visible]);
+  }, [
+    effectiveData,
+    paintFrame,
+    playing,
+    reducedMotion,
+    soundEnabled,
+    visible,
+  ]);
 
   // Abort any in-flight export on unmount.
   useEffect(() => {
@@ -348,17 +438,22 @@ export function StudioTimelapsePanel({
     exportAbortRef.current = controller;
 
     setExportingKind(kind);
+    setExportStage("frames");
     setExportPercent(0);
     setExportMessage(null);
 
     try {
-      // Dynamic import keeps pure-TS GIF89a & WebM encoders outside the initial JS bundle.
       const exporter = await import("./timelapse-exporter");
       const exportOptions = {
         aspectRatio,
+        avatarImages: avatarImages.size > 0 ? avatarImages : undefined,
         data: effectiveData,
         labels: canvasLabels,
         onProgress: (percent: number) => setExportPercent(percent),
+        onStageProgress: (stage: TimelapseExportStage, percent: number) => {
+          setExportStage(stage);
+          setExportPercent(percent);
+        },
         palette,
         redact,
         signal: controller.signal,
@@ -392,30 +487,29 @@ export function StudioTimelapsePanel({
         exportAbortRef.current = null;
       }
       setExportingKind(null);
+      setExportPercent(0);
+      setExportStage("frames");
     }
   };
 
   const cancelExport = () => {
     exportAbortRef.current?.abort();
-    setExportingKind(null);
-    setExportPercent(0);
   };
 
-  const elapsedSeconds = (progress * (TIMELAPSE_DURATION_MS / 1_000)).toFixed(
-    1,
-  );
+  const elapsedSeconds = (progress * 10).toFixed(1);
 
   return (
     <section
       aria-label={t(m.timelapseHeading)}
-      className="rounded-2xl border border-border bg-app-surface p-4 sm:p-5"
-      data-testid="live-studio-timelapse-panel"
+      className="rounded-2xl border border-border bg-app-surface p-5 shadow-sm"
+      data-testid="studio-timelapse-panel"
       ref={sectionRef}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold text-app-ink">
+          <div className="flex items-center gap-2">
+            <Icon className="text-app-info" icon={Film02Icon} size={18} />
+            <h2 className="font-slab text-base font-semibold text-app-ink">
               {t(m.timelapseHeading)}
             </h2>
             {previewSample && !hasLiveEvents ? (
@@ -520,7 +614,7 @@ export function StudioTimelapsePanel({
         ) : null}
       </div>
 
-      {/* Empty night state when no overnight events exist and sample preview is off */}
+      {/* Empty night state */}
       {!isLoading && !effectiveData ? (
         <div
           className="mt-4 flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-app-surface-soft/70 p-5"
@@ -539,7 +633,7 @@ export function StudioTimelapsePanel({
               data-voice-risk="confirm"
               onClick={() => {
                 setPreviewSample(true);
-                const initial = reducedMotion ? 0.92 : 0.45;
+                const initial = reducedMotion ? 0.94 : 0.45;
                 progressRef.current = initial;
                 setProgress(initial);
               }}
@@ -559,11 +653,11 @@ export function StudioTimelapsePanel({
         </div>
       ) : effectiveData ? (
         <div className="mt-4 space-y-4">
-          {/* Canvas viewport */}
-          <div className="flex justify-center rounded-xl border border-border bg-app-canvas p-3">
+          {/* Deep warm cinema frame viewport (prevents white-paper washout in Town Light) */}
+          <div className="live-studio-timelapse-stage flex justify-center">
             <canvas
               aria-label={t(m.timelapseCanvasAria)}
-              className={`block rounded-lg border border-border shadow-sm ${
+              className={`live-studio-timelapse-canvas block ${
                 aspectRatio === "9:16"
                   ? "max-h-[480px] w-auto max-w-full"
                   : "h-auto w-full max-w-[780px]"
@@ -577,8 +671,8 @@ export function StudioTimelapsePanel({
             />
           </div>
 
-          {/* Playback transport & scrubber */}
-          <div className="flex flex-wrap items-center gap-3">
+          {/* Playback transport, optional muted-by-default soundscape toggle, & scrubber */}
+          <div className="flex flex-wrap items-center gap-2.5">
             <Button
               data-voice-risk="confirm"
               disabled={reducedMotion}
@@ -587,6 +681,10 @@ export function StudioTimelapsePanel({
                   setPlaying(false);
                 } else {
                   if (progressRef.current >= 0.99) {
+                    lastSoundBeatRef.current = {
+                      dawnPlayed: false,
+                      lastTickStep: -1,
+                    };
                     progressRef.current = 0;
                     setProgress(0);
                   }
@@ -608,6 +706,25 @@ export function StudioTimelapsePanel({
               <Icon icon={RefreshIcon} size={14} />
               <span>{t(m.timelapseReplay)}</span>
             </Button>
+            <button
+              aria-label={
+                soundEnabled ? t(m.timelapseSoundOn) : t(m.timelapseSoundOff)
+              }
+              aria-pressed={soundEnabled}
+              className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-app-surface-soft text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+              data-testid="timelapse-sound-toggle"
+              disabled={reducedMotion}
+              onClick={() => setSoundEnabled((prev) => !prev)}
+              title={
+                soundEnabled ? t(m.timelapseSoundOn) : t(m.timelapseSoundOff)
+              }
+              type="button"
+            >
+              <Icon
+                icon={soundEnabled ? VolumeHighIcon : VolumeMute01Icon}
+                size={15}
+              />
+            </button>
             <input
               aria-label={t(m.timelapseScrubAria)}
               className="min-w-32 flex-1 accent-primary"
@@ -641,7 +758,7 @@ export function StudioTimelapsePanel({
             </div>
           ) : null}
 
-          {/* Export toolbar */}
+          {/* Export toolbar with two-stage GIF progress & silent note */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
             <div className="flex flex-wrap items-center gap-2">
               <Button
@@ -668,6 +785,9 @@ export function StudioTimelapsePanel({
                 <Icon icon={Download04Icon} size={14} />
                 <span>{t(m.exportVideo)}</span>
               </Button>
+              <span className="text-2xs text-app-muted">
+                {t(m.exportGifSilentNote)}
+              </span>
               {previewSample && !hasLiveEvents ? (
                 <Button
                   data-voice-close
@@ -686,6 +806,7 @@ export function StudioTimelapsePanel({
             {exportingKind ? (
               <div
                 className="flex items-center gap-2.5"
+                data-export-stage={exportStage}
                 data-testid="timelapse-export-progress"
               >
                 <div className="h-2 w-28 overflow-hidden rounded-full bg-app-surface-soft">
@@ -695,11 +816,15 @@ export function StudioTimelapsePanel({
                   />
                 </div>
                 <span className="text-xs font-medium text-app-muted tabular-nums">
-                  {t(m.exportProgress, { percent: exportPercent })}
+                  {exportingKind === "gif"
+                    ? exportStage === "palette"
+                      ? t(m.exportStagePalette, { percent: exportPercent })
+                      : t(m.exportStageFrames, { percent: exportPercent })
+                    : t(m.exportProgress, { percent: exportPercent })}
                 </span>
                 <button
                   aria-label={t(m.exportCancel)}
-                  className="inline-flex size-7 items-center justify-center rounded-md border border-border text-app-muted hover:bg-app-hover hover:text-app-ink"
+                  className="inline-flex size-9 items-center justify-center rounded-md border border-border text-app-muted hover:bg-app-hover hover:text-app-ink"
                   data-voice-close
                   onClick={cancelExport}
                   type="button"
