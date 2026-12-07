@@ -15,7 +15,6 @@ export type SettingsRouteKey =
   | "system"
   | "privacy-router"
   | "ambient-recall"
-  | "voice-companion"
   | "model-arena"
   | "language";
 
@@ -97,12 +96,6 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/ambient-recall/ambient-recall-page")
         ).AmbientRecallPage,
-      };
-    case "voice-companion":
-      return {
-        Component: (
-          await import("@/features/voice-companion/voice-companion-page")
-        ).VoiceCompanionPage,
       };
     case "model-arena":
       return {

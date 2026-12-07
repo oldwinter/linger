@@ -215,7 +215,7 @@
     },
     "voice-workers": {
       "owner": "runtime",
-      "description": "Private port, internal local-ASR relay URL/token, NODE_PATH and the random per-process Bridge socket token assigned by the node-services voice supervisor to its ASR, recorder, Live and Bridge child processes; never user configuration settings.",
+      "description": "Private port, internal local-ASR and local-TTS relay URL/tokens, NODE_PATH and the random per-process Bridge socket token assigned by the node-services voice supervisor to its ASR, recorder, Live, Bridge and Companion child processes; never user configuration settings.",
       "names": [
         "NODE_PATH",
         "NODE_SERVICES_INTERNAL_TOKEN",
@@ -225,6 +225,7 @@
         "VOICE_COMPANION_TOKEN",
         "VOICE_LOCAL_LLM_MODEL",
         "VOICE_LOCAL_LLM_URL",
+        "VOICE_LOCAL_TTS_TOKEN",
         "VOICE_LOCAL_TTS_URL",
         "VOICE_WORKER_PORT"
       ]

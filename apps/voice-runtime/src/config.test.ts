@@ -254,14 +254,23 @@ describe("loadConfig", () => {
       loadCompanionConfig({
         ...companionBase,
         VOICE_LOCAL_TTS_URL: "http://127.0.0.1:19000/v1/audio/speech",
+        VOICE_LOCAL_TTS_TOKEN: "relay-tts-secret",
         VOICE_LOCAL_LLM_URL: "http://localhost:11434",
         VOICE_LOCAL_LLM_MODEL: "qwen2.5:7b",
       }),
     ).toMatchObject({
       ttsEndpointUrl: "http://127.0.0.1:19000/v1/audio/speech",
+      ttsAuthToken: "relay-tts-secret",
       llmEndpointUrl: "http://localhost:11434/v1/chat/completions",
       llmModel: "qwen2.5:7b",
     });
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_TTS_TOKEN: "bad\ntoken",
+      }),
+    ).toThrow("VOICE_LOCAL_TTS_TOKEN is invalid");
 
     // Unified local oMLX discovery precedence: VOICE_LOCAL_LLM_URL > LINGER_LOCAL_INFERENCE_URL > OMLX_BASE_URL.
     expect(

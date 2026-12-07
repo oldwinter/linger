@@ -1,5 +1,6 @@
 import { join } from "node:path";
 
+import type { CompanionLocalTtsSynthesizer } from "../companion-local-tts.js";
 import type { Flashback } from "../flashback.js";
 import type { HttpHost } from "../http-host.js";
 import type { HybridRouterRuntimeBridge } from "../hybrid-router/index.js";
@@ -59,9 +60,11 @@ export interface AgentRoleHost extends ProcessControl {
 
 /** Starts the Agent Service on the shared listener. Its model call
  * runs background prompts on Local Computers; it is absent without them. */
-export async function startAgentService(
-  host: AgentRoleHost,
-): Promise<{ modelCall?: ModelCall; stop(): Promise<void> }> {
+export async function startAgentService(host: AgentRoleHost): Promise<{
+  modelCall?: ModelCall;
+  companionLocalTts?: CompanionLocalTtsSynthesizer;
+  stop(): Promise<void>;
+}> {
   const { signal, progress: shutdownProgress } = host;
   host.onExit((budgetMs) => closeAgentLogs(budgetMs));
   const config = readAgentServiceConfig(process.env);
@@ -231,8 +234,15 @@ export async function startAgentService(
 
     console.log(`AgentManager API: ${application.address.url}`);
 
+    const activeGateway = runnerGateway;
+    const companionLocalTts: CompanionLocalTtsSynthesizer | undefined =
+      activeGateway
+        ? (request) => activeGateway.synthesizeCompanionLocalTts(request)
+        : undefined;
+
     return {
       ...(modelCall ? { modelCall } : {}),
+      ...(companionLocalTts ? { companionLocalTts } : {}),
       stop: async () => {
         try {
           await application.close();

@@ -249,6 +249,37 @@ describe("Web app route contract", () => {
     );
   });
 
+  it("redirects legacy settings/voice-companion URLs to top-level /briefing with query params", async () => {
+    const routes = createAppRoutes(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      createTestTeamHubRuntime(),
+    );
+    const matched = matchRoutes(routes, "/t/tenant-a/settings/voice-companion");
+    const route = matched?.at(-1)?.route;
+    expect(route?.path).toBe("voice-companion");
+    const loader = route?.loader as LoaderFunction;
+    let thrown: unknown;
+    try {
+      await loader({
+        context: new RouterContextProvider(),
+        params: { tenantId: "tenant-a" },
+        pattern: "/t/:tenantId/settings/voice-companion",
+        request: new Request(
+          "http://localhost/t/tenant-a/settings/voice-companion?tab=bot-fm",
+        ),
+        url: new URL(
+          "http://localhost/t/tenant-a/settings/voice-companion?tab=bot-fm",
+        ),
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Response);
+    expect((thrown as Response).headers.get("Location")).toBe(
+      "/t/tenant-a/briefing?tab=bot-fm",
+    );
+  });
+
   it("attaches full-page error boundaries to public standalone routes and labels initial loading for Linger", () => {
     const routes = createAppRoutes(
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),

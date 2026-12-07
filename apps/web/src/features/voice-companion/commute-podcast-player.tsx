@@ -1169,6 +1169,25 @@ export function CommutePodcastPlayer({
                 <span>{formatTimeMs(manifest.totalDurationMs)}</span>
               </div>
 
+              {manifest.audioFormat === "script_only" ? (
+                <div className="mt-3" data-testid="briefing-script-only-notice">
+                  <FormFeedback tone="info">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{t(m.briefingScriptOnlyNotice)}</span>
+                      {tenantId && inRouter ? (
+                        <Link
+                          className="inline-flex items-center gap-1 font-medium text-primary underline-offset-4 hover:underline"
+                          to={`/t/${tenantId}/settings/voice`}
+                        >
+                          <span>{t(m.openVoiceSettingsLink)}</span>
+                          <Icon icon={ArrowRight01Icon} size={12} />
+                        </Link>
+                      ) : null}
+                    </div>
+                  </FormFeedback>
+                </div>
+              ) : null}
+
               {showAutoplayBlocked ? (
                 <div
                   className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"

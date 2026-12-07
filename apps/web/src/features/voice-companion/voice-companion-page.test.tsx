@@ -1,27 +1,27 @@
 import { requestUrlText } from "@linger/service-kit";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  resetLocalAiLabEnabledForTest,
+  setLocalAiLabEnabled,
+} from "@/features/settings/local-ai-lab-toggle";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { createVoiceCompanionClient } from "./api";
-import type {
-  BriefingSessionView,
-  MeetingCoachStateSnapshot,
-  VoiceRegistrySnapshot,
-} from "./types";
+import type { BriefingSessionView, MeetingCoachStateSnapshot } from "./types";
 import { BriefingRoutePage, VoiceCompanionPage } from "./voice-companion-page";
 
 function createQueryClient(): QueryClient {
@@ -36,33 +36,15 @@ function createQueryClient(): QueryClient {
 afterEach(() => {
   cleanup();
   resetLanguageForTest();
+  setLocalAiLabEnabled(false);
+  resetLocalAiLabEnabledForTest();
   vi.restoreAllMocks();
 });
 
 describe("VoiceCompanionPage", () => {
-  it("hydrates from the typed API client, switches tabs, mutates state, and never touches browser Web Storage", async () => {
+  it("hydrates the 2-tab workspace, gates Meeting Coach behind Local AI Lab, and never touches browser Web Storage", async () => {
     const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
-
-    let voicesState: VoiceRegistrySnapshot = {
-      profiles: [
-        {
-          id: "vp-main",
-          name: "My Clone",
-          role: "another_me",
-          referenceAudioPath: "/local/voices/clips/vp-main.wav",
-          sampleRateHz: 24_000,
-          durationSec: 10,
-          qualityScore: 95,
-          createdAt: "2026-12-02T08:00:00.000Z",
-        },
-      ],
-      assignments: {
-        another_me: "vp-main",
-        podcast_host: "vp-main",
-        co_host: null,
-      },
-    };
 
     let briefingState: BriefingSessionView | null = null;
     let coachState: MeetingCoachStateSnapshot = {
@@ -100,9 +82,6 @@ describe("VoiceCompanionPage", () => {
           ? (JSON.parse(init.body) as Record<string, unknown>)
           : {};
 
-      if (method === "GET" && url.pathname.endsWith("/voices")) {
-        return new Response(JSON.stringify(voicesState), { status: 200 });
-      }
       if (method === "GET" && url.pathname.endsWith("/briefings/latest")) {
         return new Response(JSON.stringify({ briefing: briefingState }), {
           status: 200,
@@ -120,18 +99,18 @@ describe("VoiceCompanionPage", () => {
             targetDurationSec: 240,
             audioFormat: "script_only",
             voiceProfiles: {
-              hostProfileId: "vp-main",
+              hostProfileId: null,
               coHostProfileId: null,
-              anotherMeProfileId: "vp-main",
+              anotherMeProfileId: null,
             },
             chapters: [
               {
                 chapterId: "ch_1",
                 index: 0,
                 title: "Opening Catch-Up",
-                speaker: "My Clone",
+                speaker: "Another Me",
                 speakerRole: "podcast_host",
-                voiceProfileId: "vp-main",
+                voiceProfileId: null,
                 text: "Good morning! Here is your commute summary.",
                 startMs: 0,
                 endMs: 120_000,
@@ -175,20 +154,6 @@ describe("VoiceCompanionPage", () => {
           status: 200,
         });
       }
-      if (method === "DELETE" && url.pathname.endsWith("/voices/vp-main")) {
-        voicesState = {
-          profiles: [],
-          assignments: { another_me: null, podcast_host: null, co_host: null },
-        };
-        return new Response(
-          JSON.stringify({
-            deleted: true,
-            id: "vp-main",
-            assignments: voicesState.assignments,
-          }),
-          { status: 200 },
-        );
-      }
 
       return new Response(
         JSON.stringify({
@@ -210,23 +175,51 @@ describe("VoiceCompanionPage", () => {
 
     render(
       <QueryClientProvider client={queryClient}>
-        <VoiceCompanionPage client={client} scope="test-companion" />
+        <MemoryRouter initialEntries={["/t/tenant-a/briefing?tab=studio"]}>
+          <Routes>
+            <Route
+              element={
+                <VoiceCompanionPage client={client} scope="test-companion" />
+              }
+              path="/t/:tenantId/briefing"
+            />
+          </Routes>
+        </MemoryRouter>
       </QueryClientProvider>,
     );
 
-    // Initial hydration renders empty briefing + live meeting coach card.
+    // Retired ?tab=studio falls back to Commute Briefing; Voice Studio tab is gone and Meeting Coach is hidden by default.
     expect(
       await screen.findByText("No commute briefing generated yet"),
     ).toBeInTheDocument();
-    expect(screen.getByText("ARR")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Voice Studio" })).toBeNull();
+    expect(screen.queryByText("Live Meeting Coach")).toBeNull();
 
-    // Generate a commute briefing and verify script view appears.
+    // Generate a script_only briefing and verify transcript + Voice settings setup link appear.
     fireEvent.click(screen.getByRole("button", { name: "Generate briefing" }));
     expect(
       await screen.findByText("Good morning! Here is your commute summary."),
     ).toBeInTheDocument();
+    const fallbackNotice = screen.getByTestId("briefing-script-only-notice");
+    expect(fallbackNotice).toBeVisible();
+    const voiceSettingsLink = screen.getByRole("link", {
+      name: "Open Voice settings",
+    });
+    expect(voiceSettingsLink).toHaveAttribute(
+      "href",
+      "/t/tenant-a/settings/voice",
+    );
 
-    // Pin the meeting coach card and toggle quiet mode.
+    // Ensure browser Web Storage was never read or written during render.
+    expect(getItemSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    // Enabling Local AI Lab surfaces the experimental Meeting Coach sidebar and lets cards be pinned/muted.
+    act(() => {
+      setLocalAiLabEnabled(true);
+    });
+    expect(await screen.findByText("ARR")).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "Pin to notes" }));
     await waitFor(() => {
       expect(
@@ -238,17 +231,6 @@ describe("VoiceCompanionPage", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Quiet" })).toBeInTheDocument();
     });
-
-    // Switch to Voice Studio tab and verify cloned profile is listed.
-    fireEvent.click(screen.getByRole("tab", { name: "Voice Studio" }));
-    const profilesSection = await screen.findByRole("region", {
-      name: "Saved Voice Profiles",
-    });
-    expect(within(profilesSection).getByText("My Clone")).toBeInTheDocument();
-
-    // Ensure browser Web Storage was never read or written by this feature.
-    expect(getItemSpy).not.toHaveBeenCalled();
-    expect(setItemSpy).not.toHaveBeenCalled();
   });
 
   it("hides the green local-audio badge when all endpoints fail and feeds real Pocket Notes into briefing generation", async () => {
@@ -778,7 +760,7 @@ describe("VoiceCompanionPage", () => {
                 chapterId: "ch_1",
                 index: 0,
                 title: "Overnight Recap",
-                speaker: zhCN.voiceCompanion.rolePodcastHost,
+                speaker: "Another Me",
                 speakerRole: "podcast_host",
                 voiceProfileId: null,
                 text: "All overnight builds succeeded cleanly.",
@@ -811,7 +793,7 @@ describe("VoiceCompanionPage", () => {
           chapterId: "ch_1",
           chapterIndex: 0,
           chapterTitle: "Overnight Recap",
-          chapterSpeaker: zhCN.voiceCompanion.rolePodcastHost,
+          chapterSpeaker: "Another Me",
           chapterExcerpt: "All overnight builds succeeded cleanly.",
           userUtterance:
             typeof body.utterance === "string" ? body.utterance : "",

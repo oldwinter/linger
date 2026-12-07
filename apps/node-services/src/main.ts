@@ -8,6 +8,7 @@ import {
   type JsonLogger,
 } from "@linger/service-kit/node";
 
+import type { CompanionLocalTtsSynthesizer } from "./companion-local-tts.js";
 import type { Flashback } from "./flashback.js";
 import type { ModelCall } from "./runtime-model-call.js";
 import { startHttpHost, type HttpHost } from "./http-host.js";
@@ -55,6 +56,7 @@ interface RoleHost extends ProcessControl {
   readonly seams: {
     flashback?: Flashback;
     modelCall?: ModelCall;
+    companionLocalTts?: CompanionLocalTtsSynthesizer;
     hybridRouterBridge?: HybridRouterRuntimeBridge;
   };
   /** Replaces the Agent Service's Room request timeout in process tests. */
@@ -98,9 +100,11 @@ const roles = {
         : {}),
     });
     host.seams.modelCall = agent.modelCall;
+    host.seams.companionLocalTts = agent.companionLocalTts;
     return {
       stop: async () => {
         host.seams.modelCall = undefined;
+        host.seams.companionLocalTts = undefined;
         await agent.stop();
       },
     };
@@ -112,6 +116,7 @@ const roles = {
     (await import("./voice/service.js")).startVoiceService({
       logger: host.logger,
       http: requireHttp(host),
+      synthesizeLocalTts: () => host.seams.companionLocalTts,
     }),
   // The Document Runtime keeps its own port on its own worker thread and logs
   // from that thread; the host logger only records the thread's restarts.
