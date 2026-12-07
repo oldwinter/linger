@@ -883,7 +883,7 @@ describe("AmbientRecallPage", () => {
     });
   });
 
-  it("wraps sentinel and recall toggle switches in accessible touch targets and aligns zh-CN My Rules heading", async () => {
+  it("wraps sentinel and recall toggle switches in accessible touch targets and uses a distinct Local Trigger Rules heading", async () => {
     const { api } = createFakeAmbientRecallApi({
       sentinelEnabled: true,
       recallEnabled: true,
@@ -897,6 +897,10 @@ describe("AmbientRecallPage", () => {
       expect(toggle).not.toHaveClass("h-5", "w-9");
     }
 
+    expect(
+      screen.getByRole("heading", { name: "Local Trigger Rules" }),
+    ).toBeVisible();
+
     fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
     const recallSwitch = await screen.findByRole("switch", {
       name: "Enable Local Screen Recall",
@@ -909,7 +913,32 @@ describe("AmbientRecallPage", () => {
     );
     expect(recallSwitch).not.toHaveClass("h-5", "w-9");
 
-    expect(zhCN.ambientRecall.rulesHeading).toContain(zhCN.settings.myRules);
+    // Distinct from Settings > My Rules so navigation labels do not collide.
+    expect(zhCN.ambientRecall.rulesHeading).not.toContain(
+      zhCN.settings.myRules,
+    );
     expect(zhCN.ambientRecall.rulesHeading).not.toContain("My Rules");
+    expect(zhCN.ambientRecall.rulesHeading).toBe(
+      "\u672c\u673a\u89e6\u53d1\u89c4\u5219",
+    );
+  });
+
+  it("hides Pause 30m when Screen Recall is off and reveals it once enabled", async () => {
+    const { api } = createFakeAmbientRecallApi({
+      sentinelEnabled: false,
+      recallEnabled: false,
+    });
+    renderPage({ api, initialTab: "screen-recall" });
+
+    const recallSwitch = await screen.findByRole("switch", {
+      name: "Enable Local Screen Recall",
+    });
+    expect(recallSwitch).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByRole("button", { name: "Pause 30m" })).toBeNull();
+
+    fireEvent.click(recallSwitch);
+    expect(
+      await screen.findByRole("button", { name: "Pause 30m" }),
+    ).toBeVisible();
   });
 });

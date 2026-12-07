@@ -67,9 +67,7 @@ function parseWorkspaceTab(raw: string | null): PrimaryWorkspaceTab {
 type ServerBriefingContext =
   components["schemas"]["VoiceCompanionBriefingContextResponse"];
 
-const MORNING_ROUTINE_NAME = "Morning Commute Briefing";
-const MORNING_ROUTINE_INSTRUCTION =
-  "Pre-generate today's morning commute briefing from unread Room activity, calendar events, meeting follow-ups, Pocket Notes, and Look Around highlights so it is ready before commute.";
+const CANONICAL_MORNING_ROUTINE_NAME = "Morning Commute Briefing";
 
 export interface VoiceCompanionPageProps {
   /** Injectable client override for embedded hosts or unit tests. */
@@ -200,13 +198,21 @@ function mapPocketNotesFallback(
 
 function findMorningBriefingRoutine(
   routines: readonly TeamHubRoutine[] | undefined,
+  localizedName: string,
 ): TeamHubRoutine | undefined {
-  return routines?.find(
-    (routine) =>
-      routine.name.trim().toLowerCase() ===
-        MORNING_ROUTINE_NAME.toLowerCase() ||
-      routine.instruction.toLowerCase().includes("morning commute briefing"),
-  );
+  const normalizedLocalizedName = localizedName.trim().toLowerCase();
+  return routines?.find((routine) => {
+    const nameLower = routine.name.trim().toLowerCase();
+    const instructionLower = routine.instruction.toLowerCase();
+    return (
+      nameLower === CANONICAL_MORNING_ROUTINE_NAME.toLowerCase() ||
+      (normalizedLocalizedName.length > 0 &&
+        nameLower === normalizedLocalizedName) ||
+      instructionLower.includes("morning commute briefing") ||
+      (normalizedLocalizedName.length > 0 &&
+        instructionLower.includes(normalizedLocalizedName))
+    );
+  });
 }
 
 function formatError(error: unknown): string | null {
@@ -326,15 +332,22 @@ function VoiceCompanionPageContent({
     retry: false,
   });
 
+  const localizedMorningRoutineName = t(m.morningRoutineName);
+  const localizedMorningRoutineInstruction = t(m.morningRoutineInstruction);
+
   const existingMorningRoutine = useMemo(
-    () => findMorningBriefingRoutine(routinesQuery.data),
-    [routinesQuery.data],
+    () =>
+      findMorningBriefingRoutine(
+        routinesQuery.data,
+        localizedMorningRoutineName,
+      ),
+    [localizedMorningRoutineName, routinesQuery.data],
   );
 
   const scheduleMorningRoutineMutation = useMutation({
     mutationFn: async () => {
       if (!runtime || !anotherMeRoomId) {
-        throw new Error("Another Me room is unavailable in this workspace.");
+        throw new Error(t(m.anotherMeUnavailableError));
       }
       // Recheck existing routines before creating to prevent duplicates.
       const latest = await teamHubData(
@@ -342,7 +355,10 @@ function VoiceCompanionPageContent({
           params: { path: { roomId: anotherMeRoomId } },
         }),
       );
-      const existing = findMorningBriefingRoutine(latest.items);
+      const existing = findMorningBriefingRoutine(
+        latest.items,
+        localizedMorningRoutineName,
+      );
       if (existing) {
         if (!existing.enabled) {
           await teamHubData(
@@ -368,8 +384,8 @@ function VoiceCompanionPageContent({
         runtime.client.api.POST("/v0/rooms/{roomId}/routines", {
           params: { path: { roomId: anotherMeRoomId } },
           body: {
-            name: MORNING_ROUTINE_NAME,
-            instruction: MORNING_ROUTINE_INSTRUCTION,
+            name: localizedMorningRoutineName,
+            instruction: localizedMorningRoutineInstruction,
             mention_actor_id: anotherMeQuery.data?.agent_actor_id,
             cadence: {
               kind: "daily",
@@ -461,9 +477,7 @@ function VoiceCompanionPageContent({
               }),
             ));
           if (!anotherMe.room_id) {
-            throw new Error(
-              "Another Me room is unavailable in this workspace.",
-            );
+            throw new Error(t(m.anotherMeUnavailableError));
           }
           const content = createTeamHubMessageContent({
             files: [],
@@ -589,10 +603,6 @@ function VoiceCompanionPageContent({
     },
   ];
 
-  const privacyHost =
-    coachQuery.data?.privacy.asrEndpointHost ??
-    FALLBACK_COACH_STATE.privacy.asrEndpointHost;
-
   const isLoadingInitial = showMeetingCoach
     ? briefingQuery.isLoading && coachQuery.isLoading
     : briefingQuery.isLoading;
@@ -678,13 +688,16 @@ function VoiceCompanionPageContent({
         {allErrored ? (
           <StatusPill tone="danger">{t(m.serviceUnavailableBadge)}</StatusPill>
         ) : (
-          <div className="inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-2xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1.5 text-xs font-medium text-(--app-status-success-text) sm:rounded-full sm:py-1">
+          <div
+            className="inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-2xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1.5 text-xs font-medium text-(--app-status-success-text) sm:rounded-full sm:py-1"
+            data-testid="local-only-privacy-badge"
+          >
             <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
               <Icon className="shrink-0" icon={Shield01Icon} size={14} />
               <span>{t(m.localPrivacyBadge)}</span>
             </span>
             <span className="min-w-0 opacity-75 [overflow-wrap:anywhere]">
-              {t(m.localPrivacyDetail, { host: privacyHost })}
+              {t(m.localPrivacyDetail)}
             </span>
           </div>
         )}

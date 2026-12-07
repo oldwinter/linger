@@ -62,7 +62,7 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
     "Every dropped and classified event ran locally at zero cloud cost.",
 
   // Rules
-  rulesHeading: "Compiled Rules (My Rules)",
+  rulesHeading: "Local Trigger Rules",
   rulesEmpty:
     "No ambient rules yet. Add a natural-language condition below to compile local matchers.",
   addRuleHeading: "Add Rule",

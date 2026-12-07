@@ -490,7 +490,17 @@ describe("ModelArenaForgePage", () => {
     expect(
       screen.getByText("Scrub all credentials before dataset creation."),
     ).toBeInTheDocument();
-    expect(screen.getByText("Cadence")).toBeInTheDocument();
+    const synthesis = document.querySelector("[data-debate-synthesis]")!;
+    expect(within(synthesis as HTMLElement).getByText("Cadence")).toBeVisible();
+    expect(
+      within(synthesis as HTMLElement).getByText("Sharp PM:"),
+    ).toBeVisible();
+    expect(
+      within(synthesis as HTMLElement).getByText("Cost Controller:"),
+    ).toBeVisible();
+    expect(
+      within(synthesis as HTMLElement).queryByText(/sharp_pm|cost_controller/),
+    ).toBeNull();
     expect(
       screen.getByText("Nightly updates keep user habits fresh."),
     ).toBeInTheDocument();
@@ -1122,5 +1132,39 @@ describe("ModelArenaForgePage", () => {
       zhCN.settings.myRules,
     );
     expect(zhCN.modelArenaForge.forgeSourceRules).not.toContain("My Rules");
+  });
+
+  it("maps debate divergence personaIds to localized display names in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    fireEvent.change(
+      screen.getByLabelText(zhCN.modelArenaForge.debateTopicLabel),
+      { target: { value: "Nightly vs weekly personal LoRA" } },
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.modelArenaForge.debateStart }),
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector("[data-debate-synthesis]")).not.toBeNull();
+    });
+    const synthesis = document.querySelector(
+      "[data-debate-synthesis]",
+    ) as HTMLElement;
+    expect(
+      within(synthesis).getByText(
+        `${zhCN.modelArenaForge.personaSharpPmName}:`,
+      ),
+    ).toBeVisible();
+    expect(
+      within(synthesis).getByText(
+        `${zhCN.modelArenaForge.personaCostControllerName}:`,
+      ),
+    ).toBeVisible();
+    expect(
+      within(synthesis).queryByText(/sharp_pm|cost_controller/),
+    ).toBeNull();
   });
 });

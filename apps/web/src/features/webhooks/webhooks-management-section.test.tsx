@@ -567,4 +567,62 @@ describe("WebhooksManagementSection", () => {
       resetLanguageForTest();
     }
   });
+
+  it("confirms inline filter chip removal with a last-rule warning and enlarged hit target", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let endpoint = makeEndpoint({ tenant_id: runtime.seed.tenant.id });
+    const patchCalls = vi.fn();
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [endpoint],
+    }));
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      ({ body }) => {
+        patchCalls(body);
+        const patch = body as { filters?: WebhookEndpoint["filters"] };
+        endpoint = {
+          ...endpoint,
+          ...(patch.filters ? { filters: patch.filters } : {}),
+        };
+        return endpoint;
+      },
+    );
+
+    renderWebhooks(runtime);
+    expect(await screen.findByText("GitHub PR reviews")).toBeVisible();
+
+    const removeChipBtn = screen.getByRole("button", {
+      name: "Remove rule action",
+    });
+    expect(removeChipBtn).toHaveClass("size-9", "sm:size-7");
+
+    // Clicking the chip x button opens a ConfirmDialog warning that removing
+    // the last filter reverts the webhook to accepting all signed events.
+    fireEvent.click(removeChipBtn);
+    expect(patchCalls).not.toHaveBeenCalled();
+
+    const dialog = screen.getByRole("dialog", { name: "Remove filter rule?" });
+    expect(dialog).toHaveTextContent(/last filter rule/i);
+    expect(dialog).toHaveTextContent(/accepting all signed events/i);
+
+    // Canceling leaves the rule intact.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(patchCalls).not.toHaveBeenCalled();
+    expect(screen.getByText(/action = opened/)).toBeVisible();
+
+    // Confirming removes the rule.
+    fireEvent.click(removeChipBtn);
+    const secondDialog = screen.getByRole("dialog", {
+      name: "Remove filter rule?",
+    });
+    fireEvent.click(
+      within(secondDialog).getByRole("button", { name: "Remove rule" }),
+    );
+
+    await waitFor(() => expect(patchCalls).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/action = opened/)).toBeNull();
+    expect(screen.getByText("All signed events accepted")).toBeVisible();
+  });
 });

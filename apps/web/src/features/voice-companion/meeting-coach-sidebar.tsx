@@ -5,7 +5,6 @@ import {
   Notification01Icon,
   NotificationOff01Icon,
   PinIcon,
-  Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useState } from "react";
 
@@ -118,24 +117,6 @@ export function MeetingCoachSidebar({
       className="flex flex-col gap-3.5 rounded-xl border border-app-border bg-app-surface p-4 shadow-sm"
       data-voice-companion-section="meeting-coach-sidebar"
     >
-      {/* Strict local privacy shield */}
-      <div
-        className="flex items-start gap-2.5 rounded-lg border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2.5 text-(--app-status-success-text)"
-        data-testid="local-only-privacy-badge"
-      >
-        <Icon className="mt-0.5 shrink-0" icon={Shield01Icon} size={16} />
-        <div className="min-w-0">
-          <p className="text-xs font-semibold [text-wrap:balance]">
-            {t(m.localPrivacyBadge)}
-          </p>
-          <p className="mt-0.5 text-xs opacity-90">
-            {t(m.coachPrivacyDescription, {
-              host: state.privacy.asrEndpointHost,
-            })}
-          </p>
-        </div>
-      </div>
-
       {/* Header + Quiet / Active toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>

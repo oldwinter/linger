@@ -194,6 +194,9 @@ describe("VoiceCompanionPage", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Voice Studio" })).toBeNull();
     expect(screen.queryByText("Live Meeting Coach")).toBeNull();
+    // Renders exactly one local-audio privacy badge in the header without raw 127.0.0.1 jargon.
+    expect(screen.getAllByTestId("local-only-privacy-badge")).toHaveLength(1);
+    expect(screen.queryByText(/127\.0\.0\.1/)).toBeNull();
 
     // Generate a script_only briefing and verify transcript + Voice settings setup link appear.
     fireEvent.click(screen.getByRole("button", { name: "Generate briefing" }));

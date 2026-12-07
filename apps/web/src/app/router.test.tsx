@@ -609,6 +609,42 @@ describe("Web app route contract", () => {
     const shellRoute = await roomShellLoader.loadRoomShellRoute();
     expect(shellRoute.Component).toBeTypeOf("function");
   });
+
+  it("redirects retired /settings/voice-companion to /briefing while preserving query parameters", async () => {
+    const routes = createAppRoutes(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      createTestTeamHubRuntime(),
+    );
+    const matches = matchRoutes(
+      routes,
+      "/t/tenant-a/settings/voice-companion?tab=studio",
+    );
+    const leaf = matches?.at(-1)?.route;
+    expect(leaf?.path).toBe("voice-companion");
+    expect(leaf?.loader).toBeTypeOf("function");
+
+    let thrown: unknown;
+    try {
+      await (leaf!.loader as LoaderFunction)({
+        context: new RouterContextProvider(),
+        params: { tenantId: "tenant-a" },
+        pattern: "voice-companion",
+        request: new Request(
+          "http://localhost/t/tenant-a/settings/voice-companion?tab=studio",
+        ),
+        url: new URL(
+          "http://localhost/t/tenant-a/settings/voice-companion?tab=studio",
+        ),
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(Response);
+    expect((thrown as Response).headers.get("Location")).toBe(
+      "/t/tenant-a/briefing?tab=studio",
+    );
+  });
 });
 
 function routePaths() {

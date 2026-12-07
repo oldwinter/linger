@@ -305,29 +305,31 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
         {/* Panic Controls & Retention TTL Bar */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3">
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              aria-pressed={paused}
-              loading={pauseRecall.isPending || resumeRecall.isPending}
-              onClick={() => {
-                setMutationError(null);
-                if (paused) {
-                  resumeRecall.mutate(undefined, {
-                    onError: reportMutationError,
-                  });
-                } else {
-                  pauseRecall.mutate(THIRTY_MINUTES_MS, {
-                    onError: reportMutationError,
-                  });
-                }
-              }}
-              size="compact"
-              tone="secondary"
-            >
-              {pauseRecall.isPending || resumeRecall.isPending ? null : (
-                <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
-              )}
-              {paused ? t(m.recallResume) : t(m.recallPause30m)}
-            </Button>
+            {config.enabled ? (
+              <Button
+                aria-pressed={paused}
+                loading={pauseRecall.isPending || resumeRecall.isPending}
+                onClick={() => {
+                  setMutationError(null);
+                  if (paused) {
+                    resumeRecall.mutate(undefined, {
+                      onError: reportMutationError,
+                    });
+                  } else {
+                    pauseRecall.mutate(THIRTY_MINUTES_MS, {
+                      onError: reportMutationError,
+                    });
+                  }
+                }}
+                size="compact"
+                tone="secondary"
+              >
+                {pauseRecall.isPending || resumeRecall.isPending ? null : (
+                  <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+                )}
+                {paused ? t(m.recallResume) : t(m.recallPause30m)}
+              </Button>
+            ) : null}
 
             <Button
               data-voice-risk="never"

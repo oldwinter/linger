@@ -69,6 +69,10 @@ const notActions: Record<string, string> = {
     "folds the inline revision diff in place; it closes nothing",
   "/src/features/settings/direct-connection-section.tsx: phones.tailscaleHideGuide":
     "folds the Tailscale setup guide in place; it closes nothing",
+  "/src/features/privacy-router/privacy-shield-popover.tsx: privacyRouter.policyModeStandard":
+    "raises or preserves privacy protection; 'block private keys' describes local secret redaction, not a destructive block action",
+  "/src/features/privacy-router/privacy-shield-popover.tsx: privacyRouter.policyModeStrict":
+    "raises privacy protection to the strictest level; 'Block high-risk credentials & keys' describes local secret blocking, not a destructive block action",
   "/src/features/wiki/wiki-refresh-status.tsx: wiki.diagHideDetails":
     "folds the inline refresh diagnostics panel in place; it closes nothing",
 };
