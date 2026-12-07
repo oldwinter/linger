@@ -5906,6 +5906,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/local-arena/guard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Read the live 24 GB unified-memory guard status for /jury multi-persona debates.
+     * @description Proxies the host-owner-scoped local-arena guard status from node-services so Web, Desktop, and companion UIs can inspect active debate counts, concurrency ceilings, and estimated KV memory budgets before starting a /jury run.
+     */
+    get: operations["getLocalArenaGuard"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/local-arena/debates": {
     parameters: {
       query?: never;
@@ -7034,6 +7054,28 @@ export interface paths {
     head?: never;
     /** Update metadata, size preset, summary, or Desktop pin state of a pinned live card. */
     patch: operations["updatePinnedWidget"];
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/jury-verdicts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Commit one validated /jury verdict as a single collapsed card Message in a Room.
+     * @description Accepts a structured JuryVerdictCard (schema_version 1), validates all bounds and enums, scans for obvious secret patterns, and posts a single idempotent conversation Message into the Room (no multi-turn chat spam). Every field in the optional html_card fragment is server-escaped with zero untrusted client HTML accepted.
+     */
+    post: operations["postRoomJuryVerdict"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
 }
@@ -14457,6 +14499,25 @@ export interface components {
     SavingsReferenceModelRequest: {
       model_id: string;
     };
+    /** @description Live 24 GB unified-memory guard status reported by local-arena. */
+    JuryMemoryGuardStatus: {
+      /** Format: int64 */
+      host_total_memory_bytes: number;
+      constrained_16gb: boolean;
+      constrained_24gb: boolean;
+      max_active_debates: number;
+      active_debates: number;
+      max_concurrency: number;
+      max_distinct_local_models: number | null;
+      /** Format: int64 */
+      active_local_model_bytes: number;
+      heavy_model_single_concurrency: boolean;
+      default_max_tokens_per_turn: number;
+      hard_max_tokens_per_turn: number;
+      default_max_total_tokens: number;
+      hard_max_total_tokens: number;
+      estimated_kv_budget_ceiling_mib: number;
+    };
     JsonObjectPayload: {
       [key: string]: unknown;
     };
@@ -15251,6 +15312,112 @@ export interface components {
       size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
       desktop_pinned?: boolean;
       summary_json?: components["schemas"]["PinnedWidgetSummary"];
+    };
+    /**
+     * @description Execution topology enforced by the 24 GB local memory guard.
+     * @enum {string}
+     */
+    JuryMode:
+      | "single_local_multi_persona"
+      | "hybrid_local_plus_cloud"
+      | "multi_local";
+    /**
+     * @description Overall verdict lamp synthesized across jurors.
+     * @enum {string}
+     */
+    JuryVerdictLabel: "consensus" | "split" | "caution";
+    JuryVerdictTallies: {
+      support: number;
+      caution: number;
+      oppose: number;
+      abstain: number;
+    };
+    /**
+     * @description Execution provider backing an individual juror persona.
+     * @enum {string}
+     */
+    JuryPersonaProvider: "local" | "cloud";
+    /**
+     * @description Structured stance cast by one juror during synthesis.
+     * @enum {string}
+     */
+    JuryVoteStance: "support" | "caution" | "oppose" | "abstain";
+    /**
+     * @description Lamp color derived from stance for compact card rendering.
+     * @enum {string}
+     */
+    JuryVoteLight: "green" | "amber" | "red" | "neutral";
+    JuryJurorVerdict: {
+      persona_id: string;
+      name: string;
+      role_label: string;
+      model_id: string;
+      provider: components["schemas"]["JuryPersonaProvider"];
+      stance: components["schemas"]["JuryVoteStance"];
+      light: components["schemas"]["JuryVoteLight"];
+      headline: string;
+      latency_ms: number;
+    };
+    JuryDivergencePosition: {
+      personaId: string;
+      stance: string;
+    };
+    JuryDivergence: {
+      topic: string;
+      positions: components["schemas"]["JuryDivergencePosition"][];
+    };
+    /**
+     * @description Whether moderator synthesis parsed structured JSON cleanly or fell back.
+     * @enum {string}
+     */
+    JuryParseMode: "structured" | "fallback";
+    JuryVerdictMemoryGuard: {
+      constrained_24gb: boolean;
+      max_active_debates: number;
+      effective_concurrency: number;
+      active_local_model_id: string | null;
+      multi_local_blocked: boolean;
+      shared_prefix_cache_enabled: boolean;
+      estimated_kv_delta_mib: number;
+    };
+    /** @description Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output. */
+    JuryVerdictCard: {
+      /** @enum {integer} */
+      schema_version: 1;
+      debate_id: string;
+      topic: string;
+      jury_mode: components["schemas"]["JuryMode"];
+      summary: string;
+      verdict_label: components["schemas"]["JuryVerdictLabel"];
+      tallies: components["schemas"]["JuryVerdictTallies"];
+      jurors: components["schemas"]["JuryJurorVerdict"][];
+      consensus: string[];
+      divergences: components["schemas"]["JuryDivergence"][];
+      recommended_next_steps: string[];
+      rounds_completed: number;
+      total_tokens: number;
+      budget_exhausted: boolean;
+      parse_mode: components["schemas"]["JuryParseMode"];
+      memory_guard: components["schemas"]["JuryVerdictMemoryGuard"];
+      details_collapsed_by_default: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** @description Optional count of entities redacted by the Privacy Airlock during hybrid jury calls. */
+      airlock_redacted_count?: number;
+    };
+    /**
+     * @description Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+     * @enum {string}
+     */
+    RoomJuryVerdictFormat: "html_card" | "text_summary";
+    PostRoomJuryVerdictRequest: {
+      verdict_card: components["schemas"]["JuryVerdictCard"];
+      format?: components["schemas"]["RoomJuryVerdictFormat"];
+    };
+    PostRoomJuryVerdictResponse: {
+      message: components["schemas"]["Message"];
+      verdict_card: components["schemas"]["JuryVerdictCard"];
+      format: components["schemas"]["RoomJuryVerdictFormat"];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -26054,6 +26221,29 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  getLocalArenaGuard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live /jury memory guard limits and active usage. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JuryMemoryGuardStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   runLocalArenaDebate: {
     parameters: {
       query?: never;
@@ -28010,6 +28200,50 @@ export interface operations {
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
       /** @description Structured summary_json was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  postRoomJuryVerdict: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        roomId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PostRoomJuryVerdictRequest"];
+      };
+    };
+    responses: {
+      /** @description Single collapsed /jury verdict Message committed to the Room. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PostRoomJuryVerdictResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Verdict payload blocked because potential credentials were detected. */
       422: {
         headers: {
           [name: string]: unknown;
