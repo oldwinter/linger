@@ -103,7 +103,16 @@ describe("buildTrainingCommandSpec and parseTrainingProgressLine", () => {
     expect(mlxSpec.args.slice(0, 2)).toEqual(["-m", "mlx_lm.lora"]);
     expect(mlxSpec.args).toContain("--train");
     expect(mlxSpec.args).toContain("--iters");
+    expect(mlxSpec.args).toContain("--grad-checkpoint");
     expect(mlxSpec.env.HF_HUB_OFFLINE).toBe("1");
+
+    const mlxNoCheckpoint = buildTrainingCommandSpec(
+      makeJobConfig(rootDir, {
+        backend: "mlx",
+        hyperparameters: { gradCheckpoint: false },
+      }),
+    );
+    expect(mlxNoCheckpoint.args).not.toContain("--grad-checkpoint");
 
     const peftSpec = buildTrainingCommandSpec(
       makeJobConfig(rootDir, {

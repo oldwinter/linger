@@ -177,6 +177,16 @@ describe("mountLocalAiLabRoutes", () => {
       environment: env,
       storageRoot: dir,
       processRunner: wrappedRunner,
+      telemetryProvider: () => ({
+        powerSource: "ac",
+        activeInferenceSlots: 0,
+        activeUserSessions: 1,
+        userIdleSeconds: 900,
+        thermalState: "nominal",
+        freeMemoryBytes: 12 * 1024 ** 3,
+        totalMemoryBytes: 24 * 1024 ** 3,
+        observedAt: new Date().toISOString(),
+      }),
       stopTimeoutMs: 4_000,
     });
     httpHost.finishStartup();
@@ -372,6 +382,20 @@ describe("mountLocalAiLabRoutes", () => {
       // Single-local multi-persona `/jury` opts into oMLX shared-prefix KV caching
       // on juror turns by omitting X-oMLX-Cache-Store (Moderator synthesis keeps "off").
       expect(seenCacheStoreHeader).toBeUndefined();
+      // Active local inference blocks the LoRA idle gate while the debate call is in flight.
+      const gateWhileBusyRes = await fetch(
+        `${httpHost.url}/internal/v1/lora-forge/idle-gate`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(gateWhileBusyRes.status).toBe(200);
+      const gateWhileBusy = (await gateWhileBusyRes.json()) as {
+        permitted: boolean;
+        checks: { id: string; passed: boolean }[];
+      };
+      expect(gateWhileBusy.permitted).toBe(false);
+      expect(
+        gateWhileBusy.checks.find((check) => check.id === "idle_slots")?.passed,
+      ).toBe(false);
       const stopStartedAt = performance.now();
       await handle.stop();
       await httpHost.close();
