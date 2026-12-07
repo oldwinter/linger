@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +15,8 @@ import type {
   PrivacyRouterOverview,
 } from "@/features/privacy-router/api";
 import { MessageComposer } from "@/features/rooms/chat/message-composer";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   ComposerAirlockDraftBar,
@@ -198,12 +206,35 @@ beforeEach(() => {
 });
 
 describe("JuryVerdictCardView", () => {
-  it("renders traffic-light verdict, airlock badge, and collapsed details by default", () => {
+  it("renders traffic-light verdict, responsive tallies, footer telemetry, and collapsed details by default", () => {
     const { container } = render(<JuryVerdictCardView card={sampleCard} />);
     expect(screen.getByText("Adopt single-card verdicts?")).toBeInTheDocument();
     expect(screen.getAllByText("Consensus").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("Airlock masked 2")).toBeInTheDocument();
-    expect(screen.getByText("oMLX prefix cache")).toBeInTheDocument();
+
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText("Consensus")).toBeInTheDocument();
+    expect(
+      within(header).getByText("Single local · multi-persona"),
+    ).toBeInTheDocument();
+    expect(within(header).getByText("Airlock masked 2")).toBeInTheDocument();
+    expect(within(header).queryByText("oMLX prefix cache")).toBeNull();
+    expect(within(header).queryByText("1r · 510 tok")).toBeNull();
+
+    const tallies = container.querySelector(
+      '[data-jury-verdict-tallies="true"]',
+    )!;
+    expect(tallies).toHaveClass("grid-cols-2", "sm:grid-cols-4");
+
+    const telemetry = container.querySelector<HTMLElement>(
+      'footer[data-jury-verdict-telemetry="true"]',
+    )!;
+    expect(telemetry).not.toBeNull();
+    expect(within(telemetry).getByText("1r · 510 tok")).toBeInTheDocument();
+    expect(within(telemetry).getByText("KV +142 MiB")).toBeInTheDocument();
+    expect(
+      within(telemetry).getByText("oMLX prefix cache"),
+    ).toBeInTheDocument();
+
     const details = container.querySelector("details");
     expect(details).not.toBeNull();
     expect(details?.open).toBe(false);
@@ -348,6 +379,53 @@ describe("JuryComposerDialog", () => {
     });
     expect(screen.queryByText(/undefined|NaN/i)).not.toBeInTheDocument();
   });
+
+  it("autofocuses topic and supports IME-safe Cmd/Ctrl+Enter submission from topic and context textareas", async () => {
+    const runDebate = vi.fn().mockResolvedValue({
+      debateId: "deb_42",
+      topic: sampleCard.topic,
+      verdict_card: sampleCard,
+    });
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
+      runDebate,
+      postRoomVerdict: vi.fn(),
+    };
+
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Adopt single-card verdicts?"
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+
+    const topicInput = screen.getByLabelText("Topic or decision");
+    expect(topicInput).toHaveAttribute("data-autofocus", "");
+
+    // IME composing Cmd+Enter or keyCode 229 must not trigger deliberation.
+    fireEvent.keyDown(topicInput, {
+      isComposing: true,
+      key: "Enter",
+      metaKey: true,
+    });
+    fireEvent.keyDown(topicInput, {
+      ctrlKey: true,
+      key: "Enter",
+      keyCode: 229,
+    });
+    expect(runDebate).not.toHaveBeenCalled();
+
+    // Non-composing Ctrl+Enter from optional context triggers deliberation.
+    const contextInput = screen.getByLabelText("Optional context");
+    fireEvent.change(contextInput, {
+      target: { value: "Mobile-first layout" },
+    });
+    fireEvent.keyDown(contextInput, { ctrlKey: true, key: "Enter" });
+
+    await waitFor(() => expect(runDebate).toHaveBeenCalledTimes(1));
+  });
 });
 
 describe("ComposerPrivacyShield and dual-view previews", () => {
@@ -395,7 +473,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     );
   });
 
-  it("switches ComposerAirlockDraftBar and MessageAirlockDualViewBadge between masked and original views", () => {
+  it("switches ComposerAirlockDraftBar and MessageAirlockDualViewBadge cleanly without hover/click XOR inversion", () => {
     const preview = previewAirlockRedaction("Ping alice@example.com", {
       policyMode: "standard",
     });
@@ -405,9 +483,36 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
 
     const bar = container.querySelector('[data-airlock-draft-bar="true"]')!;
+    const previewBox = container.querySelector(
+      '[data-airlock-draft-preview="true"]',
+    )!;
+    const toggle = container.querySelector(
+      '[data-airlock-draft-toggle="true"]',
+    )!;
+
+    // Hovering the bar header/toggle must not flip the preview.
     fireEvent.mouseEnter(bar);
-    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
     fireEvent.mouseLeave(bar);
+
+    // Hovering the preview text peeks original, and leaving restores cloud-masked.
+    fireEvent.mouseEnter(previewBox);
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    fireEvent.mouseLeave(previewBox);
+    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+
+    // Clicking toggle pins original, and hovering the preview stays original (no XOR flip).
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    fireEvent.mouseEnter(previewBox);
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    fireEvent.mouseLeave(previewBox);
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+
+    // Clicking toggle again unpins cleanly back to cloud-masked.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
     unmount();
 
@@ -423,6 +528,112 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     });
     fireEvent.click(badge);
     expect(screen.getByText("Ping [EMAIL_1]")).toBeInTheDocument();
+  });
+
+  it("clamps the Privacy Shield popover within a narrow composer column without right-edge overflow", async () => {
+    const overview = makeOverview();
+    const client = makePrivacyClient(overview);
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1024,
+    });
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("message-composer-box")) {
+          return new DOMRect(300, 500, 420, 80);
+        }
+        if (
+          this.querySelector('[data-composer-privacy-shield-trigger="true"]')
+        ) {
+          return new DOMRect(560, 540, 96, 28);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      });
+
+    try {
+      const sentPreviewRecord = previewAirlockRedaction(
+        "Email bob@example.com",
+        { policyMode: "standard" },
+      );
+      recordVolatileAirlockMessage({
+        messageId: "msg_sent_narrow",
+        roomId: "room_narrow",
+        originalText: "Email bob@example.com",
+        preview: sentPreviewRecord,
+      });
+
+      const { container } = render(
+        wrap(
+          <div className="message-composer-box">
+            <ComposerPrivacyShield
+              client={client}
+              computerId="comp_1"
+              draftBody="Ping alice@example.com"
+              onOpenJury={vi.fn()}
+              roomId="room_narrow"
+              tenantId="tenant_1"
+            />
+          </div>,
+        ),
+      );
+
+      const trigger = await screen.findByRole("button", {
+        name: /Privacy Airlock and savings controls/i,
+      });
+      fireEvent.click(trigger);
+
+      const popover = container.querySelector<HTMLElement>(
+        '[data-composer-privacy-shield-popover="true"]',
+      )!;
+      expect(popover).not.toBeNull();
+      // Trigger sits at x=560 inside [300..720]; a 400px popover must shift left to x=320 (-240px).
+      expect(popover.style.left).toBe("-240px");
+      expect(popover.style.width).toBe("400px");
+
+      // Popover draft preview also avoids XOR inversion when pinned and hovered.
+      const popoverToggle = container.querySelector(
+        '[data-airlock-popover-draft-toggle="true"]',
+      )!;
+      const popoverPreview = container.querySelector<HTMLElement>(
+        '[data-airlock-popover-draft-preview="true"]',
+      )!;
+      fireEvent.click(popoverToggle);
+      expect(popoverToggle).toHaveAttribute("aria-pressed", "true");
+      expect(
+        within(popoverPreview).getByText("alice@example.com"),
+      ).toBeInTheDocument();
+      fireEvent.mouseEnter(popoverPreview);
+      expect(
+        within(popoverPreview).getByText("alice@example.com"),
+      ).toBeInTheDocument();
+
+      // Recent sent record preview also peeks on text hover and stays pinned without XOR flip.
+      const sentToggle = container.querySelector(
+        '[data-airlock-sent-toggle="true"]',
+      )!;
+      const sentPreview = container.querySelector<HTMLElement>(
+        '[data-airlock-sent-preview="true"]',
+      )!;
+      expect(sentPreview).toHaveTextContent("Email [EMAIL_1]");
+      fireEvent.mouseEnter(sentPreview);
+      expect(sentPreview).toHaveTextContent("Email bob@example.com");
+      fireEvent.mouseLeave(sentPreview);
+      expect(sentPreview).toHaveTextContent("Email [EMAIL_1]");
+      fireEvent.click(sentToggle);
+      expect(sentToggle).toHaveAttribute("aria-pressed", "true");
+      expect(sentPreview).toHaveTextContent("Email bob@example.com");
+      fireEvent.mouseEnter(sentPreview);
+      expect(sentPreview).toHaveTextContent("Email bob@example.com");
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: originalInnerWidth,
+      });
+    }
   });
 
   it("hides fake $0.00 hero and progress bar when monthly savings usage is zero", async () => {
@@ -501,5 +712,30 @@ describe("MessageComposer layered slash menu", () => {
     expect(onSelectJury).toHaveBeenCalledWith("");
     expect(onSend).not.toHaveBeenCalled();
     expect(editor).toHaveValue("");
+  });
+
+  it("localizes the default slash menu section heading when slashSectionLabel is omitted", async () => {
+    await setLanguage("zh-CN");
+    try {
+      render(
+        <MessageComposer
+          onSend={vi.fn()}
+          slashCommands={[
+            {
+              id: "jury",
+              command: "/jury",
+              title: "Local Jury",
+              description: "Run a verdict",
+              onSelect: vi.fn(),
+            },
+          ]}
+        />,
+      );
+      const editor = screen.getByRole("textbox");
+      fireEvent.change(editor, { target: { value: "/", selectionStart: 1 } });
+      expect(screen.getByText(zhCN.composer.roomActions)).toBeInTheDocument();
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

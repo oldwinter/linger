@@ -7,7 +7,14 @@ import {
   PlayIcon,
   ShieldAlertIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -307,6 +314,23 @@ export function JuryComposerDialog({
 
   const singleLocalLocked =
     guard?.max_distinct_local_models === 1 || Boolean(guard?.constrained_24gb);
+  const canRunDeliberation =
+    !isRunning &&
+    topicLen > 0 &&
+    !topicTooLong &&
+    selectedPresets.length >= MIN_JURY_PERSONAS;
+
+  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      if (canRunDeliberation) {
+        void handleRunJury();
+      }
+    }
+  }
 
   return (
     <ModalDialog
@@ -358,12 +382,7 @@ export function JuryComposerDialog({
               </Button>
             )}
             <Button
-              disabled={
-                isRunning ||
-                topicLen === 0 ||
-                topicTooLong ||
-                selectedPresets.length < MIN_JURY_PERSONAS
-              }
+              disabled={!canRunDeliberation}
               onClick={() => void handleRunJury()}
               size="compact"
               tone="primary"
@@ -510,13 +529,15 @@ export function JuryComposerDialog({
                 </span>
               </div>
               <textarea
-                className="min-h-20 w-full resize-y rounded-xl border border-border bg-background px-3 py-2 text-sm text-app-ink placeholder:text-app-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="min-h-20 w-full resize-y rounded-xl border border-border bg-background px-3 py-2 text-sm text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-autofocus=""
                 disabled={isRunning}
                 id={topicId}
                 onChange={(event) => {
                   setTopic(event.target.value);
                   if (errorText) setErrorText(null);
                 }}
+                onKeyDown={handleTextareaKeyDown}
                 placeholder={t(m.juryTopicPlaceholder)}
                 rows={3}
                 value={topic}
@@ -672,7 +693,7 @@ export function JuryComposerDialog({
                   {t(m.juryModelLabel)}
                 </label>
                 <input
-                  className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   disabled={isRunning}
                   id={localModelFieldId}
                   onChange={(event) => setLocalModelId(event.target.value)}
@@ -692,7 +713,7 @@ export function JuryComposerDialog({
                     {t(m.juryCloudModelLabel)}
                   </label>
                   <input
-                    className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     disabled={isRunning}
                     id={cloudModelFieldId}
                     onChange={(event) => setCloudModelId(event.target.value)}
@@ -712,10 +733,11 @@ export function JuryComposerDialog({
                 {t(m.juryContextLabel)}
               </label>
               <textarea
-                className="min-h-14 w-full resize-y rounded-xl border border-border bg-background px-3 py-1.5 text-xs text-app-ink placeholder:text-app-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="min-h-14 w-full resize-y rounded-xl border border-border bg-background px-3 py-1.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={isRunning}
                 id={contextId}
                 onChange={(event) => setContextText(event.target.value)}
+                onKeyDown={handleTextareaKeyDown}
                 placeholder={t(m.juryContextPlaceholder)}
                 rows={2}
                 value={contextText}

@@ -7,7 +7,15 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -126,7 +134,7 @@ export function ComposerAirlockDraftBar({
     return null;
   }
 
-  const showOriginal = hovered ? !pinnedOriginal : pinnedOriginal;
+  const showOriginal = pinnedOriginal || hovered;
   const hasBlocked = preview.blockedCount > 0;
 
   return (
@@ -138,8 +146,6 @@ export function ComposerAirlockDraftBar({
           : "border-(--app-status-success-border) bg-(--app-status-success-surface)",
       )}
       data-airlock-draft-bar="true"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5 font-medium">
@@ -169,7 +175,7 @@ export function ComposerAirlockDraftBar({
         <div className="flex items-center gap-1.5">
           <button
             aria-label={t(m.shieldBubbleToggleAria)}
-            aria-pressed={showOriginal}
+            aria-pressed={pinnedOriginal}
             className="rounded-full border border-border bg-background/90 px-2 py-0.5 text-[11px] font-medium text-app-ink transition-colors hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-airlock-draft-toggle="true"
             onClick={() => {
@@ -192,7 +198,12 @@ export function ComposerAirlockDraftBar({
           ) : null}
         </div>
       </div>
-      <div className="max-h-20 overflow-y-auto rounded-lg bg-background/80 px-2.5 py-1.5">
+      <div
+        className="max-h-20 overflow-y-auto rounded-lg bg-background/80 px-2.5 py-1.5"
+        data-airlock-draft-preview="true"
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+      >
         <RenderedDualViewText preview={preview} showOriginal={showOriginal} />
       </div>
       {preview.truncatedScan ? (
@@ -212,21 +223,18 @@ function SentRecordDualRow({
   const t = useT();
   const [pinnedOriginal, setPinnedOriginal] = useState(false);
   const [hovered, setHovered] = useState(false);
-  const showOriginal = hovered ? !pinnedOriginal : pinnedOriginal;
+  const showOriginal = pinnedOriginal || hovered;
 
   return (
-    <div
-      className="flex flex-col gap-1 rounded-lg border border-border/80 bg-muted/30 p-2 text-[11px]"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-    >
+    <div className="flex flex-col gap-1 rounded-lg border border-border/80 bg-muted/30 p-2 text-[11px]">
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium text-(--app-status-success-text) tabular-nums">
           {t(m.shieldBubbleBadge, { count: record.totalMasked })}
         </span>
         <button
-          aria-pressed={showOriginal}
+          aria-pressed={pinnedOriginal}
           className="rounded-full border border-border bg-background px-2 py-px text-[10px] font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-airlock-sent-toggle="true"
           onClick={() => {
             setPinnedOriginal((prev) => !prev);
             setHovered(false);
@@ -236,7 +244,12 @@ function SentRecordDualRow({
           {showOriginal ? t(m.shieldViewOriginal) : t(m.shieldViewCloud)}
         </button>
       </div>
-      <p className="line-clamp-3 whitespace-pre-wrap break-words font-mono text-[11px] text-app-muted">
+      <p
+        className="line-clamp-3 whitespace-pre-wrap break-words font-mono text-[11px] text-app-muted"
+        data-airlock-sent-preview="true"
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+      >
         {showOriginal ? record.originalText : record.redactedText}
       </p>
     </div>
@@ -369,9 +382,13 @@ export function ComposerPrivacyShield({
   const t = useT();
   const dialogId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const [open, setOpen] = useState(false);
+  const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(
+    undefined,
+  );
   const [activeTab, setActiveTab] = useState<ShieldPopoverTab>("airlock");
   const [draftShowOriginal, setDraftShowOriginal] = useState(false);
   const [draftHovered, setDraftHovered] = useState(false);
@@ -479,6 +496,58 @@ export function ComposerPrivacyShield({
     };
   }, [open]);
 
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopoverStyle(undefined);
+      return;
+    }
+
+    function updatePosition() {
+      if (typeof window === "undefined" || window.innerWidth < 640) {
+        setPopoverStyle(undefined);
+        return;
+      }
+      const container = containerRef.current;
+      const popover = popoverRef.current;
+      if (!container || !popover) return;
+      const containerRect = container.getBoundingClientRect();
+      if (containerRect.width === 0 && containerRect.height === 0) {
+        return;
+      }
+      const viewportMargin = 16;
+      const boundaryEl = container.closest<HTMLElement>(
+        ".message-composer-box, .room-chat-column",
+      );
+      const boundaryRect = boundaryEl?.getBoundingClientRect();
+      const activeBoundary =
+        boundaryRect && boundaryRect.width > 0 ? boundaryRect : undefined;
+      const minLeft = activeBoundary
+        ? Math.max(viewportMargin, activeBoundary.left)
+        : viewportMargin;
+      const maxRight = activeBoundary
+        ? Math.min(window.innerWidth - viewportMargin, activeBoundary.right)
+        : window.innerWidth - viewportMargin;
+      const availableWidth = Math.max(240, maxRight - minLeft);
+      const targetWidth = Math.min(400, availableWidth);
+      const clampedLeft = Math.max(
+        minLeft,
+        Math.min(containerRect.left, maxRight - targetWidth),
+      );
+      const offsetLeft = Math.round(clampedLeft - containerRect.left);
+      setPopoverStyle({
+        left: `${String(offsetLeft)}px`,
+        width: `${String(Math.round(targetWidth))}px`,
+        maxWidth: `${String(Math.round(availableWidth))}px`,
+      });
+    }
+
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [open]);
+
   if (!computerId || !overview) {
     return null;
   }
@@ -490,9 +559,7 @@ export function ComposerPrivacyShield({
       ? draftPreview.totalMasked
       : overview.session_audit.total_masked;
   const hasDanger = pendingCount > 0 || draftPreview.blockedCount > 0;
-  const effectiveDraftOriginal = draftHovered
-    ? !draftShowOriginal
-    : draftShowOriginal;
+  const effectiveDraftOriginal = draftShowOriginal || draftHovered;
 
   const tabs: readonly SegmentedTab<ShieldPopoverTab>[] = [
     { id: "airlock", label: t(m.shieldTabAirlock) },
@@ -559,10 +626,12 @@ export function ComposerPrivacyShield({
       {open ? (
         <div
           aria-label={t(m.shieldPopoverTitle)}
-          className="fixed inset-x-3 bottom-20 z-40 flex max-h-[min(34rem,calc(100dvh-7rem))] flex-col gap-3 overflow-y-auto rounded-2xl border border-border bg-popover p-4 text-app-ink shadow-xl sm:absolute sm:inset-x-auto sm:bottom-[calc(100%+8px)] sm:left-0 sm:w-[25rem] sm:max-w-[calc(100vw-2rem)]"
+          className="fixed inset-x-3 bottom-20 z-40 flex max-h-[min(34rem,calc(100dvh-7rem))] flex-col gap-3 overflow-y-auto rounded-2xl border border-border bg-popover p-4 text-app-ink shadow-xl sm:absolute sm:inset-x-auto sm:bottom-[calc(100%+8px)] sm:left-0 sm:w-[min(25rem,calc(100vw-2rem))] sm:max-w-[min(25rem,calc(100vw-2rem))]"
           data-composer-privacy-shield-popover="true"
           id={dialogId}
+          ref={popoverRef}
           role="dialog"
+          style={popoverStyle}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -616,8 +685,9 @@ export function ComposerPrivacyShield({
                   </span>
                   {draftPreview.totalMasked > 0 ? (
                     <button
-                      aria-pressed={effectiveDraftOriginal}
+                      aria-pressed={draftShowOriginal}
                       className="rounded-full border border-border bg-background px-2 py-0.5 text-[10px] font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      data-airlock-popover-draft-toggle="true"
                       onClick={() => {
                         setDraftShowOriginal((prev) => !prev);
                         setDraftHovered(false);
@@ -634,6 +704,7 @@ export function ComposerPrivacyShield({
                 {draftPreview.totalMasked > 0 ? (
                   <div
                     className="max-h-24 overflow-y-auto rounded-lg bg-background px-2 py-1.5"
+                    data-airlock-popover-draft-preview="true"
                     onMouseEnter={() => setDraftHovered(true)}
                     onMouseLeave={() => setDraftHovered(false)}
                   >

@@ -214,9 +214,18 @@ describe("TeamHubLoginPage", () => {
     expect(
       screen.getByLabelText("Password", { selector: "input" }),
     ).toHaveValue("");
+    const showPasswordButton = screen.getByRole("button", {
+      name: "Show password",
+    });
+    expect(showPasswordButton).toHaveAttribute("type", "button");
+    expect(showPasswordButton).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(showPasswordButton);
     expect(
-      screen.getByRole("button", { name: "Show password" }),
-    ).toHaveAttribute("type", "button");
+      screen.getByRole("button", { name: "Hide password" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Log in" })).toHaveClass(
+      "bg-primary",
+    );
     expect(
       screen.queryByText("Product fixture environment"),
     ).not.toBeInTheDocument();
@@ -490,6 +499,9 @@ describe("TeamHubLoginPage", () => {
     expect(
       screen.getByLabelText("Password", { selector: "input" }),
     ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Show password" }),
+    ).toBeDisabled();
 
     await act(async () => {
       release({ id: "session-1", identity: { actors: [] } });
@@ -646,6 +658,11 @@ describe("TeamHubLoginPage in the desktop app", () => {
     });
     const loginButton = screen.getByRole("button", { name: "Log in" });
 
+    // Desktop local account takes primary emphasis; email/password steps down to secondary.
+    expect(localButton).toHaveClass("bg-primary");
+    expect(loginButton).toHaveClass("border-border", "bg-transparent");
+    expect(loginButton).not.toHaveClass("bg-primary");
+
     fireEvent.click(localButton);
 
     await waitFor(() =>
@@ -657,6 +674,9 @@ describe("TeamHubLoginPage in the desktop app", () => {
     expect(screen.getByLabelText("Email")).toBeDisabled();
     expect(
       screen.getByLabelText("Password", { selector: "input" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Show password" }),
     ).toBeDisabled();
 
     await act(async () => {

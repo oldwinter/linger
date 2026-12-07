@@ -69,7 +69,8 @@ export const composerMessages = defineMessages("composer", {
   updatedDaysAgo: "Updated {days}d ago {time}",
   updatedOn: "Updated {date} {time}",
 
-  // The Skill picker.
+  // The Skill picker & slash command menu.
+  roomActions: "Room actions",
   skill: "Skill",
   skillToken: "Skill {token}",
   skillsFor: "Skills for {name}",
@@ -81,7 +82,9 @@ export const composerMessages = defineMessages("composer", {
 
   // Documents and mentions that cannot be sent as written.
   documentFallbackName: "Document",
+  documentBindingNotEstablished: "Document binding was not established.",
   documentCannotBeShared: "Document cannot be shared in this Room.",
+  documentNotEligibleForRoom: "Document is not eligible for this Room.",
   documentShareFailed:
     "Document could not be shared in this Room. Check your access and try again.",
   documentLinkLoading: "Document link is still loading.",

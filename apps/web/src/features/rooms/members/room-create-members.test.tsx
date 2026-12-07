@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { createAppQueryClient } from "@/app/query-client";
@@ -35,5 +35,44 @@ describe("RoomCreateMembers", () => {
       "focus-visible:outline-app-focus",
     );
     expect(plus).not.toHaveClass("size-7");
+  });
+
+  it("ignores Enter in the member search input while an IME composition is active", () => {
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoomCreateMembers
+            disabled={false}
+            onChange={() => {}}
+            selected={[]}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.chooseExisting) }),
+    );
+    const search = screen.getByLabelText(translate(m.searchMembers));
+
+    const composingEnter = createEvent.keyDown(search, {
+      isComposing: true,
+      key: "Enter",
+    });
+    fireEvent(search, composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(false);
+
+    const keyCode229Enter = createEvent.keyDown(search, {
+      key: "Enter",
+      keyCode: 229,
+    });
+    fireEvent(search, keyCode229Enter);
+    expect(keyCode229Enter.defaultPrevented).toBe(false);
+
+    const normalEnter = createEvent.keyDown(search, { key: "Enter" });
+    fireEvent(search, normalEnter);
+    expect(normalEnter.defaultPrevented).toBe(true);
   });
 });

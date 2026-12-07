@@ -77,7 +77,7 @@ describe("Room navigation", () => {
     const workspace = screen.getByRole("link", {
       name: "Library",
     });
-    expect(workspace).not.toHaveAttribute("title");
+    expect(workspace).toHaveAttribute("title", "Library");
     expect(
       workspace.querySelector(".primary-navigation-label"),
     ).toHaveTextContent("Library");
@@ -441,11 +441,9 @@ describe("Room navigation", () => {
       "Live Studio",
       "Connectors",
     ]) {
-      expect(
-        screen
-          .getByRole("link", { name: label })
-          .querySelector("svg.room-rail-glyph"),
-      ).not.toBeNull();
+      const link = screen.getByRole("link", { name: label });
+      expect(link).toHaveAttribute("title", label);
+      expect(link.querySelector("svg.room-rail-glyph")).not.toBeNull();
     }
   });
 

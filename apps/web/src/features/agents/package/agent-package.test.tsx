@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -617,21 +623,26 @@ describe("AgentPackagePanel", () => {
       "2 concurrent trials",
     );
     const input = screen.getByLabelText<HTMLTextAreaElement>("Trial message");
+    expect(input).toHaveClass("text-sm");
     expect(input.value).toBe("Audit our Friday deploy plan");
     expect(
       screen.getByTestId("agent-package-trial-turn-counter"),
     ).toHaveTextContent("0 / 3 turns used");
 
-    // Retry turn 1 -> succeeds
+    // Retry turn 1 -> succeeds and hides starter chips for subsequent turns
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Sandbox reply #1")).toBeVisible();
+    expect(screen.queryByTestId("agent-package-trial-starter-0")).toBeNull();
+    expect(screen.queryByTestId("agent-package-trial-starter-1")).toBeNull();
 
-    // Turn 2 via starter chip
-    fireEvent.click(screen.getByTestId("agent-package-trial-starter-1"));
+    // Turn 2 via textarea input
+    fireEvent.change(input, { target: { value: "Check rollback readiness" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Sandbox reply #2")).toBeVisible();
 
-    // Turn 3 via starter chip -> locks at 3/3
-    fireEvent.click(screen.getByTestId("agent-package-trial-starter-2"));
+    // Turn 3 via textarea input -> locks at 3/3
+    fireEvent.change(input, { target: { value: "Summarize top risk" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Sandbox reply #3")).toBeVisible();
     expect(
       screen.getByTestId("agent-package-trial-turn-counter"),
@@ -741,6 +752,11 @@ describe("AgentPackagePanel", () => {
     expect(
       await screen.findByTestId("agent-package-trial-pending-user"),
     ).toHaveTextContent("Introduce how you work in two sentences.");
+    expect(screen.queryByTestId("agent-package-trial-starter-0")).toBeNull();
+    const trialModal = screen.getByTestId("agent-package-trial-modal");
+    const busyStatus = within(trialModal).getByRole("status");
+    expect(busyStatus).toHaveTextContent("Thinking…");
+    expect(busyStatus.querySelector(".town-spinner")).not.toBeNull();
 
     releaseReply();
     expect(await screen.findByText("Classic concierge ready.")).toBeVisible();

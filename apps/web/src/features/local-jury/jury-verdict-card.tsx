@@ -112,45 +112,21 @@ export function JuryVerdictCardView({
       )}
       data-jury-verdict-card="true"
     >
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill tone={verdictTone(card.verdict_label)}>
-            <Icon className="mr-1 inline-block" icon={JudgeIcon} size={12} />
-            {t(verdictMessage(card.verdict_label))}
-          </StatusPill>
-          <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-app-muted">
-            <Icon icon={CpuIcon} size={11} />
-            {t(modeLabelMessage(card.jury_mode))}
+      <header className="flex flex-wrap items-center gap-2">
+        <StatusPill tone={verdictTone(card.verdict_label)}>
+          <Icon className="mr-1 inline-block" icon={JudgeIcon} size={12} />
+          {t(verdictMessage(card.verdict_label))}
+        </StatusPill>
+        <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-app-muted">
+          <Icon icon={CpuIcon} size={11} />
+          {t(modeLabelMessage(card.jury_mode))}
+        </span>
+        {redactedCount > 0 ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text)">
+            <Icon icon={ShieldCheckIcon} size={11} />
+            {t(m.verdictAirlockMasked, { count: redactedCount })}
           </span>
-          {card.memory_guard.shared_prefix_cache_enabled ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text)">
-              <Icon icon={CheckmarkCircle02Icon} size={11} />
-              {t(m.juryGuardPrefixCacheOn)}
-            </span>
-          ) : null}
-          {redactedCount > 0 ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text)">
-              <Icon icon={ShieldCheckIcon} size={11} />
-              {t(m.verdictAirlockMasked, { count: redactedCount })}
-            </span>
-          ) : null}
-        </div>
-        <div className="flex items-center gap-2 text-[11px] text-app-muted tabular-nums">
-          <span>
-            {t(m.verdictMetaSummary, {
-              rounds: card.rounds_completed,
-              tokens: card.total_tokens,
-            })}
-          </span>
-          {kvDelta > 0 ? (
-            <span>{t(m.verdictKvDelta, { mib: kvDelta })}</span>
-          ) : null}
-          {card.budget_exhausted ? (
-            <span className="rounded bg-(--app-status-warning-surface) px-1.5 py-0.5 text-(--app-status-warning-text)">
-              {t(m.verdictBudgetTruncated)}
-            </span>
-          ) : null}
-        </div>
+        ) : null}
       </header>
 
       <div className="flex flex-col gap-1">
@@ -163,7 +139,7 @@ export function JuryVerdictCardView({
       </div>
 
       <div
-        className="grid grid-cols-4 gap-1.5"
+        className="grid grid-cols-2 gap-1.5 sm:grid-cols-4"
         data-jury-verdict-tallies="true"
       >
         {(
@@ -341,6 +317,32 @@ export function JuryVerdictCardView({
           </div>
         </details>
       ) : null}
+
+      <footer
+        className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-border/60 pt-2 text-[11px] text-app-muted tabular-nums"
+        data-jury-verdict-telemetry="true"
+      >
+        <span>
+          {t(m.verdictMetaSummary, {
+            rounds: card.rounds_completed,
+            tokens: card.total_tokens,
+          })}
+        </span>
+        {kvDelta > 0 ? (
+          <span>{t(m.verdictKvDelta, { mib: kvDelta })}</span>
+        ) : null}
+        {card.memory_guard.shared_prefix_cache_enabled ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 font-medium text-(--app-status-success-text)">
+            <Icon icon={CheckmarkCircle02Icon} size={11} />
+            {t(m.juryGuardPrefixCacheOn)}
+          </span>
+        ) : null}
+        {card.budget_exhausted ? (
+          <span className="rounded bg-(--app-status-warning-surface) px-1.5 py-0.5 text-(--app-status-warning-text)">
+            {t(m.verdictBudgetTruncated)}
+          </span>
+        ) : null}
+      </footer>
     </article>
   );
 }

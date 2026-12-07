@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Spinner } from "@/components/ui/spinner";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -442,14 +443,15 @@ export function AgentPackageTrialModal({
               className="inline-flex items-center gap-1.5 self-start rounded-xl border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
               role="status"
             >
-              {t(m.trialSendingAction)}
+              <Spinner size={13} />
+              <span>{t(m.trialSendingAction)}</span>
             </div>
           ) : null}
           <div ref={transcriptEndRef} />
         </div>
 
-        {/* Starter prompt chips (hidden once all 3 turns are spent) */}
-        {!trialComplete ? (
+        {/* Starter prompt chips (shown only before the first turn) */}
+        {messages.length === 0 && !pendingUserPrompt && !trialComplete ? (
           <div className="flex flex-wrap gap-1.5">
             {starterPrompts.map((prompt, idx) => (
               <button
@@ -464,14 +466,15 @@ export function AgentPackageTrialModal({
               </button>
             ))}
           </div>
-        ) : (
+        ) : null}
+        {trialComplete ? (
           <p
             className="rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2 text-xs text-(--app-status-success-text)"
             role="status"
           >
             {t(m.trialCompleteBanner)}
           </p>
-        )}
+        ) : null}
 
         {blocked ? (
           <AgentPackageBlockedAlert mode="import" response={blocked} />
@@ -496,7 +499,7 @@ export function AgentPackageTrialModal({
         >
           <textarea
             aria-label={t(m.trialInputLabel)}
-            className="max-h-28 min-h-10 flex-1 resize-y rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+            className="max-h-28 min-h-10 flex-1 resize-y rounded-xl border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             data-autofocus=""
             disabled={busy || trialComplete}
             maxLength={MAX_AGENT_PACKAGE_PREVIEW_MESSAGE_CHARS}
