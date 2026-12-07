@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
@@ -87,14 +88,16 @@ export function RelayNodesSection() {
             aria-label={t(m.relaysTitle)}
             className="divide-y divide-border rounded-2xl border border-border bg-background"
           >
-            {nodes.data.items.map((node) => (
-              <RelayNodeRow
-                key={node.id}
-                linksOff={nodes.data.links_off}
-                node={node}
-                onChanged={invalidate}
-              />
-            ))}
+            {(Array.isArray(nodes.data?.items) ? nodes.data.items : []).map(
+              (node) => (
+                <RelayNodeRow
+                  key={node.id}
+                  linksOff={Boolean(nodes.data?.links_off)}
+                  node={node}
+                  onChanged={invalidate}
+                />
+              ),
+            )}
           </ul>
           <form
             className="flex flex-col gap-2 sm:flex-row sm:items-start"
@@ -151,6 +154,7 @@ function RelayNodeRow({
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
   const toggle = useMutation({
     mutationFn: (enabled: boolean) =>
       setRelayNodeEnabled(client, node.id, enabled),
@@ -158,7 +162,10 @@ function RelayNodeRow({
   });
   const remove = useMutation({
     mutationFn: () => removeRelayNode(client, node.id),
-    onSettled: onChanged,
+    onSuccess: async () => {
+      await onChanged();
+      setConfirmRemoveOpen(false);
+    },
   });
   const state =
     !node.enabled || linksOff
@@ -182,31 +189,56 @@ function RelayNodeRow({
           <span className="min-w-0 truncate font-mono text-xs">{node.url}</span>
         </p>
       </div>
-      {node.kind === "custom" ? (
-        <Button
-          aria-label={t(m.removeRelay, { name: node.label })}
-          data-voice-risk="never"
-          disabled={remove.isPending}
-          onClick={() => remove.mutate()}
-          size="compact"
-          tone="ghost"
+      <div className="flex shrink-0 items-center gap-3">
+        {node.kind === "custom" ? (
+          <Button
+            aria-label={t(m.removeRelay, { name: node.label })}
+            // "never" is the strictest voice-risk level: blocked from voice auto-click and still requires confirmation in live voice mode.
+            data-voice-risk="never"
+            disabled={remove.isPending}
+            onClick={() => {
+              remove.reset();
+              setConfirmRemoveOpen(true);
+            }}
+            size="compactIcon"
+            tone="ghost"
+          >
+            <Icon icon={Delete02Icon} size={16} />
+          </Button>
+        ) : null}
+        <button
+          aria-checked={node.enabled}
+          aria-label={t(m.relayToggle, { name: node.label })}
+          className="group relative -my-2 -mr-1.5 inline-flex h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
+          disabled={toggle.isPending}
+          onClick={() => toggle.mutate(!node.enabled)}
+          role="switch"
+          type="button"
         >
-          <Icon icon={Delete02Icon} size={16} />
-        </Button>
-      ) : null}
-      <button
-        aria-checked={node.enabled}
-        aria-label={t(m.relayToggle, { name: node.label })}
-        className={`relative h-4 w-7 shrink-0 rounded-full shadow-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${node.enabled ? "bg-primary" : "bg-input"}`}
-        disabled={toggle.isPending}
-        onClick={() => toggle.mutate(!node.enabled)}
-        role="switch"
-        type="button"
-      >
-        <span
-          className={`absolute left-0 top-0.5 size-3 rounded-full bg-card shadow-sm transition-transform duration-150 ${node.enabled ? "translate-x-3.5" : "translate-x-0.5"}`}
+          <span
+            aria-hidden="true"
+            className={`relative inline-flex h-4 w-7 items-center rounded-full shadow-sm transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-ring group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-background motion-reduce:transition-none ${node.enabled ? "bg-primary" : "bg-input"}`}
+          >
+            <span
+              className={`inline-block size-3 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none ${node.enabled ? "translate-x-3.5" : "translate-x-0.5"}`}
+            />
+          </span>
+        </button>
+      </div>
+      {confirmRemoveOpen ? (
+        <ConfirmDialog
+          confirmLabel={t(commonMessages.remove)}
+          confirmTone="danger"
+          description={t(m.removeRelayDescription, { url: node.url })}
+          error={remove.isError ? remove.error.message : null}
+          onCancel={() => {
+            if (!remove.isPending) setConfirmRemoveOpen(false);
+          }}
+          onConfirm={() => remove.mutate()}
+          pending={remove.isPending}
+          title={t(m.removeRelayTitle, { name: node.label })}
         />
-      </button>
+      ) : null}
     </li>
   );
 }

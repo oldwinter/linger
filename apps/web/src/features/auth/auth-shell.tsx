@@ -19,7 +19,7 @@ export function AuthShell({
   return (
     <main className="auth-page min-h-dvh text-foreground">
       <header className="auth-brand">
-        <LingerWordmark />
+        <LingerXWordmark />
         <AuthLanguageSwitcher />
       </header>
 
@@ -44,15 +44,15 @@ export function AuthShell({
   );
 }
 
-function LingerWordmark() {
+function LingerXWordmark() {
   return (
     <svg
       aria-label="LingerX"
       className="auth-brand-wordmark"
       height={386}
       role="img"
-      viewBox="-3 -3 1225 386"
-      width={1225}
+      viewBox="-3 -3 1480 386"
+      width={1480}
       xmlns="http://www.w3.org/2000/svg"
     >
       <path
@@ -86,6 +86,11 @@ function LingerWordmark() {
       />
       <path
         d="M384,4c6.94,4.751,10.378,10.134,13,18c.937,10.231-.82,17.322-7.25,25.313c-5.073,5.476-11.226,8.313-18.633,8.925c-10.724,.246-18.503-1.874-26.426-9.3c-5.579-6.391-7.064-13.521-6.964-21.805C338.44,16.953,342.967,10.387,349,5c10.558-6.828,24.066-7.336,35-1Z"
+        fill="currentColor"
+      />
+      <path
+        d="M1252,2H1308L1358,91.02L1408,2H1464L1386.48,141.73L1472,294H1414L1358,193.06L1302,294H1244L1329.52,141.73Z"
+        data-wordmark-x="true"
         fill="currentColor"
       />
     </svg>

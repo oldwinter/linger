@@ -4291,4 +4291,85 @@ describe("setup page intent-triggered Pi prewarm", () => {
     expect(badFieldRule).toContain("height: auto");
     expect(badFieldRule).toContain("min-height: 64px");
   });
+
+  it("ignores ArrowDown and Enter in combobox inputs during CJK IME composition", async () => {
+    const base = state("installing");
+    await openPage(
+      {
+        ...base,
+        localServer: {
+          ...base.localServer,
+          steps: ["prepare", "services", "signin", "connect", "agents"],
+          step: "signin",
+          signIn: { runtime: "claude", state: "required" },
+        },
+      },
+      "installing",
+      "zh-CN",
+    );
+    $("runtime-signin-byok-toggle").click();
+
+    const input = document.getElementById(
+      "signin-byok-model",
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    input.value = "  gpt-5  ";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+
+    // IME ArrowDown must not open the dropdown.
+    const imeArrow = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    input.dispatchEvent(imeArrow);
+    expect(imeArrow.defaultPrevented).toBe(false);
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+
+    // Normal ArrowDown opens the dropdown.
+    const normalArrow = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(normalArrow);
+    expect(normalArrow.defaultPrevented).toBe(true);
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+
+    // IME Enter (isComposing or legacy keyCode 229) must not commit or close the menu.
+    const imeEnterComposing = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    input.dispatchEvent(imeEnterComposing);
+    expect(imeEnterComposing.defaultPrevented).toBe(false);
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    expect(input.value).toBe("  gpt-5  ");
+
+    const imeEnter229 = new KeyboardEvent("keydown", {
+      key: "Enter",
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(imeEnter229);
+    expect(imeEnter229.defaultPrevented).toBe(false);
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    expect(input.value).toBe("  gpt-5  ");
+
+    // Non-composing Enter commits (trims modelId) and closes the combobox menu.
+    const normalEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(normalEnter);
+    expect(normalEnter.defaultPrevented).toBe(true);
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    expect(input.value).toBe("gpt-5");
+  });
 });

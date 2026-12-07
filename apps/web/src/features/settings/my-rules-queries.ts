@@ -2,7 +2,27 @@ import { queryOptions } from "@tanstack/react-query";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubProactiveMandate } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubProactiveMandate,
+  TeamHubProactiveRuleBook,
+} from "@/features/teamhub/teamhub-types";
+
+/**
+ * Ensures rule-book collections are always arrays so partial or malformed
+ * responses degrade cleanly to empty states instead of crashing render paths.
+ */
+export function normalizeRuleBook(
+  raw: Partial<TeamHubProactiveRuleBook> | null | undefined,
+): TeamHubProactiveRuleBook {
+  const source = raw && typeof raw === "object" ? raw : {};
+  return {
+    ...(source as TeamHubProactiveRuleBook),
+    rules: Array.isArray(source.rules) ? source.rules : [],
+    clues: Array.isArray(source.clues) ? source.clues : [],
+    divergences: Array.isArray(source.divergences) ? source.divergences : [],
+    mandates: Array.isArray(source.mandates) ? source.mandates : [],
+  };
+}
 
 export const myRulesQueryKey = (tenantId: string) =>
   ["teamhub", "proactive-rules", tenantId] as const;
@@ -10,11 +30,13 @@ export const myRulesQueryKey = (tenantId: string) =>
 export function myRulesQueryOptions(client: TeamHubClient, tenantId: string) {
   return queryOptions({
     queryKey: myRulesQueryKey(tenantId),
-    queryFn: () =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/me/proactive-rules", {
-          params: { path: { tenantId } },
-        }),
+    queryFn: async () =>
+      normalizeRuleBook(
+        await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/me/proactive-rules", {
+            params: { path: { tenantId } },
+          }),
+        ),
       ),
     // Nightly learning and Another Me's judgments change it while away.
     staleTime: 0,
@@ -29,51 +51,64 @@ export type MyRulesCommand =
   | { kind: "promote"; ruleId: string }
   | { kind: "mandate"; ruleId: string; mandate: TeamHubProactiveMandate };
 
-export function runMyRulesCommand(
+export async function runMyRulesCommand(
   client: TeamHubClient,
   tenantId: string,
   command: MyRulesCommand,
-) {
+): Promise<TeamHubProactiveRuleBook> {
   const path = { tenantId, ruleId: command.ruleId };
   switch (command.kind) {
     case "pin":
-      return teamHubData(
-        client.api.PUT(
-          "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/pin",
-          {
-            body: { pinned: command.pinned },
-            params: { path },
-          },
+      return normalizeRuleBook(
+        await teamHubData(
+          client.api.PUT(
+            "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/pin",
+            {
+              body: { pinned: command.pinned },
+              params: { path },
+            },
+          ),
         ),
       );
     case "edit":
-      return teamHubData(
-        client.api.PATCH("/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}", {
-          body: { text: command.text },
-          params: { path },
-        }),
+      return normalizeRuleBook(
+        await teamHubData(
+          client.api.PATCH(
+            "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}",
+            {
+              body: { text: command.text },
+              params: { path },
+            },
+          ),
+        ),
       );
     case "delete":
-      return teamHubData(
-        client.api.DELETE(
-          "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}",
-          {
-            params: { path },
-          },
+      return normalizeRuleBook(
+        await teamHubData(
+          client.api.DELETE(
+            "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}",
+            {
+              params: { path },
+            },
+          ),
         ),
       );
     case "mandate":
-      return teamHubData(
-        client.api.PUT(
-          "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/mandate",
-          { body: { mandate: command.mandate }, params: { path } },
+      return normalizeRuleBook(
+        await teamHubData(
+          client.api.PUT(
+            "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/mandate",
+            { body: { mandate: command.mandate }, params: { path } },
+          ),
         ),
       );
     case "promote":
-      return teamHubData(
-        client.api.POST(
-          "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/promotion",
-          { params: { path } },
+      return normalizeRuleBook(
+        await teamHubData(
+          client.api.POST(
+            "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/promotion",
+            { params: { path } },
+          ),
         ),
       );
   }

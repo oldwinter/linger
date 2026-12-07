@@ -257,6 +257,9 @@
     "updatingTitle": "正在更新 LingerX",
     "updatingVerifying": "正在启动本地服务并检查健康状态…"
   },
+  "pinnedCards": {
+    "openInRoom": "在 Room 中打开"
+  },
   "quickNote": {
     "cancel": "取消",
     "clearDraft": "清空",
