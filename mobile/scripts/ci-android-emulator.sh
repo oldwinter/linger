@@ -20,6 +20,7 @@ EMU_GRACEFUL_TIMEOUT="${ANDROID_E2E_EMU_GRACEFUL_TIMEOUT:-10}"
 EMU_KILL_GRACE_SECONDS="${ANDROID_E2E_EMU_KILL_GRACE_SECONDS:-5}"
 ADB_KILL_SERVER_TIMEOUT="${ANDROID_E2E_ADB_KILL_SERVER_TIMEOUT:-5}"
 SKIP_KVM_CHECK="${ANDROID_E2E_SKIP_KVM_CHECK:-0}"
+GPU_MODE="${ANDROID_E2E_GPU_MODE:-swangle}"
 ARTIFACTS_DIR="${ANDROID_E2E_ARTIFACTS_DIR:-mobile/.artifacts/android-e2e}"
 DRY_RUN=false
 
@@ -138,7 +139,7 @@ EMULATOR_ARGS=(
   -no-window
   -no-audio
   -no-boot-anim
-  -gpu swiftshader_indirect
+  -gpu "$GPU_MODE"
   -no-snapshot-save
   -camera-back emulated
   -camera-front emulated
@@ -229,7 +230,11 @@ ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "4096"
 ensure_avd_prop "${AVD_DIR}/config.ini" "disk.dataPartition.size" "2048M"
 ensure_avd_prop "${AVD_DIR}/config.ini" "fastboot.forceColdBoot" "yes"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.enabled" "yes"
-ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.mode" "swiftshader_indirect"
+# Use ANGLE backed by Vulkan SwiftShader (swangle) instead of the deprecated
+# legacy SwiftShader 4.0.0.1 GLES translator (swiftshader_indirect), which has
+# silent GLES 3.0 transparent-black draw bugs and 20-35s shader JIT stalls on
+# Linux x86_64 headless CI runners.
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.mode" "$GPU_MODE"
 # Use a compact phone display (360x720 dp @ 160dpi = 360x720 px, ~10x fewer
 # pixels than pixel_6's 1080x2400 and 2.25x fewer than 540x1080 @ 240dpi) while
 # keeping the exact same 360x720 dp mobile layout geometry so CPU-bound
