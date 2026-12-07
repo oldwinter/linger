@@ -22,6 +22,7 @@ import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   THEME_PREFERENCES,
   configuredUpdateFeedUrl,
+  isAutoInstallUpdatesWhenIdle,
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
@@ -207,6 +208,7 @@ const settingsPatchInput = z
       .refine(noControlChars, "Invalid display name")
       .optional(),
     preventSleep: z.boolean().optional(),
+    autoInstallUpdatesWhenIdle: z.boolean().optional(),
   })
   .strict();
 
@@ -617,6 +619,7 @@ export class DesktopIpcModule implements Module {
         serverUrl: config.serverUrl ?? "",
         displayName: config.displayName ?? this.#defaultDisplayName,
         preventSleep: power.alwaysOn(),
+        autoInstallUpdatesWhenIdle: isAutoInstallUpdatesWhenIdle(config),
       };
     };
     const handle = (
@@ -658,6 +661,12 @@ export class DesktopIpcModule implements Module {
     handle(IPC.workspaceRevoke, (grantId) => {
       grants.revoke(grantIdInput.parse(grantId));
     });
+    const bundleStore = optionalModule<BundleStoreModule>("BundleStore");
+    const bundleUpdater = optionalModule<BundleUpdaterModule>("BundleUpdater");
+    const orchestrator = optionalModule<ReleaseOrchestratorModule>(
+      "ReleaseOrchestrator",
+    );
+
     handle(IPC.settingsGet, () => settings());
     handle(IPC.settingsSet, (patch) => {
       const parsed = settingsPatchInput.parse(patch);
@@ -669,6 +678,23 @@ export class DesktopIpcModule implements Module {
       }
       if (parsed.preventSleep !== undefined)
         power.setAlwaysOn(parsed.preventSleep);
+      if (parsed.autoInstallUpdatesWhenIdle !== undefined) {
+        const previousAutoInstall = isAutoInstallUpdatesWhenIdle(
+          ctx.config.get(),
+        );
+        ctx.config.update({
+          autoInstallUpdatesWhenIdle: parsed.autoInstallUpdatesWhenIdle,
+        });
+        if (parsed.autoInstallUpdatesWhenIdle !== previousAutoInstall) {
+          updater.onAutoInstallPreferenceChanged?.(
+            parsed.autoInstallUpdatesWhenIdle,
+          );
+          orchestrator?.onAutoInstallPreferenceChanged?.(
+            parsed.autoInstallUpdatesWhenIdle,
+          );
+          pushSettings();
+        }
+      }
       return settings();
     });
     handle(IPC.notificationsBadge, (count) => {
@@ -772,12 +798,6 @@ export class DesktopIpcModule implements Module {
         throw new Error(failureMessage);
       }
     });
-    const bundleStore = optionalModule<BundleStoreModule>("BundleStore");
-    const bundleUpdater = optionalModule<BundleUpdaterModule>("BundleUpdater");
-    const orchestrator = optionalModule<ReleaseOrchestratorModule>(
-      "ReleaseOrchestrator",
-    );
-
     const mergedUpdateState = (): DesktopUpdateState =>
       mergeDesktopUpdateState({
         shellState: shellUpdateView(updater.state()),

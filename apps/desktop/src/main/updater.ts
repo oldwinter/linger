@@ -30,7 +30,11 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
-import { allowLoopbackUpdateFeed, configuredUpdateFeedUrl } from "./config.js";
+import {
+  allowLoopbackUpdateFeed,
+  configuredUpdateFeedUrl,
+  isAutoInstallUpdatesWhenIdle,
+} from "./config.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -116,6 +120,12 @@ export interface UpdaterOptions {
   // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
   // Now") install so active runs do not block applying a staged update.
   readonly stopTasksBeforeUpdate?: () => Promise<void>;
+  // Reports whether voice mode / recording is currently idle before an
+  // automatic or deferred install restarts the app.
+  readonly isVoiceIdle?: () => boolean | Promise<boolean>;
+  // Quiet window after running tasks drop to 0 before an automatic or
+  // deferred update restarts the app, preventing restarts between rapid turns.
+  readonly idleDebounceMs?: number;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -209,6 +219,8 @@ const RESUMABLE_PART_RE =
 const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const CLEANUP_DELAY_MS = 60_000;
 const POST_BUSY_CLEANUP_DELAY_MS = 5_000;
+export const DEFAULT_IDLE_INSTALL_DEBOUNCE_MS = 10_000;
+const VOICE_RECHECK_MIN_MS = 10;
 const STAGED_PREFIX = ".LingerX-update-";
 const OLD_PREFIX = ".LingerX-old-";
 const LEGACY_STAGED_PREFIX = ".Linger-update-";
@@ -1444,8 +1456,11 @@ export class UpdaterModule implements Module {
   #preservedStaged = false;
   readonly #activePaths = new Set<string>();
   readonly #announced = new Set<string>();
+  readonly #autoInstallDismissedVersions = new Set<string>();
   readonly #unsubscribe: (() => void)[] = [];
   #waitOff: (() => void) | undefined;
+  #idleDebounceTimer: NodeJS.Timeout | undefined;
+  #waitingSource: "auto" | "manual" | undefined;
 
   constructor(options: UpdaterOptions) {
     this.#options = options;
@@ -1470,6 +1485,7 @@ export class UpdaterModule implements Module {
     this.#cleanupTimer = undefined;
     this.#allowPreserveStaged = true;
     this.#preservedStaged = false;
+    this.#clearWaitState();
     if (!this.#cleanupRunning) this.#cleanupOnce = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
     if (!this.#options.install) return;
@@ -1526,8 +1542,25 @@ export class UpdaterModule implements Module {
     this.#prepareAbort?.abort();
     this.#prepareAbort = undefined;
     this.#checking = undefined;
-    this.#clearWaitListener();
+    this.#clearWaitState();
     for (const off of this.#unsubscribe.splice(0)) off();
+  }
+
+  #isAutoInstallEnabled(): boolean {
+    if (!this.#ctx) return true;
+    return isAutoInstallUpdatesWhenIdle(this.#ctx.config.get());
+  }
+
+  #idleDebounceMs(): number {
+    const raw = this.#options.idleDebounceMs;
+    return raw !== undefined && Number.isFinite(raw)
+      ? Math.max(0, raw)
+      : DEFAULT_IDLE_INSTALL_DEBOUNCE_MS;
+  }
+
+  #clearIdleDebounceTimer(): void {
+    clearTimeout(this.#idleDebounceTimer);
+    this.#idleDebounceTimer = undefined;
   }
 
   #clearWaitListener(): void {
@@ -1539,12 +1572,133 @@ export class UpdaterModule implements Module {
     if (index >= 0) this.#unsubscribe.splice(index, 1);
   }
 
+  #clearWaitState(): void {
+    this.#clearWaitListener();
+    this.#clearIdleDebounceTimer();
+    this.#waitingSource = undefined;
+  }
+
+  #scheduleIdleInstall(version: string, delayOverrideMs?: number): void {
+    this.#clearIdleDebounceTimer();
+    if (this.#stopped || !this.#ctx) return;
+    const generation = this.#generation;
+    const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
+    this.#idleDebounceTimer = setTimeout(() => {
+      this.#idleDebounceTimer = undefined;
+      void this.#tryFinishIdleWait(generation, version);
+    }, delayMs);
+    this.#idleDebounceTimer.unref?.();
+  }
+
+  async #tryFinishIdleWait(generation: number, version: string): Promise<void> {
+    if (
+      this.#stopped ||
+      !this.#ctx ||
+      this.#generation !== generation ||
+      this.#state.kind !== "waiting" ||
+      this.#state.version !== version
+    ) {
+      return;
+    }
+    if (this.#waitingSource === "auto" && !this.#isAutoInstallEnabled()) {
+      this.#clearWaitState();
+      this.#setState({ kind: "ready", version });
+      return;
+    }
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    if (runtime.running() > 0) return;
+    if (this.#options.isVoiceIdle) {
+      const voiceIdle = await Promise.resolve(this.#options.isVoiceIdle())
+        .then(Boolean)
+        .catch(() => false);
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (this.#waitingSource === "auto" && !this.#isAutoInstallEnabled()) {
+        this.#clearWaitState();
+        this.#setState({ kind: "ready", version });
+        return;
+      }
+      if (runtime.running() > 0) return;
+      if (!voiceIdle) {
+        this.#scheduleIdleInstall(
+          version,
+          Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+        );
+        return;
+      }
+    }
+    await this.#executeInstall(version, false);
+  }
+
+  #enterWaiting(version: string, source: "auto" | "manual"): void {
+    if (this.#stopped || !this.#ctx) return;
+    this.#clearWaitListener();
+    this.#clearIdleDebounceTimer();
+    this.#waitingSource = source;
+    if (this.#state.kind !== "waiting" || this.#state.version !== version) {
+      this.#setState({ kind: "waiting", version });
+    }
+    const off = this.#ctx.bus.on("runtime.activity", (running) => {
+      if (
+        this.#stopped ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (running > 0) {
+        this.#clearIdleDebounceTimer();
+        return;
+      }
+      this.#scheduleIdleInstall(version);
+    });
+    this.#waitOff = off;
+    this.#unsubscribe.push(off);
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    if (runtime.running() === 0) {
+      this.#scheduleIdleInstall(version);
+    }
+  }
+
   // Cancels a deferred "waiting for tasks" update and returns to "ready" so
   // the user can choose to update later or force-install immediately.
   cancelWait(): void {
     if (this.#stopped || this.#state.kind !== "waiting") return;
-    this.#clearWaitListener();
-    this.#setState({ kind: "ready", version: this.#state.version });
+    const version = this.#state.version;
+    this.#autoInstallDismissedVersions.add(version);
+    this.#clearWaitState();
+    this.#setState({ kind: "ready", version });
+  }
+
+  // Reacts live when the user toggles `autoInstallUpdatesWhenIdle` in Settings.
+  onAutoInstallPreferenceChanged(enabled: boolean): void {
+    if (this.#stopped || !this.#ctx) return;
+    if (enabled) {
+      this.#autoInstallDismissedVersions.clear();
+      if (this.#state.kind === "ready") {
+        const version = this.#state.version;
+        const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+        this.#ctx.log.info("update.auto_install_waiting", {
+          version,
+          running: runtime.running(),
+          debounce_ms: this.#idleDebounceMs(),
+        });
+        this.#enterWaiting(version, "auto");
+      }
+      return;
+    }
+    if (this.#state.kind === "waiting" && this.#waitingSource === "auto") {
+      const version = this.#state.version;
+      this.#clearWaitState();
+      this.#setState({ kind: "ready", version });
+    }
   }
 
   // Cancels an active update check or download, deletes its partial download
@@ -1631,7 +1785,7 @@ export class UpdaterModule implements Module {
     return this.#lastKnownVersion;
   }
 
-  // "Restart to Update" or "Download". With tasks running, the restart
+  // "Restart to Update" or "Download". With tasks or voice active, the restart
   // waits for them unless `options.force` is set, in which case running tasks
   // are stopped first and the update installs immediately.
   async install(options?: { readonly force?: boolean }): Promise<void> {
@@ -1643,28 +1797,63 @@ export class UpdaterModule implements Module {
     }
     if (state.kind !== "ready" && state.kind !== "waiting") return;
     const force = options?.force === true;
+    const version = state.version;
+    this.#autoInstallDismissedVersions.delete(version);
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (runtime.running() > 0 && !force) {
-      if (state.kind === "waiting") return;
-      this.#setState({ kind: "waiting", version: state.version });
-      const off = this.#ctx.bus.on("runtime.activity", (running) => {
-        if (running !== 0) return;
-        this.#clearWaitListener();
-        void this.install();
-      });
-      this.#waitOff = off;
-      this.#unsubscribe.push(off);
-      return;
+    if (!force) {
+      const voiceBusy = this.#options.isVoiceIdle
+        ? !(await Promise.resolve(this.#options.isVoiceIdle())
+            .then(Boolean)
+            .catch(() => false))
+        : false;
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        (this.#state.kind !== "ready" && this.#state.kind !== "waiting")
+      ) {
+        return;
+      }
+      if (runtime.running() > 0 || voiceBusy) {
+        if (this.#state.kind === "waiting") {
+          this.#waitingSource = "manual";
+          if (
+            runtime.running() === 0 &&
+            voiceBusy &&
+            !this.#idleDebounceTimer
+          ) {
+            this.#scheduleIdleInstall(
+              version,
+              Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+            );
+          }
+          return;
+        }
+        this.#enterWaiting(version, "manual");
+        if (runtime.running() === 0 && voiceBusy && !this.#idleDebounceTimer) {
+          this.#scheduleIdleInstall(
+            version,
+            Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+          );
+        }
+        return;
+      }
     }
-    this.#clearWaitListener();
-    this.#setState({ kind: "installing", version: state.version });
+    await this.#executeInstall(version, force);
+  }
+
+  async #executeInstall(version: string, force: boolean): Promise<void> {
+    if (this.#stopped || !this.#ctx) return;
+    if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    this.#clearWaitState();
+    this.#setState({ kind: "installing", version });
     this.#ctx.log.info("update.installing", {
-      version: state.version,
+      version,
       ...(force ? { forced: true } : {}),
     });
     if (force && runtime.running() > 0 && this.#options.stopTasksBeforeUpdate) {
       this.#ctx.log.info("update.stopping_tasks_for_force_install", {
-        version: state.version,
+        version,
         running: runtime.running(),
       });
       await this.#options.stopTasksBeforeUpdate().catch((error) => {
@@ -1917,6 +2106,20 @@ export class UpdaterModule implements Module {
       this.#clearCheckFailures();
       ctx.log.info("update.ready", { version });
       this.#announce({ kind: "ready", version });
+      if (
+        !this.#stopped &&
+        this.#generation === generation &&
+        this.#isAutoInstallEnabled() &&
+        !this.#autoInstallDismissedVersions.has(version)
+      ) {
+        const runtime = ctx.get<ComputerDaemonModule>("ComputerDaemon");
+        ctx.log.info("update.auto_install_waiting", {
+          version,
+          running: runtime.running(),
+          debounce_ms: this.#idleDebounceMs(),
+        });
+        this.#enterWaiting(version, "auto");
+      }
     } catch (error) {
       if (!isCurrent()) {
         if (

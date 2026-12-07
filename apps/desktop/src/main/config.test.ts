@@ -50,6 +50,7 @@ describe("ConfigStore", () => {
       preventSleep: false,
       permissionsAsked: [],
       updateChannel: "stable",
+      autoInstallUpdatesWhenIdle: true,
     });
     expect(fs.existsSync(file)).toBe(false);
 
@@ -96,6 +97,7 @@ describe("ConfigStore", () => {
         preventSleep: false,
         permissionsAsked: [],
         updateChannel: "stable",
+        autoInstallUpdatesWhenIdle: true,
       });
       expect(fs.readFileSync(file, "utf8")).toBe(damaged);
     },
@@ -322,5 +324,23 @@ describe("openConfig", () => {
     expect(config?.unreadable()).toBeUndefined();
     expect(config?.get().computerId).toBeUndefined();
     expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it("persists autoInstallUpdatesWhenIdle and falls back to true on invalid values", () => {
+    const file = path.join(createTempDir(), "config.json");
+    const store = new ConfigStore(file);
+    expect(store.get().autoInstallUpdatesWhenIdle).toBe(true);
+
+    store.update({ autoInstallUpdatesWhenIdle: false });
+    expect(new ConfigStore(file).get().autoInstallUpdatesWhenIdle).toBe(false);
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ autoInstallUpdatesWhenIdle: "invalid" }),
+      { mode: 0o600 },
+    );
+    const recovered = new ConfigStore(file);
+    expect(recovered.unreadable()).toBeUndefined();
+    expect(recovered.get().autoInstallUpdatesWhenIdle).toBe(true);
   });
 });
