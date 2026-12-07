@@ -1,3 +1,5 @@
+//go:build !corebridge
+
 package pushbridge
 
 import (
@@ -39,4 +41,8 @@ func (MyGoProvider) OnMessage(fn func(data []byte)) func() {
 // OnOpened subscribes to notification tap launches and foreground opens.
 func (MyGoProvider) OnOpened(fn func(data []byte)) func() {
 	return push.OnOpened(fn)
+}
+
+func defaultProvider() Provider {
+	return MyGoProvider{}
 }

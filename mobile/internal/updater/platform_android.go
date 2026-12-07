@@ -1,4 +1,4 @@
-//go:build android
+//go:build android && !corebridge
 
 package updater
 
@@ -15,6 +15,10 @@ import (
 )
 
 const pluginID = "linger_android_updater"
+
+func init() {
+	SetRuntimeVersionFunc(func() string { return mygo.App.Version() })
+}
 
 type androidPlatform struct{}
 

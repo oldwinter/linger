@@ -1,0 +1,169 @@
+package dev.oldwinter.lingerx.core
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
+import android.util.Base64
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import java.nio.charset.StandardCharsets
+
+/**
+ * Thread-safe host callback bridge invoked from Go OS threads via lingercore_jni.c.
+ * Method names and signatures must remain strictly synced with ProGuard rules and JNI:
+ *   - onEvent([B)V
+ *   - callHost([B)[B
+ */
+class HostBridge(
+    context: Context,
+    private val appVersion: String,
+    private val versionCode: Long,
+    private val onEventEnvelope: (EventEnvelopeDto) -> Unit,
+    private val onOpenExternalUrl: (String) -> Boolean = { false },
+) {
+    private val appContext: Context = context.applicationContext
+    private val secretStore = KeystoreSecretStore(appContext)
+    private val prefs: SharedPreferences = appContext.getSharedPreferences(
+        "linger_host_prefs_v1",
+        Context.MODE_PRIVATE,
+    )
+
+    @Suppress("unused") // Invoked by lingercore_jni.c
+    fun onEvent(eventJson: ByteArray) {
+        if (eventJson.isEmpty()) return
+        val raw = eventJson.toString(StandardCharsets.UTF_8)
+        val envelope = runCatching {
+            CoreBridgeJson.decodeFromString<EventEnvelopeDto>(raw)
+        }.getOrNull() ?: return
+        onEventEnvelope(envelope)
+    }
+
+    @Suppress("unused") // Invoked by lingercore_jni.c
+    fun callHost(reqJson: ByteArray): ByteArray {
+        val resp = runCatching {
+            val req = CoreBridgeJson.decodeFromString<HostCallRequestDto>(
+                reqJson.toString(StandardCharsets.UTF_8),
+            )
+            handleOp(req)
+        }.getOrElse { err ->
+            HostCallResponseDto(
+                ok = false,
+                code = "HOST_ERROR",
+                message = err.message ?: "Host bridge invocation failed",
+            )
+        }
+        return CoreBridgeJson.encodeToString(resp).toByteArray(StandardCharsets.UTF_8)
+    }
+
+    private fun handleOp(req: HostCallRequestDto): HostCallResponseDto {
+        val key = (req.args["key"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        return when (req.op) {
+            "secrets.get" -> {
+                if (key.isBlank()) {
+                    return HostCallResponseDto(ok = false, code = "INVALID_ARGS", message = "key required")
+                }
+                val value = secretStore.get(key)
+                    ?: return HostCallResponseDto(ok = false, code = "NotFound", message = "secret not found")
+                val b64 = Base64.encodeToString(value, Base64.NO_WRAP)
+                HostCallResponseDto(
+                    ok = true,
+                    data = buildJsonObject { put("value_base64", b64) },
+                )
+            }
+
+            "secrets.set" -> {
+                val b64 = (req.args["value_base64"] as? JsonPrimitive)?.contentOrNull
+                if (key.isBlank() || b64 == null) {
+                    return HostCallResponseDto(ok = false, code = "INVALID_ARGS", message = "key and value_base64 required")
+                }
+                val decoded = Base64.decode(b64, Base64.DEFAULT)
+                secretStore.set(key, decoded)
+                HostCallResponseDto(ok = true)
+            }
+
+            "secrets.delete" -> {
+                if (key.isBlank()) {
+                    return HostCallResponseDto(ok = false, code = "INVALID_ARGS", message = "key required")
+                }
+                secretStore.delete(key)
+                HostCallResponseDto(ok = true)
+            }
+
+            "prefs.get" -> {
+                val raw = prefs.getString(key, null)
+                if (raw == null) {
+                    HostCallResponseDto(
+                        ok = true,
+                        data = buildJsonObject { put("found", false) },
+                    )
+                } else {
+                    val parsed = CoreBridgeJson.parseToJsonElement(raw)
+                    HostCallResponseDto(
+                        ok = true,
+                        data = buildJsonObject {
+                            put("found", true)
+                            put("value", parsed)
+                        },
+                    )
+                }
+            }
+
+            "prefs.set" -> {
+                val value = req.args["value"]
+                    ?: return HostCallResponseDto(ok = false, code = "INVALID_ARGS", message = "value required")
+                prefs.edit().putString(key, value.toString()).apply()
+                HostCallResponseDto(ok = true)
+            }
+
+            "prefs.delete" -> {
+                prefs.edit().remove(key).apply()
+                HostCallResponseDto(ok = true)
+            }
+
+            "updater.appInfo" -> {
+                val abis = Build.SUPPORTED_ABIS.toList()
+                val canInstall = appContext.packageManager.canRequestPackageInstalls()
+                HostCallResponseDto(
+                    ok = true,
+                    data = buildJsonObject {
+                        put("version_name", appVersion)
+                        put("version_code", versionCode)
+                        put("primary_abi", abis.firstOrNull() ?: "arm64-v8a")
+                        put("supported_abis", buildJsonArray { abis.forEach { add(JsonPrimitive(it)) } })
+                        put("can_install_packages", canInstall)
+                        put("can_self_install", true)
+                        put("cache_dir", appContext.cacheDir.absolutePath)
+                    },
+                )
+            }
+
+            "updater.canInstall" -> {
+                val canInstall = appContext.packageManager.canRequestPackageInstalls()
+                HostCallResponseDto(
+                    ok = true,
+                    data = buildJsonObject { put("can_install_packages", canInstall) },
+                )
+            }
+
+            "shell.openUrl" -> {
+                val url = (req.args["url"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val opened = url.startsWith("https://") && onOpenExternalUrl(url)
+                if (opened) {
+                    HostCallResponseDto(ok = true)
+                } else {
+                    HostCallResponseDto(ok = false, code = "Unsupported", message = "URL launch declined")
+                }
+            }
+
+            else -> HostCallResponseDto(
+                ok = false,
+                code = "Unsupported",
+                message = "Host op not wired yet: ${req.op}",
+            )
+        }
+    }
+}

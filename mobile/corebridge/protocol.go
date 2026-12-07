@@ -1,0 +1,308 @@
+// Package corebridge provides a coarse-grained, JSON-enveloped facade over
+// mobile/internal/state and its pure-Go domain services so native mobile shells
+// (Android Jetpack Compose via JNI, iOS SwiftUI via C interop) share one core
+// with zero MyGo UI dependencies.
+package corebridge
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/state"
+	"github.com/oldwinter/linger/mobile/internal/updater"
+)
+
+// SchemaVersion is embedded in every bridge envelope for mixed-build diagnostics.
+const SchemaVersion = 1
+
+// HostBridge is implemented by the native mobile shell (Android Kotlin via JNI
+// or iOS Swift via C function pointers). All methods must be thread-safe and
+// must never block on the UI main thread.
+type HostBridge interface {
+	// OnEvent receives asynchronous fire-and-forget JSON notifications from Go
+	// (e.g. snapshot.changed, nav.replace, theme.changed, locale.changed, haptics.changed).
+	OnEvent(eventJSON []byte)
+
+	// CallHost executes a synchronous host capability call on a background Go goroutine.
+	// Request:  {"v":1,"op":"secrets.get","args":{"key":"..."}}
+	// Response: {"v":1,"ok":true,"data":{...}} or {"v":1,"ok":false,"code":"NotFound","message":"..."}
+	CallHost(reqJSON []byte) (respJSON []byte, err error)
+}
+
+// StartConfig configures Runtime initialization passed to Start(cfgJSON, host).
+type StartConfig struct {
+	V              int    `json:"v,omitempty"`
+	DataDir        string `json:"data_dir,omitempty"`
+	CacheDir       string `json:"cache_dir,omitempty"`
+	AppVersion     string `json:"app_version,omitempty"`
+	VersionCode    int64  `json:"version_code,omitempty"`
+	Platform       string `json:"platform,omitempty"` // "android" | "ios" | "desktop"
+	Locale         string `json:"locale,omitempty"`
+	IsDark         bool   `json:"is_dark,omitempty"`
+	AutoConnect    bool   `json:"auto_connect,omitempty"`
+	StartDiscovery bool   `json:"start_discovery,omitempty"`
+	UseHostPrefs   bool   `json:"use_host_prefs,omitempty"`
+	DemoMode       bool   `json:"demo_mode,omitempty"`
+}
+
+// StartOptions supplies optional Go-side overrides for embedding or tests.
+type StartOptions struct {
+	CacheOpener    cache.Opener
+	CoalesceWindow time.Duration
+}
+
+// ActionRequest is the JSON envelope passed to Runtime.Dispatch.
+type ActionRequest struct {
+	V       int             `json:"v,omitempty"`
+	ID      string          `json:"id,omitempty"`
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+// ActionResponse is the JSON envelope returned by Runtime.Dispatch.
+type ActionResponse struct {
+	V       int    `json:"v"`
+	ID      string `json:"id,omitempty"`
+	OK      bool   `json:"ok"`
+	Rev     uint64 `json:"rev"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+	Data    any    `json:"data,omitempty"`
+}
+
+// SnapshotRequest selects one or more read-only projection scopes.
+// Supported scopes: "core", "hosts", "discovered", "rooms", "room:<id>" (or "room"
+// with room_id), "run:<id>" (or "run" with run_id), "live", "work", "library",
+// "settings", "diagnostics". An empty Scopes slice defaults to ["core"].
+type SnapshotRequest struct {
+	V        int      `json:"v,omitempty"`
+	Scopes   []string `json:"scopes,omitempty"`
+	RoomID   string   `json:"room_id,omitempty"`
+	RunID    string   `json:"run_id,omitempty"`
+	SinceRev uint64   `json:"since_rev,omitempty"`
+}
+
+// SnapshotResponse is the JSON envelope returned by Runtime.Snapshot.
+type SnapshotResponse struct {
+	V         int            `json:"v"`
+	OK        bool           `json:"ok"`
+	Rev       uint64         `json:"rev"`
+	Unchanged bool           `json:"unchanged,omitempty"`
+	Code      string         `json:"code,omitempty"`
+	Message   string         `json:"message,omitempty"`
+	Data      map[string]any `json:"data,omitempty"`
+}
+
+// EventEnvelope is emitted asynchronously through HostBridge.OnEvent.
+type EventEnvelope struct {
+	V     int      `json:"v"`
+	Type  string   `json:"type"`
+	Rev   uint64   `json:"rev"`
+	Dirty []string `json:"dirty,omitempty"`
+	Data  any      `json:"data,omitempty"`
+}
+
+// HostCallRequest is emitted synchronously through HostBridge.CallHost.
+type HostCallRequest struct {
+	V    int            `json:"v"`
+	Op   string         `json:"op"`
+	Args map[string]any `json:"args,omitempty"`
+}
+
+// HostCallResponse is expected back from HostBridge.CallHost.
+type HostCallResponse struct {
+	V       int             `json:"v,omitempty"`
+	OK      bool            `json:"ok"`
+	Code    string          `json:"code,omitempty"`
+	Message string          `json:"message,omitempty"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+// CoreScopeDTO is the lightweight global status projection ("core" scope).
+type CoreScopeDTO struct {
+	DemoMode            bool                    `json:"demo_mode"`
+	ActiveTab           int                     `json:"active_tab"`
+	ActiveHost          *config.HostProfile     `json:"active_host,omitempty"`
+	Prefs               config.AppPreferences   `json:"prefs"`
+	ActiveLocale        string                  `json:"active_locale"`
+	SystemDark          bool                    `json:"system_dark"`
+	Phase               state.ConnectionPhase   `json:"phase"`
+	SSEState            realtime.StreamState    `json:"sse_state"`
+	Online              bool                    `json:"online"`
+	Suspended           bool                    `json:"suspended"`
+	BiometricLocked     bool                    `json:"biometric_locked"`
+	RTTMs               int                     `json:"rtt_ms"`
+	ActiveVia           string                  `json:"active_via,omitempty"`
+	ActiveRouteTier     string                  `json:"active_route_tier,omitempty"`
+	ActiveEndpoint      string                  `json:"active_endpoint,omitempty"`
+	RelayEncrypted      bool                    `json:"relay_encrypted"`
+	RelayPendingCode    string                  `json:"relay_pending_code,omitempty"`
+	TenantID            string                  `json:"tenant_id,omitempty"`
+	Identity            *api.CurrentIdentity    `json:"identity,omitempty"`
+	Tenants             []api.Tenant            `json:"tenants,omitempty"`
+	NeedsYouAvailable   bool                    `json:"needs_you_available"`
+	NeedsYouCounts      api.NeedsYouInboxCounts `json:"needs_you_counts"`
+	PendingDecisionCnt  int                     `json:"pending_decision_count"`
+	BlockedTerminalCnt  int                     `json:"blocked_terminal_count"`
+	UnreadRoomTotal     int64                   `json:"unread_room_total"`
+	OfflineViewingCache bool                    `json:"offline_viewing_cache"`
+	StatusMessage       string                  `json:"status_message,omitempty"`
+	TransientError      string                  `json:"transient_error,omitempty"`
+	PendingPairURI      string                  `json:"pending_pair_uri,omitempty"`
+	PendingDeepLink     string                  `json:"pending_deep_link,omitempty"`
+	LastHeartbeat       *time.Time              `json:"last_heartbeat,omitempty"`
+	ComposerReturnSends bool                    `json:"composer_return_sends"`
+}
+
+// PendingDecisionDTO mirrors state.PendingDecisionItem with stable snake_case JSON tags.
+type PendingDecisionDTO struct {
+	RoomID         string                           `json:"room_id"`
+	RoomName       string                           `json:"room_name"`
+	RoomKind       string                           `json:"room_kind"`
+	ParentRoomID   *string                          `json:"parent_room_id,omitempty"`
+	AlterEgoTaskID *string                          `json:"alter_ego_task_id,omitempty"`
+	MessageID      string                           `json:"message_id"`
+	Card           api.DecisionRequestedMessageCard `json:"card"`
+	CreatedAt      time.Time                        `json:"created_at"`
+	Snoozed        bool                             `json:"snoozed"`
+	SnoozedUntil   *time.Time                       `json:"snoozed_until,omitempty"`
+}
+
+// RoomsScopeDTO is returned for scope "rooms".
+type RoomsScopeDTO struct {
+	Rooms              []api.RoomListItem                 `json:"rooms"`
+	Organization       config.RoomSidebarOrganization     `json:"organization"`
+	WorkingRoomIDs     map[string]bool                    `json:"working_room_ids"`
+	RunningTasksByRoom map[string][]api.TenantRunningTask `json:"running_tasks_by_room,omitempty"`
+	PendingDecisions   []PendingDecisionDTO               `json:"pending_decisions,omitempty"`
+	ActorAvatars       map[string]ResolvedAvatar          `json:"actor_avatars"`
+}
+
+// RoomDetailScopeDTO is returned for scope "room:<id>" or "room".
+type RoomDetailScopeDTO struct {
+	RoomID       string                    `json:"room_id"`
+	Room         *api.RoomListItem         `json:"room,omitempty"`
+	Messages     []api.Message             `json:"messages"`
+	HasMore      bool                      `json:"has_more"`
+	Draft        string                    `json:"draft"`
+	RunStatuses  []api.RoomRunStatus       `json:"run_statuses,omitempty"`
+	RunningTasks []api.TenantRunningTask   `json:"running_tasks,omitempty"`
+	ActorAvatars map[string]ResolvedAvatar `json:"actor_avatars"`
+}
+
+// RunScopeDTO is returned for scope "run:<id>" or "run".
+type RunScopeDTO struct {
+	RunID  string                        `json:"run_id"`
+	Events []api.ParsedPresentationEvent `json:"events"`
+}
+
+// LiveScopeDTO is returned for scope "live".
+type LiveScopeDTO struct {
+	ActiveRuns        []api.RoomRunStatus                  `json:"active_runs"`
+	RunningTasks      []api.TenantRunningTask              `json:"running_tasks"`
+	PendingDecisions  []PendingDecisionDTO                 `json:"pending_decisions"`
+	SnoozedDecisions  []PendingDecisionDTO                 `json:"snoozed_decisions,omitempty"`
+	BlockedTerminals  []api.NeedsYouInboxHerdrTerminalItem `json:"blocked_terminals"`
+	SnoozedTerminals  []api.NeedsYouInboxHerdrTerminalItem `json:"snoozed_terminals,omitempty"`
+	WaitingWorkItems  []api.NeedsYouInboxWorkItemEntry     `json:"waiting_work_items,omitempty"`
+	SnoozedWorkItems  []api.NeedsYouInboxWorkItemEntry     `json:"snoozed_work_items,omitempty"`
+	Computers         []api.LocalComputer                  `json:"computers"`
+	LocalModels       *api.LocalModelsView                 `json:"local_models,omitempty"`
+	ModelSource       *api.ModelSourceView                 `json:"model_source,omitempty"`
+	ActorAvatars      map[string]ResolvedAvatar            `json:"actor_avatars"`
+	NeedsYouAvailable bool                                 `json:"needs_you_available"`
+	NeedsYouCounts    api.NeedsYouInboxCounts              `json:"needs_you_counts"`
+}
+
+// WorkScopeDTO is returned for scope "work".
+type WorkScopeDTO struct {
+	WorkItems   []api.WorkItem   `json:"work_items"`
+	Routines    []api.Routine    `json:"routines"`
+	PocketNotes []api.PocketNote `json:"pocket_notes"`
+}
+
+// LibraryScopeDTO is returned for scope "library".
+type LibraryScopeDTO struct {
+	Documents         []api.Document                                 `json:"documents"`
+	Actors            []api.Actor                                    `json:"actors"`
+	Agents            []api.TenantAgent                              `json:"agents"`
+	AgentAvailability map[string]api.TenantAgentAvailabilitySnapshot `json:"agent_availability,omitempty"`
+	SkillManifests    []api.SkillManifest                            `json:"skill_manifests"`
+	ActorAvatars      map[string]ResolvedAvatar                      `json:"actor_avatars"`
+}
+
+// SettingsScopeDTO is returned for scope "settings".
+type SettingsScopeDTO struct {
+	Prefs            config.AppPreferences        `json:"prefs"`
+	ActiveLocale     string                       `json:"active_locale"`
+	Hosts            []config.HostProfile         `json:"hosts"`
+	ActiveHost       *config.HostProfile          `json:"active_host,omitempty"`
+	CompanionStatus  *api.CompanionStatus         `json:"companion_status,omitempty"`
+	CompanionHealth  *api.CompanionHealth         `json:"companion_health,omitempty"`
+	CompanionDevices []api.CompanionDevice        `json:"companion_devices,omitempty"`
+	PushStatus       pushbridge.Status            `json:"push_status"`
+	EdgeStatus       edgemodel.EngineStatus       `json:"edge_status"`
+	CacheStats       cache.CacheStats             `json:"cache_stats"`
+	Update           updater.Snapshot             `json:"update"`
+	PendingHandoffs  int                          `json:"pending_handoffs"`
+	PendingQuickAsks int                          `json:"pending_quick_asks"`
+	LiveHandoff      *pushbridge.LiveHandoffState `json:"live_handoff,omitempty"`
+}
+
+// DiscoveredHostDTO mirrors discovery.DiscoveredHost with stable snake_case JSON tags.
+type DiscoveredHostDTO struct {
+	InstanceName    string    `json:"instance_name"`
+	HostID          string    `json:"host_id"`
+	Name            string    `json:"name"`
+	Host            string    `json:"host"`
+	Port            int       `json:"port"`
+	ProtocolVersion int       `json:"protocol_version"`
+	TLS             bool      `json:"tls"`
+	TLSFingerprint  string    `json:"tls_fingerprint,omitempty"`
+	PairingOpen     bool      `json:"pairing_open"`
+	BaseURL         string    `json:"base_url"`
+	LastSeen        time.Time `json:"last_seen"`
+}
+
+// DiagnosticsScopeDTO is returned for scope "diagnostics".
+type DiagnosticsScopeDTO struct {
+	Text          string                  `json:"text"`
+	StreamCursors map[string]int64        `json:"stream_cursors,omitempty"`
+	HostProbes    map[string]HostProbeDTO `json:"host_probes,omitempty"`
+	CacheStats    cache.CacheStats        `json:"cache_stats"`
+	Discovered    []DiscoveredHostDTO     `json:"discovered,omitempty"`
+}
+
+// HostProbeDTO mirrors state.HostProbeResult with snake_case tags.
+type HostProbeDTO struct {
+	HostID    string    `json:"host_id"`
+	Reachable bool      `json:"reachable"`
+	Via       string    `json:"via,omitempty"`
+	RTTMs     int       `json:"rtt_ms"`
+	Error     string    `json:"error,omitempty"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+// VoicePreparedSessionDTO is returned by voice.prepareSession for native
+// livekit-android / livekit-client-swift media dial.
+type VoicePreparedSessionDTO struct {
+	Allowed         bool      `json:"allowed"`
+	PolicyReason    string    `json:"policy_reason,omitempty"`
+	FallbackPurpose string    `json:"fallback_purpose,omitempty"`
+	SessionID       string    `json:"session_id,omitempty"`
+	RoomID          string    `json:"room_id"`
+	Purpose         string    `json:"purpose"`
+	Endpoint        string    `json:"endpoint,omitempty"`
+	Token           string    `json:"token,omitempty"`
+	Generation      int64     `json:"generation,omitempty"`
+	ExpiresAt       time.Time `json:"expires_at,omitempty"`
+	ReplyTrackName  string    `json:"reply_track_name"`
+	DataTopic       string    `json:"data_topic"`
+	Demo            bool      `json:"demo,omitempty"`
+}

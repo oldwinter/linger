@@ -1,0 +1,747 @@
+//go:build corebridge
+
+package cache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	memRegistryMu sync.Mutex
+	memRegistry   = map[string]*memoryDB{}
+)
+
+// builtinDefaultOpener supplies a thread-safe pure-Go in-memory DB under
+// -tags corebridge when no SQLite FTS5 driver has been registered via
+// SetDefaultOpener or OpenWith. Named file paths share an in-process state
+// entry by cleaned path so reopening the same cache path hydrates cached rows,
+// without writing non-SQLite bytes to .sqlite files on disk.
+func builtinDefaultOpener(_ context.Context, path string, _ time.Duration) (DB, error) {
+	if path == "" || path == ":memory:" {
+		return &memConn{db: newMemoryDB()}, nil
+	}
+	key := filepath.Clean(path)
+	memRegistryMu.Lock()
+	db, ok := memRegistry[key]
+	if !ok {
+		db = newMemoryDB()
+		memRegistry[key] = db
+	}
+	memRegistryMu.Unlock()
+	return &memConn{db: db}, nil
+}
+
+type memConn struct {
+	mu     sync.RWMutex
+	closed bool
+	db     *memoryDB
+}
+
+func (c *memConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *memConn) isClosed() bool {
+	c.mu.RLock()
+	closed := c.closed
+	c.mu.RUnlock()
+	return closed
+}
+
+func (c *memConn) Execute(ctx context.Context, rawSQL string, args ...any) error {
+	if c.isClosed() {
+		return errors.New("cache: database is closed")
+	}
+	return c.db.Execute(ctx, rawSQL, args...)
+}
+
+func (c *memConn) Transaction(ctx context.Context, stmts []Statement) error {
+	if c.isClosed() {
+		return errors.New("cache: database is closed")
+	}
+	return c.db.Transaction(ctx, stmts)
+}
+
+func (c *memConn) Query(ctx context.Context, rawSQL string, args ...any) (Rows, error) {
+	if c.isClosed() {
+		return Rows{}, errors.New("cache: database is closed")
+	}
+	return c.db.Query(ctx, rawSQL, args...)
+}
+
+type memPayloadRow struct {
+	tenantID  string
+	payload   string
+	updatedAt string
+}
+
+type memMessageRow struct {
+	roomID    string
+	roomSeq   int64
+	payload   string
+	createdAt string
+}
+
+type memPocketNoteRow struct {
+	tenantID  string
+	noteDate  string
+	body      string
+	updatedAt string
+}
+
+type memFTSRow struct {
+	entityType string
+	entityID   string
+	roomID     string
+	title      string
+	body       string
+}
+
+type memOutboxRow struct {
+	id             int64
+	idempotencyKey string
+	kind           string
+	targetID       string
+	payloadJSON    string
+	createdAt      string
+	attempts       int64
+	lastError      string
+}
+
+type memEmbeddingRow struct {
+	entityType string
+	entityID   string
+	roomID     string
+	title      string
+	snippet    string
+	dim        int64
+	quant      string
+	scale      float64
+	vecBlob    []byte
+}
+
+type memoryDB struct {
+	mu          sync.RWMutex
+	closed      bool
+	maxVersion  int64
+	nextOutbox  int64
+	rooms       map[string]memPayloadRow
+	messages    map[string]memMessageRow
+	actors      map[string]memPayloadRow
+	workItems   map[string]memPayloadRow
+	routines    map[string]memPayloadRow
+	pocketNotes map[string]memPocketNoteRow
+	documents   map[string]memPayloadRow
+	localModels map[string]string
+	searchFTS   []memFTSRow
+	outbox      []memOutboxRow
+	outboxKeys  map[string]struct{}
+	embeddings  map[string]memEmbeddingRow
+	memories    map[string]memPayloadRow
+	wikiNodes   map[string]memPayloadRow
+}
+
+func newMemoryDB() *memoryDB {
+	return &memoryDB{
+		nextOutbox:  1,
+		rooms:       map[string]memPayloadRow{},
+		messages:    map[string]memMessageRow{},
+		actors:      map[string]memPayloadRow{},
+		workItems:   map[string]memPayloadRow{},
+		routines:    map[string]memPayloadRow{},
+		pocketNotes: map[string]memPocketNoteRow{},
+		documents:   map[string]memPayloadRow{},
+		localModels: map[string]string{},
+		outboxKeys:  map[string]struct{}{},
+		embeddings:  map[string]memEmbeddingRow{},
+		memories:    map[string]memPayloadRow{},
+		wikiNodes:   map[string]memPayloadRow{},
+	}
+}
+
+func (m *memoryDB) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memoryDB) Execute(ctx context.Context, rawSQL string, args ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("cache: database is closed")
+	}
+	return m.execLocked(rawSQL, args)
+}
+
+func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("cache: database is closed")
+	}
+	for _, st := range stmts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := m.execLocked(st.SQL, st.Args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return Rows{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return Rows{}, errors.New("cache: database is closed")
+	}
+	norm := normalizeSQL(rawSQL)
+
+	switch {
+	case strings.HasPrefix(norm, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"):
+		return Rows{Values: [][]any{{m.maxVersion}}}, nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM rooms"):
+		return queryPayloadTable(m.rooms, optionalStringArg(args, 0)), nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM messages WHERE room_id = ?"):
+		roomID := asString(args, 0)
+		limit := int(asInt64(args, 1))
+		var list []memMessageRow
+		for _, r := range m.messages {
+			if r.roomID == roomID {
+				list = append(list, r)
+			}
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].roomSeq != list[j].roomSeq {
+				return list[i].roomSeq < list[j].roomSeq
+			}
+			return list[i].createdAt < list[j].createdAt
+		})
+		if limit > 0 && len(list) > limit {
+			list = list[:limit]
+		}
+		vals := make([][]any, len(list))
+		for i, r := range list {
+			vals[i] = []any{r.payload}
+		}
+		return Rows{Values: vals}, nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM work_items"):
+		return queryPayloadTable(m.workItems, optionalStringArg(args, 0)), nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM routines"):
+		return queryPayloadTable(m.routines, ""), nil
+
+	case strings.HasPrefix(norm, "SELECT note_date, body, updated_at FROM pocket_notes WHERE tenant_id = ?"):
+		tenantID := asString(args, 0)
+		var list []memPocketNoteRow
+		for _, r := range m.pocketNotes {
+			if r.tenantID == tenantID {
+				list = append(list, r)
+			}
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].noteDate > list[j].noteDate })
+		vals := make([][]any, len(list))
+		for i, r := range list {
+			vals[i] = []any{r.noteDate, r.body, r.updatedAt}
+		}
+		return Rows{Values: vals}, nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM documents"):
+		return queryPayloadTable(m.documents, optionalStringArg(args, 0)), nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM local_models_snapshot WHERE computer_id = ?"):
+		cid := asString(args, 0)
+		if payload, ok := m.localModels[cid]; ok {
+			return Rows{Values: [][]any{{payload}}}, nil
+		}
+		return Rows{}, nil
+
+	case strings.Contains(norm, "FROM search_fts WHERE search_fts MATCH ?"):
+		return m.queryFTSLocked(asString(args, 0), int(asInt64(args, 1))), nil
+
+	case norm == "SELECT entity_type, entity_id, room_id, title, body FROM search_fts":
+		vals := make([][]any, len(m.searchFTS))
+		for i, r := range m.searchFTS {
+			vals[i] = []any{r.entityType, r.entityID, r.roomID, r.title, r.body}
+		}
+		return Rows{Values: vals}, nil
+
+	case strings.HasPrefix(norm, "SELECT id, idempotency_key, kind, target_id, payload_json, created_at, attempts, last_error FROM outbox_queue"):
+		filterKind := ""
+		if strings.Contains(norm, "WHERE kind = ?") {
+			filterKind = asString(args, 0)
+		}
+		var vals [][]any
+		for _, r := range m.outbox {
+			if filterKind != "" && r.kind != filterKind {
+				continue
+			}
+			vals = append(vals, []any{r.id, r.idempotencyKey, r.kind, r.targetID, r.payloadJSON, r.createdAt, r.attempts, r.lastError})
+		}
+		return Rows{Values: vals}, nil
+
+	case strings.HasPrefix(norm, "SELECT entity_type, entity_id, room_id, title, snippet, dim, quant, scale, vec_blob FROM entity_embeddings"):
+		vals := make([][]any, 0, len(m.embeddings))
+		for _, r := range m.embeddings {
+			vals = append(vals, []any{r.entityType, r.entityID, r.roomID, r.title, r.snippet, r.dim, r.quant, r.scale, slices.Clone(r.vecBlob)})
+		}
+		return Rows{Values: vals}, nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM memory_entries"):
+		return queryPayloadTable(m.memories, optionalStringArg(args, 0)), nil
+
+	case strings.HasPrefix(norm, "SELECT payload_json FROM wiki_nodes"):
+		return queryPayloadTable(m.wikiNodes, optionalStringArg(args, 0)), nil
+
+	case strings.HasPrefix(norm, "SELECT COUNT(*) FROM "):
+		table := strings.TrimSpace(strings.TrimPrefix(norm, "SELECT COUNT(*) FROM "))
+		return Rows{Values: [][]any{{m.tableCountLocked(table)}}}, nil
+
+	default:
+		return Rows{}, fmt.Errorf("cache: unsupported memory query %q", norm)
+	}
+}
+
+func (m *memoryDB) execLocked(rawSQL string, args []any) error {
+	norm := normalizeSQL(rawSQL)
+	switch {
+	case strings.HasPrefix(norm, "CREATE "),
+		strings.HasPrefix(norm, "DROP "),
+		strings.HasPrefix(norm, "ALTER "),
+		strings.HasPrefix(norm, "INSERT OR REPLACE INTO pocket_notes_v2"):
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES ("):
+		rest := strings.TrimPrefix(norm, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (")
+		var v int64
+		if _, err := fmt.Sscanf(rest, "%d", &v); err == nil && v > m.maxVersion {
+			m.maxVersion = v
+		}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO rooms("):
+		m.rooms[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 7), updatedAt: asString(args, 8)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO messages("):
+		m.messages[asString(args, 0)] = memMessageRow{roomID: asString(args, 1), roomSeq: asInt64(args, 2), payload: asString(args, 5), createdAt: asString(args, 6)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO actors("):
+		m.actors[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 4), updatedAt: asString(args, 5)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO work_items("):
+		m.workItems[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 7), updatedAt: asString(args, 8)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO routines("):
+		m.routines[asString(args, 0)] = memPayloadRow{payload: asString(args, 5), updatedAt: asString(args, 6)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO pocket_notes("):
+		tenantID := asString(args, 0)
+		noteDate := asString(args, 1)
+		m.pocketNotes[tenantID+"\x00"+noteDate] = memPocketNoteRow{tenantID: tenantID, noteDate: noteDate, body: asString(args, 2), updatedAt: asString(args, 3)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO documents("):
+		m.documents[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 4), updatedAt: asString(args, 5)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO local_models_snapshot("):
+		m.localModels[asString(args, 0)] = asString(args, 1)
+		return nil
+
+	case strings.HasPrefix(norm, "DELETE FROM search_fts WHERE entity_type='"):
+		et := extractQuotedAfter(norm, "entity_type='")
+		id1 := asString(args, 0)
+		id2 := optionalStringArg(args, 1)
+		dst := m.searchFTS[:0]
+		for _, r := range m.searchFTS {
+			if r.entityType == et && (r.entityID == id1 || (id2 != "" && r.entityID == id2)) {
+				continue
+			}
+			dst = append(dst, r)
+		}
+		m.searchFTS = dst
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('"):
+		et := extractQuotedAfter(norm, "VALUES ('")
+		var row memFTSRow
+		row.entityType = et
+		if strings.Contains(norm, ", '', ?, ?)") {
+			row.entityID = asString(args, 0)
+			row.title = asString(args, 1)
+			row.body = asString(args, 2)
+		} else {
+			row.entityID = asString(args, 0)
+			row.roomID = asString(args, 1)
+			row.title = asString(args, 2)
+			row.body = asString(args, 3)
+		}
+		m.searchFTS = append(m.searchFTS, row)
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO outbox_queue("):
+		ikey := asString(args, 0)
+		if _, dup := m.outboxKeys[ikey]; dup {
+			return nil
+		}
+		m.outboxKeys[ikey] = struct{}{}
+		m.outbox = append(m.outbox, memOutboxRow{
+			id:             m.nextOutbox,
+			idempotencyKey: ikey,
+			kind:           asString(args, 1),
+			targetID:       asString(args, 2),
+			payloadJSON:    asString(args, 3),
+			createdAt:      asString(args, 4),
+		})
+		m.nextOutbox++
+		return nil
+
+	case norm == "DELETE FROM outbox_queue WHERE id = ?":
+		id := asInt64(args, 0)
+		dst := m.outbox[:0]
+		for _, r := range m.outbox {
+			if r.id == id {
+				delete(m.outboxKeys, r.idempotencyKey)
+				continue
+			}
+			dst = append(dst, r)
+		}
+		m.outbox = dst
+		return nil
+
+	case norm == "UPDATE outbox_queue SET attempts = attempts + 1, last_error = ? WHERE id = ?":
+		lastErr := asString(args, 0)
+		id := asInt64(args, 1)
+		for i := range m.outbox {
+			if m.outbox[i].id == id {
+				m.outbox[i].attempts++
+				m.outbox[i].lastError = lastErr
+				break
+			}
+		}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO entity_embeddings("):
+		et := asString(args, 0)
+		eid := asString(args, 1)
+		var blob []byte
+		if len(args) > 9 {
+			if b, ok := args[9].([]byte); ok {
+				blob = slices.Clone(b)
+			}
+		}
+		m.embeddings[et+"\x00"+eid] = memEmbeddingRow{
+			entityType: et,
+			entityID:   eid,
+			roomID:     asString(args, 2),
+			title:      asString(args, 3),
+			snippet:    asString(args, 4),
+			dim:        asInt64(args, 6),
+			quant:      asString(args, 7),
+			scale:      asFloat64(args, 8),
+			vecBlob:    blob,
+		}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO memory_entries("):
+		m.memories[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 6), updatedAt: asString(args, 7)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO wiki_nodes("):
+		m.wikiNodes[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 6), updatedAt: asString(args, 7)}
+		return nil
+
+	case strings.HasPrefix(norm, "DELETE FROM ") && !strings.Contains(norm, " WHERE "):
+		table := strings.TrimSpace(strings.TrimPrefix(norm, "DELETE FROM "))
+		m.clearTableLocked(table)
+		return nil
+
+	default:
+		return fmt.Errorf("cache: unsupported memory statement %q", norm)
+	}
+}
+
+func (m *memoryDB) tableCountLocked(table string) int64 {
+	switch table {
+	case "rooms":
+		return int64(len(m.rooms))
+	case "messages":
+		return int64(len(m.messages))
+	case "actors":
+		return int64(len(m.actors))
+	case "work_items":
+		return int64(len(m.workItems))
+	case "routines":
+		return int64(len(m.routines))
+	case "pocket_notes":
+		return int64(len(m.pocketNotes))
+	case "documents":
+		return int64(len(m.documents))
+	case "outbox_queue":
+		return int64(len(m.outbox))
+	case "entity_embeddings":
+		return int64(len(m.embeddings))
+	case "memory_entries":
+		return int64(len(m.memories))
+	case "wiki_nodes":
+		return int64(len(m.wikiNodes))
+	default:
+		return 0
+	}
+}
+
+func (m *memoryDB) clearTableLocked(table string) {
+	switch table {
+	case "rooms":
+		clear(m.rooms)
+	case "messages":
+		clear(m.messages)
+	case "actors":
+		clear(m.actors)
+	case "work_items":
+		clear(m.workItems)
+	case "routines":
+		clear(m.routines)
+	case "pocket_notes":
+		clear(m.pocketNotes)
+	case "documents":
+		clear(m.documents)
+	case "local_models_snapshot":
+		clear(m.localModels)
+	case "search_fts":
+		m.searchFTS = nil
+	case "entity_embeddings":
+		clear(m.embeddings)
+	case "memory_entries":
+		clear(m.memories)
+	case "wiki_nodes":
+		clear(m.wikiNodes)
+	}
+}
+
+func (m *memoryDB) queryFTSLocked(ftsQuery string, limit int) Rows {
+	tokens := parseSanitizedFTSTokens(ftsQuery)
+	if len(tokens) == 0 {
+		return Rows{}
+	}
+	type scoredHit struct {
+		row   memFTSRow
+		score int
+		snip  string
+	}
+	var hits []scoredHit
+	for _, r := range m.searchFTS {
+		hayTitle := strings.ToLower(r.title)
+		hayBody := strings.ToLower(r.body)
+		score := 0
+		matchedAll := true
+		for _, tok := range tokens {
+			tc := strings.Count(hayTitle, tok)
+			bc := strings.Count(hayBody, tok)
+			if tc == 0 && bc == 0 {
+				matchedAll = false
+				break
+			}
+			score += tc*2 + bc
+		}
+		if !matchedAll {
+			continue
+		}
+		hits = append(hits, scoredHit{row: r, score: score, snip: buildFTSSnippet(r.body, tokens[0])})
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		if hits[i].row.entityType != hits[j].row.entityType {
+			return hits[i].row.entityType < hits[j].row.entityType
+		}
+		return hits[i].row.entityID < hits[j].row.entityID
+	})
+	if limit > 0 && len(hits) > limit {
+		hits = hits[:limit]
+	}
+	vals := make([][]any, len(hits))
+	for i, h := range hits {
+		vals[i] = []any{h.row.entityType, h.row.entityID, h.row.roomID, h.row.title, h.snip}
+	}
+	return Rows{Values: vals}
+}
+
+func parseSanitizedFTSTokens(q string) []string {
+	var out []string
+	i := 0
+	for i < len(q) {
+		if q[i] == '"' {
+			i++
+			var b strings.Builder
+			for i < len(q) {
+				if q[i] == '"' {
+					if i+1 < len(q) && q[i+1] == '"' {
+						b.WriteByte('"')
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				b.WriteByte(q[i])
+				i++
+			}
+			if tok := strings.ToLower(strings.TrimSpace(b.String())); tok != "" {
+				out = append(out, tok)
+			}
+			for i < len(q) && (q[i] == '*' || q[i] == ' ') {
+				i++
+			}
+			continue
+		}
+		start := i
+		for i < len(q) && q[i] != ' ' {
+			i++
+		}
+		tok := strings.ToLower(strings.Trim(q[start:i], `*" `))
+		if tok != "" {
+			out = append(out, tok)
+		}
+		for i < len(q) && q[i] == ' ' {
+			i++
+		}
+	}
+	return out
+}
+
+func buildFTSSnippet(body, firstToken string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	idx := strings.Index(lower, firstToken)
+	if idx < 0 {
+		return truncateSnippet(trimmed, 120)
+	}
+	matchEnd := idx + len(firstToken)
+	if matchEnd > len(trimmed) {
+		matchEnd = len(trimmed)
+	}
+	highlighted := trimmed[:idx] + "[" + trimmed[idx:matchEnd] + "]" + trimmed[matchEnd:]
+	return truncateSnippet(highlighted, 140)
+}
+
+func queryPayloadTable(tbl map[string]memPayloadRow, tenantID string) Rows {
+	list := make([]memPayloadRow, 0, len(tbl))
+	for _, r := range tbl {
+		if tenantID != "" && r.tenantID != tenantID {
+			continue
+		}
+		list = append(list, r)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].updatedAt > list[j].updatedAt })
+	vals := make([][]any, len(list))
+	for i, r := range list {
+		vals[i] = []any{r.payload}
+	}
+	return Rows{Values: vals}
+}
+
+func normalizeSQL(raw string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+}
+
+func extractQuotedAfter(s, prefix string) string {
+	idx := strings.Index(s, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := s[idx+len(prefix):]
+	end := strings.IndexByte(rest, '\'')
+	if end < 0 {
+		return rest
+	}
+	return rest[:end]
+}
+
+func asString(args []any, i int) string {
+	if i >= len(args) || args[i] == nil {
+		return ""
+	}
+	if s, ok := args[i].(string); ok {
+		return s
+	}
+	return fmt.Sprint(args[i])
+}
+
+func optionalStringArg(args []any, i int) string {
+	if i >= len(args) {
+		return ""
+	}
+	return asString(args, i)
+}
+
+func asInt64(args []any, i int) int64 {
+	if i >= len(args) || args[i] == nil {
+		return 0
+	}
+	switch v := args[i].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case int32:
+		return int64(v)
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+func asFloat64(args []any, i int) float64 {
+	if i >= len(args) || args[i] == nil {
+		return 0
+	}
+	switch v := args[i].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case int:
+		return float64(v)
+	default:
+		return 0
+	}
+}

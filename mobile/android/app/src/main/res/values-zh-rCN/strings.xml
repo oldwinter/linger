@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LingerX</string>
+
+    <!-- Bottom navigation tabs -->
+    <string name="tab_rooms">房间</string>
+    <string name="tab_live">实时</string>
+    <string name="tab_work">工作</string>
+    <string name="tab_library">资料</string>
+    <string name="tab_more">更多</string>
+
+    <!-- Rooms screen -->
+    <string name="rooms_title">房间</string>
+    <string name="rooms_search_a11y">搜索房间</string>
+    <string name="rooms_compose_a11y">新建房间</string>
+    <string name="rooms_filter_all">全部</string>
+    <string name="rooms_filter_unread">未读</string>
+    <string name="rooms_filter_working">运行中</string>
+    <string name="rooms_filter_direct">私聊</string>
+    <string name="rooms_filter_groups">群组</string>
+    <string name="rooms_catch_up_action">速览</string>
+    <string name="rooms_swipe_pin">置顶</string>
+    <string name="rooms_swipe_unpin">取消置顶</string>
+    <string name="rooms_swipe_read">已读</string>
+    <string name="rooms_status_working">运行中…</string>
+    <string name="rooms_approval_waiting">%1$s 等待确认 · %2$s</string>
+    <string name="rooms_empty">暂无房间</string>
+
+    <!-- Room Chat screen -->
+    <string name="chat_back_a11y">返回</string>
+    <string name="chat_members_count">%1$d 位成员</string>
+    <string name="chat_voice_a11y">开始实时语音</string>
+    <string name="chat_more_a11y">房间选项</string>
+    <string name="chat_composer_placeholder">给房间发消息…</string>
+    <string name="chat_attach_a11y">添加附件或引用</string>
+    <string name="chat_web_a11y">切换联网访问</string>
+    <string name="chat_mic_a11y">语音输入</string>
+    <string name="chat_send_a11y">发送消息</string>
+    <string name="chat_approval_pending">等待确认</string>
+    <string name="chat_approval_details">查看详情</string>
+    <string name="chat_approval_allow">允许</string>
+    <string name="chat_approval_skip">跳过</string>
+
+    <!-- Connect & Pairing screen -->
+    <string name="connect_title">连接你的桌面端</string>
+    <string name="connect_qr_hint">对准桌面端二维码</string>
+    <string name="connect_flash_a11y">切换闪光灯</string>
+    <string name="connect_nearby_heading">附近桌面端</string>
+    <string name="connect_lan_tls">局域网 · TLS 1.3</string>
+    <string name="connect_pair_action">一键配对</string>
+    <string name="connect_pair_code">6 位配对码</string>
+    <string name="connect_manual_url">Tailscale / 手动地址</string>
+    <string name="connect_direct_login">账号直接登录</string>
+    <string name="connect_theme_label">外观</string>
+    <string name="connect_theme_light">浅色</string>
+    <string name="connect_theme_dark">深色</string>
+    <string name="connect_language_label">语言</string>
+
+    <!-- Live Voice screen -->
+    <string name="voice_status_listening">正在聆听…</string>
+    <string name="voice_status_speaking">正在回复…</string>
+    <string name="voice_status_muted">已静音</string>
+    <string name="voice_mute">静音</string>
+    <string name="voice_speaker">扬声器</string>
+    <string name="voice_captions">转文字</string>
+    <string name="voice_end">挂断</string>
+
+    <!-- Live & Terminals basics -->
+    <string name="live_title">实时</string>
+    <string name="terminals_title">终端</string>
+    <string name="status_online">在线</string>
+    <string name="status_offline">离线</string>
+</resources>
