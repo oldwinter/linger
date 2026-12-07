@@ -653,6 +653,11 @@ function ConversationMessageRow({
         <MessageHtmlFragment
           html={block.segment.html}
           key={`html-fragment:${block.segment.content}:${block.segment.html.length}:${block.segment.html.slice(0, 32)}`}
+          pinContext={{
+            tenantId,
+            sourceRoomId: message.room_id,
+            sourceMessageId: message.id,
+          }}
           title={block.segment.content}
         />
       );

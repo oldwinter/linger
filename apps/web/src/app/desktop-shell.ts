@@ -199,6 +199,96 @@ export function desktopShortcuts(): DesktopShortcutsApi | undefined {
     : undefined;
 }
 
+export type DesktopPinnedCardSizePreset = "compact" | "medium" | "wide";
+
+export const MAX_DESKTOP_PINNED_CARD_WINDOWS = 3;
+export const MIN_DESKTOP_PINNED_CARD_OPACITY = 0.5;
+export const MAX_DESKTOP_PINNED_CARD_OPACITY = 1.0;
+
+export interface DesktopPinnedCardOpenRequest {
+  readonly widgetId: string;
+  readonly sourceRoomId: string;
+  readonly sourceMessageId: string;
+  readonly title: string;
+  readonly htmlFragment: string;
+  readonly sizePreset?: DesktopPinnedCardSizePreset;
+  readonly opacity?: number;
+  readonly alwaysOnTop?: boolean;
+  readonly replaceWidgetId?: string;
+}
+
+export interface DesktopPinnedCardUpdatePatch {
+  readonly title?: string;
+  readonly htmlFragment?: string;
+  readonly sizePreset?: DesktopPinnedCardSizePreset;
+  readonly opacity?: number;
+  readonly alwaysOnTop?: boolean;
+}
+
+export interface DesktopPinnedCardWindowView {
+  readonly widgetId: string;
+  readonly sourceRoomId: string;
+  readonly sourceMessageId: string;
+  readonly title: string;
+  readonly sizePreset: DesktopPinnedCardSizePreset;
+  readonly opacity: number;
+  readonly alwaysOnTop: boolean;
+}
+
+export interface DesktopPinnedCardState {
+  readonly maxWindows: number;
+  readonly items: readonly DesktopPinnedCardWindowView[];
+}
+
+export type DesktopPinnedCardOpenResult =
+  | {
+      readonly ok: true;
+      readonly card: DesktopPinnedCardWindowView;
+      readonly activeCount: number;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "PINNED_CARD_LIMIT_REACHED"
+        | "INVALID_PINNED_CARD"
+        | "PAYLOAD_TOO_LARGE"
+        | "REPLACE_TARGET_NOT_FOUND"
+        | "UNAVAILABLE";
+      readonly message: string;
+      readonly maxWindows: number;
+      readonly activeIds: readonly string[];
+    };
+
+export interface DesktopPinnedCardsApi {
+  list(): Promise<DesktopPinnedCardState>;
+  open(
+    request: DesktopPinnedCardOpenRequest,
+  ): Promise<DesktopPinnedCardOpenResult>;
+  update(
+    widgetId: string,
+    patch: DesktopPinnedCardUpdatePatch,
+  ): Promise<DesktopPinnedCardWindowView | null>;
+  close(widgetId: string): Promise<boolean>;
+  closeAll(): Promise<number>;
+  onChange(callback: (state: DesktopPinnedCardState) => void): () => void;
+}
+
+/** Isolated frameless floating-card window bridge when running in LingerX Desktop. */
+export function desktopPinnedCards(): DesktopPinnedCardsApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { pinnedCards?: DesktopPinnedCardsApi } }
+  ).lingerDesktop?.pinnedCards;
+  return typeof candidate?.list === "function" &&
+    typeof candidate?.open === "function" &&
+    typeof candidate?.update === "function" &&
+    typeof candidate?.close === "function" &&
+    typeof candidate?.closeAll === "function" &&
+    typeof candidate?.onChange === "function"
+    ? candidate
+    : undefined;
+}
+
 /** Subscribes to main-process navigation requests (e.g. macOS menu Settings…). */
 export function subscribeDesktopWindowNavigate(
   callback: (path: string) => void,

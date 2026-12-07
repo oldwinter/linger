@@ -1,4 +1,8 @@
-import { Calendar03Icon, Clock01Icon } from "@hugeicons/core-free-icons";
+import {
+  Calendar03Icon,
+  Clock01Icon,
+  PinIcon,
+} from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
@@ -9,6 +13,7 @@ import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
 import { dayReviewPath } from "@/features/memory/day-review";
+import { pinnedWidgetsPath } from "@/features/pinned-widgets/pinned-widgets-api";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -344,6 +349,13 @@ export function LibraryDocumentsPage() {
               >
                 <Icon icon={Clock01Icon} size={14} />
                 {t(m.whatChangedThisWeek)}
+              </Link>
+              <Link
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                to={pinnedWidgetsPath(tenantId)}
+              >
+                <Icon icon={PinIcon} size={14} />
+                {t(m.pinnedLiveCards)}
               </Link>
             </nav>
             <RecentDocumentCards

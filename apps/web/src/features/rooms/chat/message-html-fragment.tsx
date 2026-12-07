@@ -1,12 +1,20 @@
 import {
   Copy01Icon,
   Download04Icon,
+  LayoutGridIcon,
   MoreHorizontalIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useInRouterContext, useNavigate } from "react-router";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import {
+  FragmentPinControl,
+  type FragmentPinContext,
+} from "@/features/pinned-widgets/fragment-pin-control";
+import { pinnedWidgetsPath } from "@/features/pinned-widgets/pinned-widgets-api";
+import { pinnedWidgetsMessages } from "@/features/pinned-widgets/pinned-widgets.messages";
 
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -43,9 +51,11 @@ function downloadFragmentFile(title: string, html: string) {
 
 export function MessageHtmlFragment({
   html,
+  pinContext,
   title,
 }: {
   html: string;
+  pinContext?: FragmentPinContext;
   title: string;
 }) {
   // The fragment takes the app's theme values, so its colors and font match.
@@ -53,14 +63,27 @@ export function MessageHtmlFragment({
     () => hostedFragmentDocument(html, currentFragmentTheme(), appFontFaces()),
     [html],
   );
-  return <HtmlFragmentFrame source={source} title={title} widgetHtml={html} />;
+  return (
+    <HtmlFragmentFrame
+      pinContext={pinContext}
+      source={source}
+      title={title}
+      widgetHtml={html}
+    />
+  );
 }
 
 export function HtmlFragmentFrame({
+  className,
+  fullWidth = false,
+  pinContext,
   source,
   title,
   widgetHtml,
 }: {
+  className?: string;
+  fullWidth?: boolean;
+  pinContext?: FragmentPinContext;
   source: string;
   title: string;
   widgetHtml: string;
@@ -146,12 +169,14 @@ export function HtmlFragmentFrame({
       // frame at an iframe's default 300px. A fragment that caps its own
       // width narrower gets a frame that hugs it (plus the 1px border on
       // each side).
-      className="group relative my-2 max-w-full"
+      className={cn("group relative my-2 max-w-full", className)}
       ref={hostRef}
       style={{
-        width: contentWidth
-          ? `min(${contentWidth + 2}px, var(--chat-card-width))`
-          : "var(--chat-card-width)",
+        width: fullWidth
+          ? "100%"
+          : contentWidth
+            ? `min(${contentWidth + 2}px, var(--chat-card-width))`
+            : "var(--chat-card-width)",
       }}
     >
       {nearViewport ? (
@@ -175,7 +200,11 @@ export function HtmlFragmentFrame({
           style={{ height: height + 2 }}
         />
       )}
-      <FragmentHostActions html={widgetHtml} title={title} />
+      <FragmentHostActions
+        html={widgetHtml}
+        pinContext={pinContext}
+        title={title}
+      />
     </div>
   );
 }
@@ -194,8 +223,17 @@ function scrollingAncestor(element: HTMLElement) {
 
 const copiedFeedbackMs = 1200;
 
-function FragmentHostActions({ html, title }: { html: string; title: string }) {
+function FragmentHostActions({
+  html,
+  pinContext,
+  title,
+}: {
+  html: string;
+  pinContext?: FragmentPinContext;
+  title: string;
+}) {
   const t = useT();
+  const inRouter = useInRouterContext();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -241,7 +279,7 @@ function FragmentHostActions({ html, title }: { html: string; title: string }) {
   }
 
   return (
-    <div className="absolute right-2 top-2 z-10 flex items-center gap-1">
+    <div className="absolute right-2 top-2 z-10 flex items-start gap-1">
       {copyState !== "idle" ? (
         <span
           className={cn(
@@ -257,33 +295,97 @@ function FragmentHostActions({ html, title }: { html: string; title: string }) {
             : t(chatMessages.copyFailed)}
         </span>
       ) : null}
-      <ActionMenu
-        buttonClassName="flex size-8 items-center justify-center rounded-md border border-transparent bg-app-surface text-app-muted opacity-0 shadow-sm transition-opacity hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"
-        itemClassName="flex min-h-9 w-full items-center gap-2 whitespace-nowrap rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50"
-        items={[
-          {
-            icon: (
-              <Icon
-                icon={copyState === "copied" ? Tick02Icon : Copy01Icon}
-                size={14}
-              />
-            ),
-            label:
-              copyState === "copied"
-                ? t(commonMessages.copied)
-                : t(chatMessages.copyToClipboard),
-            onSelect: handleCopy,
-          },
-          {
-            icon: <Icon icon={Download04Icon} size={14} />,
-            label: t(chatMessages.downloadFile),
-            onSelect: () => downloadFragmentFile(title, html),
-          },
-        ]}
-        label={t(chatMessages.widgetActions)}
-        menuClassName="app-popover-card fixed z-[100] w-max min-w-[12rem] p-1"
-        trigger={<Icon icon={MoreHorizontalIcon} size={16} />}
-      />
+      {pinContext ? (
+        <FragmentPinControl html={html} pinContext={pinContext} title={title} />
+      ) : null}
+      {pinContext && inRouter ? (
+        <RouterAwareFragmentMenu
+          copyState={copyState}
+          html={html}
+          onCopy={handleCopy}
+          tenantId={pinContext.tenantId}
+          title={title}
+        />
+      ) : (
+        <ActionMenu
+          buttonClassName="flex size-8 items-center justify-center rounded-md border border-transparent bg-app-surface text-app-muted opacity-0 shadow-sm transition-opacity hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"
+          itemClassName="flex min-h-9 w-full items-center gap-2 whitespace-nowrap rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50"
+          items={[
+            {
+              icon: (
+                <Icon
+                  icon={copyState === "copied" ? Tick02Icon : Copy01Icon}
+                  size={14}
+                />
+              ),
+              label:
+                copyState === "copied"
+                  ? t(commonMessages.copied)
+                  : t(chatMessages.copyToClipboard),
+              onSelect: handleCopy,
+            },
+            {
+              icon: <Icon icon={Download04Icon} size={14} />,
+              label: t(chatMessages.downloadFile),
+              onSelect: () => downloadFragmentFile(title, html),
+            },
+          ]}
+          label={t(chatMessages.widgetActions)}
+          menuClassName="app-popover-card fixed z-[100] w-max min-w-[12rem] p-1"
+          trigger={<Icon icon={MoreHorizontalIcon} size={16} />}
+        />
+      )}
     </div>
+  );
+}
+
+function RouterAwareFragmentMenu({
+  copyState,
+  html,
+  onCopy,
+  tenantId,
+  title,
+}: {
+  copyState: "idle" | "copied" | "failed";
+  html: string;
+  onCopy: () => void;
+  tenantId: string;
+  title: string;
+}) {
+  const t = useT();
+  const navigate = useNavigate();
+  return (
+    <ActionMenu
+      buttonClassName="flex size-8 items-center justify-center rounded-md border border-transparent bg-app-surface text-app-muted opacity-0 shadow-sm transition-opacity hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"
+      itemClassName="flex min-h-9 w-full items-center gap-2 whitespace-nowrap rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50"
+      items={[
+        {
+          icon: <Icon icon={LayoutGridIcon} size={14} />,
+          label: t(pinnedWidgetsMessages.viewWallMenuItem),
+          onSelect: () => void navigate(pinnedWidgetsPath(tenantId)),
+        },
+        {
+          icon: (
+            <Icon
+              icon={copyState === "copied" ? Tick02Icon : Copy01Icon}
+              size={14}
+            />
+          ),
+          label:
+            copyState === "copied"
+              ? t(commonMessages.copied)
+              : t(chatMessages.copyToClipboard),
+          onSelect: onCopy,
+        },
+        {
+          icon: <Icon icon={Download04Icon} size={14} />,
+          label: t(chatMessages.downloadFile),
+          onSelect: () => downloadFragmentFile(title, html),
+        },
+      ]}
+      label={t(chatMessages.widgetActions)}
+      menuClassName="app-popover-card fixed z-[100] w-max min-w-[12rem] p-1"
+      trigger={<Icon icon={MoreHorizontalIcon} size={16} />}
+    />
   );
 }
