@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	// SchemaVersion is the declarative .linger-agent.zip manifest schema version.
-	SchemaVersion = "1.0"
+	// SchemaVersionV1 identifies the original v1.0 declarative .linger-agent.zip manifest.
+	SchemaVersionV1 = "1.0"
+	// SchemaVersion is the declarative .linger-agent.zip manifest schema version emitted on export.
+	SchemaVersion = "1.1"
 	// PackageKind identifies a declarative Linger Agent archive.
 	PackageKind = "linger-agent"
 	// ArchiveExtension is the standard filename suffix for exported Agent packages.
@@ -30,6 +32,12 @@ const (
 	MaxAgentNameRunes = 120
 	// MaxAgentDescriptionRunes bounds an Agent's short description.
 	MaxAgentDescriptionRunes = 1000
+	// MaxAgentTaglineRunes bounds an optional v1.1 marketing/preview tagline.
+	MaxAgentTaglineRunes = 140
+	// MaxDemoPrompts bounds how many starter trial prompts a v1.1 manifest may declare.
+	MaxDemoPrompts = 3
+	// MaxDemoPromptRunes bounds each starter trial prompt in a v1.1 manifest.
+	MaxDemoPromptRunes = 200
 	// MaxSoulRunes bounds the length of SOUL.md instructions.
 	MaxSoulRunes = 50000
 	// MaxMemoryBytes bounds curated MEMORY.md and memory topic content.
@@ -55,6 +63,18 @@ var (
 	ErrForbidden = errors.New("only the Agent Sponsor can export this Agent package")
 	// ErrRuntimeRequired reports that confirmed import needs a valid Local Computer runtime target.
 	ErrRuntimeRequired = errors.New("a target computer, workspace, runtime, and model are required to import this Agent")
+	// ErrPreviewTurnLimitReached reports that a stateless sandbox trial exceeded MaxPreviewUserTurns.
+	ErrPreviewTurnLimitReached = errors.New("sandbox trial is limited to 3 user turns")
+	// ErrInvalidPreviewMessage reports malformed preview conversation roles, ordering, or length.
+	ErrInvalidPreviewMessage = errors.New("sandbox preview messages are invalid")
+	// ErrPreviewModelUnavailable reports that the loopback inference endpoint could not respond.
+	ErrPreviewModelUnavailable = errors.New("local sandbox preview model is unavailable")
+	// ErrPreviewBusy reports that concurrent sandbox preview slots are saturated.
+	ErrPreviewBusy = errors.New("sandbox preview inference is busy; retry shortly")
+	// ErrPreviewRateLimited reports that a caller exceeded the per-user sandbox preview rate limit.
+	ErrPreviewRateLimited = errors.New("sandbox preview rate limit exceeded; retry later")
+	// ErrInvalidInferenceEndpoint reports a non-loopback or malformed local inference endpoint URL.
+	ErrInvalidInferenceEndpoint = errors.New("local inference endpoint must be a loopback HTTP URL without credentials, query, or fragment")
 )
 
 // Limits bounds compressed size, decompressed size, entry count, and compression ratio.
@@ -78,8 +98,9 @@ func DefaultLimits() Limits {
 }
 
 // SupportedSchemaVersion reports whether version is accepted by this package parser.
+// Both v1.0 and v1.1 archives are supported for full backward compatibility.
 func SupportedSchemaVersion(version string) bool {
-	return version == SchemaVersion
+	return version == SchemaVersionV1 || version == SchemaVersion
 }
 
 // Manifest is stored at manifest.json inside a .linger-agent.zip archive.
@@ -97,6 +118,8 @@ type Manifest struct {
 type ManifestAgent struct {
 	Name             string                    `json:"name"`
 	Description      string                    `json:"description"`
+	Tagline          string                    `json:"tagline,omitempty"`
+	DemoPrompts      []string                  `json:"demo_prompts,omitempty"`
 	AvatarKey        string                    `json:"avatar_key,omitempty"`
 	SuggestedRuntime *ManifestSuggestedRuntime `json:"suggested_runtime,omitempty"`
 }
@@ -192,6 +215,8 @@ type ExportSource struct {
 	ExportedAt              time.Time
 	Name                    string
 	Description             string
+	Tagline                 string
+	DemoPrompts             []string
 	AvatarKey               string
 	SuggestedRuntime        *ManifestSuggestedRuntime
 	SoulMarkdown            string

@@ -6481,6 +6481,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/package-preview-chat": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Run one stateless, zero-permission sandbox trial turn against a .linger-agent.zip package.
+     * @description Validates and secret-scans a v1.0 or v1.1 .linger-agent.zip archive in memory, enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
+     */
+    post: operations["previewChatTenantAgentPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}": {
     parameters: {
       query?: never;
@@ -14545,6 +14567,10 @@ export interface components {
       include_mcp_servers?: boolean;
       /** @description Include explicitly bound Skill packages under skills/<name>/. Defaults to true. */
       include_skills?: boolean;
+      /** @description Optional v1.1 concise tagline displayed on blind-box preview cards. */
+      tagline?: string;
+      /** @description Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials. */
+      demo_prompts?: string[];
     };
     /**
      * @description Severity classification for a detected secret pattern or high-entropy credential.
@@ -14612,6 +14638,8 @@ export interface components {
       package_kind: string;
       name: string;
       description: string;
+      tagline?: string;
+      demo_prompts?: string[];
       avatar_key?: string;
       has_memory: boolean;
       memory_files: string[];
@@ -14656,6 +14684,33 @@ export interface components {
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    /**
+     * @description Allowed transcript roles in a stateless 3-turn sandbox preview.
+     * @enum {string}
+     */
+    AgentPackagePreviewMessageRole: "user" | "assistant";
+    AgentPackagePreviewMessage: {
+      role: components["schemas"]["AgentPackagePreviewMessageRole"];
+      content: string;
+    };
+    AgentPackagePreviewChatRequest: {
+      /** @description Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1). */
+      archive_base64: string;
+      /** @description Alternating user/assistant preview messages ending with a user turn. Server strictly enforces at most 3 user turns. */
+      messages: components["schemas"]["AgentPackagePreviewMessage"][];
+    };
+    AgentPackagePreviewChatResponse: {
+      manifest_summary: components["schemas"]["AgentPackageManifestSummary"];
+      reply: string;
+      turn_index: number;
+      remaining_turns: number;
+      max_turns: number;
+      sandbox_guarantees: (
+        | "zero_persistence"
+        | "zero_tools"
+        | "zero_personal_data"
+      )[];
     };
     AgentMcpServerUpdateRequest: {
       name?: string;
@@ -26949,6 +27004,48 @@ export interface operations {
           "application/json": components["schemas"]["AgentPackageBlockedResponse"];
         };
       };
+    };
+  };
+  previewChatTenantAgentPackage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPackagePreviewChatRequest"];
+      };
+    };
+    responses: {
+      /** @description Stateless sandbox trial reply and remaining turn counters. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackagePreviewChatResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Preview refused because the archive contains detected credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+      429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   deleteAgentMcpServer: {

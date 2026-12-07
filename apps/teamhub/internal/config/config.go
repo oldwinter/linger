@@ -45,6 +45,9 @@ type Config struct {
 	// NodeServicesURL is the one origin of the Node Services process, whose
 	// Agent Service, LLM Wiki, and Memory roles share a listener.
 	NodeServicesURL string
+	// LocalInferenceURL optionally overrides the loopback OpenAI-compatible
+	// local oMLX endpoint (defaults to http://127.0.0.1:8000/v1/chat/completions).
+	LocalInferenceURL string
 	// NodeServicesInternalToken is the one credential TeamHub presents on
 	// every node-services-internal call: Agent management, Memory, LLM Wiki
 	// and the Document Runtime.
@@ -412,6 +415,8 @@ func applyEnvironment(cfg *Config) {
 	setNonemptyEnvironment(&cfg.HTTPAddress, "TEAMHUB_HTTP_ADDRESS")
 	setNonemptyEnvironment(&cfg.DatabaseURL, "TEAMHUB_DATABASE_URL")
 	setNonemptyEnvironment(&cfg.NodeServicesURL, "TEAMHUB_NODE_SERVICES_URL")
+	setNonemptyEnvironment(&cfg.LocalInferenceURL, "OMLX_BASE_URL")
+	setNonemptyEnvironment(&cfg.LocalInferenceURL, "LINGER_LOCAL_INFERENCE_URL")
 	setNonemptyEnvironment(&cfg.RunnerGatewayURL, "AGENT_RUNNER_PUBLIC_GATEWAY_URL")
 	setNonemptyEnvironment(&cfg.ArtifactStorageRoot, "TEAMHUB_ARTIFACT_STORAGE_ROOT")
 	setNonemptyEnvironment(&cfg.DocumentPreviewPublicOrigin, "TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN")

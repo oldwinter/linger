@@ -3802,16 +3802,18 @@ type AgentPackageImportedAgent struct {
 
 // AgentPackageManifestSummary defines model for AgentPackageManifestSummary.
 type AgentPackageManifestSummary struct {
-	AvatarKey       *string  `json:"avatar_key,omitempty"`
-	Description     string   `json:"description"`
-	HasMemory       bool     `json:"has_memory"`
-	McpServersCount int      `json:"mcp_servers_count"`
-	MemoryFiles     []string `json:"memory_files"`
-	Name            string   `json:"name"`
-	PackageKind     string   `json:"package_kind"`
-	SchedulesCount  int      `json:"schedules_count"`
-	SchemaVersion   string   `json:"schema_version"`
-	Skills          []string `json:"skills"`
+	AvatarKey       *string   `json:"avatar_key,omitempty"`
+	DemoPrompts     *[]string `json:"demo_prompts,omitempty"`
+	Description     string    `json:"description"`
+	HasMemory       bool      `json:"has_memory"`
+	McpServersCount int       `json:"mcp_servers_count"`
+	MemoryFiles     []string  `json:"memory_files"`
+	Name            string    `json:"name"`
+	PackageKind     string    `json:"package_kind"`
+	SchedulesCount  int       `json:"schedules_count"`
+	SchemaVersion   string    `json:"schema_version"`
+	Skills          []string  `json:"skills"`
+	Tagline         *string   `json:"tagline,omitempty"`
 }
 
 // AgentPackagePlanItem defines model for AgentPackagePlanItem.

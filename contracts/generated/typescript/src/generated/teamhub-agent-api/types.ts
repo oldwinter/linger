@@ -4708,6 +4708,8 @@ export interface components {
       package_kind: string;
       name: string;
       description: string;
+      tagline?: string;
+      demo_prompts?: string[];
       avatar_key?: string;
       has_memory: boolean;
       memory_files: string[];

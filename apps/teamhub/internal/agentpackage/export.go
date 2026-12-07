@@ -34,6 +34,14 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 	if !utf8.ValidString(description) || utf8.RuneCountInString(description) > MaxAgentDescriptionRunes {
 		return ExportResult{}, fmt.Errorf("%w: agent description exceeds %d characters", ErrInvalidArchive, MaxAgentDescriptionRunes)
 	}
+	tagline, err := validateTagline(source.Tagline)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	demoPrompts, err := validateDemoPrompts(source.DemoPrompts)
+	if err != nil {
+		return ExportResult{}, err
+	}
 	soul := strings.TrimSpace(source.SoulMarkdown)
 	if soul == "" || !utf8.ValidString(soul) || utf8.RuneCountInString(soul) > MaxSoulRunes {
 		return ExportResult{}, fmt.Errorf("%w: SOUL.md instructions must be 1 to %d characters", ErrInvalidArchive, MaxSoulRunes)
@@ -266,6 +274,8 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 		Agent: ManifestAgent{
 			Name:             name,
 			Description:      description,
+			Tagline:          tagline,
+			DemoPrompts:      demoPrompts,
 			AvatarKey:        strings.TrimSpace(source.AvatarKey),
 			SuggestedRuntime: cloneSuggestedRuntime(source.SuggestedRuntime),
 		},

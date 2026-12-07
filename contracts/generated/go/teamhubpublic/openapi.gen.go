@@ -236,6 +236,45 @@ func (e AgentPackagePlanItemKind) Valid() bool {
 	}
 }
 
+// Defines values for AgentPackagePreviewChatResponseSandboxGuarantees.
+const (
+	ZeroPersistence  AgentPackagePreviewChatResponseSandboxGuarantees = "zero_persistence"
+	ZeroPersonalData AgentPackagePreviewChatResponseSandboxGuarantees = "zero_personal_data"
+	ZeroTools        AgentPackagePreviewChatResponseSandboxGuarantees = "zero_tools"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackagePreviewChatResponseSandboxGuarantees enum.
+func (e AgentPackagePreviewChatResponseSandboxGuarantees) Valid() bool {
+	switch e {
+	case ZeroPersistence:
+		return true
+	case ZeroPersonalData:
+		return true
+	case ZeroTools:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackagePreviewMessageRole.
+const (
+	AgentPackagePreviewMessageRoleAssistant AgentPackagePreviewMessageRole = "assistant"
+	AgentPackagePreviewMessageRoleUser      AgentPackagePreviewMessageRole = "user"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackagePreviewMessageRole enum.
+func (e AgentPackagePreviewMessageRole) Valid() bool {
+	switch e {
+	case AgentPackagePreviewMessageRoleAssistant:
+		return true
+	case AgentPackagePreviewMessageRoleUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentPackagePublicImportMultipartImportMcpServers.
 const (
 	AgentPackagePublicImportMultipartImportMcpServersFalse AgentPackagePublicImportMultipartImportMcpServers = "false"
@@ -5593,16 +5632,16 @@ func (e ProactiveMandateStrength) Valid() bool {
 
 // Defines values for ProactiveRuleSource.
 const (
-	Learned ProactiveRuleSource = "learned"
-	User    ProactiveRuleSource = "user"
+	ProactiveRuleSourceLearned ProactiveRuleSource = "learned"
+	ProactiveRuleSourceUser    ProactiveRuleSource = "user"
 )
 
 // Valid indicates whether the value is a known member of the ProactiveRuleSource enum.
 func (e ProactiveRuleSource) Valid() bool {
 	switch e {
-	case Learned:
+	case ProactiveRuleSourceLearned:
 		return true
-	case User:
+	case ProactiveRuleSourceUser:
 		return true
 	default:
 		return false
@@ -8734,6 +8773,9 @@ type AgentPackageBlockedResponse struct {
 
 // AgentPackageExportRequest defines model for AgentPackageExportRequest.
 type AgentPackageExportRequest struct {
+	// DemoPrompts Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials.
+	DemoPrompts *[]string `json:"demo_prompts,omitempty"`
+
 	// IncludeMcpServers Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true.
 	IncludeMcpServers *bool `json:"include_mcp_servers,omitempty"`
 
@@ -8745,6 +8787,9 @@ type AgentPackageExportRequest struct {
 
 	// IncludeSkills Include explicitly bound Skill packages under skills/<name>/. Defaults to true.
 	IncludeSkills *bool `json:"include_skills,omitempty"`
+
+	// Tagline Optional v1.1 concise tagline displayed on blind-box preview cards.
+	Tagline *string `json:"tagline,omitempty"`
 }
 
 // AgentPackageImportPlan defines model for AgentPackageImportPlan.
@@ -8783,16 +8828,18 @@ type AgentPackageImportedAgent struct {
 
 // AgentPackageManifestSummary defines model for AgentPackageManifestSummary.
 type AgentPackageManifestSummary struct {
-	AvatarKey       *string  `json:"avatar_key,omitempty"`
-	Description     string   `json:"description"`
-	HasMemory       bool     `json:"has_memory"`
-	McpServersCount int      `json:"mcp_servers_count"`
-	MemoryFiles     []string `json:"memory_files"`
-	Name            string   `json:"name"`
-	PackageKind     string   `json:"package_kind"`
-	SchedulesCount  int      `json:"schedules_count"`
-	SchemaVersion   string   `json:"schema_version"`
-	Skills          []string `json:"skills"`
+	AvatarKey       *string   `json:"avatar_key,omitempty"`
+	DemoPrompts     *[]string `json:"demo_prompts,omitempty"`
+	Description     string    `json:"description"`
+	HasMemory       bool      `json:"has_memory"`
+	McpServersCount int       `json:"mcp_servers_count"`
+	MemoryFiles     []string  `json:"memory_files"`
+	Name            string    `json:"name"`
+	PackageKind     string    `json:"package_kind"`
+	SchedulesCount  int       `json:"schedules_count"`
+	SchemaVersion   string    `json:"schema_version"`
+	Skills          []string  `json:"skills"`
+	Tagline         *string   `json:"tagline,omitempty"`
 }
 
 // AgentPackagePlanItem defines model for AgentPackagePlanItem.
@@ -8804,6 +8851,39 @@ type AgentPackagePlanItem struct {
 
 // AgentPackagePlanItemKind defines model for AgentPackagePlanItemKind.
 type AgentPackagePlanItemKind string
+
+// AgentPackagePreviewChatRequest defines model for AgentPackagePreviewChatRequest.
+type AgentPackagePreviewChatRequest struct {
+	// ArchiveBase64 Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1).
+	ArchiveBase64 string `json:"archive_base64"`
+
+	// Messages Alternating user/assistant preview messages ending with a user turn. Server strictly enforces at most 3 user turns.
+	Messages []AgentPackagePreviewMessage `json:"messages"`
+}
+
+// AgentPackagePreviewChatResponse defines model for AgentPackagePreviewChatResponse.
+type AgentPackagePreviewChatResponse struct {
+	ManifestSummary   AgentPackageManifestSummary                        `json:"manifest_summary"`
+	MaxTurns          int                                                `json:"max_turns"`
+	RemainingTurns    int                                                `json:"remaining_turns"`
+	Reply             string                                             `json:"reply"`
+	SandboxGuarantees []AgentPackagePreviewChatResponseSandboxGuarantees `json:"sandbox_guarantees"`
+	TurnIndex         int                                                `json:"turn_index"`
+}
+
+// AgentPackagePreviewChatResponseSandboxGuarantees defines model for AgentPackagePreviewChatResponse.SandboxGuarantees.
+type AgentPackagePreviewChatResponseSandboxGuarantees string
+
+// AgentPackagePreviewMessage defines model for AgentPackagePreviewMessage.
+type AgentPackagePreviewMessage struct {
+	Content string `json:"content"`
+
+	// Role Allowed transcript roles in a stateless 3-turn sandbox preview.
+	Role AgentPackagePreviewMessageRole `json:"role"`
+}
+
+// AgentPackagePreviewMessageRole Allowed transcript roles in a stateless 3-turn sandbox preview.
+type AgentPackagePreviewMessageRole string
 
 // AgentPackagePublicImportMultipart defines model for AgentPackagePublicImportMultipart.
 type AgentPackagePublicImportMultipart struct {
@@ -19227,6 +19307,9 @@ type CreateTenantAgentJSONRequestBody = TenantAgentCreateRequest
 
 // ImportTenantAgentPackageMultipartRequestBody defines body for ImportTenantAgentPackage for multipart/form-data ContentType.
 type ImportTenantAgentPackageMultipartRequestBody = AgentPackagePublicImportMultipart
+
+// PreviewChatTenantAgentPackageJSONRequestBody defines body for PreviewChatTenantAgentPackage for application/json ContentType.
+type PreviewChatTenantAgentPackageJSONRequestBody = AgentPackagePreviewChatRequest
 
 // UpdateTenantAgentJSONRequestBody defines body for UpdateTenantAgent for application/json ContentType.
 type UpdateTenantAgentJSONRequestBody = TenantAgentUpdateRequest

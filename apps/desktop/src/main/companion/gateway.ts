@@ -351,6 +351,8 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["POST", "/v0/tenants/:/pinned-widgets"],
   ["PATCH", "/v0/tenants/:/pinned-widgets/:"],
   ["DELETE", "/v0/tenants/:/pinned-widgets/:"],
+  // Stateless 3-turn Agent package blind-box trial (export/import remain blocked on mobile).
+  ["POST", "/v0/tenants/:/agents/package-preview-chat"],
 ];
 
 const ALLOWED_V0_ROUTES: readonly AllowedV0Route[] = ALLOWED_V0_ROUTE_SPECS.map(
