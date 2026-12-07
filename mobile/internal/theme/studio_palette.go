@@ -101,9 +101,9 @@ type StudioPalette struct {
 	// Luminous Handoff Lanes 2.0 tokens
 	LaneFloorShadow  ui.Color // subtle flattened aerial shadow on wood floor
 	LaneProtocolRail ui.Color // quiet dashed copper protocol rail
-	LaneRoleOut      ui.Color // → Out / → 发 (#5BB8FF, dark #1A1816 text >= 7.5:1)
-	LaneRoleIn       ui.Color // ← In / ← 收 (#6EE08E, dark #1A1816 text >= 9.8:1)
-	LaneRoleBoth     ui.Color // ⇄ Both / ⇄ 互 (#F5B84C, dark #1A1816 text >= 9.1:1)
+	LaneRoleOut      ui.Color // outgoing role badge (#5BB8FF, dark #1A1816 text >= 7.5:1)
+	LaneRoleIn       ui.Color // incoming role badge (#6EE08E, dark #1A1816 text >= 9.8:1)
+	LaneRoleBoth     ui.Color // bidirectional role badge (#F5B84C, dark #1A1816 text >= 9.1:1)
 	LaneSpotlightDim ui.Color // dim veil over unrelated desks in spotlight mode
 	LaneXRayBackdrop ui.Color // subtle dim veil over stage in X-Ray mode
 }

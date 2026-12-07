@@ -876,18 +876,32 @@ func studioHeaderPillButton(c *ui.Context, key, label, a11yLabel string, primary
 	bg := ex.MutedBg
 	fg := t.Text
 	if primary {
-		bg = ex.BrandTint
-		fg = ex.BrandText
+		if t.Dark {
+			// Match V3 Swiss Matte Carbon active pill idiom (#F2F2F4 on #0B0B0C)
+			// so selected toggles (16:9 / 9:16 / Redacted / X-Ray) are unmistakable in Dark mode.
+			bg = ex.DockActivePill
+			fg = ex.DockActiveText
+		} else {
+			bg = ex.BrandTint
+			fg = ex.BrandText
+		}
 	}
 	btn := ui.Row(c.Key(key)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
 		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 		Role(ui.RoleButton).Label(a11yLabel)
 	if btn.Pressed() {
 		bg = t.SurfacePressed
+		if primary && t.Dark {
+			fg = t.Text
+		}
 	}
 	btn.Children(func() {
-		ui.Row(c).Height(34).Padding(0, 10).Radius(999).Background(bg).
-			AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+		pill := ui.Row(c).Height(34).Padding(0, 10).Radius(999).Background(bg).
+			AlignItems(ui.Center).Justify(ui.Center)
+		if t.Dark && !primary {
+			pill.Border(1, ex.SubtleBorder)
+		}
+		pill.Children(func() {
 			ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(fg).MaxLines(1)
 		})
 	})

@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
+	"github.com/oldwinter/linger/mobile/internal/theme"
 )
 
 func studioRelativeLuminance(c ui.Color) float64 {
@@ -74,10 +75,14 @@ func TestStudioPaletteWCAGAAAndOverlays(t *testing.T) {
 		{"Alert glyph on StateError", pal.DawnCardPrimary, pal.StateError, 5.5},
 		{"Check glyph on StateDone", pal.DawnCardPrimary, pal.StateDone, 8.0},
 
-		// Luminous Handoff Lanes 2.0 directional role chips (→ Out / ← In / ⇄ Both)
+		// Luminous Handoff Lanes 2.0 directional role chips (Out / In / Both)
 		{"RoleOut text on LaneRoleOut", pal.DawnCardPrimary, pal.LaneRoleOut, 7.0},
 		{"RoleIn text on LaneRoleIn", pal.DawnCardPrimary, pal.LaneRoleIn, 8.0},
 		{"RoleBoth text on LaneRoleBoth", pal.DawnCardPrimary, pal.LaneRoleBoth, 7.0},
+
+		// Dark mode selected pill vs inactive pill distinction (V3 Swiss Matte Carbon)
+		{"Dark active pill text on bg", theme.Extra(theme.TownDark()).DockActiveText, theme.Extra(theme.TownDark()).DockActivePill, 15.0},
+		{"Dark active pill bg vs inactive MutedBg", theme.Extra(theme.TownDark()).DockActivePill, theme.Extra(theme.TownDark()).MutedBg, 10.0},
 	}
 
 	for _, tc := range pairs {

@@ -34,9 +34,9 @@ type StudioDeskRole int
 
 const (
 	StudioDeskRoleNone StudioDeskRole = iota
-	StudioDeskRoleOut                 // → Out / → 发
-	StudioDeskRoleIn                  // ← In / ← 收
-	StudioDeskRoleBoth                // ⇄ Both / ⇄ 互
+	StudioDeskRoleOut                 // outgoing sender badge
+	StudioDeskRoleIn                  // incoming receiver badge
+	StudioDeskRoleBoth                // bidirectional peer badge
 )
 
 type studioSkyMode int
@@ -371,9 +371,12 @@ func paintStudioStage(p *ui.Painter, r ui.Rect, scene studioStageScene) studioPa
 
 		drawRoom := func() {
 			portrait := r.H > r.W*1.08
+			morningLandscape := scene.MorningCard != nil && scene.MorningCard.SlideProgress > 0.01 && !portrait && r.H < 260
 			wallRatio := float32(0.35)
 			if portrait {
 				wallRatio = 0.31
+			} else if morningLandscape {
+				wallRatio = 0.29
 			} else if hasCaption {
 				wallRatio = 0.30
 			}
@@ -432,6 +435,20 @@ func paintStudioStage(p *ui.Painter, r ui.Rect, scene studioStageScene) studioPa
 
 			// 6. Compute desk positions & paint 2.5D workstations back-to-front
 			slots := deskSlotsForCount(len(scene.Desks), scene.CompactInline, portrait, hasCaption)
+			if morningLandscape && len(scene.Desks) > 0 {
+				// Smoothly gather crew into a staggered upper Dawn Curtain Call row so all
+				// animal faces stay bathed in 32-deg sunbeams above the compact 16:9 report card.
+				tEase := clamp01(scene.MorningCard.SlideProgress)
+				curtain := dawnCurtainCallSlots(len(scene.Desks))
+				for i := range slots {
+					if i >= len(curtain) {
+						break
+					}
+					slots[i].cx += (curtain[i].cx - slots[i].cx) * tEase
+					slots[i].cy += (curtain[i].cy - slots[i].cy) * tEase
+					slots[i].scale += (curtain[i].scale - slots[i].scale) * tEase
+				}
+			}
 			deskCenters := make(map[string]ui.Point, len(scene.Desks))
 			deskFloorAnchors := make(map[string]ui.Point, len(scene.Desks))
 			deskRoleAnchors := make(map[string]ui.Point, len(scene.Desks))
@@ -2192,18 +2209,28 @@ func paintMorningReportCard(p *ui.Painter, r ui.Rect, card studioMorningCardData
 		rows = 1
 	}
 
-	cardW := r.W - 22
+	cardW := r.W - 20
 	if cardW > 360 {
 		cardW = 360
 	}
+	compactLandscape := r.H < 260 && r.W > r.H
 	headerH := float32(36)
 	rowH := float32(34)
-	cardH := headerH + float32(rows)*rowH + 14
-	if cardH > r.H-20 {
-		cardH = r.H - 20
+	botPad := float32(14)
+	marginBot := float32(10)
+	if compactLandscape {
+		// Compact 16:9 Dawn Report ribbon (~81dp) leaves upper panoramic stage & all animal faces visible.
+		headerH = 23
+		rowH = 25.5
+		botPad = 7
+		marginBot = 6
+	}
+	cardH := headerH + float32(rows)*rowH + botPad
+	if cardH > r.H-16 {
+		cardH = r.H - 16
 	}
 
-	targetY := r.Y + r.H - cardH - 10
+	targetY := r.Y + r.H - cardH - marginBot
 	startY := r.Y + r.H + 12
 	cy := startY + (targetY-startY)*ease
 	rect := ui.Rect{
@@ -2237,29 +2264,88 @@ func paintMorningReportCard(p *ui.Painter, r ui.Rect, card studioMorningCardData
 		// Subtle warm golden dawn accent strip across top edge of the morning card
 		p.Fill(ui.Rect{X: rect.X, Y: rect.Y, W: rect.W, H: 2.2}, accentVal.Alpha(0.72), 0)
 		// Title & Subtitle
-		p.Text(rect.X+12, rect.Y+9, card.Title, 12.5, primary)
-		if card.Subtitle != "" {
-			p.Text(rect.X+12, rect.Y+24, card.Subtitle, 9.5, secondary)
+		if compactLandscape {
+			p.Text(rect.X+11, rect.Y+6, card.Title, 11, primary)
+			if card.Subtitle != "" {
+				sw, _ := p.MeasureText(0, ui.Span{Text: card.Subtitle, Size: 8.4, Weight: 500})
+				sx := rect.X + rect.W - 11 - sw
+				tw, _ := p.MeasureText(0, ui.Span{Text: card.Title, Size: 11, Weight: 600})
+				if sx > rect.X+11+tw+8 {
+					p.Text(sx, rect.Y+7.5, card.Subtitle, 8.4, secondary)
+				}
+			}
+		} else {
+			p.Text(rect.X+12, rect.Y+9, card.Title, 12.5, primary)
+			if card.Subtitle != "" {
+				p.Text(rect.X+12, rect.Y+24, card.Subtitle, 9.5, secondary)
+			}
 		}
-		p.Line(rect.X+12, rect.Y+headerH, rect.X+rect.W-12, rect.Y+headerH, 0.8, border)
+		p.Line(rect.X+11, rect.Y+headerH, rect.X+rect.W-11, rect.Y+headerH, 0.8, border)
 
 		// Stats grid
-		cellW := (rect.W - 24) / float32(cols)
+		cellW := (rect.W - 22) / float32(cols)
+		valSize := float32(13)
+		lblSize := float32(9.2)
+		lblOff := float32(15.5)
+		topOff := float32(6)
+		if compactLandscape {
+			valSize = 11.5
+			lblSize = 8.2
+			lblOff = 12.8
+			topOff = 3.5
+		}
 		for i, st := range card.Stats {
 			col := i % cols
 			row := i / cols
-			sx := rect.X + 12 + float32(col)*cellW
-			sy := rect.Y + headerH + 6 + float32(row)*rowH
+			sx := rect.X + 11 + float32(col)*cellW
+			sy := rect.Y + headerH + topOff + float32(row)*rowH
 			valCol := primary
 			if st.Tone == "accent" {
 				valCol = accentVal
 			} else if st.Tone == "success" {
 				valCol = successVal
 			}
-			p.Text(sx, sy, st.Value, 13, valCol)
-			p.Text(sx, sy+15.5, truncateStudioLabel(st.Label, 14), 9.2, secondary)
+			p.Text(sx, sy, st.Value, valSize, valCol)
+			p.Text(sx, sy+lblOff, truncateStudioLabel(st.Label, 14), lblSize, secondary)
 		}
 	})
+}
+
+func dawnCurtainCallSlots(n int) []deskSlot {
+	switch n {
+	case 0:
+		return nil
+	case 1:
+		return []deskSlot{{0.50, 0.44, 0.86}}
+	case 2:
+		return []deskSlot{{0.35, 0.44, 0.80}, {0.65, 0.44, 0.80}}
+	case 3:
+		return []deskSlot{{0.24, 0.43, 0.76}, {0.50, 0.46, 0.78}, {0.76, 0.43, 0.76}}
+	case 4:
+		return []deskSlot{
+			{0.18, 0.41, 0.70},
+			{0.39, 0.46, 0.72},
+			{0.61, 0.41, 0.70},
+			{0.82, 0.46, 0.72},
+		}
+	case 5:
+		return []deskSlot{
+			{0.14, 0.40, 0.66},
+			{0.32, 0.46, 0.68},
+			{0.50, 0.40, 0.66},
+			{0.68, 0.46, 0.68},
+			{0.86, 0.40, 0.66},
+		}
+	default:
+		return []deskSlot{
+			{0.11, 0.365, 0.62},
+			{0.27, 0.415, 0.62},
+			{0.43, 0.365, 0.62},
+			{0.58, 0.415, 0.62},
+			{0.74, 0.365, 0.62},
+			{0.89, 0.415, 0.62},
+		}
+	}
 }
 
 func truncateStudioLabel(s string, maxUnits int) string {

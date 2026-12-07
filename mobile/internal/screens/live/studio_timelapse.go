@@ -496,8 +496,11 @@ func buildTimelapseStageScene(
 	assignBidirectionalCurveSigns(handoffs)
 
 	// Compute 3-Act lighting, camera push-in, wall clock (23:00 -> 06:30), dawn sunbeams, & Morning Card.
-	// Reach 06:30 at u = 0.90 so the Act 3 Dawn Report landing beat displays exact 06:30.
-	clockU := float64(u) / 0.90
+	// Hold exact 23:00 during Act 1 (lamps clicking on) and land on exact 06:30 by u = 0.90 in Act 3.
+	clockU := float64(u-timelapseAct1End) / 0.70
+	if clockU < 0 {
+		clockU = 0
+	}
 	if clockU > 1.0 {
 		clockU = 1.0
 	}
