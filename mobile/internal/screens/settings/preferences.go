@@ -180,6 +180,9 @@ func (s *Screen) viewPreferencesSection(c *ui.Context) {
 				// On-Device Small Models (Edge AI)
 				s.viewEdgeAIPreferencesCard(c, prefs)
 
+				// Privacy Airlock & Local Offload Savings (#07, strictly RAM-only)
+				s.viewPrivacyRouterPreferencesCard(c)
+
 				// Offline Cache
 				components.SectionCard(c, i18n.T("settings.prefs.sqlite_title"), i18n.T("settings.prefs.sqlite_subtitle"), nil, func() {
 					ui.Text(c, i18n.Tf("settings.prefs.sqlite_row1", map[string]any{

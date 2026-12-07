@@ -126,7 +126,9 @@ func PresentErrorDetail(err error) string {
 	if errors.As(err, &apiErr) {
 		code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
 		if apiErr.IsPairingError() || apiErr.IsUnauthenticated() || apiErr.IsConflict() ||
-			code == "SENSITIVE_INPUT_BLOCKED" || code == "UNDERCURRENT_COLLECTING" {
+			code == "SENSITIVE_INPUT_BLOCKED" || code == "UNDERCURRENT_COLLECTING" ||
+			code == "SENSITIVE_VERDICT_BLOCKED" || code == "JURY_BUSY" ||
+			code == "MULTI_LOCAL_MODEL_BLOCKED" || code == "CLOUD_CALLER_UNAVAILABLE" {
 			return ""
 		}
 		return redactSensitiveErrorText(strings.TrimSpace(apiErr.Message))
@@ -245,6 +247,14 @@ func presentAPIErrorMessage(e *APIError) string {
 		return i18n.T("err.preview_busy")
 	case "PREVIEW_MODEL_UNAVAILABLE":
 		return i18n.T("err.preview_model_unavailable")
+	case "SENSITIVE_VERDICT_BLOCKED":
+		return i18n.T("err.sensitive_verdict_blocked")
+	case "JURY_BUSY":
+		return i18n.T("err.jury_busy")
+	case "MULTI_LOCAL_MODEL_BLOCKED":
+		return i18n.T("err.jury_multi_local_blocked")
+	case "CLOUD_CALLER_UNAVAILABLE":
+		return i18n.T("err.jury_cloud_unavailable")
 	}
 	if isPairingInvalidCodeMessage(e) {
 		return i18n.T("err.pairing_invalid_code")

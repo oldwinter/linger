@@ -91,6 +91,7 @@ type Controller struct {
 	secretOverride     map[string]string
 	polishPreview      map[string]*edgemodel.DraftGuardResult
 	polishUndo         map[string]string
+	jury               juryRoomState
 	mentionSheetOpen   bool
 	skillSheetOpen     bool
 	msgActionSheetOpen bool
@@ -251,6 +252,9 @@ func (ctl *Controller) SetWindow(w *mygo.Window) {
 // Close releases any native WebViews or resources owned by the Rooms controller.
 func (ctl *Controller) Close() {
 	ctl.destroyHTMLWebView()
+	ctl.mu.Lock()
+	ctl.jury.resetLocked()
+	ctl.mu.Unlock()
 }
 
 // SetFilter selects one of the 5 Room list filters (0=All,1=Unread,2=Working,3=Direct,4=Rooms).
