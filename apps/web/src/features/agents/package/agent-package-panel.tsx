@@ -2,6 +2,7 @@ import {
   ArrowLeft01Icon,
   CheckmarkCircle02Icon,
   Download01Icon,
+  SparklesIcon,
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,6 +10,7 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { cn } from "@/lib/cn";
 import {
   teamHubIdentityQueryOptions,
   tenantAgentsQueryKey,
@@ -21,11 +23,16 @@ import { useT } from "@/i18n/use-translation";
 import {
   exportAgentPackage,
   importAgentPackage,
+  MAX_AGENT_PACKAGE_DEMO_PROMPT_CHARS,
+  MAX_AGENT_PACKAGE_DEMO_PROMPTS,
+  MAX_AGENT_PACKAGE_TAGLINE_CHARS,
   triggerPackageDownload,
   type AgentPackageBlockedResponse,
+  type AgentPackageExportOptions,
   type AgentPackageImportResponse,
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
+import { AgentPackageTrialModal } from "./agent-package-trial-modal";
 import { agentPackageMessages as m } from "./agent-package.messages";
 
 export interface AgentPackageRuntimeOverride {
@@ -106,6 +113,8 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
   const [includeSkills, setIncludeSkills] = useState(true);
   const [includeSchedules, setIncludeSchedules] = useState(true);
   const [includeMcp, setIncludeMcp] = useState(true);
+  const [tagline, setTagline] = useState("");
+  const [demoPrompts, setDemoPrompts] = useState<string[]>(["", "", ""]);
   const [busy, setBusy] = useState(false);
   const [blocked, setBlocked] = useState<AgentPackageBlockedResponse | null>(
     null,
@@ -126,16 +135,24 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
     setSuccessFilename(null);
     setErrorMessage(null);
     try {
+      const cleanedTagline = tagline.trim();
+      const cleanedPrompts = demoPrompts
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .slice(0, MAX_AGENT_PACKAGE_DEMO_PROMPTS);
+      const exportOptions: AgentPackageExportOptions = {
+        include_memory: includeMemory,
+        include_skills: includeSkills,
+        include_schedules: includeSchedules,
+        include_mcp_servers: includeMcp,
+        ...(cleanedTagline ? { tagline: cleanedTagline } : {}),
+        ...(cleanedPrompts.length > 0 ? { demo_prompts: cleanedPrompts } : {}),
+      };
       const outcome = await exportAgentPackage(
         client,
         tenantId,
         effectiveAgentId,
-        {
-          include_memory: includeMemory,
-          include_skills: includeSkills,
-          include_schedules: includeSchedules,
-          include_mcp_servers: includeMcp,
-        },
+        exportOptions,
       );
       if (outcome.blocked) {
         setBlocked(outcome.response);
@@ -241,6 +258,48 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
         ))}
       </div>
 
+      <details className="rounded-xl border border-border bg-muted/20 p-3 text-xs">
+        <summary className="cursor-pointer select-none font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          {t(m.blindBoxExportToggle)}
+        </summary>
+        <div className="mt-2.5 space-y-2.5">
+          <label className="block space-y-1">
+            <span className="font-medium text-foreground">
+              {t(m.taglineLabel)}
+            </span>
+            <input
+              className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              maxLength={MAX_AGENT_PACKAGE_TAGLINE_CHARS}
+              onChange={(event) => setTagline(event.target.value)}
+              placeholder={t(m.taglinePlaceholder)}
+              type="text"
+              value={tagline}
+            />
+          </label>
+          <div className="space-y-1.5">
+            <span className="block font-medium text-foreground">
+              {t(m.demoPromptsLabel)}
+            </span>
+            {demoPrompts.map((value, idx) => (
+              <input
+                aria-label={t(m.demoPromptPlaceholder, { index: idx + 1 })}
+                className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                key={idx}
+                maxLength={MAX_AGENT_PACKAGE_DEMO_PROMPT_CHARS}
+                onChange={(event) => {
+                  const next = [...demoPrompts];
+                  next[idx] = event.target.value;
+                  setDemoPrompts(next);
+                }}
+                placeholder={t(m.demoPromptPlaceholder, { index: idx + 1 })}
+                type="text"
+                value={value}
+              />
+            ))}
+          </div>
+        </div>
+      </details>
+
       {blocked ? (
         <AgentPackageBlockedAlert mode="export" response={blocked} />
       ) : null}
@@ -307,6 +366,21 @@ function AgentPackageImportSection({
   );
   const [importedName, setImportedName] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [trialOpen, setTrialOpen] = useState(false);
+  const [trialInitialPrompt, setTrialInitialPrompt] = useState<string | null>(
+    null,
+  );
+
+  function selectArchiveFile(picked: File | null) {
+    setFile(picked);
+    setPreview(null);
+    setBlocked(null);
+    setImportedName(null);
+    setErrorMessage(null);
+    setTrialOpen(false);
+    setTrialInitialPrompt(null);
+  }
 
   const hasRuntimeTarget = Boolean(
     runtimeOverride?.computerId &&
@@ -362,7 +436,33 @@ function AgentPackageImportSection({
 
   return (
     <div className="space-y-3">
-      <div className="space-y-2 rounded-xl border border-dashed border-border bg-muted/20 p-3 text-xs">
+      <div
+        className={cn(
+          "space-y-2 rounded-xl border border-dashed p-3 text-xs transition-colors",
+          dragActive
+            ? "border-primary bg-primary/8"
+            : "border-border bg-muted/20",
+        )}
+        onDragEnter={(event) => {
+          event.preventDefault();
+          setDragActive(true);
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+            setDragActive(false);
+          }
+        }}
+        onDragOver={(event) => {
+          event.preventDefault();
+          setDragActive(true);
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragActive(false);
+          const dropped = event.dataTransfer.files?.[0] ?? null;
+          if (dropped) selectArchiveFile(dropped);
+        }}
+      >
         <label className="block space-y-1">
           <span className="font-medium text-foreground">
             {t(m.chooseFileLabel)}
@@ -375,16 +475,14 @@ function AgentPackageImportSection({
               event.currentTarget.value = "";
             }}
             onChange={(event) => {
-              const picked = event.target.files?.[0] ?? null;
-              setFile(picked);
-              setPreview(null);
-              setBlocked(null);
-              setImportedName(null);
-              setErrorMessage(null);
+              selectArchiveFile(event.target.files?.[0] ?? null);
             }}
             type="file"
           />
         </label>
+        <p className="text-[11px] text-muted-foreground">
+          {t(m.dropArchiveHint)}
+        </p>
         {file ? (
           <p className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
             {t(m.selectedFileLabel, { filename: file.name })}
@@ -452,6 +550,11 @@ function AgentPackageImportSection({
             <p className="font-semibold text-foreground [overflow-wrap:anywhere]">
               {preview.manifest.name}
             </p>
+            {preview.manifest.tagline ? (
+              <p className="mt-0.5 text-xs text-foreground/90 [overflow-wrap:anywhere]">
+                {preview.manifest.tagline}
+              </p>
+            ) : null}
             <p className="text-[11px] tabular-nums text-muted-foreground">
               {t(m.planMetaSummary, {
                 version: preview.manifest.schema_version,
@@ -460,6 +563,61 @@ function AgentPackageImportSection({
                 mcps: preview.manifest.mcp_servers_count,
               })}
             </p>
+          </div>
+
+          <div
+            className="space-y-2 rounded-lg border border-primary/25 bg-app-surface p-2.5"
+            data-testid="agent-package-blind-box-card"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-medium text-primary">
+                  {t(m.blindBoxCardEyebrow)}
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  {t(m.trySandboxHint)}
+                </p>
+              </div>
+              <Button
+                data-testid="agent-package-open-trial-button"
+                disabled={!file || busyMode !== null}
+                onClick={() => {
+                  setTrialInitialPrompt(null);
+                  setTrialOpen(true);
+                }}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                <Icon icon={SparklesIcon} size={13} />
+                {t(m.trySandboxAction)}
+              </Button>
+            </div>
+            {preview.manifest.demo_prompts &&
+            preview.manifest.demo_prompts.length > 0 ? (
+              <div className="space-y-1">
+                <p className="text-[10px] font-medium text-muted-foreground">
+                  {t(m.blindBoxStarterHeading)}
+                </p>
+                <div className="flex flex-wrap gap-1">
+                  {preview.manifest.demo_prompts
+                    .slice(0, MAX_AGENT_PACKAGE_DEMO_PROMPTS)
+                    .map((prompt, idx) => (
+                      <button
+                        className="max-w-full rounded-full border border-border bg-muted/35 px-2.5 py-0.5 text-left text-[11px] text-foreground transition-colors hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]"
+                        key={`${prompt}-${idx}`}
+                        onClick={() => {
+                          setTrialInitialPrompt(prompt);
+                          setTrialOpen(true);
+                        }}
+                        type="button"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                </div>
+              </div>
+            ) : null}
           </div>
 
           {preview.plan.comes.length > 0 ? (
@@ -572,6 +730,23 @@ function AgentPackageImportSection({
         >
           {t(busyMode === "preview" ? m.previewingAction : m.previewAction)}
         </Button>
+        {!preview ? (
+          <Button
+            data-testid="agent-package-quick-trial-button"
+            data-voice-risk="never"
+            disabled={!file || busyMode !== null || Boolean(blocked)}
+            onClick={() => {
+              setTrialInitialPrompt(null);
+              setTrialOpen(true);
+            }}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={SparklesIcon} size={13} />
+            {t(m.trySandboxAction)}
+          </Button>
+        ) : null}
         <Button
           data-voice-risk="never"
           disabled={!file || !hasRuntimeTarget || busyMode !== null}
@@ -584,6 +759,25 @@ function AgentPackageImportSection({
           {t(busyMode === "import" ? m.importingAction : m.confirmImportAction)}
         </Button>
       </div>
+
+      {trialOpen && file ? (
+        <AgentPackageTrialModal
+          canImport={hasRuntimeTarget}
+          file={file}
+          initialManifest={preview?.manifest ?? null}
+          initialPrompt={trialInitialPrompt}
+          onClose={() => {
+            setTrialOpen(false);
+            setTrialInitialPrompt(null);
+          }}
+          onConfirmImport={() => {
+            setTrialOpen(false);
+            setTrialInitialPrompt(null);
+            void runImport(false);
+          }}
+          tenantId={tenantId}
+        />
+      ) : null}
     </div>
   );
 }

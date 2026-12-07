@@ -56,4 +56,61 @@ export const agentPackageMessages = defineMessages("agentPackage", {
     "Select a Computer, Runtime, and Model in the dialog to confirm import (preview works anytime).",
   genericError:
     "Package operation failed. Please check the archive and try again.",
+  // v1.1 blind-box export metadata
+  blindBoxExportToggle: "Blind-box trial card (optional, v1.1)",
+  taglineLabel: "One-line tagline",
+  taglinePlaceholder: "e.g. Sharp PR reviewer focused on race conditions",
+  demoPromptsLabel: "Starter trial prompts (up to 3)",
+  demoPromptPlaceholder: "Starter question {index}",
+  // Drop zone & blind-box identity card
+  dropArchiveHint: "Drop a .linger-agent.zip archive here or pick a file",
+  blindBoxCardEyebrow: "Blind-box preview card",
+  blindBoxStarterHeading: "Try one starter question",
+  trySandboxAction: "Try 3 turns",
+  trySandboxHint:
+    "Stateless interview before import: zero history saved, zero tools, zero personal data.",
+  // 3-turn stateless sandbox trial modal
+  trialDialogTitle: "Try {name} (sandbox)",
+  trialDialogTitleFallback: "Blind-box Agent trial",
+  trialDialogSubtitle:
+    "Chat up to 3 turns in memory before deciding whether to import this Agent.",
+  trialTurnCounter: "{used} / {max} turns used",
+  trialTurnsRemaining: "{remaining} left",
+  trialTurnLimitBadge: "Trial complete (3 / 3)",
+  guaranteeZeroPersistence: "No history saved",
+  guaranteeZeroTools: "No tools or MCP",
+  guaranteeZeroPersonalData: "No personal data",
+  trialEmptyTitle: "Ask a quick interview question",
+  trialEmptyBody:
+    "Pick a starter prompt below or write your own. This preview runs only against the package SOUL.md with zero workspace access.",
+  trialDefaultPrompt1: "Introduce how you work in two sentences.",
+  trialDefaultPrompt2: "What questions do you ask before starting a task?",
+  trialDefaultPrompt3: "Give a short example of your output style.",
+  trialRoleUser: "You",
+  trialInputLabel: "Trial message",
+  trialInputPlaceholder: "Ask something to test tone and approach…",
+  trialInputCompletePlaceholder:
+    "All 3 trial turns are used. Import this Agent or reset to start fresh.",
+  trialSendAction: "Send",
+  trialSendingAction: "Thinking…",
+  trialDiscardAction: "Discard & close",
+  trialResetAction: "Start over",
+  trialHireAction: "Import this Agent",
+  trialHireDisabledHint:
+    "Choose a Computer, Runtime, and Model in the dialog to enable import.",
+  trialNothingSavedNote: "Closing discards this transcript immediately.",
+  trialCompleteBanner:
+    "You have finished all 3 sandbox turns. Import this Agent to keep working together, or close to discard everything.",
+  trialErrorTurnLimit:
+    "All 3 sandbox turns are used. Start over for a fresh trial or import this Agent.",
+  trialErrorTooLarge:
+    "This archive exceeds the maximum size for sandbox trial.",
+  trialErrorRateLimited:
+    "Sandbox preview is busy (at most 2 concurrent trials). Wait a moment and retry.",
+  trialErrorUnavailable:
+    "Local sandbox preview runtime is not running right now. You can still validate and import the package.",
+  trialErrorForbidden:
+    "Only the local host owner can run sandbox trial inference.",
+  trialErrorGeneric:
+    "Could not get a sandbox reply. Your message was kept so you can retry.",
 });

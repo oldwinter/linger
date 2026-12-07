@@ -1,0 +1,884 @@
+import {
+  ArrowUpRight01Icon,
+  Cancel01Icon,
+  Delete02Icon,
+  PencilEdit01Icon,
+  PinIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useParams } from "react-router";
+
+import {
+  desktopPinnedCards,
+  MAX_DESKTOP_PINNED_CARD_OPACITY,
+  MIN_DESKTOP_PINNED_CARD_OPACITY,
+  type DesktopPinnedCardWindowView,
+} from "@/app/desktop-shell";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
+import {
+  appFontFaces,
+  currentFragmentTheme,
+  hostedFragmentDocument,
+} from "@/features/rooms/chat/html-fragment-host";
+import { HtmlFragmentFrame } from "@/features/rooms/chat/message-html-fragment";
+import { messageLink } from "@/features/rooms/message-link";
+import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import {
+  DesktopReplacePicker,
+  type ReplaceableFloatingWindow,
+} from "./desktop-replace-picker";
+import {
+  deletePinnedWidget,
+  describePinnedWidgetError,
+  MAX_DESKTOP_PINNED_WIDGETS,
+  MAX_PINNED_WIDGETS,
+  MAX_PINNED_WIDGET_TITLE_CHARS,
+  normalizePinnedWidgetTitle,
+  pinnedWidgetsQueryOptions,
+  removePinnedWidgetFromCache,
+  updatePinnedWidget,
+  upsertPinnedWidgetInCache,
+  useDesktopPinnedCardsState,
+  type PinnedWidget,
+  type PinnedWidgetErrorKey,
+  type PinnedWidgetSizePreset,
+  type PinnedWidgetSummaryMetric,
+} from "./pinned-widgets-api";
+import { pinnedWidgetsMessages as m } from "./pinned-widgets.messages";
+
+const SIZE_PRESETS: readonly PinnedWidgetSizePreset[] = [
+  "compact",
+  "medium",
+  "wide",
+];
+
+function sizePresetLabel(preset: PinnedWidgetSizePreset) {
+  switch (preset) {
+    case "compact":
+      return m.sizeCompact;
+    case "wide":
+      return m.sizeWide;
+    default:
+      return m.sizeMedium;
+  }
+}
+
+function sizePreviewMaxHeight(preset: PinnedWidgetSizePreset): number {
+  switch (preset) {
+    case "compact":
+      return 240;
+    case "wide":
+      return 380;
+    default:
+      return 320;
+  }
+}
+
+function metricToneClasses(tone: PinnedWidgetSummaryMetric["tone"]): string {
+  switch (tone) {
+    case "positive":
+      return "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)";
+    case "warning":
+      return "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)";
+    case "danger":
+      return "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)";
+    default:
+      return "border-border bg-muted/40 text-foreground";
+  }
+}
+
+function errorMessageForKey(key: PinnedWidgetErrorKey) {
+  switch (key) {
+    case "widgetLimit":
+      return m.errorWidgetLimit;
+    case "desktopLimit":
+      return m.errorDesktopLimit;
+    case "payloadTooLarge":
+      return m.errorPayloadTooLarge;
+    case "sensitiveSummary":
+      return m.errorSensitiveSummary;
+    case "sourceNotFound":
+      return m.errorSourceNotFound;
+    case "notFound":
+      return m.errorNotFound;
+    case "unavailable":
+      return m.errorUnavailable;
+    default:
+      return m.errorGeneric;
+  }
+}
+
+function formatUpdatedTimestamp(iso: string, locale: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 16).replace("T", " ");
+  }
+}
+
+/** Lazy-loaded personal Pinned Live Cards wall under Library (#06-A). */
+export function PinnedWidgetsPage() {
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const desktopState = useDesktopPinnedCardsState();
+  const wallQuery = useQuery(pinnedWidgetsQueryOptions(client, tenantId));
+
+  const [closingAll, setClosingAll] = useState(false);
+  const [banner, setBanner] = useState<{
+    kind: "status" | "error";
+    text: string;
+  } | null>(null);
+  const mountedRef = useRef(true);
+  const bannerTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = undefined;
+    };
+  }, []);
+
+  function notify(kind: "status" | "error", text: string) {
+    if (!mountedRef.current) return;
+    window.clearTimeout(bannerTimerRef.current);
+    setBanner({ kind, text });
+    if (kind === "status") {
+      bannerTimerRef.current = window.setTimeout(() => {
+        bannerTimerRef.current = undefined;
+        if (mountedRef.current) setBanner(null);
+      }, 3200);
+    }
+  }
+
+  const items = wallQuery.data?.items ?? [];
+  const maxWidgets = wallQuery.data?.max_widgets ?? MAX_PINNED_WIDGETS;
+  const maxDesktop =
+    wallQuery.data?.max_desktop_pinned ??
+    desktopState.maxWindows ??
+    MAX_DESKTOP_PINNED_WIDGETS;
+  const activeFloatingCount = desktopState.available
+    ? desktopState.items.length
+    : (wallQuery.data?.desktop_pinned_count ?? 0);
+
+  async function handleCloseAllFloating() {
+    const api = desktopPinnedCards();
+    if (!api || closingAll) return;
+    setClosingAll(true);
+    try {
+      await api.closeAll();
+      const cloudFloating = items.filter((item) => item.desktop_pinned);
+      await Promise.all(
+        cloudFloating.map(async (item) => {
+          const updated = await updatePinnedWidget(client, tenantId, item.id, {
+            desktop_pinned: false,
+          }).catch(() => null);
+          if (updated) {
+            upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+          }
+        }),
+      );
+      notify("status", t(m.floatingClosedStatus));
+    } catch {
+      notify("error", t(m.errorDesktopFailed));
+    } finally {
+      if (mountedRef.current) setClosingAll(false);
+    }
+  }
+
+  const headerActions = (
+    <div className="flex flex-wrap items-center gap-2">
+      <span
+        className="inline-flex min-h-7 items-center rounded-full border border-border bg-muted/40 px-2.5 py-0.5 text-xs font-medium tabular-nums text-foreground"
+        data-testid="pinned-widgets-cloud-quota"
+      >
+        {t(m.cloudQuota, { count: items.length, max: maxWidgets })}
+      </span>
+      {desktopState.available ? (
+        <span
+          className="inline-flex min-h-7 items-center rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-primary"
+          data-testid="pinned-widgets-desktop-quota"
+        >
+          {t(m.desktopQuota, { count: activeFloatingCount, max: maxDesktop })}
+        </span>
+      ) : null}
+      {desktopState.available && desktopState.items.length > 0 ? (
+        <Button
+          data-voice-close
+          disabled={closingAll}
+          onClick={() => void handleCloseAllFloating()}
+          size="compact"
+          tone="ghost"
+          type="button"
+        >
+          {t(m.closeAllFloating)}
+        </Button>
+      ) : null}
+      <Button
+        disabled={wallQuery.isFetching}
+        onClick={() => void wallQuery.refetch()}
+        size="compact"
+        tone="secondary"
+        type="button"
+      >
+        {t(m.refreshAction)}
+      </Button>
+    </div>
+  );
+
+  return (
+    <LibrarySubpageShell
+      backLabel={t(m.backToLibrary)}
+      backTo={`/t/${encodeURIComponent(tenantId)}/library`}
+      eyebrow={t(m.eyebrow)}
+      headerActions={headerActions}
+      maxWidthClassName="max-w-5xl"
+      subtitle={t(m.pageSubtitle)}
+      title={t(m.pageTitle)}
+    >
+      {banner ? (
+        <div
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs",
+            banner.kind === "status"
+              ? "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)"
+              : "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
+          )}
+          role={banner.kind === "error" ? "alert" : "status"}
+        >
+          <span className="[overflow-wrap:anywhere]">{banner.text}</span>
+          <button
+            aria-label={t(commonMessages.close)}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md opacity-75 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-close
+            onClick={() => setBanner(null)}
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      {wallQuery.isPending ? (
+        <div
+          className="rounded-2xl border border-border bg-card/50 p-10 text-center text-sm text-muted-foreground"
+          role="status"
+        >
+          {t(m.loadingWall)}
+        </div>
+      ) : wallQuery.isError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-sm text-(--app-status-danger-text)"
+          role="alert"
+        >
+          <span>{t(m.loadError)}</span>
+          <Button
+            onClick={() => void wallQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
+      ) : items.length === 0 ? (
+        <section
+          className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-card/40 px-6 py-14 text-center"
+          data-testid="pinned-widgets-empty"
+        >
+          <div className="mb-3 flex size-11 items-center justify-center rounded-full border border-border bg-app-surface text-muted-foreground shadow-xs">
+            <Icon icon={PinIcon} size={20} />
+          </div>
+          <h2 className="text-base font-semibold text-foreground">
+            {t(m.emptyTitle)}
+          </h2>
+          <p className="mt-1.5 max-w-md text-sm leading-6 text-muted-foreground">
+            {t(m.emptyDescription)}
+          </p>
+          <p className="mt-2 max-w-md text-xs leading-5 text-muted-foreground">
+            {t(desktopState.available ? m.emptyHintDesktop : m.emptyHintWeb)}
+          </p>
+        </section>
+      ) : (
+        <div
+          className="grid grid-cols-1 gap-4 lg:grid-cols-2"
+          data-testid="pinned-widgets-grid"
+        >
+          {items.map((widget) => (
+            <PinnedWidgetCardTile
+              allDesktopWindows={desktopState.items}
+              allWidgets={items}
+              desktopAvailable={desktopState.available}
+              desktopWindow={desktopState.byWidgetId.get(widget.id)}
+              key={widget.id}
+              locale={locale}
+              onNotify={notify}
+              tenantId={tenantId}
+              widget={widget}
+            />
+          ))}
+        </div>
+      )}
+    </LibrarySubpageShell>
+  );
+}
+
+function PinnedWidgetCardTile({
+  allDesktopWindows,
+  allWidgets,
+  desktopAvailable,
+  desktopWindow,
+  locale,
+  onNotify,
+  tenantId,
+  widget,
+}: {
+  allDesktopWindows: readonly DesktopPinnedCardWindowView[];
+  allWidgets: readonly PinnedWidget[];
+  desktopAvailable: boolean;
+  desktopWindow: DesktopPinnedCardWindowView | undefined;
+  locale: string;
+  onNotify: (kind: "status" | "error", text: string) => void;
+  tenantId: string;
+  widget: PinnedWidget;
+}) {
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(widget.title);
+  const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [cardError, setCardError] = useState<string | null>(null);
+  const [replaceCandidates, setReplaceCandidates] = useState<
+    readonly ReplaceableFloatingWindow[] | null
+  >(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isFloating = Boolean(desktopWindow);
+  const opacityPercent = Math.round((desktopWindow?.opacity ?? 1) * 100);
+  const alwaysOnTop = desktopWindow?.alwaysOnTop ?? true;
+
+  const source = useMemo(
+    () =>
+      hostedFragmentDocument(
+        widget.html_fragment,
+        currentFragmentTheme(),
+        appFontFaces(),
+      ),
+    [widget.html_fragment],
+  );
+
+  const sourceChatHref = messageLink(
+    `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(widget.source_room_id)}/chat`,
+    widget.source_message_id,
+  );
+
+  const metrics = widget.summary_json?.metrics ?? [];
+  const headline = widget.summary_json?.headline?.trim() ?? "";
+
+  function collectReplaceCandidates(): ReplaceableFloatingWindow[] {
+    const out: ReplaceableFloatingWindow[] = [];
+    const seen = new Set<string>();
+    for (const win of allDesktopWindows) {
+      if (win.widgetId === widget.id || seen.has(win.widgetId)) continue;
+      seen.add(win.widgetId);
+      out.push({ widgetId: win.widgetId, title: win.title });
+    }
+    for (const item of allWidgets) {
+      if (!item.desktop_pinned || item.id === widget.id || seen.has(item.id)) {
+        continue;
+      }
+      seen.add(item.id);
+      out.push({ widgetId: item.id, title: item.title });
+    }
+    return out;
+  }
+
+  async function handleSaveTitle() {
+    const nextTitle = normalizePinnedWidgetTitle(titleDraft, "");
+    if (!nextTitle) {
+      setCardError(t(m.errorTitleRequired));
+      return;
+    }
+    if (nextTitle === widget.title) {
+      setEditingTitle(false);
+      setCardError(null);
+      return;
+    }
+    setBusy("rename");
+    setCardError(null);
+    try {
+      const updated = await updatePinnedWidget(client, tenantId, widget.id, {
+        title: nextTitle,
+      });
+      upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+      const api = desktopPinnedCards();
+      if (api && isFloating) {
+        await api.update(widget.id, { title: updated.title }).catch(() => null);
+      }
+      if (mountedRef.current) setEditingTitle(false);
+    } catch (error) {
+      if (mountedRef.current) {
+        setCardError(t(errorMessageForKey(describePinnedWidgetError(error))));
+      }
+    } finally {
+      if (mountedRef.current) setBusy(null);
+    }
+  }
+
+  async function handleChangeSize(preset: PinnedWidgetSizePreset) {
+    if (preset === widget.size_preset || busy) return;
+    setBusy("size");
+    setCardError(null);
+    try {
+      const updated = await updatePinnedWidget(client, tenantId, widget.id, {
+        size_preset: preset,
+      });
+      upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+      const api = desktopPinnedCards();
+      if (api && isFloating) {
+        await api.update(widget.id, { sizePreset: preset }).catch(() => null);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setCardError(t(errorMessageForKey(describePinnedWidgetError(error))));
+      }
+    } finally {
+      if (mountedRef.current) setBusy(null);
+    }
+  }
+
+  async function handleToggleFloat(replaceWidgetId?: string) {
+    const api = desktopPinnedCards();
+    if (!api || busy) return;
+    setBusy("float");
+    setCardError(null);
+    try {
+      if (isFloating && !replaceWidgetId) {
+        await api.close(widget.id);
+        const updated = await updatePinnedWidget(client, tenantId, widget.id, {
+          desktop_pinned: false,
+        }).catch(() => null);
+        if (updated) upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+        setReplaceCandidates(null);
+        onNotify("status", t(m.floatingClosedStatus));
+        return;
+      }
+
+      const openResult = await api.open({
+        widgetId: widget.id,
+        sourceRoomId: widget.source_room_id,
+        sourceMessageId: widget.source_message_id,
+        title: widget.title,
+        htmlFragment: widget.html_fragment,
+        sizePreset: widget.size_preset,
+        alwaysOnTop: true,
+        replaceWidgetId,
+      });
+      if (!openResult.ok) {
+        if (openResult.code === "PINNED_CARD_LIMIT_REACHED") {
+          setReplaceCandidates(collectReplaceCandidates());
+          setCardError(t(m.errorDesktopLimit));
+          return;
+        }
+        if (openResult.code === "PAYLOAD_TOO_LARGE") {
+          setCardError(t(m.errorPayloadTooLarge));
+          return;
+        }
+        setCardError(t(m.errorDesktopFailed));
+        return;
+      }
+
+      if (replaceWidgetId) {
+        const released = await updatePinnedWidget(
+          client,
+          tenantId,
+          replaceWidgetId,
+          { desktop_pinned: false },
+        ).catch(() => null);
+        if (released) {
+          upsertPinnedWidgetInCache(queryClient, tenantId, released);
+        }
+      }
+
+      try {
+        const updated = await updatePinnedWidget(client, tenantId, widget.id, {
+          desktop_pinned: true,
+        });
+        upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+      } catch (error) {
+        if (describePinnedWidgetError(error) === "desktopLimit") {
+          await api.close(widget.id).catch(() => false);
+          if (mountedRef.current) {
+            setReplaceCandidates(collectReplaceCandidates());
+            setCardError(t(m.errorDesktopLimit));
+          }
+          return;
+        }
+      }
+
+      if (mountedRef.current) setReplaceCandidates(null);
+      onNotify("status", t(m.floatingOpenedStatus));
+    } catch (error) {
+      if (mountedRef.current) {
+        setCardError(t(errorMessageForKey(describePinnedWidgetError(error))));
+      }
+    } finally {
+      if (mountedRef.current) setBusy(null);
+    }
+  }
+
+  async function handleOpacityChange(percent: number) {
+    const api = desktopPinnedCards();
+    if (!api || !isFloating) return;
+    const clamped = Math.min(
+      MAX_DESKTOP_PINNED_CARD_OPACITY,
+      Math.max(MIN_DESKTOP_PINNED_CARD_OPACITY, percent / 100),
+    );
+    await api.update(widget.id, { opacity: clamped }).catch(() => {
+      if (mountedRef.current) setCardError(t(m.errorDesktopFailed));
+    });
+  }
+
+  async function handleToggleAlwaysOnTop() {
+    const api = desktopPinnedCards();
+    if (!api || !isFloating) return;
+    await api.update(widget.id, { alwaysOnTop: !alwaysOnTop }).catch(() => {
+      if (mountedRef.current) setCardError(t(m.errorDesktopFailed));
+    });
+  }
+
+  async function handleRemove() {
+    if (busy) return;
+    setBusy("remove");
+    setCardError(null);
+    try {
+      const api = desktopPinnedCards();
+      if (api && isFloating) {
+        await api.close(widget.id).catch(() => false);
+      }
+      await deletePinnedWidget(client, tenantId, widget.id);
+      removePinnedWidgetFromCache(queryClient, tenantId, widget.id);
+      onNotify("status", t(m.unpinnedStatus));
+    } catch (error) {
+      const key = describePinnedWidgetError(error);
+      if (key === "notFound") {
+        removePinnedWidgetFromCache(queryClient, tenantId, widget.id);
+        return;
+      }
+      if (mountedRef.current) {
+        setCardError(t(errorMessageForKey(key)));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusy(null);
+        setConfirmingRemove(false);
+      }
+    }
+  }
+
+  return (
+    <article
+      className={cn(
+        "flex min-w-0 flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-xs transition-colors",
+        widget.size_preset === "wide" && "lg:col-span-2",
+      )}
+      data-size-preset={widget.size_preset}
+      data-testid={`pinned-widget-card-${widget.id}`}
+    >
+      <header className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          {editingTitle ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                aria-label={t(m.renameInputLabel)}
+                className="h-8 min-w-44 flex-1 rounded-lg border border-border bg-background px-2.5 text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                maxLength={MAX_PINNED_WIDGET_TITLE_CHARS}
+                onChange={(event) => setTitleDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                    return;
+                  }
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void handleSaveTitle();
+                  } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    setTitleDraft(widget.title);
+                    setEditingTitle(false);
+                    setCardError(null);
+                  }
+                }}
+                type="text"
+                value={titleDraft}
+              />
+              <Button
+                disabled={busy !== null}
+                onClick={() => void handleSaveTitle()}
+                size="compact"
+                tone="primary"
+                type="button"
+              >
+                <Icon icon={Tick02Icon} size={13} />
+                {t(m.saveRename)}
+              </Button>
+              <Button
+                disabled={busy !== null}
+                onClick={() => {
+                  setTitleDraft(widget.title);
+                  setEditingTitle(false);
+                  setCardError(null);
+                }}
+                size="compact"
+                tone="ghost"
+                type="button"
+              >
+                {t(m.cancelAction)}
+              </Button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <h2 className="truncate text-sm font-semibold text-foreground">
+                {widget.title}
+              </h2>
+              <button
+                aria-label={t(m.renameCard)}
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={() => {
+                  setTitleDraft(widget.title);
+                  setEditingTitle(true);
+                  setCardError(null);
+                }}
+                title={t(m.renameCard)}
+                type="button"
+              >
+                <Icon icon={PencilEdit01Icon} size={13} />
+              </button>
+              {isFloating || widget.desktop_pinned ? (
+                <span className="inline-flex shrink-0 items-center rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                  {t(m.floatingBadge)}
+                </span>
+              ) : null}
+            </div>
+          )}
+          <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
+            {t(m.updatedAt, {
+              time: formatUpdatedTimestamp(widget.updated_at, locale),
+            })}
+          </p>
+        </div>
+
+        <Link
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          to={sourceChatHref}
+        >
+          {t(m.backToChat)}
+          <Icon icon={ArrowUpRight01Icon} size={12} />
+        </Link>
+      </header>
+
+      {headline || metrics.length > 0 ? (
+        <div
+          aria-label={t(m.summaryHeading)}
+          className="space-y-1.5 rounded-xl border border-border/70 bg-muted/25 px-3 py-2 text-xs"
+        >
+          {headline ? (
+            <p className="font-medium text-foreground [overflow-wrap:anywhere]">
+              {headline}
+            </p>
+          ) : null}
+          {metrics.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {metrics.map((metric, idx) => (
+                <span
+                  className={cn(
+                    "inline-flex items-baseline gap-1 rounded-md border px-2 py-0.5 text-[11px] tabular-nums",
+                    metricToneClasses(metric.tone),
+                  )}
+                  key={`${metric.label}-${idx}`}
+                >
+                  <span className="opacity-80">{metric.label}</span>
+                  <span className="font-semibold">{metric.value}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div
+        className="workspace-scrollbar overflow-y-auto rounded-xl"
+        style={{ maxHeight: sizePreviewMaxHeight(widget.size_preset) }}
+      >
+        <HtmlFragmentFrame
+          className="my-0"
+          fullWidth
+          source={source}
+          title={widget.title}
+          widgetHtml={widget.html_fragment}
+        />
+      </div>
+
+      {replaceCandidates ? (
+        <DesktopReplacePicker
+          busy={busy !== null}
+          candidates={replaceCandidates}
+          onCancel={() => setReplaceCandidates(null)}
+          onReplace={(replaceId) => void handleToggleFloat(replaceId)}
+          targetTitle={widget.title}
+        />
+      ) : null}
+
+      {cardError ? (
+        <p
+          className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
+          {cardError}
+        </p>
+      ) : null}
+
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+        <div
+          aria-label={t(m.sizeGroupLabel)}
+          className="inline-flex items-center rounded-lg border border-border bg-muted/35 p-0.5"
+          role="group"
+        >
+          {SIZE_PRESETS.map((preset) => {
+            const active = widget.size_preset === preset;
+            return (
+              <button
+                aria-pressed={active}
+                className={cn(
+                  "rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+                  active
+                    ? "bg-app-surface text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                disabled={busy !== null}
+                key={preset}
+                onClick={() => void handleChangeSize(preset)}
+                type="button"
+              >
+                {t(sizePresetLabel(preset))}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {desktopAvailable ? (
+            <Button
+              data-voice-close={isFloating ? "" : undefined}
+              disabled={busy !== null}
+              onClick={() => void handleToggleFloat()}
+              size="compact"
+              tone={isFloating ? "primary" : "secondary"}
+              type="button"
+            >
+              <Icon icon={ArrowUpRight01Icon} size={13} />
+              {t(isFloating ? m.closeFloatingWindow : m.floatOnDesktop)}
+            </Button>
+          ) : null}
+
+          {confirmingRemove ? (
+            <div className="flex items-center gap-1">
+              <Button
+                data-voice-risk="never"
+                disabled={busy !== null}
+                onClick={() => void handleRemove()}
+                size="compact"
+                tone="danger"
+                type="button"
+              >
+                {t(busy === "remove" ? m.removingCard : m.confirmRemove)}
+              </Button>
+              <Button
+                disabled={busy !== null}
+                onClick={() => setConfirmingRemove(false)}
+                size="compact"
+                tone="ghost"
+                type="button"
+              >
+                {t(m.cancelAction)}
+              </Button>
+            </div>
+          ) : (
+            <Button
+              data-voice-risk="never"
+              disabled={busy !== null}
+              onClick={() => setConfirmingRemove(true)}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Delete02Icon} size={13} />
+              {t(m.removeCard)}
+            </Button>
+          )}
+        </div>
+      </footer>
+
+      {desktopAvailable && isFloating ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 px-3 py-2 text-[11px] text-muted-foreground">
+          <label className="flex min-w-40 flex-1 items-center gap-2">
+            <span className="shrink-0 font-medium tabular-nums text-foreground">
+              {t(m.opacityLabel, { percent: opacityPercent })}
+            </span>
+            <input
+              aria-label={t(m.opacityAriaLabel)}
+              className="h-1.5 w-full cursor-pointer accent-primary"
+              max={Math.round(MAX_DESKTOP_PINNED_CARD_OPACITY * 100)}
+              min={Math.round(MIN_DESKTOP_PINNED_CARD_OPACITY * 100)}
+              onChange={(event) =>
+                void handleOpacityChange(Number(event.target.value))
+              }
+              step={5}
+              type="range"
+              value={opacityPercent}
+            />
+          </label>
+          <label className="flex cursor-pointer items-center gap-1.5 font-medium text-foreground">
+            <input
+              checked={alwaysOnTop}
+              className="size-3.5 cursor-pointer rounded border-border accent-primary"
+              onChange={() => void handleToggleAlwaysOnTop()}
+              type="checkbox"
+            />
+            <span>{t(m.alwaysOnTop)}</span>
+          </label>
+        </div>
+      ) : null}
+    </article>
+  );
+}

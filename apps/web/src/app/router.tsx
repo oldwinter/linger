@@ -906,6 +906,11 @@ function createLibraryRoute(): RouteObject {
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
+        lazy: lazyLibraryRoute("pinned-cards"),
+        path: "pinned-cards",
+      },
+      {
+        ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("week"),
         path: "week",
       },
