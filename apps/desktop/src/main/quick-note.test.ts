@@ -109,7 +109,8 @@ import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 
 const { EventBus } = await import("./modules.js");
 const { LanguageModule } = await import("./language.js");
-const { QUICK_NOTE_URL, QuickNoteModule } = await import("./quick-note.js");
+const { AUTO_CLOSE_MS, QUICK_NOTE_URL, QuickNoteModule } =
+  await import("./quick-note.js");
 const { stubModule, testHost } = await import("./test-support.js");
 
 const SERVER = "http://localhost:3000";
@@ -222,8 +223,11 @@ describe("QuickNoteModule", () => {
       text: "Morning thoughts\n\nA new idea",
       expected_updated_at: "2026-11-15T08:00:00Z",
     });
+    expect(AUTO_CLOSE_MS).toBe(1_600);
     expect(f.window.close).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(900);
+    vi.advanceTimersByTime(AUTO_CLOSE_MS - 1);
+    expect(f.window.close).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
     expect(f.window.close).toHaveBeenCalledOnce();
     await f.host.stop("quit");
   });
@@ -352,15 +356,15 @@ describe("QuickNoteModule", () => {
     await f.host.stop("quit");
   });
 
-  it("cancels the delayed auto-close when reopened before 900ms", async () => {
+  it("cancels the delayed auto-close when reopened before 1600ms", async () => {
     vi.useFakeTimers();
     respond([pageResponse("Earlier"), pageResponse("")]);
     const f = await fixture();
 
     expect(await f.invoke("Follow-up")).toEqual({ ok: true });
-    vi.advanceTimersByTime(400);
+    vi.advanceTimersByTime(800);
     f.module.show();
-    vi.advanceTimersByTime(600);
+    vi.advanceTimersByTime(1_000);
 
     expect(f.window.close).not.toHaveBeenCalled();
     expect(f.window.show).toHaveBeenCalledOnce();
@@ -499,20 +503,58 @@ describe("QuickNoteModule", () => {
     await f.host.stop("quit");
   });
 
-  it("cancels the 900ms auto-close timer when cancelAutoClose arrives", async () => {
+  it("cancels the 1600ms auto-close timer when cancelAutoClose arrives", async () => {
     vi.useFakeTimers();
     respond([pageResponse("Earlier"), pageResponse("")]);
     const f = await fixture();
 
     expect(await f.invoke("First capture")).toEqual({ ok: true });
-    vi.advanceTimersByTime(400);
+    vi.advanceTimersByTime(800);
     fake.listeners.get(QUICK_NOTE_IPC.cancelAutoClose)!({
       sender: f.window.webContents,
       senderFrame: { url: QUICK_NOTE_URL },
     });
-    vi.advanceTimersByTime(600);
+    vi.advanceTimersByTime(1_000);
 
     expect(f.window.close).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("pauses the 1600ms auto-close timer while hovered and resumes cleanly on mouse leave", async () => {
+    vi.useFakeTimers();
+    respond([pageResponse("Earlier"), pageResponse("")]);
+    const f = await fixture();
+
+    expect(await f.invoke("Hover-checked capture")).toEqual({ ok: true });
+    vi.advanceTimersByTime(1_000);
+    expect(f.window.close).not.toHaveBeenCalled();
+
+    // Pausing on hover keeps the confirmation open indefinitely.
+    fake.listeners.get(QUICK_NOTE_IPC.setAutoClosePaused)!(
+      {
+        sender: f.window.webContents,
+        senderFrame: { url: QUICK_NOTE_URL },
+      },
+      true,
+    );
+    vi.advanceTimersByTime(5_000);
+    expect(f.window.close).not.toHaveBeenCalled();
+
+    // Leaving resumes the auto-close delay cleanly.
+    fake.listeners.get(QUICK_NOTE_IPC.setAutoClosePaused)!(
+      {
+        sender: f.window.webContents,
+        senderFrame: { url: QUICK_NOTE_URL },
+      },
+      false,
+    );
+    vi.advanceTimersByTime(AUTO_CLOSE_MS - 1);
+    expect(f.window.close).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(f.window.close).toHaveBeenCalledOnce();
+    expect(zhCN.quickNote.tooLongForToday).toBe(
+      "\u4eca\u65e5\u968f\u624b\u8bb0\u5b57\u6570\u5df2\u8fbe\u4e0a\u9650\uff0c\u8bf7\u7cbe\u7b80\u540e\u518d\u4fdd\u5b58\u3002",
+    );
     await f.host.stop("quit");
   });
 

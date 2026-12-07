@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui/mobile"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
@@ -28,6 +29,7 @@ func (s *Screen) enterDetail(address string) {
 	s.detailSearchOpen = false
 	s.detailSearchQuery = ""
 	s.detailMoreKeysOpen = false
+	s.highRiskConfirmOpen = false
 	s.interruptConfirmOpen = false
 	s.killConfirmOpen = false
 	s.rmConfirmOpen = false
@@ -58,6 +60,7 @@ func (s *Screen) exitDetail() {
 	s.detailSearchOpen = false
 	s.detailSearchQuery = ""
 	s.detailMoreKeysOpen = false
+	s.highRiskConfirmOpen = false
 	s.interruptConfirmOpen = false
 	s.killConfirmOpen = false
 	s.rmConfirmOpen = false
@@ -330,6 +333,10 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 
 	plateCol := theme.TerminalPlateColors(t)
 	lineCount := countTerminalLines(output)
+	var (
+		blockedMsg      string
+		highRiskBlocked bool
+	)
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
 		// Compact terminal identity & transport control header (no duplicate back button;
@@ -426,9 +433,9 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 
 				// Contextual OSC 7501 approval or working progress banner.
 				if term.IsBlocked() {
-					msg := strings.TrimSpace(st.Msg)
-					if msg == "" {
-						msg = i18n.T("terminals.blocked.prompt_fallback")
+					blockedMsg = strings.TrimSpace(st.Msg)
+					if blockedMsg == "" {
+						blockedMsg = i18n.T("terminals.blocked.prompt_fallback")
 					}
 					ui.Column(c).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).Gap(3).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
@@ -439,16 +446,19 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 								}
 							}
 						})
-						ui.Text(c, msg).FontSize(13).FontWeight(600).LineHeight(1.35).TextColor(t.Text).MaxLines(3)
+						ui.Text(c, blockedMsg).FontSize(13).FontWeight(600).LineHeight(1.35).TextColor(t.Text).MaxLines(3)
 					})
 					// Scenario C: On-device commute risk triage strip on terminal detail blocked prompt.
+					var triageRisk edgemodel.RiskLevel
 					if s.deps.Store != nil && s.deps.Store.Snapshot().Prefs.EdgeAI.DecisionTriageEnabled() {
 						if em := s.deps.Store.EdgeModel(); em != nil {
-							if triage, err := em.TriageHerdrPrompt(context.Background(), term.DisplayName(), term.EffectiveApp(), st.Kind, msg, st.Detail, term.EffectiveCwd()); err == nil {
+							if triage, err := em.TriageHerdrPrompt(context.Background(), term.DisplayName(), term.EffectiveApp(), st.Kind, blockedMsg, st.Detail, term.EffectiveCwd()); err == nil {
+								triageRisk = triage.Risk
 								components.EdgeTriageStrip(c, triage)
 							}
 						}
 					}
+					highRiskBlocked = triageRisk == edgemodel.RiskHigh || isHighRiskTerminalPrompt(st.Kind, blockedMsg, st.Detail)
 				} else if pct, hasProg := st.ProgressPercent(); hasProg && !term.IsFinished() {
 					ui.Column(c).FillWidth().Padding(10, 12).Radius(14).Background(ex.MutedBg).Gap(6).Children(func() {
 						if msg := strings.TrimSpace(st.Msg); msg != "" {
@@ -675,12 +685,14 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					// Quick key row (>=44pt height & width; fits Enter, Esc, y, n, Ctrl+C, Up, Down unclipped on 390px,
 					// with a subtle right-edge fade cue signaling Tab and More keys).
+					// High-risk blocked prompts drop primary emphasis on Enter and require ActionSheet confirmation,
+					// and Ctrl+C always routes through the Interrupt confirmation sheet to prevent accidental graze kills.
 					detailKeys := []struct {
 						label   string
 						key     string
 						primary bool
 					}{
-						{"Enter", "enter", term.IsBlocked()},
+						{"Enter", "enter", term.IsBlocked() && !highRiskBlocked},
 						{"Esc", "esc", false},
 						{"y", "y", false},
 						{"n", "n", false},
@@ -703,7 +715,21 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 								dk := dk
 								btn := quickKeyButton(c, "dk_"+dk.key, dk.label, dk.primary, actionBusy || term.IsFinished())
 								if btn.Clicked() {
-									s.detailSendKeysAsync(addr, term.DisplayName(), dk.key, dk.label)
+									switch {
+									case dk.key == "enter" && highRiskBlocked:
+										components.HapticWarning()
+										s.highRiskTermAddr = addr
+										s.highRiskTermName = term.DisplayName()
+										s.highRiskPrompt = blockedMsg
+										s.highRiskConfirmOpen = true
+									case dk.key == "ctrl+c":
+										components.HapticWarning()
+										s.confirmTargetAdr = addr
+										s.confirmTargetNm = term.DisplayName()
+										s.interruptConfirmOpen = true
+									default:
+										s.detailSendKeysAsync(addr, term.DisplayName(), dk.key, dk.label)
+									}
 								}
 							}
 							moreBtn := quickKeyButton(c, "dk_more_toggle", i18n.T("terminals.detail.more_keys_btn"), s.detailMoreKeysOpen, actionBusy || term.IsFinished())

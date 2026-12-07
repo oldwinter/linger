@@ -519,7 +519,7 @@ func LocalModelActionLabel(action string) string {
 // ("permission", "question", "auth") into compact pill labels.
 func TerminalBlockKindLabel(kind string) string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "permission":
+	case "permission", "approval":
 		return T("terminals.block_kind.permission")
 	case "question":
 		return T("terminals.block_kind.question")

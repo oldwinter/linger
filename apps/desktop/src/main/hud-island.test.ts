@@ -1233,4 +1233,75 @@ describe("HudIslandModule", () => {
 
     await f.host.stop("quit");
   });
+
+  it("localizes the required decline comment via Desktop i18n instead of hardcoded English in zh-CN", async () => {
+    const sentBodies: unknown[] = [];
+    const fetcher: typeof fetch = vi.fn(async (_input, init) => {
+      sentBodies.push(JSON.parse(requestBodyText(init?.body)));
+      return new Response(JSON.stringify({ id: "msg-deny" }), { status: 200 });
+    });
+
+    const f = await createFixture({
+      enabled: true,
+      fetcher,
+      systemLanguages: ["zh-CN"],
+      needsYouItems: [
+        {
+          decisionId: "dec-deny-zh",
+          expectedVersion: 4,
+          roomId: "room-1",
+          roomName: "Deploy",
+          requesterName: "Ops",
+          kind: "runtime_permission",
+          title: "Restart production worker",
+          riskTier: "high",
+          canInlineApprove: true,
+          requiresSecondStepConfirm: true,
+          requiresDenyComment: true,
+        },
+      ],
+    });
+    const win = f.latestWindow()!;
+
+    const resZh = await fake.handlers.get(HUD_ISLAND_IPC.decide)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { decisionId: "dec-deny-zh", expectedVersion: 4, decision: "deny" },
+    );
+    expect(resZh).toEqual({ ok: true });
+    expect(sentBodies[0]).toEqual({
+      expected_version: 4,
+      decision: "deny",
+      comment: zhCN.hudIsland.declinedComment,
+    });
+
+    // Switching back to English sends the English localized decline comment.
+    f.language.choose("en");
+    f.setNeedsYou([
+      {
+        decisionId: "dec-deny-en",
+        expectedVersion: 2,
+        roomId: "room-1",
+        roomName: "Deploy",
+        requesterName: "Ops",
+        kind: "runtime_permission",
+        title: "Restart production worker",
+        riskTier: "high",
+        canInlineApprove: true,
+        requiresSecondStepConfirm: true,
+        requiresDenyComment: true,
+      },
+    ]);
+    const resEn = await fake.handlers.get(HUD_ISLAND_IPC.decide)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { decisionId: "dec-deny-en", expectedVersion: 2, decision: "deny" },
+    );
+    expect(resEn).toEqual({ ok: true });
+    expect(sentBodies[1]).toEqual({
+      expected_version: 2,
+      decision: "deny",
+      comment: "Declined from Desktop HUD",
+    });
+
+    await f.host.stop("quit");
+  });
 });

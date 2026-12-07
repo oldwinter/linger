@@ -54,6 +54,7 @@ type juryRoomState struct {
 	guardLoading    bool
 	running         bool
 	posting         bool
+	minJurorHint    bool
 	errMsg          string
 	previewCard     *api.JuryVerdictCard
 	postedDebateID  string
@@ -99,6 +100,7 @@ func (j *juryRoomState) resetLocked() {
 	j.guardLoading = false
 	j.running = false
 	j.posting = false
+	j.minJurorHint = false
 	j.errMsg = ""
 	j.previewCard = nil
 	j.postedDebateID = ""
@@ -152,6 +154,7 @@ func (ctl *Controller) OpenJuryRunner(roomID, topic string) {
 		ctl.jury.topicDraft = trimmed
 	}
 	ctl.jury.errMsg = ""
+	ctl.jury.minJurorHint = false
 	ctl.jury.postedDebateID = ""
 	ctl.jury.runnerOpen = true
 	needGuard := !ctl.jury.guardLoading
@@ -323,6 +326,20 @@ func (ctl *Controller) runJuryDebateAsync() {
 		ctl.mu.Unlock()
 		ctl.store.Notify()
 	}()
+}
+
+func (ctl *Controller) cancelJuryDebate() {
+	ctl.mu.Lock()
+	cancel := ctl.jury.reqCancel
+	ctl.jury.reqCancel = nil
+	ctl.jury.gen++
+	ctl.jury.running = false
+	ctl.jury.errMsg = ""
+	ctl.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	ctl.store.Notify()
 }
 
 func (ctl *Controller) postJuryVerdictToRoomAsync() {
@@ -498,8 +515,13 @@ func renderJuryVerdictCardView(c *ui.Context, card api.JuryVerdictCard, expanded
 		// Header row: verdict lamp pill + compact tally + tokens.
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(6).Children(func() {
 			components.StatusDotPill(c, verdictLabel, verdictTone)
-			tally := fmt.Sprintf("%dS · %dC · %dO · %dA · %d tok",
-				card.Tallies.Support, card.Tallies.Caution, card.Tallies.Oppose, card.Tallies.Abstain, card.TotalTokens)
+			tally := i18n.Tf("jury.tally_summary", map[string]any{
+				"support": card.Tallies.Support,
+				"caution": card.Tallies.Caution,
+				"oppose":  card.Tallies.Oppose,
+				"abstain": card.Tallies.Abstain,
+				"tokens":  card.TotalTokens,
+			})
 			ui.Text(c, tally).FontSize(11).FontWeight(500).TextColor(t.TextMuted).MaxLines(1)
 		})
 
@@ -790,6 +812,7 @@ func (ctl *Controller) ViewJuryRunnerContent(c *ui.Context, showClose bool) {
 	guardLoading := ctl.jury.guardLoading
 	running := ctl.jury.running
 	posting := ctl.jury.posting
+	minJurorHint := ctl.jury.minJurorHint
 	errMsg := ctl.jury.errMsg
 	preview := ctl.jury.previewCard
 	hybrid := ctl.jury.hybridMode
@@ -926,6 +949,7 @@ func (ctl *Controller) ViewJuryRunnerContent(c *ui.Context, showClose bool) {
 									})
 									if chip.Clicked() {
 										pid := opt.ID
+										blockedMin := false
 										ctl.mu.Lock()
 										if ctl.jury.selectedPresets[pid] {
 											selectedCount := 0
@@ -936,28 +960,50 @@ func (ctl *Controller) ViewJuryRunnerContent(c *ui.Context, showClose bool) {
 											}
 											if selectedCount > api.MinJuryJurors {
 												ctl.jury.selectedPresets[pid] = false
+												ctl.jury.minJurorHint = false
+											} else {
+												blockedMin = true
+												ctl.jury.minJurorHint = true
 											}
 										} else {
 											ctl.jury.selectedPresets[pid] = true
+											ctl.jury.minJurorHint = false
 										}
 										ctl.mu.Unlock()
+										if blockedMin {
+											components.HapticWarning()
+										} else {
+											components.HapticLight()
+										}
 										ctl.store.Notify()
 									}
 								}
 							})
 						}
+						if minJurorHint {
+							ui.Text(c, i18n.T("jury.err_min_jurors")).FontSize(11.5).FontWeight(500).TextColor(t.Warning).Role(ui.RoleAlert)
+						}
 					})
 
-					// Run /jury action button.
+					// Run /jury action button + Cancel button while debate is in flight.
 					runLbl := i18n.T("jury.run_btn")
 					if running {
 						runLbl = i18n.T("jury.running_btn")
 					}
-					runBtn := components.PrimaryTouchButton(c, runLbl, running || posting || ctl.store.Client() == nil)
-					runBtn.FillWidth()
-					if runBtn.Clicked() {
-						ctl.runJuryDebateAsync()
-					}
+					ui.Row(c).FillWidth().Gap(8).Children(func() {
+						runBtn := components.PrimaryTouchButton(c, runLbl, running || posting || ctl.store.Client() == nil)
+						runBtn.Grow(1).Basis(0)
+						if runBtn.Clicked() {
+							ctl.runJuryDebateAsync()
+						}
+						if running {
+							cancelBtn := components.SecondaryTouchButton(c, i18n.T("common.cancel"), false)
+							if cancelBtn.Clicked() {
+								components.HapticLight()
+								ctl.cancelJuryDebate()
+							}
+						}
+					})
 
 					// Live verdict preview card + single-message Room commit CTA.
 					if preview != nil {

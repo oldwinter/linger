@@ -189,6 +189,8 @@
         color: var(--muted);
         font-size: 12px;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .actions {
         display: flex;
@@ -206,10 +208,21 @@
         font: inherit;
         font-size: 13px;
         font-weight: 500;
+        white-space: nowrap;
         cursor: pointer;
       }
+      button.ghost {
+        padding: 6px 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+      }
+      button.ghost:hover:not(:disabled) {
+        background: var(--surface-soft);
+        color: var(--ink);
+      }
       button.secondary {
-        padding: 6px 11px;
+        padding: 6px 10px;
         border: 1px solid var(--border);
         background: transparent;
         color: var(--ink);
@@ -265,6 +278,13 @@
         </div>
         <div class="actions">
           <button
+            class="ghost"
+            id="clear"
+            type="button"
+            data-t="clearDraft"
+            hidden
+          ></button>
+          <button
             class="secondary"
             id="cancel"
             type="button"
@@ -278,16 +298,19 @@
       const DRAFT_KEY = "linger.quick-note.draft:v1";
       const MAXIMUM_NOTE_LENGTH = 20_000;
       const COUNTER_SHOW_THRESHOLD = 16_000;
+      const mainEl = document.querySelector("main");
       const note = document.getElementById("note");
       const status = document.getElementById("status");
       const hint = document.getElementById("shortcut-hint");
       const save = document.getElementById("save");
       const cancel = document.getElementById("cancel");
+      const clearBtn = document.getElementById("clear");
       const draftPill = document.getElementById("draft-pill");
       const clearDraftBtn = document.getElementById("clear-draft");
       const charCount = document.getElementById("char-count");
       let busy = false;
       let savedRecently = false;
+      let hoverPaused = false;
 
       const isMac = () =>
         window.lingerQuickNote?.platform === "darwin" ||
@@ -318,6 +341,7 @@
         const len = note.value.length;
         const tooLong = len > MAXIMUM_NOTE_LENGTH;
         save.disabled = busy || tooLong;
+        clearBtn.hidden = len === 0;
         if (len < COUNTER_SHOW_THRESHOLD) {
           charCount.hidden = true;
           charCount.textContent = "";
@@ -342,6 +366,23 @@
         busy = value;
         save.disabled = value || note.value.length > MAXIMUM_NOTE_LENGTH;
         cancel.disabled = value;
+        clearBtn.disabled = value;
+      };
+
+      const clearNoteDraft = () => {
+        if (busy) return;
+        note.value = "";
+        writeDraft("");
+        draftPill.hidden = true;
+        updateCounter();
+        show("", "muted");
+        note.focus();
+      };
+
+      const setHoverPaused = (paused) => {
+        if (hoverPaused === paused) return;
+        hoverPaused = paused;
+        window.lingerQuickNote?.setAutoClosePaused?.(paused);
       };
 
       const closeWindow = () => {
@@ -363,6 +404,8 @@
           return;
         }
         setBusy(true);
+        savedRecently = false;
+        hoverPaused = false;
         show(t("saving"), "muted");
         try {
           const result = await window.lingerQuickNote.submit(text);
@@ -393,18 +436,25 @@
       updateShortcutHint();
       updateCounter();
 
-      clearDraftBtn.addEventListener("click", () => {
-        note.value = "";
-        writeDraft("");
-        draftPill.hidden = true;
-        updateCounter();
-        show("", "muted");
-        note.focus();
+      clearDraftBtn.addEventListener("click", clearNoteDraft);
+      clearBtn.addEventListener("click", clearNoteDraft);
+
+      if (mainEl) {
+        mainEl.addEventListener("mouseenter", () => {
+          if (savedRecently) setHoverPaused(true);
+        });
+        mainEl.addEventListener("mouseleave", () => {
+          if (hoverPaused) setHoverPaused(false);
+        });
+      }
+      status.addEventListener("mouseenter", () => {
+        if (savedRecently) setHoverPaused(true);
       });
 
       note.addEventListener("input", () => {
         if (savedRecently) {
           savedRecently = false;
+          hoverPaused = false;
           window.lingerQuickNote?.cancelAutoClose?.();
         }
         writeDraft(note.value);

@@ -152,11 +152,12 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenSettingsKey: func(kind, key string) {
 			s.OpenMoreRoute("/more/settings?focus=" + kind + "&key=" + key)
 		},
-		OnOpenTerminals:  s.OpenTerminals,
-		OnOpenWorkspaces: s.OpenWorkspaces,
-		OnOpenBriefing:   s.OpenBriefing,
-		OnAuthenticate:   s.authenticateBiometric,
-		ShowToast:        s.ShowToast,
+		OnOpenTerminals:           s.OpenTerminals,
+		OnOpenWorkspaces:          s.OpenWorkspaces,
+		OnOpenBriefing:            s.OpenBriefing,
+		OnAuthenticate:            s.authenticateBiometric,
+		ShowToast:                 s.ShowToast,
+		ShellHandlesOfflineBanner: true,
 	})
 	s.terminalsScr = terminals.New(terminals.Deps{
 		Store:           store,

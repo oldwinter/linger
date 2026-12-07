@@ -413,6 +413,7 @@ func (s *Screen) viewDetailOverlay(c *ui.Context, address string) {
 	machines := append([]herdr.MachineView(nil), s.machines...)
 	s.mu.Unlock()
 	s.viewDetailForAddress(c, address)
+	s.viewHighRiskEnterConfirmSheet(c)
 	s.viewInterruptConfirmSheet(c)
 	s.viewKillConfirmSheet(c)
 	s.viewRemoveConfirmSheet(c)
@@ -1181,7 +1182,11 @@ func (s *Screen) viewHighRiskEnterConfirmSheet(c *ui.Context) {
 		Destructive: true,
 		OnTap: func() {
 			components.HapticWarning()
-			s.sendKeysAsync(addr, name, []string{"enter"}, "Enter")
+			if s.currentDetailAddress() == addr {
+				s.detailSendKeysAsync(addr, name, "enter", "Enter")
+			} else {
+				s.sendKeysAsync(addr, name, []string{"enter"}, "Enter")
+			}
 		},
 	})
 }

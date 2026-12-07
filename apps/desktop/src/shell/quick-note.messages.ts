@@ -10,7 +10,7 @@ export const quickNoteMessages = defineMessages("quickNote", {
   shortcutHintOther: "Ctrl+Enter to save · Esc to close",
   draftRestored: "Draft restored",
   clearDraft: "Clear",
-  cancel: "Cancel",
+  cancel: "Save draft & close",
   save: "Save",
   saving: "Saving…",
   saved: "Saved to today's Pocket Note.",

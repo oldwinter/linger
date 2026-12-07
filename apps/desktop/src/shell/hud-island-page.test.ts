@@ -593,4 +593,136 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     hud.pushState(defaultSnapshot({ state: "drop_hungry" }));
     expect(hud.setExpanded.mock.calls.length).toBe(callsAfterMount + 1);
   });
+
+  it("opens the LingerX main window on short-click (<4px) of the ambient/live_pulse pill while ignoring drags and control buttons", async () => {
+    const hud = mountHudIsland({
+      initialSnapshot: defaultSnapshot({ state: "ambient" }),
+    });
+    await Promise.resolve();
+
+    const pillPrimary = document.getElementById("pill-primary")!;
+    const hideBtn = document.getElementById("hide-btn")!;
+
+    // Dragging >= 4px does not open the main window.
+    pillPrimary.dispatchEvent(
+      new MouseEvent("mousedown", {
+        bubbles: true,
+        button: 0,
+        clientX: 40,
+        clientY: 20,
+      }),
+    );
+    pillPrimary.dispatchEvent(
+      new MouseEvent("mouseup", {
+        bubbles: true,
+        button: 0,
+        clientX: 48,
+        clientY: 20,
+      }),
+    );
+    expect(hud.openInLinger).not.toHaveBeenCalled();
+
+    // Clicking a control button inside .pill-controls does not open the main window.
+    hideBtn.dispatchEvent(
+      new MouseEvent("mousedown", {
+        bubbles: true,
+        button: 0,
+        clientX: 300,
+        clientY: 20,
+      }),
+    );
+    hideBtn.dispatchEvent(
+      new MouseEvent("mouseup", {
+        bubbles: true,
+        button: 0,
+        clientX: 300,
+        clientY: 20,
+      }),
+    );
+    expect(hud.openInLinger).not.toHaveBeenCalled();
+
+    // Short-click (<4px) on ambient pill opens/focuses the main window.
+    pillPrimary.dispatchEvent(
+      new MouseEvent("mousedown", {
+        bubbles: true,
+        button: 0,
+        clientX: 60,
+        clientY: 20,
+      }),
+    );
+    pillPrimary.dispatchEvent(
+      new MouseEvent("mouseup", {
+        bubbles: true,
+        button: 0,
+        clientX: 62,
+        clientY: 21,
+      }),
+    );
+    expect(hud.openInLinger).toHaveBeenCalledTimes(1);
+
+    // Short-click (<4px) on live_pulse pill also opens/focuses the main window.
+    hud.pushState(
+      defaultSnapshot({
+        state: "live_pulse",
+        livePulse: {
+          activeCount: 1,
+          primaryAgentLabel: "Builder",
+          actionLabel: "Running",
+          extraCount: 0,
+          completedRecently: false,
+        },
+      }),
+    );
+    pillPrimary.dispatchEvent(
+      new MouseEvent("mousedown", {
+        bubbles: true,
+        button: 0,
+        clientX: 80,
+        clientY: 24,
+      }),
+    );
+    pillPrimary.dispatchEvent(
+      new MouseEvent("mouseup", {
+        bubbles: true,
+        button: 0,
+        clientX: 81,
+        clientY: 24,
+      }),
+    );
+    expect(hud.openInLinger).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows 2-line wrapping on title/summary and keeps a concise 1-line summary visible on low-risk decisions", async () => {
+    expect(rawPage).toMatch(/\.ny-title\s*\{[^}]*-webkit-line-clamp:\s*2/u);
+    expect(rawPage).toMatch(/\.ny-summary\s*\{[^}]*-webkit-line-clamp:\s*2/u);
+    expect(rawPage).toMatch(
+      /\.needs-you-panel\[data-risk="low"\]\s+\.ny-summary\s*\{[^}]*-webkit-line-clamp:\s*1/u,
+    );
+
+    mountHudIsland({
+      initialSnapshot: defaultSnapshot({
+        state: "needs_you",
+        needsYouItems: [
+          {
+            decisionId: "dec-low-summary",
+            expectedVersion: 1,
+            roomId: "room-1",
+            roomName: "Code",
+            requesterName: "Reviewer",
+            kind: "runtime_permission",
+            title: "Run unit test suite in apps/desktop workspace",
+            actionSummary: "pnpm --filter @linger/desktop test",
+            riskTier: "low",
+            canInlineApprove: true,
+            requiresSecondStepConfirm: false,
+          },
+        ],
+      }),
+    });
+    await Promise.resolve();
+
+    const summaryEl = document.getElementById("ny-action-summary")!;
+    expect(summaryEl.hidden).toBe(false);
+    expect(summaryEl.textContent).toBe("pnpm --filter @linger/desktop test");
+  });
 });

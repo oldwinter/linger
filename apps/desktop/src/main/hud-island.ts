@@ -1244,7 +1244,7 @@ export class HudIslandModule implements Module {
       expected_version: expectedVersion,
       decision,
       ...(decision === "deny" && matching?.requiresDenyComment
-        ? { comment: "Declined from Desktop HUD" }
+        ? { comment: this.#t(hudIslandMessages.declinedComment) }
         : {}),
     };
 
@@ -1527,7 +1527,9 @@ export class HudIslandModule implements Module {
       );
       return;
     }
-    windows?.navigate(ACTION_CENTER_NAVIGATE_PATH);
+    if (target?.decisionId) {
+      windows?.navigate(ACTION_CENTER_NAVIGATE_PATH);
+    }
   }
 
   #updateHudConfig(patch: {

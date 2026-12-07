@@ -55,8 +55,12 @@ type Controller struct {
 	newRoomMode              int // 0: Group Room, 1: Direct Message
 	newRoomName              string
 	newRoomDesc              string
+	newRoomErr               string
 	selectedPeers            map[string]bool
 	creatingRoom             bool
+	leaveConfirmOpen         bool
+	leaveConfirmRoomID       string
+	leaveConfirmRoomName     string
 	inlineNotice             string
 	inlineUndoRoomID         string
 	inlineUndoRoomName       string
@@ -80,28 +84,32 @@ type Controller struct {
 	roomMoveSectionOpen      bool
 
 	// Chat & Thread state
-	loadedRooms        map[string]bool
-	decisionStates     map[string]*components.DecisionCardState
-	pendingUploads     map[string][]api.MessageAttachmentUpload
-	replyTarget        map[string]*api.Message
-	sendErrors         map[string]string
-	uploadingRooms     map[string]int
-	sendingRooms       map[string]bool
-	draftGuard         map[string]*edgemodel.DraftGuardResult
-	secretOverride     map[string]string
-	polishPreview      map[string]*edgemodel.DraftGuardResult
-	polishUndo         map[string]string
-	jury               juryRoomState
-	mentionSheetOpen   bool
-	skillSheetOpen     bool
-	msgActionSheetOpen bool
-	msgActionTarget    *api.Message
-	msgActionRoomID    string
-	msgActionIsThread  bool
-	reactSheetOpen     bool
-	reactTargetMsg     *api.Message
-	forwardSheetOpen   bool
-	forwardTargetMsg   *api.Message
+	loadedRooms                 map[string]bool
+	decisionStates              map[string]*components.DecisionCardState
+	pendingUploads              map[string][]api.MessageAttachmentUpload
+	replyTarget                 map[string]*api.Message
+	sendErrors                  map[string]string
+	uploadingRooms              map[string]int
+	sendingRooms                map[string]bool
+	draftGuard                  map[string]*edgemodel.DraftGuardResult
+	secretOverride              map[string]string
+	secretOverrideConfirmOpen   bool
+	secretOverrideConfirmRoomID string
+	secretOverrideConfirmText   string
+	secretOverrideConfirmCount  int
+	polishPreview               map[string]*edgemodel.DraftGuardResult
+	polishUndo                  map[string]string
+	jury                        juryRoomState
+	mentionSheetOpen            bool
+	skillSheetOpen              bool
+	msgActionSheetOpen          bool
+	msgActionTarget             *api.Message
+	msgActionRoomID             string
+	msgActionIsThread           bool
+	reactSheetOpen              bool
+	reactTargetMsg              *api.Message
+	forwardSheetOpen            bool
+	forwardTargetMsg            *api.Message
 
 	// Zoomable image lightbox & opt-in HTML fragment WebView preview
 	zoomOpen    bool
@@ -464,6 +472,7 @@ func (ctl *Controller) ViewSplitPane(c *ui.Context, router *ui.Router, snap stat
 	// Modal sheets render once at overlay root across both panes.
 	ctl.viewCatchUpSheet(c, snap)
 	ctl.viewNewRoomSheet(c, snap)
+	ctl.viewLeaveConfirmSheet(c)
 	ctl.viewOrganizeSheets(c, snap)
 }
 
@@ -508,6 +517,7 @@ func (ctl *Controller) viewRoomList(c *ui.Context, snap state.Snapshot) {
 	ctl.viewRoomListPane(c, snap, "", false)
 	ctl.viewCatchUpSheet(c, snap)
 	ctl.viewNewRoomSheet(c, snap)
+	ctl.viewLeaveConfirmSheet(c)
 	ctl.viewOrganizeSheets(c, snap)
 }
 
@@ -652,6 +662,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				})
 				if newBtn.Clicked() {
 					ctl.mu.Lock()
+					ctl.newRoomErr = ""
 					ctl.newRoomOpen = true
 					ctl.mu.Unlock()
 				}
@@ -691,7 +702,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 					ui.Text(c, catchLabel).FontSize(13).FontWeight(500).TextColor(catchFg).NoWrap().MaxLines(1)
 				})
 				ui.Row(c).AlignItems(ui.Center).Gap(3).Shrink(0).Children(func() {
-					ui.Text(c, i18n.T("rooms.catch_up")).FontSize(12.5).FontWeight(600).TextColor(ex.BrandText).NoWrap()
+					ui.Text(c, i18n.T("rooms.catch_up_cta")).FontSize(12.5).FontWeight(600).TextColor(ex.BrandText).NoWrap()
 					theme.IconBox(c, 12, ex.BrandText, theme.IconChevronRight)
 				})
 			})
@@ -749,10 +760,11 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 								if pinned {
 									pinLabel = i18n.T("rooms.action.unpin")
 								}
-								muteLabel := i18n.T("rooms.action.snooze")
+								leaveLabel := i18n.T("rooms.action.snooze")
 								if left {
-									muteLabel = i18n.T("rooms.action.rejoin")
+									leaveLabel = i18n.T("rooms.action.rejoin")
 								}
+								displayName := roomDisplayName(rm)
 								actCtx := roomActionContext{
 									Room:                  rm,
 									SectionKind:           sec.Kind,
@@ -786,14 +798,20 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 											},
 										},
 										{
-											Label:       muteLabel,
+											Label:       leaveLabel,
 											Destructive: !left,
 											OnTap: func() {
-												next := "left"
 												if left {
-													next = "joined"
+													components.HapticLight()
+													go func() { _ = ctl.store.SetRoomParticipation(context.Background(), rm.ID, "joined") }()
+													return
 												}
-												go func() { _ = ctl.store.SetRoomParticipation(context.Background(), rm.ID, next) }()
+												components.HapticWarning()
+												ctl.mu.Lock()
+												ctl.leaveConfirmRoomID = rm.ID
+												ctl.leaveConfirmRoomName = displayName
+												ctl.leaveConfirmOpen = true
+												ctl.mu.Unlock()
 											},
 										},
 									},
@@ -807,10 +825,10 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 									if inSplitPane {
 										rowPadH = 10
 									}
-									rowLabel := i18n.Tf("rooms.a11y_row", map[string]any{"name": rm.Name, "unread": rm.UnreadMessageCount})
+									rowLabel := i18n.Tf("rooms.a11y_row", map[string]any{"name": displayName, "unread": rm.UnreadMessageCount})
 									if len(bgTasks) > 0 {
 										rowLabel = i18n.Tf("rooms.a11y_row_running_tasks", map[string]any{
-											"name":   rm.Name,
+											"name":   displayName,
 											"unread": rm.UnreadMessageCount,
 											"tasks":  len(bgTasks),
 										})
@@ -831,7 +849,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 														if pinned {
 															theme.IconBox(c, 12, ex.BrandText, theme.IconPin)
 														}
-														ui.Text(c, rm.Name).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).
+														ui.Text(c, displayName).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).
 															TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
 													})
 													ts := i18n.FormatRoomTime(rm.UpdatedAt)
@@ -894,7 +912,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 
 										moreBtn := ui.Row(c.Key("more_"+rm.ID)).Size(theme.TouchTarget, theme.TouchTarget).
 											AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-											Role(ui.RoleButton).Label(i18n.Tf("rooms.org.row_actions_a11y", map[string]any{"name": rm.Name}))
+											Role(ui.RoleButton).Label(i18n.Tf("rooms.org.row_actions_a11y", map[string]any{"name": displayName}))
 										moreBtn.Children(func() {
 											halo := ui.Row(c).Size(32, 32).Radius(16).AlignItems(ui.Center).Justify(ui.Center)
 											if moreBtn.Pressed() {
@@ -1154,7 +1172,7 @@ func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool, bg
 	}
 	wrap.Children(func() {
 		if rm.Kind == "direct" || len(rm.MemberPreview) <= 1 {
-			name := rm.Name
+			name := roomDisplayName(rm)
 			if rm.Kind != "direct" && len(rm.MemberPreview) == 1 && strings.TrimSpace(rm.MemberPreview[0].DisplayName) != "" {
 				name = rm.MemberPreview[0].DisplayName
 			}
@@ -1229,7 +1247,7 @@ func (ctl *Controller) viewCatchUpSheet(c *ui.Context, snap state.Snapshot) {
 						if rm.LatestMessage != nil {
 							preview = rm.LatestMessage.Author.DisplayName + ": " + rm.LatestMessage.RawMessage
 						}
-						components.SectionCard(c, rm.Name, i18n.Tf("rooms.catchup_unread_msg", map[string]any{"count": rm.UnreadMessageCount}), func() {
+						components.SectionCard(c, roomDisplayName(rm), i18n.Tf("rooms.catchup_unread_msg", map[string]any{"count": rm.UnreadMessageCount}), func() {
 							btn := components.CompactPrimaryButton(c, i18n.T("rooms.catchup_jump"), nil, false)
 							if btn.Clicked() {
 								ctl.catchUpOpen = false
@@ -1247,6 +1265,29 @@ func (ctl *Controller) viewCatchUpSheet(c *ui.Context, snap state.Snapshot) {
 	})
 }
 
+func (ctl *Controller) viewLeaveConfirmSheet(c *ui.Context) {
+	ctl.mu.Lock()
+	roomID := ctl.leaveConfirmRoomID
+	roomName := ctl.leaveConfirmRoomName
+	ctl.mu.Unlock()
+	if roomID == "" {
+		ctl.leaveConfirmOpen = false
+		return
+	}
+	components.ActionSheet(c, &ctl.leaveConfirmOpen, mobile.ActionSheetOptions{
+		Title:   i18n.Tf("rooms.leave_confirm_title", map[string]any{"name": roomName}),
+		Message: i18n.T("rooms.leave_confirm_body"),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("rooms.leave_confirm_btn"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			go func() { _ = ctl.store.SetRoomParticipation(context.Background(), roomID, "left") }()
+		},
+	})
+}
+
 func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 	t := c.Theme()
 	mobile.Sheet(c, &ctl.newRoomOpen, mobile.SheetOptions{
@@ -1256,6 +1297,7 @@ func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 		ctl.mu.Lock()
 		mode := ctl.newRoomMode
 		creating := ctl.creatingRoom
+		newErr := ctl.newRoomErr
 		ctl.mu.Unlock()
 
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
@@ -1265,11 +1307,20 @@ func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 					if components.SegmentedControl(c, &mode, i18n.T("rooms.new_kind_group"), i18n.T("rooms.new_kind_dm")) {
 						ctl.mu.Lock()
 						ctl.newRoomMode = mode
+						ctl.newRoomErr = ""
 						ctl.mu.Unlock()
+					}
+					if newErr != "" {
+						components.ErrorInline(c, newErr, nil)
 					}
 
 					if mode == 0 {
-						components.FormField(c, i18n.T("rooms.new_name_label"), i18n.T("rooms.new_name_placeholder"), &ctl.newRoomName, false)
+						nameField := components.FormField(c, i18n.T("rooms.new_name_label"), i18n.T("rooms.new_name_placeholder"), &ctl.newRoomName, false)
+						if nameField.Changed() && newErr != "" {
+							ctl.mu.Lock()
+							ctl.newRoomErr = ""
+							ctl.mu.Unlock()
+						}
 						components.FormField(c, i18n.T("rooms.new_desc_label"), i18n.T("rooms.new_desc_placeholder"), &ctl.newRoomDesc, false)
 						if len(snap.Actors) > 0 {
 							ui.Text(c, i18n.T("rooms.invite_members")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
@@ -1295,6 +1346,7 @@ func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 							}
 							ctl.mu.Lock()
 							ctl.creatingRoom = true
+							ctl.newRoomErr = ""
 							ctl.mu.Unlock()
 							go func() {
 								rm, err := ctl.store.CreateRoom(context.Background(), name, desc, memberIDs)
@@ -1304,12 +1356,17 @@ func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 									if err == nil {
 										ctl.newRoomName = ""
 										ctl.newRoomDesc = ""
+										ctl.newRoomErr = ""
 										ctl.selectedPeers = map[string]bool{}
 										ctl.newRoomOpen = false
 										ctl.inlineNotice = i18n.Tf("rooms.toast.created", map[string]any{"name": rm.Name})
+									} else {
+										ctl.newRoomErr = api.PresentError(err)
 									}
 									ctl.mu.Unlock()
-									if err == nil {
+									if err != nil {
+										components.HapticWarning()
+									} else {
 										ctl.OpenRoom(rm.ID)
 									}
 								})
@@ -1340,6 +1397,7 @@ func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 								if row.Clicked() && !creating {
 									ctl.mu.Lock()
 									ctl.creatingRoom = true
+									ctl.newRoomErr = ""
 									ctl.mu.Unlock()
 									go func() {
 										rm, err := ctl.store.OpenDirectRoom(context.Background(), act.ID)
@@ -1347,10 +1405,15 @@ func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 											ctl.mu.Lock()
 											ctl.creatingRoom = false
 											if err == nil {
+												ctl.newRoomErr = ""
 												ctl.newRoomOpen = false
+											} else {
+												ctl.newRoomErr = api.PresentError(err)
 											}
 											ctl.mu.Unlock()
-											if err == nil {
+											if err != nil {
+												components.HapticWarning()
+											} else {
 												ctl.OpenRoom(rm.ID)
 											}
 										})
@@ -1498,7 +1561,7 @@ func filterRoomsByQuery(rooms []api.RoomListItem, query string) []api.RoomListIt
 	}
 	out := make([]api.RoomListItem, 0, len(rooms))
 	for _, rm := range rooms {
-		hay := strings.ToLower(rm.Name)
+		hay := strings.ToLower(roomDisplayName(rm) + " " + rm.Name)
 		if rm.Description != nil {
 			hay += " " + strings.ToLower(*rm.Description)
 		}
@@ -1528,7 +1591,7 @@ func countUnreadRooms(rooms []api.RoomListItem) int {
 func roomTitle(snap state.Snapshot, roomID string) string {
 	for _, rm := range snap.Rooms {
 		if rm.ID == roomID {
-			return rm.Name
+			return roomDisplayName(rm)
 		}
 	}
 	return i18n.T("rooms.title.room_fallback")

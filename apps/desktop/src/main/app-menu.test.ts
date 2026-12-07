@@ -705,4 +705,95 @@ describe("AppMenuModule", () => {
 
     await host.stop("quit");
   });
+
+  it("exposes Desktop HUD Island toggle and Reset HUD Position items in macOS app menu and syncs on hud-island.changed", async () => {
+    const applied: MenuItemConstructorOptions[][] = [];
+    let hudEnabled = false;
+    let hudCustomPos = false;
+    const toggle = vi.fn(() => {
+      hudEnabled = !hudEnabled;
+      bus.emit("hud-island.changed");
+    });
+    const resetPosition = vi.fn(() => {
+      hudCustomPos = false;
+      bus.emit("hud-island.changed");
+    });
+
+    const bus = new EventBus();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+          check: vi.fn(),
+          install: vi.fn(),
+        } as never,
+        { ...stubModule("QuickNote"), show: vi.fn() } as never,
+        { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+        {
+          ...stubModule("HudIsland"),
+          isEnabled: () => hudEnabled,
+          hasCustomPosition: () => hudCustomPos,
+          toggle,
+          resetPosition,
+        } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          openLogs: vi.fn(),
+          save: vi.fn(),
+        } as never,
+        new AppMenuModule({
+          platform: "darwin",
+          setMenu: (template) => applied.push(template),
+          quit: vi.fn(),
+        }),
+      ],
+      {},
+      bus,
+    );
+
+    await host.start();
+
+    // Initially hidden: toggle checkbox is unchecked and reset item is omitted.
+    const appMenu0 = submenuOf(applied[0]!, 0);
+    const hudToggle0 = appMenu0.find(
+      (item) => item.label === "Dynamic Island HUD",
+    );
+    expect(hudToggle0?.type).toBe("checkbox");
+    expect(hudToggle0?.checked).toBe(false);
+    expect(
+      appMenu0.find((item) => item.label === "Reset HUD to Top Center"),
+    ).toBeUndefined();
+
+    // Toggling from the macOS app menu restores HUD and exposes Reset HUD Position.
+    hudToggle0?.click?.(undefined as never, undefined, undefined as never);
+    expect(toggle).toHaveBeenCalledOnce();
+    const appMenu1 = submenuOf(applied[applied.length - 1]!, 0);
+    const hudToggle1 = appMenu1.find(
+      (item) => item.label === "Dynamic Island HUD",
+    );
+    expect(hudToggle1?.checked).toBe(true);
+    const resetItem1 = appMenu1.find(
+      (item) => item.label === "Reset HUD to Top Center",
+    );
+    expect(resetItem1).toBeDefined();
+    resetItem1?.click?.(undefined as never, undefined, undefined as never);
+    expect(resetPosition).toHaveBeenCalledOnce();
+
+    // Switching to zh-CN localizes both HUD items cleanly.
+    language.choose("zh-CN");
+    const appMenuZh = submenuOf(applied[applied.length - 1]!, 0);
+    expect(
+      appMenuZh.find((item) => item.label === zhCN.tray.hudIsland),
+    ).toBeDefined();
+    expect(
+      appMenuZh.find((item) => item.label === zhCN.tray.resetHudPosition),
+    ).toBeDefined();
+
+    await host.stop("quit");
+  });
 });

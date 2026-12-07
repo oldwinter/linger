@@ -29,6 +29,7 @@ export const hudIslandMessages = defineMessages("hudIsland", {
   highRiskNotice:
     "High-risk action. Open in LingerX to review full diff before approving.",
   decline: "Decline",
+  declinedComment: "Declined from Desktop HUD",
   openInLinger: "Open in LingerX",
   deciding: "Submitting…",
   approvedDone: "Approved",

@@ -296,3 +296,150 @@ func TestLiveNeedsYouInboxBucketsSnoozeResumeAndTerminalReply(t *testing.T) {
 		t.Fatalf("expected blocked terminal inline reply 'yes', got %q", gotRep)
 	}
 }
+
+func TestLiveInboxBlockedTerminalLocalizedKindAndDraftPreservedOnFailure(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageZhHans)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+	srv.SeedWaveC1Fixtures()
+
+	var mu sync.Mutex
+	failSend := true
+	sendAttempts := 0
+	sentText := ""
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		path := r.URL.Path
+		if path == "/v0/tenants/"+srv.TenantID+"/inbox/needs-you" && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"decisions":          []map[string]any{},
+				"waiting_work_items": []map[string]any{},
+				"herdr_terminals": []map[string]any{
+					{
+						"id":              "term_blk_zh",
+						"computer_id":     "comp_1",
+						"computer_name":   "Studio Mac",
+						"computer_online": true,
+						"address":         "ops:0.2",
+						"title":           "Migration Runner",
+						"status":          "blocked",
+						"turn":            3,
+						"block_kind":      "permission",
+						"block_reason":    "Approve schema change",
+					},
+				},
+			})
+			return true
+		}
+		if path == "/companion/v1/herdr-core/terminal/send" && r.Method == http.MethodPost {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			sendAttempts++
+			shouldFail := failSend
+			if !shouldFail {
+				sentText = fmt.Sprint(body["text"])
+			}
+			mu.Unlock()
+			if shouldFail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "SERVICE_UNAVAILABLE", "message": "busy"},
+				})
+				return true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			return true
+		}
+		return false
+	})
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	t.Cleanup(store.Disconnect)
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	ctl := live.NewController(store, live.NavigationHooks{ShellHandlesOfflineBanner: true})
+	ctl.SelectSegment(live.SegmentInbox)
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			ctl.View(c, store.Snapshot())
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// 1. BlockKind must be localized via TerminalBlockKindLabel (never raw "permission").
+	if !tt.HasText(i18n.T("terminals.block_kind.permission")) || tt.HasText("permission") {
+		t.Fatalf("expected localized zh-Hans block kind pill, texts=%v", tt.Texts())
+	}
+
+	// 2. Typing a reply and hitting Send when backend fails MUST preserve the draft.
+	info, ok := tt.AccessByRole(ui.RoleTextField, i18n.T("live.inbox.terminal_reply_a11y"))
+	if !ok {
+		t.Fatalf("missing terminal reply input, texts=%v", tt.Texts())
+	}
+	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+	tt.Type("approve step 2")
+	tt.Frame()
+
+	if err := tt.Click(i18n.T("live.inbox.terminal_reply_btn")); err != nil {
+		t.Fatalf("click send: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		attempts := sendAttempts
+		mu.Unlock()
+		btn, ok := tt.AccessByRole(ui.RoleButton, i18n.T("live.inbox.terminal_reply_btn"))
+		if attempts >= 1 && ok && !btn.Disabled {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	infoAfterFail, ok := tt.AccessByRole(ui.RoleTextField, i18n.T("live.inbox.terminal_reply_a11y"))
+	if !ok || infoAfterFail.Value != "approve step 2" {
+		t.Fatalf("expected terminal reply draft preserved after send failure, got ok=%v val=%q", ok, infoAfterFail.Value)
+	}
+
+	// 3. Retrying after backend recovers clears the draft on success.
+	mu.Lock()
+	failSend = false
+	mu.Unlock()
+	if err := tt.Click(i18n.T("live.inbox.terminal_reply_btn")); err != nil {
+		t.Fatalf("retry click send: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		fld, ok := tt.AccessByRole(ui.RoleTextField, i18n.T("live.inbox.terminal_reply_a11y"))
+		if ok && fld.Value == "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	got := sentText
+	mu.Unlock()
+	if got != "approve step 2" {
+		t.Fatalf("expected sentText='approve step 2', got %q", got)
+	}
+	fldFinal, ok := tt.AccessByRole(ui.RoleTextField, i18n.T("live.inbox.terminal_reply_a11y"))
+	if !ok || fldFinal.Value != "" {
+		t.Fatalf("expected terminal reply draft cleared on send success, got ok=%v val=%q", ok, fldFinal.Value)
+	}
+}

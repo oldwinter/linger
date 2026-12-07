@@ -284,6 +284,7 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 	ctl.viewHTMLPreviewSheet(c)
 	ctl.viewMailCanvasSheet(c)
 	ctl.viewJuryAndShieldSheets(c)
+	ctl.viewSecretOverrideConfirmSheet(c)
 	ctl.viewInspectorSheet(c, snap)
 }
 
@@ -737,81 +738,7 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 				}
 			}
 		}
-
-		ctl.mu.Lock()
-		if ctl.sendingRooms[roomID] {
-			ctl.mu.Unlock()
-			return
-		}
-		curUploads := append([]api.MessageAttachmentUpload(nil), ctl.pendingUploads[roomID]...)
-		curReply := ctl.replyTarget[roomID]
-		if text == "" && len(curUploads) == 0 {
-			ctl.mu.Unlock()
-			return
-		}
-		uploadIDs := make([]string, 0, len(curUploads))
-		submittedUploads := make(map[string]bool, len(curUploads))
-		for _, up := range curUploads {
-			uploadIDs = append(uploadIDs, up.ID)
-			submittedUploads[up.ID] = true
-		}
-		var replyID *string
-		if curReply != nil {
-			id := curReply.ID
-			replyID = &id
-		}
-		ctl.sendingRooms[roomID] = true
-		delete(ctl.sendErrors, roomID)
-		delete(ctl.draftGuard, roomID)
-		delete(ctl.secretOverride, roomID)
-		delete(ctl.polishPreview, roomID)
-		delete(ctl.polishUndo, roomID)
-		ctl.mu.Unlock()
-
-		// Preserve draft text, uploads, and reply target until SendMessage succeeds
-		// so a failed send never destroys unsent user input, while leaving any
-		// newer text/uploads/reply entered during the in-flight request intact.
-		if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
-			ctl.store.SetDraft(roomID, text)
-		}
-		draftSeq := ctl.store.DraftSeq(roomID)
-		components.HapticLight()
-		go func() {
-			_, err := ctl.store.SendMessageForDraftSeq(context.Background(), roomID, text, replyID, uploadIDs, draftSeq)
-			ctl.mu.Lock()
-			delete(ctl.sendingRooms, roomID)
-			if err == nil {
-				if len(submittedUploads) > 0 {
-					remaining := make([]api.MessageAttachmentUpload, 0, len(ctl.pendingUploads[roomID]))
-					for _, up := range ctl.pendingUploads[roomID] {
-						if !submittedUploads[up.ID] {
-							remaining = append(remaining, up)
-						}
-					}
-					if len(remaining) == 0 {
-						delete(ctl.pendingUploads, roomID)
-					} else {
-						ctl.pendingUploads[roomID] = remaining
-					}
-				}
-				if replyID != nil {
-					if cur := ctl.replyTarget[roomID]; cur != nil && cur.ID == *replyID {
-						delete(ctl.replyTarget, roomID)
-					}
-				}
-				delete(ctl.sendErrors, roomID)
-				ctl.scrollToBottom[roomID] = true
-			} else {
-				ctl.sendErrors[roomID] = api.PresentError(err)
-			}
-			ctl.mu.Unlock()
-			if err == nil {
-				ctl.store.ClearDraftIfSeq(roomID, draftSeq)
-			} else if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
-				ctl.store.SetDraft(roomID, text)
-			}
-			ctl.store.Notify()
-		}()
+		ctl.dispatchRoomMessage(roomID, text)
 	}
 
 	m := layout.Of(c)
@@ -882,11 +809,21 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 						if cur == "" {
 							cur = strings.TrimSpace(guardRes.Original)
 						}
-						ctl.mu.Lock()
-						ctl.secretOverride[roomID] = cur
-						delete(ctl.draftGuard, roomID)
-						ctl.mu.Unlock()
-						sendNow(cur)
+						if !guardRes.WarnOnly {
+							components.HapticWarning()
+							ctl.mu.Lock()
+							ctl.secretOverrideConfirmRoomID = roomID
+							ctl.secretOverrideConfirmText = cur
+							ctl.secretOverrideConfirmCount = len(guardRes.Findings)
+							ctl.secretOverrideConfirmOpen = true
+							ctl.mu.Unlock()
+						} else {
+							ctl.mu.Lock()
+							ctl.secretOverride[roomID] = cur
+							delete(ctl.draftGuard, roomID)
+							ctl.mu.Unlock()
+							sendNow(cur)
+						}
 					}
 					dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
 					dismBtn.MinHeight(theme.TouchTarget)
@@ -1053,10 +990,10 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 							composerToolChip(c, i18n.T("privacy.shield_chip_btn"), func() {
 								ctl.OpenDraftGuardSheet(roomID)
 							})
-							composerToolChip(c, i18n.T("jury.chip_btn"), func() {
-								ctl.OpenJuryRunner(roomID, "")
-							})
 						}
+						composerToolChip(c, i18n.T("jury.chip_btn"), func() {
+							ctl.OpenJuryRunner(roomID, "")
+						})
 					})
 				})
 
@@ -1096,6 +1033,114 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 // on roomID's current composer draft.
 func (ctl *Controller) RunComposerPolish(roomID string) {
 	ctl.runComposerPolish(roomID)
+}
+
+func (ctl *Controller) dispatchRoomMessage(roomID, text string) {
+	ctl.mu.Lock()
+	if ctl.sendingRooms[roomID] {
+		ctl.mu.Unlock()
+		return
+	}
+	curUploads := append([]api.MessageAttachmentUpload(nil), ctl.pendingUploads[roomID]...)
+	curReply := ctl.replyTarget[roomID]
+	if text == "" && len(curUploads) == 0 {
+		ctl.mu.Unlock()
+		return
+	}
+	uploadIDs := make([]string, 0, len(curUploads))
+	submittedUploads := make(map[string]bool, len(curUploads))
+	for _, up := range curUploads {
+		uploadIDs = append(uploadIDs, up.ID)
+		submittedUploads[up.ID] = true
+	}
+	var replyID *string
+	if curReply != nil {
+		id := curReply.ID
+		replyID = &id
+	}
+	ctl.sendingRooms[roomID] = true
+	delete(ctl.sendErrors, roomID)
+	delete(ctl.draftGuard, roomID)
+	delete(ctl.secretOverride, roomID)
+	delete(ctl.polishPreview, roomID)
+	delete(ctl.polishUndo, roomID)
+	ctl.mu.Unlock()
+
+	// Preserve draft text, uploads, and reply target until SendMessage succeeds
+	// so a failed send never destroys unsent user input, while leaving any
+	// newer text/uploads/reply entered during the in-flight request intact.
+	if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
+		ctl.store.SetDraft(roomID, text)
+	}
+	draftSeq := ctl.store.DraftSeq(roomID)
+	components.HapticLight()
+	go func() {
+		_, err := ctl.store.SendMessageForDraftSeq(context.Background(), roomID, text, replyID, uploadIDs, draftSeq)
+		ctl.mu.Lock()
+		delete(ctl.sendingRooms, roomID)
+		if err == nil {
+			if len(submittedUploads) > 0 {
+				remaining := make([]api.MessageAttachmentUpload, 0, len(ctl.pendingUploads[roomID]))
+				for _, up := range ctl.pendingUploads[roomID] {
+					if !submittedUploads[up.ID] {
+						remaining = append(remaining, up)
+					}
+				}
+				if len(remaining) == 0 {
+					delete(ctl.pendingUploads, roomID)
+				} else {
+					ctl.pendingUploads[roomID] = remaining
+				}
+			}
+			if replyID != nil {
+				if cur := ctl.replyTarget[roomID]; cur != nil && cur.ID == *replyID {
+					delete(ctl.replyTarget, roomID)
+				}
+			}
+			delete(ctl.sendErrors, roomID)
+			ctl.scrollToBottom[roomID] = true
+		} else {
+			ctl.sendErrors[roomID] = api.PresentError(err)
+		}
+		ctl.mu.Unlock()
+		if err == nil {
+			ctl.store.ClearDraftIfSeq(roomID, draftSeq)
+		} else if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
+			ctl.store.SetDraft(roomID, text)
+		}
+		ctl.store.Notify()
+	}()
+}
+
+func (ctl *Controller) viewSecretOverrideConfirmSheet(c *ui.Context) {
+	ctl.mu.Lock()
+	roomID := ctl.secretOverrideConfirmRoomID
+	text := ctl.secretOverrideConfirmText
+	count := ctl.secretOverrideConfirmCount
+	ctl.mu.Unlock()
+	if roomID == "" || text == "" {
+		ctl.secretOverrideConfirmOpen = false
+		return
+	}
+	if count < 1 {
+		count = 1
+	}
+	components.ActionSheet(c, &ctl.secretOverrideConfirmOpen, mobile.ActionSheetOptions{
+		Title:   i18n.T("chat.edge_send_anyway_confirm_title"),
+		Message: i18n.Tf("chat.edge_send_anyway_confirm_body", map[string]any{"count": count}),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("chat.edge_send_anyway_confirm_btn"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			ctl.mu.Lock()
+			ctl.secretOverride[roomID] = text
+			delete(ctl.draftGuard, roomID)
+			ctl.mu.Unlock()
+			ctl.dispatchRoomMessage(roomID, text)
+		},
+	})
 }
 
 func (ctl *Controller) runComposerPolish(roomID string) {

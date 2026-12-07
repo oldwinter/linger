@@ -79,6 +79,7 @@
     "decisionConflict": "该事项已被处理。",
     "decisionFailed": "未能提交决定，请重试。",
     "decline": "拒绝",
+    "declinedComment": "已从桌面灵动岛拒绝",
     "declinedDone": "已拒绝",
     "dropFailed": "未能发送文件，请重试。",
     "dropNoFiles": "请拖入本地文件。",
@@ -261,7 +262,7 @@
     "openInRoom": "在 Room 中打开"
   },
   "quickNote": {
-    "cancel": "取消",
+    "cancel": "暂存关闭",
     "clearDraft": "清空",
     "conflictRetryFailed": "今天的随手记在保存期间发生了变化，请重试。",
     "draftRestored": "已恢复草稿",
@@ -281,7 +282,7 @@
     "shortcutHintMac": "⌘↵ 保存 · Esc 关闭",
     "shortcutHintOther": "Ctrl+Enter 保存 · Esc 关闭",
     "tooLong": "这条随手记太长了。",
-    "tooLongForToday": "这条随手记对今天的页面来说太长了。"
+    "tooLongForToday": "今日随手记字数已达上限，请精简后再保存。"
   },
   "setup": {
     "account": "账号",

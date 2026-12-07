@@ -482,3 +482,79 @@ func TestLifeAlchemyOverlappingRefreshDoesNotStrandBusyFlagsOrLeakUnredacted(t *
 		t.Fatalf("expected zero redact=false overview re-fetches after CloseLifeAlchemy, got %d", got)
 	}
 }
+
+func TestLifeAlchemyFallbackEntryAndFlipPreservesUnsavedDraft(t *testing.T) {
+	_, scr, _, _ := setupLifeAlchemyScreen(t)
+	phoneVP := testutil.StandardMobileViewports[1]
+	tallVP := phoneVP
+	tallVP.Height = 1600
+
+	// 1. Even before Refresh (overview == nil), Memory keeps a static Life Alchemy entry card visible.
+	scr.SelectSegment(SegmentMemory)
+	ttEmpty := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		scr.View(c)
+	}, phoneVP)
+	ttEmpty.Frame()
+	if !ttEmpty.HasText(i18n.T("alchemy.entry_title")) || !ttEmpty.HasText(i18n.T("alchemy.open_wall_btn")) {
+		t.Fatalf("expected fallback Life Alchemy entry card when overview is nil, texts=%v", ttEmpty.Texts())
+	}
+
+	// 2. Back-side reflection uses multi-line TextArea (>=84pt) and preserves unsaved draft across flip.
+	scr.Refresh(context.Background())
+	const unsavedNote = "Unsaved weekend reflection that must survive flipping"
+	draftCopy := unsavedNote
+	scr.mu.Lock()
+	scr.alchemy.flippedByID["lt_2026_12"] = true
+	scr.alchemy.draftNoteByID["lt_2026_12"] = &draftCopy
+	scr.alchemy.draftStampByID["lt_2026_12"] = api.LifeTicketStampSpark
+	scr.alchemy.scroll = ui.ScrollState{}
+	scr.mu.Unlock()
+
+	ttWall := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		scr.ViewLifeAlchemyContent(c, true)
+	}, tallVP)
+	ttWall.Frame()
+
+	foundNoteField := false
+	var noteHeight float32
+	for _, info := range ttWall.AccessAll() {
+		if info.Name == i18n.T("alchemy.reflection_label") && info.Value == unsavedNote {
+			foundNoteField = true
+			noteHeight = info.Bounds.H
+			break
+		}
+	}
+	if !foundNoteField {
+		t.Fatalf("missing back-side reflection TextArea %q with value %q", i18n.T("alchemy.reflection_label"), unsavedNote)
+	}
+	if noteHeight < 84 {
+		t.Fatalf("expected multi-line reflection TextArea height >= 84pt, got %.1f", noteHeight)
+	}
+
+	// Flip back to front, then flip to back again -> unsaved draft and stamp must remain intact.
+	if err := ttWall.Click(i18n.T("alchemy.flip_to_front_btn")); err != nil {
+		t.Fatalf("click flip to front: %v", err)
+	}
+	ttWall.Frame()
+	if err := ttWall.Click(i18n.T("alchemy.flip_to_back_btn")); err != nil {
+		t.Fatalf("click flip to back: %v", err)
+	}
+	ttWall.Frame()
+
+	scr.mu.Lock()
+	gotPtr := scr.alchemy.draftNoteByID["lt_2026_12"]
+	gotStamp := scr.alchemy.draftStampByID["lt_2026_12"]
+	scr.mu.Unlock()
+	if gotPtr == nil || *gotPtr != unsavedNote {
+		gotVal := ""
+		if gotPtr != nil {
+			gotVal = *gotPtr
+		}
+		t.Fatalf("unsaved back-side draft overwritten on flip: got %q, want %q", gotVal, unsavedNote)
+	}
+	if gotStamp != api.LifeTicketStampSpark {
+		t.Fatalf("unsaved back-side stamp lost on flip: got %q, want %q", gotStamp, api.LifeTicketStampSpark)
+	}
+}

@@ -237,3 +237,94 @@ func TestDraftGuardDualViewAndJuryWorkflowAndPreviews(t *testing.T) {
 	saveRoomsPreviewPNG(t, previewDir, "08_jury_verdict_zh_light_390x844.png", ttCardZh)
 	i18n.SetPreference(config.LanguageEN)
 }
+
+func TestJuryVerdictZhTallyCancelRunningAndMinJurorHint(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	phoneVP := testutil.StandardMobileViewports[1]
+	tallVP := phoneVP
+	tallVP.Height = 1200
+
+	// 1. zh-Hans renders localized tally instead of English 2S/1C/0O/0A shorthand.
+	i18n.SetPreference(config.LanguageZhHans)
+	card := api.JuryVerdictCard{
+		DebateID:        "deb_tally_zh",
+		Topic:           "Ship local search index",
+		Summary:         "Proceed with staged rollout.",
+		VerdictLabel:    api.JuryVerdictConsensus,
+		RoundsCompleted: 2,
+		TotalTokens:     640,
+		JuryMode:        api.JuryModeSingleLocal,
+		Tallies: api.JuryVerdictTallies{
+			Support: 2,
+			Caution: 1,
+			Oppose:  0,
+			Abstain: 0,
+		},
+	}
+	ttZh := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ViewJuryVerdictCardStandalone(c, card, false, nil)
+	}, phoneVP)
+	ttZh.Frame()
+	wantZhTally := "\u8d5e\u6210 2 \u00b7 \u8c28\u614e 1 \u00b7 \u53cd\u5bf9 0 \u00b7 \u5f03\u6743 0 \u00b7 640 tok"
+	if !ttZh.HasText(wantZhTally) {
+		t.Fatalf("expected localized zh-Hans tally %q, texts=%v", wantZhTally, ttZh.Texts())
+	}
+
+	// 2. Running debate renders working Cancel button & deselecting below 2 jurors shows hint.
+	i18n.SetPreference(config.LanguageEN)
+	_, store, ctl := setupRoomsInternalHarness(t)
+	ctl.OpenJuryRunner("room_general", "Should we enable offline embeddings?")
+
+	cancelled := false
+	ctl.mu.Lock()
+	ctl.jury.running = true
+	ctl.jury.reqCancel = func() { cancelled = true }
+	ctl.jury.selectedPresets = map[string]bool{
+		"pragmatic_architect": true,
+		"sharp_pm":            true,
+	}
+	ctl.mu.Unlock()
+
+	ttRunner := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ctl.ViewJuryRunnerContent(c, true)
+	}, tallVP)
+	ttRunner.Frame()
+
+	// Cancel button appears while debate is running and invokes reqCancel().
+	if !ttRunner.HasText(i18n.T("common.cancel")) {
+		t.Fatalf("expected Cancel button while jury debate is running, texts=%v", ttRunner.Texts())
+	}
+	if err := ttRunner.Click(i18n.T("common.cancel")); err != nil {
+		t.Fatalf("click Cancel on running jury debate: %v", err)
+	}
+	ttRunner.Frame()
+	if !cancelled {
+		t.Fatal("expected Cancel button to invoke reqCancel()")
+	}
+	ctl.mu.Lock()
+	stillRunning := ctl.jury.running
+	ctl.mu.Unlock()
+	if stillRunning {
+		t.Fatal("expected jury.running cleared after cancelling debate")
+	}
+
+	// Trying to deselect when only 2 jurors remain triggers hint and preserves selection.
+	if err := ttRunner.Click(i18n.T("jury.preset_architect")); err != nil {
+		t.Fatalf("click juror preset chip: %v", err)
+	}
+	ttRunner.Frame()
+	ctl.mu.Lock()
+	stillSelected := ctl.jury.selectedPresets["pragmatic_architect"]
+	hintShown := ctl.jury.minJurorHint
+	ctl.mu.Unlock()
+	if !stillSelected {
+		t.Fatal("expected juror selection to remain at >=2 when deselecting blocked")
+	}
+	if !hintShown || !ttRunner.HasText(i18n.T("jury.err_min_jurors")) {
+		t.Fatalf("expected min-juror hint %q when trying to go below 2 jurors, texts=%v", i18n.T("jury.err_min_jurors"), ttRunner.Texts())
+	}
+	_ = store
+}
