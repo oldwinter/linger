@@ -501,6 +501,13 @@ export function ComposerPrivacyShield({
   ];
 
   const savings = overview.savings;
+  const hasTrackedUsage =
+    savings.total_local_calls +
+      savings.total_cloud_calls +
+      savings.total_escalated_calls >
+      0 ||
+    savings.month_saved_usd > 0 ||
+    savings.month_cloud_spent_usd > 0;
   const localPct = Math.min(
     100,
     Math.max(
@@ -705,44 +712,60 @@ export function ComposerPrivacyShield({
                     {savings.monthKey}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-baseline gap-2">
-                  <span className="text-2xl font-bold tracking-tight text-app-ink tabular-nums">
-                    {formatUsdAmount(savings.month_saved_usd)}
-                  </span>
-                  <span className="rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text) tabular-nums">
-                    {formatTokenVolume(savings.total_saved_tokens, tokenUnit)}
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center justify-between text-[11px] text-app-muted tabular-nums">
-                  <span>
-                    {t(m.savingsCompactLocalRatio, { pct: localPct })}
-                  </span>
-                  <span>
-                    {t(m.savingsCompactSpent, {
-                      amount: formatUsdAmount(savings.month_cloud_spent_usd),
-                    })}
-                  </span>
-                </div>
-                <div
-                  aria-label={t(m.savingsCompactTitle)}
-                  aria-valuemax={100}
-                  aria-valuemin={0}
-                  aria-valuenow={Math.round(localPct)}
-                  className="mt-1 h-2 w-full overflow-hidden rounded-full bg-muted"
-                  role="progressbar"
-                >
-                  <div
-                    className="h-full rounded-full bg-telemetry-weights transition-[width] duration-300 motion-reduce:transition-none"
-                    style={{ width: `${String(localPct)}%` }}
-                  />
-                </div>
-                <p className="mt-1.5 text-[11px] text-app-muted tabular-nums">
-                  {t(m.savingsCompactCalls, {
-                    local: savings.total_local_calls,
-                    cloud: savings.total_cloud_calls,
-                    escalated: savings.total_escalated_calls,
-                  })}
-                </p>
+                {hasTrackedUsage ? (
+                  <>
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span className="text-2xl font-bold tracking-tight text-app-ink tabular-nums">
+                        {formatUsdAmount(savings.month_saved_usd)}
+                      </span>
+                      <span className="rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-(--app-status-success-text) tabular-nums">
+                        {formatTokenVolume(
+                          savings.total_saved_tokens,
+                          tokenUnit,
+                        )}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-[11px] text-app-muted tabular-nums">
+                      <span>
+                        {t(m.savingsCompactLocalRatio, { pct: localPct })}
+                      </span>
+                      <span>
+                        {t(m.savingsCompactSpent, {
+                          amount: formatUsdAmount(
+                            savings.month_cloud_spent_usd,
+                          ),
+                        })}
+                      </span>
+                    </div>
+                    <div
+                      aria-label={t(m.savingsCompactTitle)}
+                      aria-valuemax={100}
+                      aria-valuemin={0}
+                      aria-valuenow={Math.round(localPct)}
+                      className="mt-1 h-2 w-full overflow-hidden rounded-full bg-muted"
+                      role="progressbar"
+                    >
+                      <div
+                        className="h-full rounded-full bg-telemetry-weights transition-[width] duration-300 motion-reduce:transition-none"
+                        style={{ width: `${String(localPct)}%` }}
+                      />
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-app-muted tabular-nums">
+                      {t(m.savingsCompactCalls, {
+                        local: savings.total_local_calls,
+                        cloud: savings.total_cloud_calls,
+                        escalated: savings.total_escalated_calls,
+                      })}
+                    </p>
+                  </>
+                ) : (
+                  <p
+                    className="mt-1 text-xs leading-relaxed text-app-muted"
+                    data-savings-zero-usage="true"
+                  >
+                    {t(m.savingsCompactEmpty)}
+                  </p>
+                )}
               </div>
 
               {runtimeAvail ? (
@@ -793,11 +816,11 @@ export function ComposerPrivacyShield({
                     </li>
                   ))}
                 </ul>
-              ) : (
+              ) : hasTrackedUsage ? (
                 <p className="text-xs text-app-muted">
                   {t(m.savingsCompactEmpty)}
                 </p>
-              )}
+              ) : null}
 
               <Link
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border bg-background px-3 py-2 text-xs font-medium text-app-ink transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

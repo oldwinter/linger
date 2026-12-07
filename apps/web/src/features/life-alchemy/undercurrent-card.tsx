@@ -105,6 +105,11 @@ export function UndercurrentCard({
     : isNotesClosure
       ? t(m.undercurrentNotesHypothesis)
       : exp.hypothesis;
+  const notesMatch = isNotesClosure
+    ? /^(\d+) Pocket Notes alongside (\d+) finished items\b/u.exec(
+        exp.evidence_summary,
+      )
+    : null;
   const expEvidence =
     isWeeklyPeak && typeof exp.signal.ratio === "number"
       ? t(m.undercurrentWeeklyEvidence, {
@@ -112,8 +117,13 @@ export function UndercurrentCard({
           percent: Math.round(exp.signal.ratio * 100),
           weekday: localizedWeekday,
         })
-      : exp.evidence_summary ||
-        t(m.undercurrentEvidenceLabel, { days: exp.evidence_days });
+      : notesMatch
+        ? t(m.undercurrentNotesEvidence, {
+            finished: Number(notesMatch[2]),
+            notes: Number(notesMatch[1]),
+          })
+        : exp.evidence_summary ||
+          t(m.undercurrentEvidenceLabel, { days: exp.evidence_days });
 
   return (
     <section

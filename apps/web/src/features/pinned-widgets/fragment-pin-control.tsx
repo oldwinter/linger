@@ -1,5 +1,6 @@
 import {
   ArrowUpRight01Icon,
+  Cancel01Icon,
   LayoutGridIcon,
   PinIcon,
   PinOffIcon,
@@ -11,6 +12,7 @@ import { Link, useInRouterContext } from "react-router";
 import { desktopPinnedCards } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -146,14 +148,23 @@ function ConnectedFragmentPinControl({
   const safeTitle = normalizePinnedWidgetTitle(title, t(m.untitledCard));
   const wallHref = pinnedWidgetsPath(pinContext.tenantId);
 
-  function showStatus(text: string, showWallLink = false) {
-    if (!mountedRef.current) return;
+  function scheduleStatusClear() {
     window.clearTimeout(timerRef.current);
-    setFeedback({ kind: "status", text, showWallLink });
     timerRef.current = window.setTimeout(() => {
       timerRef.current = undefined;
       if (mountedRef.current) setFeedback(null);
     }, statusFeedbackMs);
+  }
+
+  function pauseStatusClear() {
+    window.clearTimeout(timerRef.current);
+    timerRef.current = undefined;
+  }
+
+  function showStatus(text: string, showWallLink = false) {
+    if (!mountedRef.current) return;
+    setFeedback({ kind: "status", text, showWallLink });
+    scheduleStatusClear();
   }
 
   function showError(text: string) {
@@ -335,16 +346,24 @@ function ConnectedFragmentPinControl({
     <div className="flex flex-col items-end gap-1">
       <div className="flex items-center gap-1">
         {feedback ? (
-          <span
+          <div
             className={cn(
-              "inline-flex max-w-60 items-center gap-1.5 rounded-md border bg-app-surface/95 px-2 py-1 text-[11px] font-medium shadow-sm backdrop-blur-xs",
+              "inline-flex max-w-72 items-start gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium shadow-sm",
               feedback.kind === "status"
                 ? "border-app-border bg-app-surface text-app-ink"
                 : "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
             )}
+            onBlur={() => {
+              if (feedback.kind === "status") scheduleStatusClear();
+            }}
+            onFocus={pauseStatusClear}
+            onMouseEnter={pauseStatusClear}
+            onMouseLeave={() => {
+              if (feedback.kind === "status") scheduleStatusClear();
+            }}
             role={feedback.kind === "error" ? "alert" : "status"}
           >
-            <span className="truncate">{feedback.text}</span>
+            <span className="[overflow-wrap:anywhere]">{feedback.text}</span>
             {feedback.showWallLink && inRouter ? (
               <Link
                 className="inline-flex shrink-0 items-center gap-0.5 underline underline-offset-2 hover:opacity-80"
@@ -354,7 +373,18 @@ function ConnectedFragmentPinControl({
                 {t(m.openWallLink)}
               </Link>
             ) : null}
-          </span>
+            {feedback.kind === "error" ? (
+              <button
+                aria-label={t(commonMessages.close)}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded opacity-75 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                data-voice-close
+                onClick={() => setFeedback(null)}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={11} />
+              </button>
+            ) : null}
+          </div>
         ) : null}
 
         {desktopState.available ? (

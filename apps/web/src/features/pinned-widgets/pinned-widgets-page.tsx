@@ -270,7 +270,7 @@ export function PinnedWidgetsPage() {
           <span className="[overflow-wrap:anywhere]">{banner.text}</span>
           <button
             aria-label={t(commonMessages.close)}
-            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md opacity-75 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md opacity-75 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:size-9"
             data-voice-close
             onClick={() => setBanner(null)}
             type="button"
@@ -375,28 +375,61 @@ function PinnedWidgetCardTile({
   const [replaceCandidates, setReplaceCandidates] = useState<
     readonly ReplaceableFloatingWindow[] | null
   >(null);
+  const [localOpacityPercent, setLocalOpacityPercent] = useState<number | null>(
+    null,
+  );
+  const [themeKey, setThemeKey] = useState(() =>
+    typeof document !== "undefined"
+      ? (document.documentElement.getAttribute("data-theme") ?? "light")
+      : "light",
+  );
   const mountedRef = useRef(true);
+  const opacityRafRef = useRef<number | null>(null);
+  const pendingOpacityRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      pendingOpacityRef.current = null;
+      if (opacityRafRef.current !== null) {
+        window.cancelAnimationFrame(opacityRafRef.current);
+        opacityRafRef.current = null;
+      }
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      typeof document === "undefined" ||
+      typeof MutationObserver === "undefined"
+    ) {
+      return;
+    }
+    const target = document.documentElement;
+    const observer = new MutationObserver(() => {
+      setThemeKey(target.getAttribute("data-theme") ?? "light");
+    });
+    observer.observe(target, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
   const isFloating = Boolean(desktopWindow);
-  const opacityPercent = Math.round((desktopWindow?.opacity ?? 1) * 100);
+  const syncedOpacityPercent = Math.round((desktopWindow?.opacity ?? 1) * 100);
+  const opacityPercent = localOpacityPercent ?? syncedOpacityPercent;
   const alwaysOnTop = desktopWindow?.alwaysOnTop ?? true;
 
-  const source = useMemo(
-    () =>
-      hostedFragmentDocument(
-        widget.html_fragment,
-        currentFragmentTheme(),
-        appFontFaces(),
-      ),
-    [widget.html_fragment],
-  );
+  const source = useMemo(() => {
+    void themeKey;
+    return hostedFragmentDocument(
+      widget.html_fragment,
+      currentFragmentTheme(),
+      appFontFaces(),
+    );
+  }, [widget.html_fragment, themeKey]);
 
   const sourceChatHref = messageLink(
     `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(widget.source_room_id)}/chat`,
@@ -558,16 +591,54 @@ function PinnedWidgetCardTile({
     }
   }
 
-  async function handleOpacityChange(percent: number) {
+  function dispatchOpacityUpdate(
+    api: NonNullable<ReturnType<typeof desktopPinnedCards>>,
+    nextValue: number,
+  ) {
+    void api
+      .update(widget.id, { opacity: nextValue })
+      .then(() => {
+        if (mountedRef.current && pendingOpacityRef.current === null) {
+          setLocalOpacityPercent(null);
+        }
+      })
+      .catch(() => {
+        if (mountedRef.current) {
+          setLocalOpacityPercent(null);
+          setCardError(t(m.errorDesktopFailed));
+        }
+      });
+  }
+
+  function scheduleOpacityCooldown(
+    api: NonNullable<ReturnType<typeof desktopPinnedCards>>,
+  ) {
+    if (typeof window.requestAnimationFrame !== "function") return;
+    opacityRafRef.current = window.requestAnimationFrame(() => {
+      opacityRafRef.current = null;
+      const queued = pendingOpacityRef.current;
+      pendingOpacityRef.current = null;
+      if (queued !== null) {
+        dispatchOpacityUpdate(api, queued);
+        scheduleOpacityCooldown(api);
+      }
+    });
+  }
+
+  function handleOpacityChange(percent: number) {
     const api = desktopPinnedCards();
     if (!api || !isFloating) return;
     const clamped = Math.min(
       MAX_DESKTOP_PINNED_CARD_OPACITY,
       Math.max(MIN_DESKTOP_PINNED_CARD_OPACITY, percent / 100),
     );
-    await api.update(widget.id, { opacity: clamped }).catch(() => {
-      if (mountedRef.current) setCardError(t(m.errorDesktopFailed));
-    });
+    setLocalOpacityPercent(Math.round(clamped * 100));
+    if (opacityRafRef.current !== null) {
+      pendingOpacityRef.current = clamped;
+      return;
+    }
+    dispatchOpacityUpdate(api, clamped);
+    scheduleOpacityCooldown(api);
   }
 
   async function handleToggleAlwaysOnTop() {
@@ -673,7 +744,7 @@ function PinnedWidgetCardTile({
               </h2>
               <button
                 aria-label={t(m.renameCard)}
-                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:size-9"
                 onClick={() => {
                   setTitleDraft(widget.title);
                   setEditingTitle(true);
@@ -710,29 +781,25 @@ function PinnedWidgetCardTile({
       {headline || metrics.length > 0 ? (
         <div
           aria-label={t(m.summaryHeading)}
-          className="space-y-1.5 rounded-xl border border-border/70 bg-muted/25 px-3 py-2 text-xs"
+          className="flex flex-wrap items-center gap-1.5 text-xs"
         >
           {headline ? (
-            <p className="font-medium text-foreground [overflow-wrap:anywhere]">
+            <span className="min-w-0 truncate text-muted-foreground">
               {headline}
-            </p>
+            </span>
           ) : null}
-          {metrics.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5">
-              {metrics.map((metric, idx) => (
-                <span
-                  className={cn(
-                    "inline-flex items-baseline gap-1 rounded-md border px-2 py-0.5 text-[11px] tabular-nums",
-                    metricToneClasses(metric.tone),
-                  )}
-                  key={`${metric.label}-${idx}`}
-                >
-                  <span className="opacity-80">{metric.label}</span>
-                  <span className="font-semibold">{metric.value}</span>
-                </span>
-              ))}
-            </div>
-          ) : null}
+          {metrics.map((metric, idx) => (
+            <span
+              className={cn(
+                "inline-flex items-baseline gap-1 rounded-md border px-2 py-0.5 text-[11px] tabular-nums",
+                metricToneClasses(metric.tone),
+              )}
+              key={`${metric.label}-${idx}`}
+            >
+              <span className="opacity-80">{metric.label}</span>
+              <span className="font-semibold">{metric.value}</span>
+            </span>
+          ))}
         </div>
       ) : null}
 
@@ -861,7 +928,7 @@ function PinnedWidgetCardTile({
               max={Math.round(MAX_DESKTOP_PINNED_CARD_OPACITY * 100)}
               min={Math.round(MIN_DESKTOP_PINNED_CARD_OPACITY * 100)}
               onChange={(event) =>
-                void handleOpacityChange(Number(event.target.value))
+                handleOpacityChange(Number(event.target.value))
               }
               step={5}
               type="range"

@@ -32,6 +32,7 @@ export function DesktopReplacePicker({
 
   return (
     <div
+      aria-label={t(m.replacePickerTitle)}
       className="space-y-2 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) p-2.5 text-xs shadow-sm"
       data-testid="desktop-replace-picker"
       role="region"
@@ -47,7 +48,8 @@ export function DesktopReplacePicker({
         </div>
         <button
           aria-label={t(m.cancelAction)}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:size-9"
+          data-voice-close
           disabled={busy}
           onClick={onCancel}
           type="button"

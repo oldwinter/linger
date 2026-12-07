@@ -76,7 +76,7 @@ export const agentPackageMessages = defineMessages("agentPackage", {
     "Chat up to 3 turns in memory before deciding whether to import this Agent.",
   trialTurnCounter: "{used} / {max} turns used",
   trialTurnsRemaining: "{remaining} left",
-  trialTurnLimitBadge: "Trial complete (3 / 3)",
+  trialTurnLimitBadge: "Trial complete ({used} / {max})",
   guaranteeZeroPersistence: "No history saved",
   guaranteeZeroTools: "No tools or MCP",
   guaranteeZeroPersonalData: "No personal data",
