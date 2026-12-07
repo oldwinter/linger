@@ -341,13 +341,18 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 		}
 	}
 	overlay := ReadOverlay(stateDir)
+	gwState, _ := ReadExternalGatewayState(stateDir)
+	piTakenOverByGateway := ExternalGatewayTakesOverRuntime(gwState, "pi")
+	userHome := localworkspace.EnvLookup(base, "HOME")
 	if overlay == nil {
 		for key, value := range result {
 			if strings.EqualFold(key, "PI_CODING_AGENT_DIR") && isManagedProfilePath(stateDir, value, "byok-home") {
 				delete(result, key)
 			}
 		}
-		if managedPiProfileHasActiveProviders(stateDir, nil) {
+		if piTakenOverByGateway && managedPiProfileHasActiveProviders(stateDir, nil) {
+			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
+		} else if managedPiProfileHasActiveProviders(stateDir, nil) && !managedPiMissingUserProviders(stateDir, userHome) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result
@@ -358,10 +363,16 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 		}
 	}
 	if overlay.Mode == "subscription" {
+		if piTakenOverByGateway && managedPiProfileHasActiveProviders(stateDir, overlay) {
+			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
+			return result
+		}
 		// In subscription + pi mode, leave the user's personal ~/.pi/agent
 		// visible so their Pi subscription auth works; explicit local or BYOK
-		// Operations inject managed pi-home per Operation instead.
-		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) {
+		// Operations inject managed pi-home per Operation instead. Likewise,
+		// avoid shadowing personal ~/.pi/agent providers when they have not yet
+		// been merged read-only into pi-home (Issue #497).
+		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) && !managedPiMissingUserProviders(stateDir, userHome) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result
@@ -1554,9 +1565,12 @@ func IsByokRuntimeModel(id string) bool {
 		strings.HasPrefix(id, "localmodels-byok/")
 }
 
-// IsLocalRuntimeModel reports whether id names a Daemon-managed local model.
+// IsLocalRuntimeModel reports whether id names a direct Daemon-managed local model.
+// Models routed through an external gateway (extgw-magpie/*) return false even
+// when wrapping a local backend, so direct local oMLX routing stays isolated.
 func IsLocalRuntimeModel(id string) bool {
 	return !IsByokRuntimeModel(id) &&
+		!IsExternalGatewayRuntimeModel(id) &&
 		(strings.HasPrefix(id, localPiProviderPrefix) ||
 			strings.HasPrefix(id, "localmodels/") ||
 			strings.HasPrefix(id, "localmodels-library/"))

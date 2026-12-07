@@ -695,3 +695,83 @@ func TestAirlockIgnoresSpoofedClientSessionHeaderPreventingCrossSessionVaultLeak
 		t.Fatalf("cross-session Vault exfiltration succeeded via spoofed header: %s", string(raw))
 	}
 }
+
+func TestAirlockFailsClosedOnUnknownAndGeminiProtocols(t *testing.T) {
+	upstreamHits := 0
+	var leakedHeader string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		leakedHeader = r.Header.Get(HeaderSessionID) + r.Header.Get(HeaderDecisionChoice)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	audit := NewAuditStore(20)
+	policyCfg := DefaultPolicyConfig()
+	policyCfg.Mode = PolicyModeStandard
+	cfg := AirlockConfig{
+		Detector:  NewHybridDetector(DetectorConfig{}),
+		Policy:    NewPolicyEngine(policyCfg),
+		Vault:     NewVault(VaultConfig{}),
+		AuditSink: audit,
+	}
+
+	// 1. AirlockRoundTripper rejects POST to unknown and Gemini paths fail-closed.
+	rtClient := &http.Client{Transport: NewAirlockRoundTripper(http.DefaultTransport, cfg)}
+	for _, tc := range []struct {
+		method     string
+		path       string
+		wantReason string
+	}{
+		{http.MethodPost, "/v1beta/models/gemini-2.5-pro:generateContent", "unsupported_protocol_gemini"},
+		{http.MethodPost, "/v1/custom/unrecognized", "unsupported_protocol"},
+		{http.MethodPut, "/v1/custom/unrecognized", "unsupported_protocol"},
+	} {
+		req, _ := http.NewRequest(tc.method, upstream.URL+tc.path, strings.NewReader(`{"contents":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := rtClient.Do(req)
+		if err != nil {
+			t.Fatalf("round trip %s %s: %v", tc.method, tc.path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s status = %d, want 403 (body=%s)", tc.method, tc.path, resp.StatusCode, raw)
+		}
+		if !strings.Contains(string(raw), "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL") || !strings.Contains(string(raw), tc.wantReason) {
+			t.Fatalf("%s %s body = %s, want PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL/%s", tc.method, tc.path, raw, tc.wantReason)
+		}
+	}
+
+	// 2. AirlockHandler enforces the exact same fail-closed rule.
+	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusOK)
+	}), cfg)
+	rec := httptest.NewRecorder()
+	hReq := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:streamGenerateContent", strings.NewReader(`{}`))
+	hReq.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(rec, hReq)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL") {
+		t.Fatalf("handler gemini = %d %s, want 403 fail-closed", rec.Code, rec.Body.String())
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("expected 0 upstream hits for blocked unknown/Gemini requests, got %d", upstreamHits)
+	}
+
+	// 3. Safe read-only GET /v1/models still passes through and strips internal headers.
+	getReq, _ := http.NewRequest(http.MethodGet, upstream.URL+"/v1/models", nil)
+	getReq.Header.Set(HeaderSessionID, "internal-sess")
+	getReq.Header.Set(HeaderDecisionChoice, "abort")
+	getResp, err := rtClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /v1/models: %v", err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || upstreamHits != 1 {
+		t.Fatalf("GET /v1/models status=%d hits=%d, want 200/1", getResp.StatusCode, upstreamHits)
+	}
+	if leakedHeader != "" {
+		t.Fatalf("internal Airlock headers leaked on read-only GET: %q", leakedHeader)
+	}
+}

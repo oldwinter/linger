@@ -1789,7 +1789,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 				models := make([]provider.RuntimeModel, 0, len(diagnostic.Models))
 				models = append(models, byokModel)
 				for idx, model := range diagnostic.Models {
-					if idx == i || !localmodels.IsLocalRuntimeModel(model.ID) {
+					if idx == i || (!localmodels.IsLocalRuntimeModel(model.ID) && !localmodels.IsExternalGatewayRuntimeModel(model.ID)) {
 						continue
 					}
 					model.IsDefault = false

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -112,9 +113,34 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	for _, p := range sensitive {
 		found[p] = true
 	}
-	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc"} {
+	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", filepath.Join(".config", "magpie")} {
 		if !found[filepath.Join(home, required)] {
 			t.Fatalf("DefaultSensitivePaths missing %s: %v", required, sensitive)
+		}
+	}
+
+	xdgDir := t.TempDir()
+	withXDG := DefaultSensitivePathsWithEnv(home, map[string]string{"XDG_CONFIG_HOME": xdgDir})
+	wantXDG := filepath.Join(filepath.Clean(xdgDir), "magpie")
+	if !slices.Contains(withXDG, wantXDG) {
+		t.Fatalf("DefaultSensitivePathsWithEnv missing %s: %v", wantXDG, withXDG)
+	}
+	// Deduplicate when XDG_CONFIG_HOME points at ~/.config.
+	dedup := DefaultSensitivePathsWithEnv(home, map[string]string{"XDG_CONFIG_HOME": filepath.Join(home, ".config")})
+	countMagpie := 0
+	for _, p := range dedup {
+		if p == filepath.Join(home, ".config", "magpie") {
+			countMagpie++
+		}
+	}
+	if countMagpie != 1 {
+		t.Fatalf("expected deduplicated ~/.config/magpie count=1, got %d (%v)", countMagpie, dedup)
+	}
+	// Unsafe XDG_CONFIG_HOME values must be ignored.
+	for _, bad := range []string{"relative/path", xdgDir + "/../escape", "/tmp/bad\nxdg", "/"} {
+		got := DefaultSensitivePathsWithEnv(home, map[string]string{"XDG_CONFIG_HOME": bad})
+		if len(got) != 7 {
+			t.Fatalf("expected invalid XDG_CONFIG_HOME %q to be ignored, got %v", bad, got)
 		}
 	}
 	keychainsPath := filepath.Join(home, "Library", "Keychains")
