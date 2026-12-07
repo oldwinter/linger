@@ -821,7 +821,10 @@ describe("Voice API keys", () => {
     const labGroup = within(expandedNav).getByRole("group", {
       name: "Local AI Lab",
     });
-    expect(within(labGroup).getAllByRole("link")).toHaveLength(4);
+    expect(within(labGroup).getAllByRole("link")).toHaveLength(3);
+    expect(
+      within(labGroup).queryByRole("link", { name: "Silicon Arena & Mesh" }),
+    ).toBeNull();
     expect(
       within(labGroup).queryByRole("link", { name: "Offline Voice" }),
     ).toBeNull();
