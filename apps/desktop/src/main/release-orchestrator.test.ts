@@ -2620,4 +2620,111 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("defers back-to-back automatic forced apply inside the cooldown window unless explicitly user-initiated", async () => {
+    const home = await makeTempDir("linger-orch-cooldown-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"));
+    const bus = new EventBus();
+    const stopActiveOperations = vi.fn(async () => {});
+    const restartServices = vi.fn(async () => {});
+    let currentTimeMs = Date.parse("2026-12-08T00:00:00.000Z");
+    const logs: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const testLog = {
+      info: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+      warn: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+      error: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+    };
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 1,
+      stopActiveOperations,
+      restartServices,
+      buildHealthProbes: () => [{ name: "teamhub", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+      updateCooldownMs: 10 * 60_000,
+      now: () => currentTimeMs,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: testLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.3.6"));
+      await store.beginPending({
+        appVersion: "0.3.6",
+        releaseFile: "releases/0.3.6/release.json",
+        updatedAt: new Date(currentTimeMs).toISOString(),
+      });
+      await store.commitPending();
+
+      // First forced update installs 0.3.7 and persists lastUpdateInstall.
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.7", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.3.7");
+      expect(await orch.applyStaged({ force: true })).toBe(true);
+      expect(config.get().lastUpdateInstall).toMatchObject({
+        version: "0.3.7",
+        forced: true,
+      });
+      expect(
+        logs.some(
+          (entry) =>
+            entry.event ===
+              "release_orchestrator.stopping_operations_for_force" &&
+            entry.fields.reason === "update_install",
+        ),
+      ).toBe(true);
+
+      // Two minutes later, 0.3.8 arrives: automatic forced apply must defer within cooldown.
+      currentTimeMs += 2 * 60_000;
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.8", { backend: "3" }),
+      );
+      await orch.onBundleStaged("0.3.8");
+      expect(await orch.applyStaged({ force: true })).toBe(false);
+      expect(stopActiveOperations).toHaveBeenCalledTimes(1);
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.7");
+      expect(
+        logs.some(
+          (entry) =>
+            entry.event === "release_orchestrator.apply_deferred_cooldown",
+        ),
+      ).toBe(true);
+
+      // Explicit user-initiated click bypasses cooldown and installs 0.3.8.
+      expect(await orch.applyStaged({ force: true, userInitiated: true })).toBe(
+        true,
+      );
+      expect(stopActiveOperations).toHaveBeenCalledTimes(2);
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.8");
+      expect(
+        logs.some(
+          (entry) =>
+            entry.event === "release_orchestrator.cooldown_bypassed_by_user",
+        ),
+      ).toBe(true);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

@@ -439,6 +439,7 @@ export class AppMenuModule implements Module {
               "ReleaseOrchestrator",
             ),
             bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
+            userInitiated: true,
           });
         },
         installUpdateNow: () => {
@@ -449,6 +450,7 @@ export class AppMenuModule implements Module {
             ),
             bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
             force: true,
+            userInitiated: true,
           });
         },
         cancelUpdateWait: () => {

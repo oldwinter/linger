@@ -20,7 +20,9 @@ import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
   DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
+  DAEMON_HOST_RESTART_SHUTDOWN_REASON,
   DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+  DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
   EXIT_DRAIN_MS,
   KILL_FALLBACK_MS,
   STOP_GRACE_MS,
@@ -859,6 +861,28 @@ describe("ComputerDaemonModule", () => {
     await daemon.stop();
     expect(child.stopped).toBe(true);
     expect(daemon.state()).toBe("stopped");
+  });
+
+  it("propagates update_install on stopTasksAndTerminate and host_restart on stop('update')", async () => {
+    const first = setup();
+    await first.daemon.start(first.ctx);
+    await first.daemon.stopTasksAndTerminate(
+      DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    );
+    expect(first.children[0]!.written).toContainEqual({
+      type: "shutdown",
+      reason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    });
+    expect(first.children[0]!.stopped).toBe(true);
+
+    const second = setup();
+    await second.daemon.start(second.ctx);
+    await second.daemon.stop("update");
+    expect(second.children[0]!.written).toContainEqual({
+      type: "shutdown",
+      reason: DAEMON_HOST_RESTART_SHUTDOWN_REASON,
+    });
+    expect(second.children[0]!.stopped).toBe(true);
   });
 
   it("recovers from a hung daemon whose onExit never fires after SIGKILL via the hard kill fallback timeout and keeps #restart() unblocked", async () => {

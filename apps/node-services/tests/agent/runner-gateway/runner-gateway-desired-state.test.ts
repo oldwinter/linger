@@ -1068,6 +1068,104 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     await outcome;
     reconnected.disconnect();
   });
+
+  it("classifies an interrupted Operation as host_restart instead of agent_moved when TeamHub still places the Agent on the reconnecting Computer before its model catalog finishes loading", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+    });
+    const dynamicModel = "gpt-dynamic-update-test";
+    placeAgent(
+      gateway,
+      placement({ runtime: { type: "codex", model: dynamicModel } }),
+    );
+    const fullGreeting = hello();
+    fullGreeting.runtime_diagnostics = fullGreeting.runtime_diagnostics.map(
+      (diagnostic) =>
+        diagnostic.type === "codex"
+          ? {
+              ...diagnostic,
+              models: [
+                ...(diagnostic.models ?? []),
+                {
+                  id: dynamicModel,
+                  label: "Dynamic Update Model",
+                  is_default: false,
+                  allowed_reasoning_effort: [],
+                },
+              ],
+            }
+          : diagnostic,
+    ) as RunnerHello["runtime_diagnostics"];
+
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      fullGreeting,
+      peer,
+    );
+    await acknowledgeReady(
+      connection,
+      requireCommand(peer, "agent_runner.ensure"),
+    );
+
+    const operation = await gateway.startOperation(
+      operationTarget({ runtime: { type: "codex", model: dynamicModel } }),
+    );
+    const result = operation.result.catch((error: unknown) => error);
+    const events: string[] = [];
+    const consuming = (async () => {
+      for await (const event of operation.events) events.push(event.type);
+    })();
+
+    // Host/Daemon restarts for a desktop update: old connection drops and new
+    // Daemon reconnects with empty active_operations and an initial hello whose
+    // model discovery has not yet reported the dynamic model.
+    connection.disconnect();
+    const reconnectingGreeting = hello();
+    reconnectingGreeting.runtime_diagnostics =
+      reconnectingGreeting.runtime_diagnostics.map((diagnostic) =>
+        diagnostic.type === "codex"
+          ? { ...diagnostic, models: [] }
+          : diagnostic,
+      ) as RunnerHello["runtime_diagnostics"];
+    const returning = new RecordingPeer();
+    const reconnected = await gateway.acceptConnection(
+      principal(),
+      reconnectingGreeting,
+      returning,
+    );
+
+    // Must NOT misclassify as agent_moved ("The Agent no longer runs on this Computer").
+    await expect(result).resolves.toMatchObject({
+      code: "host_restart",
+      retryable: false,
+    });
+    expect(commands(returning, "agent_runner.remove")).toHaveLength(0);
+    await consuming;
+    expect(events).toEqual([]);
+
+    // Once post-welcome runtime_diagnostics delivers the dynamic model catalog,
+    // the tracked raw placement automatically reconciles its Agent Runner.
+    await reconnected.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:15.000Z",
+      runtime_diagnostics: fullGreeting.runtime_diagnostics,
+    });
+    const ensuredAfterCatalog = requireCommand(
+      returning,
+      "agent_runner.ensure",
+    );
+    expect(ensuredAfterCatalog.agent_id).toBe("agent-reviewer");
+    expect(ensuredAfterCatalog.runtime).toEqual({
+      type: "codex",
+      model: dynamicModel,
+    });
+    reconnected.disconnect();
+  });
 });
 
 const waitFor = async (predicate: () => boolean): Promise<void> => {

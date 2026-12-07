@@ -74,6 +74,22 @@ func ClassifyAttemptInterrupt(runs currentAttemptRuns) (InterruptRecoveryInfo, b
 			return InterruptRecoveryInfo{}, false
 		}
 		msg := strings.TrimSpace(runs.failureMessage)
+		if code == "interrupted" {
+			if strings.Contains(msg, "reason=update_install") {
+				return InterruptRecoveryInfo{
+					Reason:  "update_install",
+					Code:    "update_install",
+					Message: msg,
+				}, true
+			}
+			if strings.Contains(msg, "reason=host_restart") {
+				return InterruptRecoveryInfo{
+					Reason:  "host_restart",
+					Code:    "host_restart",
+					Message: msg,
+				}, true
+			}
+		}
 		if reason, ok := recoverableInterruptCodeReason(code); ok {
 			return InterruptRecoveryInfo{
 				Reason:  reason,
@@ -118,6 +134,10 @@ func recoverableInterruptCodeReason(code string) (string, bool) {
 		return "runner_disconnected", true
 	case "server_restarted", "service_restarted":
 		return "server_restarted", true
+	case "update_install":
+		return "update_install", true
+	case "host_restart":
+		return "host_restart", true
 	case "update_restart":
 		return "update_restart", true
 	case "daemon_restarted", "daemon_stopped", "daemon_shutdown", "shutdown":
@@ -145,6 +165,10 @@ func recoverableInterruptSentinelMessage(message string) (reason, code string, o
 		return "computer_unavailable", "computer_unavailable", true
 	case "server_restarted":
 		return "server_restarted", "server_restarted", true
+	case "update_install":
+		return "update_install", "update_install", true
+	case "host_restart":
+		return "host_restart", "host_restart", true
 	case "update_restart":
 		return "update_restart", "update_restart", true
 	default:

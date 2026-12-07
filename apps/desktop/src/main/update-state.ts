@@ -114,22 +114,36 @@ export async function installDesktopUpdate({
   orchestrator,
   bundleUpdater,
   force = false,
+  userInitiated,
 }: {
   readonly updater: {
     state(): UpdateState;
-    install(options?: { readonly force?: boolean }): Promise<void>;
+    install(options?: {
+      readonly force?: boolean;
+      readonly userInitiated?: boolean;
+    }): Promise<void>;
     openDownloadPage(minShellVersion: string): Promise<void>;
   };
   readonly orchestrator?: {
     state(): OrchestratorState;
-    applyStaged(options?: { readonly force?: boolean }): Promise<boolean>;
+    applyStaged(options?: {
+      readonly force?: boolean;
+      readonly userInitiated?: boolean;
+    }): Promise<boolean>;
   };
   readonly bundleUpdater?: {
     state(): BundleUpdaterState;
   };
   readonly force?: boolean;
+  readonly userInitiated?: boolean;
 }): Promise<void> {
-  const opts = force ? { force: true } : undefined;
+  const opts =
+    force || userInitiated !== undefined
+      ? {
+          ...(force ? { force: true } : {}),
+          ...(userInitiated !== undefined ? { userInitiated } : {}),
+        }
+      : undefined;
   const shellKind = updater.state().kind;
   const shellOwnsInstall =
     shellKind === "available" ||

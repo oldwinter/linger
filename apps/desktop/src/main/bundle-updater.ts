@@ -16,6 +16,14 @@ import type { BundleStoreModule } from "./bundle-store.js";
 import { allowLoopbackUpdateFeed, configuredUpdateFeedUrl } from "./config.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
+  DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD,
+  UpdateFetchError,
+  classifyUpdateCheckError,
+  formatEscalatedCheckDiagnostic,
+  type UpdateCheckErrorCategory,
+} from "./update-diagnostics.js";
+import { updateFetch } from "./update-fetch.js";
+import {
   DEFAULT_FEED_URL,
   ManifestError,
   UPDATE_CHANNELS,
@@ -56,6 +64,17 @@ export type BundleUpdaterState =
     }
   | { readonly kind: "failed"; readonly error: string };
 
+export interface BundleUpdaterDiagnostics {
+  readonly consecutiveFailures: number;
+  readonly suppressedFailures: number;
+  readonly escalated: boolean;
+  readonly lastErrorCategory?: UpdateCheckErrorCategory;
+  readonly lastErrorUrl?: string;
+  readonly lastErrorHost?: string;
+  readonly lastHttpStatus?: number;
+  readonly lastDiagnostic?: string;
+}
+
 export interface BundleUpdaterOptions {
   readonly shellVersion: string;
   readonly target: string;
@@ -75,6 +94,8 @@ export interface BundleUpdaterOptions {
   readonly manifestTimeoutMs?: number;
   readonly downloadIdleTimeoutMs?: number;
   readonly progressEmitIntervalMs?: number;
+  readonly failureEscalationThreshold?: number;
+  readonly updateCooldownMs?: number;
   readonly now?: () => number;
 }
 
@@ -84,6 +105,7 @@ const RETRY_DELAY_MS = 5 * 60_000;
 const MANIFEST_TIMEOUT_MS = 30_000;
 const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
 const PROGRESS_EMIT_INTERVAL_MS = 250;
+const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 10;
@@ -132,6 +154,14 @@ export class BundleUpdaterModule implements Module {
   #generation = 0;
   #started = false;
   #consecutiveFailures = 0;
+  #suppressedFailures = 0;
+  #lastFailureSignature: string | undefined;
+  #escalatedSignature: string | undefined;
+  #lastDiagnostic: BundleUpdaterDiagnostics = {
+    consecutiveFailures: 0,
+    suppressedFailures: 0,
+    escalated: false,
+  };
   #lastCheckSucceeded = false;
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -145,6 +175,10 @@ export class BundleUpdaterModule implements Module {
 
   lastCheckSucceeded(): boolean {
     return this.#lastCheckSucceeded;
+  }
+
+  diagnostics(): BundleUpdaterDiagnostics {
+    return this.#lastDiagnostic;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -184,7 +218,19 @@ export class BundleUpdaterModule implements Module {
       }),
     );
     this.#started = true;
-    this.#schedule(generation, this.#options.checkDelayMs ?? CHECK_DELAY_MS);
+    const baseDelay = this.#options.checkDelayMs ?? CHECK_DELAY_MS;
+    const remainingCooldown = this.#remainingCooldownMs();
+    const initialDelay = Math.max(baseDelay, remainingCooldown);
+    if (remainingCooldown > baseDelay) {
+      const last = ctx.config.get().lastUpdateInstall;
+      ctx.log.info("bundle_updater.check_deferred_cooldown", {
+        ...(last ? { last_version: last.version } : {}),
+        remaining_ms: remainingCooldown,
+        delay_ms: initialDelay,
+        cooldown_ms: this.#cooldownMs(),
+      });
+    }
+    this.#schedule(generation, initialDelay);
   }
 
   async stop(): Promise<void> {
@@ -262,8 +308,10 @@ export class BundleUpdaterModule implements Module {
 
     const previousState = this.#state;
     this.#setState({ kind: "checking" });
+    let manifestTargetUrl: URL | undefined;
     try {
       const urls = channelFeedUrls(feed, channel);
+      manifestTargetUrl = urls.manifest;
       const manifest = await this.#fetchSignedManifest(
         urls.manifest,
         urls.signature,
@@ -275,8 +323,7 @@ export class BundleUpdaterModule implements Module {
         return;
       }
       if (!manifest) {
-        this.#consecutiveFailures = 0;
-        this.#lastCheckSucceeded = true;
+        this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
@@ -297,8 +344,7 @@ export class BundleUpdaterModule implements Module {
         return;
       }
       if (!resolved) {
-        this.#consecutiveFailures = 0;
-        this.#lastCheckSucceeded = true;
+        this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         return;
       }
@@ -313,8 +359,7 @@ export class BundleUpdaterModule implements Module {
         currentPtr &&
         compareVersions(resolved.appVersion, currentPtr.appVersion) <= 0
       ) {
-        this.#consecutiveFailures = 0;
-        this.#lastCheckSucceeded = true;
+        this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
@@ -329,8 +374,7 @@ export class BundleUpdaterModule implements Module {
         ctx.log.warn("bundle_updater.version_denylisted", {
           appVersion: resolved.appVersion,
         });
-        this.#consecutiveFailures = 0;
-        this.#lastCheckSucceeded = true;
+        this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
@@ -347,8 +391,7 @@ export class BundleUpdaterModule implements Module {
           appVersion: resolved.appVersion,
           percent: resolved.rollout.percent,
         });
-        this.#consecutiveFailures = 0;
-        this.#lastCheckSucceeded = true;
+        this.#recordCheckSuccess(ctx, channel);
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
@@ -360,8 +403,7 @@ export class BundleUpdaterModule implements Module {
         this.#staged?.version === resolved.appVersion &&
         (await store.readRelease(resolved.appVersion)) !== undefined
       ) {
-        this.#consecutiveFailures = 0;
-        this.#lastCheckSucceeded = true;
+        this.#recordCheckSuccess(ctx, channel);
         this.#setState(previousState);
         return;
       }
@@ -382,8 +424,7 @@ export class BundleUpdaterModule implements Module {
         version: resolved.appVersion,
         changedModules,
       };
-      this.#consecutiveFailures = 0;
-      this.#lastCheckSucceeded = true;
+      this.#recordCheckSuccess(ctx, channel);
       this.#staged = stagedState;
       this.#setState(stagedState);
       ctx.log.info("bundle_updater.staged", {
@@ -396,14 +437,7 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
-      this.#consecutiveFailures += 1;
-      this.#lastCheckSucceeded = false;
-      const message =
-        error instanceof ManifestError || error instanceof Error
-          ? error.message
-          : String(error);
-      ctx.log.warn("bundle_updater.check_failed", { error: message });
-      this.#setState({ kind: "failed", error: message });
+      this.#recordCheckFailure(ctx, error, manifestTargetUrl, channel);
     }
   }
 
@@ -687,8 +721,31 @@ export class BundleUpdaterModule implements Module {
   async #fetchFollowingAllowedRedirects(
     initialUrl: URL,
     signal: AbortSignal,
+    idleTimeoutMs?: number,
   ): Promise<Response> {
-    const fetchImpl = this.#options.fetch ?? fetch;
+    if (!this.#options.fetch) {
+      if (!isAllowedFeedUrl(initialUrl)) {
+        throw new ManifestError(
+          `Refusing non-HTTPS update URL: ${initialUrl.toString()}`,
+        );
+      }
+      try {
+        return await updateFetch(initialUrl, {
+          signal,
+          ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+        });
+      } catch (error) {
+        if (
+          error instanceof ManifestError ||
+          error instanceof UpdateFetchError
+        ) {
+          throw error;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        throw new UpdateFetchError(message, { url: initialUrl, cause: error });
+      }
+    }
+    const fetchImpl = this.#options.fetch;
     let current = initialUrl;
     let requireHttps = initialUrl.protocol === "https:";
     const initialRestricted = isRestrictedNetworkHost(initialUrl.hostname);
@@ -715,20 +772,60 @@ export class BundleUpdaterModule implements Module {
       if (signal.aborted) {
         throw signal.reason ?? new Error("Aborted");
       }
-      const response = await fetchImpl(current, {
-        redirect: "manual",
-        signal,
-      });
+      let response: Response;
+      try {
+        response = await fetchImpl(current, {
+          redirect: "manual",
+          signal,
+        });
+      } catch (error) {
+        if (
+          error instanceof ManifestError ||
+          error instanceof UpdateFetchError
+        ) {
+          throw error;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        throw new UpdateFetchError(message, {
+          url: initialUrl,
+          finalUrl: current,
+          cause: error,
+        });
+      }
+      if (response.type === "opaqueredirect" || response.status === 0) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new UpdateFetchError(
+          `${current.pathname} returned an opaque redirect response under manual redirect mode`,
+          {
+            url: initialUrl,
+            finalUrl: current,
+            errorCategory: "redirect_blocked",
+          },
+        );
+      }
       if (REDIRECT_STATUSES.has(response.status)) {
         const location = response.headers.get("location");
         await response.body?.cancel().catch(() => undefined);
         if (!location) {
-          throw new Error(
+          throw new UpdateFetchError(
             `${current.pathname} returned redirect HTTP ${response.status} without Location`,
+            {
+              url: initialUrl,
+              finalUrl: current,
+              httpStatus: response.status,
+              errorCategory: "redirect_blocked",
+            },
           );
         }
         if (hop === MAX_REDIRECTS) {
-          throw new Error(`${initialUrl.pathname} redirected too many times`);
+          throw new UpdateFetchError(
+            `${initialUrl.pathname} redirected too many times`,
+            {
+              url: initialUrl,
+              finalUrl: current,
+              errorCategory: "redirect_blocked",
+            },
+          );
         }
         if (current.protocol === "https:") requireHttps = true;
         current = new URL(location, current);
@@ -757,7 +854,13 @@ export class BundleUpdaterModule implements Module {
       }
       return response;
     }
-    throw new Error(`${initialUrl.pathname} redirected too many times`);
+    throw new UpdateFetchError(
+      `${initialUrl.pathname} redirected too many times`,
+      {
+        url: initialUrl,
+        errorCategory: "redirect_blocked",
+      },
+    );
   }
 
   async #getBytes(
@@ -776,14 +879,25 @@ export class BundleUpdaterModule implements Module {
     const signal = stopSignal
       ? AbortSignal.any([stopSignal, timeoutSignal])
       : timeoutSignal;
-    const response = await this.#fetchFollowingAllowedRedirects(url, signal);
+    const response = await this.#fetchFollowingAllowedRedirects(
+      url,
+      signal,
+      timeoutMs,
+    );
     if (response.status === 404) {
       await response.body?.cancel().catch(() => undefined);
       return undefined;
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      throw new Error(`${url.pathname} returned HTTP ${response.status}`);
+      throw new UpdateFetchError(
+        `${url.pathname} returned HTTP ${response.status}`,
+        {
+          url,
+          ...(response.url ? { finalUrl: response.url } : {}),
+          httpStatus: response.status,
+        },
+      );
     }
     const declared = Number(response.headers.get("content-length") ?? "");
     if (Number.isFinite(declared) && declared > maxBytes) {
@@ -904,11 +1018,20 @@ export class BundleUpdaterModule implements Module {
     let streamConsumed = false;
     armIdleTimer();
     try {
-      const response = await this.#fetchFollowingAllowedRedirects(url, signal);
+      const response = await this.#fetchFollowingAllowedRedirects(
+        url,
+        signal,
+        idleTimeoutMs,
+      );
       if (!response.ok || !response.body) {
         await response.body?.cancel().catch(() => undefined);
-        throw new Error(
+        throw new UpdateFetchError(
           `HTTP ${response.status} downloading ${artifact.artifactId}`,
+          {
+            url,
+            ...(response.url ? { finalUrl: response.url } : {}),
+            httpStatus: response.status,
+          },
         );
       }
       responseBody = response.body;
@@ -961,6 +1084,132 @@ export class BundleUpdaterModule implements Module {
     } finally {
       clearTimeout(idleTimer);
     }
+  }
+
+  #cooldownMs(): number {
+    const raw = this.#options.updateCooldownMs;
+    if (raw === undefined) return DEFAULT_UPDATE_COOLDOWN_MS;
+    return Number.isFinite(raw) && raw >= 0
+      ? Math.floor(raw)
+      : DEFAULT_UPDATE_COOLDOWN_MS;
+  }
+
+  #remainingCooldownMs(): number {
+    const cooldownMs = this.#cooldownMs();
+    if (cooldownMs <= 0 || !this.#ctx) return 0;
+    const installedAt = this.#ctx.config.get().lastUpdateInstall?.installedAt;
+    if (!installedAt) return 0;
+    const installedMs = Date.parse(installedAt);
+    if (!Number.isFinite(installedMs)) return 0;
+    const now = (this.#options.now ?? Date.now)();
+    const elapsed = now - installedMs;
+    if (elapsed < 0 || elapsed >= cooldownMs) return 0;
+    return cooldownMs - elapsed;
+  }
+
+  #escalationThreshold(): number {
+    const raw = this.#options.failureEscalationThreshold;
+    if (raw === undefined) return DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD;
+    return Number.isFinite(raw) && raw >= 1
+      ? Math.floor(raw)
+      : DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD;
+  }
+
+  #recordCheckSuccess(ctx: ModuleContext, channel: UpdateChannel): void {
+    if (this.#consecutiveFailures > 0) {
+      ctx.log.info("bundle_updater.check_recovered", {
+        previous_failures: this.#consecutiveFailures,
+        ...(this.#suppressedFailures > 0
+          ? { suppressed_failures: this.#suppressedFailures }
+          : {}),
+        channel,
+      });
+    }
+    this.#consecutiveFailures = 0;
+    this.#suppressedFailures = 0;
+    this.#lastFailureSignature = undefined;
+    this.#escalatedSignature = undefined;
+    this.#lastDiagnostic = {
+      consecutiveFailures: 0,
+      suppressedFailures: 0,
+      escalated: false,
+    };
+    this.#lastCheckSucceeded = true;
+  }
+
+  #recordCheckFailure(
+    ctx: ModuleContext,
+    error: unknown,
+    fallbackUrl: URL | undefined,
+    channel: UpdateChannel,
+  ): void {
+    this.#consecutiveFailures += 1;
+    this.#lastCheckSucceeded = false;
+    const diag = classifyUpdateCheckError(
+      error,
+      { url: fallbackUrl },
+      { plainErrorMessage: true },
+    );
+    const retryMs = this.#nextRetryDelayMs();
+    const signature = `${diag.errorCategory}|${diag.httpStatus ?? ""}|${diag.url ?? ""}|${diag.message}`;
+    const threshold = this.#escalationThreshold();
+    const reachedThreshold = this.#consecutiveFailures >= threshold;
+    const signatureChanged = signature !== this.#lastFailureSignature;
+    const alreadyEscalatedSame = this.#escalatedSignature === signature;
+
+    const baseFields: Record<string, unknown> = {
+      error: diag.message,
+      error_category: diag.errorCategory,
+      ...(diag.url ? { url: diag.url } : {}),
+      ...(diag.host ? { host: diag.host } : {}),
+      ...(diag.finalUrl ? { final_url: diag.finalUrl } : {}),
+      ...(diag.httpStatus !== undefined
+        ? { http_status: diag.httpStatus }
+        : {}),
+      consecutive_failures: this.#consecutiveFailures,
+      retry_ms: retryMs,
+      channel,
+    };
+
+    if (signatureChanged || !alreadyEscalatedSame) {
+      ctx.log.warn("bundle_updater.check_failed", {
+        ...baseFields,
+        ...(this.#suppressedFailures > 0
+          ? { suppressed_failures: this.#suppressedFailures }
+          : {}),
+      });
+      this.#lastFailureSignature = signature;
+      this.#suppressedFailures = 0;
+    } else {
+      this.#suppressedFailures += 1;
+    }
+
+    const diagnosticSummary = reachedThreshold
+      ? formatEscalatedCheckDiagnostic(diag, this.#consecutiveFailures)
+      : undefined;
+
+    if (reachedThreshold && this.#escalatedSignature !== signature) {
+      this.#escalatedSignature = signature;
+      ctx.log.error("bundle_updater.check_escalated", {
+        ...baseFields,
+        threshold,
+        diagnostic: diagnosticSummary,
+      });
+    }
+
+    this.#lastDiagnostic = {
+      consecutiveFailures: this.#consecutiveFailures,
+      suppressedFailures: this.#suppressedFailures,
+      escalated: reachedThreshold,
+      lastErrorCategory: diag.errorCategory,
+      ...(diag.url ? { lastErrorUrl: diag.url } : {}),
+      ...(diag.host ? { lastErrorHost: diag.host } : {}),
+      ...(diag.httpStatus !== undefined
+        ? { lastHttpStatus: diag.httpStatus }
+        : {}),
+      ...(diagnosticSummary ? { lastDiagnostic: diagnosticSummary } : {}),
+    };
+    this.#setState({ kind: "failed", error: diag.message });
   }
 
   #nextRetryDelayMs(): number {

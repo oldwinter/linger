@@ -449,6 +449,7 @@ type Daemon struct {
 	// an earlier Daemon process.
 	welcomedEpochs map[uint64]bool
 	locallyStopped map[string]bool
+	shutdownReason string
 }
 
 type activeOperation struct {
@@ -897,6 +898,14 @@ func (d *Daemon) ResumeAdmission() {
 // recorded when the user confirms "Quit and Stop Tasks" in the Desktop app.
 const DesktopQuitStopTasksReason = "desktop_quit_stop_tasks"
 
+// UpdateInstallShutdownReason is the structured operation.cancelled reason
+// recorded when the Desktop app stops active tasks to install an update.
+const UpdateInstallShutdownReason = "update_install"
+
+// HostRestartShutdownReason is the structured operation.cancelled reason
+// recorded when the Desktop app restarts the host daemon.
+const HostRestartShutdownReason = "host_restart"
+
 const defaultShutdownReason = "Local Computer Daemon is shutting down"
 
 // Drain stops admissions and cancels in-flight Operations with the default
@@ -917,6 +926,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.admissionMu.Lock()
 	d.closing = true
 	d.draining = true
+	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
 	d.cancelSessionCompacts(sessionCompactAll, "drain")

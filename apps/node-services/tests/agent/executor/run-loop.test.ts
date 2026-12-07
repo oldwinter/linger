@@ -3756,6 +3756,65 @@ describe("RunLoop", () => {
     },
   );
 
+  it.each([
+    {
+      label: "cancelled with update_install reason",
+      cause: new RunnerOperationError("cancelled", "update_install", false),
+      expectedError: "update_install",
+      expectedDetailFragment: "reason=update_install",
+    },
+    {
+      label: "abandoned with update_install code",
+      cause: new RunnerOperationError("update_install", "updating app", false),
+      expectedError: "update_install",
+      expectedDetailFragment: "reason=update_install",
+    },
+    {
+      label: "cancelled with host_restart reason",
+      cause: new RunnerOperationError("cancelled", "host_restart", false),
+      expectedError: "host_restart",
+      expectedDetailFragment: "reason=host_restart",
+    },
+    {
+      label: "abandoned with host_restart code",
+      cause: new RunnerOperationError(
+        "host_restart",
+        "daemon restarted",
+        false,
+      ),
+      expectedError: "host_restart",
+      expectedDetailFragment: "reason=host_restart",
+    },
+  ])(
+    "classifies in-flight interruption ($label) as structured interrupted terminal without auto-requeuing",
+    async ({ cause, expectedError, expectedDetailFragment }) => {
+      const harness = createHarness();
+      const run = new FakeRun();
+      harness.provider.runs.push(run);
+      const runId = enqueue(harness.state, message("in-flight work"));
+      harness.execution.start();
+      await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(1));
+
+      run.fail(new ProviderRunInterruptedError(cause.message, { cause }));
+      await vi.waitFor(() =>
+        expect(harness.state.getLocalRun(runId)?.status).toBe("failed"),
+      );
+      expect(harness.state.getLocalRun(runId)?.terminal).toEqual({
+        type: "failed",
+        error: expectedError,
+        failure: {
+          code: "interrupted",
+          runtime_type: "pi",
+          detail: expect.stringContaining(expectedDetailFragment),
+        },
+      });
+      expect(harness.provider.starts).toHaveLength(1);
+      expect(harness.state.hasQueuedRuns()).toBe(false);
+      await harness.execution.drain({ cancelActive: false });
+      harness.state.close();
+    },
+  );
+
   it("waits for provider start and applies steer to the same Local Run", async () => {
     const activeContexts: Array<ToolRunContext | null> = [];
     const harness = createHarness(activeContexts);

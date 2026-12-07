@@ -825,7 +825,12 @@ export class DesktopIpcModule implements Module {
 
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
-      await installDesktopUpdate({ updater, orchestrator, bundleUpdater });
+      await installDesktopUpdate({
+        updater,
+        orchestrator,
+        bundleUpdater,
+        userInitiated: true,
+      });
     });
     handle(IPC.updateInstallNow, async () => {
       await installDesktopUpdate({
@@ -833,6 +838,7 @@ export class DesktopIpcModule implements Module {
         orchestrator,
         bundleUpdater,
         force: true,
+        userInitiated: true,
       });
     });
     handle(IPC.updateCancelWait, () => {

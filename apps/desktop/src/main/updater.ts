@@ -38,6 +38,13 @@ import {
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
+import {
+  DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD,
+  UpdateFetchError,
+  classifyUpdateCheckError,
+  formatEscalatedCheckDiagnostic,
+  sanitizeDiagnosticUrl,
+} from "./update-diagnostics.js";
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 import {
   DEFAULT_FEED_URL,
@@ -98,6 +105,17 @@ export type UpdateInstall =
   // Linux and the portable Windows folder: the person downloads the release.
   | { readonly kind: "download" };
 
+export interface StopTasksBeforeUpdateResult {
+  readonly roomsChecked?: number;
+  readonly runsCancelRequested?: number;
+}
+
+export interface InstallUpdateOptions {
+  readonly force?: boolean;
+  /** True when explicitly triggered by the user clicking an update action. */
+  readonly userInitiated?: boolean;
+}
+
 export interface UpdaterOptions {
   readonly version: string;
   readonly platform: string;
@@ -119,7 +137,7 @@ export interface UpdaterOptions {
   readonly quit: () => Promise<void>;
   // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
   // Now") install so active runs do not block applying a staged update.
-  readonly stopTasksBeforeUpdate?: () => Promise<void>;
+  readonly stopTasksBeforeUpdate?: () => Promise<StopTasksBeforeUpdateResult | void>;
   // Reports whether voice mode / recording is currently idle before an
   // automatic or deferred install restarts the app.
   readonly isVoiceIdle?: () => boolean | Promise<boolean>;
@@ -161,6 +179,11 @@ export interface UpdaterOptions {
   readonly downloadRetryCount?: number;
   readonly downloadRetryDelayMs?: number;
   readonly progressThrottleMs?: number;
+  // Minimum cooldown window between consecutive automatic/forced update
+  // installs so rapid releases coalesce instead of repeatedly killing tasks.
+  readonly updateCooldownMs?: number;
+  readonly failureEscalationThreshold?: number;
+  readonly now?: () => number;
 }
 
 export interface SetupProcess {
@@ -209,6 +232,7 @@ const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
 // A dropped connection should not cost a whole check interval.
 const RETRY_DELAY_MS = 5 * 60_000;
+export const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const DOWNLOAD_RETRY_COUNT = 2;
 const DOWNLOAD_RETRY_DELAY_MS = 1_500;
 const PROGRESS_THROTTLE_MS = 250;
@@ -1451,6 +1475,7 @@ export class UpdaterModule implements Module {
   #stopped = false;
   #consecutiveCheckFailures = 0;
   #lastCheckFailure: string | undefined;
+  #escalatedCheckFailure: string | undefined;
   #suppressedCheckFailures = 0;
   #allowPreserveStaged = true;
   #preservedStaged = false;
@@ -1461,6 +1486,7 @@ export class UpdaterModule implements Module {
   #waitOff: (() => void) | undefined;
   #idleDebounceTimer: NodeJS.Timeout | undefined;
   #waitingSource: "auto" | "manual" | undefined;
+  #cooldownTimer: NodeJS.Timeout | undefined;
 
   constructor(options: UpdaterOptions) {
     this.#options = options;
@@ -1483,11 +1509,14 @@ export class UpdaterModule implements Module {
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
     this.#allowPreserveStaged = true;
     this.#preservedStaged = false;
     this.#clearWaitState();
     if (!this.#cleanupRunning) this.#cleanupOnce = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
+    this.#recordPostRestartRecovery(ctx);
     if (!this.#options.install) return;
     const fallbackDelay = Math.max(
       0,
@@ -1523,7 +1552,19 @@ export class UpdaterModule implements Module {
       }, delay);
       this.#timer.unref?.();
     };
-    schedule(this.#options.checkDelayMs ?? CHECK_DELAY_MS);
+    const baseDelay = this.#options.checkDelayMs ?? CHECK_DELAY_MS;
+    const remainingCooldown = this.#remainingCooldownMs();
+    const initialDelay = Math.max(baseDelay, remainingCooldown);
+    if (remainingCooldown > baseDelay) {
+      const last = ctx.config.get().lastUpdateInstall;
+      ctx.log.info("update.check_deferred_cooldown", {
+        ...(last ? { last_version: last.version } : {}),
+        remaining_ms: remainingCooldown,
+        delay_ms: initialDelay,
+        cooldown_ms: this.#cooldownMs(),
+      });
+    }
+    schedule(initialDelay);
   }
 
   async stop(): Promise<void> {
@@ -1533,6 +1574,8 @@ export class UpdaterModule implements Module {
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
@@ -1564,6 +1607,8 @@ export class UpdaterModule implements Module {
   }
 
   #clearWaitListener(): void {
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
     const off = this.#waitOff;
     if (!off) return;
     this.#waitOff = undefined;
@@ -1631,6 +1676,22 @@ export class UpdaterModule implements Module {
           version,
           Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
         );
+        return;
+      }
+    }
+    if (this.#waitingSource === "auto") {
+      const remainingCooldownMs = this.#remainingCooldownMs();
+      if (remainingCooldownMs > 0) {
+        const last = this.#ctx.config.get().lastUpdateInstall;
+        this.#ctx.log.info("update.install_deferred_cooldown", {
+          version,
+          ...(last ? { last_version: last.version } : {}),
+          remaining_ms: remainingCooldownMs,
+          cooldown_ms: this.#cooldownMs(),
+          running: runtime.running(),
+          forced: false,
+        });
+        this.#scheduleIdleInstall(version, remainingCooldownMs);
         return;
       }
     }
@@ -1787,8 +1848,9 @@ export class UpdaterModule implements Module {
 
   // "Restart to Update" or "Download". With tasks or voice active, the restart
   // waits for them unless `options.force` is set, in which case running tasks
-  // are stopped first and the update installs immediately.
-  async install(options?: { readonly force?: boolean }): Promise<void> {
+  // are stopped first and the update installs immediately (subject to the
+  // post-install cooldown window unless explicitly triggered by the user).
+  async install(options?: InstallUpdateOptions): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
     const state = this.#state;
     if (state.kind === "available") {
@@ -1799,7 +1861,31 @@ export class UpdaterModule implements Module {
     const force = options?.force === true;
     const version = state.version;
     this.#autoInstallDismissedVersions.delete(version);
+    const userInitiated = options?.userInitiated === true;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    const remainingCooldownMs = this.#remainingCooldownMs();
+    if (remainingCooldownMs > 0) {
+      const last = this.#ctx.config.get().lastUpdateInstall;
+      if (force && userInitiated) {
+        this.#ctx.log.info("update.cooldown_bypassed_by_user", {
+          version,
+          ...(last ? { last_version: last.version } : {}),
+          remaining_ms: remainingCooldownMs,
+          running: runtime.running(),
+        });
+      } else if (force || !userInitiated) {
+        this.#ctx.log.info("update.install_deferred_cooldown", {
+          version,
+          ...(last ? { last_version: last.version } : {}),
+          remaining_ms: remainingCooldownMs,
+          cooldown_ms: this.#cooldownMs(),
+          running: runtime.running(),
+          forced: force,
+        });
+        this.#deferUntilCooldown(version, remainingCooldownMs);
+        return;
+      }
+    }
     if (!force) {
       const voiceBusy = this.#options.isVoiceIdle
         ? !(await Promise.resolve(this.#options.isVoiceIdle())
@@ -1849,29 +1935,43 @@ export class UpdaterModule implements Module {
     this.#setState({ kind: "installing", version });
     this.#ctx.log.info("update.installing", {
       version,
+      reason: "update_install",
       ...(force ? { forced: true } : {}),
     });
+    let interruptedRuns = 0;
     if (force && runtime.running() > 0 && this.#options.stopTasksBeforeUpdate) {
+      const runningCount = runtime.running();
       this.#ctx.log.info("update.stopping_tasks_for_force_install", {
         version,
-        running: runtime.running(),
+        running: runningCount,
+        reason: "update_install",
       });
-      await this.#options.stopTasksBeforeUpdate().catch((error) => {
-        this.#ctx?.log.warn("update.stop_tasks_before_update_failed", {
-          error: String(error),
+      const stopResult = await this.#options
+        .stopTasksBeforeUpdate()
+        .catch((error) => {
+          this.#ctx?.log.warn("update.stop_tasks_before_update_failed", {
+            error: String(error),
+          });
+          return undefined;
         });
-      });
+      interruptedRuns = Math.max(
+        runningCount,
+        stopResult?.runsCancelRequested ?? 0,
+      );
       if (this.#stopped) return;
     }
     try {
       if (this.#staged?.mode === "windows-archive") {
         await this.#runWindowsArchiveApply();
+        this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.quit();
       } else if (this.#options.install?.kind === "windows-setup") {
         await this.#runSetup();
+        this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.quit();
       } else {
         await this.#swap();
+        this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.restart();
       }
     } catch (error) {
@@ -1898,12 +1998,20 @@ export class UpdaterModule implements Module {
     const ctx = this.#ctx!;
     const install = this.#options.install!;
     const feed = ctx.config.get().updateFeedUrl ?? DEFAULT_FEED_URL;
+    const sanitizedFeed = sanitizeDiagnosticUrl(feed);
+    ctx.log.info("update.check_started", {
+      feed: sanitizedFeed?.url ?? feed,
+      ...(sanitizedFeed?.host ? { host: sanitizedFeed.host } : {}),
+      current_version: this.#options.version,
+    });
     this.#setState({ kind: "checking" });
+    let manifestTargetUrl: URL | undefined;
     try {
       const feedUrl = new URL(feed);
       if (!isAllowedUpdateFeedUrl(feedUrl))
         throw new UpdateError("The update feed must use https");
       const urls = feedUrls(feed);
+      manifestTargetUrl = urls.manifest;
       const [bytes, signature] = await Promise.all([
         this.#get(urls.manifest, MAX_MANIFEST_BYTES, signal),
         this.#get(urls.signature, MAX_SIGNATURE_BYTES, signal),
@@ -2004,11 +2112,21 @@ export class UpdaterModule implements Module {
           // partial files are swept.
           trackCheckPath(file);
           trackCheckPath(partFile);
+          const pkgDownloadUrl = packageUrl(feed, version, selectedPkg.file);
+          const sanitizedPkgUrl = sanitizeDiagnosticUrl(pkgDownloadUrl);
+          const downloadStartedAt = this.#now();
+          ctx.log.info("update.download_started", {
+            version,
+            ...(sanitizedPkgUrl
+              ? { url: sanitizedPkgUrl.url, host: sanitizedPkgUrl.host }
+              : {}),
+            bytes_total: selectedPkg.size,
+          });
           this.#setState({ kind: "downloading", version });
           await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
           if (!isCurrent()) return;
           await this.#download(
-            packageUrl(feed, version, selectedPkg.file),
+            pkgDownloadUrl,
             file,
             partFile,
             selectedPkg,
@@ -2017,6 +2135,11 @@ export class UpdaterModule implements Module {
             runId,
             signal,
           );
+          ctx.log.info("update.download_completed", {
+            version,
+            bytes_total: selectedPkg.size,
+            duration_ms: Math.max(0, this.#now() - downloadStartedAt),
+          });
           if (!isCurrent()) {
             await rm(file, this.#rmOptions()).catch(() => undefined);
             return;
@@ -2132,7 +2255,7 @@ export class UpdaterModule implements Module {
         }
         return;
       }
-      this.#failCheck(error);
+      this.#failCheck(error, manifestTargetUrl);
     } finally {
       parentSignal?.removeEventListener("abort", forwardParentAbort);
       if (this.#activeCheckAbort === runAbort) {
@@ -2212,7 +2335,14 @@ export class UpdaterModule implements Module {
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        throw new UpdateError(`${url.pathname} returned ${response.status}`);
+        throw new UpdateFetchError(
+          `${url.pathname} returned ${response.status}`,
+          {
+            url,
+            ...(response.url ? { finalUrl: response.url } : {}),
+            httpStatus: response.status,
+          },
+        );
       }
       return await readBoundedResponseBytes(
         response,
@@ -3534,24 +3664,141 @@ export class UpdaterModule implements Module {
     return Math.min(base * 2 ** exponent, cap);
   }
 
+  #now(): number {
+    return (this.#options.now ?? Date.now)();
+  }
+
+  #cooldownMs(): number {
+    const raw = this.#options.updateCooldownMs;
+    if (raw === undefined) return DEFAULT_UPDATE_COOLDOWN_MS;
+    return Number.isFinite(raw) && raw >= 0
+      ? Math.floor(raw)
+      : DEFAULT_UPDATE_COOLDOWN_MS;
+  }
+
+  #remainingCooldownMs(): number {
+    const cooldownMs = this.#cooldownMs();
+    if (cooldownMs <= 0 || !this.#ctx) return 0;
+    const installedAt = this.#ctx.config.get().lastUpdateInstall?.installedAt;
+    if (!installedAt) return 0;
+    const installedMs = Date.parse(installedAt);
+    if (!Number.isFinite(installedMs)) return 0;
+    const elapsed = this.#now() - installedMs;
+    if (elapsed < 0 || elapsed >= cooldownMs) return 0;
+    return cooldownMs - elapsed;
+  }
+
+  #recordInstalledUpdate(
+    version: string,
+    forced: boolean,
+    interruptedRuns: number,
+  ): void {
+    this.#ctx?.config.update({
+      lastUpdateInstall: {
+        version,
+        installedAt: new Date(this.#now()).toISOString(),
+        forced,
+        ...(interruptedRuns > 0 ? { interruptedRuns } : {}),
+      },
+    });
+  }
+
+  #recordPostRestartRecovery(ctx: ModuleContext): void {
+    const last = ctx.config.get().lastUpdateInstall;
+    if (!last || last.recoveredAt) return;
+    if (
+      !isValidVersion(this.#options.version) ||
+      !isValidVersion(last.version) ||
+      compareVersions(this.#options.version, last.version) < 0
+    ) {
+      return;
+    }
+    const recoveredAt = new Date(this.#now()).toISOString();
+    ctx.log.info("update.post_restart_completed", {
+      version: this.#options.version,
+      installed_version: last.version,
+      installed_at: last.installedAt,
+      forced: last.forced === true,
+      interrupted_runs: last.interruptedRuns ?? 0,
+    });
+    ctx.config.update({
+      lastUpdateInstall: {
+        ...last,
+        recoveredAt,
+      },
+    });
+  }
+
+  #deferUntilCooldown(version: string, delayMs: number): void {
+    this.#clearWaitListener();
+    this.#setState({ kind: "waiting", version });
+    const generation = this.#generation;
+    this.#cooldownTimer = setTimeout(() => {
+      this.#cooldownTimer = undefined;
+      if (
+        this.#stopped ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting"
+      ) {
+        return;
+      }
+      void this.install();
+    }, delayMs);
+    this.#cooldownTimer.unref?.();
+  }
+
+  #escalationThreshold(): number {
+    const raw = this.#options.failureEscalationThreshold;
+    if (raw === undefined) return DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD;
+    return Number.isFinite(raw) && raw >= 1
+      ? Math.floor(raw)
+      : DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD;
+  }
+
   #clearCheckFailures(): void {
+    if (this.#consecutiveCheckFailures > 0 && this.#ctx) {
+      this.#ctx.log.info("update.check_recovered", {
+        previous_failures: this.#consecutiveCheckFailures,
+        ...(this.#suppressedCheckFailures > 0
+          ? { suppressed_failures: this.#suppressedCheckFailures }
+          : {}),
+      });
+    }
     this.#consecutiveCheckFailures = 0;
     this.#lastCheckFailure = undefined;
+    this.#escalatedCheckFailure = undefined;
     this.#suppressedCheckFailures = 0;
   }
 
   // Deduplicates repeated identical check errors so an offline or blocked
-  // environment does not flood desktop logs across backoff retries.
-  #failCheck(error: unknown): void {
+  // environment does not flood desktop logs across backoff retries, while
+  // attaching structured target/status metadata and escalating persistent runs.
+  #failCheck(error: unknown, fallbackUrl?: URL): void {
+    const diag = classifyUpdateCheckError(error, { url: fallbackUrl });
     const message =
-      error instanceof UpdateError || error instanceof ManifestError
+      error instanceof UpdateError ||
+      error instanceof ManifestError ||
+      error instanceof UpdateFetchError
         ? error.message
-        : String(error);
+        : diag.message;
     this.#consecutiveCheckFailures += 1;
+    const retryMs = this.#nextRetryDelayMs();
+    const threshold = this.#escalationThreshold();
+    const baseFields: Record<string, unknown> = {
+      error: message,
+      error_category: diag.errorCategory,
+      ...(diag.url ? { url: diag.url } : {}),
+      ...(diag.host ? { host: diag.host } : {}),
+      ...(diag.finalUrl ? { final_url: diag.finalUrl } : {}),
+      ...(diag.httpStatus !== undefined
+        ? { http_status: diag.httpStatus }
+        : {}),
+      consecutive_failures: this.#consecutiveCheckFailures,
+      retry_ms: retryMs,
+    };
     if (message !== this.#lastCheckFailure) {
       this.#ctx!.log.warn("update.check_failed", {
-        error: message,
-        retry_ms: this.#nextRetryDelayMs(),
+        ...baseFields,
         ...(this.#suppressedCheckFailures > 0
           ? { suppressed_failures: this.#suppressedCheckFailures }
           : {}),
@@ -3560,6 +3807,20 @@ export class UpdaterModule implements Module {
       this.#suppressedCheckFailures = 0;
     } else {
       this.#suppressedCheckFailures += 1;
+    }
+    if (
+      this.#consecutiveCheckFailures >= threshold &&
+      this.#escalatedCheckFailure !== message
+    ) {
+      this.#escalatedCheckFailure = message;
+      this.#ctx!.log.error("update.check_escalated", {
+        ...baseFields,
+        threshold,
+        diagnostic: formatEscalatedCheckDiagnostic(
+          { ...diag, message },
+          this.#consecutiveCheckFailures,
+        ),
+      });
     }
     this.#setState({ kind: "failed", error: message });
   }
