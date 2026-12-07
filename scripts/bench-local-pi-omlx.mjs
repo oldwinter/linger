@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -146,6 +147,91 @@ function roundNum(value, decimals = 2) {
   if (!Number.isFinite(value)) return 0;
   const factor = 10 ** decimals;
   return Math.round(value * factor) / factor;
+}
+
+function readFiniteNumber(...candidates) {
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return null;
+}
+
+function normalizeUnitRatio(raw) {
+  const value = readFiniteNumber(raw);
+  if (value === null || value < 0) return 0;
+  if (value > 1) return roundNum(Math.min(1, value / 100), 4);
+  return roundNum(value, 4);
+}
+
+function parseCustomKernelsActive(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "boolean") return raw;
+  if (Array.isArray(raw)) {
+    return raw.some(
+      (entry) =>
+        (typeof entry === "string" && entry.trim().length > 0) ||
+        parseCustomKernelsActive(entry) === true,
+    );
+  }
+  if (typeof raw === "object") {
+    if (typeof raw.enabled === "boolean") return raw.enabled;
+    if (typeof raw.available === "boolean") return raw.available;
+    if (typeof raw.loaded === "boolean") return raw.loaded;
+    const values = Object.values(raw);
+    if (values.length === 0) return false;
+    return values.some((entry) => parseCustomKernelsActive(entry) === true);
+  }
+  return null;
+}
+
+function extractModelsStatusList(modelsStatus) {
+  if (Array.isArray(modelsStatus)) return modelsStatus;
+  if (Array.isArray(modelsStatus?.models)) return modelsStatus.models;
+  if (Array.isArray(modelsStatus?.data)) return modelsStatus.data;
+  return [];
+}
+
+function extractModelsStatusMemory(modelsStatus) {
+  if (!modelsStatus || typeof modelsStatus !== "object") return null;
+  const direct = readFiniteNumber(
+    modelsStatus.current_model_memory,
+    modelsStatus.current_memory_bytes,
+    modelsStatus.total_memory_bytes,
+  );
+  if (direct !== null && direct > 0) {
+    return { bytes: direct, source: "models_status_current_memory" };
+  }
+  const list = extractModelsStatusList(modelsStatus);
+  let loadedSum = 0;
+  for (const entry of list) {
+    const isLoaded =
+      entry?.loaded === true ||
+      entry?.is_loaded === true ||
+      entry?.state === "loaded";
+    if (!isLoaded) continue;
+    const size = readFiniteNumber(
+      entry?.actual_size,
+      entry?.resident_estimated_size,
+      entry?.memory_bytes,
+    );
+    if (size !== null && size > 0) {
+      loadedSum += size;
+    }
+  }
+  if (loadedSum > 0) {
+    return { bytes: loadedSum, source: "models_status_actual_size" };
+  }
+  return null;
+}
+
+function canonicalPath(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
 }
 
 function percentile(values, p) {
@@ -534,8 +620,10 @@ async function fetchJson(
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
-    const elapsedMs = performance.now() - startedAt;
+    // Record wall-clock completion AFTER reading the full response body so
+    // oMLX's 2.0s non-streaming whitespace keepalive headers do not skew timing.
     const text = await response.text();
+    const elapsedMs = performance.now() - startedAt;
     let json = null;
     if (text.trim()) {
       try {
@@ -556,6 +644,24 @@ async function fetchJson(
   }
 }
 
+async function bestEffortPinModel({ baseUrl, apiKey, modelId }) {
+  if (!apiKey || !modelId) return false;
+  try {
+    const resp = await fetchJson(
+      `${baseUrl}/admin/api/models/${encodeURIComponent(modelId)}/settings`,
+      {
+        method: "PUT",
+        headers: buildHeaders(apiKey),
+        body: { is_pinned: true },
+        timeoutMs: 10_000,
+      },
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function measureTtftAndCache({
   baseUrl,
   modelId,
@@ -568,6 +674,7 @@ async function measureTtftAndCache({
   const coldResp = await fetchJson(chatUrl, {
     method: "POST",
     headers: buildHeaders(apiKey),
+    timeoutMs: 120_000,
     body: {
       model: modelId,
       max_tokens: 1,
@@ -583,15 +690,62 @@ async function measureTtftAndCache({
   if (!coldResp.ok) {
     throw new Error(`Cold prefix warmup failed with HTTP ${coldResp.status}`);
   }
+  const coldTtftSec = readFiniteNumber(
+    coldResp.json?.usage?.time_to_first_token,
+    coldResp.json?.time_to_first_token,
+  );
   const coldTtftMs =
-    typeof coldResp.json?.time_to_first_token === "number"
-      ? roundNum(coldResp.json.time_to_first_token * 1000, 2)
+    coldTtftSec !== null
+      ? roundNum(coldTtftSec * 1000, 2)
       : roundNum(coldResp.elapsedMs, 2);
+  const coldModelLoadSec = readFiniteNumber(
+    coldResp.json?.usage?.model_load_duration,
+    coldResp.json?.model_load_duration,
+  );
+  const coldPrefillTps = readFiniteNumber(
+    coldResp.json?.usage?.prompt_tokens_per_second,
+    coldResp.json?.prompt_tokens_per_second,
+  );
+
+  // Hybrid GDN models (e.g. Qwen3.5) cannot slice past a single terminal
+  // snapshot: a second tiny diverging warmup pins the shared boundary snapshot
+  // right at the end of STATIC_PI_PREFIX so Turn 1 hits the warm cache.
+  if (!isMock) {
+    await fetchJson(chatUrl, {
+      method: "POST",
+      headers: buildHeaders(apiKey),
+      timeoutMs: 60_000,
+      body: {
+        model: modelId,
+        max_tokens: 1,
+        temperature: 0,
+        stream: false,
+        stream_options: { include_usage: true },
+        messages: [
+          { role: "system", content: STATIC_PI_PREFIX },
+          { role: "user", content: "!" },
+        ],
+      },
+    }).catch(() => null);
+  }
 
   // 2. Warm multi-turn turns reusing the identical static prefix.
+  const coldPromptTokens = Number(coldResp.json?.usage?.prompt_tokens ?? 0);
+  const coldCachedTokens = Number(
+    coldResp.json?.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+  );
+  const coldMostlyCached =
+    coldPromptTokens > 0 && coldCachedTokens / coldPromptTokens >= 0.8;
   const warmTtfts = [];
   const decodeTpsSamples = [];
   const prefillTpsSamples = [];
+  if (
+    coldPrefillTps !== null &&
+    coldPrefillTps > 0 &&
+    (!coldMostlyCached || isMock)
+  ) {
+    prefillTpsSamples.push(coldPrefillTps);
+  }
   let promptTokensSum = 0;
   let cachedTokensSum = 0;
 
@@ -599,6 +753,7 @@ async function measureTtftAndCache({
     const resp = await fetchJson(chatUrl, {
       method: "POST",
       headers: buildHeaders(apiKey),
+      timeoutMs: 60_000,
       body: {
         model: modelId,
         max_tokens: 96,
@@ -626,19 +781,38 @@ async function measureTtftAndCache({
     promptTokensSum += promptTokens;
     cachedTokensSum += cachedTokens;
 
-    const ttftMs =
-      typeof resp.json?.time_to_first_token === "number"
-        ? resp.json.time_to_first_token * 1000
-        : resp.elapsedMs;
+    const ttftSec = readFiniteNumber(
+      usage.time_to_first_token,
+      resp.json?.time_to_first_token,
+    );
+    const ttftMs = ttftSec !== null ? ttftSec * 1000 : resp.elapsedMs;
     warmTtfts.push(ttftMs);
 
-    if (typeof resp.json?.generation_tokens_per_second === "number") {
-      decodeTpsSamples.push(resp.json.generation_tokens_per_second);
+    const genTps = readFiniteNumber(
+      usage.generation_tokens_per_second,
+      resp.json?.generation_tokens_per_second,
+    );
+    if (genTps !== null && genTps > 0) {
+      decodeTpsSamples.push(genTps);
     } else if (completionTokens > 0 && resp.elapsedMs > 0) {
-      decodeTpsSamples.push(completionTokens / (resp.elapsedMs / 1000));
+      const elapsedSec = resp.elapsedMs / 1000;
+      const decodeSec =
+        ttftSec !== null && elapsedSec > ttftSec
+          ? elapsedSec - ttftSec
+          : elapsedSec;
+      decodeTpsSamples.push(completionTokens / decodeSec);
     }
-    if (typeof resp.json?.prompt_tokens_per_second === "number") {
-      prefillTpsSamples.push(resp.json.prompt_tokens_per_second);
+    const prefillTps = readFiniteNumber(
+      usage.prompt_tokens_per_second,
+      resp.json?.prompt_tokens_per_second,
+    );
+    // Skip near-fully-cached turns when measuring prefill throughput because
+    // dividing a handful of uncached delta tokens by fixed TTFT underreports
+    // true prefill speed (e.g. 29 tok/s instead of >1300 tok/s with A8 INT8).
+    const isMostlyCached =
+      promptTokens > 0 && cachedTokens / promptTokens >= 0.8;
+    if (prefillTps !== null && prefillTps > 0 && (!isMostlyCached || isMock)) {
+      prefillTpsSamples.push(prefillTps);
     }
   }
 
@@ -717,6 +891,9 @@ async function measureTtftAndCache({
 
   return {
     coldTtftMs,
+    ...(coldModelLoadSec !== null
+      ? { coldModelLoadMs: roundNum(coldModelLoadSec * 1000, 2) }
+      : {}),
     warmTtftP50Ms,
     warmTtftP95Ms,
     cacheHitRate: roundNum(cacheHitRate, 4),
@@ -810,10 +987,12 @@ async function runLiveToolCallingProbes({ baseUrl, modelId, apiKey }) {
       const resp = await fetchJson(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: buildHeaders(apiKey),
+        timeoutMs: 60_000,
         body: {
           model: modelId,
-          max_tokens: 128,
+          max_tokens: 256,
           temperature: 0,
+          reasoning_effort: "none",
           tools: openAiTools,
           tool_choice: "auto",
           messages,
@@ -881,6 +1060,8 @@ async function runHybridRetrievalBenchmark({
   embeddingModel,
   rerankModel,
   apiKey,
+  isMock = false,
+  skipPin = false,
 }) {
   if (!embeddingModel) {
     return {
@@ -892,12 +1073,22 @@ async function runHybridRetrievalBenchmark({
     };
   }
 
+  // Best-effort pin of lightweight retrieval models before benchmarking so
+  // oMLX does not evict them under unified memory pressure during LLM prefill.
+  if (!isMock && apiKey && !skipPin) {
+    await bestEffortPinModel({ baseUrl, apiKey, modelId: embeddingModel });
+    if (rerankModel) {
+      await bestEffortPinModel({ baseUrl, apiKey, modelId: rerankModel });
+    }
+  }
+
   // Embed corpus once.
   const corpusEmbedResp = await fetchJson(`${baseUrl}/v1/embeddings`, {
     method: "POST",
     headers: buildHeaders(apiKey, {
       [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF,
     }),
+    timeoutMs: 60_000,
     body: {
       model: embeddingModel,
       input: RETRIEVAL_CORPUS.map((doc) => doc.text),
@@ -915,6 +1106,34 @@ async function runHybridRetrievalBenchmark({
   const corpusVectors = corpusEmbedResp.json.data
     .sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0))
     .map((item) => item.embedding);
+
+  // Untimed warmup query so embedder + reranker weights and Metal kernels are
+  // resident before recording live P95 retrieval latency.
+  if (!isMock && RETRIEVAL_QUERIES.length > 0) {
+    const warmupQuery = RETRIEVAL_QUERIES[0].query;
+    await fetchJson(`${baseUrl}/v1/embeddings`, {
+      method: "POST",
+      headers: buildHeaders(apiKey, {
+        [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF,
+      }),
+      timeoutMs: 60_000,
+      body: { model: embeddingModel, input: warmupQuery },
+    }).catch(() => null);
+    if (rerankModel) {
+      await fetchJson(`${baseUrl}/v1/rerank`, {
+        method: "POST",
+        headers: buildHeaders(apiKey, {
+          [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF,
+        }),
+        timeoutMs: 60_000,
+        body: {
+          model: rerankModel,
+          query: warmupQuery,
+          documents: RETRIEVAL_CORPUS.slice(0, 10).map((doc) => doc.text),
+        },
+      }).catch(() => null);
+    }
+  }
 
   const latenciesMs = [];
   let recallSum = 0;
@@ -1078,11 +1297,24 @@ function sampleOMLXProcessRssBytes() {
   }
 }
 
-function evaluate24GBMemorySafety({ modelsData, vmBefore, vmAfter, isMock }) {
+function evaluate24GBMemorySafety({
+  modelsData,
+  modelsStatus,
+  telemetry,
+  vmBefore,
+  vmAfter,
+  isMock,
+  sampleProcessRssBytes = sampleOMLXProcessRssBytes,
+}) {
   const totalMemoryGiB = roundNum(os.totalmem() / GIB, 2);
   const loadedModelBytes = Array.isArray(modelsData)
     ? modelsData.reduce((sum, m) => sum + Number(m?.memory_bytes ?? 0), 0)
     : 0;
+  const statusMemory = extractModelsStatusMemory(modelsStatus);
+  const pressureBytes = readFiniteNumber(
+    telemetry?.activity?.memoryPressureCurrentBytes,
+    telemetry?.stats?.memoryPressureCurrentBytes,
+  );
 
   // Deterministic 10-round 24 GiB multimodal budget profile (mirrors Go benchmark):
   // Pinned Embed+Rerank (1.3 GiB) + 20B LLM (13.7 GiB) = 15.0 GiB -> SoftYield ->
@@ -1092,17 +1324,24 @@ function evaluate24GBMemorySafety({ modelsData, vmBefore, vmAfter, isMock }) {
   let activePeakGiB = simulatedPeakGiB;
   let activePeakSource = "mock_24gb_profile";
   if (!isMock) {
-    if (loadedModelBytes > 0) {
+    if (statusMemory && statusMemory.bytes > 0) {
+      activePeakGiB = roundNum(statusMemory.bytes / GIB, 2);
+      activePeakSource = statusMemory.source;
+    } else if (pressureBytes !== null && pressureBytes > 0) {
+      activePeakGiB = roundNum(pressureBytes / GIB, 2);
+      activePeakSource = "omlx_memory_pressure";
+    } else if (loadedModelBytes > 0) {
       activePeakGiB = roundNum(loadedModelBytes / GIB, 2);
       activePeakSource = "models_metadata";
     } else {
-      const omlxRssBytes = sampleOMLXProcessRssBytes();
+      const omlxRssBytes = sampleProcessRssBytes();
       if (omlxRssBytes > 0) {
         activePeakGiB = roundNum(omlxRssBytes / GIB, 2);
         activePeakSource = "omlx_process_rss";
       } else {
-        activePeakGiB = roundNum(process.memoryUsage().rss / GIB, 2);
-        activePeakSource = "node_rss_fallback";
+        // Never substitute Node's own ~0.08 GiB RSS when /bin/ps is blocked.
+        activePeakGiB = null;
+        activePeakSource = "unavailable";
       }
     }
   }
@@ -1115,6 +1354,9 @@ function evaluate24GBMemorySafety({ modelsData, vmBefore, vmAfter, isMock }) {
     hostTotalMemoryGiB: isMock ? 24.0 : totalMemoryGiB,
     activePeakGiB,
     activePeakSource,
+    ...(pressureBytes !== null && pressureBytes > 0
+      ? { memoryPressureGiB: roundNum(pressureBytes / GIB, 2) }
+      : {}),
     safeCeilingGiB: PHASE3_THRESHOLDS.maxActivePeakGiB,
     multimodalArbiterCeilingGiB: PHASE3_THRESHOLDS.maxMultimodalCeilingGiB,
     swapoutsDelta,
@@ -1132,49 +1374,198 @@ function evaluate24GBMemorySafety({ modelsData, vmBefore, vmAfter, isMock }) {
       ],
     },
     passed:
+      activePeakGiB !== null &&
       activePeakGiB <= PHASE3_THRESHOLDS.maxActivePeakGiB &&
       swapoutsDelta === 0,
   };
 }
 
+function decodeActivityTelemetry(activity) {
+  if (!activity || typeof activity !== "object") return null;
+  const nested =
+    activity.active_models && typeof activity.active_models === "object"
+      ? activity.active_models
+      : null;
+  if (nested) {
+    const models = Array.isArray(nested.models) ? nested.models : [];
+    const activeRequests =
+      readFiniteNumber(
+        nested.total_active_requests,
+        activity.active_requests,
+      ) ?? models.reduce((sum, m) => sum + Number(m?.active_requests ?? 0), 0);
+    const waitingRequests =
+      readFiniteNumber(nested.total_waiting_requests, activity.waiting) ??
+      models.reduce(
+        (sum, m) =>
+          sum +
+          Number(
+            m?.waiting_requests ??
+              (Array.isArray(m?.waiting) ? m.waiting.length : 0),
+          ),
+        0,
+      );
+    const prefillingRequests = models.reduce(
+      (sum, m) =>
+        sum +
+        (Array.isArray(m?.prefilling)
+          ? m.prefilling.length
+          : Number(m?.prefilling ?? 0)),
+      0,
+    );
+    const generatingRequests = models.reduce(
+      (sum, m) =>
+        sum +
+        (Array.isArray(m?.generating)
+          ? m.generating.length
+          : Number(m?.generating ?? 0)),
+      0,
+    );
+    const memoryPressureCurrentBytes = readFiniteNumber(
+      nested.memory_pressure?.current_bytes,
+    );
+    return {
+      activeRequests,
+      waitingRequests,
+      prefillingRequests,
+      generatingRequests,
+      loadedModelCount: models.length,
+      completedRequests: Number(
+        activity.completed_requests ?? nested.completed_requests ?? 0,
+      ),
+      totalGeneratedTokens: Number(
+        activity.total_generated_tokens ?? nested.total_generated_tokens ?? 0,
+      ),
+      ...(memoryPressureCurrentBytes !== null
+        ? { memoryPressureCurrentBytes }
+        : {}),
+      ...(typeof nested.memory_pressure?.pressure_level === "string"
+        ? { memoryPressureLevel: nested.memory_pressure.pressure_level }
+        : {}),
+    };
+  }
+  return {
+    activeRequests: Number(activity.active_requests ?? 0),
+    completedRequests: Number(activity.completed_requests ?? 0),
+    totalGeneratedTokens: Number(activity.total_generated_tokens ?? 0),
+  };
+}
+
+function sanitizeAnePrefill(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (
+      typeof value === "boolean" ||
+      (typeof value === "number" && Number.isFinite(value)) ||
+      typeof value === "string"
+    ) {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 async function fetchSanitizedOMLXTelemetry({ baseUrl, apiKey }) {
-  const [healthResp, statsResp, activityResp] = await Promise.all([
-    fetchJson(`${baseUrl}/health`, { headers: buildHeaders(apiKey) }),
-    fetchJson(`${baseUrl}/admin/api/stats`, { headers: buildHeaders(apiKey) }),
-    fetchJson(`${baseUrl}/admin/api/activity`, {
-      headers: buildHeaders(apiKey),
-    }),
-  ]);
+  const [healthResp, apiStatusResp, modelsStatusResp, statsResp, activityResp] =
+    await Promise.all([
+      fetchJson(`${baseUrl}/health`, { headers: buildHeaders(apiKey) }),
+      fetchJson(`${baseUrl}/api/status`, {
+        headers: buildHeaders(apiKey),
+      }).catch(() => ({
+        ok: false,
+        json: null,
+      })),
+      fetchJson(`${baseUrl}/v1/models/status`, {
+        headers: buildHeaders(apiKey),
+      }).catch(() => ({ ok: false, json: null })),
+      fetchJson(`${baseUrl}/admin/api/stats`, {
+        headers: buildHeaders(apiKey),
+      }),
+      fetchJson(`${baseUrl}/admin/api/activity`, {
+        headers: buildHeaders(apiKey),
+      }),
+    ]);
+  const apiStatus =
+    apiStatusResp.ok && apiStatusResp.json ? apiStatusResp.json : null;
+  const modelsStatus =
+    modelsStatusResp.ok && modelsStatusResp.json ? modelsStatusResp.json : null;
   const stats = statsResp.ok && statsResp.json ? statsResp.json : null;
   const activity =
     activityResp.ok && activityResp.json ? activityResp.json : null;
-  return {
-    healthEndpointOk: healthResp.ok,
-    stats: stats
-      ? {
-          cacheEfficiency: Number(
-            stats.cache_efficiency ?? stats.cache_hit_ratio ?? 0,
-          ),
-          avgPrefillTps: Number(stats.avg_prefill_tps ?? 0),
-          avgGenerationTps: Number(stats.avg_generation_tps ?? 0),
-          preflightRejections: Number(stats.preflight_rejections ?? 0),
-          loadedModels: Number(
-            stats.loaded_models ?? stats.loaded_model_count ?? 0,
-          ),
-          nativeKernelActive: Boolean(
+  const decodedActivity = decodeActivityTelemetry(activity);
+
+  const customKernelsActive = parseCustomKernelsActive(
+    apiStatus?.custom_kernels,
+  );
+  const apiModelsLoaded = readFiniteNumber(
+    apiStatus?.models_loaded,
+    Array.isArray(apiStatus?.models_loaded)
+      ? apiStatus.models_loaded.length
+      : null,
+  );
+  const statusLoadedCount = extractModelsStatusList(modelsStatus).filter(
+    (m) => m?.loaded === true || m?.is_loaded === true || m?.state === "loaded",
+  ).length;
+  const nestedStatsModels = Array.isArray(stats?.active_models?.models)
+    ? stats.active_models.models.length
+    : null;
+  const statsPressureBytes = readFiniteNumber(
+    stats?.active_models?.memory_pressure?.current_bytes,
+  );
+  const nativeKernelActive =
+    customKernelsActive !== null
+      ? customKernelsActive
+      : stats
+        ? Boolean(
             stats.native_kernel_status?.enabled ??
             stats.native_kernel_status?.available ??
             false,
-          ),
-        }
-      : null,
-    activity: activity
-      ? {
-          activeRequests: Number(activity.active_requests ?? 0),
-          completedRequests: Number(activity.completed_requests ?? 0),
-          totalGeneratedTokens: Number(activity.total_generated_tokens ?? 0),
-        }
-      : null,
+          )
+        : null;
+
+  return {
+    telemetry: {
+      healthEndpointOk: healthResp.ok,
+      apiStatus: apiStatus
+        ? {
+            nativeKernelActive: customKernelsActive,
+            customKernels:
+              apiStatus.custom_kernels &&
+              typeof apiStatus.custom_kernels === "object"
+                ? Object.keys(apiStatus.custom_kernels)
+                : null,
+            anePrefill: sanitizeAnePrefill(apiStatus.ane_prefill),
+            modelsLoaded:
+              apiModelsLoaded ??
+              (statusLoadedCount > 0 ? statusLoadedCount : null),
+          }
+        : null,
+      stats: stats
+        ? {
+            cacheEfficiency: normalizeUnitRatio(
+              stats.cache_efficiency ?? stats.cache_hit_ratio ?? 0,
+            ),
+            avgPrefillTps: Number(stats.avg_prefill_tps ?? 0),
+            avgGenerationTps: Number(stats.avg_generation_tps ?? 0),
+            preflightRejections: Number(stats.preflight_rejections ?? 0),
+            loadedModels: Number(
+              stats.loaded_models ??
+                stats.loaded_model_count ??
+                nestedStatsModels ??
+                apiModelsLoaded ??
+                statusLoadedCount ??
+                0,
+            ),
+            nativeKernelActive: Boolean(nativeKernelActive),
+            ...(statsPressureBytes !== null
+              ? { memoryPressureCurrentBytes: statsPressureBytes }
+              : {}),
+          }
+        : null,
+      activity: decodedActivity,
+    },
+    modelsStatus,
+    nativeKernelActive,
   };
 }
 
@@ -1328,6 +1719,7 @@ export function parseArgs(argv) {
         opts.model = nextValue();
         break;
       case "--embedding-model":
+      case "--embed-model":
         opts.embeddingModel = nextValue();
         break;
       case "--rerank-model":
@@ -1410,7 +1802,10 @@ function normalizeBaseUrl(raw) {
 /** Runs the full Phase 3 benchmark suite in either mock or live endpoint mode. */
 export async function runBenchmark(
   opts,
-  { sampleVmStat = sampleHostVmStat } = {},
+  {
+    sampleVmStat = sampleHostVmStat,
+    sampleProcessRssBytes = sampleOMLXProcessRssBytes,
+  } = {},
 ) {
   let mockServer = null;
   const isMock = Boolean(opts.mock);
@@ -1468,6 +1863,25 @@ export async function runBenchmark(
         )?.id ?? "";
     }
 
+    let pinnedRetrievalEarly = false;
+    if (!isMock && opts.apiKey && (embeddingModel || rerankModel)) {
+      if (embeddingModel) {
+        await bestEffortPinModel({
+          baseUrl,
+          apiKey: opts.apiKey,
+          modelId: embeddingModel,
+        });
+      }
+      if (rerankModel) {
+        await bestEffortPinModel({
+          baseUrl,
+          apiKey: opts.apiKey,
+          modelId: rerankModel,
+        });
+      }
+      pinnedRetrievalEarly = true;
+    }
+
     const ttftAndCache = await measureTtftAndCache({
       baseUrl,
       modelId,
@@ -1488,17 +1902,23 @@ export async function runBenchmark(
       embeddingModel,
       rerankModel,
       apiKey: opts.apiKey,
+      isMock,
+      skipPin: pinnedRetrievalEarly,
     });
-    const telemetry = await fetchSanitizedOMLXTelemetry({
-      baseUrl,
-      apiKey: opts.apiKey,
-    });
+    const { telemetry, modelsStatus, nativeKernelActive } =
+      await fetchSanitizedOMLXTelemetry({
+        baseUrl,
+        apiKey: opts.apiKey,
+      });
     const vmAfter = isMock ? null : sampleVmStat();
     const memorySafety = evaluate24GBMemorySafety({
       modelsData,
+      modelsStatus,
+      telemetry,
       vmBefore,
       vmAfter,
       isMock,
+      sampleProcessRssBytes,
     });
 
     const throughput = {
@@ -1508,7 +1928,8 @@ export async function runBenchmark(
         ttftAndCache.prefillTokPerSec || telemetry.stats?.avgPrefillTps || 0,
       quantization:
         opts.quantization || (isMock ? "oQ4e-affine4" : "unspecified"),
-      nativeKernelActive: telemetry.stats?.nativeKernelActive ?? null,
+      nativeKernelActive:
+        nativeKernelActive ?? telemetry.stats?.nativeKernelActive ?? null,
       passed:
         (ttftAndCache.decodeTokPerSec ||
           telemetry.stats?.avgGenerationTps ||
@@ -1584,10 +2005,11 @@ export async function runBenchmark(
   }
 }
 
-const isMain =
+const isMain = Boolean(
   process.argv[1] &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(fileURLToPath(import.meta.url));
+  canonicalPath(process.argv[1]) ===
+    canonicalPath(fileURLToPath(import.meta.url)),
+);
 
 if (isMain) {
   try {

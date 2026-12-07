@@ -1,8 +1,13 @@
 import { memoryLogger } from "./run-telemetry.js";
+import {
+  isExplicitlyDisabledFlag,
+  OMLXDescriptorWatcher,
+  type OMLXRuntimeDescriptor,
+} from "./local-retrieval-client.js";
 import { truncateUtf16 } from "../text-truncate.js";
 
 export const DEFAULT_LOCAL_DECISION_MODEL = "clef-flash-4bit";
-export const DEFAULT_LOCAL_DECISION_TIMEOUT_MS = 1_500;
+export const DEFAULT_LOCAL_DECISION_TIMEOUT_MS = 4_000;
 export const DEFAULT_LOCAL_DECISION_CONCURRENCY = 2;
 export const DEFAULT_LOCAL_DECISION_BREAKER_THRESHOLD = 3;
 export const DEFAULT_LOCAL_DECISION_BREAKER_COOLDOWN_MS = 30_000;
@@ -120,7 +125,7 @@ export interface SystemOneResponse {
 
 export interface LocalDecisionConfig {
   enabled: boolean;
-  baseUrl: string;
+  baseUrl?: string;
   apiKey?: string;
   decisionModel?: string;
   timeoutMs?: number;
@@ -128,6 +133,10 @@ export interface LocalDecisionConfig {
   circuitBreakerThreshold?: number;
   circuitBreakerCooldownMs?: number;
   allowRemoteHost?: boolean;
+  /** Optional path to the daemon-written `omlx-runtime.json` v1 descriptor. */
+  descriptorFile?: string;
+  /** Minimum cooldown (ms) between lazy `mtime` stat checks on `descriptorFile`. */
+  descriptorRefreshIntervalMs?: number;
   fetch?: typeof globalThis.fetch;
   now?: () => number;
 }
@@ -493,10 +502,12 @@ function normalizeMemoryProbabilities(answer: SystemOneChoiceAnswer): {
  * without throwing, while a short-lived circuit breaker keeps Memory latency flat.
  */
 export class LocalDecisionClient {
-  readonly enabled: boolean;
-  readonly baseUrl: string | undefined;
-  readonly decisionModel: string;
-  readonly #apiKey: string | undefined;
+  readonly #configEnabled: boolean;
+  readonly #hasStaticBaseUrl: boolean;
+  readonly #staticBaseUrl: string | undefined;
+  readonly #staticApiKey: string | undefined;
+  readonly #staticDecisionModel: string | undefined;
+  readonly #descriptorWatcher: OMLXDescriptorWatcher | undefined;
   readonly #timeoutMs: number;
   readonly #maxConcurrency: number;
   readonly #breakerThreshold: number;
@@ -504,18 +515,34 @@ export class LocalDecisionClient {
   readonly #fetch: typeof globalThis.fetch;
   readonly #now: () => number;
 
+  #enabled = false;
+  #baseUrl: string | undefined;
+  #apiKey: string | undefined;
+  #decisionModel: string = DEFAULT_LOCAL_DECISION_MODEL;
   #consecutiveFailures = 0;
   #circuitOpenUntil = 0;
 
   constructor(config: LocalDecisionConfig) {
-    this.baseUrl = normalizeLoopbackBaseUrl(
-      config.baseUrl,
-      config.allowRemoteHost === true,
-    );
-    this.enabled = Boolean(config.enabled && this.baseUrl);
-    this.decisionModel =
-      config.decisionModel?.trim() || DEFAULT_LOCAL_DECISION_MODEL;
-    this.#apiKey = config.apiKey?.trim() || undefined;
+    this.#now = config.now ?? Date.now;
+    this.#fetch = config.fetch ?? globalThis.fetch;
+    this.#configEnabled = Boolean(config.enabled);
+    const allowRemoteHost = config.allowRemoteHost === true;
+    this.#hasStaticBaseUrl = Boolean(config.baseUrl?.trim());
+    this.#staticBaseUrl = config.baseUrl
+      ? normalizeLoopbackBaseUrl(config.baseUrl, allowRemoteHost)
+      : undefined;
+    this.#staticApiKey = config.apiKey?.trim() || undefined;
+    this.#staticDecisionModel = config.decisionModel?.trim() || undefined;
+    const descriptorPath = config.descriptorFile?.trim();
+    this.#descriptorWatcher = descriptorPath
+      ? new OMLXDescriptorWatcher({
+          descriptorPath,
+          allowRemoteHost,
+          refreshIntervalMs: config.descriptorRefreshIntervalMs,
+          now: this.#now,
+        })
+      : undefined;
+
     this.#timeoutMs = Math.max(
       50,
       Math.trunc(config.timeoutMs ?? DEFAULT_LOCAL_DECISION_TIMEOUT_MS),
@@ -541,8 +568,75 @@ export class LocalDecisionClient {
           DEFAULT_LOCAL_DECISION_BREAKER_COOLDOWN_MS,
       ),
     );
-    this.#fetch = config.fetch ?? globalThis.fetch;
-    this.#now = config.now ?? Date.now;
+
+    if (this.#descriptorWatcher) {
+      this.#applyDescriptor(this.#descriptorWatcher.refresh(true).descriptor);
+    } else {
+      this.#baseUrl = this.#staticBaseUrl;
+      this.#apiKey = this.#staticApiKey;
+      this.#decisionModel =
+        this.#staticDecisionModel || DEFAULT_LOCAL_DECISION_MODEL;
+      this.#enabled = Boolean(this.#configEnabled && this.#baseUrl);
+    }
+  }
+
+  #maybeRefreshDescriptor(): void {
+    if (!this.#descriptorWatcher) return;
+    const { changed, descriptor } = this.#descriptorWatcher.refresh(false);
+    if (changed) {
+      this.#applyDescriptor(descriptor);
+      this.resetCircuit();
+    }
+  }
+
+  #applyDescriptor(descriptor: OMLXRuntimeDescriptor | undefined): void {
+    if (!descriptor) {
+      if (this.#staticBaseUrl && this.#staticDecisionModel) {
+        this.#baseUrl = this.#staticBaseUrl;
+        this.#apiKey = this.#staticApiKey;
+        this.#decisionModel = this.#staticDecisionModel;
+        this.#enabled = this.#configEnabled;
+      } else {
+        this.#baseUrl = undefined;
+        this.#apiKey = undefined;
+        this.#decisionModel =
+          this.#staticDecisionModel || DEFAULT_LOCAL_DECISION_MODEL;
+        this.#enabled = false;
+      }
+      return;
+    }
+
+    this.#baseUrl = this.#hasStaticBaseUrl
+      ? this.#staticBaseUrl
+      : descriptor.baseUrl;
+    this.#apiKey = this.#staticApiKey ?? descriptor.apiKey;
+    const resolvedModel =
+      this.#staticDecisionModel ??
+      descriptor.decisionModel ??
+      descriptor.chatModel;
+    this.#decisionModel = resolvedModel ?? DEFAULT_LOCAL_DECISION_MODEL;
+    this.#enabled = Boolean(
+      this.#configEnabled && this.#baseUrl && resolvedModel,
+    );
+  }
+
+  get enabled(): boolean {
+    this.#maybeRefreshDescriptor();
+    return this.#enabled;
+  }
+
+  get baseUrl(): string | undefined {
+    this.#maybeRefreshDescriptor();
+    return this.#baseUrl;
+  }
+
+  get decisionModel(): string {
+    this.#maybeRefreshDescriptor();
+    return this.#decisionModel;
+  }
+
+  get timeoutMs(): number {
+    return this.#timeoutMs;
   }
 
   isCircuitOpen(): boolean {
@@ -566,7 +660,11 @@ export class LocalDecisionClient {
   async evaluateSystemOne(
     request: SystemOneRequest,
   ): Promise<SystemOneResponse | null> {
-    if (!this.enabled || !this.baseUrl || this.isCircuitOpen()) {
+    this.#maybeRefreshDescriptor();
+    const baseUrl = this.#baseUrl;
+    const apiKey = this.#apiKey;
+    const decisionModel = this.#decisionModel;
+    if (!this.#enabled || !baseUrl || this.isCircuitOpen()) {
       return null;
     }
     const questionNames = Object.keys(request.questions);
@@ -578,17 +676,17 @@ export class LocalDecisionClient {
       "Content-Type": "application/json",
       [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF,
     };
-    if (this.#apiKey) {
-      headers.Authorization = `Bearer ${this.#apiKey}`;
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
     }
 
     let rawPayload: RawSystemOnePayload;
     try {
-      const response = await this.#fetch(`${this.baseUrl}/v1/systemone`, {
+      const response = await this.#fetch(`${baseUrl}/v1/systemone`, {
         method: "POST",
         headers,
         body: JSON.stringify({
-          model: request.model?.trim() || this.decisionModel,
+          model: request.model?.trim() || decisionModel,
           state: request.state,
           questions: request.questions,
         }),
@@ -860,35 +958,56 @@ export class LocalDecisionClient {
 }
 
 /**
- * Builds a LocalDecisionClient from environment variables when enabled and
- * configured with a valid loopback oMLX URL. Falls back to
- * `MEMORY_LOCAL_RETRIEVAL_BASE_URL` / `MEMORY_LOCAL_RETRIEVAL_API_KEY` when
- * dedicated decision variables are omitted so a single oMLX server can serve
- * embeddings, rerank, and `/v1/systemone` together. Returns `undefined` when off.
+ * Builds a LocalDecisionClient from environment variables or auto-discovers
+ * the daemon-managed `omlx-runtime.json` v1 descriptor at
+ * `MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE` (falling back from `decision_model` to
+ * `chat_model` so `/v1/systemone` reuses the already-loaded local LLM with zero
+ * extra RAM) unless `MEMORY_LOCAL_DECISION_ENABLED` is explicitly false/0.
  */
 export function createLocalDecisionClientFromEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
 ): LocalDecisionClient | undefined {
-  const enabled = parseEnabledFlag(environment.MEMORY_LOCAL_DECISION_ENABLED);
+  if (isExplicitlyDisabledFlag(environment.MEMORY_LOCAL_DECISION_ENABLED)) {
+    return undefined;
+  }
+  const explicitEnabled = parseEnabledFlag(
+    environment.MEMORY_LOCAL_DECISION_ENABLED,
+  );
   const baseUrl =
     environment.MEMORY_LOCAL_DECISION_BASE_URL?.trim() ||
     environment.MEMORY_LOCAL_RETRIEVAL_BASE_URL?.trim() ||
     "";
-  if (!enabled || !baseUrl) {
-    return undefined;
-  }
+  const descriptorFile =
+    environment.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim() ?? "";
   const timeoutMs = parsePositiveInt(
     environment.MEMORY_LOCAL_DECISION_TIMEOUT_MS,
     DEFAULT_LOCAL_DECISION_TIMEOUT_MS,
   );
-  const client = new LocalDecisionClient({
-    enabled: true,
-    baseUrl,
-    apiKey:
-      environment.MEMORY_LOCAL_DECISION_API_KEY ??
-      environment.MEMORY_LOCAL_RETRIEVAL_API_KEY,
-    decisionModel: environment.MEMORY_LOCAL_DECISION_MODEL,
-    timeoutMs,
-  });
-  return client.enabled ? client : undefined;
+  const apiKey =
+    environment.MEMORY_LOCAL_DECISION_API_KEY ??
+    environment.MEMORY_LOCAL_RETRIEVAL_API_KEY;
+
+  if (explicitEnabled && baseUrl) {
+    const client = new LocalDecisionClient({
+      enabled: true,
+      baseUrl,
+      apiKey,
+      decisionModel: environment.MEMORY_LOCAL_DECISION_MODEL,
+      timeoutMs,
+    });
+    return client.enabled ? client : undefined;
+  }
+
+  if (descriptorFile) {
+    return new LocalDecisionClient({
+      enabled: true,
+      ...(baseUrl ? { baseUrl } : {}),
+      descriptorFile,
+      apiKey,
+      decisionModel: environment.MEMORY_LOCAL_DECISION_MODEL,
+      timeoutMs,
+    });
+  }
+
+  return undefined;
 }

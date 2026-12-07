@@ -1,11 +1,21 @@
+import { lstatSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { truncateUtf16 } from "../text-truncate.js";
 import { memoryLogger } from "./run-telemetry.js";
 
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = "Qwen3-Embedding-0.6B";
 export const DEFAULT_LOCAL_RERANK_MODEL = "Qwen3-Reranker-0.6B";
 export const DEFAULT_LOCAL_EMBEDDING_DIMENSIONS = 1024;
-export const DEFAULT_LOCAL_EMBED_TIMEOUT_MS = 1_500;
-export const DEFAULT_LOCAL_RERANK_TIMEOUT_MS = 1_500;
+/** Default timeout for batch embedding writes (e.g. indexing / backfill). */
+export const DEFAULT_LOCAL_EMBED_TIMEOUT_MS = 10_000;
+/** Default timeout for interactive single-query embeddings. */
+export const DEFAULT_LOCAL_QUERY_EMBED_TIMEOUT_MS = 4_000;
+/** Default timeout for interactive `/v1/rerank` calls. */
+export const DEFAULT_LOCAL_RERANK_TIMEOUT_MS = 4_000;
+/** Minimum interval between lazy `mtime` checks on `omlx-runtime.json`. */
+export const DEFAULT_OMLX_DESCRIPTOR_REFRESH_INTERVAL_MS = 5_000;
+const MAX_OMLX_DESCRIPTOR_BYTES = 64 * 1024;
+const MAX_OMLX_API_KEY_FILE_BYTES = 8 * 1024;
 /**
  * Tuned for 24 GB Apple Silicon unified memory Macs running an active chat LLM
  * alongside pinned 0.6B retrieval models (~1.3 GiB combined): capping batch size
@@ -39,14 +49,26 @@ class ResponseTooLargeError extends Error {
 const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
 const OMLX_CACHE_STORE_OFF = "off";
 
+export interface OMLXRuntimeDescriptor {
+  version: 1;
+  baseUrl: string;
+  apiKey?: string;
+  chatModel?: string;
+  embeddingModel?: string;
+  rerankModel?: string;
+  decisionModel?: string;
+  updatedAt?: string;
+}
+
 export interface LocalRetrievalConfig {
   enabled: boolean;
-  baseUrl: string;
+  baseUrl?: string;
   apiKey?: string;
   embeddingModel?: string;
   rerankModel?: string | null;
   embeddingDimensions?: number;
   embedTimeoutMs?: number;
+  queryEmbedTimeoutMs?: number;
   rerankTimeoutMs?: number;
   maxBatchSize?: number;
   maxInputChars?: number;
@@ -56,6 +78,10 @@ export interface LocalRetrievalConfig {
   circuitBreakerThreshold?: number;
   circuitBreakerCooldownMs?: number;
   allowRemoteHost?: boolean;
+  /** Optional path to the daemon-written `omlx-runtime.json` v1 descriptor. */
+  descriptorFile?: string;
+  /** Minimum cooldown (ms) between lazy `mtime` stat checks on `descriptorFile`. */
+  descriptorRefreshIntervalMs?: number;
   fetch?: typeof globalThis.fetch;
   now?: () => number;
 }
@@ -86,6 +112,7 @@ export interface LocalRetrievalStats {
   maxInputChars: number;
   maxRerankDocChars: number;
   embedTimeoutMs: number;
+  queryEmbedTimeoutMs: number;
   rerankTimeoutMs: number;
 }
 
@@ -222,15 +249,14 @@ async function readBoundedJson<T>(
   return (await response.json()) as T;
 }
 
-function parsePositiveInt(
+function parseOptionalPositiveInt(
   raw: string | undefined,
-  fallback: number,
   min = 1,
   max = 120_000,
-): number {
-  if (!raw?.trim()) return fallback;
+): number | undefined {
+  if (!raw?.trim()) return undefined;
   const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  if (!Number.isFinite(parsed) || parsed < min) return undefined;
   return Math.min(parsed, max);
 }
 
@@ -238,6 +264,301 @@ function parseEnabledFlag(raw: string | undefined): boolean {
   if (!raw) return false;
   const normalized = raw.trim().toLowerCase();
   return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+/** Returns true when an env toggle explicitly disables a local oMLX client. */
+export function isExplicitlyDisabledFlag(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return (
+    normalized === "0" ||
+    normalized === "false" ||
+    normalized === "no" ||
+    normalized === "off"
+  );
+}
+
+function normalizeOptionalString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeRerankModel(
+  value: string | null | undefined,
+): string | undefined {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "off") return undefined;
+  return trimmed;
+}
+
+function readSafeApiKeyFile(keyFilePath: string): {
+  apiKey?: string;
+  mtimeMs: number;
+  size: number;
+} {
+  if (!path.isAbsolute(keyFilePath)) {
+    return { mtimeMs: -1, size: -1 };
+  }
+  try {
+    const stat = lstatSync(keyFilePath);
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_API_KEY_FILE_BYTES
+    ) {
+      return { mtimeMs: -1, size: -1 };
+    }
+    const apiKey = readFileSync(keyFilePath, "utf8").trim() || undefined;
+    return { apiKey, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return { mtimeMs: -1, size: -1 };
+  }
+}
+
+function sameDescriptor(
+  left: OMLXRuntimeDescriptor | undefined,
+  right: OMLXRuntimeDescriptor | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.version === right.version &&
+    left.baseUrl === right.baseUrl &&
+    left.apiKey === right.apiKey &&
+    left.chatModel === right.chatModel &&
+    left.embeddingModel === right.embeddingModel &&
+    left.rerankModel === right.rerankModel &&
+    left.decisionModel === right.decisionModel
+  );
+}
+
+function parseOMLXDescriptorContent(
+  rawText: string,
+  allowRemoteHost: boolean,
+): {
+  descriptor?: OMLXRuntimeDescriptor;
+  apiKeyFile?: string;
+  apiKeyFileMtimeMs: number;
+  apiKeyFileSize: number;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.version !== 1) {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+  const rawBaseUrl = normalizeOptionalString(record.base_url);
+  if (!rawBaseUrl) {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+  const baseUrl = normalizeLoopbackBaseUrl(rawBaseUrl, allowRemoteHost);
+  if (!baseUrl) {
+    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+  }
+
+  let apiKey = normalizeOptionalString(record.api_key);
+  let apiKeyFile: string | undefined;
+  let apiKeyFileMtimeMs = -1;
+  let apiKeyFileSize = -1;
+  if (!apiKey) {
+    const candidateKeyFile = normalizeOptionalString(record.api_key_file);
+    if (candidateKeyFile) {
+      apiKeyFile = candidateKeyFile;
+      const keyResult = readSafeApiKeyFile(candidateKeyFile);
+      apiKey = keyResult.apiKey;
+      apiKeyFileMtimeMs = keyResult.mtimeMs;
+      apiKeyFileSize = keyResult.size;
+    }
+  }
+
+  const chatModel = normalizeOptionalString(record.chat_model);
+  const embeddingModel = normalizeOptionalString(record.embedding_model);
+  const rerankModel = normalizeOptionalString(record.rerank_model);
+  const decisionModel = normalizeOptionalString(record.decision_model);
+  const updatedAt = normalizeOptionalString(record.updated_at);
+
+  return {
+    descriptor: {
+      version: 1,
+      baseUrl,
+      ...(apiKey ? { apiKey } : {}),
+      ...(chatModel ? { chatModel } : {}),
+      ...(embeddingModel ? { embeddingModel } : {}),
+      ...(rerankModel ? { rerankModel } : {}),
+      ...(decisionModel ? { decisionModel } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
+    },
+    apiKeyFile,
+    apiKeyFileMtimeMs,
+    apiKeyFileSize,
+  };
+}
+
+/**
+ * Reads and validates the shared v1 `omlx-runtime.json` descriptor written by
+ * `local-daemon`. Returns `undefined` silently when missing, invalid, or non-loopback.
+ */
+export function readOMLXRuntimeDescriptor(
+  descriptorPath: string,
+  allowRemoteHost = false,
+): OMLXRuntimeDescriptor | undefined {
+  const trimmed = descriptorPath.trim();
+  if (!trimmed) return undefined;
+  try {
+    const stat = lstatSync(trimmed);
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
+    ) {
+      return undefined;
+    }
+    const raw = readFileSync(trimmed, "utf8");
+    return parseOMLXDescriptorContent(raw, allowRemoteHost).descriptor;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Lightweight cooldown-gated `mtime` watcher for `omlx-runtime.json` so both
+ * `LocalRetrievalClient` and `LocalDecisionClient` pick up late daemon startup,
+ * port/key rotation, or shutdown without per-query disk churn.
+ */
+export class OMLXDescriptorWatcher {
+  readonly #descriptorPath: string;
+  readonly #allowRemoteHost: boolean;
+  readonly #refreshIntervalMs: number;
+  readonly #now: () => number;
+
+  #lastCheckAt = -1;
+  #lastMtimeMs = -1;
+  #lastSize = -1;
+  #lastApiKeyFile: string | undefined;
+  #lastApiKeyFileMtimeMs = -1;
+  #lastApiKeyFileSize = -1;
+  #descriptor: OMLXRuntimeDescriptor | undefined;
+
+  constructor(options: {
+    descriptorPath: string;
+    allowRemoteHost?: boolean;
+    refreshIntervalMs?: number;
+    now?: () => number;
+  }) {
+    this.#descriptorPath = options.descriptorPath.trim();
+    this.#allowRemoteHost = options.allowRemoteHost === true;
+    this.#refreshIntervalMs = Math.max(
+      0,
+      Math.trunc(
+        options.refreshIntervalMs ??
+          DEFAULT_OMLX_DESCRIPTOR_REFRESH_INTERVAL_MS,
+      ),
+    );
+    this.#now = options.now ?? Date.now;
+  }
+
+  refresh(force = false): {
+    changed: boolean;
+    descriptor: OMLXRuntimeDescriptor | undefined;
+  } {
+    const now = this.#now();
+    if (
+      !force &&
+      this.#lastCheckAt >= 0 &&
+      now - this.#lastCheckAt < this.#refreshIntervalMs
+    ) {
+      return { changed: false, descriptor: this.#descriptor };
+    }
+    this.#lastCheckAt = now;
+
+    const previous = this.#descriptor;
+    let stat;
+    try {
+      stat = lstatSync(this.#descriptorPath);
+    } catch {
+      this.#clear();
+      return { changed: previous !== undefined, descriptor: undefined };
+    }
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
+    ) {
+      this.#clear();
+      return { changed: previous !== undefined, descriptor: undefined };
+    }
+
+    if (stat.mtimeMs === this.#lastMtimeMs && stat.size === this.#lastSize) {
+      if (this.#lastApiKeyFile && this.#descriptor) {
+        let keyMtimeMs = -1;
+        let keySize = -1;
+        try {
+          const keyStat = lstatSync(this.#lastApiKeyFile);
+          if (
+            !keyStat.isSymbolicLink() &&
+            keyStat.isFile() &&
+            keyStat.size > 0 &&
+            keyStat.size <= MAX_OMLX_API_KEY_FILE_BYTES
+          ) {
+            keyMtimeMs = keyStat.mtimeMs;
+            keySize = keyStat.size;
+          }
+        } catch {
+          keyMtimeMs = -1;
+          keySize = -1;
+        }
+        if (
+          keyMtimeMs === this.#lastApiKeyFileMtimeMs &&
+          keySize === this.#lastApiKeyFileSize
+        ) {
+          return { changed: false, descriptor: this.#descriptor };
+        }
+      } else {
+        return { changed: false, descriptor: this.#descriptor };
+      }
+    }
+
+    let raw: string;
+    try {
+      raw = readFileSync(this.#descriptorPath, "utf8");
+    } catch {
+      this.#clear();
+      return { changed: previous !== undefined, descriptor: undefined };
+    }
+    this.#lastMtimeMs = stat.mtimeMs;
+    this.#lastSize = stat.size;
+    const parsed = parseOMLXDescriptorContent(raw, this.#allowRemoteHost);
+    this.#descriptor = parsed.descriptor;
+    this.#lastApiKeyFile = parsed.apiKeyFile;
+    this.#lastApiKeyFileMtimeMs = parsed.apiKeyFileMtimeMs;
+    this.#lastApiKeyFileSize = parsed.apiKeyFileSize;
+    return {
+      changed: !sameDescriptor(previous, this.#descriptor),
+      descriptor: this.#descriptor,
+    };
+  }
+
+  #clear(): void {
+    this.#lastMtimeMs = -1;
+    this.#lastSize = -1;
+    this.#lastApiKeyFile = undefined;
+    this.#lastApiKeyFileMtimeMs = -1;
+    this.#lastApiKeyFileSize = -1;
+    this.#descriptor = undefined;
+  }
 }
 
 /** Formats a validated float vector into a PostgreSQL halfvec/vector literal. */
@@ -263,14 +584,18 @@ export function formatHalfvecLiteral(vector: readonly number[]): string {
  * short-lived circuit breaker so keyword retrieval stays instantaneous.
  */
 export class LocalRetrievalClient {
-  readonly enabled: boolean;
-  readonly baseUrl: string | undefined;
-  readonly embeddingModel: string;
-  readonly rerankModel: string | undefined;
   readonly embeddingDimensions: number;
   readonly rerankCandidateLimit: number;
-  readonly #apiKey: string | undefined;
+  readonly #configEnabled: boolean;
+  readonly #hasStaticBaseUrl: boolean;
+  readonly #staticBaseUrl: string | undefined;
+  readonly #staticApiKey: string | undefined;
+  readonly #staticEmbeddingModel: string | undefined;
+  readonly #hasStaticRerankOverride: boolean;
+  readonly #staticRerankModel: string | undefined;
+  readonly #descriptorWatcher: OMLXDescriptorWatcher | undefined;
   readonly #embedTimeoutMs: number;
+  readonly #queryEmbedTimeoutMs: number;
   readonly #rerankTimeoutMs: number;
   readonly #maxBatchSize: number;
   readonly #maxInputChars: number;
@@ -281,28 +606,40 @@ export class LocalRetrievalClient {
   readonly #fetch: typeof globalThis.fetch;
   readonly #now: () => number;
 
+  #enabled = false;
+  #baseUrl: string | undefined;
+  #apiKey: string | undefined;
+  #embeddingModel: string = DEFAULT_LOCAL_EMBEDDING_MODEL;
+  #hasEmbeddingModel = false;
+  #rerankModel: string | undefined;
   #consecutiveFailures = 0;
   #circuitOpenUntil = 0;
   #inFlight = 0;
 
   constructor(config: LocalRetrievalConfig) {
-    this.baseUrl = normalizeLoopbackBaseUrl(
-      config.baseUrl,
-      config.allowRemoteHost === true,
-    );
-    this.enabled = Boolean(config.enabled && this.baseUrl);
-    this.embeddingModel =
-      config.embeddingModel?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL;
-    const rawRerank =
-      config.rerankModel === undefined
-        ? DEFAULT_LOCAL_RERANK_MODEL
-        : (config.rerankModel ?? "").trim();
-    this.rerankModel =
-      rawRerank &&
-      rawRerank.toLowerCase() !== "none" &&
-      rawRerank.toLowerCase() !== "off"
-        ? rawRerank
-        : undefined;
+    this.#now = config.now ?? Date.now;
+    this.#fetch = config.fetch ?? globalThis.fetch;
+    this.#configEnabled = Boolean(config.enabled);
+    const allowRemoteHost = config.allowRemoteHost === true;
+    this.#hasStaticBaseUrl = Boolean(config.baseUrl?.trim());
+    this.#staticBaseUrl = config.baseUrl
+      ? normalizeLoopbackBaseUrl(config.baseUrl, allowRemoteHost)
+      : undefined;
+    this.#staticApiKey = config.apiKey?.trim() || undefined;
+    this.#staticEmbeddingModel = config.embeddingModel?.trim() || undefined;
+    this.#hasStaticRerankOverride = config.rerankModel !== undefined;
+    this.#staticRerankModel = normalizeRerankModel(config.rerankModel);
+
+    const descriptorPath = config.descriptorFile?.trim();
+    this.#descriptorWatcher = descriptorPath
+      ? new OMLXDescriptorWatcher({
+          descriptorPath,
+          allowRemoteHost,
+          refreshIntervalMs: config.descriptorRefreshIntervalMs,
+          now: this.#now,
+        })
+      : undefined;
+
     this.embeddingDimensions = Math.max(
       1,
       Math.trunc(
@@ -315,10 +652,18 @@ export class LocalRetrievalClient {
         config.rerankCandidateLimit ?? DEFAULT_LOCAL_RERANK_CANDIDATE_LIMIT,
       ),
     );
-    this.#apiKey = config.apiKey?.trim() || undefined;
     this.#embedTimeoutMs = Math.max(
       50,
       Math.trunc(config.embedTimeoutMs ?? DEFAULT_LOCAL_EMBED_TIMEOUT_MS),
+    );
+    this.#queryEmbedTimeoutMs = Math.max(
+      50,
+      Math.trunc(
+        config.queryEmbedTimeoutMs ??
+          (config.embedTimeoutMs !== undefined
+            ? config.embedTimeoutMs
+            : DEFAULT_LOCAL_QUERY_EMBED_TIMEOUT_MS),
+      ),
     );
     this.#rerankTimeoutMs = Math.max(
       50,
@@ -356,16 +701,105 @@ export class LocalRetrievalClient {
         config.circuitBreakerCooldownMs ?? DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
       ),
     );
-    this.#fetch = config.fetch ?? globalThis.fetch;
-    this.#now = config.now ?? Date.now;
+
+    if (this.#descriptorWatcher) {
+      this.#applyDescriptor(this.#descriptorWatcher.refresh(true).descriptor);
+    } else {
+      this.#baseUrl = this.#staticBaseUrl;
+      this.#apiKey = this.#staticApiKey;
+      this.#embeddingModel =
+        this.#staticEmbeddingModel || DEFAULT_LOCAL_EMBEDDING_MODEL;
+      this.#hasEmbeddingModel = Boolean(this.#embeddingModel);
+      this.#rerankModel = this.#hasStaticRerankOverride
+        ? this.#staticRerankModel
+        : DEFAULT_LOCAL_RERANK_MODEL;
+      this.#enabled = Boolean(this.#configEnabled && this.#baseUrl);
+    }
+  }
+
+  #maybeRefreshDescriptor(): void {
+    if (!this.#descriptorWatcher) return;
+    const { changed, descriptor } = this.#descriptorWatcher.refresh(false);
+    if (changed) {
+      this.#applyDescriptor(descriptor);
+      this.resetCircuit();
+    }
+  }
+
+  #applyDescriptor(descriptor: OMLXRuntimeDescriptor | undefined): void {
+    if (!descriptor) {
+      if (this.#staticBaseUrl) {
+        this.#baseUrl = this.#staticBaseUrl;
+        this.#apiKey = this.#staticApiKey;
+        this.#embeddingModel =
+          this.#staticEmbeddingModel || DEFAULT_LOCAL_EMBEDDING_MODEL;
+        this.#hasEmbeddingModel = Boolean(this.#staticEmbeddingModel);
+        this.#rerankModel = this.#hasStaticRerankOverride
+          ? this.#staticRerankModel
+          : undefined;
+        this.#enabled = Boolean(
+          this.#configEnabled &&
+          this.#baseUrl &&
+          (this.#hasEmbeddingModel || this.#rerankModel),
+        );
+      } else {
+        this.#baseUrl = undefined;
+        this.#apiKey = undefined;
+        this.#embeddingModel =
+          this.#staticEmbeddingModel || DEFAULT_LOCAL_EMBEDDING_MODEL;
+        this.#hasEmbeddingModel = false;
+        this.#rerankModel = undefined;
+        this.#enabled = false;
+      }
+      return;
+    }
+
+    this.#baseUrl = this.#hasStaticBaseUrl
+      ? this.#staticBaseUrl
+      : descriptor.baseUrl;
+    this.#apiKey = this.#staticApiKey ?? descriptor.apiKey;
+    const resolvedEmbedding =
+      this.#staticEmbeddingModel ?? descriptor.embeddingModel;
+    this.#hasEmbeddingModel = Boolean(resolvedEmbedding);
+    this.#embeddingModel = resolvedEmbedding ?? DEFAULT_LOCAL_EMBEDDING_MODEL;
+    this.#rerankModel = this.#hasStaticRerankOverride
+      ? this.#staticRerankModel
+      : normalizeRerankModel(descriptor.rerankModel);
+    this.#enabled = Boolean(
+      this.#configEnabled &&
+      this.#baseUrl &&
+      (this.#hasEmbeddingModel || this.#rerankModel),
+    );
+  }
+
+  get enabled(): boolean {
+    this.#maybeRefreshDescriptor();
+    return this.#enabled;
+  }
+
+  get baseUrl(): string | undefined {
+    this.#maybeRefreshDescriptor();
+    return this.#baseUrl;
+  }
+
+  get embeddingModel(): string {
+    this.#maybeRefreshDescriptor();
+    return this.#embeddingModel;
+  }
+
+  get rerankModel(): string | undefined {
+    this.#maybeRefreshDescriptor();
+    return this.#rerankModel;
   }
 
   get embeddingEnabled(): boolean {
-    return this.enabled && Boolean(this.embeddingModel);
+    this.#maybeRefreshDescriptor();
+    return this.#enabled && this.#hasEmbeddingModel;
   }
 
   get rerankEnabled(): boolean {
-    return this.enabled && Boolean(this.rerankModel);
+    this.#maybeRefreshDescriptor();
+    return this.#enabled && Boolean(this.#rerankModel);
   }
 
   get maxBatchSize(): number {
@@ -373,10 +807,11 @@ export class LocalRetrievalClient {
   }
 
   getStats(): LocalRetrievalStats {
+    this.#maybeRefreshDescriptor();
     return {
-      enabled: this.enabled,
-      embeddingEnabled: this.embeddingEnabled,
-      rerankEnabled: this.rerankEnabled,
+      enabled: this.#enabled,
+      embeddingEnabled: this.#enabled && this.#hasEmbeddingModel,
+      rerankEnabled: this.#enabled && Boolean(this.#rerankModel),
       circuitOpen: this.isCircuitOpen(),
       consecutiveFailures: this.#consecutiveFailures,
       inFlight: this.#inFlight,
@@ -384,6 +819,7 @@ export class LocalRetrievalClient {
       maxInputChars: this.#maxInputChars,
       maxRerankDocChars: this.#maxRerankDocChars,
       embedTimeoutMs: this.#embedTimeoutMs,
+      queryEmbedTimeoutMs: this.#queryEmbedTimeoutMs,
       rerankTimeoutMs: this.#rerankTimeoutMs,
     };
   }
@@ -408,9 +844,14 @@ export class LocalRetrievalClient {
     options?: LocalRetrievalCallOptions,
   ): Promise<number[][] | null> {
     if (texts.length === 0) return [];
+    this.#maybeRefreshDescriptor();
+    const baseUrl = this.#baseUrl;
+    const embeddingModel = this.#embeddingModel;
+    const apiKey = this.#apiKey;
     if (
-      !this.embeddingEnabled ||
-      !this.baseUrl ||
+      !this.#enabled ||
+      !this.#hasEmbeddingModel ||
+      !baseUrl ||
       this.isCircuitOpen() ||
       options?.signal?.aborted
     ) {
@@ -428,7 +869,13 @@ export class LocalRetrievalClient {
     for (let offset = 0; offset < bounded.length; offset += batchSize) {
       if (options?.signal?.aborted || this.isCircuitOpen()) return null;
       const batch = bounded.slice(offset, offset + batchSize);
-      const vectors = await this.#embedBatch(batch, options);
+      const vectors = await this.#embedBatch(
+        batch,
+        baseUrl,
+        embeddingModel,
+        apiKey,
+        options,
+      );
       if (!vectors) return null;
       results.push(...vectors);
     }
@@ -442,7 +889,14 @@ export class LocalRetrievalClient {
   ): Promise<number[] | null> {
     const trimmed = query.trim();
     if (!trimmed) return null;
-    const vectors = await this.embedTexts([trimmed], options);
+    const timeoutMs =
+      options?.timeoutMs !== undefined && options.timeoutMs >= 50
+        ? Math.min(this.#queryEmbedTimeoutMs, Math.trunc(options.timeoutMs))
+        : this.#queryEmbedTimeoutMs;
+    const vectors = await this.embedTexts([trimmed], {
+      ...options,
+      timeoutMs,
+    });
     return vectors?.[0] ?? null;
   }
 
@@ -454,12 +908,16 @@ export class LocalRetrievalClient {
     options?: LocalRetrievalCallOptions,
   ): Promise<RerankResultItem[] | null> {
     if (documents.length === 0) return [];
+    this.#maybeRefreshDescriptor();
+    const baseUrl = this.#baseUrl;
+    const rerankModel = this.#rerankModel;
+    const apiKey = this.#apiKey;
     const trimmedQuery = truncateUtf16(query.trim(), this.#maxInputChars);
     if (
       !trimmedQuery ||
-      !this.rerankEnabled ||
-      !this.baseUrl ||
-      !this.rerankModel ||
+      !this.#enabled ||
+      !baseUrl ||
+      !rerankModel ||
       this.isCircuitOpen() ||
       options?.signal?.aborted
     ) {
@@ -479,15 +937,16 @@ export class LocalRetrievalClient {
     );
 
     const payload = await this.#postJson<RerankResponse>(
-      `${this.baseUrl}/v1/rerank`,
+      `${baseUrl}/v1/rerank`,
       {
-        model: this.rerankModel,
+        model: rerankModel,
         query: trimmedQuery,
         documents: boundedDocs,
         top_n: effectiveTopN,
       },
       timeoutMs,
       "rerank",
+      apiKey,
       options,
     );
     if (!payload) return null;
@@ -537,23 +996,26 @@ export class LocalRetrievalClient {
 
   async #embedBatch(
     batch: readonly string[],
+    baseUrl: string,
+    embeddingModel: string,
+    apiKey: string | undefined,
     options?: LocalRetrievalCallOptions,
   ): Promise<number[][] | null> {
-    if (!this.baseUrl) return null;
     const timeoutMs =
       options?.timeoutMs !== undefined && options.timeoutMs >= 50
         ? Math.min(this.#embedTimeoutMs, Math.trunc(options.timeoutMs))
         : this.#embedTimeoutMs;
     const payload = await this.#postJson<OpenAIEmbeddingResponse>(
-      `${this.baseUrl}/v1/embeddings`,
+      `${baseUrl}/v1/embeddings`,
       {
-        model: this.embeddingModel,
+        model: embeddingModel,
         input: [...batch],
         encoding_format: "float",
         dimensions: this.embeddingDimensions,
       },
       timeoutMs,
       "embeddings",
+      apiKey,
       options,
     );
     if (!payload || !Array.isArray(payload.data)) {
@@ -612,6 +1074,7 @@ export class LocalRetrievalClient {
     body: Record<string, unknown>,
     timeoutMs: number,
     operation: "embeddings" | "rerank",
+    apiKey: string | undefined,
     options?: LocalRetrievalCallOptions,
   ): Promise<T | null> {
     if (options?.signal?.aborted) return null;
@@ -627,8 +1090,8 @@ export class LocalRetrievalClient {
       "Content-Type": "application/json",
       [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF,
     };
-    if (this.#apiKey) {
-      headers.Authorization = `Bearer ${this.#apiKey}`;
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
     }
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const signal = options?.signal
@@ -690,29 +1153,58 @@ export class LocalRetrievalClient {
 }
 
 /**
- * Builds a LocalRetrievalClient from environment settings when enabled and
- * configured with a valid loopback oMLX base URL. Returns undefined otherwise.
+ * Builds a LocalRetrievalClient from environment settings or auto-discovers the
+ * daemon-managed `omlx-runtime.json` v1 descriptor at
+ * `MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE` unless `MEMORY_LOCAL_RETRIEVAL_ENABLED`
+ * is explicitly set to false/0. Returns undefined otherwise.
  */
 export function createLocalRetrievalClientFromEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
 ): LocalRetrievalClient | undefined {
-  const enabled = parseEnabledFlag(environment.MEMORY_LOCAL_RETRIEVAL_ENABLED);
-  const baseUrl = environment.MEMORY_LOCAL_RETRIEVAL_BASE_URL?.trim() ?? "";
-  if (!enabled || !baseUrl) {
+  if (isExplicitlyDisabledFlag(environment.MEMORY_LOCAL_RETRIEVAL_ENABLED)) {
     return undefined;
   }
-  const timeoutMs = parsePositiveInt(
-    environment.MEMORY_LOCAL_RETRIEVAL_TIMEOUT_MS,
-    DEFAULT_LOCAL_EMBED_TIMEOUT_MS,
+  const explicitEnabled = parseEnabledFlag(
+    environment.MEMORY_LOCAL_RETRIEVAL_ENABLED,
   );
-  const client = new LocalRetrievalClient({
-    enabled: true,
-    baseUrl,
-    apiKey: environment.MEMORY_LOCAL_RETRIEVAL_API_KEY,
-    embeddingModel: environment.MEMORY_LOCAL_EMBEDDING_MODEL,
-    rerankModel: environment.MEMORY_LOCAL_RERANK_MODEL,
-    embedTimeoutMs: timeoutMs,
-    rerankTimeoutMs: timeoutMs,
-  });
-  return client.enabled ? client : undefined;
+  const baseUrl = environment.MEMORY_LOCAL_RETRIEVAL_BASE_URL?.trim() ?? "";
+  const descriptorFile =
+    environment.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim() ?? "";
+  const timeoutOverride = parseOptionalPositiveInt(
+    environment.MEMORY_LOCAL_RETRIEVAL_TIMEOUT_MS,
+  );
+  const timeoutConfig =
+    timeoutOverride !== undefined
+      ? {
+          embedTimeoutMs: timeoutOverride,
+          queryEmbedTimeoutMs: timeoutOverride,
+          rerankTimeoutMs: timeoutOverride,
+        }
+      : {};
+
+  if (explicitEnabled && baseUrl) {
+    const client = new LocalRetrievalClient({
+      enabled: true,
+      baseUrl,
+      apiKey: environment.MEMORY_LOCAL_RETRIEVAL_API_KEY,
+      embeddingModel: environment.MEMORY_LOCAL_EMBEDDING_MODEL,
+      rerankModel: environment.MEMORY_LOCAL_RERANK_MODEL,
+      ...timeoutConfig,
+    });
+    return client.enabled ? client : undefined;
+  }
+
+  if (descriptorFile) {
+    return new LocalRetrievalClient({
+      enabled: true,
+      ...(baseUrl ? { baseUrl } : {}),
+      descriptorFile,
+      apiKey: environment.MEMORY_LOCAL_RETRIEVAL_API_KEY,
+      embeddingModel: environment.MEMORY_LOCAL_EMBEDDING_MODEL,
+      rerankModel: environment.MEMORY_LOCAL_RERANK_MODEL,
+      ...timeoutConfig,
+    });
+  }
+
+  return undefined;
 }
