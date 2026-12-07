@@ -70,6 +70,11 @@ export class AgentRunnerDesiredState {
     computerId: string,
     placements: readonly AgentRunnerPlacement[],
     reported: readonly AgentRunnerSnapshot[],
+    isAssignedPlacement?: (
+      computerId: string,
+      tenantId: string,
+      agentId: string,
+    ) => boolean,
   ): void {
     const previous = new Map(
       [...this.#records].filter(
@@ -107,6 +112,11 @@ export class AgentRunnerDesiredState {
       });
     }
     for (const [key, snapshot] of reportedByKey) {
+      if (
+        isAssignedPlacement?.(computerId, snapshot.tenant_id, snapshot.agent_id)
+      ) {
+        continue;
+      }
       this.#records.set(key, {
         computerId,
         tenantId: snapshot.tenant_id,

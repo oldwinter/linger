@@ -1,6 +1,21 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection, type Socket } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { finished } from "node:stream";
@@ -27,7 +42,12 @@ import {
   createRotatingLogStream,
   type RotatingLogStreamOptions,
 } from "./log.js";
-import type { ComputerUseApp, Module, ModuleContext } from "./modules.js";
+import type {
+  ComputerUseApp,
+  Module,
+  ModuleContext,
+  StopReason,
+} from "./modules.js";
 export type { ComputerUseApp };
 import {
   SYSTEM_PERMISSION_IDS,
@@ -40,19 +60,37 @@ export interface DaemonChild {
   // reason is the last line the daemon wrote to stderr, which names why a
   // daemon that failed to start exited.
   onExit(listener: (code: number | null, reason?: string) => void): void;
-  // One line the daemon wrote to stdout.
+  // One line the daemon wrote to stdout or the desktop control socket.
   onLine(listener: (line: string) => void): void;
-  // Writes one line to the daemon's stdin; a daemon that already exited
-  // drops it.
+  // Writes one line to the daemon's stdin or desktop control socket; a daemon
+  // that already exited drops it.
   write(line: string): void;
-  // Closes stdin, which the daemon takes as the request to shut down.
+  // Requests graceful shutdown (closes stdin in stdio mode, or sends shutdown
+  // over the desktop control socket in socket mode).
   stop(): void;
   kill(): void;
+  // Transport mode; omitted defaults to "stdio" for existing test doubles.
+  readonly mode?: "stdio" | "socket";
+  // Detaches from a socket-managed daemon without terminating it (used on
+  // update restarts so active sessions stay online across shell restarts).
+  detach?(): Promise<void> | void;
+}
+export interface SpawnDaemonLaunchOptions {
+  readonly desktopSocket?: string;
 }
 export type SpawnDaemon = (
   configFile: string,
   env: Record<string, string>,
+  launchOptions?: SpawnDaemonLaunchOptions,
 ) => DaemonChild;
+
+export interface AttachDesktopSocketOptions {
+  readonly connectTimeoutMs?: number;
+}
+export type AttachDesktopSocket = (
+  socketPath: string,
+  options?: AttachDesktopSocketOptions,
+) => Promise<DaemonChild | undefined>;
 
 interface HostDriver {
   readonly socket: string;
@@ -99,6 +137,25 @@ export interface ComputerDaemonOptions {
   readonly stopGraceMs?: number;
   // Overrides the hard fallback wait after SIGKILL (KILL_FALLBACK_MS by default).
   readonly killFallbackMs?: number;
+  // Enables detached Unix control socket mode on macOS/Linux (attach-first,
+  // detach on update restart, and idle binary rotation). Ignored on Windows.
+  readonly detachedSocket?: boolean;
+  // Explicit desktop bridge socket path override (defaults to
+  // `<stateDir>/desktop-bridge.sock` or a short hashed fallback in `/tmp`).
+  readonly desktopSocketPath?: string;
+  // Seam for attaching to an already running desktop bridge socket in tests.
+  readonly attachSocket?: AttachDesktopSocket;
+  // Expected daemon binary path for this Desktop shell build (used to detect
+  // outdated binaries on attach and schedule an idle rotation).
+  readonly expectedDaemonExecutable?: string;
+  // Expected Linger app version for this Desktop shell build.
+  readonly expectedAppVersion?: string;
+  // Optional SHA-256 override (or lazy resolver) for the expected daemon binary.
+  readonly expectedBinarySha256?: string | (() => Promise<string | undefined>);
+  // Bounds how long attach-first waits for the first status frame on a live socket.
+  readonly attachStatusTimeoutMs?: number;
+  // Platform override for unit tests; defaults to process.platform.
+  readonly platform?: NodeJS.Platform;
 }
 
 function parseComputerUseApps(raw: unknown): ComputerUseApp[] {
@@ -159,6 +216,345 @@ export const DAEMON_FEATURES = ["permissions.v1"];
 // Structured shutdown reason telling the daemon to cancel in-flight Operations
 // with this reason before exiting when the user picks "Quit and Stop Tasks".
 export const DAEMON_STOP_TASKS_SHUTDOWN_REASON = "desktop_quit_stop_tasks";
+
+// Structured shutdown reason used when rotating an attached Daemon to a newer
+// binary once active operations become idle after an update.
+export const DAEMON_BINARY_ROTATION_SHUTDOWN_REASON = "desktop_binary_rotation";
+
+export const DESKTOP_BRIDGE_SOCKET_NAME = "desktop-bridge.sock";
+export const ATTACH_CONNECT_TIMEOUT_MS = 1_500;
+export const ATTACH_STATUS_TIMEOUT_MS = 2_000;
+export const SPAWN_SOCKET_CONNECT_TIMEOUT_MS = 15_000;
+export const DETACH_FLUSH_TIMEOUT_MS = 300;
+const DETACHED_LOG_MAX_BYTES = 10 * 1024 * 1024;
+const DETACHED_LOG_MAX_ROTATIONS = 3;
+
+// Computes the private Unix domain socket path for Desktop <-> Daemon control.
+// Uses `<stateDir>/desktop-bridge.sock` when within the 100-byte sun_path
+// budget, falling back to a deterministic per-UID `/tmp` path otherwise.
+export function desktopBridgeSocketPath(
+  stateDirectory: string,
+  options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly uid?: number;
+    readonly tmpDir?: string;
+  },
+): string | undefined {
+  const platform = options?.platform ?? process.platform;
+  if (platform === "win32") return undefined;
+  const absolute = path.resolve(stateDirectory);
+  const colocated = path.join(absolute, DESKTOP_BRIDGE_SOCKET_NAME);
+  if (Buffer.byteLength(colocated) <= 100) return colocated;
+  const digest = createHash("sha256")
+    .update(absolute)
+    .digest("hex")
+    .slice(0, 24);
+  const uid = options?.uid ?? process.getuid?.() ?? 0;
+  const tmpRoot = options?.tmpDir ?? "/tmp";
+  return path.join(
+    tmpRoot,
+    `lx-db-${String(uid)}-${digest}`,
+    DESKTOP_BRIDGE_SOCKET_NAME,
+  );
+}
+
+interface ParsedDaemonStatus {
+  readonly type: "status";
+  readonly gateway_state?: string;
+  readonly active_operations?: number;
+  readonly active_model_invokes?: number;
+  readonly computer_use_apps?: unknown;
+  readonly pid?: number;
+  readonly executable_path?: string;
+  readonly binary_sha256?: string;
+  readonly app_version?: string;
+  readonly daemon_version?: string;
+  readonly computer_id?: string;
+}
+
+function parseStatusFrame(line: string): ParsedDaemonStatus | undefined {
+  try {
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || parsed.type !== "status")
+      return undefined;
+    return {
+      type: "status",
+      ...(typeof parsed.gateway_state === "string"
+        ? { gateway_state: parsed.gateway_state }
+        : {}),
+      ...(typeof parsed.active_operations === "number"
+        ? { active_operations: parsed.active_operations }
+        : {}),
+      ...(typeof parsed.active_model_invokes === "number"
+        ? { active_model_invokes: parsed.active_model_invokes }
+        : {}),
+      ...(parsed.computer_use_apps !== undefined
+        ? { computer_use_apps: parsed.computer_use_apps }
+        : {}),
+      ...(typeof parsed.pid === "number" && Number.isFinite(parsed.pid)
+        ? { pid: Math.trunc(parsed.pid) }
+        : {}),
+      ...(typeof parsed.executable_path === "string"
+        ? { executable_path: parsed.executable_path }
+        : {}),
+      ...(typeof parsed.binary_sha256 === "string"
+        ? { binary_sha256: parsed.binary_sha256 }
+        : {}),
+      ...(typeof parsed.app_version === "string"
+        ? { app_version: parsed.app_version }
+        : {}),
+      ...(typeof parsed.daemon_version === "string"
+        ? { daemon_version: parsed.daemon_version }
+        : {}),
+      ...(typeof parsed.computer_id === "string"
+        ? { computer_id: parsed.computer_id }
+        : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function canonicalPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+async function computeFileSha256(
+  filePath: string,
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", () => resolve(undefined));
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "EPERM"
+    );
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (isProcessAlive(pid) && Date.now() < deadline) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 25);
+      timer.unref?.();
+    });
+  }
+}
+
+function removeStaleSocketQuietly(socketPath: string): void {
+  try {
+    const info = lstatSync(socketPath);
+    if (info.isSocket()) unlinkSync(socketPath);
+  } catch {
+    // Already removed or inaccessible.
+  }
+}
+
+function flushDetachAndClose(socket: Socket): Promise<void> {
+  return new Promise((resolve) => {
+    if (socket.destroyed) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (!socket.destroyed) socket.destroy();
+      resolve();
+    };
+    timer = setTimeout(finish, DETACH_FLUSH_TIMEOUT_MS);
+    timer.unref?.();
+    socket.once("close", finish);
+    socket.once("error", finish);
+    try {
+      if (socket.writable && !socket.writableEnded) {
+        socket.end(`${JSON.stringify({ type: "detach" })}\n`, finish);
+      } else {
+        finish();
+      }
+    } catch {
+      finish();
+    }
+  });
+}
+
+// Connects to an already-running Daemon's private Unix control socket.
+// Cleans up a confirmed stale socket (ECONNREFUSED) and returns undefined
+// whenever no healthy Daemon is listening.
+export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
+  socketPath,
+  options,
+) => {
+  if (!existsSync(socketPath)) return undefined;
+  try {
+    const info = lstatSync(socketPath);
+    if (!info.isSocket()) return undefined;
+  } catch {
+    return undefined;
+  }
+  const timeoutMs = options?.connectTimeoutMs ?? ATTACH_CONNECT_TIMEOUT_MS;
+  const socket = await new Promise<Socket | undefined>((resolve) => {
+    let settled = false;
+    const conn = createConnection(socketPath);
+    const finish = (result: Socket | undefined): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      conn.removeListener("connect", onConnect);
+      conn.removeListener("error", onError);
+      resolve(result);
+    };
+    const onConnect = (): void => finish(conn);
+    const onError = (error: NodeJS.ErrnoException): void => {
+      conn.destroy();
+      if (error.code === "ECONNREFUSED") removeStaleSocketQuietly(socketPath);
+      finish(undefined);
+    };
+    const timer = setTimeout(() => {
+      conn.destroy();
+      finish(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    conn.once("connect", onConnect);
+    conn.once("error", onError);
+  });
+  if (!socket) return undefined;
+
+  const lines: ((line: string) => void)[] = [];
+  const queuedLines: string[] = [];
+  const exits: ((code: number | null, reason?: string) => void)[] = [];
+  let detached = false;
+  let stopping = false;
+  let shutdownSent = false;
+  let exited: { code: number | null; reason?: string } | undefined;
+  let daemonPid: number | undefined;
+
+  const notifyExit = (code: number | null, reason?: string): void => {
+    if (exited || detached) return;
+    exited = { code, ...(reason ? { reason } : {}) };
+    for (const listener of exits.splice(0))
+      listener(exited.code, exited.reason);
+  };
+
+  socket.on("error", () => {});
+  const rl = createInterface({ input: socket });
+  rl.on("line", (line) => {
+    if (detached) return;
+    if (line.startsWith("{")) {
+      const status = parseStatusFrame(line);
+      if (status?.pid && status.pid > 0) daemonPid = status.pid;
+      if (lines.length === 0) queuedLines.push(line);
+      else for (const listener of [...lines]) listener(line);
+    }
+  });
+  socket.once("close", () => {
+    rl.close();
+    if (detached) return;
+    if (stopping) {
+      if (daemonPid && isProcessAlive(daemonPid)) {
+        void waitForPidExit(daemonPid, STOP_GRACE_MS).finally(() =>
+          notifyExit(0),
+        );
+      } else {
+        notifyExit(0);
+      }
+      return;
+    }
+    notifyExit(null, "desktop bridge socket closed");
+  });
+
+  return {
+    mode: "socket",
+    onExit: (listener) => {
+      if (exited) listener(exited.code, exited.reason);
+      else exits.push(listener);
+    },
+    onLine: (listener) => {
+      lines.push(listener);
+      if (lines.length === 1 && queuedLines.length > 0) {
+        for (const line of queuedLines.splice(0)) listener(line);
+      }
+    },
+    write: (line) => {
+      if (detached || socket.destroyed || !socket.writable) return;
+      try {
+        const parsed = JSON.parse(line) as { type?: unknown };
+        if (parsed.type === "shutdown") shutdownSent = true;
+      } catch {
+        // Non-JSON line forwarded as-is.
+      }
+      socket.write(`${line}\n`);
+    },
+    stop: () => {
+      if (detached || stopping) return;
+      stopping = true;
+      if (!shutdownSent && !socket.destroyed && socket.writable) {
+        shutdownSent = true;
+        socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
+      }
+      if (socket.destroyed) {
+        if (daemonPid && isProcessAlive(daemonPid)) {
+          void waitForPidExit(daemonPid, STOP_GRACE_MS).finally(() =>
+            notifyExit(0),
+          );
+        } else {
+          notifyExit(0);
+        }
+      }
+    },
+    kill: () => {
+      if (detached) return;
+      stopping = true;
+      rl.close();
+      if (!socket.destroyed) socket.destroy();
+      if (daemonPid && daemonPid > 0) {
+        try {
+          process.kill(-daemonPid, "SIGKILL");
+        } catch {
+          try {
+            process.kill(daemonPid, "SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }
+      }
+      notifyExit(null);
+    },
+    detach: async () => {
+      if (detached) return;
+      detached = true;
+      rl.close();
+      exits.length = 0;
+      await flushDetachAndClose(socket);
+    },
+  };
+};
 
 interface PermissionRequest {
   readonly id: string;
@@ -317,20 +713,63 @@ export class ComputerDaemonModule implements Module {
   #startFailures = 0;
   // Invalidates in-flight async launches when a restart or stop overtakes them.
   #launchGeneration = 0;
+  // Set when attached to a live Daemon whose binary/version differs from this
+  // Desktop shell; cleared once rotated to the new binary at idle.
+  #pendingBinaryRotation = false;
+  #expectedDaemonExecutable: string | undefined;
+  #expectedAppVersion: string | undefined;
+  #expectedBinarySha256Override:
+    | string
+    | (() => Promise<string | undefined>)
+    | undefined;
+  #cachedExpectedSha256:
+    | { path: string; value: string | undefined }
+    | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: ComputerDaemonOptions) {
     this.#options = options;
+    this.#expectedDaemonExecutable = options.expectedDaemonExecutable;
+    this.#expectedAppVersion = options.expectedAppVersion;
+    this.#expectedBinarySha256Override = options.expectedBinarySha256;
   }
 
   state(): RuntimeState {
     return this.#state;
   }
 
+  // True when attached to a pre-update Daemon waiting for active operations to
+  // reach zero before smoothly rotating to the new binary.
+  pendingBinaryRotation(): boolean {
+    return this.#pendingBinaryRotation;
+  }
+
   // Where the Go daemon stores its control socket / named pipe discovery
   // files and local instance state.
   stateDirectory(): string {
     return path.join(this.#options.directory, "state");
+  }
+
+  // Private Unix domain socket path for Desktop <-> Daemon control, or
+  // undefined on Windows or when detached socket mode is disabled.
+  desktopSocketPath(): string | undefined {
+    if (!this.#useDesktopSocket()) return undefined;
+    return (
+      this.#options.desktopSocketPath ??
+      desktopBridgeSocketPath(this.stateDirectory(), {
+        platform: this.#platform(),
+      })
+    );
+  }
+
+  #platform(): NodeJS.Platform {
+    return this.#options.platform ?? process.platform;
+  }
+
+  #useDesktopSocket(): boolean {
+    return (
+      this.#options.detachedSocket === true && this.#platform() !== "win32"
+    );
   }
 
   // Operations the daemon is executing right now.
@@ -388,6 +827,9 @@ export class ComputerDaemonModule implements Module {
     readonly teamhubCliDirectory?: string;
     readonly extraEnv?: Readonly<Record<string, string>>;
     readonly whenIdle?: boolean;
+    readonly executablePath?: string;
+    readonly appVersion?: string;
+    readonly binarySha256?: string;
   }): void {
     this.#spawnOverride = options.spawn;
     if (options.teamhubCliDirectory !== undefined) {
@@ -396,6 +838,17 @@ export class ComputerDaemonModule implements Module {
     if (options.extraEnv !== undefined) {
       this.#extraEnv = options.extraEnv;
     }
+    if (options.executablePath !== undefined) {
+      this.#expectedDaemonExecutable = options.executablePath;
+      this.#cachedExpectedSha256 = undefined;
+    }
+    if (options.appVersion !== undefined) {
+      this.#expectedAppVersion = options.appVersion;
+    }
+    if (options.binarySha256 !== undefined) {
+      this.#expectedBinarySha256Override = options.binarySha256;
+    }
+    this.#pendingBinaryRotation = false;
     this.#requestRestart(options.whenIdle ?? true);
   }
 
@@ -470,8 +923,8 @@ export class ComputerDaemonModule implements Module {
   }
 
   // Notifies the live Daemon to record the structured stop-tasks shutdown
-  // reason and stop active Computer Use tasks WITHOUT closing stdin yet, so
-  // local model unloading can still delegate through the live Daemon before
+  // reason and stop active Computer Use tasks WITHOUT closing the channel yet,
+  // so local model unloading can still delegate through the live Daemon before
   // `stop()` terminates the Daemon process.
   prepareStopTasksOnQuit(): void {
     this.#stopping = true;
@@ -485,19 +938,77 @@ export class ComputerDaemonModule implements Module {
     const child = this.#child;
     if (!child) return;
     this.#send(child, {
-      type: "shutdown",
+      type: child.mode === "socket" ? "prepare_shutdown" : "shutdown",
       reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
     });
     this.#send(child, { type: "computer_use.stop_all" });
   }
 
-  async stop(): Promise<void> {
+  // Detaches from a socket-managed Daemon during an app update restart so
+  // active sessions keep running uninterrupted until the new Desktop shell
+  // reattaches. Falls back to normal termination in stdio mode (Windows).
+  async detachForUpdate(): Promise<void> {
     this.#stopping = true;
+    this.#launchGeneration += 1;
+    this.#pendingBinaryRotation = false;
+    this.#pendingShutdownReason = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
     clearTimeout(this.#retry);
-    const reason = this.#pendingShutdownReason;
+    if (this.#cancelIdleRestart) {
+      this.#cancelIdleRestart();
+      this.#cancelIdleRestart = undefined;
+      this.#restartPending = false;
+    }
+    const child = this.#child;
+    if (!child) {
+      await this.#waitDriver(this.#closeDriver());
+      this.#setState("stopped");
+      return;
+    }
+    if (!child.detach) {
+      await this.#terminate();
+      this.#setState("stopped");
+      return;
+    }
+    this.#child = undefined;
+    const closingDriver = this.#closeDriver();
+    this.#setRunning(0);
+    this.#setModelInvokes(0);
+    this.#setComputerUseApps([]);
+    this.#setConnection("disconnected");
+    try {
+      await child.detach();
+      this.#ctx?.log.info("computer_daemon.detached_for_update");
+    } catch (error) {
+      this.#ctx?.log.warn("computer_daemon.detach_failed", {
+        error: String(error),
+      });
+    }
+    await this.#waitDriver(closingDriver);
+    this.#setState("stopped");
+  }
+
+  async stop(reason?: StopReason): Promise<void> {
+    if (
+      reason === "update" &&
+      !this.#pendingShutdownReason &&
+      this.#child?.detach
+    ) {
+      await this.detachForUpdate();
+      return;
+    }
+    this.#stopping = true;
+    this.#pendingBinaryRotation = false;
+    for (const off of this.#unsubscribe.splice(0)) off();
+    clearTimeout(this.#retry);
+    if (this.#cancelIdleRestart) {
+      this.#cancelIdleRestart();
+      this.#cancelIdleRestart = undefined;
+      this.#restartPending = false;
+    }
+    const shutdownReason = this.#pendingShutdownReason;
     this.#pendingShutdownReason = undefined;
-    await this.#terminate(reason);
+    await this.#terminate(shutdownReason);
     this.#setState("stopped");
   }
 
@@ -505,8 +1016,14 @@ export class ComputerDaemonModule implements Module {
   // sending the structured stop-tasks shutdown reason before closing stdin.
   async stopTasksAndTerminate(): Promise<void> {
     this.#stopping = true;
+    this.#pendingBinaryRotation = false;
     for (const off of this.#unsubscribe.splice(0)) off();
     clearTimeout(this.#retry);
+    if (this.#cancelIdleRestart) {
+      this.#cancelIdleRestart();
+      this.#cancelIdleRestart = undefined;
+      this.#restartPending = false;
+    }
     this.#pendingShutdownReason = undefined;
     await this.#terminate(DAEMON_STOP_TASKS_SHUTDOWN_REASON);
     this.#setState("stopped");
@@ -549,8 +1066,12 @@ export class ComputerDaemonModule implements Module {
       .then(async () => {
         // An earlier restart can arm a retry while this one is queued.
         clearTimeout(this.#retry);
-        await this.#terminate();
-        await this.#launch();
+        const shutdownReason = this.#pendingBinaryRotation
+          ? DAEMON_BINARY_ROTATION_SHUTDOWN_REASON
+          : undefined;
+        this.#pendingBinaryRotation = false;
+        await this.#terminate(shutdownReason);
+        await this.#launch({ allowAttach: false });
       })
       .catch((error: unknown) => {
         // A cycle that threw must not leave the chain rejected, or every
@@ -596,7 +1117,186 @@ export class ComputerDaemonModule implements Module {
     return this.#closingDriver;
   }
 
-  async #launch(): Promise<void> {
+  async #resolveExpectedBinarySha256(): Promise<string | undefined> {
+    const override = this.#expectedBinarySha256Override;
+    if (typeof override === "string") return override;
+    if (typeof override === "function") {
+      try {
+        return await override();
+      } catch {
+        return undefined;
+      }
+    }
+    const executable = this.#expectedDaemonExecutable;
+    if (!executable) return undefined;
+    const resolved = canonicalPath(executable);
+    if (this.#cachedExpectedSha256?.path === resolved) {
+      return this.#cachedExpectedSha256.value;
+    }
+    const digest = await computeFileSha256(resolved);
+    this.#cachedExpectedSha256 = { path: resolved, value: digest };
+    return digest;
+  }
+
+  async #isAttachedBinaryOutdated(
+    status: ParsedDaemonStatus,
+  ): Promise<boolean> {
+    if (
+      status.app_version &&
+      this.#expectedAppVersion &&
+      status.app_version !== this.#expectedAppVersion
+    ) {
+      return true;
+    }
+    if (status.binary_sha256) {
+      const expectedSha = await this.#resolveExpectedBinarySha256();
+      if (expectedSha && status.binary_sha256 !== expectedSha) return true;
+    }
+    if (status.executable_path && this.#expectedDaemonExecutable) {
+      if (
+        canonicalPath(status.executable_path) !==
+        canonicalPath(this.#expectedDaemonExecutable)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async #tryAttachExistingDaemon(
+    socketPath: string,
+    computerId: string,
+    generation: number,
+  ): Promise<
+    | { readonly outcome: "attached"; readonly child: DaemonChild }
+    | { readonly outcome: "aborted" }
+    | { readonly outcome: "fallback" }
+  > {
+    const attach = this.#options.attachSocket ?? attachDesktopBridgeSocket;
+    let attached: DaemonChild | undefined;
+    try {
+      attached = await attach(socketPath);
+    } catch (error) {
+      this.#ctx?.log.warn("computer_daemon.attach_failed", {
+        error: String(error),
+      });
+      return { outcome: "fallback" };
+    }
+    if (!attached) return { outcome: "fallback" };
+    if (
+      this.#stopping ||
+      this.#child ||
+      generation !== this.#launchGeneration
+    ) {
+      await attached.detach?.();
+      return { outcome: "aborted" };
+    }
+
+    const buffered: string[] = [];
+    let liveForward = false;
+    let resolveFirst!: (status: ParsedDaemonStatus | undefined) => void;
+    const firstStatusPromise = new Promise<ParsedDaemonStatus | undefined>(
+      (resolve) => {
+        resolveFirst = resolve;
+      },
+    );
+    let settledFirst = false;
+    const finishFirst = (status: ParsedDaemonStatus | undefined): void => {
+      if (settledFirst) return;
+      settledFirst = true;
+      clearTimeout(statusTimer);
+      resolveFirst(status);
+    };
+    const statusTimeoutMs =
+      this.#options.attachStatusTimeoutMs ?? ATTACH_STATUS_TIMEOUT_MS;
+    const statusTimer = setTimeout(
+      () => finishFirst(undefined),
+      statusTimeoutMs,
+    );
+    statusTimer.unref?.();
+
+    attached.onLine((line) => {
+      if (liveForward) {
+        this.#handleChildLine(attached, line);
+        return;
+      }
+      buffered.push(line);
+      const parsed = parseStatusFrame(line);
+      if (parsed) finishFirst(parsed);
+    });
+    attached.onExit(() => {
+      if (!settledFirst) finishFirst(undefined);
+    });
+    if (this.#options.permissions) {
+      this.#send(attached, { type: "hello", features: DAEMON_FEATURES });
+    }
+
+    const firstStatus = await firstStatusPromise;
+    if (
+      this.#stopping ||
+      this.#child ||
+      generation !== this.#launchGeneration
+    ) {
+      await attached.detach?.();
+      return { outcome: "aborted" };
+    }
+    if (!firstStatus) {
+      this.#ctx?.log.warn("computer_daemon.attach_timeout", {
+        socket: socketPath,
+      });
+      await attached.detach?.();
+      return { outcome: "fallback" };
+    }
+    if (firstStatus.computer_id && firstStatus.computer_id !== computerId) {
+      this.#ctx?.log.info("computer_daemon.attach_computer_mismatch", {
+        daemon_computer_id: firstStatus.computer_id,
+        expected_computer_id: computerId,
+      });
+      await this.#terminateHandle(attached, "computer_changed");
+      if (this.#stopping || generation !== this.#launchGeneration) {
+        return { outcome: "aborted" };
+      }
+      return { outcome: "fallback" };
+    }
+
+    this.#child = attached;
+    this.#startedAt = Date.now();
+    this.#pendingBinaryRotation = false;
+    this.#wireChildExit(attached);
+    liveForward = true;
+    for (const line of buffered.splice(0)) {
+      if (this.#child !== attached) break;
+      this.#handleChildLine(attached, line);
+    }
+    if (this.#child !== attached || this.#stopping) {
+      return { outcome: "aborted" };
+    }
+    this.#ctx?.log.info("computer_daemon.attached", {
+      pid: firstStatus.pid,
+      app_version: firstStatus.app_version,
+      active_operations: this.#running,
+    });
+
+    const outdated = await this.#isAttachedBinaryOutdated(firstStatus);
+    if (
+      outdated &&
+      this.#child === attached &&
+      !this.#stopping &&
+      generation === this.#launchGeneration
+    ) {
+      this.#pendingBinaryRotation = true;
+      this.#ctx?.log.info("computer_daemon.binary_rotation_pending", {
+        running: this.#running,
+        daemon_pid: firstStatus.pid,
+        daemon_version: firstStatus.app_version,
+        expected_version: this.#expectedAppVersion,
+      });
+      this.#requestRestart(true);
+    }
+    return { outcome: "attached", child: attached };
+  }
+
+  async #launch(options?: { readonly allowAttach?: boolean }): Promise<void> {
     const generation = ++this.#launchGeneration;
     if (this.#closingDriver) await this.#closingDriver;
     if (
@@ -624,6 +1324,15 @@ export class ComputerDaemonModule implements Module {
         this.#setConnection("auth_failed");
         this.#setState("stopped");
         return;
+      }
+      const socketPath = this.desktopSocketPath();
+      if (socketPath && options?.allowAttach !== false) {
+        const attached = await this.#tryAttachExistingDaemon(
+          socketPath,
+          config.computerId,
+          generation,
+        );
+        if (attached.outcome !== "fallback") return;
       }
       let env = this.#launchEnvironment(this.#env, config);
       if (this.#options.resolveProxy) {
@@ -685,10 +1394,15 @@ export class ComputerDaemonModule implements Module {
       this.#setState("starting");
       this.#setConnection("connecting");
       this.#startedAt = Date.now();
-      child = (this.#spawnOverride ?? this.#options.spawn)(configFile, {
+      this.#pendingBinaryRotation = false;
+      const spawnFn = this.#spawnOverride ?? this.#options.spawn;
+      const launchEnv = {
         ...env,
         [TOKEN_ENV]: credential.token,
-      });
+      };
+      child = socketPath
+        ? spawnFn(configFile, launchEnv, { desktopSocket: socketPath })
+        : spawnFn(configFile, launchEnv);
     } catch (error) {
       if (startingDriver && this.#driver !== startingDriver) return;
       void this.#closeDriver();
@@ -712,47 +1426,55 @@ export class ComputerDaemonModule implements Module {
     this.#child = child;
     if (this.#options.permissions)
       this.#send(child, { type: "hello", features: DAEMON_FEATURES });
-    child.onLine((line) => {
-      if (this.#child !== child) return;
-      let status: {
-        type?: unknown;
-        id?: unknown;
-        op?: unknown;
-        permission?: unknown;
-        gateway_state?: unknown;
-        active_operations?: unknown;
-        active_model_invokes?: unknown;
-        computer_use_apps?: unknown;
-      };
-      try {
-        status = JSON.parse(line) as typeof status;
-      } catch {
-        return;
-      }
-      if (status.type === "permission.request") {
-        if (typeof status.id === "string")
-          void this.#answer(child, {
-            id: status.id,
-            op: status.op,
-            permission: status.permission,
-          });
-        return;
-      }
-      if (status.type !== "status") return;
-      this.#startFailures = 0;
-      this.#setFailure(undefined);
-      this.#setState("ready");
-      if (typeof status.gateway_state === "string")
-        this.#setConnection(connectionState(status.gateway_state));
-      if (typeof status.active_operations === "number")
-        this.#setRunning(status.active_operations);
-      if (typeof status.active_model_invokes === "number")
-        this.#setModelInvokes(status.active_model_invokes);
-      this.#setComputerUseApps(parseComputerUseApps(status.computer_use_apps));
-    });
+    child.onLine((line) => this.#handleChildLine(child, line));
+    this.#wireChildExit(child);
+  }
+
+  #handleChildLine(child: DaemonChild, line: string): void {
+    if (this.#child !== child) return;
+    let status: {
+      type?: unknown;
+      id?: unknown;
+      op?: unknown;
+      permission?: unknown;
+      gateway_state?: unknown;
+      active_operations?: unknown;
+      active_model_invokes?: unknown;
+      computer_use_apps?: unknown;
+    };
+    try {
+      status = JSON.parse(line) as typeof status;
+    } catch {
+      return;
+    }
+    if (status.type === "permission.request") {
+      if (typeof status.id === "string")
+        void this.#answer(child, {
+          id: status.id,
+          op: status.op,
+          permission: status.permission,
+        });
+      return;
+    }
+    if (status.type !== "status") return;
+    this.#startFailures = 0;
+    this.#setFailure(undefined);
+    this.#setState("ready");
+    if (typeof status.gateway_state === "string")
+      this.#setConnection(connectionState(status.gateway_state));
+    if (typeof status.active_operations === "number")
+      this.#setRunning(status.active_operations);
+    if (typeof status.active_model_invokes === "number")
+      this.#setModelInvokes(status.active_model_invokes);
+    this.#setComputerUseApps(parseComputerUseApps(status.computer_use_apps));
+  }
+
+  #wireChildExit(child: DaemonChild): void {
+    const ctx = this.#ctx!;
     child.onExit((code, reason) => {
       if (this.#child !== child) return;
       this.#child = undefined;
+      this.#pendingBinaryRotation = false;
       void this.#closeDriver();
       this.#setRunning(0);
       this.#setModelInvokes(0);
@@ -830,33 +1552,29 @@ export class ComputerDaemonModule implements Module {
     }
   }
 
-  async #terminate(shutdownReason?: string): Promise<void> {
-    this.#launchGeneration += 1;
+  async #waitDriver(closingDriver: Promise<void> | undefined): Promise<void> {
+    if (!closingDriver) return;
+    const killFallbackMs = this.#options.killFallbackMs ?? KILL_FALLBACK_MS;
+    let driverTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        closingDriver,
+        new Promise<void>((resolve) => {
+          driverTimer = setTimeout(resolve, killFallbackMs);
+          driverTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (driverTimer !== undefined) clearTimeout(driverTimer);
+    }
+  }
+
+  async #terminateHandle(
+    child: DaemonChild,
+    shutdownReason?: string,
+  ): Promise<void> {
     const stopGraceMs = this.#options.stopGraceMs ?? STOP_GRACE_MS;
     const killFallbackMs = this.#options.killFallbackMs ?? KILL_FALLBACK_MS;
-    const closingDriver = this.#closeDriver();
-    const waitDriver = async (): Promise<void> => {
-      if (!closingDriver) return;
-      let driverTimer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          closingDriver,
-          new Promise<void>((resolve) => {
-            driverTimer = setTimeout(resolve, killFallbackMs);
-            driverTimer.unref?.();
-          }),
-        ]);
-      } finally {
-        if (driverTimer !== undefined) clearTimeout(driverTimer);
-      }
-    };
-    const child = this.#child;
-    if (!child) return waitDriver();
-    this.#child = undefined;
-    this.#setRunning(0);
-    this.#setModelInvokes(0);
-    this.#setComputerUseApps([]);
-    this.#setConnection("disconnected");
     await new Promise<void>((resolve) => {
       let settled = false;
       let graceTimer: NodeJS.Timeout | undefined;
@@ -892,10 +1610,25 @@ export class ComputerDaemonModule implements Module {
       child.onExit(finish);
       if (shutdownReason) {
         this.#send(child, { type: "shutdown", reason: shutdownReason });
+      } else if (child.mode === "socket") {
+        this.#send(child, { type: "shutdown" });
       }
       child.stop();
     });
-    await waitDriver();
+  }
+
+  async #terminate(shutdownReason?: string): Promise<void> {
+    this.#launchGeneration += 1;
+    const closingDriver = this.#closeDriver();
+    const child = this.#child;
+    if (!child) return this.#waitDriver(closingDriver);
+    this.#child = undefined;
+    this.#setRunning(0);
+    this.#setModelInvokes(0);
+    this.#setComputerUseApps([]);
+    this.#setConnection("disconnected");
+    await this.#terminateHandle(child, shutdownReason);
+    await this.#waitDriver(closingDriver);
   }
 
   #writeConfig(
@@ -1002,14 +1735,319 @@ function windowsSystemRoot(
   );
 }
 
+function rotateDetachedLogIfNeeded(
+  logFile: string,
+  maxBytes = DETACHED_LOG_MAX_BYTES,
+  maxRotations = DETACHED_LOG_MAX_ROTATIONS,
+): void {
+  try {
+    const info = lstatSync(logFile);
+    if (!info.isFile() || info.size < maxBytes) return;
+    for (let i = maxRotations; i >= 1; i--) {
+      const from = i === 1 ? logFile : `${logFile}.${String(i - 1)}`;
+      const to = `${logFile}.${String(i)}`;
+      if (existsSync(from)) renameSync(from, to);
+    }
+  } catch {
+    // Best-effort log rotation before launch.
+  }
+}
+
+function readDetachedLogReason(
+  logFile: string,
+  startOffset: number,
+): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(logFile, fsConstants.O_RDONLY);
+    const size = statSync(logFile).size;
+    if (size <= startOffset) return undefined;
+    const maxRead = 64 * 1024;
+    const readFrom = Math.max(startOffset, size - maxRead);
+    const length = size - readFrom;
+    const buf = Buffer.alloc(length);
+    const bytesRead = readSync(fd, buf, 0, length, readFrom);
+    if (bytesRead <= 0) return undefined;
+    let crashed = false;
+    let reason: string | undefined;
+    for (const rawLine of buf
+      .subarray(0, bytesRead)
+      .toString("utf8")
+      .split(/\r?\n/)) {
+      const text = rawLine.trim();
+      if (!text || crashed || LOG_RECORD.test(text)) continue;
+      crashed = GO_CRASH.test(text);
+      reason = text.slice(0, 500);
+    }
+    return reason;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function spawnDetachedSocketDaemon(
+  executable: string,
+  logFile: string,
+  configFile: string,
+  env: Record<string, string>,
+  desktopSocket: string,
+  logOptions?: SpawnDaemonOptions,
+): DaemonChild {
+  const spawnProcess = logOptions?.spawnProcess ?? spawn;
+  mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+  rotateDetachedLogIfNeeded(
+    logFile,
+    logOptions?.maxFileBytes,
+    logOptions?.maxRotations,
+  );
+  let logOffset = 0;
+  try {
+    logOffset = statSync(logFile).size;
+  } catch {
+    logOffset = 0;
+  }
+  const openFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_APPEND |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const logFd = openSync(logFile, openFlags, 0o600);
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawnProcess(
+      executable,
+      ["--config", configFile, "--desktop-socket", desktopSocket],
+      {
+        env,
+        // Regular file descriptors for stdout/stderr (no pipes to Electron) so
+        // detaching on update never triggers SIGPIPE in the Go daemon.
+        stdio: ["ignore", logFd, logFd],
+        detached: true,
+        windowsHide: true,
+      },
+    );
+  } finally {
+    closeSync(logFd);
+  }
+
+  const lines: ((line: string) => void)[] = [];
+  const queuedLines: string[] = [];
+  const exits: ((code: number | null, reason?: string) => void)[] = [];
+  const pendingWrites: string[] = [];
+  let socket: Socket | undefined;
+  let rl: ReturnType<typeof createInterface> | undefined;
+  let connectTimer: NodeJS.Timeout | undefined;
+  let preConnectStopTimer: NodeJS.Timeout | undefined;
+  let detached = false;
+  let stopping = false;
+  let shutdownSent = false;
+  let exited: { code: number | null; reason?: string } | undefined;
+  let spawnError: string | undefined;
+
+  const clearTimers = (): void => {
+    if (connectTimer !== undefined) {
+      clearTimeout(connectTimer);
+      connectTimer = undefined;
+    }
+    if (preConnectStopTimer !== undefined) {
+      clearTimeout(preConnectStopTimer);
+      preConnectStopTimer = undefined;
+    }
+  };
+
+  const notifyExit = (code: number | null, reason?: string): void => {
+    if (exited || detached) return;
+    clearTimers();
+    rl?.close();
+    rl = undefined;
+    if (socket && !socket.destroyed) socket.destroy();
+    socket = undefined;
+    const effectiveReason = reason ?? readDetachedLogReason(logFile, logOffset);
+    exited = { code, ...(effectiveReason ? { reason: effectiveReason } : {}) };
+    for (const listener of exits.splice(0))
+      listener(exited.code, exited.reason);
+  };
+
+  const onChildError = (error: Error): void => {
+    if (detached) return;
+    spawnError = `spawn failed: ${String(error)}`;
+    notifyExit(null, spawnError);
+  };
+  const onChildExit = (code: number | null): void => {
+    if (detached) return;
+    notifyExit(code, spawnError);
+  };
+  child.once("error", onChildError);
+  child.once("exit", onChildExit);
+
+  const connectDeadline = Date.now() + SPAWN_SOCKET_CONNECT_TIMEOUT_MS;
+  const attemptConnect = (): void => {
+    if (detached || exited) return;
+    if (Date.now() > connectDeadline) return;
+    const conn = createConnection(desktopSocket);
+    let settled = false;
+    conn.once("connect", () => {
+      if (settled) return;
+      settled = true;
+      if (detached || exited) {
+        conn.destroy();
+        return;
+      }
+      if (preConnectStopTimer !== undefined) {
+        clearTimeout(preConnectStopTimer);
+        preConnectStopTimer = undefined;
+      }
+      socket = conn;
+      conn.on("error", () => {});
+      rl = createInterface({ input: conn });
+      rl.on("line", (line) => {
+        if (detached || exited) return;
+        if (line.startsWith("{")) {
+          if (lines.length === 0) queuedLines.push(line);
+          else for (const listener of [...lines]) listener(line);
+        }
+      });
+      conn.once("close", () => {
+        rl?.close();
+        rl = undefined;
+        if (socket === conn) socket = undefined;
+      });
+      for (const queued of pendingWrites.splice(0)) {
+        if (conn.writable) conn.write(`${queued}\n`);
+      }
+      if (stopping && !shutdownSent && conn.writable) {
+        shutdownSent = true;
+        conn.write(`${JSON.stringify({ type: "shutdown" })}\n`);
+      }
+    });
+    conn.once("error", () => {
+      if (settled) return;
+      settled = true;
+      conn.destroy();
+      if (detached || exited) return;
+      connectTimer = setTimeout(() => {
+        connectTimer = undefined;
+        attemptConnect();
+      }, 50);
+      connectTimer.unref?.();
+    });
+  };
+  attemptConnect();
+
+  return {
+    mode: "socket",
+    onExit: (listener) => {
+      if (exited) listener(exited.code, exited.reason);
+      else exits.push(listener);
+    },
+    onLine: (listener) => {
+      lines.push(listener);
+      if (lines.length === 1 && queuedLines.length > 0) {
+        for (const line of queuedLines.splice(0)) listener(line);
+      }
+    },
+    write: (line) => {
+      if (detached || exited) return;
+      try {
+        const parsed = JSON.parse(line) as { type?: unknown };
+        if (parsed.type === "shutdown") shutdownSent = true;
+      } catch {
+        // Forward non-JSON line as-is.
+      }
+      if (socket && !socket.destroyed && socket.writable) {
+        socket.write(`${line}\n`);
+      } else {
+        pendingWrites.push(line);
+      }
+    },
+    stop: () => {
+      if (detached || exited || stopping) return;
+      stopping = true;
+      if (socket && !socket.destroyed && socket.writable) {
+        if (!shutdownSent) {
+          shutdownSent = true;
+          socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
+        }
+        return;
+      }
+      // Socket not yet connected: queue shutdown and fall back to SIGTERM if
+      // the daemon is still initializing past a short grace window.
+      if (!shutdownSent) {
+        shutdownSent = true;
+        pendingWrites.push(JSON.stringify({ type: "shutdown" }));
+      }
+      preConnectStopTimer = setTimeout(() => {
+        preConnectStopTimer = undefined;
+        if (detached || exited || socket) return;
+        try {
+          if (child.pid) process.kill(-child.pid, "SIGTERM");
+          else child.kill("SIGTERM");
+        } catch {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Already exited.
+          }
+        }
+      }, 500);
+      preConnectStopTimer.unref?.();
+    },
+    kill: () => {
+      if (detached) return;
+      clearTimers();
+      rl?.close();
+      if (socket && !socket.destroyed) socket.destroy();
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    },
+    detach: async () => {
+      if (detached) return;
+      detached = true;
+      clearTimers();
+      exits.length = 0;
+      pendingWrites.length = 0;
+      rl?.close();
+      rl = undefined;
+      child.removeListener("error", onChildError);
+      child.removeListener("exit", onChildExit);
+      child.unref?.();
+      const activeSocket = socket;
+      socket = undefined;
+      if (activeSocket) {
+        await flushDetachAndClose(activeSocket);
+      }
+    },
+  };
+}
+
 export const spawnDaemon =
   (
     executable: string,
     logFile: string,
     logOptions?: SpawnDaemonOptions,
   ): SpawnDaemon =>
-  (configFile, env) => {
+  (configFile, env, launchOptions) => {
     const platform = logOptions?.platform ?? process.platform;
+    if (platform !== "win32" && launchOptions?.desktopSocket) {
+      return spawnDetachedSocketDaemon(
+        executable,
+        logFile,
+        configFile,
+        env,
+        launchOptions.desktopSocket,
+        logOptions,
+      );
+    }
     const spawnProcess = logOptions?.spawnProcess ?? spawn;
     const exitDrainMs = logOptions?.exitDrainMs ?? EXIT_DRAIN_MS;
     mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
