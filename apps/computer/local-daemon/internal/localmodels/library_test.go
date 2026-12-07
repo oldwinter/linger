@@ -1572,7 +1572,10 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		// does not block waiting on phaseStarted's Publish (using a canceled ctx
 		// which acquires and immediately releases refreshMu).
 		assertCompletes(t, "Refresh lock acquisition during phaseStarted", func() {
-			lib.refreshMu.Lock()
+			if !lib.refreshMu.TryLock() {
+				t.Error("expected refreshMu to be unlocked during Publish")
+				return
+			}
 			lib.refreshMu.Unlock()
 		})
 		assertCompletes(t, "Close during phaseStarted", func() {

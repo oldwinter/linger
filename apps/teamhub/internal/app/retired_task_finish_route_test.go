@@ -11,7 +11,6 @@ import (
 // Tasks have no finish route: a delegated Task reports through its Run's
 // final reply, so neither finish route is mounted.
 func TestTaskFinishRoutesAreRetired(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.TeamHubInternalToken = "service-token"
 	})}

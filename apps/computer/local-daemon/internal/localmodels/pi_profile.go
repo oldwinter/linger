@@ -598,7 +598,7 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 	}
 	var baseMap map[string]any
 	if decodeJSONUseNumber(existingRaw, &baseMap) != nil || baseMap == nil {
-		return encodedEntry, nil
+		return encodedEntry, nil //nolint:nilerr // replace malformed existing provider JSON with fresh entry
 	}
 	prevBase, _ := baseMap["baseUrl"].(string)
 	sameEndpoint := normalizeProviderBaseURLForMatch(prevBase) == normalizeProviderBaseURLForMatch(entry.BaseURL)

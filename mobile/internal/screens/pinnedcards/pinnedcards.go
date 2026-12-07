@@ -415,7 +415,7 @@ func (s *Screen) ViewContent(c *ui.Context, snap state.Snapshot, showClose bool)
 							if preset != api.PinnedWidgetSizeWide && i+1 < len(visible) &&
 								api.NormalizePinnedWidgetSizePreset(visible[i+1].SizePreset) != api.PinnedWidgetSizeWide {
 								next := visible[i+1]
-								ui.Row(c.Key("pw_pair_"+cur.ID)).FillWidth().Gap(12).AlignItems(ui.Stretch).Children(func() {
+								ui.Row(c.Key("pw_pair_" + cur.ID)).FillWidth().Gap(12).AlignItems(ui.Stretch).Children(func() {
 									ui.Column(c).Grow(1).Basis(0).Children(func() {
 										s.viewLiveCard(c, cur, cur.ID == focusedID, true)
 									})

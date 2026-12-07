@@ -1564,11 +1564,6 @@ func (c *cuaSession) normalizeWindowsWindowState(pid, window any, result json.Ra
 	return out
 }
 
-func normalizeWindowsWindowStateResult(result json.RawMessage) json.RawMessage {
-	out, _ := normalizeWindowsWindowStateResultWithHint(result, false)
-	return out
-}
-
 func normalizeWindowsWindowStateResultWithHint(result json.RawMessage, knownDialog bool) (json.RawMessage, bool) {
 	var reply map[string]json.RawMessage
 	if json.Unmarshal(result, &reply) != nil || len(reply["content"]) == 0 {
@@ -1827,7 +1822,7 @@ func (c *cuaSession) callWindowsClick(ctx context.Context, arguments map[string]
 	}
 	if sleepContext(ctx, windowsDialogSettleDelay) != nil || ctx.Err() != nil {
 		c.snapshots.forgetWindow(float64(pid), float64(windowID))
-		return result, nil
+		return result, nil //nolint:nilerr // keep original click result when post-click settle is canceled
 	}
 	id = windowsInspectWindow(pid, windowID)
 	if !id.Exists || !id.Visible || id.PID != pid {
@@ -1838,12 +1833,12 @@ func (c *cuaSession) callWindowsClick(ctx context.Context, arguments map[string]
 	// Save As overwrite), or if window enumeration failed / ctx was canceled,
 	// fail closed and skip both WM_COMMAND(IDOK) and fallback Enter.
 	if hasNew, ok := c.hasNewVisibleWindowForPID(ctx, pid, windowID, arguments["session"]); !ok || hasNew || ctx.Err() != nil {
-		return result, nil
+		return result, nil //nolint:nilerr // keep original click result when dialog check fails or is canceled
 	}
 	if windowsPostDialogOK(pid, windowID) {
 		if sleepContext(ctx, windowsDialogSettleDelay) != nil || ctx.Err() != nil {
 			c.snapshots.forgetWindow(float64(pid), float64(windowID))
-			return result, nil
+			return result, nil //nolint:nilerr // keep original click result when post-OK settle is canceled
 		}
 	}
 	idAfter := windowsInspectWindow(pid, windowID)

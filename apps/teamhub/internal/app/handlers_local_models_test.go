@@ -572,7 +572,6 @@ func TestValidLocalModelActionForce(t *testing.T) {
 }
 
 func TestWriteLocalModelsErrorDetailsPreservesNoRoomRefusalFields(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Set("request_id", "req-local-model-test")

@@ -261,6 +261,8 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     renderStudio(runtime);
 
     const floor = await screen.findByTestId("live-studio-floor");
+    expect(floor.className).toContain("live-studio-floor");
+    expect(floor.className).not.toContain("live-studio-cinema-shell");
     expect(floor).toHaveAttribute("data-lighting", "night_quota_wait");
     expect(
       screen.getAllByText("Quota cooldown · Night light").length,
@@ -269,13 +271,14 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       /Next quota window in \d{2}:\d{2}/,
     );
 
-    // Adaptive 2.0 seating ranks Top 6 active Agents onto 2.5D hero desks
-    // and preserves remaining Agents in the accessible roster strip + overflow badge.
-    expect(screen.getByTestId("studio-overflow-badge")).toHaveTextContent(
-      "+2 more",
-    );
-    expect(screen.getByTestId("studio-roster-actor-idle")).toBeVisible();
-    expect(screen.getByTestId("studio-roster-actor-done")).toBeVisible();
+    // Full-roster native card grid renders all 8 Agents with zero 6-desk truncation or overflow strip.
+    expect(screen.queryByTestId("studio-overflow-badge")).toBeNull();
+    expect(screen.queryByTestId("studio-roster-strip")).toBeNull();
+    const grid = screen.getByTestId("studio-desk-grid");
+    expect(within(grid).getAllByRole("button")).toHaveLength(8);
+    expect(screen.getByTestId("studio-desk-actor-idle")).toBeVisible();
+    expect(screen.getByTestId("studio-desk-actor-quota")).toBeVisible();
+    expect(screen.getByTestId("studio-desk-actor-done")).toBeVisible();
 
     // 1. Working: native motion ("prowl") active + single "!" visual pop + robot vacuum compacting
     const workingDesk = screen.getByTestId("studio-desk-actor-working");
@@ -983,18 +986,25 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
 
     renderStudio(runtime);
     const desk = await screen.findByTestId("studio-desk-actor-idle");
-    const stage = screen.getByTestId("studio-diorama-stage");
+    const grid = screen.getByTestId("studio-desk-grid");
 
+    expect(desk.className).toContain("min-w-0");
     const roleNode = within(desk).getByText(/Turns questions and source/i);
     expect(roleNode.className).toContain("truncate");
-    expect(roleNode.className).toContain("min-w-0");
-    expect(roleNode.className).toContain("flex-1");
-    expect(stage).toHaveAttribute("data-layout-variant", "compact-loft");
+    expect(roleNode.parentElement?.className).toContain("min-w-0");
+    expect(roleNode.parentElement?.parentElement?.className).toContain(
+      "min-w-0",
+    );
+    expect(roleNode.parentElement?.parentElement?.className).toContain(
+      "flex-1",
+    );
 
-    // Clicking the semantic hotspot opens the in-place drawer cleanly while preserving the 2.5D stage + roster strip.
+    // Closed drawer uses 3 columns at lg+; opening the drawer widens cards to 2 columns until 2xl+.
+    expect(grid.className).toContain("lg:grid-cols-3");
     fireEvent.click(desk);
     await screen.findByTestId("live-studio-approval-drawer");
-    expect(screen.getByTestId("studio-roster-strip")).toBeVisible();
+    expect(grid.className).toContain("2xl:grid-cols-3");
+    expect(grid.className).not.toContain("lg:grid-cols-3");
   });
 
   it("uses WCAG AA dark-mode danger text tokens on Live Studio error and unredact alerts", async () => {

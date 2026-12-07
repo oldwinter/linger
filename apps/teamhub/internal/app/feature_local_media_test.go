@@ -51,8 +51,6 @@ var testLocalMediaPNG = []byte{
 }
 
 func TestLocalMediaRoutesAuthPlacementAndRelay(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	const daemonToken = "daemon-local-media-secret"
 	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+daemonToken {
@@ -246,8 +244,6 @@ var testLocalMediaMP4 = []byte{
 }
 
 func TestLocalMediaVideoRouteAsyncPollAndDownload(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	const daemonToken = "daemon-local-video-secret"
 	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+daemonToken {
@@ -396,8 +392,6 @@ func TestLocalMediaVideoRouteAsyncPollAndDownload(t *testing.T) {
 }
 
 func TestLocalMediaRoutesSecurityGuards(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	const daemonToken = "daemon-sec-secret"
 	busySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

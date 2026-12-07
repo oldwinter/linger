@@ -279,7 +279,7 @@ func TestReadMagpiePortReadOnlySecurityChecks(t *testing.T) {
 			t.Fatal(err)
 		}
 		if r := ReadMagpiePort(home, nil); r.Err == nil {
-			t.Fatalf("expected hardlinked settings.json rejection, got %+v", r)
+			t.Fatalf("expected hard-linked settings.json rejection, got %+v", r)
 		}
 
 		// Symlink magpie config directory rejected via O_NOFOLLOW.

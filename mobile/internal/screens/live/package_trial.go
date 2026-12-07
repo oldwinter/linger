@@ -805,7 +805,7 @@ func sandboxGuaranteeLabel(key string) string {
 // avatars resolved through avatars.ParseKey (closed whitelist, zero remote URLs).
 func drawClosedWhitelistAvatar(c *ui.Context, avatarKey, seed string, size float32) {
 	spec := avatars.ParseKey(avatarKey, seed)
-	ui.Box(c).Size(size, size).Radius(size/2).Shrink(0).Draw(func(p *ui.Painter, bounds ui.Rect) {
+	ui.Box(c).Size(size, size).Radius(size / 2).Shrink(0).Draw(func(p *ui.Painter, bounds ui.Rect) {
 		p.Fill(bounds, spec.Color, size/2)
 		if bmp, err := avatars.Bitmap(spec.Figure); err == nil && bmp != nil {
 			pad := float32(1.5)

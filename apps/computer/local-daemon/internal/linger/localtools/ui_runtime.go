@@ -405,7 +405,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			summary["error_code"] = errCode
 		}
 		if errCode == "COMPUTER_TARGET_OCCLUDED" && len(errOccluder) > 0 {
-			summary["occluder"] = json.RawMessage(errOccluder)
+			summary["occluder"] = errOccluder
 		}
 		if hasTrustedExpectation {
 			summary["expectation"] = trustedExpectation
@@ -2539,7 +2539,7 @@ func (u *uiExecution) handleVisualCall(method string, rawArgs json.RawMessage) (
 		return nil, err
 	}
 	if u.imageBytes+len(res.ImagePart) > uiImageBudget {
-		return nil, errors.New("Image omitted: the UI image budget is exhausted. Call ui_reset to capture more images.")
+		return nil, errors.New("Image omitted: the UI image budget is exhausted. Call ui_reset to capture more images.") //nolint:revive // matches existing user-facing budget notice
 	}
 	u.visualTransformed = true
 	newID := rand.Text()

@@ -16,6 +16,11 @@ export interface AgentRunnerReconciliationOptions {
   readonly computerId: string;
   readonly connectionEpoch: number;
   readonly desiredState: AgentRunnerDesiredState;
+  readonly isAssignedPlacement?: (
+    computerId: string,
+    tenantId: string,
+    agentId: string,
+  ) => boolean;
   readonly createId: () => string;
   readonly send: (command: AgentRunnerCommand) => Promise<void>;
   readonly onReady: () => Promise<void>;
@@ -30,6 +35,7 @@ export class AgentRunnerConnectionReconciliation {
   readonly #computerId: string;
   readonly #connectionEpoch: number;
   readonly #desiredState: AgentRunnerDesiredState;
+  readonly #isAssignedPlacement?: AgentRunnerReconciliationOptions["isAssignedPlacement"];
   readonly #createId: () => string;
   readonly #send: AgentRunnerReconciliationOptions["send"];
   readonly #onReady: AgentRunnerReconciliationOptions["onReady"];
@@ -40,6 +46,7 @@ export class AgentRunnerConnectionReconciliation {
     this.#computerId = options.computerId;
     this.#connectionEpoch = options.connectionEpoch;
     this.#desiredState = options.desiredState;
+    this.#isAssignedPlacement = options.isAssignedPlacement;
     this.#createId = options.createId;
     this.#send = options.send;
     this.#onReady = options.onReady;
@@ -49,7 +56,12 @@ export class AgentRunnerConnectionReconciliation {
     placements: readonly AgentRunnerPlacement[],
     reported: readonly AgentRunnerSnapshot[],
   ): Promise<void> {
-    this.#desiredState.reconnect(this.#computerId, placements, reported);
+    this.#desiredState.reconnect(
+      this.#computerId,
+      placements,
+      reported,
+      this.#isAssignedPlacement,
+    );
     await this.#dispatch(this.#snapshotCommands());
     if (this.#pending.size === 0) await this.#onReady();
   }

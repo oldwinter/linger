@@ -19,18 +19,22 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
+  DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
   DAEMON_STOP_TASKS_SHUTDOWN_REASON,
   EXIT_DRAIN_MS,
   KILL_FALLBACK_MS,
   STOP_GRACE_MS,
   TOKEN_ENV,
+  attachDesktopBridgeSocket,
   connectionState,
   daemonConfig,
   daemonEnvironment,
+  desktopBridgeSocketPath,
   restartDelay,
   spawnDaemon,
   type ComputerDaemonOptions,
   type DaemonChild,
+  type SpawnDaemonLaunchOptions,
 } from "./computer-daemon.js";
 import { ConfigStore } from "./config.js";
 import { EventBus, type ModuleContext } from "./modules.js";
@@ -52,10 +56,17 @@ class FakeChild implements DaemonChild {
   failWrites = false;
   stopped = false;
   killed = false;
+  detached = false;
+  mode: "stdio" | "socket" = "stdio";
+  readonly launchOptions?: SpawnDaemonLaunchOptions;
   constructor(
     readonly configFile: string,
     readonly env: Record<string, string>,
-  ) {}
+    launchOptions?: SpawnDaemonLaunchOptions,
+  ) {
+    this.launchOptions = launchOptions;
+    if (launchOptions?.desktopSocket) this.mode = "socket";
+  }
   onExit(listener: (code: number | null, reason?: string) => void): void {
     this.exits.push(listener);
   }
@@ -76,7 +87,12 @@ class FakeChild implements DaemonChild {
   kill(): void {
     this.killed = true;
   }
-  status(gateway: string, active = 0, modelInvokes?: number): void {
+  status(
+    gateway: string,
+    active = 0,
+    modelInvokes?: number,
+    extra?: Record<string, unknown>,
+  ): void {
     const line = JSON.stringify({
       type: "status",
       gateway_state: gateway,
@@ -84,6 +100,7 @@ class FakeChild implements DaemonChild {
       ...(modelInvokes !== undefined
         ? { active_model_invokes: modelInvokes }
         : {}),
+      ...(extra ?? {}),
     });
     for (const listener of this.lines) listener(line);
   }
@@ -1583,5 +1600,472 @@ describe("ComputerDaemonModule Computer Use tracking", () => {
     );
     expect(children[0]!.env.NO_PROXY).toBeUndefined();
     await daemon.stop();
+  });
+});
+
+class FakeSocketChild extends FakeChild {
+  override mode = "socket" as const;
+  detachCalls = 0;
+  detach(): void {
+    this.detachCalls += 1;
+    this.detached = true;
+    this.written.push({ type: "detach" });
+  }
+}
+
+describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
+  it("computes owner-scoped desktop-bridge.sock path on Unix and undefined on Windows", () => {
+    expect(
+      desktopBridgeSocketPath("/tmp/linger/state", { platform: "win32" }),
+    ).toBeUndefined();
+    expect(
+      desktopBridgeSocketPath("/tmp/linger/state", { platform: "darwin" }),
+    ).toBe(path.resolve("/tmp/linger/state", "desktop-bridge.sock"));
+    const longDir = `/tmp/${"segment-".repeat(16)}state`;
+    const shortFallback = desktopBridgeSocketPath(longDir, {
+      platform: "linux",
+      uid: 501,
+      tmpDir: "/tmp",
+    });
+    expect(shortFallback).toBeDefined();
+    expect(Buffer.byteLength(shortFallback!)).toBeLessThanOrEqual(100);
+    expect(shortFallback).toMatch(
+      /^\/tmp\/lx-db-501-[0-9a-f]{24}\/desktop-bridge\.sock$/,
+    );
+  });
+
+  it("detaches without killing on update stop while quit and stopTasksAndTerminate still send shutdown", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-socket-"));
+    try {
+      const makeFixture = () => {
+        const config = new ConfigStore(
+          path.join(directory, `config-${Math.random()}.json`),
+        );
+        config.update({
+          computerId: "computer-1",
+          tenantId: "tenant-1",
+          displayName: "Studio Mac",
+          workspaceGrants: [],
+        });
+        const credentials = new CredentialStore(
+          path.join(directory, `cred-${Math.random()}.json`),
+        );
+        credentials.write({
+          computerId: "computer-1",
+          gatewayUrl: "wss://linger.example/v1/runner-gateway",
+          token: TOKEN,
+        });
+        const bus = new EventBus();
+        const ctx: ModuleContext = {
+          config,
+          bus,
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          get: () => {
+            throw new Error("unused");
+          },
+        };
+        const spawned: FakeSocketChild[] = [];
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawned.push(child);
+            return child;
+          },
+          credentials,
+          directory: path.join(directory, "computer"),
+          env: { HOME: "/Users/me" },
+          detachedSocket: true,
+          platform: "darwin",
+          attachSocket: async () => undefined,
+        });
+        return { daemon, ctx, spawned };
+      };
+
+      // Update stop detaches without sending shutdown or killing the daemon.
+      const updateCase = makeFixture();
+      await updateCase.daemon.start(updateCase.ctx);
+      await vi.waitFor(() => expect(updateCase.spawned).toHaveLength(1));
+      const updateChild = updateCase.spawned[0]!;
+      expect(updateChild.launchOptions?.desktopSocket).toBeDefined();
+      updateChild.status("connected", 2);
+      expect(updateCase.daemon.running()).toBe(2);
+
+      await updateCase.daemon.stop("update");
+      expect(updateChild.detachCalls).toBe(1);
+      expect(updateChild.detached).toBe(true);
+      expect(updateChild.stopped).toBe(false);
+      expect(updateChild.killed).toBe(false);
+      expect(updateChild.written).toContainEqual({ type: "detach" });
+      expect(updateChild.written).not.toContainEqual(
+        expect.objectContaining({ type: "shutdown" }),
+      );
+      expect(updateCase.daemon.state()).toBe("stopped");
+
+      // Explicit quit sends shutdown and terminates the daemon cleanly.
+      const quitCase = makeFixture();
+      await quitCase.daemon.start(quitCase.ctx);
+      await vi.waitFor(() => expect(quitCase.spawned).toHaveLength(1));
+      const quitChild = quitCase.spawned[0]!;
+      quitChild.status("connected", 0);
+      await quitCase.daemon.stop("quit");
+      expect(quitChild.detachCalls).toBe(0);
+      expect(quitChild.stopped).toBe(true);
+      expect(quitChild.written).toContainEqual({ type: "shutdown" });
+
+      // Busy Quit and Stop Tasks sends prepare_shutdown first, keeping daemon alive
+      // for local-model stop, then stop("quit") sends structured shutdown.
+      const busyQuitCase = makeFixture();
+      await busyQuitCase.daemon.start(busyQuitCase.ctx);
+      await vi.waitFor(() => expect(busyQuitCase.spawned).toHaveLength(1));
+      const busyChild = busyQuitCase.spawned[0]!;
+      busyChild.status("connected", 1);
+      busyQuitCase.daemon.prepareStopTasksOnQuit();
+      expect(busyChild.written).toContainEqual({
+        type: "prepare_shutdown",
+        reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+      });
+      expect(busyChild.stopped).toBe(false);
+      await busyQuitCase.daemon.stop("quit");
+      expect(busyChild.written).toContainEqual({
+        type: "shutdown",
+        reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+      });
+      expect(busyChild.stopped).toBe(true);
+
+      // stopTasksAndTerminate sends structured shutdown immediately.
+      const forceStopCase = makeFixture();
+      await forceStopCase.daemon.start(forceStopCase.ctx);
+      await vi.waitFor(() => expect(forceStopCase.spawned).toHaveLength(1));
+      const forceChild = forceStopCase.spawned[0]!;
+      await forceStopCase.daemon.stopTasksAndTerminate();
+      expect(forceChild.written).toContainEqual({
+        type: "shutdown",
+        reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+      });
+      expect(forceChild.stopped).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("attaches to an already-running compatible daemon without spawning a second process", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-attach-"));
+    try {
+      const config = new ConfigStore(path.join(directory, "config.json"));
+      config.update({
+        computerId: "computer-1",
+        tenantId: "tenant-1",
+        displayName: "Studio Mac",
+        workspaceGrants: [],
+      });
+      const credentials = new CredentialStore(
+        path.join(directory, "cred.json"),
+      );
+      credentials.write({
+        computerId: "computer-1",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const attached = new FakeSocketChild("attached", {});
+      const spawn = vi.fn(() => new FakeSocketChild("spawned", {}));
+      const daemon = new ComputerDaemonModule({
+        spawn,
+        credentials,
+        directory: path.join(directory, "computer"),
+        env: { HOME: "/Users/me" },
+        detachedSocket: true,
+        platform: "darwin",
+        expectedAppVersion: "0.3.8",
+        expectedDaemonExecutable: "/Applications/LingerX.app/daemon",
+        expectedBinarySha256: "sha-same",
+        attachSocket: async () => {
+          setImmediate(() =>
+            attached.status("connected", 2, 0, {
+              pid: 9001,
+              computer_id: "computer-1",
+              app_version: "0.3.8",
+              executable_path: "/Applications/LingerX.app/daemon",
+              binary_sha256: "sha-same",
+            }),
+          );
+          return attached;
+        },
+      });
+
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+      expect(spawn).not.toHaveBeenCalled();
+      expect(daemon.connection()).toBe("online");
+      expect(daemon.running()).toBe(2);
+      expect(daemon.pendingBinaryRotation()).toBe(false);
+
+      await daemon.detachForUpdate();
+      expect(attached.detachCalls).toBe(1);
+      expect(attached.stopped).toBe(false);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an outdated attached daemon running while busy and rotates to the new binary once idle", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-rotate-"));
+    try {
+      const config = new ConfigStore(path.join(directory, "config.json"));
+      config.update({
+        computerId: "computer-1",
+        tenantId: "tenant-1",
+        displayName: "Studio Mac",
+        workspaceGrants: [],
+      });
+      const credentials = new CredentialStore(
+        path.join(directory, "cred.json"),
+      );
+      credentials.write({
+        computerId: "computer-1",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const oldAttached = new FakeSocketChild("attached-old", {});
+      const spawned: FakeSocketChild[] = [];
+      const daemon = new ComputerDaemonModule({
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeSocketChild(configFile, env, launchOptions);
+          spawned.push(child);
+          return child;
+        },
+        credentials,
+        directory: path.join(directory, "computer"),
+        env: { HOME: "/Users/me" },
+        detachedSocket: true,
+        platform: "darwin",
+        expectedAppVersion: "0.3.8",
+        expectedBinarySha256: "sha-new",
+        attachSocket: async () => {
+          setImmediate(() =>
+            oldAttached.status("connected", 2, 0, {
+              pid: 9002,
+              computer_id: "computer-1",
+              app_version: "0.3.7",
+              binary_sha256: "sha-old",
+            }),
+          );
+          return oldAttached;
+        },
+      });
+
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(daemon.pendingBinaryRotation()).toBe(true));
+      // Active sessions stay attached uninterrupted; no shutdown or respawn yet.
+      expect(daemon.running()).toBe(2);
+      expect(oldAttached.stopped).toBe(false);
+      expect(spawned).toHaveLength(0);
+
+      // Dropping to 1 operation still keeps the old daemon attached.
+      oldAttached.status("connected", 1);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(oldAttached.stopped).toBe(false);
+      expect(spawned).toHaveLength(0);
+
+      // Once running reaches 0, smooth rotation shuts down the old daemon and spawns the new binary.
+      oldAttached.status("connected", 0);
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      expect(oldAttached.stopped).toBe(true);
+      expect(oldAttached.written).toContainEqual({
+        type: "shutdown",
+        reason: DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
+      });
+      expect(daemon.pendingBinaryRotation()).toBe(false);
+      expect(spawned[0]!.launchOptions?.desktopSocket).toBeDefined();
+
+      await daemon.stop("quit");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rotates an outdated attached daemon immediately when idle", async () => {
+    const directory = mkdtempSync(
+      path.join(os.tmpdir(), "daemon-rotate-idle-"),
+    );
+    try {
+      const config = new ConfigStore(path.join(directory, "config.json"));
+      config.update({
+        computerId: "computer-1",
+        tenantId: "tenant-1",
+        displayName: "Studio Mac",
+        workspaceGrants: [],
+      });
+      const credentials = new CredentialStore(
+        path.join(directory, "cred.json"),
+      );
+      credentials.write({
+        computerId: "computer-1",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const oldAttached = new FakeSocketChild("attached-old", {});
+      const spawned: FakeSocketChild[] = [];
+      const daemon = new ComputerDaemonModule({
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeSocketChild(configFile, env, launchOptions);
+          spawned.push(child);
+          return child;
+        },
+        credentials,
+        directory: path.join(directory, "computer"),
+        env: { HOME: "/Users/me" },
+        detachedSocket: true,
+        platform: "linux",
+        expectedAppVersion: "0.3.8",
+        attachSocket: async () => {
+          setImmediate(() =>
+            oldAttached.status("connected", 0, 0, {
+              pid: 9003,
+              computer_id: "computer-1",
+              app_version: "0.3.7",
+            }),
+          );
+          return oldAttached;
+        },
+      });
+
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      expect(oldAttached.stopped).toBe(true);
+      expect(oldAttached.written).toContainEqual({
+        type: "shutdown",
+        reason: DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
+      });
+      await daemon.stop("quit");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back cleanly to spawning when socket attach times out and stays stdio on Windows", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-fallback-"));
+    try {
+      const config = new ConfigStore(path.join(directory, "config.json"));
+      config.update({
+        computerId: "computer-1",
+        tenantId: "tenant-1",
+        displayName: "Studio",
+        workspaceGrants: [],
+      });
+      const credentials = new CredentialStore(
+        path.join(directory, "cred.json"),
+      );
+      credentials.write({
+        computerId: "computer-1",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+
+      // Stalled socket that never emits status -> detach and fall back to spawn.
+      const silent = new FakeSocketChild("silent", {});
+      const spawned: FakeSocketChild[] = [];
+      const unixDaemon = new ComputerDaemonModule({
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeSocketChild(configFile, env, launchOptions);
+          spawned.push(child);
+          return child;
+        },
+        credentials,
+        directory: path.join(directory, "unix"),
+        env: { HOME: "/Users/me" },
+        detachedSocket: true,
+        platform: "darwin",
+        attachStatusTimeoutMs: 30,
+        attachSocket: async () => silent,
+      });
+      await unixDaemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toHaveLength(1));
+      expect(silent.detachCalls).toBe(1);
+      await unixDaemon.stop("quit");
+
+      // Windows ignores detachedSocket and keeps stdio mode.
+      const winSpawned: FakeChild[] = [];
+      const attachSpy = vi.fn(async () => undefined);
+      const winDaemon = new ComputerDaemonModule({
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeChild(configFile, env, launchOptions);
+          winSpawned.push(child);
+          return child;
+        },
+        credentials,
+        directory: path.join(directory, "win"),
+        env: { USERPROFILE: "C:\\Users\\me" },
+        detachedSocket: true,
+        platform: "win32",
+        attachSocket: attachSpy,
+      });
+      expect(winDaemon.desktopSocketPath()).toBeUndefined();
+      await winDaemon.start(ctx);
+      await vi.waitFor(() => expect(winSpawned).toHaveLength(1));
+      expect(attachSpy).not.toHaveBeenCalled();
+      expect(winSpawned[0]!.launchOptions).toBeUndefined();
+      await winDaemon.stop("update");
+      expect(winSpawned[0]!.stopped).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up a confirmed dead socket file and returns undefined from attachDesktopBridgeSocket", async () => {
+    if (process.platform === "win32") return;
+    const { createServer } = await import("node:net");
+    const tmpDir = mkdtempSync(path.join("/tmp", "lx-dead-sock-"));
+    const sockPath = path.join(tmpDir, "desktop-bridge.sock");
+    try {
+      const server = createServer();
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      // Close server and re-create a stale socket path? Node unlinks on close,
+      // so test non-existent and regular-file refusal cleanly as well.
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      expect(await attachDesktopBridgeSocket(sockPath)).toBeUndefined();
+
+      writeFileSync(sockPath, "not a socket");
+      expect(await attachDesktopBridgeSocket(sockPath)).toBeUndefined();
+      // Non-socket file must NEVER be unlinked.
+      expect(existsSync(sockPath)).toBe(true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

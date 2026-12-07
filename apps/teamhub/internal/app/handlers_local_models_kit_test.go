@@ -179,7 +179,6 @@ func TestValidLocalModelsKitStatus(t *testing.T) {
 }
 
 func TestActOnLocalComputerModelsKitUpdateRejectsInvalidJSONBody(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	app := &App{logger: slog.New(slog.DiscardHandler)}
 	for _, body := range []string{`{}`, `{"action":"invalid"}`, `{"action":"rollback","force_retry":true}`} {
 		recorder := httptest.NewRecorder()

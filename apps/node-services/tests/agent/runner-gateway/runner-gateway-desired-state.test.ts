@@ -947,6 +947,127 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     expect(events).toEqual([]);
     expect(returning.closed).toEqual([]);
   });
+
+  it("keeps retained Operations alive on reconnect while an assigned placement awaits runtime catalog backfill", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
+    placeAgent(gateway, placement());
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      hello(),
+      peer,
+    );
+    const ensure = requireCommand(peer, "agent_runner.ensure");
+    await acknowledgeReady(connection, ensure);
+
+    const operation = await gateway.startOperation(operationTarget());
+    const start = peer.sent.at(-1);
+    if (start?.type !== "operation.start") throw new Error("Expected start");
+    let settledError: unknown;
+    const outcome = operation.result.catch((error: unknown) => {
+      settledError = error;
+    });
+    connection.disconnect();
+
+    // Reconnect while TeamHub STILL places agent-reviewer on computer-local,
+    // but the initial runner.hello omits codex from its runtime diagnostics
+    // (e.g. startup discovery split before backfill completes).
+    const baseHello = hello(
+      [readyRunner("agent-reviewer", 1)],
+      [
+        {
+          protocol_version: start.protocol_version,
+          host_access: start.host_access,
+          tenant_id: start.tenant_id,
+          registration_id: start.registration_id,
+          assignment_revision: start.assignment_revision,
+          runner_id: start.runner_id,
+          execution_context_key: start.execution_context_key,
+          runtime_instance_id: start.runtime_instance_id,
+          context_view_ref: start.context_view_ref,
+          agent_id: start.agent_id,
+          operation_id: start.operation_id,
+          connection_epoch: start.connection_epoch,
+          runner_revision: start.runner_revision,
+          generation: start.generation,
+          execution_lease_id: start.execution_lease_id,
+          workspace_grant_id: start.workspace_grant_id,
+          runtime_type: start.runtime_type,
+          kind: "run.start",
+          last_emitted_seq: 0,
+          last_acked_seq: 0,
+        },
+      ],
+    );
+    const returning = new RecordingPeer();
+    const reconnected = await gateway.acceptConnection(
+      principal(),
+      {
+        ...baseHello,
+        runtimes: ["claude"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["claude"] }),
+      },
+      returning,
+    );
+
+    // Must NOT remove the assigned Runner or abandon the Operation as agent_moved.
+    expect(
+      returning.sent.some((frame) => frame.type === "agent_runner.remove"),
+    ).toBe(false);
+    expect(
+      returning.sent.some(
+        (frame) =>
+          frame.type === "cancel" &&
+          frame.target === "operation" &&
+          frame.operation_id === start.operation_id,
+      ),
+    ).toBe(false);
+    expect(settledError).toBeUndefined();
+
+    // The retained Operation can complete normally on the reconnected Daemon.
+    const identity = {
+      protocol_version: start.protocol_version,
+      host_access: start.host_access,
+      tenant_id: start.tenant_id,
+      registration_id: start.registration_id,
+      assignment_revision: start.assignment_revision,
+      runner_id: start.runner_id,
+      execution_context_key: start.execution_context_key,
+      runtime_instance_id: start.runtime_instance_id,
+      context_view_ref: start.context_view_ref,
+      agent_id: start.agent_id,
+      operation_id: start.operation_id,
+      connection_epoch: start.connection_epoch,
+      runner_revision: start.runner_revision,
+      generation: start.generation,
+      execution_lease_id: start.execution_lease_id,
+      workspace_grant_id: start.workspace_grant_id,
+      runtime_type: start.runtime_type,
+    };
+    await reconnected.receive({
+      ...identity,
+      type: "operation.accepted",
+      command_id: start.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+    await reconnected.receive({
+      ...identity,
+      type: "operation.completed",
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "survived reconnect",
+        session: { thread_id: "thread-1" },
+      },
+    } as unknown as DaemonToAgentEnvelope);
+    await expect(operation.result).resolves.toMatchObject({
+      type: "run",
+      final_response: "survived reconnect",
+    });
+    await outcome;
+    reconnected.disconnect();
+  });
 });
 
 const waitFor = async (predicate: () => boolean): Promise<void> => {

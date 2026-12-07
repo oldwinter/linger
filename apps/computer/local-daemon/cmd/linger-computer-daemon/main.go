@@ -120,18 +120,56 @@ func main() {
 	}
 }
 
+type daemonArgs struct {
+	configPath    string
+	desktopSocket string
+}
+
+func parseDaemonArgs(args []string) (daemonArgs, error) {
+	var parsed daemonArgs
+	for rest := args; len(rest) > 0; {
+		if len(rest) < 2 {
+			return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+		}
+		flag, value := rest[0], rest[1]
+		rest = rest[2:]
+		switch flag {
+		case "--config":
+			if parsed.configPath != "" || value == "" {
+				return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+			}
+			parsed.configPath = value
+		case "--desktop-socket":
+			if parsed.desktopSocket != "" || value == "" {
+				return daemonArgs{}, errors.New("linger-computer-daemon requires a non-empty --desktop-socket <path>")
+			}
+			parsed.desktopSocket = value
+		default:
+			return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+		}
+	}
+	if parsed.configPath == "" {
+		return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+	}
+	return parsed, nil
+}
+
 // recoverPendingUpgrade settles an unconfirmed self-update before any daemon
 // initialization that could fail, so a new bundle that cannot start does not
 // crash-loop under its supervisor.
 func recoverPendingUpgrade(args []string) *selfupdate.Handoff {
-	if len(args) != 2 || args[0] != "--config" || args[1] == "" {
+	parsed, err := parseDaemonArgs(args)
+	if err != nil {
+		return nil //nolint:nilerr // invalid flags fall through to run for normal error reporting
+	}
+	if parsed.desktopSocket != "" {
 		return nil
 	}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil //nolint:nilerr // without its own path the daemon has no install layout to recover
 	}
-	absoluteConfig, err := filepath.Abs(args[1])
+	absoluteConfig, err := filepath.Abs(parsed.configPath)
 	if err != nil {
 		return nil //nolint:nilerr // an unresolvable config path leaves normal startup to report it
 	}
@@ -148,23 +186,24 @@ func run(args []string) (resultErr error) {
 	if len(args) > 0 && args[0] == "probe-runtimes" {
 		return runProbeRuntimes(context.Background(), args[1:], computerconfig.ProcessEnvironment(), os.Stdout)
 	}
-	if len(args) != 2 || args[0] != "--config" || args[1] == "" {
-		return errors.New("linger-computer-daemon requires --config <path>")
+	parsed, err := parseDaemonArgs(args)
+	if err != nil {
+		return err
 	}
 	environment := computerconfig.ProcessEnvironment()
 	executable, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	serviceCommand, err := boundServiceCommand(environment["LINGER_COMPUTER_SERVICE_COMMAND"], args[1], executable)
+	serviceCommand, err := boundServiceCommand(environment["LINGER_COMPUTER_SERVICE_COMMAND"], parsed.configPath, executable)
 	if err != nil {
 		return err
 	}
-	computer, err := computerconfig.Load(args[1], environment)
+	computer, err := computerconfig.Load(parsed.configPath, environment)
 	if err != nil {
 		return err
 	}
-	absoluteConfig, err := filepath.Abs(args[1])
+	absoluteConfig, err := filepath.Abs(parsed.configPath)
 	if err != nil {
 		return err
 	}
@@ -172,7 +211,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	if computer.Desktop != nil {
-		if err := protectDesktopDirectories(args[1], computer.StateDirectory); err != nil {
+		if err := protectDesktopDirectories(parsed.configPath, computer.StateDirectory); err != nil {
 			slog.Warn("desktop.protect_private_directories_failed", "error", err)
 		}
 	}
@@ -517,13 +556,32 @@ func run(args []string) (resultErr error) {
 		}
 		defer func() { resultErr = errors.Join(resultErr, toolManager.Close()) }()
 	}
-	// The Desktop app owns stdio: stdin carries its hello and permission
-	// answers, stdout the status lines and permission requests.
+	// The Desktop app connects over either a private local Unix socket
+	// (--desktop-socket, allowing detach/reconnect across updates) or stdio.
 	var desktop *desktopChannel
+	var desktopBridgeServer *desktopBridge
 	permissionOptions := localtools.ComputerPermissionOptions{Platform: runtime.GOOS, Desktop: computer.Desktop != nil}
 	if computer.Desktop != nil {
-		desktop = newDesktopChannel(os.Stdout)
-		permissionOptions.Linger = desktop
+		if parsed.desktopSocket != "" {
+			if desktopBridgeSupported() {
+				desktopBridgeServer = newDesktopBridge(desktopBridgeOptions{
+					SocketPath: parsed.desktopSocket,
+					Identity: computeDesktopIdentity(
+						executable,
+						resolveLingerAppVersion(environment),
+						transport.ReleaseVersion,
+						computer.ComputerID,
+					),
+				})
+				permissionOptions.Linger = desktopBridgeServer
+			} else {
+				slog.Warn("desktop.socket_unsupported_platform", "platform", runtime.GOOS)
+			}
+		}
+		if desktopBridgeServer == nil {
+			desktop = newDesktopChannel(os.Stdout)
+			permissionOptions.Linger = desktop
+		}
 		permissionOptions.EmbeddedCua = computer.Desktop.CuaSocket != ""
 	}
 	if toolManager != nil {
@@ -802,7 +860,13 @@ func run(args []string) (resultErr error) {
 			defer unregisterNativeHost()
 		}
 	}
-	if desktop != nil {
+	if desktopBridgeServer != nil {
+		desktopBridgeServer.SetComputerUseHandlers(localDaemon.StopComputerUseApp, localDaemon.StopAllComputerUse)
+		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
+			return err
+		}
+		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
+	} else if desktop != nil {
 		desktop.onStopComputerUseApp = localDaemon.StopComputerUseApp
 		desktop.onStopAllComputerUse = localDaemon.StopAllComputerUse
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)

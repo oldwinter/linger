@@ -212,11 +212,11 @@ func prepareOptimalImagePart(part json.RawMessage, maxEdge int, surface string, 
 		Data     string `json:"data"`
 	}
 	if json.Unmarshal(part, &imgPart) != nil || imgPart.Type != "image" || imgPart.Data == "" {
-		return part, imageScaleInfo{}, nil, "", false, nil
+		return part, imageScaleInfo{}, nil, "", false, nil //nolint:nilerr // non-image or malformed part passes through unchanged
 	}
 	rawBytes, decErr := base64.StdEncoding.DecodeString(imgPart.Data)
 	if decErr != nil {
-		return part, imageScaleInfo{}, nil, "", false, nil
+		return part, imageScaleInfo{}, nil, "", false, nil //nolint:nilerr // invalid base64 passes through unchanged
 	}
 	decoded, format, decodeErr := decodeImageBounded(rawBytes)
 	if decodeErr != nil {
@@ -259,7 +259,7 @@ func prepareOptimalImagePart(part json.RawMessage, maxEdge int, surface string, 
 	downscaled := downscaleImage(decoded, dstW, dstH)
 	mimeType, encodedData, err := encodeCompactedImage(downscaled, screenshotJPEGQuality)
 	if err != nil {
-		return part, imageScaleInfo{
+		return part, imageScaleInfo{ //nolint:nilerr // keep original image part when downscale re-encode fails
 			LogicalWidth:  srcW,
 			LogicalHeight: srcH,
 			ImageWidth:    srcW,
@@ -271,13 +271,13 @@ func prepareOptimalImagePart(part json.RawMessage, maxEdge int, surface string, 
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(part, &fields) != nil {
-		return part, info, rawBytes, "", true, nil
+		return part, info, rawBytes, "", true, nil //nolint:nilerr // keep original part if envelope re-unmarshal fails
 	}
 	fields["mimeType"], _ = json.Marshal(mimeType)
 	fields["data"], _ = json.Marshal(encodedData)
 	updated, err := json.Marshal(fields)
 	if err != nil {
-		return part, info, rawBytes, "", true, nil
+		return part, info, rawBytes, "", true, nil //nolint:nilerr // keep original part if envelope re-marshal fails
 	}
 	switch {
 	case isViewport:
@@ -903,8 +903,7 @@ func drawBitmapText(img *image.RGBA, x, y int, text string, scale int, fg color.
 			cx += 6 * scale
 			continue
 		}
-		for row := range 7 {
-			bits := glyph[row]
+		for row, bits := range glyph {
 			for col := range 5 {
 				if bits&(1<<(4-col)) != 0 {
 					for sy := range scale {

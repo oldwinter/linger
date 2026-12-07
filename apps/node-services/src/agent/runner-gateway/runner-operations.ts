@@ -488,6 +488,13 @@ export class RunnerOperations {
               connection.runnerId,
               operation.start.tenant_id,
               operation.start.agent_id,
+            ) ||
+          this.owners
+            .lifecycle()
+            .hasAssignedPlacement(
+              connection.runnerId,
+              operation.start.tenant_id,
+              operation.start.agent_id,
             )
         )
           continue;

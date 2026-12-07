@@ -683,4 +683,81 @@ describe("createQuitGuard", () => {
     expect(stopLocalServices).not.toHaveBeenCalled();
     expect(exitApp).toHaveBeenCalledOnce();
   });
+
+  it("calls detachDaemonForUpdate before stopHost on update exits and skips it on explicit quit", async () => {
+    const updateOrder: string[] = [];
+    const detachOnUpdate = vi.fn(async () => {
+      updateOrder.push("detach_daemon");
+    });
+    const stopTasks = vi.fn(async () => {
+      updateOrder.push("stop_tasks");
+    });
+    const stopLocalModels = vi.fn(async () => {
+      updateOrder.push("stop_local_models");
+    });
+    const stopHost = vi.fn(async (reason: "quit" | "update") => {
+      updateOrder.push(`stop_host:${reason}`);
+    });
+    const exitUpdate = vi.fn();
+
+    const updateGuard = createQuitGuard({
+      isBusy: () => true,
+      isAutomaticQuit: () => true,
+      confirmBusyQuit: vi.fn(async () => false),
+      prepareQuit: () => "update",
+      detachDaemonForUpdate: detachOnUpdate,
+      stopTasksBeforeQuit: stopTasks,
+      stopLocalModels,
+      stopHost,
+      requestAppQuit: vi.fn(),
+      relaunchIfNeeded: vi.fn(),
+      exitApp: exitUpdate,
+    });
+
+    updateGuard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await flush();
+
+    expect(detachOnUpdate).toHaveBeenCalledOnce();
+    expect(stopTasks).not.toHaveBeenCalled();
+    expect(stopLocalModels).not.toHaveBeenCalled();
+    expect(updateOrder).toEqual(["detach_daemon", "stop_host:update"]);
+    expect(exitUpdate).toHaveBeenCalledOnce();
+
+    // Explicit busy quit ("Quit and Stop Tasks") must NOT detach the daemon.
+    const quitOrder: string[] = [];
+    const detachOnQuit = vi.fn(async () => {
+      quitOrder.push("detach_daemon");
+    });
+    const quitGuard = createQuitGuard({
+      isBusy: () => true,
+      isAutomaticQuit: () => false,
+      confirmBusyQuit: async () => true,
+      prepareQuit: () => "quit",
+      detachDaemonForUpdate: detachOnQuit,
+      stopTasksBeforeQuit: async () => {
+        quitOrder.push("stop_tasks");
+      },
+      stopLocalModels: async () => {
+        quitOrder.push("stop_local_models");
+      },
+      stopHost: async (reason) => {
+        quitOrder.push(`stop_host:${reason}`);
+      },
+      requestAppQuit: () => {
+        quitGuard.handleBeforeQuit({ preventDefault: vi.fn() });
+      },
+      relaunchIfNeeded: vi.fn(),
+      exitApp: vi.fn(),
+    });
+
+    await quitGuard.requestQuit();
+    await flush();
+
+    expect(detachOnQuit).not.toHaveBeenCalled();
+    expect(quitOrder).toEqual([
+      "stop_tasks",
+      "stop_local_models",
+      "stop_host:quit",
+    ]);
+  });
 });

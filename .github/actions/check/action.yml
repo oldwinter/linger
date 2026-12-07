@@ -40,7 +40,7 @@ runs:
         case "$APP" in
           teamhub) is_go=true node=false install=false ;;
           computer-go | desktop | contracts) is_go=true node=true install=true ;;
-          packages | teamhub-cli | chrome-extension | installer) is_go=false node=true install=true ;;
+          packages | teamhub-cli | chrome-extension | installer | voice-runtime) is_go=false node=true install=true ;;
           *)
             echo "::error::Unknown app: $APP"
             exit 1
@@ -89,8 +89,15 @@ runs:
     # Pinned golangci-lint and sqlc binaries; building them takes about 60 s
     # each. Their file names carry the tool and Go versions, and the key
     # hashes the files that pin both, so a version bump misses and rebuilds.
+    # TeamHub is the single writer so computer-go never caches a partial tools
+    # directory missing sqlc; computer-go restores the shared binary read-only.
     - uses: actions/cache@v6
       if: inputs.app == 'teamhub'
+      with:
+        path: apps/teamhub/.tools/bin
+        key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
+    - uses: actions/cache/restore@v6
+      if: inputs.app == 'computer-go'
       with:
         path: apps/teamhub/.tools/bin
         key: teamhub-tools-${{ runner.os }}-${{ hashFiles('apps/teamhub/Makefile', 'apps/teamhub/go.mod') }}
@@ -110,6 +117,13 @@ runs:
         key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
         restore-keys: |
           golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-
+    - uses: actions/cache/restore@v6
+      if: inputs.app == 'computer-go'
+      with:
+        path: ~/.cache/golangci-lint
+        key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
+        restore-keys: |
+          golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-
     # BASE comes from the workflow env.
     - shell: bash
       env:
@@ -142,6 +156,11 @@ runs:
       with:
         path: ~/.cache/golangci-lint
         key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
+    - uses: actions/cache/save@v6
+      if: ${{ !cancelled() && github.event_name == 'push' && inputs.app == 'computer-go' }}
+      with:
+        path: ~/.cache/golangci-lint
+        key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
     - uses: actions/cache/save@v6
       if: ${{ !cancelled() && github.event_name == 'push' && steps.plan.outputs.is_go == 'true' }}
       with:

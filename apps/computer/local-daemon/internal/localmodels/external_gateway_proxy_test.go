@@ -3,6 +3,7 @@ package localmodels
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -474,13 +475,14 @@ func TestResolveExternalGatewayTargetEnforcesAirlockAndGeminiFailClosed(t *testi
 	op := ExternalGatewayOperationSpec{ShortAgentID: "bot-1", ConversationSessionID: "conv-1"}
 
 	// Bare connection refused when Airlock is active and proxy is nil.
+	var msErr *ModelSourceError
 	if _, err := ResolveExternalGatewayTarget(ExternalGatewayTargetRequest{
 		RuntimeName: "claude",
 		State:       state,
 		Airlock:     airlockOn,
 		Proxy:       nil,
 		Operation:   op,
-	}); err == nil || !strings.Contains(err.(*ModelSourceError).Code, ExternalGatewayErrAirlockProxyRequired) {
+	}); !errors.As(err, &msErr) || !strings.Contains(msErr.Code, ExternalGatewayErrAirlockProxyRequired) {
 		t.Fatalf("expected EXTGW_AIRLOCK_PROXY_REQUIRED, got %v", err)
 	}
 
@@ -491,13 +493,14 @@ func TestResolveExternalGatewayTargetEnforcesAirlockAndGeminiFailClosed(t *testi
 	defer proxy.Close()
 
 	// Gemini fails closed under Airlock.
+	msErr = nil
 	if _, err := ResolveExternalGatewayTarget(ExternalGatewayTargetRequest{
 		RuntimeName: "gemini",
 		State:       state,
 		Airlock:     airlockOn,
 		Proxy:       proxy,
 		Operation:   op,
-	}); err == nil || err.(*ModelSourceError).Code != ExternalGatewayErrAirlockUnsupportedProtocol {
+	}); !errors.As(err, &msErr) || msErr.Code != ExternalGatewayErrAirlockUnsupportedProtocol {
 		t.Fatalf("expected PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL for gemini, got %v", err)
 	}
 

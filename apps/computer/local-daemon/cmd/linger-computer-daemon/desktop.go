@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -26,13 +30,32 @@ const desktopPermissionTimeout = 10 * time.Second
 // answers permission requests.
 const desktopPermissionsFeature = "permissions.v1"
 
-// desktopStatus is one JSON line a Desktop-owned Daemon writes to stdout.
+// desktopIdentity identifies the running Daemon binary and computer instance so
+// a newly launched Desktop shell can verify compatibility and schedule an idle
+// binary rotation after an app update.
+type desktopIdentity struct {
+	PID            int
+	ExecutablePath string
+	BinarySHA256   string
+	AppVersion     string
+	DaemonVersion  string
+	ComputerID     string
+}
+
+// desktopStatus is one JSON line a Desktop-owned Daemon writes to stdout or the
+// Desktop control socket.
 type desktopStatus struct {
 	Type               string                      `json:"type"`
 	GatewayState       string                      `json:"gateway_state"`
 	ActiveOperations   int                         `json:"active_operations"`
 	ActiveModelInvokes int                         `json:"active_model_invokes"`
 	ComputerUseApps    []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
+	PID                int                         `json:"pid,omitempty"`
+	ExecutablePath     string                      `json:"executable_path,omitempty"`
+	BinarySHA256       string                      `json:"binary_sha256,omitempty"`
+	AppVersion         string                      `json:"app_version,omitempty"`
+	DaemonVersion      string                      `json:"daemon_version,omitempty"`
+	ComputerID         string                      `json:"computer_id,omitempty"`
 }
 
 type desktopStatusSource interface {
@@ -203,20 +226,68 @@ func (c *desktopChannel) LingerPermissions(ctx context.Context, op, permission s
 	}
 }
 
+// computeDesktopIdentity resolves the Daemon executable path and SHA-256 digest
+// once at startup so the reported identity remains stable even if the app
+// bundle is replaced on disk during an update.
+func computeDesktopIdentity(executablePath, appVersion, daemonVersion, computerID string) desktopIdentity {
+	resolved := filepath.Clean(executablePath)
+	if evaluated, err := filepath.EvalSymlinks(resolved); err == nil {
+		resolved = evaluated
+	}
+	return desktopIdentity{
+		PID:            os.Getpid(),
+		ExecutablePath: resolved,
+		BinarySHA256:   hashFileSHA256(resolved),
+		AppVersion:     appVersion,
+		DaemonVersion:  daemonVersion,
+		ComputerID:     computerID,
+	}
+}
+
+func hashFileSHA256(path string) string {
+	if path == "" {
+		return ""
+	}
+	file, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) desktopStatus {
+	return desktopStatus{
+		Type:               "status",
+		GatewayState:       source.GatewayState(),
+		ActiveOperations:   source.ActiveOperationCount(),
+		ActiveModelInvokes: source.ActiveModelInvokeCount(),
+		ComputerUseApps:    source.ActiveComputerUseApps(),
+		PID:                identity.PID,
+		ExecutablePath:     identity.ExecutablePath,
+		BinarySHA256:       identity.BinarySHA256,
+		AppVersion:         identity.AppVersion,
+		DaemonVersion:      identity.DaemonVersion,
+		ComputerID:         identity.ComputerID,
+	}
+}
+
 // reportDesktopStatus writes the Daemon state when it changes until ctx ends.
 // Logs go to stderr, so stdout carries only Desktop channel lines.
 func reportDesktopStatus(ctx context.Context, encode func(any) error, source desktopStatusSource, interval time.Duration) {
+	reportDesktopStatusWithIdentity(ctx, encode, source, desktopIdentity{}, interval)
+}
+
+func reportDesktopStatusWithIdentity(ctx context.Context, encode func(any) error, source desktopStatusSource, identity desktopIdentity, interval time.Duration) {
 	var last *desktopStatus
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		current := desktopStatus{
-			Type:               "status",
-			GatewayState:       source.GatewayState(),
-			ActiveOperations:   source.ActiveOperationCount(),
-			ActiveModelInvokes: source.ActiveModelInvokeCount(),
-			ComputerUseApps:    source.ActiveComputerUseApps(),
-		}
+		current := buildDesktopStatus(source, identity)
 		if last == nil || !desktopStatusEqual(current, *last) {
 			if encode(current) != nil {
 				return
@@ -250,7 +321,16 @@ func cloneComputerUseApps(apps []localtools.ComputerUseApp) []localtools.Compute
 }
 
 func desktopStatusEqual(a, b desktopStatus) bool {
-	if a.Type != b.Type || a.GatewayState != b.GatewayState || a.ActiveOperations != b.ActiveOperations || a.ActiveModelInvokes != b.ActiveModelInvokes {
+	if a.Type != b.Type ||
+		a.GatewayState != b.GatewayState ||
+		a.ActiveOperations != b.ActiveOperations ||
+		a.ActiveModelInvokes != b.ActiveModelInvokes ||
+		a.PID != b.PID ||
+		a.ExecutablePath != b.ExecutablePath ||
+		a.BinarySHA256 != b.BinarySHA256 ||
+		a.AppVersion != b.AppVersion ||
+		a.DaemonVersion != b.DaemonVersion ||
+		a.ComputerID != b.ComputerID {
 		return false
 	}
 	if len(a.ComputerUseApps) != len(b.ComputerUseApps) {
