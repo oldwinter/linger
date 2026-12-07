@@ -282,6 +282,14 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
     let waitedForTeamHub = false;
     try {
       control.signal.throwIfAborted();
+      if (http && typeof http.mount === "function") {
+        localAiLab = await mountLocalAiLabRoutes({
+          http,
+          logger,
+          signal: control.signal,
+        });
+        seams.hybridRouterBridge = localAiLab.runtimeBridge;
+      }
       if (selected.includes("document")) {
         const startedAt = performance.now();
         documentStartedAt = startedAt;
@@ -348,14 +356,6 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
         control.signal.throwIfAborted();
       }
       for (const { role } of running) role.started?.();
-      if (http && typeof http.mount === "function") {
-        localAiLab = await mountLocalAiLabRoutes({
-          http,
-          logger,
-          signal: control.signal,
-        });
-        seams.hybridRouterBridge = localAiLab.runtimeBridge;
-      }
       http?.finishStartup();
       if (http) logger.log("info", "host.listening", { url: http.url });
       logger.log("info", "host.startup_timings", {
