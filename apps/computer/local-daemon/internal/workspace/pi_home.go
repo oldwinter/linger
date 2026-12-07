@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -122,20 +123,17 @@ func PreparePiExternalGatewayOverlay(targetDir, sourcePiDir, providerID, proxyBa
 	doc := map[string]any{}
 	if strings.TrimSpace(sourcePiDir) != "" {
 		srcModelsPath := filepath.Join(filepath.Clean(sourcePiDir), "models.json")
-		if raw, err := os.ReadFile(srcModelsPath); err == nil {
-			if len(raw) > maxPiOverlayFileBytes {
-				return errors.New("Pi source models.json exceeds 512 KiB overlay cap")
-			}
+		if raw, err := readPiOverlaySourceFile(srcModelsPath, maxPiOverlayFileBytes); err == nil {
 			_ = json.Unmarshal(raw, &doc)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("read Pi source models.json: %w", err)
 		}
 		srcSettingsPath := filepath.Join(filepath.Clean(sourcePiDir), "settings.json")
-		if rawSettings, err := os.ReadFile(srcSettingsPath); err == nil && len(rawSettings) <= maxPiOverlayFileBytes {
+		if rawSettings, err := readPiOverlaySourceFile(srcSettingsPath, maxPiOverlayFileBytes); err == nil {
 			if writeErr := writePrivateRuntimeFile(filepath.Join(cleanTarget, "settings.json"), rawSettings); writeErr != nil {
 				return writeErr
 			}
-		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("read Pi source settings.json: %w", err)
 		}
 	}
@@ -162,4 +160,20 @@ func PreparePiExternalGatewayOverlay(targetDir, sourcePiDir, providerID, proxyBa
 	}
 	encoded = append(encoded, '\n')
 	return writePrivateRuntimeFile(filepath.Join(cleanTarget, "models.json"), encoded)
+}
+
+func readPiOverlaySourceFile(path string, maxBytes int64) ([]byte, error) {
+	file, err := privatefs.OpenRead(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d byte overlay cap", maxBytes)
+	}
+	return data, nil
 }

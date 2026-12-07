@@ -143,6 +143,14 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 			t.Fatalf("expected invalid XDG_CONFIG_HOME %q to be ignored, got %v", bad, got)
 		}
 	}
+	// Non-nil filtered env omitting XDG_CONFIG_HOME falls back to host os.Getenv.
+	hostXDG := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", hostXDG)
+	fallbackXDG := DefaultSensitivePathsWithEnv(home, map[string]string{"PATH": "/usr/bin"})
+	wantHostXDG := filepath.Join(filepath.Clean(hostXDG), "magpie")
+	if !slices.Contains(fallbackXDG, wantHostXDG) {
+		t.Fatalf("DefaultSensitivePathsWithEnv did not fall back to host XDG_CONFIG_HOME %s: %v", wantHostXDG, fallbackXDG)
+	}
 	keychainsPath := filepath.Join(home, "Library", "Keychains")
 	if found[keychainsPath] {
 		t.Fatalf("DefaultSensitivePaths must not block macOS Keychains (%s): %v", keychainsPath, sensitive)

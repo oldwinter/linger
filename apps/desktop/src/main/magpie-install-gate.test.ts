@@ -1,4 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const { execFileMock } = vi.hoisted(() => ({
+  execFileMock: vi.fn(),
+}));
+
+vi.mock("node:child_process", () => ({
+  execFile: execFileMock,
+}));
 
 import { redactDiagnostics } from "./diagnostics-redaction.js";
 import {
@@ -7,6 +15,7 @@ import {
   MAGPIE_HOMEBREW_CASK,
   MAGPIE_RELEASES_URL,
   REQUIRED_MAGPIE_DISCLOSURE_IDS,
+  sanitizeBrewInstallEnv,
   validateMagpieInstallRequest,
 } from "./magpie-install-gate.js";
 
@@ -221,5 +230,148 @@ describe("magpie-install-gate", () => {
     );
     expect(opened).toMatchObject({ ok: true, status: "opened_releases" });
     expect(opener).toHaveBeenCalledWith(MAGPIE_RELEASES_URL);
+  });
+
+  afterEach(() => {
+    execFileMock.mockReset();
+    vi.unstubAllEnvs();
+  });
+
+  it("sanitizes secrets, loader hooks, and Homebrew overrides from brew subprocess env", async () => {
+    const cleaned = sanitizeBrewInstallEnv({
+      PATH: "/opt/homebrew/bin:/usr/bin",
+      HOME: "/Users/tester",
+      LINGER_COMPUTER_TOKEN: "secret-computer-token",
+      TEAMHUB_LOCAL_IDENTITY_KEY: "secret-identity-key",
+      OPENAI_API_KEY: "sk-secret",
+      CUSTOM_SECRET: "top-secret",
+      AUTH_TOKEN: "tok-123",
+      DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+      NODE_OPTIONS: "--require=/tmp/hook.js",
+      HOMEBREW_CASK_OPTS: "--appdir=/tmp/evil",
+      HOMEBREW_API_DOMAIN: "https://evil.example/api",
+      homebrew_cask_opts: "--quarantine",
+    });
+
+    expect(cleaned.PATH).toBe("/opt/homebrew/bin:/usr/bin");
+    expect(cleaned.HOME).toBe("/Users/tester");
+    for (const forbidden of [
+      "LINGER_COMPUTER_TOKEN",
+      "TEAMHUB_LOCAL_IDENTITY_KEY",
+      "OPENAI_API_KEY",
+      "CUSTOM_SECRET",
+      "AUTH_TOKEN",
+      "DYLD_INSERT_LIBRARIES",
+      "NODE_OPTIONS",
+      "HOMEBREW_CASK_OPTS",
+      "HOMEBREW_API_DOMAIN",
+      "homebrew_cask_opts",
+    ]) {
+      expect(cleaned[forbidden]).toBeUndefined();
+    }
+
+    vi.stubEnv("LINGER_COMPUTER_TOKEN", "live-computer-secret");
+    vi.stubEnv("TEAMHUB_LOCAL_IDENTITY_KEY", "live-identity-secret");
+    vi.stubEnv("DYLD_INSERT_LIBRARIES", "/tmp/live-evil.dylib");
+    vi.stubEnv("NODE_OPTIONS", "--require=/tmp/live-hook.js");
+    vi.stubEnv("HOMEBREW_CASK_OPTS", "--appdir=/tmp/live-evil");
+    vi.stubEnv("HOMEBREW_API_DOMAIN", "https://live-evil.example/api");
+    vi.stubEnv("EXAMPLE_API_KEY", "sk-live-secret");
+
+    execFileMock.mockImplementation(
+      (
+        _cmd: string,
+        _args: string[],
+        _opts: Record<string, unknown>,
+        cb: (err: Error | null, stdout: string, stderr: string) => void,
+      ) => {
+        cb(null, "installed", "");
+      },
+    );
+
+    const res = await executeMagpieInstall(
+      {
+        method: "homebrew_cask",
+        sponsorConfirmed: true,
+        acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+      },
+      {
+        platform: "darwin",
+        confirmWithSponsor: async () => true,
+      },
+    );
+
+    expect(res).toMatchObject({ ok: true, status: "installed" });
+    expect(execFileMock).toHaveBeenCalledTimes(1);
+    const [cmd, args, opts] = execFileMock.mock.calls[0] as [
+      string,
+      string[],
+      { shell: boolean; windowsHide: boolean; env: NodeJS.ProcessEnv },
+    ];
+    expect(cmd).toBe("brew");
+    expect(args).toEqual(["install", "--cask", "homebrew/cask/magpie"]);
+    expect(opts.shell).toBe(false);
+    expect(opts.windowsHide).toBe(true);
+    expect(opts.env).toBeDefined();
+    for (const forbidden of [
+      "LINGER_COMPUTER_TOKEN",
+      "TEAMHUB_LOCAL_IDENTITY_KEY",
+      "DYLD_INSERT_LIBRARIES",
+      "NODE_OPTIONS",
+      "HOMEBREW_CASK_OPTS",
+      "HOMEBREW_API_DOMAIN",
+      "EXAMPLE_API_KEY",
+    ]) {
+      expect(opts.env[forbidden]).toBeUndefined();
+    }
+  });
+
+  it("enforces an in-process single-flight lock for concurrent homebrew install attempts", async () => {
+    let releaseConfirm!: (approved: boolean) => void;
+    const confirmWithSponsor = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseConfirm = resolve;
+        }),
+    );
+    const runner = vi.fn(async () => ({ exitCode: 0, output: "ok" }));
+
+    const request = {
+      method: "homebrew_cask" as const,
+      sponsorConfirmed: true,
+      acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+    };
+
+    const firstPromise = executeMagpieInstall(request, {
+      platform: "darwin",
+      confirmWithSponsor,
+      runBrewInstall: runner,
+    });
+    const secondResult = await executeMagpieInstall(request, {
+      platform: "darwin",
+      confirmWithSponsor,
+      runBrewInstall: runner,
+    });
+
+    expect(secondResult).toMatchObject({
+      ok: false,
+      status: "rejected",
+      code: "INSTALL_ALREADY_IN_PROGRESS",
+    });
+    expect(confirmWithSponsor).toHaveBeenCalledTimes(1);
+
+    releaseConfirm(true);
+    const firstResult = await firstPromise;
+    expect(firstResult).toMatchObject({ ok: true, status: "installed" });
+    expect(runner).toHaveBeenCalledTimes(1);
+
+    // Lock must release cleanly after completion.
+    const thirdResult = await executeMagpieInstall(request, {
+      platform: "darwin",
+      confirmWithSponsor: async () => true,
+      runBrewInstall: runner,
+    });
+    expect(thirdResult).toMatchObject({ ok: true, status: "installed" });
+    expect(runner).toHaveBeenCalledTimes(2);
   });
 });

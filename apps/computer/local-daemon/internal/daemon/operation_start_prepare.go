@@ -200,6 +200,9 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 				startedAt := time.Now()
 				execution, err = d.executor.Start(ctx, spec, emit)
 				startMs = time.Since(startedAt).Milliseconds()
+				if err != nil && spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
+					spec.ExternalGateway.Release()
+				}
 				if errors.Is(err, provider.ErrReadOnlySweepRuntimeUnsupported) {
 					failureCode = provider.ErrCodeReadOnlySweepRuntimeUnsupported
 				}

@@ -199,9 +199,10 @@ func DefaultSensitivePaths(hostHome string) []string {
 }
 
 // DefaultSensitivePathsWithEnv behaves like DefaultSensitivePaths and resolves
-// XDG_CONFIG_HOME from env when non-nil (falling back to os.Getenv when env is
-// nil). Any XDG_CONFIG_HOME value that is relative, contains control chars or
-// ".." traversal segments, or points to the filesystem root is ignored.
+// XDG_CONFIG_HOME from env when present (falling back to os.Getenv when env is
+// nil or does not define XDG_CONFIG_HOME). Any XDG_CONFIG_HOME value that is
+// relative, contains control chars or ".." traversal segments, or points to the
+// filesystem root is ignored.
 func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []string {
 	trimmed := strings.TrimSpace(hostHome)
 	if trimmed == "" || !filepath.IsAbs(trimmed) {
@@ -222,18 +223,22 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 		out = append(out, filepath.Join(cleanHome, rel))
 	}
 	rawXDG := ""
+	foundXDG := false
 	if env != nil {
 		if val, ok := env["XDG_CONFIG_HOME"]; ok {
 			rawXDG = val
+			foundXDG = true
 		} else {
 			for k, v := range env {
 				if strings.EqualFold(k, "XDG_CONFIG_HOME") {
 					rawXDG = v
+					foundXDG = true
 					break
 				}
 			}
 		}
-	} else {
+	}
+	if !foundXDG {
 		rawXDG = os.Getenv("XDG_CONFIG_HOME")
 	}
 	if xdgDir, ok := sanitizeSensitiveBaseDir(rawXDG); ok {

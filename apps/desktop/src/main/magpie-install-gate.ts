@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 
 import { redactDiagnostics } from "./diagnostics-redaction.js";
+import { sanitizeXdgEnv } from "./open-url.js";
 
 export const MAGPIE_HOMEBREW_CASK = "homebrew/cask/magpie" as const;
 export const MAGPIE_HOMEBREW_COMMAND = [
@@ -76,6 +77,28 @@ export interface MagpieInstallDeps {
 
 const DEFAULT_BREW_INSTALL_TIMEOUT_MS = 180_000;
 const MAX_INSTALL_OUTPUT_CHARS = 512;
+
+const BREW_STRIPPED_ENV_KEYS = new Set([
+  "HOMEBREW_CASK_OPTS",
+  "HOMEBREW_API_DOMAIN",
+]);
+
+let brewInstallInFlight = false;
+
+// Strips Electron/LingerX secrets, dynamic loader hooks, and Homebrew override
+// variables that could redirect cask arguments or package feeds before spawning
+// `brew`.
+export function sanitizeBrewInstallEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const clean = sanitizeXdgEnv(sourceEnv);
+  for (const key of Object.keys(clean)) {
+    if (BREW_STRIPPED_ENV_KEYS.has(key.toUpperCase())) {
+      delete clean[key];
+    }
+  }
+  return clean;
+}
 
 export function getMagpieInstallSpec(): MagpieInstallSpec {
   return {
@@ -182,6 +205,7 @@ function defaultRunBrewInstall(
         windowsHide: true,
         timeout: DEFAULT_BREW_INSTALL_TIMEOUT_MS,
         maxBuffer: 2 * 1024 * 1024,
+        env: sanitizeBrewInstallEnv(process.env),
       },
       (error, stdout, stderr) => {
         const combined = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
@@ -276,41 +300,56 @@ export async function executeMagpieInstall(
       releasesUrl: MAGPIE_RELEASES_URL,
     };
   }
-  const approved = await deps.confirmWithSponsor(spec);
-  if (!approved) {
+  if (brewInstallInFlight) {
     return {
       ok: false,
       method: request.method,
-      status: "cancelled",
-      code: "SPONSOR_CANCELLED",
-      message: "Magpie installation was cancelled by the Sponsor.",
+      status: "rejected",
+      code: "INSTALL_ALREADY_IN_PROGRESS",
+      message: "A Magpie installation is already in progress.",
       releasesUrl: MAGPIE_RELEASES_URL,
     };
   }
+  brewInstallInFlight = true;
+  try {
+    const approved = await deps.confirmWithSponsor(spec);
+    if (!approved) {
+      return {
+        ok: false,
+        method: request.method,
+        status: "cancelled",
+        code: "SPONSOR_CANCELLED",
+        message: "Magpie installation was cancelled by the Sponsor.",
+        releasesUrl: MAGPIE_RELEASES_URL,
+      };
+    }
 
-  const runner = deps.runBrewInstall ?? defaultRunBrewInstall;
-  const outcome = await runner("brew", [
-    "install",
-    "--cask",
-    MAGPIE_HOMEBREW_CASK,
-  ]);
-  if (outcome.exitCode !== 0) {
+    const runner = deps.runBrewInstall ?? defaultRunBrewInstall;
+    const outcome = await runner("brew", [
+      "install",
+      "--cask",
+      MAGPIE_HOMEBREW_CASK,
+    ]);
+    if (outcome.exitCode !== 0) {
+      return {
+        ok: false,
+        method: request.method,
+        status: "failed",
+        code: "HOMEBREW_INSTALL_FAILED",
+        message:
+          sanitizeInstallSummary(outcome.output) ||
+          "Homebrew failed to install Magpie.",
+        releasesUrl: MAGPIE_RELEASES_URL,
+      };
+    }
     return {
-      ok: false,
+      ok: true,
       method: request.method,
-      status: "failed",
-      code: "HOMEBREW_INSTALL_FAILED",
-      message:
-        sanitizeInstallSummary(outcome.output) ||
-        "Homebrew failed to install Magpie.",
+      status: "installed",
+      message: "Magpie was installed via Homebrew cask.",
       releasesUrl: MAGPIE_RELEASES_URL,
     };
+  } finally {
+    brewInstallInFlight = false;
   }
-  return {
-    ok: true,
-    method: request.method,
-    status: "installed",
-    message: "Magpie was installed via Homebrew cask.",
-    releasesUrl: MAGPIE_RELEASES_URL,
-  };
 }

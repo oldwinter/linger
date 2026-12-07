@@ -3,12 +3,17 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
@@ -240,6 +245,231 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 		wantXDG := filepath.Join(hostXDG, "magpie")
 		if !slices.Contains(policy.DeniedPaths, wantDefault) || !slices.Contains(policy.DeniedPaths, wantXDG) {
 			t.Fatalf("DeniedPaths missing magpie config dirs: %v", policy.DeniedPaths)
+		}
+	})
+}
+
+func TestExecutorExternalGatewaySkipsSubscriptionPoolAndReleasesOnEarlyReturn(t *testing.T) {
+	proxyA := "http://127.0.0.1:54321/p/" + strings.Repeat("cc", 32)
+
+	t.Run("coexists with SubscriptionPool without injecting profile env or double-retrying", func(t *testing.T) {
+		now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+		clock := func() time.Time { return now }
+		root := t.TempDir()
+		homeA := filepath.Join(root, "claude-primary")
+		homeB := filepath.Join(root, "claude-backup")
+
+		pool, err := NewSubscriptionPool(filepath.Join(root, SubscriptionAccountsFilename), clock)
+		if err != nil {
+			t.Fatalf("NewSubscriptionPool: %v", err)
+		}
+		p1, err := pool.Add(AddSubscriptionProfileInput{Runtime: "claude", Label: "Primary", HomeDir: homeA, Priority: 1})
+		if err != nil {
+			t.Fatalf("add p1: %v", err)
+		}
+		if _, err := pool.Add(AddSubscriptionProfileInput{Runtime: "claude", Label: "Backup", HomeDir: homeB, Priority: 2}); err != nil {
+			t.Fatalf("add p2: %v", err)
+		}
+
+		var backendCalls atomic.Int32
+		var releaseCount atomic.Int32
+		var seenEnv map[string]string
+		executor := Executor{
+			SubscriptionPool: pool,
+			Now:              clock,
+			NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+				backendCalls.Add(1)
+				seenEnv = profile.Env
+				return fakeFailoverRuntime{
+					onStart: func(_ context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+						events := make(chan native.Event)
+						outcome := make(chan native.Outcome, 1)
+						close(events)
+						outcome <- native.Outcome{
+							Status: "failed",
+							Error:  "You've hit your 5-hour limit · resets at 7pm UTC",
+						}
+						close(outcome)
+						return &native.Run{Events: events, Outcome: outcome}, nil
+					},
+				}, nil
+			},
+		}
+
+		exec, err := executor.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "claude",
+			ExecutablePath:   "/usr/bin/fake-claude",
+			WorkingDirectory: root,
+			Prompt:           "hello",
+			TaskID:           "op_extgw_subpool_1",
+			ExternalGateway: &ExternalGatewayBinding{
+				AnthropicBaseURL: proxyA,
+				AttributionKey:   "magpie-lingerx-bot-a",
+				Release:          func() { releaseCount.Add(1) },
+			},
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("executor.Start: %v", err)
+		}
+		result := <-exec.Result
+		if result.Status != "failed" {
+			t.Fatalf("result.Status = %q, want failed", result.Status)
+		}
+		if got := backendCalls.Load(); got != 1 {
+			t.Fatalf("backend calls = %d, want 1 (must bypass SubscriptionPool)", got)
+		}
+		if seenEnv["CLAUDE_CONFIG_DIR"] == homeA || seenEnv["CLAUDE_CONFIG_DIR"] == homeB {
+			t.Fatalf("SubscriptionPool leaked CLAUDE_CONFIG_DIR=%q into external gateway run", seenEnv["CLAUDE_CONFIG_DIR"])
+		}
+		if seenEnv["ANTHROPIC_BASE_URL"] != proxyA || seenEnv["ANTHROPIC_API_KEY"] != "magpie-lingerx-bot-a" {
+			t.Fatalf("unexpected gateway env: %+v", seenEnv)
+		}
+		if got := releaseCount.Load(); got != 1 {
+			t.Fatalf("ExternalGateway.Release calls = %d, want 1", got)
+		}
+		selected, ok := pool.SelectHealthy("claude")
+		if !ok || selected.ID != p1.ID {
+			t.Fatalf("expected SubscriptionPool primary profile %q to remain healthy, got ok=%v profile=%+v", p1.ID, ok, selected)
+		}
+	})
+
+	t.Run("releases lease on every early error path in Start and startSingle", func(t *testing.T) {
+		root := t.TempDir()
+		noopEmit := func(context.Context, protocol.Event) error { return nil }
+		cases := []struct {
+			name     string
+			executor Executor
+			spec     OperationSpec
+			emit     EmitFunc
+		}{
+			{
+				name:     "nil emit",
+				executor: Executor{},
+				spec:     OperationSpec{Provider: "claude", ExecutablePath: "/usr/bin/fake", WorkingDirectory: root},
+				emit:     nil,
+			},
+			{
+				name:     "missing working directory",
+				executor: Executor{},
+				spec:     OperationSpec{Provider: "claude", ExecutablePath: "/usr/bin/fake"},
+				emit:     noopEmit,
+			},
+			{
+				name:     "unsupported read_only_sweep runtime in Start",
+				executor: Executor{},
+				spec: OperationSpec{
+					Provider:         "opencode",
+					ExecutablePath:   "/usr/bin/fake",
+					WorkingDirectory: root,
+					Environment:      map[string]string{permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep)},
+				},
+				emit: noopEmit,
+			},
+			{
+				name:     "invalid Claude MCPRelays JSON in startSingle",
+				executor: Executor{},
+				spec: OperationSpec{
+					OperationKind:    "run.start",
+					Provider:         "claude",
+					ExecutablePath:   "/usr/bin/fake",
+					WorkingDirectory: root,
+					MCPRelays:        json.RawMessage(`{invalid`),
+				},
+				emit: noopEmit,
+			},
+			{
+				name: "NewBackend failure in startSingle",
+				executor: Executor{
+					NewBackend: func(string, native.Profile) (native.Runtime, error) {
+						return nil, errors.New("backend boom")
+					},
+				},
+				spec: OperationSpec{
+					OperationKind:    "run.start",
+					Provider:         "claude",
+					ExecutablePath:   "/usr/bin/fake",
+					WorkingDirectory: root,
+				},
+				emit: noopEmit,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var releaseCount atomic.Int32
+				spec := tc.spec
+				spec.ExternalGateway = &ExternalGatewayBinding{
+					AnthropicBaseURL: proxyA,
+					AttributionKey:   "magpie-lingerx-bot-a",
+					Release:          func() { releaseCount.Add(1) },
+				}
+				if _, err := tc.executor.Start(context.Background(), spec, tc.emit); err == nil {
+					t.Fatalf("expected Start to fail for %s", tc.name)
+				}
+				if got := releaseCount.Load(); got != 1 {
+					t.Fatalf("%s: ExternalGateway.Release calls = %d, want 1", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("pi overlay protects entire overlayBase directory in sandbox ReadOnlyPaths", func(t *testing.T) {
+		root := t.TempDir()
+		hostHome := t.TempDir()
+		sharedPiDir := filepath.Join(hostHome, ".pi", "agent")
+		if err := os.MkdirAll(sharedPiDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sharedPiDir, "models.json"), []byte(`{"providers":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sharedPiDir, "settings.json"), []byte(`{"defaultProvider":"extgw-magpie"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var capturedProfile native.Profile
+		var releaseCount atomic.Int32
+		executor := Executor{
+			TempBase:        filepath.Join(root, "tmp"),
+			RuntimeHomeRoot: filepath.Join(root, "homes"),
+			NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+				capturedProfile = profile
+				return nil, errors.New("stop after profile capture")
+			},
+		}
+		_, err := executor.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "pi",
+			ExecutablePath:   "/usr/bin/fake-pi",
+			WorkingDirectory: root,
+			TenantID:         "t1",
+			OwnerActorID:     "u1",
+			AgentID:          "a1",
+			ScopeID:          "s1",
+			Environment:      map[string]string{"HOME": hostHome},
+			ExternalGateway: &ExternalGatewayBinding{
+				ProviderID:     "extgw-magpie",
+				OpenAIBaseURL:  proxyA + "/v1",
+				AttributionKey: "magpie-lingerx-bot-a",
+				Release:        func() { releaseCount.Add(1) },
+			},
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err == nil {
+			t.Fatal("expected NewBackend sentinel error")
+		}
+		overlayDir := capturedProfile.Env["PI_CODING_AGENT_DIR"]
+		if overlayDir == "" || overlayDir == sharedPiDir {
+			t.Fatalf("expected isolated overlay PI_CODING_AGENT_DIR, got %q", overlayDir)
+		}
+		if capturedProfile.SandboxPolicy == nil {
+			t.Fatal("expected non-nil SandboxPolicy for pi external gateway run")
+		}
+		if !slices.Contains(capturedProfile.SandboxPolicy.ReadOnlyPaths, overlayDir) {
+			t.Fatalf("SandboxPolicy.ReadOnlyPaths missing overlay directory %q: %v", overlayDir, capturedProfile.SandboxPolicy.ReadOnlyPaths)
+		}
+		if got := releaseCount.Load(); got != 1 {
+			t.Fatalf("ExternalGateway.Release calls = %d, want 1", got)
 		}
 	})
 }

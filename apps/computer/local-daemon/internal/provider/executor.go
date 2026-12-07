@@ -419,6 +419,22 @@ func (e *Execution) Input(ctx context.Context, request native.SteerRequest) (nat
 }
 
 func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
+	releaseExternalGateway := func() {}
+	if spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
+		origRelease := spec.ExternalGateway.Release
+		var once sync.Once
+		safeRelease := func() { once.Do(origRelease) }
+		bound := *spec.ExternalGateway
+		bound.Release = safeRelease
+		spec.ExternalGateway = &bound
+		releaseExternalGateway = safeRelease
+	}
+	started := false
+	defer func() {
+		if !started {
+			releaseExternalGateway()
+		}
+	}()
 	if emit == nil {
 		return nil, errors.New("provider executor requires an event emitter")
 	}
@@ -433,10 +449,14 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return nil, err
 		}
 	}
-	if spec.OperationKind == "run.start" && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
-		return e.startWithSubscriptionPool(ctx, spec, emit)
+	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
+		exec, err := e.startWithSubscriptionPool(ctx, spec, emit)
+		if err == nil {
+			started = true
+		}
+		return exec, err
 	}
-	if spec.OperationKind == "run.start" && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
+	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
 		scopeKey := quotaCooldownScopeKey(spec)
 		if active, cooling := e.QuotaCooldown.Active(scopeKey); cooling {
 			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
@@ -475,7 +495,11 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return execution, nil
 		}
 	}
-	return e.startSingle(ctx, spec, emit)
+	exec, err := e.startSingle(ctx, spec, emit)
+	if err == nil {
+		started = true
+	}
+	return exec, err
 }
 
 func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
@@ -651,6 +675,26 @@ func isAssistantResponseEvent(event protocol.Event) bool {
 }
 
 func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
+	var ownedPiOverlayDir string
+	var piExtGwOverlayDir string
+	var releaseGatewayOnce sync.Once
+	releaseGateway := func() {
+		releaseGatewayOnce.Do(func() {
+			if spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
+				spec.ExternalGateway.Release()
+			}
+			if ownedPiOverlayDir != "" {
+				_ = os.RemoveAll(ownedPiOverlayDir)
+			}
+		})
+	}
+	startedSuccessfully := false
+	defer func() {
+		if !startedSuccessfully {
+			releaseGateway()
+		}
+	}()
+
 	newBackend := e.NewBackend
 	logger := e.Logger
 	if logger == nil {
@@ -716,25 +760,6 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if newBackend == nil {
 		newBackend = native.Open
 	}
-	var ownedPiOverlayDir string
-	var piExtGwOverlayPath string
-	var releaseGatewayOnce sync.Once
-	releaseGateway := func() {
-		releaseGatewayOnce.Do(func() {
-			if spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
-				spec.ExternalGateway.Release()
-			}
-			if ownedPiOverlayDir != "" {
-				_ = os.RemoveAll(ownedPiOverlayDir)
-			}
-		})
-	}
-	startedSuccessfully := false
-	defer func() {
-		if !startedSuccessfully {
-			releaseGateway()
-		}
-	}()
 
 	environment := cloneEnvironment(spec.Environment)
 	hostHome := localworkspace.EnvLookup(environment, "HOME")
@@ -826,7 +851,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				)
 				if err == nil {
 					environment["PI_CODING_AGENT_DIR"] = overlayBase
-					piExtGwOverlayPath = filepath.Join(overlayBase, "models.json")
+					piExtGwOverlayDir = overlayBase
 				}
 			}
 		}
@@ -990,8 +1015,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, logger)
-	if piExtGwOverlayPath != "" && sandboxPolicy != nil {
-		sandboxPolicy.ReadOnlyPaths = append(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayPath)
+	if piExtGwOverlayDir != "" && sandboxPolicy != nil {
+		sandboxPolicy.ReadOnlyPaths = append(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayDir)
 	}
 	backend, err := newBackend(spec.Provider, native.Profile{
 		Program:             spec.ExecutablePath,
@@ -1347,7 +1372,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			PreparedParked:     providerResult.Parked,
 		}
 		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
-			useSingleAccountCooldown := e.QuotaCooldown != nil && (e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider))
+			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil && (e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider))
 			if result.Status == "completed" {
 				if useSingleAccountCooldown {
 					e.QuotaCooldown.Clear(quotaCooldownScopeKey(spec))
