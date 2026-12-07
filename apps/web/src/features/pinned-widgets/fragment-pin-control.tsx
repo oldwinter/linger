@@ -339,7 +339,7 @@ function ConnectedFragmentPinControl({
             className={cn(
               "inline-flex max-w-60 items-center gap-1.5 rounded-md border bg-app-surface/95 px-2 py-1 text-[11px] font-medium shadow-sm backdrop-blur-xs",
               feedback.kind === "status"
-                ? "border-app-border text-app-ink"
+                ? "border-app-border bg-app-surface text-app-ink"
                 : "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
             )}
             role={feedback.kind === "error" ? "alert" : "status"}
@@ -366,8 +366,8 @@ function ConnectedFragmentPinControl({
             className={cn(
               "flex size-8 items-center justify-center rounded-md border shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-50",
               isFloating
-                ? "border-primary/40 bg-primary/12 text-primary hover:bg-primary/18"
-                : "border-app-border/70 bg-app-surface/90 text-app-muted hover:bg-app-hover hover:text-app-ink",
+                ? "border-primary bg-primary text-primary-foreground hover:opacity-90"
+                : "border-app-border bg-app-surface text-app-muted hover:bg-app-hover hover:text-app-ink",
             )}
             data-testid="fragment-desktop-float-button"
             data-voice-close={isFloating ? "" : undefined}
@@ -386,8 +386,8 @@ function ConnectedFragmentPinControl({
           className={cn(
             "flex size-8 items-center justify-center rounded-md border shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-50",
             isPinned
-              ? "border-primary/40 bg-primary/12 text-primary hover:bg-primary/18"
-              : "border-app-border/70 bg-app-surface/90 text-app-muted hover:bg-app-hover hover:text-app-ink",
+              ? "border-primary bg-primary text-primary-foreground hover:opacity-90"
+              : "border-app-border bg-app-surface text-app-muted hover:bg-app-hover hover:text-app-ink",
           )}
           data-pinned={isPinned ? "true" : "false"}
           data-testid="fragment-pin-button"
