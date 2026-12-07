@@ -53,6 +53,10 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"PATCH", "/v0/tenants/tenant_1/life-alchemy/tickets/lt_1"},
 		{"POST", "/v0/tenants/tenant_1/life-alchemy/flashback/action"},
 		{"POST", "/v0/tenants/tenant_1/life-alchemy/undercurrents/lue_1/action"},
+		// Local Jury mobile routes (guard, debate, and single-card verdict post).
+		{"GET", "/v0/local-arena/guard"},
+		{"POST", "/v0/local-arena/debates"},
+		{"POST", "/v0/rooms/room_1/jury-verdicts"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -83,10 +87,15 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"PATCH", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/routing/chat"},
 		{"PUT", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/savings/reference-model"},
 		// Local AI Lab admin / arena / training / compute-mesh routes remain blocked.
-		{"POST", "/v0/local-arena/debates"},
+		{"GET", "/v0/local-arena/debates"},
+		{"POST", "/v0/local-arena/guard"},
+		{"GET", "/v0/rooms/room_1/jury-verdicts"},
+		{"POST", "/v0/rooms/room_1/jury-verdicts/extra"},
 		{"POST", "/v0/local-arena/battles"},
+		{"POST", "/v0/local-arena/battles/battle_1/vote"},
 		{"GET", "/v0/local-arena/scoreboard"},
 		{"GET", "/v0/local-arena/self-refine/proposals"},
+		{"POST", "/v0/local-arena/self-refine/run"},
 		{"GET", "/v0/lora-forge/overview"},
 		{"GET", "/v0/local-benchmarks/leaderboard"},
 		{"GET", "/v0/local-computers/comp_1/compute-mesh"},

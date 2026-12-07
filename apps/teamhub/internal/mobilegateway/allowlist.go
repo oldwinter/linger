@@ -175,6 +175,11 @@ var mobileRoutes = []struct {
 	{"PATCH", "/v0/tenants/:/life-alchemy/tickets/:"},
 	{"POST", "/v0/tenants/:/life-alchemy/flashback/action"},
 	{"POST", "/v0/tenants/:/life-alchemy/undercurrents/:/action"},
+	// Local Jury 24 GB guard, debate orchestration, and single-card room verdict post
+	// (battles, scoreboard, and self-refine routes remain blocked on mobile).
+	{"GET", "/v0/local-arena/guard"},
+	{"POST", "/v0/local-arena/debates"},
+	{"POST", "/v0/rooms/:/jury-verdicts"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {
