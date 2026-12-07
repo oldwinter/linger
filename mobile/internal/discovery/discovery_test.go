@@ -7,9 +7,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func testFingerprint(seed string) string {
@@ -235,5 +237,38 @@ func TestResolveReachableEndpointFailover(t *testing.T) {
 	}, 40*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected error when both LAN and Tailscale fail")
+	}
+}
+
+func TestParsePairingURIUTF8SafeNameTruncation(t *testing.T) {
+	fp := testFingerprint("utf8-name-test")
+	cjkUnit := "\u4e2d\u6587\u5de5\u4f5c\u5ba4\u4e3b\u673a\u540d" // 8 CJK runes = 24 bytes
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"cjk_144_bytes", strings.Repeat(cjkUnit, 6)},
+		{"emoji_161_bytes", "A" + strings.Repeat("\U0001f680", 40)},
+		{"mixed_boundary", "Mac-" + strings.Repeat("\u5de5\u4f5c\U0001f525", 20)},
+		{"ascii_200_bytes", strings.Repeat("x", 200)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawURI := "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=1&fp=" + fp +
+				"&code=pair_utf8_ok&name=" + url.QueryEscape(tc.raw)
+			got, err := ParsePairingURI(rawURI)
+			if err != nil {
+				t.Fatalf("ParsePairingURI: %v", err)
+			}
+			if !utf8.ValidString(got.Name) {
+				t.Fatalf("ParsePairingURI produced invalid UTF-8 name: %x", []byte(got.Name))
+			}
+			if len(got.Name) == 0 || len(got.Name) > 128 {
+				t.Fatalf("len(got.Name) = %d, want 1..128", len(got.Name))
+			}
+			if !strings.HasPrefix(tc.raw, got.Name) {
+				t.Fatalf("truncated name %q is not a clean rune prefix of input", got.Name)
+			}
+		})
 	}
 }

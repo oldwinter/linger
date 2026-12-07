@@ -191,6 +191,7 @@
   "state.toast.inputs_redelivered": "Unconfirmed inputs redelivered",
   "state.toast.recheck_requested": "Hardware recheck requested",
   "state.toast.model_source_updated": "Model source updated to {source}",
+  "state.toast.host_updated": "Host settings updated",
   "state.diag.title": "LingerX Mobile Companion Diagnostics",
   "state.diag.platform": "Platform: {goos}/{goarch}",
   "state.diag.phase": "Phase: {phase} | SSE: {sse} | Online: {online}",
@@ -1937,6 +1938,8 @@
   "settings.push.err_missing_host_id": "This host does not have a Relay Host ID yet. Pair or reconnect via Relay before enabling background push.",
   "settings.push.err_invalid_token": "Unrecognized push token format. Register device push or enter a valid Expo, APNs, or FCM token.",
   "chat.pinned_focus_banner": "Pinned by {author}: {message}",
+  "chat.message_focus_banner": "Linked message ({author}): {message}",
+  "chat.message_focus_loading": "Linked message #{id}",
   "inspector.jump_pin_a11y": "Jump to pinned message from {author}",
   "inspector.open_doc_a11y": "Open document {title}",
   "inspector.open_routine_a11y": "Open routine {name}",
@@ -2629,5 +2632,14 @@
   "jury.section_consensus": "CONSENSUS",
   "jury.section_divergences": "DIVERGENCES",
   "jury.section_next_steps": "NEXT STEPS",
-  "jury.guard_card_footnote": "{mode} · {conc}x concurrency · KV delta {kv}"
+  "jury.guard_card_footnote": "{mode} · {conc}x concurrency · KV delta {kv}",
+  "privacy.task_kind.background_memory": "Background memory",
+  "privacy.task_kind.wiki_refresh": "Wiki refresh",
+  "privacy.task_kind.proactive_shadow": "Proactive shadow",
+  "privacy.task_kind.meeting_notes": "Meeting notes",
+  "privacy.task_kind.title_generation": "Title generation",
+  "privacy.task_kind.tool_review": "Tool review",
+  "privacy.task_kind.interactive_chat": "Interactive chat",
+  "privacy.task_kind.deep_coding": "Deep coding",
+  "privacy.task_kind.task_delegation": "Task delegation"
 }

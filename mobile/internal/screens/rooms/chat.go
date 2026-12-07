@@ -160,9 +160,11 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 			})
 		}
 
-		// Optional focused pinned message banner (when jumped from Room Inspector > Pins).
+		// Optional focused pinned message banner (when jumped from Room Inspector > Pins)
+		// or deep-link focused message banner (when opened via lingerx://room/<id>?message=<msgId>).
 		ctl.mu.Lock()
 		focusedPin := ctl.focusedPinByRoom[roomID]
+		focusedMsgID := ctl.focusedMessageIDByRoom[roomID]
 		ctl.mu.Unlock()
 		if focusedPin != nil {
 			ui.Box(c.Key("focused_pin_"+focusedPin.ID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
@@ -175,7 +177,38 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 						ctl.mu.Lock()
 						delete(ctl.focusedPinByRoom, roomID)
 						ctl.mu.Unlock()
+						ctl.store.Notify()
 					})
+			})
+		} else if focusedMsgID != "" {
+			var focusedMsg *api.Message
+			for i := range msgs {
+				if msgs[i].ID == focusedMsgID {
+					focusedMsg = &msgs[i]
+					break
+				}
+			}
+			bannerText := i18n.Tf("chat.message_focus_loading", map[string]any{"id": focusedMsgID})
+			if focusedMsg != nil {
+				preview := strings.TrimSpace(focusedMsg.RawMessage)
+				if preview == "" && focusedMsg.CardTitle != nil {
+					preview = strings.TrimSpace(*focusedMsg.CardTitle)
+				}
+				if preview == "" {
+					preview = focusedMsgID
+				}
+				bannerText = i18n.Tf("chat.message_focus_banner", map[string]any{
+					"author":  focusedMsg.Author.DisplayName,
+					"message": preview,
+				})
+			}
+			ui.Box(c.Key("focused_msg_"+focusedMsgID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
+				components.StatusBanner(c, components.ToneInfo, bannerText, i18n.T("common.dismiss"), func() {
+					ctl.mu.Lock()
+					delete(ctl.focusedMessageIDByRoom, roomID)
+					ctl.mu.Unlock()
+					ctl.store.Notify()
+				})
 			})
 		}
 
@@ -228,7 +261,7 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 					if m.MessageKind == "agent_runtime" {
 						continue
 					}
-					ctl.viewMessageRow(c, snap, roomID, m, m.Author.ID == myActorID, isThread)
+					ctl.viewMessageRow(c, snap, roomID, m, m.Author.ID == myActorID, isThread, focusedMsgID != "" && m.ID == focusedMsgID)
 				}
 			})
 		})
@@ -254,7 +287,7 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 	ctl.viewInspectorSheet(c, snap)
 }
 
-func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID string, m api.Message, isOwn, isThread bool) {
+func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID string, m api.Message, isOwn, isThread, highlighted bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
@@ -275,7 +308,11 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 		hasHTML ||
 		len(m.Attachments) > 0
 
-	ui.Column(c.Key(m.ID)).FillWidth().AlignItems(align).Gap(6).Children(func() {
+	row := ui.Column(c.Key(m.ID)).FillWidth().AlignItems(align).Gap(6)
+	if highlighted {
+		row.Padding(8, 10).Radius(14).Background(ex.InfoTint).Border(1, ex.Brand.Alpha(0.35))
+	}
+	row.Children(func() {
 		// Clean own-message metadata aligned right above the user's obsidian pill (omitting redundant self-name).
 		if isOwn {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.End).Gap(4).Children(func() {

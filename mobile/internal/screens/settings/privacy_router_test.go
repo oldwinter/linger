@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -256,5 +257,108 @@ func TestPrivacyRouterCloseFencesInFlightAndOverlappingRefreshDoesNotStrandBusy(
 	if !scr.closed || scr.privacyRouter.overview != nil || scr.privacyRouter.loading || scr.privacyRouter.computerID != "" {
 		t.Fatalf("expected Close() to wipe and fence privacyRouter state, closed=%v ov=%v loading=%v cid=%q",
 			scr.closed, scr.privacyRouter.overview != nil, scr.privacyRouter.loading, scr.privacyRouter.computerID)
+	}
+}
+
+func TestPrivacyRouterChineseTaskKindLocalizationAndDecisionTouchTargets(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageZhHans)
+
+	fs, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer fs.Close()
+	fs.SeedPrivacyJuryFixtures()
+
+	cl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        fs.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          fs.ValidToken,
+		TLSFingerprint: fs.Fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	scr := New(Deps{
+		Client:   cl,
+		TenantID: fs.TenantID,
+	})
+	defer scr.Close()
+	scr.Refresh(context.Background())
+
+	// 1. Verify formatTaskKindLabel localizes all known kinds in zh-Hans and is UTF-8 safe for unknown values.
+	for _, kind := range []string{
+		"background_memory", "wiki_refresh", "proactive_shadow",
+		"meeting_notes", "title_generation", "tool_review",
+		"interactive_chat", "deep_coding", "task_delegation",
+	} {
+		got := formatTaskKindLabel(kind)
+		want := i18n.T("privacy.task_kind." + kind)
+		if got != want || got == "" {
+			t.Errorf("formatTaskKindLabel(%q) = %q, want %q", kind, got, want)
+		}
+	}
+	unknownCJK := formatTaskKindLabel("\u81ea\u5b9a\u4e49_\u5206\u6790")
+	if !utf8.ValidString(unknownCJK) || unknownCJK != "\u81ea\u5b9a\u4e49 \u5206\u6790" {
+		t.Fatalf("formatTaskKindLabel non-ASCII fallback corrupted UTF-8: %q (valid=%v)", unknownCJK, utf8.ValidString(unknownCJK))
+	}
+
+	// 2. Render full cockpit in zh-Hans across 390px and 320px viewports:
+	// zero untranslated English task-kind rows, and all 3 Airlock decision buttons >= 44pt.
+	for _, vp := range []testutil.MobileViewport{
+		testutil.StandardMobileViewports[0], // 320x640
+		testutil.StandardMobileViewports[1], // 390x844
+	} {
+		t.Run(vp.Name, func(t *testing.T) {
+			tt := testutil.NewPhoneTester(func(c *ui.Context) {
+				c.SetTheme(theme.TownDark())
+				scr.ViewPrivacyRouterContent(c, true)
+			}, vp)
+			testutil.SettleAnimations(tt)
+
+			for _, wantKey := range []string{
+				"privacy.task_kind.background_memory",
+				"privacy.task_kind.meeting_notes",
+				"privacy.task_kind.interactive_chat",
+				"privacy.task_kind.deep_coding",
+			} {
+				want := i18n.T(wantKey)
+				if !tt.HasText(want) {
+					t.Errorf("%s: missing localized task kind %q, texts=%v", vp.Name, want, tt.Texts())
+				}
+			}
+			for _, forbidden := range []string{
+				"Background Memory",
+				"Meeting Notes",
+				"Interactive Chat",
+				"Deep Coding",
+			} {
+				if tt.HasText(forbidden) {
+					t.Errorf("%s: unexpected untranslated English task kind %q in zh-Hans view", vp.Name, forbidden)
+				}
+			}
+
+			// Scroll down so pending Airlock decision buttons are laid out in viewport.
+			for range 4 {
+				tt.Scroll(float32(vp.Width)/2, float32(vp.Height)/2, 0, 220)
+				tt.Frame()
+			}
+			for _, btnKey := range []string{
+				"privacy.choice_pseudonymize",
+				"privacy.choice_local",
+				"privacy.choice_abort",
+			} {
+				label := i18n.T(btnKey)
+				r, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("%s: decision button %q not found, texts=%v", vp.Name, label, tt.Texts())
+				}
+				if r.H < theme.TouchTarget-0.5 || r.W < theme.TouchTarget-0.5 {
+					t.Errorf("%s: decision button %q touch target %.1fx%.1f < %.0fpt",
+						vp.Name, label, r.W, r.H, theme.TouchTarget)
+				}
+			}
+		})
 	}
 }

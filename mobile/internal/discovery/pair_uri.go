@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
@@ -236,9 +237,7 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 	if payload.Name == "" {
 		payload.Name = "Desktop"
 	}
-	if len(payload.Name) > 128 {
-		payload.Name = payload.Name[:128]
-	}
+	payload.Name = truncateUTF8Bytes(payload.Name, 128)
 	for i := range payload.Relays {
 		payload.Relays[i].URL = strings.TrimRight(strings.TrimSpace(payload.Relays[i].URL), "/")
 		if payload.Relays[i].URL != "" {
@@ -477,9 +476,7 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 	if name == "" {
 		name = host
 	}
-	if len(name) > 128 {
-		name = name[:128]
-	}
+	name = truncateUTF8Bytes(name, 128)
 
 	ts := strings.TrimSpace(q.Get("ts"))
 	if ts != "" {
@@ -622,4 +619,27 @@ func isSafeToken(s string) bool {
 		}
 	}
 	return true
+}
+
+// truncateUTF8Bytes returns the longest valid UTF-8 prefix of s whose byte
+// length does not exceed maxBytes, stopping cleanly on a rune boundary.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		n := utf8.RuneLen(r)
+		if i+n > maxBytes {
+			break
+		}
+		end = i + n
+	}
+	return s[:end]
 }
