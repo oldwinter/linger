@@ -43,6 +43,10 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "⌘.", other: "Ctrl ." },
       },
       {
+        action: "Open a new Side Chat in the current direct chat",
+        keys: { mac: "⌘⌥S", other: "Ctrl Alt S" },
+      },
+      {
         action: "Open Quick Note from any app",
         keys: { mac: "⌘⌥⇧N", other: "Ctrl Alt Shift N" },
         note: "Desktop app only — configurable in Desktop global shortcuts.",

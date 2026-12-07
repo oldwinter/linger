@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
+import { useLocation } from "react-router";
 
 import { FileDropTarget } from "@/components/ui/file-drop-target";
 import { WorkItemCreateDialog } from "@/features/work-items/work-item-create-dialog";
@@ -43,7 +44,20 @@ export function RoomChatImpl() {
   } = data;
   const { currentActor, interactions, onboarding, timeline } = state;
   const { registerComposerDraftInserter } = useRoomOutletContext();
+  const location = useLocation();
+  const focusedRouteKeyRef = useRef<string | null>(null);
   const markedRoomIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const navState = location.state as { focusComposer?: boolean } | null;
+    if (
+      !navState?.focusComposer ||
+      focusedRouteKeyRef.current === location.key
+    ) {
+      return;
+    }
+    focusedRouteKeyRef.current = location.key;
+    interactions.composerRef.current?.focus();
+  }, [interactions.composerRef, location.key, location.state]);
   useEffect(() => {
     if (!registerComposerDraftInserter) return;
     registerComposerDraftInserter((text) => {

@@ -1,4 +1,5 @@
 import {
+  useMutation,
   useQuery,
   useQueryClient,
   useSuspenseInfiniteQuery,
@@ -46,6 +47,7 @@ import { useCloseDepartedProfile } from "./close-departed-profile";
 import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { showToast } from "@/components/ui/toast-store";
 import { cn } from "@/lib/cn";
 import type {
   RoomShellOutletContext,
@@ -113,6 +115,14 @@ import { RoomPresentationBoundary } from "./room-presentation-boundary";
 import { MobileNavigationButton } from "./mobile-navigation";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { RoomWatchLink } from "./room-watch-link";
+import { SideChatHeaderButton } from "./side-chat/side-chat-header-button";
+import { SideChatStrip } from "./side-chat/side-chat-strip";
+import { sideChatMessages } from "./side-chat/side-chat.messages";
+import {
+  createRoomSideChat,
+  invalidateRoomSideChats,
+} from "./side-chat/side-chat-queries";
+import { useSideChatShortcut } from "./side-chat/side-chat-shortcut";
 import { steerRunPath } from "./steer-run";
 import { useRoomActivity } from "./use-room-activity";
 
@@ -303,8 +313,10 @@ function RoomSurfaceContent({
   tenantId,
 }: RoomSurfaceContentProps) {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const { client } = useTeamHubRuntime();
   const shell = useOutletContext<RoomShellOutletContext | undefined>();
+  const { runningRoomIds } = useRoomActivity(tenantId, true);
   const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
   const isChatView = Boolean(useMatch("/t/:tenantId/rooms/:roomId/chat"));
@@ -369,6 +381,16 @@ function RoomSurfaceContent({
   const agentProfileActor =
     profileActor?.kind === "agent" ? profileActor : undefined;
   const isDirectRoom = room.kind === "direct";
+  const isSideChat = Boolean(room.side_chat_of_room_id);
+  const isMainDirectRoom = isDirectRoom && !isSideChat;
+  const sideChatParentRoomId =
+    room.side_chat_of_room_id ?? (isMainDirectRoom ? room.id : undefined);
+  const canCreateSideChat = Boolean(
+    sideChatParentRoomId &&
+    room.direct_peer?.kind === "agent" &&
+    room.direct_peer_active !== false &&
+    room.participation !== "left",
+  );
   const directAgent = isDirectRoom
     ? tenantAgentItems.find((agent) => agent.actor.id === room.direct_peer?.id)
     : undefined;
@@ -384,9 +406,52 @@ function RoomSurfaceContent({
   // Deleted Agents leave the active actors catalog; fall back to direct_peer so
   // the header, delete dialog, and sidebar always agree on the Direct Room name.
   const peerName = livePeerName || room.direct_peer?.display_name;
-  const roomTitle = isDirectRoom && peerName ? peerName : room.name;
+  const roomTitle = isMainDirectRoom && peerName ? peerName : room.name;
   const presentationRoom =
     roomTitle === room.name ? room : { ...room, name: roomTitle };
+  const createSideChatMutation = useMutation({
+    mutationFn: (forkedFromMessageId?: string) => {
+      if (!sideChatParentRoomId) {
+        return Promise.reject(new Error("Side Chat parent Room is missing"));
+      }
+      return createRoomSideChat(
+        client,
+        sideChatParentRoomId,
+        forkedFromMessageId
+          ? { forked_from_message_id: forkedFromMessageId }
+          : {},
+      );
+    },
+    onSuccess: (created) => {
+      if (sideChatParentRoomId) {
+        invalidateRoomSideChats(queryClient, tenantId, sideChatParentRoomId);
+      }
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(created.id)}/chat`,
+        { state: { focusComposer: true } },
+      );
+    },
+    onError: () => {
+      showToast({
+        message: t(sideChatMessages.createFailed),
+        tone: "danger",
+      });
+    },
+  });
+  const handleCreateSideChat = useCallback(() => {
+    if (!canCreateSideChat || createSideChatMutation.isPending) return;
+    createSideChatMutation.mutate(undefined);
+  }, [canCreateSideChat, createSideChatMutation]);
+  const handleForkToSideChat = useCallback(
+    (message: TeamHubMessage) => {
+      if (!canCreateSideChat || createSideChatMutation.isPending) return;
+      createSideChatMutation.mutate(message.id);
+    },
+    [canCreateSideChat, createSideChatMutation],
+  );
+  useSideChatShortcut(handleCreateSideChat, {
+    enabled: canCreateSideChat,
+  });
   // Cmd/Ctrl+F finds inside the open Room, at the same scope the header's
   // Search control opens. Outside a Room this component is not mounted.
   useRoomSearchShortcut(
@@ -397,11 +462,17 @@ function RoomSurfaceContent({
     (member) => member.actor.id === currentActorId && member.role === "owner",
   );
   const canDeleteDeletedAgentRoom =
-    isDirectRoom && room.direct_peer_active === false && currentActorIsOwner;
+    isMainDirectRoom &&
+    room.direct_peer_active === false &&
+    currentActorIsOwner;
 
   useEffect(() => {
-    rememberLastRoom(identity.account.id, tenantId, roomId);
-  }, [identity.account.id, roomId, tenantId]);
+    rememberLastRoom(
+      identity.account.id,
+      tenantId,
+      sideChatParentRoomId ?? roomId,
+    );
+  }, [identity.account.id, roomId, sideChatParentRoomId, tenantId]);
 
   const scope = useMemo(
     () => ({
@@ -535,14 +606,20 @@ function RoomSurfaceContent({
       openProfile,
       openPanelTab: openPanelTabFromRoom,
       openRoomSearch,
+      ...(isMainDirectRoom && canCreateSideChat
+        ? { onForkToSideChat: handleForkToSideChat }
+        : {}),
       recordMessagePresentation,
       registerComposerDraftInserter,
       insertComposerDraft,
       status: realtimeStatus,
     }),
     [
+      canCreateSideChat,
       focusMessageId,
+      handleForkToSideChat,
       insertComposerDraft,
+      isMainDirectRoom,
       lastAppliedRoomSeq,
       messagePresentations,
       openPanelTabFromRoom,
@@ -625,6 +702,9 @@ function RoomSurfaceContent({
                 }
                 onTogglePanel={togglePanel}
                 onStatusChange={setRealtimeStatus}
+                canCreateSideChat={canCreateSideChat}
+                creatingSideChat={createSideChatMutation.isPending}
+                onCreateSideChat={handleCreateSideChat}
                 canDeleteDeletedAgentRoom={canDeleteDeletedAgentRoom}
                 activePanelTabId={activePanelTabId}
                 panelOpen={panelOpen}
@@ -632,6 +712,19 @@ function RoomSurfaceContent({
                 roomId={roomId}
                 tenantId={tenantId}
               />
+
+              {sideChatParentRoomId ? (
+                <SideChatStrip
+                  canCreate={canCreateSideChat}
+                  creating={createSideChatMutation.isPending}
+                  currentRoom={presentationRoom}
+                  directRoomId={sideChatParentRoomId}
+                  mainChatLabel={peerName ?? roomTitle}
+                  onCreateSideChat={handleCreateSideChat}
+                  runningRoomIds={runningRoomIds}
+                  tenantId={tenantId}
+                />
+              ) : null}
 
               {/* A layout-neutral wrapper; the desktop app draws it as a card. */}
               <div className="room-surface-card flex min-h-0 min-w-0 flex-1 flex-col">
@@ -877,7 +970,9 @@ function RoomPanelSidebarFallback({
 
 function RoomHeader({
   activePanelTabId,
+  canCreateSideChat,
   canDeleteDeletedAgentRoom,
+  creatingSideChat,
   currentActorId,
   directAgent,
   directAgentAvailability,
@@ -886,6 +981,7 @@ function RoomHeader({
   isChatView,
   members,
   onAppliedRoomSeq,
+  onCreateSideChat,
   onMessageCreated,
   onTeamMdPublished,
   onJumpToPinnedMessage,
@@ -904,7 +1000,9 @@ function RoomHeader({
   tenantId,
 }: {
   activePanelTabId: string | null;
+  canCreateSideChat: boolean;
   canDeleteDeletedAgentRoom: boolean;
+  creatingSideChat: boolean;
   currentActorId?: string;
   directAgent?: TeamHubTenantAgent;
   directAgentAvailability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
@@ -913,6 +1011,7 @@ function RoomHeader({
   isChatView: boolean;
   members: TeamHubRoomMember[];
   onAppliedRoomSeq: (roomSeq: number) => void;
+  onCreateSideChat: () => void;
   onMessageCreated: (message: TeamHubMessage) => void;
   onTeamMdPublished: () => void;
   onJumpToPinnedMessage: (messageId: string) => void;
@@ -1103,6 +1202,13 @@ function RoomHeader({
           compact ? "gap-1" : "gap-3",
         )}
       >
+        {canCreateSideChat ? (
+          <SideChatHeaderButton
+            compact={compact}
+            creating={creatingSideChat}
+            onCreate={onCreateSideChat}
+          />
+        ) : null}
         <RoomWatchLink roomId={roomId} tenantId={tenantId} />
         {/* Bootstrap sync is background work; the header shows nothing for it. */}
         <Suspense fallback={null}>

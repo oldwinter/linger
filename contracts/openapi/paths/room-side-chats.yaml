@@ -1,0 +1,132 @@
+collection:
+  parameters:
+    - name: roomId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Rooms]
+    operationId: listRoomSideChats
+    summary: List parallel Side Chats of a Direct Room.
+    parameters:
+      - name: include_archived
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+    responses:
+      "200":
+        description: Side Chats attached to the Direct Room.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatList"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+  post:
+    tags: [Rooms]
+    operationId: createRoomSideChat
+    summary: Create a parallel Side Chat for a Direct Room without approval.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatCreateRequest"
+    responses:
+      "201":
+        description: Created Side Chat.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatSummary"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+item:
+  parameters:
+    - name: roomId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: sideChatId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Rooms]
+    operationId: updateRoomSideChat
+    summary: Rename, archive, or restore a Side Chat.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatUpdateRequest"
+    responses:
+      "200":
+        description: Updated Side Chat.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatSummary"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+recap:
+  parameters:
+    - name: roomId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: sideChatId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Rooms]
+    operationId: recapRoomSideChat
+    summary: Post a concise Side Chat recap card back to the parent Direct Room.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatRecapRequest"
+    responses:
+      "201":
+        description: Recap posted to the parent Direct Room.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-side-chats.yaml#/components/schemas/SideChatRecapResult"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"

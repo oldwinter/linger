@@ -1,0 +1,42 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const sideChatMessages = defineMessages("sideChat", {
+  newSideChat: "Side Chat",
+  newSideChatAria: "Open a new Side Chat",
+  newSideChatTooltip: "Open a parallel Side Chat ({shortcut})",
+  sideChatsRegion: "Parallel Side Chats",
+  mainChatTab: "Main chat",
+  runningStatus: "Running",
+  idleStatus: "Idle",
+  unreadCount: "{count} unread",
+  archivedToggle: "Archived ({count})",
+  archivedEmpty: "No archived Side Chats",
+  restoreAction: "Restore",
+  renameAction: "Rename",
+  renameTitle: "Rename Side Chat",
+  renamePlaceholder: "Side Chat title",
+  saveAction: "Save",
+  cancelAction: "Cancel",
+  recapAction: "Recap to main",
+  recapDialogTitle: "Recap to main chat",
+  recapDialogDescription:
+    "Post the key takeaway back into the main chat so you can wrap up this Side Chat cleanly.",
+  recapSummaryLabel: "Takeaway (optional)",
+  recapSummaryPlaceholder:
+    "Leave blank to summarize from the latest Side Chat messages",
+  recapArchiveCheckbox: "Archive this Side Chat after posting recap",
+  recapSubmit: "Post recap",
+  recapSuccess: "Recap posted to main chat",
+  recapEmptyError:
+    "Send a message in this Side Chat or enter a takeaway first.",
+  archiveAction: "Archive",
+  archivedBadge: "Archived",
+  archivedNotice: "Side Chat archived",
+  restoredNotice: "Side Chat restored",
+  forkToSideChat: "Continue in Side Chat",
+  createFailed: "Could not open Side Chat.",
+  updateFailed: "Could not update Side Chat.",
+  recapFailed: "Could not post Side Chat recap.",
+  forkedHint: "Forked from main chat",
+  backToMainChat: "Back to main chat",
+});

@@ -38,17 +38,19 @@ type ContextRef struct {
 }
 
 type Context struct {
-	Ref               ContextRef `json:"ref"`
-	ContextKey        string     `json:"context_key"`
-	TenantID          string     `json:"tenant_id"`
-	AgentActorID      string     `json:"agent_actor_id"`
-	RoomKind          string     `json:"room_kind,omitempty"`
-	MembershipEpochID string     `json:"membership_epoch_id,omitempty"`
-	TargetResidency   string     `json:"target_residency"`
-	StateRevision     int64      `json:"state_revision"`
-	NextInputSequence int64      `json:"next_input_sequence"`
-	TerminalReason    string     `json:"terminal_reason,omitempty"`
-	TerminatedAt      *time.Time `json:"terminated_at,omitempty"`
+	Ref                 ContextRef `json:"ref"`
+	ContextKey          string     `json:"context_key"`
+	TenantID            string     `json:"tenant_id"`
+	AgentActorID        string     `json:"agent_actor_id"`
+	RoomKind            string     `json:"room_kind,omitempty"`
+	SideChatOfRoomID    string     `json:"side_chat_of_room_id,omitempty"`
+	ForkedFromMessageID string     `json:"forked_from_message_id,omitempty"`
+	MembershipEpochID   string     `json:"membership_epoch_id,omitempty"`
+	TargetResidency     string     `json:"target_residency"`
+	StateRevision       int64      `json:"state_revision"`
+	NextInputSequence   int64      `json:"next_input_sequence"`
+	TerminalReason      string     `json:"terminal_reason,omitempty"`
+	TerminatedAt        *time.Time `json:"terminated_at,omitempty"`
 	// SharedTaskScope names the shared Task directory this Context reads
 	// (Room Meta) or writes (alter_ego of a Meta-coordinated Task, including
 	// cross-Agent specialist delegation within the same Sponsor).

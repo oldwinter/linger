@@ -14,11 +14,14 @@ import (
 const directRoomPeerIsActive = `-- name: DirectRoomPeerIsActive :one
 SELECT coalesce((
   SELECT registration.status='active'
-  FROM rooms direct
+  FROM rooms room
+  JOIN rooms direct
+    ON direct.id=coalesce(room.side_chat_of_room_id,room.id)
+   AND direct.tenant_id=room.tenant_id
   JOIN agent_registrations registration
     ON registration.actor_id=direct.direct_agent_actor_id
    AND registration.tenant_id=direct.tenant_id
-  WHERE direct.id=$1::text
+  WHERE room.id=$1::text
 ),true)::boolean
 `
 
@@ -92,7 +95,8 @@ SELECT id,tenant_id,name,description,created_by_actor_id,
        deleted_at,deleted_by_actor_id,
        direct_human_actor_id,direct_agent_actor_id,parent_room_id,root_message_id,
        team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
-       team_md_revision,team_md_updated_at,team_md_updated_by_actor_id
+       team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
+       side_chat_of_room_id,forked_from_message_id,archived_at,auto_title
 FROM rooms
 WHERE tenant_id=$1::text
   AND direct_human_actor_id=$2::text
@@ -133,6 +137,10 @@ func (q *Queries) GetDirectRoomByPair(ctx context.Context, arg GetDirectRoomByPa
 		&i.TeamMdRevision,
 		&i.TeamMdUpdatedAt,
 		&i.TeamMdUpdatedByActorID,
+		&i.SideChatOfRoomID,
+		&i.ForkedFromMessageID,
+		&i.ArchivedAt,
+		&i.AutoTitle,
 	)
 	return i, err
 }
@@ -251,7 +259,9 @@ func (q *Queries) GetVisibleActiveAgentForDirectRoom(ctx context.Context, arg Ge
 
 const isDirectRoom = `-- name: IsDirectRoom :one
 SELECT EXISTS(
-  SELECT 1 FROM rooms WHERE id=$1::text AND direct_agent_actor_id IS NOT NULL
+  SELECT 1 FROM rooms
+  WHERE id=$1::text
+    AND (direct_agent_actor_id IS NOT NULL OR side_chat_of_room_id IS NOT NULL)
 )::boolean
 `
 

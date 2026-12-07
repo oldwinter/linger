@@ -84,7 +84,8 @@ SELECT membership.room_id
 FROM room_members membership
 WHERE membership.tenant_id=$1 AND membership.actor_id=$2
   AND NOT EXISTS (SELECT 1 FROM rooms direct
-    WHERE direct.id=membership.room_id AND direct.direct_agent_actor_id IS NOT NULL)
+    WHERE direct.id=membership.room_id
+      AND (direct.direct_agent_actor_id IS NOT NULL OR direct.side_chat_of_room_id IS NOT NULL))
 ORDER BY membership.room_id;
 
 -- name: ListAgentRoomIDsForPendingDecisionCheck :many
@@ -386,7 +387,9 @@ SELECT EXISTS(
 -- name: IsTenantDirectRoom :one
 SELECT EXISTS(
   SELECT 1 FROM rooms
-  WHERE id=sqlc.arg(room_id)::text AND tenant_id=sqlc.arg(tenant_id)::text AND direct_agent_actor_id IS NOT NULL
+  WHERE id=sqlc.arg(room_id)::text
+    AND tenant_id=sqlc.arg(tenant_id)::text
+    AND (direct_agent_actor_id IS NOT NULL OR side_chat_of_room_id IS NOT NULL)
 )::boolean;
 
 -- name: GetAgentLocalComputerPlacement :one

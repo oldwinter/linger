@@ -144,6 +144,7 @@ interface MessageTimelineProps {
   onOpenUrl?: (url: string) => void;
   onMentionAuthor?: (actor: TeamHubActorRef) => void;
   onCreateIssueMessage?: (message: TeamHubMessage) => void;
+  onForkToSideChat?: (message: TeamHubMessage) => void;
   onForwardMessage?: (message: TeamHubMessage) => void;
   onReply?: (message: TeamHubMessage) => void;
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
@@ -212,6 +213,7 @@ export function MessageTimeline({
   onOpenUrl,
   onMentionAuthor,
   onCreateIssueMessage,
+  onForkToSideChat,
   onForwardMessage,
   onReply,
   onReplyWithQuote,
@@ -447,6 +449,7 @@ export function MessageTimeline({
           onOpenThread={onOpenThread}
           onMentionAuthor={onMentionAuthor}
           onCreateIssueMessage={onCreateIssueMessage}
+          onForkToSideChat={onForkToSideChat}
           onForwardMessage={onForwardMessage}
           onReply={onReply}
           onReplyWithQuote={onReplyWithQuote}

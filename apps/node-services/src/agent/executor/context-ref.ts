@@ -215,6 +215,8 @@ export interface ContextCompactionState {
 export interface ExecutionContextRecord {
   readonly ref: ExecutionContextRef;
   readonly roomKind?: MetaRoomKind;
+  readonly sideChatOfRoomId?: string;
+  readonly forkedFromMessageId?: string;
   readonly sharedTaskScope?: SharedTaskScope;
   readonly targetResidency: ContextTargetResidency;
   readonly terminalReason?: "room_deleted" | "context_deleted";

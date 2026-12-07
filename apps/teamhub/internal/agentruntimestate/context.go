@@ -667,12 +667,17 @@ func contextsFromRows(ctx context.Context, queries *store.Queries, rows []contex
 	if err != nil {
 		return nil, err
 	}
+	sideChats, err := readSideChatOrigins(ctx, queries, rows)
+	if err != nil {
+		return nil, err
+	}
 	result := make([]Context, 0, len(rows))
 	for _, row := range rows {
 		converted, err := contextFromRowWithCoordinators(row, coordinators)
 		if err != nil {
 			return nil, err
 		}
+		applySideChatOrigin(&converted, sideChats)
 		result = append(result, converted)
 	}
 	return result, nil
@@ -683,7 +688,55 @@ func contextFromRow(ctx context.Context, queries *store.Queries, row contextReco
 	if err != nil {
 		return Context{}, err
 	}
-	return contextFromRowWithCoordinators(row, coordinators)
+	sideChats, err := readSideChatOrigins(ctx, queries, []contextRecord{row})
+	if err != nil {
+		return Context{}, err
+	}
+	converted, err := contextFromRowWithCoordinators(row, coordinators)
+	if err != nil {
+		return Context{}, err
+	}
+	applySideChatOrigin(&converted, sideChats)
+	return converted, nil
+}
+
+type sideChatOriginInfo struct {
+	sideChatOfRoomID    string
+	forkedFromMessageID string
+}
+
+func readSideChatOrigins(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[string]sideChatOriginInfo, error) {
+	roomIDs := make([]string, 0)
+	for _, row := range rows {
+		if row.ContextKind == "meta" && row.RoomID.Valid && row.RoomID.String != "" {
+			roomIDs = append(roomIDs, row.RoomID.String)
+		}
+	}
+	origins := make(map[string]sideChatOriginInfo)
+	if len(roomIDs) == 0 {
+		return origins, nil
+	}
+	found, err := queries.ListSideChatOriginsByRoomIDs(ctx, slices.Compact(slices.Sorted(slices.Values(roomIDs))))
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range found {
+		origins[item.RoomID] = sideChatOriginInfo{
+			sideChatOfRoomID:    item.SideChatOfRoomID,
+			forkedFromMessageID: item.ForkedFromMessageID,
+		}
+	}
+	return origins, nil
+}
+
+func applySideChatOrigin(context *Context, origins map[string]sideChatOriginInfo) {
+	if context.Ref.Kind != "meta" || context.Ref.RoomID == "" {
+		return
+	}
+	if origin, found := origins[context.Ref.RoomID]; found {
+		context.SideChatOfRoomID = origin.sideChatOfRoomID
+		context.ForkedFromMessageID = origin.forkedFromMessageID
+	}
 }
 
 type taskCoordinatorKey struct{ tenantID, taskID, participantAgentID string }

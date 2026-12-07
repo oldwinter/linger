@@ -57,6 +57,8 @@ export type ExecutionContextDeveloperInstructionsInput =
           readonly contextKind: "meta";
           readonly roomId: string;
           readonly roomKind: MetaRoomKind;
+          readonly sideChatOfRoomId?: string;
+          readonly forkedFromMessageId?: string;
           readonly taskId?: never;
         }
       | {
@@ -97,6 +99,12 @@ export function assembleExecutionContextDeveloperInstructions(
       representedHuman,
       roomId: input.roomId,
       roomKind: input.roomKind,
+      ...(input.sideChatOfRoomId !== undefined
+        ? { sideChatOfRoomId: input.sideChatOfRoomId }
+        : {}),
+      ...(input.forkedFromMessageId !== undefined
+        ? { forkedFromMessageId: input.forkedFromMessageId }
+        : {}),
       connectedApps: input.connectedApps,
       connectedAppKeys: input.connectedAppKeys,
       connectableAppKeys: input.connectableAppKeys,

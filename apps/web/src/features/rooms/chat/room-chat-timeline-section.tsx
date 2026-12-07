@@ -10,6 +10,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
+import { useRoomOutletContext } from "../room-connectivity";
 import { chatMessages } from "./chat.messages";
 import { composerMessages } from "./composer.messages";
 import { DirectRoomWorkItemInspector } from "./direct-room-work-item-inspector";
@@ -45,6 +46,7 @@ export function RoomChatTimelineSection({
 }: RoomChatTimelineSectionProps) {
   const translation = useTranslation();
   const { t } = translation;
+  const { onForkToSideChat } = useRoomOutletContext();
   const {
     actorItems,
     linkedInTimeline,
@@ -302,6 +304,7 @@ export function RoomChatTimelineSection({
         showReadAloudButton={readAloud.showButton}
         actorKinds={actions.actorKinds}
         onCreateIssueMessage={setCreateIssueMessage}
+        onForkToSideChat={onForkToSideChat}
         onForwardMessage={setForwardMessage}
         onMentionAuthor={interactions.mentionAuthor}
         onOpenMessageFile={navigation.openMessageFile}

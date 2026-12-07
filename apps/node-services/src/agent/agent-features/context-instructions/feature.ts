@@ -27,6 +27,12 @@ export const createContextInstructionsFeature = (): FeatureDeclaration =>
                     contextKind: ref.kind,
                     roomId: ref.roomId,
                     roomKind: view.roomKind as MetaRoomKind,
+                    ...(view.sideChatOfRoomId !== undefined
+                      ? { sideChatOfRoomId: view.sideChatOfRoomId }
+                      : {}),
+                    ...(view.forkedFromMessageId !== undefined
+                      ? { forkedFromMessageId: view.forkedFromMessageId }
+                      : {}),
                   } as const);
           return assembleExecutionContextDeveloperInstructions({
             agentName: view.agent.name,

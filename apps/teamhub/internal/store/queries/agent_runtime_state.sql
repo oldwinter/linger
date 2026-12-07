@@ -57,7 +57,7 @@ SELECT
                 SELECT 1 FROM rooms direct
                 WHERE direct.id=sqlc.narg(room_id)::text
                   AND direct.tenant_id=registration.tenant_id
-                  AND direct.direct_agent_actor_id IS NOT NULL
+                  AND (direct.direct_agent_actor_id IS NOT NULL OR direct.side_chat_of_room_id IS NOT NULL)
             ) THEN 'direct' ELSE 'collaboration' END
         ELSE NULL
     END,

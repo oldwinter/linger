@@ -781,6 +781,12 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
   return Object.freeze({
     ref: Object.freeze({ ...ref }),
     ...(roomKind === undefined ? {} : { roomKind }),
+    ...(context.side_chat_of_room_id !== undefined
+      ? { sideChatOfRoomId: context.side_chat_of_room_id }
+      : {}),
+    ...(context.forked_from_message_id !== undefined
+      ? { forkedFromMessageId: context.forked_from_message_id }
+      : {}),
     ...(sharedTaskScope === undefined ? {} : { sharedTaskScope }),
     targetResidency: context.target_residency,
     ...(context.terminal_reason !== undefined

@@ -225,6 +225,9 @@ func (s *Service) CreateMessage(ctx context.Context, accountID, roomID string, r
 	if err != nil {
 		return idempotency.Result{}, err
 	}
+	if err := maybeAutoTitleSideChat(ctx, queries, room, actor, content.rawMessage); err != nil {
+		return idempotency.Result{}, err
+	}
 	if err := idempotency.Save(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash, idempotency.Record{ResourceID: message.Message.ID, Status: http.StatusCreated, Body: published.Payload}); err != nil {
 		return idempotency.Result{}, err
 	}

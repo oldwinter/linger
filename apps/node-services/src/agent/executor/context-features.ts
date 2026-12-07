@@ -102,6 +102,12 @@ export function composeExecutorFeatures(input: {
     agentName: ghost.agent.name,
     agent: ghost.agent,
     ...(record.roomKind !== undefined ? { roomKind: record.roomKind } : {}),
+    ...(record.sideChatOfRoomId !== undefined
+      ? { sideChatOfRoomId: record.sideChatOfRoomId }
+      : {}),
+    ...(record.forkedFromMessageId !== undefined
+      ? { forkedFromMessageId: record.forkedFromMessageId }
+      : {}),
     capabilities: ghost.permissionReview ? ["permissionReview"] : [],
     ...(record.compactionState !== undefined
       ? { compactionState: record.compactionState }
