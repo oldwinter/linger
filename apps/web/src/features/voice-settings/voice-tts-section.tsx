@@ -837,7 +837,7 @@ export function VoiceTtsSection({
   const ttsScopeLabel = !ttsActive
     ? t(m.scopeOff)
     : liveActive
-      ? t(m.scopeReadAloudOnly)
+      ? t(m.scopeStandardOnly)
       : t(m.scopeVoiceModeActive);
 
   const activeTtsSelectValue =

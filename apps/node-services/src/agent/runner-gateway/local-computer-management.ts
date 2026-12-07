@@ -204,6 +204,11 @@ export const FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION = "0.75.0";
 // handles `execute:google_direct` RPCs with secret-free token health telemetry.
 export const FIRST_GOOGLE_DIRECT_COMPUTER_VERSION = "0.76.0";
 
+// The first release that decodes execute:local_models action "upgrade_engine"
+// and its defer_until_idle / force_terminate fields. An older Computer closes
+// the connection on an action or field it cannot decode.
+export const FIRST_LOCAL_MODELS_ENGINE_UPGRADE_COMPUTER_VERSION = "0.76.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */

@@ -2358,6 +2358,32 @@ func (LocalModelPressureWarning) FixedFields() map[string]string { return nil }
 // RequiredFields lists the keys a LocalModelPressureWarning must carry.
 func (LocalModelPressureWarning) RequiredFields() []string { return []string{"level"} }
 
+// LocalModelEngineUpdate mirrors the LocalModelEngineUpdate schema shape.
+type LocalModelEngineUpdate struct {
+	Available        bool                        `json:"available"`
+	Upgradeable      bool                        `json:"upgradeable"`
+	InstalledVersion string                      `json:"installed_version,omitempty"`
+	TargetVersion    string                      `json:"target_version,omitempty"`
+	InstalledLabel   string                      `json:"installed_label,omitempty"`
+	TargetLabel      string                      `json:"target_label,omitempty"`
+	BlockedReason    string                      `json:"blocked_reason,omitempty"`
+	DownloadBytes    *uint64                     `json:"download_bytes,omitempty"`
+	DiskDeltaBytes   *int64                      `json:"disk_delta_bytes,omitempty"`
+	ReusesWeights    *bool                       `json:"reuses_weights,omitempty"`
+	RequiresRestart  *bool                       `json:"requires_restart,omitempty"`
+	ReleaseNotes     string                      `json:"release_notes,omitempty"`
+	UpgradeState     string                      `json:"upgrade_state,omitempty"`
+	Progress         *LocalModelDownloadProgress `json:"progress,omitempty"`
+	Error            *LocalModelError            `json:"error,omitempty"`
+	Deferred         *bool                       `json:"deferred,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a LocalModelEngineUpdate.
+func (LocalModelEngineUpdate) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a LocalModelEngineUpdate must carry.
+func (LocalModelEngineUpdate) RequiredFields() []string { return []string{"available", "upgradeable"} }
+
 // LocalModel mirrors the LocalModel schema shape.
 type LocalModel struct {
 	ID                       string                        `json:"id"`
@@ -2417,6 +2443,7 @@ type LocalModel struct {
 	BaselineComparison       *LocalModelBaselineComparison `json:"baseline_comparison,omitempty"`
 	QualityScore             *uint64                       `json:"quality_score,omitempty"`
 	EstimatedTokensPerSecond *float64                      `json:"estimated_tokens_per_second,omitempty"`
+	EngineUpdate             *LocalModelEngineUpdate       `json:"engine_update,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalModel.
@@ -2474,6 +2501,8 @@ type CapabilityLocalModelsExecute struct {
 	ModelID         string   `json:"model_id,omitempty"`
 	UnloadFirst     []string `json:"unload_first,omitempty"`
 	Force           *bool    `json:"force,omitempty"`
+	DeferUntilIdle  *bool    `json:"defer_until_idle,omitempty"`
+	ForceTerminate  *bool    `json:"force_terminate,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a CapabilityLocalModelsExecute.
@@ -2594,6 +2623,7 @@ type LocalModelsKitUpdateStatus struct {
 	Channel            string          `json:"channel,omitempty"`
 	CurrentVersion     string          `json:"current_version,omitempty"`
 	CurrentOrigin      string          `json:"current_origin,omitempty"`
+	CurrentEngines     json.RawMessage `json:"current_engines,omitempty"`
 	AvailableVersion   string          `json:"available_version,omitempty"`
 	AvailableEngines   json.RawMessage `json:"available_engines,omitempty"`
 	ReleaseNotes       json.RawMessage `json:"release_notes,omitempty"`

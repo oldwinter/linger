@@ -28,9 +28,16 @@ import { ModelBrandIcon } from "./local-model-brand-icon";
 import { ModelFacts } from "./local-model-details";
 import { engineNameCopy, isAcceleratedEngine } from "./local-model-engine";
 import {
+  EngineUpgradeIndicatorDot,
+  engineUpgradePillTooltip,
+  hasVisibleEngineUpgrade,
+} from "./local-model-engine-upgrade";
+import {
   baselineSavingsCopy,
   degradedBadgeCopy,
   engineHintCopy,
+  isMemoryLoadErrorCode,
+  memoryLoadShortfallShortCopy,
   modelErrorShortCopy,
   offloadModeCopy,
   pressureWarningCopy,
@@ -50,6 +57,8 @@ import {
   downloadStatusDetail,
   downloadStopped,
   formatGigabytes,
+  hasMemoryFitShortfall,
+  isStandbyNoRoomModel,
   joinList,
   modelBaseName,
   modelFitsCurrentMemory,
@@ -72,6 +81,12 @@ function rowTone(status: ModelStatus, expanded: boolean): string {
       !expanded && "hover:bg-[var(--app-status-danger-surface)]/45",
     );
   }
+  if (status === "download_only") {
+    return cn(
+      "bg-[var(--app-status-warning-surface)]/25",
+      !expanded && "hover:bg-[var(--app-status-warning-surface)]/40",
+    );
+  }
   if (status === "unavailable") {
     return cn("bg-muted/20", !expanded && "hover:bg-muted/35");
   }
@@ -87,6 +102,7 @@ const statusTags: Record<
   { dot?: string; label: Message<string>; working?: boolean }
 > = {
   available: { label: m.statusAvailable },
+  download_only: { dot: "bg-app-warning", label: m.statusDownloadOnly },
   downloading: {
     dot: "bg-app-info",
     label: m.statusDownloading,
@@ -152,29 +168,33 @@ function RowStatusLine({
   availableSummary,
   availableWarning,
   detail,
+  downloadOnlyLabel,
   pressureWarning,
   slower,
   status,
   tag,
+  warningDetail = false,
 }: {
   availableSummary: string;
   availableWarning?: string;
   detail: string | null;
+  downloadOnlyLabel?: string;
   pressureWarning?: { detail: string; label: string };
   slower: boolean;
   status: ModelStatus;
   tag: { dot?: string; label: Message<string>; working?: boolean };
+  warningDetail?: boolean;
 }) {
   const t = useT();
   return (
     <span
-      className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+      className="mt-0.5 flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"
       data-status-line=""
     >
       {tag.dot ? (
         <span
           aria-hidden
-          className={cn("size-1.5 shrink-0 rounded-full", tag.dot)}
+          className={cn("mt-[5px] size-1.5 shrink-0 rounded-full", tag.dot)}
         />
       ) : null}
       <span
@@ -189,12 +209,18 @@ function RowStatusLine({
               ? "font-medium text-app-success"
               : status === "failed"
                 ? "text-app-danger"
-                : tag.dot
-                  ? "text-foreground"
-                  : undefined
+                : status === "download_only"
+                  ? "font-medium text-app-warning"
+                  : tag.dot
+                    ? "text-foreground"
+                    : undefined
           }
         >
-          {status === "available" ? availableSummary : t(tag.label)}
+          {status === "available"
+            ? availableSummary
+            : status === "download_only" && downloadOnlyLabel
+              ? downloadOnlyLabel
+              : t(tag.label)}
         </span>
         {slower ? (
           <>
@@ -207,7 +233,14 @@ function RowStatusLine({
             <span className="text-app-warning">{availableWarning}</span>
           </>
         ) : detail && status !== "available" ? (
-          ` · ${detail}`
+          warningDetail ? (
+            <>
+              {" · "}
+              <span className="text-app-warning">{detail}</span>
+            </>
+          ) : (
+            ` · ${detail}`
+          )
         ) : null}
         {pressureWarning ? (
           <>
@@ -288,6 +321,13 @@ function variantDetailCopy(
       t(m.statusUnavailable)
     );
   }
+  if (status === "download_only") {
+    return [
+      formatGigabytes(model.download_bytes, t),
+      memoryLoadShortfallShortCopy(model, t),
+      t(m.statusDownloadOnly),
+    ].join(" · ");
+  }
   const parts = [formatGigabytes(model.download_bytes, t)];
   const savings = baselineSavingsCopy(model, t);
   if (savings) parts.push(savings);
@@ -321,6 +361,7 @@ function groupVariantsByEngine(
     entries.some(
       (variant) =>
         variant.status !== "unavailable" &&
+        variant.status !== "download_only" &&
         (variant.model.best_for_host || variant.model.recommended),
     );
   const items: Array<{ entry: ModelEntry; group?: string }> = [];
@@ -343,6 +384,7 @@ function RowMetadataPills({
   engineBadge,
   engineHint,
   engineTitle,
+  engineUpgradeDot = false,
   featured,
   fidelityBadge,
   fidelityHint,
@@ -359,6 +401,7 @@ function RowMetadataPills({
   engineBadge?: string;
   engineHint?: string;
   engineTitle?: string;
+  engineUpgradeDot?: boolean;
   featured: boolean;
   fidelityBadge?: string;
   fidelityHint?: string;
@@ -373,7 +416,7 @@ function RowMetadataPills({
   const enginePill = engineBadge ? (
     <span
       className={cn(
-        "inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium",
+        "inline-flex h-5 items-center gap-1.5 rounded-full px-2 text-[11px] font-medium",
         acceleratedEngine
           ? "border border-[var(--app-card-info-border)] bg-[var(--app-mention-surface)] text-app-info"
           : "bg-muted/70 text-muted-foreground",
@@ -383,6 +426,7 @@ function RowMetadataPills({
       title={engineHint ? undefined : engineTitle}
     >
       {engineBadge}
+      {engineUpgradeDot ? <EngineUpgradeIndicatorDot /> : null}
     </span>
   ) : null;
   const fidelityPill = fidelityBadge ? (
@@ -524,9 +568,11 @@ export function ModelRow({
   inSpotlight = false,
   isLocalDesktop = false,
   onAssignAgent,
+  onCancelEngineUpgrade,
   onRecheck,
   onSelectVariant,
   onUpdateDriver,
+  onUpgradeEngine,
   rechecking = false,
   requested,
   selectedForAgents = false,
@@ -548,9 +594,11 @@ export function ModelRow({
   inSpotlight?: boolean;
   isLocalDesktop?: boolean;
   onAssignAgent?: (agent: AssignableLocalModelAgent) => void;
+  onCancelEngineUpgrade?: () => void;
   onRecheck?: () => void;
   onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
+  onUpgradeEngine?: () => void;
   rechecking?: boolean;
   /** An action asked for and not yet in a snapshot. */
   requested?: LocalModelAction;
@@ -573,11 +621,24 @@ export function ModelRow({
     requested === "load"
       ? "loading"
       : requested === "download" ||
-          (requested === "cancel" && entry.status === "available")
+          (requested === "cancel" &&
+            (entry.status === "available" || entry.status === "download_only"))
         ? "downloading"
         : entry.status;
   const started = status !== entry.status;
   const stopped = status === "failed" && downloadStopped(model);
+  const standbyNoRoom = status === "idle" && isStandbyNoRoomModel(model);
+  const standbyMemoryShortfall = standbyNoRoom && hasMemoryFitShortfall(model);
+  const availabilityKind =
+    status === "available"
+      ? "ready"
+      : status === "download_only"
+        ? "download_only"
+        : status === "unavailable"
+          ? "blocked"
+          : standbyNoRoom
+            ? "standby_no_room"
+            : "active";
   const where = placeName(view, model.pool, t);
   const ending = requested && endingLabels[requested];
   const probingConcurrency =
@@ -595,9 +656,15 @@ export function ModelRow({
         }
       : stopped
         ? { ...statusTags.failed, label: m.statusDownloadStopped }
-        : statusTags[status];
+        : standbyNoRoom
+          ? { ...statusTags.idle, dot: "bg-app-warning" }
+          : statusTags[status];
   const progress = downloadPercent(model);
   const availableSummary = availableDetailCopy(model, t);
+  const downloadOnlyLabel =
+    status === "download_only"
+      ? memoryLoadShortfallShortCopy(model, t)
+      : undefined;
   const isMac = view.computer.host?.platform === "darwin";
   const recommendation =
     status === "available" ? entry.recommendation : undefined;
@@ -668,9 +735,21 @@ export function ModelRow({
     ? t(m.needsFreeMemory, { size: formatGigabytes(model.memory_bytes, t) })
     : undefined;
   const acceleratedEngine = isAcceleratedEngine(model);
+  const engineUpgradeDot = hasVisibleEngineUpgrade(
+    model,
+    view.viewer_is_owner,
+    view.computer.status === "offline",
+  );
   const engineBadge =
-    showEngineBadge || acceleratedEngine ? engineNameCopy(model) : undefined;
-  const engineTitle = model.engine_label ?? engineBadge;
+    showEngineBadge || acceleratedEngine || engineUpgradeDot
+      ? (engineNameCopy(model) ??
+        model.engine_update?.installed_label ??
+        model.engine_label)
+      : undefined;
+  const engineUpgradeTitle = engineUpgradeDot
+    ? engineUpgradePillTooltip(model, t)
+    : undefined;
+  const engineTitle = engineUpgradeTitle ?? model.engine_label ?? engineBadge;
   const unifiedMemory =
     model.fit === "unified" ||
     pool?.kind === "unified" ||
@@ -688,9 +767,11 @@ export function ModelRow({
             view.computer.host?.platform,
           )
     : undefined;
-  const engineHint = engineHintDetail
-    ? [model.engine_label, engineHintDetail].filter(Boolean).join(" — ")
-    : undefined;
+  const engineHint =
+    engineUpgradeTitle ??
+    (engineHintDetail
+      ? [model.engine_label, engineHintDetail].filter(Boolean).join(" — ")
+      : undefined);
   const fidelityBadge = quantFidelityCopy(model.quant_fidelity, t);
   const fidelityHint = fidelityBadge
     ? [
@@ -722,18 +803,24 @@ export function ModelRow({
   const canForceNoRoom =
     status === "failed" &&
     !stopped &&
-    model.error?.code === "LOAD_NO_ROOM" &&
-    model.error.can_force === true &&
+    isMemoryLoadErrorCode(model.error?.code) &&
+    model.error?.can_force === true &&
     Boolean(handlers.onForceLoad);
   const detail = {
     available: availableSummary,
+    download_only: [
+      formatGigabytes(model.download_bytes, t),
+      t(m.downloadsToStandby),
+    ].join(" · "),
     downloading: started ? null : downloadStatusDetail(model, t),
     failed: modelErrorShortCopy(model.error, t) ?? null,
-    idle: model.note
-      ? t(m.noRoomYet)
-      : usedNames.length
-        ? t(m.standbyAutoLoad)
-        : null,
+    idle: standbyMemoryShortfall
+      ? memoryLoadShortfallShortCopy(model, t)
+      : model.note
+        ? t(m.noRoomYet)
+        : usedNames.length
+          ? t(m.standbyAutoLoad)
+          : null,
     loaded: [
       placeTitle(view, model.pool, t),
       loadedMemoryCopy(model, t),
@@ -754,6 +841,12 @@ export function ModelRow({
         handlers.onDownload,
         "download",
         m.downloadModel,
+      ],
+      download_only: [
+        m.actionDownloadOnly,
+        handlers.onDownload,
+        "download",
+        m.downloadOnlyModel,
       ],
       downloading: [
         commonMessages.cancel,
@@ -822,6 +915,7 @@ export function ModelRow({
         "@container overflow-hidden transition-colors duration-150 has-[button:focus-visible]:bg-muted/35 motion-reduce:transition-none",
         rowTone(status, expanded),
       )}
+      data-availability={availabilityKind}
       data-featured={featured || undefined}
       data-recommendation={recommendation}
       data-recommended={recommended || undefined}
@@ -913,10 +1007,12 @@ export function ModelRow({
               availableSummary={availableSummary}
               availableWarning={availableWarning}
               detail={ending ? null : detail}
+              downloadOnlyLabel={downloadOnlyLabel}
               pressureWarning={pressureWarning}
               slower={slower}
               status={status}
               tag={tag}
+              warningDetail={standbyNoRoom}
             />
           </span>
         </button>
@@ -928,6 +1024,7 @@ export function ModelRow({
             engineBadge={engineBadge}
             engineHint={engineHint}
             engineTitle={engineTitle}
+            engineUpgradeDot={engineUpgradeDot}
             featured={showFeaturedPill}
             fidelityBadge={fidelityBadge}
             fidelityHint={fidelityHint}
@@ -1066,7 +1163,11 @@ export function ModelRow({
           {action ? (
             <Button
               aria-label={t(action[3], { name: model.name })}
-              className="px-2.5"
+              className={cn(
+                "px-2.5",
+                status === "download_only" &&
+                  "border-[var(--app-status-warning-border)] bg-card text-foreground hover:border-[var(--app-status-warning-text)]/50 hover:bg-[var(--app-status-warning-surface)]/75",
+              )}
               disabled={disabled}
               loading={requested === action[2]}
               onClick={(event) => {
@@ -1074,6 +1175,11 @@ export function ModelRow({
                 action[1]();
               }}
               size="compact"
+              title={
+                status === "download_only"
+                  ? t(m.downloadOnlyButtonHint)
+                  : undefined
+              }
               tone={
                 status === "downloading"
                   ? "ghost"
@@ -1081,7 +1187,9 @@ export function ModelRow({
                     ? "danger"
                     : highlighted
                       ? "primary"
-                      : "subtle"
+                      : status === "download_only"
+                        ? "secondary"
+                        : "subtle"
               }
             >
               {t(action[0])}
@@ -1140,10 +1248,12 @@ export function ModelRow({
               hasPrimaryAssignAction={showsPrimaryAssignButton}
               isLocalDesktop={isLocalDesktop}
               onAssignAgent={onAssignAgent}
+              onCancelEngineUpgrade={onCancelEngineUpgrade}
               onForceLoad={handlers.onForceLoad}
               onRecheck={onRecheck}
               onRetryLoad={handlers.onLoad}
               onUpdateDriver={onUpdateDriver}
+              onUpgradeEngine={onUpgradeEngine}
               rechecking={rechecking}
               view={view}
             />

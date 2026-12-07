@@ -45,6 +45,7 @@ import {
 } from "@/features/rooms/runtime-status/runtime-presentation-events";
 import {
   activityStatusLine,
+  recoveryRetryMessage,
   toolInputFromEntries,
   toolPresentation,
 } from "../runtime-status/runtime-tool-presentation";
@@ -503,6 +504,10 @@ function resolveAgentRuntimeStatusSegment({
         reason: runtimeFailureMessage(t, failure),
       })
     : runtimeFailureMessage(t, failure);
+  const stateActivityRetryMessage =
+    stateActivity?.kind === "recovery"
+      ? recoveryRetryMessage(stateActivity.entries)
+      : undefined;
   const baseLine: AgentStatusLineContent =
     state === "Failed"
       ? {
@@ -518,7 +523,9 @@ function resolveAgentRuntimeStatusSegment({
           : stateActivity
             ? {
                 tone: "live",
-                text: activityStatusLine(t, stateActivity.kind).steps[0]!,
+                text: stateActivityRetryMessage
+                  ? t(stateActivityRetryMessage)
+                  : activityStatusLine(t, stateActivity.kind).steps[0]!,
                 runningActivityId: stateActivity.activityId,
               }
             : status === "queued" && stage === "loading_local_model"
@@ -656,7 +663,8 @@ function statusLineQueue(
 function activitySummary(activity: RuntimeActivityPresentation, t: Translate) {
   if (activity.kind === "interaction") return t(m.stateWaitingForInput);
   if (activity.kind === "response") return t(m.preparingReply);
-  return toolPresentation(t, activity.kind).summary;
+  return toolPresentation(t, activity.kind, undefined, activity.entries)
+    .summary;
 }
 
 function createAgentRunStatusView(

@@ -4,6 +4,7 @@ import {
   InformationCircleIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
+import { sameLocalPiModel } from "@linger/service-kit/local-pi-model";
 import {
   useMutation,
   useMutationState,
@@ -84,10 +85,10 @@ import {
 import { AdvancedDialog } from "./local-model-details";
 import { LocalModelsKitUpdateBanner } from "./local-models-kit-update";
 import { ModelRow } from "./local-model-row";
-import { DownloadSourceControl } from "./download-source-control";
 import { ModelStorageSummaryRow } from "./model-storage-location";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
+import { useAutoDownloadSource } from "./use-auto-download-source";
 import {
   MakeRoomDialog,
   RemoveModelDialog,
@@ -97,6 +98,10 @@ import {
   UpdateDriverDialog,
   type DriverUpdateReason,
 } from "./local-model-driver-dialog";
+import {
+  parseBusyAgentNames,
+  UpgradeEngineDialog,
+} from "./local-model-engine-upgrade";
 import { useDesktopDriverUpdate } from "./desktop-driver-update";
 import { prewarmDesktopPi } from "./desktop-pi-prewarm";
 import {
@@ -105,6 +110,7 @@ import {
   hostBlockerCopy,
   libraryUnavailableCopy,
   loadNoRoomRefusalCopy,
+  memoryInsufficientRefusalCopy,
   modelSourceReadErrorCopy,
   modelSourceRuntimeLabels,
 } from "./local-models-copy";
@@ -153,7 +159,6 @@ import {
   resolveSubscriptionStatus,
   SubscriptionPanel,
 } from "./subscription-panel";
-import { isSameLocalPiModel } from "@/features/rooms/members/use-agent-model-selection";
 import {
   modelSourceQueryKey,
   modelSourceQueryOptions,
@@ -178,7 +183,13 @@ type Dialog =
   | { kind: "makeRoom"; modelId: string; switchSource?: boolean }
   | { kind: "remove"; modelId: string }
   | { kind: "unload"; modelId: string }
-  | { kind: "updateDriver"; modelId?: string; reason: DriverUpdateReason };
+  | { kind: "updateDriver"; modelId?: string; reason: DriverUpdateReason }
+  | {
+      busyAgents?: string[];
+      busyCode?: "AGENT_HAS_ACTIVE_RUNS" | "MODEL_BUSY";
+      kind: "upgradeEngine";
+      modelId: string;
+    };
 
 /**
  * The model states each confirmed action applies to, as the row offers it. A
@@ -714,6 +725,11 @@ function ComputerModels({
   const canRecheck = Boolean(
     view?.available && view.viewer_is_owner && !offline,
   );
+  useAutoDownloadSource({
+    computerId,
+    enabled: canRecheck,
+    tenantId,
+  });
   const autoRefreshRef = useRef({
     computerId,
     didMountRefresh: false,
@@ -798,13 +814,6 @@ function ComputerModels({
   }
 
   const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
-  const showDownloadSource = Boolean(
-    shownTab === "local" &&
-    view?.available &&
-    view.models.length > 0 &&
-    view.viewer_is_owner &&
-    !offline,
-  );
   const showTabsSkeleton =
     !status && hasOwnedSource && !offline && source.isPending;
 
@@ -897,7 +906,7 @@ function ComputerModels({
         ) : null}
       </header>
 
-      {status || showTabsSkeleton || showDownloadSource ? (
+      {status || showTabsSkeleton ? (
         <div
           className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
           data-models-toolbar=""
@@ -917,7 +926,7 @@ function ComputerModels({
                 voiceLabel={t(voiceSettingsMessages.modelsTabVoice)}
                 voiceStatus={voiceStatus}
               />
-            ) : showTabsSkeleton ? (
+            ) : (
               <div
                 aria-hidden
                 className="flex"
@@ -928,14 +937,8 @@ function ComputerModels({
                   <Skeleton className="h-7 w-[58px] rounded-md opacity-50" />
                 </div>
               </div>
-            ) : null}
+            )}
           </div>
-          {showDownloadSource ? (
-            <DownloadSourceControl
-              computerId={computerId}
-              tenantId={tenantId}
-            />
-          ) : null}
         </div>
       ) : null}
       {source.isError && !switcher.failure && !offline ? (
@@ -1290,6 +1293,7 @@ function Library({
         errorCode?: string;
         from?: ModelStatus;
         observedAt?: string;
+        upgradeState?: string;
       }
     >
   >({});
@@ -1362,8 +1366,12 @@ function Library({
   );
   const sections = useMemo(() => buildModelGroups(entries), [entries]);
   const availableCatalog = useMemo(
-    () => [...sections.available, ...sections.unavailable],
-    [sections.available, sections.unavailable],
+    () => [
+      ...sections.available,
+      ...sections.downloadOnly,
+      ...sections.unavailable,
+    ],
+    [sections.available, sections.downloadOnly, sections.unavailable],
   );
   const find = (modelId: string) =>
     entries.find((entry) => entry.model.id === modelId);
@@ -1373,6 +1381,20 @@ function Library({
       actOnLocalComputerModel(client, tenantId, computerId, input),
     mutationKey,
     onError: (error, input) => {
+      if (
+        input.action === "upgrade_engine" &&
+        error instanceof TeamHubError &&
+        (error.code === "AGENT_HAS_ACTIVE_RUNS" || error.code === "MODEL_BUSY")
+      ) {
+        setFailure(null);
+        setDialog({
+          busyAgents: parseBusyAgentNames(error.details),
+          busyCode: error.code,
+          kind: "upgradeEngine",
+          modelId: input.modelId,
+        });
+        return;
+      }
       setFailure({
         code: error instanceof TeamHubError ? error.code : undefined,
         modelId: input.modelId,
@@ -1392,6 +1414,7 @@ function Library({
         errorCode: current?.model.error?.code,
         from: current?.status,
         observedAt: view.observed_at,
+        upgradeState: current?.model.engine_update?.upgrade_state,
       };
     },
     onSuccess: (_result, input, started) =>
@@ -1402,6 +1425,7 @@ function Library({
           errorCode: started?.errorCode,
           from: started?.from,
           observedAt: started?.observedAt,
+          upgradeState: started?.upgradeState,
         },
       })),
     // The Computer answers at once; a fresh read shows what it started even
@@ -1488,7 +1512,7 @@ function Library({
               );
               const matches =
                 onThisComputerPi &&
-                isSameLocalPiModel(item.model.pi_model, updated.runtime.model);
+                sameLocalPiModel(item.model.pi_model, updated.runtime.model);
               return {
                 ...item,
                 used_by: matches
@@ -1536,7 +1560,8 @@ function Library({
       if (
         request.observedAt === view.observed_at &&
         request.from === current?.status &&
-        request.errorCode === current?.model.error?.code
+        request.errorCode === current?.model.error?.code &&
+        request.upgradeState === current?.model.engine_update?.upgrade_state
       )
         requests.set(modelId, request.action);
     }
@@ -1563,6 +1588,7 @@ function Library({
       (!pendingLoadInFlight &&
         (target.status === "failed" ||
           target.status === "available" ||
+          target.status === "download_only" ||
           target.status === "unavailable"))
     ) {
       setPendingSwitch(null);
@@ -1737,6 +1763,15 @@ function Library({
     else act({ action: "unload", modelId: entry.model.id });
   }
 
+  function upgradeEngine(entry: ModelEntry) {
+    // Idle (unloaded) models upgrade in place with zero running-model disruption.
+    if (entry.status === "idle") {
+      act({ action: "upgrade_engine", modelId: entry.model.id });
+      return;
+    }
+    setDialog({ kind: "upgradeEngine", modelId: entry.model.id });
+  }
+
   const unavailable = view.available
     ? undefined
     : libraryUnavailableCopy(view.reason?.code, name, t, {
@@ -1788,11 +1823,7 @@ function Library({
     driverInstallState.resumeModelId
       ? find(driverInstallState.resumeModelId)
       : undefined;
-  const resumeModelDownloadable = Boolean(
-    resumeModelEntry &&
-    resumeModelEntry.model.state === "absent" &&
-    resumeModelEntry.model.availability.downloadable,
-  );
+  const resumeModelDownloadable = resumeModelEntry?.status === "available";
   const showDriverResumeBanner =
     !driverBannerDismissed &&
     (driverInstallState?.phase === "completed" ||
@@ -1808,7 +1839,7 @@ function Library({
     (entry.status === "loaded" || entry.status === "idle") &&
     Boolean(
       status.runtime_model &&
-      (isSameLocalPiModel(entry.model.pi_model, status.runtime_model) ||
+      (sameLocalPiModel(entry.model.pi_model, status.runtime_model) ||
         entry.model.id === status.runtime_model),
     );
 
@@ -1816,7 +1847,8 @@ function Library({
     !offline &&
     !readOnly &&
     Boolean(status) &&
-    (entry.status === "loaded" || entry.status === "idle") &&
+    (entry.status === "loaded" ||
+      (entry.status === "idle" && entry.model.fit !== "none")) &&
     !isModelSelected(entry);
 
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
@@ -1828,11 +1860,16 @@ function Library({
     const modelId = entry.model.id;
     const selectedForAgents = isModelSelected(entry);
     const canUseForAgents = canUseModelForAgents(entry);
-    const driverReason =
+    const driverReason: DriverUpdateReason | undefined =
       entry.status === "unavailable" &&
       entry.model.availability.reason?.code === "DRIVER_UPDATE_REQUIRED"
         ? entry.model.availability.reason
-        : undefined;
+        : entry.model.engine_update?.available &&
+            !entry.model.engine_update.upgradeable &&
+            entry.model.engine_update.blocked_reason ===
+              "cuda_driver_update_required"
+          ? {}
+          : undefined;
     return (
       <ModelRow
         anotherMeChatHref={anotherMeChatHref}
@@ -1855,6 +1892,7 @@ function Library({
             : undefined
         }
         onCancel={() => act({ action: "cancel", modelId })}
+        onCancelEngineUpgrade={() => act({ action: "cancel", modelId })}
         onDownload={() => act({ action: "download", modelId })}
         onForceLoad={() => act({ action: "load", force: true, modelId })}
         onLoad={() => load(entry)}
@@ -1885,6 +1923,7 @@ function Library({
                 })
             : undefined
         }
+        onUpgradeEngine={() => upgradeEngine(entry)}
         onUseForAgents={
           canUseForAgents ? () => switchForAgents(entry) : undefined
         }
@@ -2127,11 +2166,13 @@ function Library({
                       const reason =
                         failure.code === "LOCAL_MODEL_NO_ROOM"
                           ? loadNoRoomRefusalCopy(failure.refusal, t)
-                          : actionErrorCopy(
-                              failure.code,
-                              t,
-                              failure.refusal?.detail,
-                            );
+                          : failure.code === "LOCAL_MODEL_MEMORY_INSUFFICIENT"
+                            ? memoryInsufficientRefusalCopy(failure.refusal, t)
+                            : actionErrorCopy(
+                                failure.code,
+                                t,
+                                failure.refusal?.detail,
+                              );
                       return failedEntry
                         ? t(m.modelFailure, {
                             name: failedEntry.model.name,
@@ -2140,7 +2181,10 @@ function Library({
                         : reason;
                     })()}
                   </span>
-                  {failure.code === "LOCAL_MODEL_NO_ROOM" &&
+                  {(failure.code === "LOCAL_MODEL_NO_ROOM" ||
+                    (failure.code === "LOCAL_MODEL_MEMORY_INSUFFICIENT" &&
+                      (failedEntry?.status === "idle" ||
+                        failedEntry?.status === "failed"))) &&
                   failedEntry &&
                   !offline &&
                   !readOnly ? (
@@ -2568,6 +2612,39 @@ function Library({
             act({ action: "remove", modelId: dialogEntry.model.id })
           }
           showEngineBadge={sections.showEngineBadge}
+          view={view}
+        />
+      ) : null}
+      {dialogEntry && dialog?.kind === "upgradeEngine" ? (
+        <UpgradeEngineDialog
+          assignableAgents={assignableAgents}
+          busyAgents={dialog.busyAgents}
+          busyCode={dialog.busyCode}
+          disabled={
+            offline ||
+            readOnly ||
+            requests.has(dialogEntry.model.id) ||
+            (dialogEntry.status !== "loaded" && dialogEntry.status !== "idle")
+          }
+          entry={dialogEntry}
+          onClose={() => setDialog(null)}
+          onConfirm={() =>
+            act({ action: "upgrade_engine", modelId: dialogEntry.model.id })
+          }
+          onDeferUntilIdle={() =>
+            act({
+              action: "upgrade_engine",
+              deferUntilIdle: true,
+              modelId: dialogEntry.model.id,
+            })
+          }
+          onForceTerminate={() =>
+            act({
+              action: "upgrade_engine",
+              forceTerminate: true,
+              modelId: dialogEntry.model.id,
+            })
+          }
           view={view}
         />
       ) : null}

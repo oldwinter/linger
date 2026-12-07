@@ -120,6 +120,7 @@ type KitUpdateStatus struct {
 	Channel            string              `json:"channel,omitempty"`
 	CurrentVersion     string              `json:"current_version,omitempty"`
 	CurrentOrigin      KitOrigin           `json:"current_origin,omitempty"`
+	CurrentEngines     map[string]string   `json:"current_engines,omitempty"`
 	AvailableVersion   string              `json:"available_version,omitempty"`
 	AvailableEngines   map[string]string   `json:"available_engines,omitempty"`
 	ReleaseNotes       map[string][]string `json:"release_notes,omitempty"`
@@ -139,6 +140,9 @@ type KitUpdateStatus struct {
 
 func cloneKitUpdateStatus(src KitUpdateStatus) KitUpdateStatus {
 	out := src
+	if src.CurrentEngines != nil {
+		out.CurrentEngines = maps.Clone(src.CurrentEngines)
+	}
 	if src.AvailableEngines != nil {
 		out.AvailableEngines = maps.Clone(src.AvailableEngines)
 	}
@@ -485,6 +489,7 @@ func NewKitUpdater(opts KitUpdaterOptions) *KitUpdater {
 		initialState = KitUpdateStateDisabled
 	}
 	curVer, curOrig, _, _ := u.inspectCurrentKit()
+	curEngines := u.inspectCurrentEngines()
 	if devMode {
 		curOrig = KitOriginDev
 	}
@@ -492,6 +497,7 @@ func NewKitUpdater(opts KitUpdaterOptions) *KitUpdater {
 		State:            initialState,
 		CurrentVersion:   curVer,
 		CurrentOrigin:    curOrig,
+		CurrentEngines:   curEngines,
 		AutoCheckEnabled: u.autoCheckEnabled,
 	}
 	return u
@@ -515,6 +521,7 @@ func (u *KitUpdater) Status() KitUpdateStatus {
 		return KitUpdateStatus{State: KitUpdateStateDisabled}
 	}
 	curVer, curOrig, _, _ := u.inspectCurrentKit()
+	curEngines := u.inspectCurrentEngines()
 	u.mu.Lock()
 	snap := cloneKitUpdateStatus(u.status)
 	if curVer != "" {
@@ -522,6 +529,9 @@ func (u *KitUpdater) Status() KitUpdateStatus {
 	}
 	if curOrig != "" {
 		snap.CurrentOrigin = curOrig
+	}
+	if len(curEngines) > 0 {
+		snap.CurrentEngines = curEngines
 	}
 	u.mu.Unlock()
 	return snap
@@ -668,12 +678,16 @@ func (u *KitUpdater) Check(ctx context.Context, opts KitCheckOptions) (KitUpdate
 
 func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (KitUpdateStatus, error) {
 	curVer, curOrig, activeSeq, activeChan := u.inspectCurrentKit()
+	curEngines := u.inspectCurrentEngines()
 	baselineVer := u.effectiveBaselineVersion(curVer)
 
 	u.updateStatus(func(s *KitUpdateStatus) {
 		s.State = KitUpdateStateChecking
 		s.CurrentVersion = curVer
 		s.CurrentOrigin = curOrig
+		if len(curEngines) > 0 {
+			s.CurrentEngines = maps.Clone(curEngines)
+		}
 		s.ErrorCode = ""
 		s.ErrorMessage = ""
 		s.DownloadBytes = 0
@@ -714,7 +728,7 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 	)
 
 	for _, ch := range channels {
-		rawManifest, sig, manifestSource, fetchErr := u.fetchChannelManifest(ctx, feedURL, ch, isDirectManifest)
+		rawManifest, sig, manifestSource, fetchErr := u.fetchChannelManifest(ctx, feedURL, ch, curVer, isDirectManifest)
 		if fetchErr != nil {
 			if firstErr == nil {
 				firstErr = fetchErr
@@ -774,8 +788,21 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 		}
 
 		// Anti-rollback monotonic sequence guard: never accept a lower sequence on
-		// the active channel or when upgrading to a newer version.
+		// the active channel or when upgrading to a newer version. Regional npm
+		// mirrors may lag behind an already-active newer kit, so ignore an older
+		// cryptographically verified npm-fallback release without downgrading or
+		// surfacing a false rollback error.
 		if activeSeq > 0 && manifest.Sequence < activeSeq && (manifest.Channel == activeChan || versionCmp > 0) {
+			if manifestSource == KitManifestSourceNpm && versionCmp < 0 {
+				u.logger.Warn("localmodels.kit_update.lagging_mirror_ignored",
+					"channel", manifest.Channel,
+					"version", manifest.Version,
+					"sequence", manifest.Sequence,
+					"active_sequence", activeSeq,
+				)
+				sawValidResponse = true
+				continue
+			}
 			seqErr := fmt.Errorf("manifest sequence %d is older than active sequence %d", manifest.Sequence, activeSeq)
 			if firstErr == nil {
 				firstErr = seqErr
@@ -1283,7 +1310,7 @@ func (u *KitUpdater) commitActivationLocked(
 			}
 			u.logger.Warn("localmodels.kit_migrate.failed", warnAttrs...)
 		} else {
-			u.logger.Info("localmodels.kit_migrate.completed",
+			logFields := []any{
 				"from_version", prevVersion,
 				"to_version", cand.manifest.Version,
 				"version", cand.manifest.Version,
@@ -1296,7 +1323,14 @@ func (u *KitUpdater) commitActivationLocked(
 				"unchanged", len(migrateRes.Unchanged),
 				"foundations", len(migrateRes.Foundations),
 				"errors", len(migrateRes.Errors),
-			)
+			}
+			if summary := summarizeKitMigrateEntries(migrateRes.SkippedRunning); summary != "" {
+				logFields = append(logFields, "skipped_running_summary", summary)
+			}
+			if summary := summarizeKitMigrateEntries(migrateRes.Errors); summary != "" {
+				logFields = append(logFields, "error_summary", summary)
+			}
+			u.logger.Info("localmodels.kit_migrate.completed", logFields...)
 			if len(migrateRes.SkippedRunning) > 0 || len(migrateRes.Errors) > 0 || !migrateRes.isOK() {
 				skipPrune = true
 			}
@@ -1349,10 +1383,12 @@ func (u *KitUpdater) commitActivationLocked(
 			snap := u.failStatus(abortErr.code, abortErr.Error(), prevVersion, prevOrigin)
 			return snap, fmt.Errorf("kit activation aborted and restored to %s: %w", prevVersion, liveErr)
 		}
+		restoredEngines := u.inspectCurrentEngines()
 		snap := u.updateStatus(func(s *KitUpdateStatus) {
 			s.State = KitUpdateStateRolledBack
 			s.CurrentVersion = prevVersion
 			s.CurrentOrigin = prevOrigin
+			s.CurrentEngines = restoredEngines
 			s.AvailableVersion = ""
 			s.AvailableEngines = nil
 			s.ReleaseNotes = nil
@@ -1401,11 +1437,16 @@ func (u *KitUpdater) commitActivationLocked(
 	}
 
 	appliedAt := u.now().UTC().Format(time.RFC3339)
+	newEngines := extractTargetEngines(cand.manifest.Engines, cand.target)
+	if len(newEngines) == 0 {
+		newEngines = u.inspectCurrentEngines()
+	}
 	snap := u.updateStatus(func(s *KitUpdateStatus) {
 		s.State = KitUpdateStateUpToDate
 		s.Channel = cand.manifest.Channel
 		s.CurrentVersion = cand.manifest.Version
 		s.CurrentOrigin = KitOriginActive
+		s.CurrentEngines = newEngines
 		s.AvailableVersion = ""
 		s.AvailableEngines = nil
 		s.ReleaseNotes = nil
@@ -1729,10 +1770,12 @@ func (u *KitUpdater) commitRollbackLocked(ctx context.Context) (KitUpdateStatus,
 	u.candidate = nil
 	u.mu.Unlock()
 
+	restoredEngines := u.inspectCurrentEngines()
 	snap := u.updateStatus(func(s *KitUpdateStatus) {
 		s.State = KitUpdateStateRolledBack
 		s.CurrentVersion = targetVersion
 		s.CurrentOrigin = targetOrigin
+		s.CurrentEngines = restoredEngines
 		s.AvailableVersion = ""
 		s.AvailableEngines = nil
 		s.ReleaseNotes = nil
@@ -1792,7 +1835,7 @@ func (u *KitUpdater) waitForActiveJobs(ctx context.Context, deadline time.Time) 
 	}
 }
 
-func (u *KitUpdater) fetchChannelManifest(ctx context.Context, feedBaseURL, channel string, directManifest bool) (rawManifest []byte, sig string, source KitManifestSource, err error) {
+func (u *KitUpdater) fetchChannelManifest(ctx context.Context, feedBaseURL, channel, curVer string, directManifest bool) (rawManifest []byte, sig string, source KitManifestSource, err error) {
 	var manifestURL, sigURL string
 	if directManifest {
 		manifestURL = feedBaseURL
@@ -1815,7 +1858,7 @@ func (u *KitUpdater) fetchChannelManifest(ctx context.Context, feedBaseURL, chan
 	}
 
 	u.logChannelFeedFallback(ctx, channel, manifestURL, primaryErr)
-	rawManifest, sig, fallbackErr := u.fetchManifestViaNpmFallback(ctx, feedBaseURL, channel)
+	rawManifest, sig, fallbackErr := u.fetchManifestViaNpmFallback(ctx, feedBaseURL, channel, curVer)
 	if fallbackErr != nil {
 		return nil, "", KitManifestSourceUnknown, fmt.Errorf("channel feed failed (%w); npm fallback failed: %w", primaryErr, fallbackErr)
 	}
@@ -1973,7 +2016,7 @@ func (u *KitUpdater) fetchManifestPair(ctx context.Context, manifestURL, sigURL 
 	return rawManifest, strings.TrimSpace(string(rawSig)), nil
 }
 
-func (u *KitUpdater) fetchManifestViaNpmFallback(ctx context.Context, feedBaseURL, channel string) ([]byte, string, error) {
+func (u *KitUpdater) fetchManifestViaNpmFallback(ctx context.Context, feedBaseURL, channel, curVer string) ([]byte, string, error) {
 	distTag := "latest"
 	if channel == KitChannelNext {
 		distTag = "next"
@@ -1986,12 +2029,27 @@ func (u *KitUpdater) fetchManifestViaNpmFallback(ctx context.Context, feedBaseUR
 	)
 	for _, reg := range registries {
 		ver, tb, err := u.resolveNpmDistTag(ctx, reg, distTag)
-		if err == nil && ver != "" {
+		if err != nil || ver == "" {
+			if err != nil {
+				lastErr = err
+			}
+			continue
+		}
+		if resolvedNpmVer == "" ||
+			compareKitVersionGT(npmSemverToPEP440(ver), npmSemverToPEP440(resolvedNpmVer)) ||
+			(resolvedNpmVer == ver && tarballURL == "" && tb != "") {
 			resolvedNpmVer = ver
 			tarballURL = tb
+		}
+		if curVer == "" {
 			break
 		}
-		lastErr = err
+		// Keep regional mirror preference when the first mirror is caught up or
+		// offers an upgrade; keep scanning remaining registries when it lags
+		// behind curVer.
+		if cmp, cmpErr := CompareKitVersion(npmSemverToPEP440(ver), curVer); cmpErr == nil && cmp >= 0 {
+			break
+		}
 	}
 	if resolvedNpmVer == "" {
 		if lastErr == nil {
@@ -2403,7 +2461,21 @@ func (u *KitUpdater) validateFetchURL(raw string) error {
 	return nil
 }
 
+type (
+	kitLookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	kitDialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
+)
+
 func newKitHTTPClient(environment map[string]string) *http.Client {
+	publicDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return newKitHTTPClientWithDialDeps(environment, net.DefaultResolver.LookupNetIP, publicDialer.DialContext)
+}
+
+func newKitHTTPClientWithDialDeps(
+	environment map[string]string,
+	lookupIP kitLookupNetIPFunc,
+	publicDial kitDialContextFunc,
+) *http.Client {
 	base := netguard.NewHTTPClient(false, false, 0)
 	transport := base.Transport.(*http.Transport).Clone()
 
@@ -2425,7 +2497,6 @@ func newKitHTTPClient(environment map[string]string) *http.Client {
 	}
 
 	baseDial := netguard.DialContext(false, 30*time.Second)
-	publicDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
@@ -2444,25 +2515,22 @@ func newKitHTTPClient(environment map[string]string) *http.Client {
 			if !isPublicIP(ip) || netguard.IsDisallowedIP(ip) {
 				return nil, netguard.ErrDisallowedIP
 			}
-			return publicDialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			return publicDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err := validatePublicHTTPSHost(lowerHost); err != nil {
+			return nil, netguard.ErrDisallowedIP
+		}
+		ips, err := lookupIP(ctx, "ip", host)
 		if err != nil {
 			return nil, err
 		}
-		var allowed []netip.Addr
-		for _, ip := range ips {
-			unmapped := ip.Unmap()
-			if isPublicIP(unmapped) && !netguard.IsDisallowedIP(unmapped) {
-				allowed = append(allowed, unmapped)
-			}
-		}
-		if len(allowed) == 0 {
-			return nil, netguard.ErrDisallowedIP
+		allowed, err := filterKitDialAddrs(lowerHost, ips)
+		if err != nil {
+			return nil, err
 		}
 		var lastErr error
 		for _, ip := range allowed {
-			conn, dialErr := publicDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := publicDial(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -2486,6 +2554,41 @@ func newKitHTTPClient(environment map[string]string) *http.Client {
 			return nil
 		},
 	}
+}
+
+// filterKitDialAddrs selects DNS-resolved IP addresses that newKitHTTPClient may
+// dial for a validated public hostname. Public IPs (excluding netguard-disallowed
+// ranges) are always permitted; RFC 2544 TUN FakeIP addresses (198.18.0.0/15) are
+// permitted only when host is a validated non-IP public HTTPS hostname.
+func filterKitDialAddrs(host string, ips []netip.Addr) ([]netip.Addr, error) {
+	lowerHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	if _, parseErr := netip.ParseAddr(lowerHost); parseErr == nil {
+		return nil, netguard.ErrDisallowedIP
+	}
+	if err := validatePublicHTTPSHost(lowerHost); err != nil {
+		return nil, netguard.ErrDisallowedIP
+	}
+	allowed := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if !ip.IsValid() || ip.Zone() != "" {
+			continue
+		}
+		unmapped := ip.Unmap()
+		if isFakeIPProxyAddr(unmapped) {
+			allowed = append(allowed, unmapped)
+			continue
+		}
+		if netguard.IsDisallowedIP(unmapped) {
+			continue
+		}
+		if isPublicIP(unmapped) {
+			allowed = append(allowed, unmapped)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, netguard.ErrDisallowedIP
+	}
+	return allowed, nil
 }
 
 func buildKitProxyFunc(environment map[string]string) func(*http.Request) (*url.URL, error) {
@@ -2655,6 +2758,30 @@ func (u *KitUpdater) inspectCurrentKit() (version string, origin KitOrigin, acti
 		version = u.bundledVersion
 	}
 	return version, origin, 0, ""
+}
+
+func (u *KitUpdater) inspectCurrentEngines() map[string]string {
+	if u == nil {
+		return nil
+	}
+	origin := u.toolHandle.ActiveOrigin()
+	if origin == KitOriginActive && u.toolsRoot != "" {
+		if active, err := ReadVerifiedActiveKit(u.toolsRoot, u.verifyManifestOptions()); err == nil && active != nil {
+			target := active.Target
+			if target == "" {
+				target = u.target
+			}
+			if engines := extractTargetEngines(active.Manifest.Engines, target); len(engines) > 0 {
+				return engines
+			}
+		}
+	}
+	if tool := u.toolHandle.Current(); tool != nil {
+		if engines := tool.EnginesFromDisk(u.target); len(engines) > 0 {
+			return engines
+		}
+	}
+	return nil
 }
 
 func (u *KitUpdater) effectiveBaselineVersion(currentVersion string) string {

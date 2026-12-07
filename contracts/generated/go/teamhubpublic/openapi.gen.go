@@ -3157,11 +3157,12 @@ func (e LocalComputerWorkspaceGrantMode) Valid() bool {
 
 // Defines values for LocalModelActionAcceptedAction.
 const (
-	LocalModelActionAcceptedCancel   LocalModelActionAcceptedAction = "cancel"
-	LocalModelActionAcceptedDownload LocalModelActionAcceptedAction = "download"
-	LocalModelActionAcceptedLoad     LocalModelActionAcceptedAction = "load"
-	LocalModelActionAcceptedRemove   LocalModelActionAcceptedAction = "remove"
-	LocalModelActionAcceptedUnload   LocalModelActionAcceptedAction = "unload"
+	LocalModelActionAcceptedCancel        LocalModelActionAcceptedAction = "cancel"
+	LocalModelActionAcceptedDownload      LocalModelActionAcceptedAction = "download"
+	LocalModelActionAcceptedLoad          LocalModelActionAcceptedAction = "load"
+	LocalModelActionAcceptedRemove        LocalModelActionAcceptedAction = "remove"
+	LocalModelActionAcceptedUnload        LocalModelActionAcceptedAction = "unload"
+	LocalModelActionAcceptedUpgradeEngine LocalModelActionAcceptedAction = "upgrade_engine"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelActionAcceptedAction enum.
@@ -3177,6 +3178,8 @@ func (e LocalModelActionAcceptedAction) Valid() bool {
 		return true
 	case LocalModelActionAcceptedUnload:
 		return true
+	case LocalModelActionAcceptedUpgradeEngine:
+		return true
 	default:
 		return false
 	}
@@ -3184,11 +3187,12 @@ func (e LocalModelActionAcceptedAction) Valid() bool {
 
 // Defines values for LocalModelActionRequestAction.
 const (
-	LocalModelActionRequestCancel   LocalModelActionRequestAction = "cancel"
-	LocalModelActionRequestDownload LocalModelActionRequestAction = "download"
-	LocalModelActionRequestLoad     LocalModelActionRequestAction = "load"
-	LocalModelActionRequestRemove   LocalModelActionRequestAction = "remove"
-	LocalModelActionRequestUnload   LocalModelActionRequestAction = "unload"
+	LocalModelActionRequestCancel        LocalModelActionRequestAction = "cancel"
+	LocalModelActionRequestDownload      LocalModelActionRequestAction = "download"
+	LocalModelActionRequestLoad          LocalModelActionRequestAction = "load"
+	LocalModelActionRequestRemove        LocalModelActionRequestAction = "remove"
+	LocalModelActionRequestUnload        LocalModelActionRequestAction = "unload"
+	LocalModelActionRequestUpgradeEngine LocalModelActionRequestAction = "upgrade_engine"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelActionRequestAction enum.
@@ -3203,6 +3207,8 @@ func (e LocalModelActionRequestAction) Valid() bool {
 	case LocalModelActionRequestRemove:
 		return true
 	case LocalModelActionRequestUnload:
+		return true
+	case LocalModelActionRequestUpgradeEngine:
 		return true
 	default:
 		return false
@@ -3425,6 +3431,33 @@ func (e LocalModelEngineDisplayName) Valid() bool {
 	case LocalModelEngineDisplayNamePolyStrata:
 		return true
 	case LocalModelEngineDisplayNameStrata:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalModelEngineUpgradeState.
+const (
+	LocalModelEngineUpgradeStateFailed         LocalModelEngineUpgradeState = "failed"
+	LocalModelEngineUpgradeStateRestarting     LocalModelEngineUpgradeState = "restarting"
+	LocalModelEngineUpgradeStateRolledBack     LocalModelEngineUpgradeState = "rolled_back"
+	LocalModelEngineUpgradeStateStaging        LocalModelEngineUpgradeState = "staging"
+	LocalModelEngineUpgradeStateWaitingForIdle LocalModelEngineUpgradeState = "waiting_for_idle"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelEngineUpgradeState enum.
+func (e LocalModelEngineUpgradeState) Valid() bool {
+	switch e {
+	case LocalModelEngineUpgradeStateFailed:
+		return true
+	case LocalModelEngineUpgradeStateRestarting:
+		return true
+	case LocalModelEngineUpgradeStateRolledBack:
+		return true
+	case LocalModelEngineUpgradeStateStaging:
+		return true
+	case LocalModelEngineUpgradeStateWaitingForIdle:
 		return true
 	default:
 		return false
@@ -3949,6 +3982,8 @@ func (e LocalModelsDebugInfoSource) Valid() bool {
 
 // Defines values for LocalModelsErrorCode.
 const (
+	LocalModelsErrorCodeAGENTHASACTIVERUNS                 LocalModelsErrorCode = "AGENT_HAS_ACTIVE_RUNS"
+	LocalModelsErrorCodeENGINEUPGRADEUNSUPPORTED           LocalModelsErrorCode = "ENGINE_UPGRADE_UNSUPPORTED"
 	LocalModelsErrorCodeLOCALCOMPUTEROFFLINE               LocalModelsErrorCode = "LOCAL_COMPUTER_OFFLINE"
 	LocalModelsErrorCodeLOCALMODELACTIONFAILED             LocalModelsErrorCode = "LOCAL_MODEL_ACTION_FAILED"
 	LocalModelsErrorCodeLOCALMODELACTIONFORBIDDEN          LocalModelsErrorCode = "LOCAL_MODEL_ACTION_FORBIDDEN"
@@ -3965,11 +4000,16 @@ const (
 	LocalModelsErrorCodeLOCALMODELSSERVICEUNAVAILABLE      LocalModelsErrorCode = "LOCAL_MODELS_SERVICE_UNAVAILABLE"
 	LocalModelsErrorCodeLOCALMODELSUNAVAILABLE             LocalModelsErrorCode = "LOCAL_MODELS_UNAVAILABLE"
 	LocalModelsErrorCodeLOCALMODELUNKNOWN                  LocalModelsErrorCode = "LOCAL_MODEL_UNKNOWN"
+	LocalModelsErrorCodeMODELBUSY                          LocalModelsErrorCode = "MODEL_BUSY"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelsErrorCode enum.
 func (e LocalModelsErrorCode) Valid() bool {
 	switch e {
+	case LocalModelsErrorCodeAGENTHASACTIVERUNS:
+		return true
+	case LocalModelsErrorCodeENGINEUPGRADEUNSUPPORTED:
+		return true
 	case LocalModelsErrorCodeLOCALCOMPUTEROFFLINE:
 		return true
 	case LocalModelsErrorCodeLOCALMODELACTIONFAILED:
@@ -4001,6 +4041,8 @@ func (e LocalModelsErrorCode) Valid() bool {
 	case LocalModelsErrorCodeLOCALMODELSUNAVAILABLE:
 		return true
 	case LocalModelsErrorCodeLOCALMODELUNKNOWN:
+		return true
+	case LocalModelsErrorCodeMODELBUSY:
 		return true
 	default:
 		return false
@@ -13225,8 +13267,11 @@ type LocalModel struct {
 	EngineDisplayName *LocalModelEngineDisplayName `json:"engine_display_name,omitempty"`
 
 	// EngineLabel Display-only engine version and backend for this model, such as PolyStrata 0.2.19-poly.1 · CUDA.
-	EngineLabel *string          `json:"engine_label,omitempty"`
-	Error       *LocalModelError `json:"error,omitempty"`
+	EngineLabel *string `json:"engine_label,omitempty"`
+
+	// EngineUpdate Per-model inference engine drift and in-place upgrade state reported after a decoupled localmodels kit update. Sent only when service_features declares local_models_engine_upgrade.
+	EngineUpdate *LocalModelEngineUpdate `json:"engine_update,omitempty"`
+	Error        *LocalModelError        `json:"error,omitempty"`
 
 	// EstimatedTokensPerSecond Estimated single-stream decode speed on this host; absent when unknown.
 	EstimatedTokensPerSecond *float32 `json:"estimated_tokens_per_second,omitempty"`
@@ -13337,12 +13382,18 @@ type LocalModelActionAccepted struct {
 // LocalModelActionAcceptedAction defines model for LocalModelActionAccepted.Action.
 type LocalModelActionAcceptedAction string
 
-// LocalModelActionRequest A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load.
+// LocalModelActionRequest A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load; defer_until_idle and force_terminate only with upgrade_engine.
 type LocalModelActionRequest struct {
 	Action LocalModelActionRequestAction `json:"action"`
 
+	// DeferUntilIdle Only with upgrade_engine. Queue the engine upgrade to start as soon as active Agent replies finish on this model.
+	DeferUntilIdle *bool `json:"defer_until_idle,omitempty"`
+
 	// Force Only with load. Override the memory safety guard when the Computer allows forced loading.
 	Force *bool `json:"force,omitempty"`
+
+	// ForceTerminate Only with upgrade_engine. Stop active Agent Runs using this model and upgrade the inference engine immediately.
+	ForceTerminate *bool `json:"force_terminate,omitempty"`
 
 	// UnloadFirst Loaded models in the same pool to unload before the load starts.
 	UnloadFirst *[]LocalModelId `json:"unload_first,omitempty"`
@@ -13438,6 +13489,33 @@ type LocalModelEngine string
 
 // LocalModelEngineDisplayName Display name of the inference engine serving this model row.
 type LocalModelEngineDisplayName string
+
+// LocalModelEngineUpdate Per-model inference engine drift and in-place upgrade state reported after a decoupled localmodels kit update. Sent only when service_features declares local_models_engine_upgrade.
+type LocalModelEngineUpdate struct {
+	Available bool `json:"available"`
+
+	// BlockedReason Structured machine-readable blocker code such as cuda_driver_update_required, unsupported_platform, glibc_too_old, missing_host_library, insufficient_disk, model_retired, or weights_changed.
+	BlockedReason    *string                     `json:"blocked_reason,omitempty"`
+	Deferred         *bool                       `json:"deferred,omitempty"`
+	DiskDeltaBytes   *int64                      `json:"disk_delta_bytes,omitempty"`
+	DownloadBytes    *int64                      `json:"download_bytes,omitempty"`
+	Error            *LocalModelError            `json:"error,omitempty"`
+	InstalledLabel   *string                     `json:"installed_label,omitempty"`
+	InstalledVersion *string                     `json:"installed_version,omitempty"`
+	Progress         *LocalModelDownloadProgress `json:"progress,omitempty"`
+	ReleaseNotes     *string                     `json:"release_notes,omitempty"`
+	RequiresRestart  *bool                       `json:"requires_restart,omitempty"`
+	ReusesWeights    *bool                       `json:"reuses_weights,omitempty"`
+	TargetLabel      *string                     `json:"target_label,omitempty"`
+	TargetVersion    *string                     `json:"target_version,omitempty"`
+
+	// UpgradeState Live in-place inference engine upgrade overlay managed by the Local Computer Daemon while the model row keeps its underlying serving state.
+	UpgradeState *LocalModelEngineUpgradeState `json:"upgrade_state,omitempty"`
+	Upgradeable  bool                          `json:"upgradeable"`
+}
+
+// LocalModelEngineUpgradeState Live in-place inference engine upgrade overlay managed by the Local Computer Daemon while the model row keeps its underlying serving state.
+type LocalModelEngineUpgradeState string
 
 // LocalModelError defines model for LocalModelError.
 type LocalModelError struct {
@@ -13775,6 +13853,9 @@ type LocalModelsKitUpdateStatus struct {
 
 	// CheckedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CheckedAt *Timestamp `json:"checked_at,omitempty"`
+
+	// CurrentEngines Installed inference and voice runtime engine versions included in the Computer's active localmodels kit (for example llama.cpp, polystrata, whisper.cpp, speech.cpp). Sent only when service_features declares local_models_kit_current_engines.
+	CurrentEngines *map[string]string `json:"current_engines,omitempty"`
 
 	// CurrentOrigin Where the Computer's active localmodels kit comes from: active (signed override), bundled (shipped with Linger), or dev (developer override).
 	CurrentOrigin      *LocalModelsKitOrigin `json:"current_origin,omitempty"`

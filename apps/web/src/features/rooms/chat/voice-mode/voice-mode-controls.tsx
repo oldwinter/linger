@@ -36,6 +36,7 @@ import {
   readLiveModeEnabled,
   subscribeAsrEnabled,
   subscribeLiveModeEnabled,
+  writeAsrEnabled,
   writeLiveModeEnabled,
 } from "@/features/rooms/voice-control/voice-control-storage";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -270,9 +271,12 @@ export function VoiceModeControls(props: {
               setKeyDialogOpen(false);
               if (provider === "xai") {
                 writeLiveModeEnabled(tenantId, true);
+              } else if (provider === "soniox") {
+                writeAsrEnabled(tenantId, true);
               }
               enter(
                 voiceModes(next, {
+                  asrEnabled: provider === "soniox" ? true : asrPreference,
                   liveEnabled: provider === "xai" ? true : livePreference,
                 }),
               );

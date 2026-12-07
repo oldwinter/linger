@@ -40,6 +40,8 @@ const VOICE_WORKERS = [...PROVIDER_WORKERS, "bridge", "companion"] as const;
 export const VOICE_DRAIN_MS = 72_000;
 /** Catches a reconcile notification that TeamHub could not deliver. */
 export const VOICE_RECONCILE_POLL_MS = 60_000;
+/** Initial backoff for retrying a failed startup reconcile before the poll takes over. */
+export const VOICE_STARTUP_RECONCILE_BASE_MS = 1_000;
 const RECONCILE_PATH = "/v1/voice/workers:reconcile";
 /** Bounds how long a reconcile request waits for the wanted workers. */
 export const VOICE_READY_WAIT_MS = 20_000;
@@ -246,6 +248,7 @@ export async function startVoiceService(options: {
   environment?: NodeJS.ProcessEnv;
   spawnWorker?: (worker: VoiceWorker, spec: VoiceWorkerSpawn) => ChildProcess;
   installModels?: () => Promise<void>;
+  modelsInstalled?: () => boolean;
   fetch?: typeof fetch;
   probeWorker?: (port: number) => Promise<boolean>;
   allocatePort?: () => Promise<number>;
@@ -259,6 +262,8 @@ export async function startVoiceService(options: {
   // The VAD model's native package, when the runtime ships it separately: the
   // workers wait for its first download and find it on NODE_PATH.
   const models = modelPackageNames("voice");
+  const areModelsInstalled =
+    options.modelsInstalled ?? (() => modelPackagesInstalled(models, env));
   const installModels =
     options.installModels ??
     (() => installModelPackages(models, env, { region: config.region }));
@@ -374,10 +379,15 @@ export async function startVoiceService(options: {
     if (
       worker !== "bridge" &&
       worker !== "companion" &&
-      !modelPackagesInstalled(models, env)
+      !areModelsInstalled()
     ) {
       install().then(() => {
-        if (current()) start(worker);
+        if (!current()) return;
+        if (!areModelsInstalled()) {
+          restart(new Error("Voice model packages are still not installed"));
+          return;
+        }
+        start(worker);
       }, restart);
       return;
     }
@@ -491,6 +501,14 @@ export async function startVoiceService(options: {
         });
     }
   };
+  let initialReconciled = false;
+  let startupRetry: NodeJS.Timeout | undefined;
+  let startupRetryDelayMs = VOICE_STARTUP_RECONCILE_BASE_MS;
+  const clearStartupRetry = () => {
+    if (!startupRetry) return;
+    clearTimeout(startupRetry);
+    startupRetry = undefined;
+  };
   let running: Promise<boolean> | undefined;
   let again = false;
   /** Resolves whether the last key fetch succeeded and was applied. */
@@ -501,13 +519,31 @@ export async function startVoiceService(options: {
       const result = await fetchProviderKeys(config, fetchImpl, stopped.signal);
       if (stopping) return false;
       applied = result.ok;
-      if (result.ok) apply(result.keys);
-      else
+      if (result.ok) {
+        initialReconciled = true;
+        clearStartupRetry();
+        apply(result.keys);
+      } else {
         options.logger.log("warn", "voice.reconcile_failed", {
           reason: result.reason,
           ...(result.status ? { status: result.status } : {}),
         });
+      }
     } while (again && !stopping);
+    if (
+      !applied &&
+      !initialReconciled &&
+      !stopping &&
+      !startupRetry &&
+      startupRetryDelayMs < VOICE_RECONCILE_POLL_MS
+    ) {
+      const delay = startupRetryDelayMs;
+      startupRetryDelayMs = delay * 2;
+      startupRetry = setTimeout(() => {
+        startupRetry = undefined;
+        void reconcile();
+      }, delay);
+    }
     return applied;
   };
   /** One reconcile runs at a time; triggers during it coalesce into one more. */
@@ -524,13 +560,14 @@ export async function startVoiceService(options: {
   };
   // Download the models before any key exists, so the first worker start after
   // a key is saved fits TeamHub's media start timeout. A worker start retries.
-  if (!modelPackagesInstalled(models, env))
+  if (!areModelsInstalled())
     install().catch((error: unknown) => {
       options.logger.log("warn", "voice.model_install_failed", {
         error: sanitizeErrorForLog(error),
       });
     });
-  // TeamHub may still be starting; a failed first reconcile retries on the poll.
+  // TeamHub may still be starting; a failed first reconcile retries with
+  // exponential backoff until the first success or the 60s poll takes over.
   void reconcile();
   const poll = setInterval(() => void reconcile(), VOICE_RECONCILE_POLL_MS);
   // The Bridge runs for as long as the role does, keyed by a token only this
@@ -691,6 +728,13 @@ export async function startVoiceService(options: {
       return reconcileAndWait().then((ready) => Response.json({ ready }));
     },
     readiness: async () => {
+      // Optional voice inference model packages download asynchronously on
+      // first use in offline desktop bundles. Keep /readyz ready while that
+      // background download is pending or retrying so cold-restart waitHealthy
+      // and warm-resume probes do not stall behind voice models;
+      // reconcileAndWait() still checks workersReady() directly for voice
+      // session dispatch.
+      if (!areModelsInstalled()) return { ready: true };
       return (await workersReady())
         ? { ready: true }
         : { ready: false, reason: "voice_worker_reconnecting" };
@@ -706,6 +750,7 @@ export async function startVoiceService(options: {
       stopPromise = (async () => {
         stopping = true;
         stopped.abort();
+        clearStartupRetry();
         clearInterval(poll);
         unmount();
         unmountBridge();

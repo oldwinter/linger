@@ -38,25 +38,123 @@ type kitCapabilitiesDoc struct {
 }
 
 type kitMigrateEntry struct {
-	Kind           string  `json:"kind"`
-	Name           string  `json:"name"`
-	Path           string  `json:"path"`
-	PreviousPython *string `json:"previous_python"`
-	TargetPython   string  `json:"target_python"`
+	Kind           string  `json:"kind,omitempty"`
+	Name           string  `json:"name,omitempty"`
+	Path           string  `json:"path,omitempty"`
+	PreviousPython *string `json:"previous_python,omitempty"`
+	TargetPython   string  `json:"target_python,omitempty"`
+	Reason         string  `json:"reason,omitempty"`
+	Code           string  `json:"code,omitempty"`
+	Detail         string  `json:"detail,omitempty"`
+	Error          string  `json:"error,omitempty"`
+	Message        string  `json:"message,omitempty"`
+	Summary        string  `json:"-"`
 }
 
-type kitMigrateSkippedEntry struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Reason string `json:"reason"`
+func (e *kitMigrateEntry) UnmarshalJSON(data []byte) error {
+	*e = kitMigrateEntry{}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		e.Summary = strings.TrimSpace(s)
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return &json.UnmarshalTypeError{
+			Value: describeJSONTokenKind(trimmed),
+			Type:  reflect.TypeOf(*e),
+		}
+	}
+
+	type rawKitMigrateEntry struct {
+		Kind           string  `json:"kind"`
+		Name           string  `json:"name"`
+		Path           string  `json:"path"`
+		PreviousPython *string `json:"previous_python"`
+		TargetPython   string  `json:"target_python"`
+		Reason         string  `json:"reason"`
+		Code           string  `json:"code"`
+		Detail         string  `json:"detail"`
+		Error          string  `json:"error"`
+		Message        string  `json:"message"`
+	}
+	var raw rawKitMigrateEntry
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return err
+	}
+	e.Kind = strings.TrimSpace(raw.Kind)
+	e.Name = strings.TrimSpace(raw.Name)
+	e.Path = strings.TrimSpace(raw.Path)
+	if raw.PreviousPython != nil {
+		prev := strings.TrimSpace(*raw.PreviousPython)
+		e.PreviousPython = &prev
+	}
+	e.TargetPython = strings.TrimSpace(raw.TargetPython)
+	e.Reason = strings.TrimSpace(raw.Reason)
+	e.Code = strings.TrimSpace(raw.Code)
+	e.Detail = strings.TrimSpace(raw.Detail)
+	e.Error = strings.TrimSpace(raw.Error)
+	e.Message = strings.TrimSpace(raw.Message)
+	e.Summary = e.formatStructuredSummary()
+	if e.Summary != "" {
+		return nil
+	}
+
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err == nil {
+		e.Summary = compact.String()
+	} else {
+		e.Summary = string(trimmed)
+	}
+	return nil
 }
 
-type kitMigrateUnchangedEntry struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Reason string `json:"reason"`
+func (e kitMigrateEntry) formatStructuredSummary() string {
+	var target string
+	switch {
+	case e.Kind != "" && e.Name != "":
+		target = e.Kind + ":" + e.Name
+	case e.Name != "":
+		target = e.Name
+	case e.Kind != "":
+		target = e.Kind
+	case e.Path != "":
+		target = e.Path
+	}
+	var detail string
+	switch {
+	case e.Error != "":
+		detail = e.Error
+	case e.Detail != "":
+		detail = e.Detail
+	case e.Reason != "":
+		detail = e.Reason
+	case e.Message != "":
+		detail = e.Message
+	case e.Code != "":
+		detail = e.Code
+	}
+	switch {
+	case target != "" && detail != "":
+		return fmt.Sprintf("%s (%s)", target, detail)
+	case target != "":
+		return target
+	default:
+		return detail
+	}
+}
+
+func (e kitMigrateEntry) String() string {
+	if e.Summary != "" {
+		return e.Summary
+	}
+	return e.formatStructuredSummary()
 }
 
 type kitMigrateFoundationReport struct {
@@ -68,31 +166,27 @@ type kitMigrateFoundationReport struct {
 	StalePythonRef bool    `json:"stale_python_ref"`
 }
 
-type kitMigrateErrorEntry struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Code   string `json:"code"`
-	Detail string `json:"detail"`
-}
-
 // kitMigrateResult matches the localmodels.kit-migrate/v1 JSON contract emitted
-// by `python -m localmodels kit migrate --base-dir <dir> --json`.
+// by `python -m localmodels kit migrate --base-dir <dir> --json`, while also
+// accepting legacy pre-schema string-entry arrays for mixed-version kits.
 type kitMigrateResult struct {
-	Schema         string                       `json:"schema"`
-	ToolVersion    string                       `json:"tool_version"`
-	Python         string                       `json:"python"`
-	PythonMinor    string                       `json:"python_minor"`
-	OK             *bool                        `json:"ok"`
+	Schema         string                       `json:"schema,omitempty"`
+	ToolVersion    string                       `json:"tool_version,omitempty"`
+	Python         string                       `json:"python,omitempty"`
+	PythonMinor    string                       `json:"python_minor,omitempty"`
+	OK             *bool                        `json:"ok,omitempty"`
 	Migrated       []kitMigrateEntry            `json:"migrated"`
-	SkippedRunning []kitMigrateSkippedEntry     `json:"skipped_running"`
-	Unchanged      []kitMigrateUnchangedEntry   `json:"unchanged"`
+	SkippedRunning []kitMigrateEntry            `json:"skipped_running"`
+	Unchanged      []kitMigrateEntry            `json:"unchanged"`
 	Foundations    []kitMigrateFoundationReport `json:"foundations"`
-	Errors         []kitMigrateErrorEntry       `json:"errors"`
+	Errors         []kitMigrateEntry            `json:"errors"`
 }
 
 func (r kitMigrateResult) isOK() bool {
-	return r.OK != nil && *r.OK
+	if r.OK != nil {
+		return *r.OK
+	}
+	return r.Schema == "" && len(r.Errors) == 0
 }
 
 // RunKitSmokeTests spawns a staged localmodels kit against an isolated
@@ -241,7 +335,27 @@ func runKitMigrate(
 	if parseErr != nil {
 		return kitMigrateResult{}, parseErr
 	}
+	if res.OK != nil && !*res.OK {
+		if detail := summarizeKitMigrateEntries(res.Errors); detail != "" {
+			return res, fmt.Errorf("kit migrate reported ok=false: %s", detail)
+		}
+		return res, errors.New("kit migrate reported ok=false")
+	}
 	return res, nil
+}
+
+func summarizeKitMigrateEntries(entries []kitMigrateEntry) string {
+	parts := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if text := strings.TrimSpace(redact.Text(entry.String())); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	joined := strings.Join(parts, "; ")
+	if runes := []rune(joined); len(runes) > 240 {
+		return string(runes[:240]) + "..."
+	}
+	return joined
 }
 
 func parseKitMigrateOutput(raw []byte) (kitMigrateResult, error) {
@@ -258,35 +372,132 @@ func parseKitMigrateOutput(raw []byte) (kitMigrateResult, error) {
 		return kitMigrateResult{}, formatKitMigrateUnmarshalError(trimmed, err)
 	}
 
-	var res kitMigrateResult
-	if err := json.Unmarshal(trimmed, &res); err != nil {
+	type kitMigrateEnvelope struct {
+		Schema      string                       `json:"schema,omitempty"`
+		ToolVersion string                       `json:"tool_version,omitempty"`
+		Python      string                       `json:"python,omitempty"`
+		PythonMinor string                       `json:"python_minor,omitempty"`
+		OK          *bool                        `json:"ok,omitempty"`
+		Foundations []kitMigrateFoundationReport `json:"foundations"`
+	}
+	var env kitMigrateEnvelope
+	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return kitMigrateResult{}, formatKitMigrateUnmarshalError(trimmed, err)
 	}
 
-	if err := validateKitMigrateFieldPresence(rawFields, &res); err != nil {
+	legacy := isLegacyKitMigratePayload(rawFields)
+	if err := validateKitMigrateFieldPresence(rawFields, env.Schema, legacy); err != nil {
+		return kitMigrateResult{}, err
+	}
+
+	res := kitMigrateResult{
+		Schema:      env.Schema,
+		ToolVersion: env.ToolVersion,
+		Python:      env.Python,
+		PythonMinor: env.PythonMinor,
+		OK:          env.OK,
+		Foundations: env.Foundations,
+	}
+
+	var err error
+	if res.Migrated, err = decodeKitMigrateEntrySlice("migrated", rawFields["migrated"], legacy); err != nil {
+		return kitMigrateResult{}, err
+	}
+	if res.SkippedRunning, err = decodeKitMigrateEntrySlice("skipped_running", rawFields["skipped_running"], legacy); err != nil {
+		return kitMigrateResult{}, err
+	}
+	if res.Unchanged, err = decodeKitMigrateEntrySlice("unchanged", rawFields["unchanged"], legacy); err != nil {
+		return kitMigrateResult{}, err
+	}
+	if res.Errors, err = decodeKitMigrateEntrySlice("errors", rawFields["errors"], legacy); err != nil {
 		return kitMigrateResult{}, err
 	}
 	return res, nil
 }
 
-func validateKitMigrateFieldPresence(rawFields map[string]json.RawMessage, res *kitMigrateResult) error {
-	schemaRaw, hasSchema := rawFields["schema"]
-	if !hasSchema {
-		return fmt.Errorf("kit migrate invalid field %q: expected %q, got missing", "schema", kitMigrateSchema)
+func isLegacyKitMigratePayload(rawFields map[string]json.RawMessage) bool {
+	for _, v1Key := range []string{"schema", "ok", "tool_version", "python", "python_minor", "unchanged", "foundations"} {
+		if _, present := rawFields[v1Key]; present {
+			return false
+		}
 	}
-	if bytes.Equal(bytes.TrimSpace(schemaRaw), []byte("null")) {
-		return fmt.Errorf("kit migrate invalid field %q: expected %q, got null", "schema", kitMigrateSchema)
+	for _, legacyKey := range []string{"migrated", "skipped_running", "errors"} {
+		if _, present := rawFields[legacyKey]; present {
+			return true
+		}
 	}
-	if res.Schema != kitMigrateSchema {
-		return fmt.Errorf("kit migrate invalid field %q: expected %q, got %q", "schema", kitMigrateSchema, res.Schema)
-	}
+	return false
+}
 
-	okRaw, hasOK := rawFields["ok"]
-	if !hasOK {
-		return fmt.Errorf("kit migrate invalid field %q: expected boolean, got missing", "ok")
+func decodeKitMigrateEntrySlice(fieldName string, raw json.RawMessage, allowStrings bool) ([]kitMigrateEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
 	}
-	if bytes.Equal(bytes.TrimSpace(okRaw), []byte("null")) {
-		return fmt.Errorf("kit migrate invalid field %q: expected boolean, got null", "ok")
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(raw, &rawItems); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			enriched := *typeErr
+			enriched.Field = fieldName
+			enriched.Type = reflect.TypeOf([]kitMigrateEntry(nil))
+			return nil, formatKitMigrateUnmarshalError(raw, &enriched)
+		}
+		return nil, formatKitMigrateUnmarshalError(raw, err)
+	}
+	entries := make([]kitMigrateEntry, 0, len(rawItems))
+	for i, item := range rawItems {
+		trimmedItem := bytes.TrimSpace(item)
+		if !allowStrings && len(trimmedItem) > 0 && trimmedItem[0] == '"' {
+			return nil, fmt.Errorf(
+				"kit migrate invalid JSON: field %q: expected object (kitMigrateEntry), got string",
+				fmt.Sprintf("%s[%d]", fieldName, i),
+			)
+		}
+		var entry kitMigrateEntry
+		if err := json.Unmarshal(trimmedItem, &entry); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				enriched := *typeErr
+				if enriched.Field != "" {
+					enriched.Field = fmt.Sprintf("%s[%d].%s", fieldName, i, enriched.Field)
+				} else {
+					enriched.Field = fmt.Sprintf("%s[%d]", fieldName, i)
+				}
+				return nil, formatKitMigrateUnmarshalError(trimmedItem, &enriched)
+			}
+			return nil, formatKitMigrateUnmarshalError(trimmedItem, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+func validateKitMigrateFieldPresence(rawFields map[string]json.RawMessage, schema string, legacy bool) error {
+	if !legacy {
+		schemaRaw, hasSchema := rawFields["schema"]
+		if !hasSchema {
+			return fmt.Errorf("kit migrate invalid field %q: expected %q, got missing", "schema", kitMigrateSchema)
+		}
+		if bytes.Equal(bytes.TrimSpace(schemaRaw), []byte("null")) {
+			return fmt.Errorf("kit migrate invalid field %q: expected %q, got null", "schema", kitMigrateSchema)
+		}
+		if schema != kitMigrateSchema {
+			return fmt.Errorf(
+				"kit migrate invalid field %q: unexpected schema %q (expected %q, got %q)",
+				"schema",
+				schema,
+				kitMigrateSchema,
+				schema,
+			)
+		}
+
+		okRaw, hasOK := rawFields["ok"]
+		if !hasOK {
+			return fmt.Errorf("kit migrate invalid field %q: expected boolean, got missing", "ok")
+		}
+		if bytes.Equal(bytes.TrimSpace(okRaw), []byte("null")) {
+			return fmt.Errorf("kit migrate invalid field %q: expected boolean, got null", "ok")
+		}
 	}
 
 	arrayFields := []struct {
@@ -294,10 +505,10 @@ func validateKitMigrateFieldPresence(rawFields map[string]json.RawMessage, res *
 		expected string
 	}{
 		{name: "migrated", expected: "array of objects (kitMigrateEntry)"},
-		{name: "skipped_running", expected: "array of objects (kitMigrateSkippedEntry)"},
-		{name: "unchanged", expected: "array of objects (kitMigrateUnchangedEntry)"},
+		{name: "skipped_running", expected: "array of objects (kitMigrateEntry)"},
+		{name: "unchanged", expected: "array of objects (kitMigrateEntry)"},
 		{name: "foundations", expected: "array of objects (kitMigrateFoundationReport)"},
-		{name: "errors", expected: "array of objects (kitMigrateErrorEntry)"},
+		{name: "errors", expected: "array of objects (kitMigrateEntry)"},
 	}
 	for _, field := range arrayFields {
 		val, present := rawFields[field.name]
@@ -306,6 +517,29 @@ func validateKitMigrateFieldPresence(rawFields map[string]json.RawMessage, res *
 		}
 	}
 	return nil
+}
+
+func describeJSONTokenKind(trimmed []byte) string {
+	if len(trimmed) == 0 {
+		return "empty"
+	}
+	switch trimmed[0] {
+	case '"':
+		return "string"
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case 't', 'f':
+		return "bool"
+	case 'n':
+		return "null"
+	default:
+		if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+			return "number"
+		}
+		return "unknown"
+	}
 }
 
 func formatKitMigrateUnmarshalError(raw []byte, err error) error {
@@ -377,7 +611,7 @@ func describeExpectedJSONType(t reflect.Type) string {
 	}
 }
 
-func summarizeMigrateErrors(errs []kitMigrateErrorEntry) string {
+func summarizeMigrateErrors(errs []kitMigrateEntry) string {
 	if len(errs) == 0 {
 		return "no error details"
 	}
@@ -388,11 +622,21 @@ func summarizeMigrateErrors(errs []kitMigrateErrorEntry) string {
 			break
 		}
 		code := strings.TrimSpace(item.Code)
+		target := strings.TrimSpace(strings.Trim(item.Kind+"/"+item.Name, "/"))
+		rawDetail := item.Detail
+		if strings.TrimSpace(rawDetail) == "" {
+			rawDetail = item.Error
+		}
+		if strings.TrimSpace(rawDetail) == "" {
+			rawDetail = item.Message
+		}
+		if strings.TrimSpace(rawDetail) == "" && code == "" && target == "" {
+			rawDetail = item.String()
+		}
 		if code == "" {
 			code = "UNKNOWN"
 		}
-		target := strings.TrimSpace(strings.Trim(item.Kind+"/"+item.Name, "/"))
-		detail := strings.TrimSpace(redact.Text(item.Detail))
+		detail := strings.TrimSpace(redact.Text(rawDetail))
 		if len(detail) > 120 {
 			detail = detail[:120] + "..."
 		}

@@ -244,7 +244,7 @@ export function ComputersPage() {
       <div
         aria-hidden={setupOpen ? true : undefined}
         // Settings owns the scrolling and main landmark, so this page nests neither.
-        className="mx-auto flex min-h-0 w-full max-w-(--app-settings-width) flex-col pb-10"
+        className="mx-auto flex w-full max-w-(--app-settings-width) flex-col pb-10"
       >
         <header className="space-y-1.5">
           {showBackButton ? (
