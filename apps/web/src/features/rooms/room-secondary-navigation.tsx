@@ -9,7 +9,6 @@ import {
   DragDropVerticalIcon,
   PinIcon,
   Search01Icon,
-  SidebarLeftIcon,
   TickDouble02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -719,17 +718,20 @@ export function RoomSecondaryNavigation({
       className="app-secondary-navigation relative flex w-[var(--sidebar-width)] min-w-0 flex-col bg-card"
     >
       {onCollapse ? (
-        // Shares the 57px height of the chat header so both titles sit on
-        // one line; a hairline fades in under it once the list scrolls.
+        // Shares the header height of the chat bar with an inert leading slot
+        // reserved for the persistent fixed-anchor toggle button in RoomNavigation,
+        // leaving uninterrupted draggable space across the middle of the bar.
         <header
           aria-label={t(roomListMessages.messageActions)}
-          className="app-secondary-navigation-header room-secondary-navigation-header relative z-40 flex h-(--app-header-height) shrink-0 items-center justify-between gap-1 pl-px pr-4"
+          className="app-secondary-navigation-header room-secondary-navigation-header relative z-40 flex h-(--app-header-height) shrink-0 items-center gap-1 pl-px pr-4"
           role="toolbar"
         >
-          <span className="room-secondary-navigation-title truncate">
-            {t(roomListMessages.messages)}
-          </span>
-          <div className="flex shrink-0 items-center gap-0">
+          <span
+            aria-hidden="true"
+            className="hidden size-8 shrink-0 md:inline-block"
+            data-chat-list-toggle-slot=""
+          />
+          <div className="ml-auto flex shrink-0 items-center gap-0">
             {accountId ? (
               <QuietRemindersControl accountId={accountId} variant="toolbar" />
             ) : null}
@@ -747,16 +749,6 @@ export function RoomSecondaryNavigation({
               tenantId={tenant.id}
             />
           </div>
-          <button
-            data-voice-close
-            aria-label={t(roomListMessages.hideChatList)}
-            className="room-secondary-navigation-collapse flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
-            onClick={onCollapse}
-            title={t(roomListMessages.hideChatList)}
-            type="button"
-          >
-            <Icon icon={SidebarLeftIcon} />
-          </button>
         </header>
       ) : (
         <div

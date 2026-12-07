@@ -255,7 +255,12 @@ describe("Room navigation", () => {
       const toolbar = await screen.findByRole("toolbar", {
         name: "Message actions",
       });
-      expect(within(toolbar).getByText("Messages")).toBeVisible();
+      // Desktop removes the redundant top-left "Messages" heading in favor of a
+      // leading inert spacer under the persistent fixed-anchor toggle button.
+      expect(within(toolbar).queryByText("Messages")).toBeNull();
+      expect(
+        toolbar.querySelector("[data-chat-list-toggle-slot]"),
+      ).not.toBeNull();
       // Desktop keeps Search in the primary rail and removes the duplicate full-width row above Linger.
       expect(
         within(
@@ -267,16 +272,37 @@ describe("Room navigation", () => {
           screen.getByRole("navigation", { name: "Primary navigation" }),
         ).getByRole("button", { name: "Search" }),
       ).toBeVisible();
-      fireEvent.click(
-        within(toolbar).getByRole("button", { name: "Hide Chat list" }),
-      );
+      const toggle = screen.getByTestId("chat-list-toggle");
+      expect(toggle).toHaveAccessibleName("Hide Chat list");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      toggle.focus();
+      fireEvent.click(toggle);
+      // Same persistent button stays mounted and keeps focus without jumping into the rail.
+      const collapsedToggle = screen.getByTestId("chat-list-toggle");
+      expect(collapsedToggle).toBe(toggle);
+      expect(collapsedToggle).toHaveAccessibleName("Show Chat list");
+      expect(collapsedToggle).toHaveAttribute("aria-expanded", "false");
+      expect(document.activeElement).toBe(toggle);
+      expect(
+        document.querySelector(".primary-navigation-list-toggle"),
+      ).toBeNull();
+      const viewport = document.querySelector(".secondary-navigation-viewport");
+      expect(viewport).toHaveAttribute("data-open", "false");
+      expect(viewport).toHaveAttribute("inert");
+      const exitEvent = new Event("transitionend", { bubbles: true });
+      Object.defineProperty(exitEvent, "propertyName", {
+        value: "margin-left",
+      });
+      fireEvent(viewport!, exitEvent);
       expect(
         screen.queryByRole("navigation", { name: "Room navigation" }),
       ).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Show Chat list" }));
+      fireEvent.click(collapsedToggle);
       expect(
         await screen.findByRole("navigation", { name: "Room navigation" }),
       ).toBeVisible();
+      expect(screen.getByTestId("chat-list-toggle")).toBe(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
     } finally {
       delete desktop.lingerDesktop;
     }

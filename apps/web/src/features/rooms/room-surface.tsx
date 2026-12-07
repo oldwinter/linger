@@ -1135,6 +1135,11 @@ function RoomHeader({
     >
       <div className="flex min-w-0 items-center">
         <MobileNavigationButton />
+        <span
+          aria-hidden="true"
+          className="room-header-list-toggle-slot hidden size-8 shrink-0"
+          data-chat-list-toggle-slot=""
+        />
       </div>
       <div className="flex min-w-0 items-center gap-2">
         {/* Avatar + name chip; the avatar button covers the whole chip and
@@ -1185,7 +1190,7 @@ function RoomHeader({
           </button>
           <h1
             aria-label={room.name}
-            className="pointer-events-none min-w-0 max-w-80 truncate text-sm leading-[18px] font-medium text-foreground"
+            className="pointer-events-none min-w-0 max-w-80 truncate text-sm leading-[18px] font-medium text-foreground [[data-desktop-shell]_&]:max-w-56"
           >
             {room.name}
           </h1>

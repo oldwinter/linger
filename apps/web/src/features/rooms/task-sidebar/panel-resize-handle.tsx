@@ -87,7 +87,7 @@ export function PanelResizeHandle({
       aria-valuemax={panelSidebarMaxWidth()}
       aria-valuemin={PANEL_SIDEBAR_MIN_WIDTH}
       aria-valuenow={width}
-      className="group absolute inset-y-0 left-0 z-20 w-3 -translate-x-1/2 cursor-col-resize touch-none"
+      className="group absolute inset-y-0 left-0 z-20 w-3 -translate-x-1/2 cursor-col-resize touch-none [[data-desktop-shell]_&]:top-(--app-header-height)"
       data-panel-resize-handle=""
       onDoubleClick={() => {
         const next = writePanelSidebarWidth(
