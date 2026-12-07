@@ -11,6 +11,7 @@ import {
 import type { Flashback } from "./flashback.js";
 import type { ModelCall } from "./runtime-model-call.js";
 import { startHttpHost, type HttpHost } from "./http-host.js";
+import type { HybridRouterRuntimeBridge } from "./hybrid-router/index.js";
 import {
   mountLocalAiLabRoutes,
   type LocalAiLabHandle,
@@ -51,7 +52,11 @@ interface RoleHost extends ProcessControl {
   /** What a role hands to the roles that start after it. The agent role fills
    * modelCall after Memory and LLM Wiki have started, so they read it when
    * they call, and Memory's scheduler starts only from started(). */
-  readonly seams: { flashback?: Flashback; modelCall?: ModelCall };
+  readonly seams: {
+    flashback?: Flashback;
+    modelCall?: ModelCall;
+    hybridRouterBridge?: HybridRouterRuntimeBridge;
+  };
   /** Replaces the Agent Service's Room request timeout in process tests. */
   readonly agentRoomRequestTimeoutMs?: number;
 }
@@ -87,6 +92,7 @@ const roles = {
       ...host,
       http,
       ...(host.seams.flashback ? { flashback: host.seams.flashback } : {}),
+      hybridRouterBridge: () => host.seams.hybridRouterBridge,
       ...(host.agentRoomRequestTimeoutMs
         ? { roomRequestTimeoutMs: host.agentRoomRequestTimeoutMs }
         : {}),
@@ -276,6 +282,14 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
     let waitedForTeamHub = false;
     try {
       control.signal.throwIfAborted();
+      if (http && typeof http.mount === "function") {
+        localAiLab = await mountLocalAiLabRoutes({
+          http,
+          logger,
+          signal: control.signal,
+        });
+        seams.hybridRouterBridge = localAiLab.runtimeBridge;
+      }
       if (selected.includes("document")) {
         const startedAt = performance.now();
         documentStartedAt = startedAt;
@@ -342,13 +356,6 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
         control.signal.throwIfAborted();
       }
       for (const { role } of running) role.started?.();
-      if (http && typeof http.mount === "function") {
-        localAiLab = await mountLocalAiLabRoutes({
-          http,
-          logger,
-          signal: control.signal,
-        });
-      }
       http?.finishStartup();
       if (http) logger.log("info", "host.listening", { url: http.url });
       logger.log("info", "host.startup_timings", {

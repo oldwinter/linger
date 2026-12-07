@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createHybridRouterApp,
+  createHybridRouterRuntimeBridge,
   createHybridTaskRouter,
   createSavingsLedger,
 } from "./index.js";
@@ -115,5 +116,106 @@ describe("createHybridRouterApp HTTP security and validation", () => {
       savings: { referenceModelId: string };
     };
     expect(overview.savings.referenceModelId).toBe("gpt-5");
+  });
+
+  it("serves POST /route and POST /availability with runtimeBridge sync and strict validation", async () => {
+    const router = createHybridTaskRouter({ logger: silentLogger() });
+    const ledger = createSavingsLedger({ logger: silentLogger() });
+    const runtimeBridge = createHybridRouterRuntimeBridge({
+      router,
+      ledger,
+      logger: silentLogger(),
+    });
+    const app = createHybridRouterApp({ router, ledger, runtimeBridge });
+
+    // POST /availability flips memoryArbiterYielded and reflects in GET /overview.
+    const availRes = await app.request(
+      "/internal/v1/hybrid-router/availability",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          localModelAvailable: true,
+          memoryArbiterYielded: true,
+          privacyAirlockEnabled: true,
+          activeLocalModelId: "qwen3-14b-4bit",
+          activeLocalModelBytes: 12 * 1024 ** 3,
+        }),
+      },
+    );
+    expect(availRes.status).toBe(200);
+    const availBody = (await availRes.json()) as {
+      effectiveLocalAvailable: boolean;
+      memoryArbiterYielded: boolean;
+      activeLocalModelId: string;
+      activeLocalModelBytes: number;
+    };
+    expect(availBody.effectiveLocalAvailable).toBe(false);
+    expect(availBody.memoryArbiterYielded).toBe(true);
+    expect(availBody.activeLocalModelId).toBe("qwen3-14b-4bit");
+    expect(availBody.activeLocalModelBytes).toBe(12 * 1024 ** 3);
+
+    const overviewRes = await app.request(
+      "/internal/v1/hybrid-router/overview",
+    );
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as {
+      runtime_availability?: { effectiveLocalAvailable: boolean };
+    };
+    expect(overview.runtime_availability?.effectiveLocalAvailable).toBe(false);
+
+    // POST /route respects yielded availability (routes to cloud when local yielded).
+    const yieldedRouteRes = await app.request(
+      "/internal/v1/hybrid-router/route",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          taskKind: "interactive_chat",
+          priority: 50,
+          localModelId: "qwen3-14b-4bit",
+        }),
+      },
+    );
+    expect(yieldedRouteRes.status).toBe(200);
+    const yieldedDecision = (await yieldedRouteRes.json()) as {
+      target: string;
+    };
+    expect(yieldedDecision.target).toBe("cloud");
+
+    // Validation rejections on /route and /availability.
+    const badTask = await app.request("/internal/v1/hybrid-router/route", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskKind: "__proto__" }),
+    });
+    expect(badTask.status).toBe(400);
+
+    const badModel = await app.request("/internal/v1/hybrid-router/route", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        taskKind: "interactive_chat",
+        localModelId: "constructor",
+      }),
+    });
+    expect(badModel.status).toBe(400);
+
+    const badBytes = await app.request(
+      "/internal/v1/hybrid-router/availability",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ activeLocalModelBytes: 10 * 1024 ** 4 }),
+      },
+    );
+    expect(badBytes.status).toBe(400);
+
+    const badId = await app.request("/internal/v1/hybrid-router/availability", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ activeLocalModelId: "bad\nmodel" }),
+    });
+    expect(badId.status).toBe(400);
   });
 });

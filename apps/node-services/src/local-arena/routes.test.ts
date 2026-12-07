@@ -149,4 +149,154 @@ describe("createLocalArenaApp HTTP routes", () => {
     const errText = await loaderFail.text();
     expect(errText).not.toContain("synthetic_secret_");
   });
+
+  it("exposes GET /guard, maps 24 GB guard errors to 409/429/503, validates provider, and returns verdict_card", async () => {
+    let releaseBlocked!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      releaseBlocked = resolve;
+    });
+    let holdFirst = false;
+
+    const llmCaller: LocalLlmCaller = async (request) => {
+      if (holdFirst) {
+        await blocked;
+      }
+      return {
+        modelId: request.modelId,
+        content:
+          request.responseFormat === "json_object"
+            ? JSON.stringify({
+                summary: "Consensus achieved.",
+                consensus: ["Use single local model on 24 GB Mac."],
+                divergences: [],
+                recommendedNextSteps: ["Deploy guard."],
+              })
+            : "Juror argument.",
+        latencyMs: 8,
+      };
+    };
+
+    const app = createLocalArenaApp({
+      debateOrchestrator: new CyberDebateOrchestrator({
+        llmCaller,
+        hostTotalMemoryBytes: 24 * 1024 ** 3,
+        logger: silentLogger(),
+      }),
+      blindBattle: new BlindBattleManager({
+        llmCaller,
+        logger: silentLogger(),
+      }),
+      selfRefine: new SelfRefineRunner({
+        llmCaller,
+        logger: silentLogger(),
+      }),
+    });
+
+    const guardRes = await app.request("/internal/v1/local-arena/guard");
+    expect(guardRes.status).toBe(200);
+    const guard = (await guardRes.json()) as {
+      constrained_24gb: boolean;
+      max_active_debates: number;
+      max_concurrency: number;
+    };
+    expect(guard.constrained_24gb).toBe(true);
+    expect(guard.max_active_debates).toBe(1);
+    expect(guard.max_concurrency).toBe(2);
+
+    // Invalid persona provider -> 400.
+    const badProvider = await app.request("/internal/v1/local-arena/debates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        topic: "Invalid provider test",
+        personas: [
+          { presetId: "sharp_pm", modelId: "qwen3-8b", provider: "remote" },
+          { presetId: "cost_controller", modelId: "qwen3-8b" },
+        ],
+      }),
+    });
+    expect(badProvider.status).toBe(400);
+
+    // Multi-local model co-load -> 409 multi_local_model_blocked.
+    const multiLocal = await app.request("/internal/v1/local-arena/debates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        topic: "Multi-local block",
+        personas: [
+          { presetId: "sharp_pm", modelId: "qwen3-8b" },
+          { presetId: "cost_controller", modelId: "llama3.3-8b" },
+        ],
+      }),
+    });
+    expect(multiLocal.status).toBe(409);
+    const multiBody = (await multiLocal.json()) as {
+      error: { code: string };
+    };
+    expect(multiBody.error.code).toBe("multi_local_model_blocked");
+
+    // Cloud juror without cloudLlmCaller -> 503 cloud_caller_unavailable.
+    const missingCloud = await app.request("/internal/v1/local-arena/debates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        topic: "Cloud unavailable",
+        personas: [
+          { presetId: "sharp_pm", modelId: "qwen3-8b", provider: "local" },
+          { presetId: "cost_controller", modelId: "gpt-5", provider: "cloud" },
+        ],
+      }),
+    });
+    expect(missingCloud.status).toBe(503);
+    const cloudBody = (await missingCloud.json()) as {
+      error: { code: string };
+    };
+    expect(cloudBody.error.code).toBe("cloud_caller_unavailable");
+
+    // Overlapping debate -> 429 jury_busy; first completes with verdict_card.
+    holdFirst = true;
+    const firstPromise = app.request("/internal/v1/local-arena/debates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        topic: "Single active debate",
+        personas: [
+          { presetId: "sharp_pm", modelId: "qwen3-8b" },
+          { presetId: "cost_controller", modelId: "qwen3-8b" },
+        ],
+        rounds: 1,
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const secondRes = await app.request("/internal/v1/local-arena/debates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        topic: "Blocked second debate",
+        personas: [
+          { presetId: "sharp_pm", modelId: "qwen3-8b" },
+          { presetId: "cost_controller", modelId: "qwen3-8b" },
+        ],
+        rounds: 1,
+      }),
+    });
+    expect(secondRes.status).toBe(429);
+    const busyBody = (await secondRes.json()) as { error: { code: string } };
+    expect(busyBody.error.code).toBe("jury_busy");
+
+    holdFirst = false;
+    releaseBlocked();
+    const firstRes = await firstPromise;
+    expect(firstRes.status).toBe(200);
+    const debate = (await firstRes.json()) as {
+      verdict_card: {
+        schema_version: number;
+        verdict_label: string;
+        details_collapsed_by_default: boolean;
+      };
+    };
+    expect(debate.verdict_card.schema_version).toBe(1);
+    expect(debate.verdict_card.verdict_label).toBe("consensus");
+    expect(debate.verdict_card.details_collapsed_by_default).toBe(true);
+  });
 });

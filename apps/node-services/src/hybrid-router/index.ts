@@ -18,6 +18,15 @@ export {
   type HybridRouterRouteServices,
 } from "./routes.js";
 export {
+  classifyExecutionTarget,
+  createHybridRouterRuntimeBridge,
+  HybridRouterRuntimeBridge,
+  type HybridRouterRuntimeBridgeOptions,
+  type LocalRuntimeAvailabilityPatch,
+  type LocalRuntimeAvailabilitySnapshot,
+  type RunOperationUsageInput,
+} from "./runtime-bridge.js";
+export {
   computeTokenCostUsd,
   createSavingsLedger,
   DEFAULT_CLOUD_PRICING_TABLE,
