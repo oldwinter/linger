@@ -159,14 +159,25 @@ function keywordList(body: string[]): string[] {
     .filter((keyword, index, all) => all.indexOf(keyword) === index);
 }
 
-const outcomeLabels = [
-  SESSION_ITEM_LABELS.decision,
-  SESSION_ITEM_LABELS.completed,
-  SESSION_ITEM_LABELS.action,
-] as const;
+let cachedOutcomeLabels:
+  | readonly [
+      typeof SESSION_ITEM_LABELS.decision,
+      typeof SESSION_ITEM_LABELS.completed,
+      typeof SESSION_ITEM_LABELS.action,
+    ]
+  | undefined;
+
+function getOutcomeLabels() {
+  cachedOutcomeLabels ??= [
+    SESSION_ITEM_LABELS.decision,
+    SESSION_ITEM_LABELS.completed,
+    SESSION_ITEM_LABELS.action,
+  ] as const;
+  return cachedOutcomeLabels;
+}
 
 function outcome(item: { text: string; children: string[] }): MeetingOutcome {
-  const label = outcomeLabels.find((candidate) =>
+  const label = getOutcomeLabels().find((candidate) =>
     item.text.startsWith(`${candidate}: `),
   );
   if (!label) return { label: null, ...item };

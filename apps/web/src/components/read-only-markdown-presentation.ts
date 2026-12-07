@@ -12,14 +12,19 @@ export function isKnowledgeSourceHeading(title: string): boolean {
   return title.trim() === REPORT_SOURCES_SECTION;
 }
 
-const evidenceMarker = new RegExp(
-  String.raw`^\s*(?:[-*+]\s+)?${SESSION_ITEM_LABELS.evidence}: \[R\d+\](?:[\s,;]*\[R\d+\])*\s*$`,
-  "u",
-);
+let cachedEvidenceMarker: RegExp | undefined;
+
+function getEvidenceMarker(): RegExp {
+  cachedEvidenceMarker ??= new RegExp(
+    String.raw`^\s*(?:[-*+]\s+)?${SESSION_ITEM_LABELS.evidence}: \[R\d+\](?:[\s,;]*\[R\d+\])*\s*$`,
+    "u",
+  );
+  return cachedEvidenceMarker;
+}
 
 /** A rendered Evidence item that holds only citation labels. */
 export function isKnowledgeEvidenceMarker(text: string): boolean {
-  return evidenceMarker.test(text);
+  return getEvidenceMarker().test(text);
 }
 
 export function isKnowledgeChangeLogHeading(title: string): boolean {
@@ -45,10 +50,15 @@ const memoryReferencePattern = new RegExp(memoryReference, "u");
 const roomReference = String.raw`\[[^\]\n]*\]\((?:[^)\s]*sessions\/(?:\d{4}-\d{2}-\d{2}\/)?room_[^)\s]*|teamhub:\/\/rooms\/[A-Za-z0-9_-]+\/messages(?:\/[A-Za-z0-9_-]+)?)\)`;
 const roomReferencePattern = new RegExp(roomReference, "u");
 const citationLabel = String.raw`(?:\\?\[${citationLabelPart}\\?\](?![(:])|[(（]${citationLabelPart}[)）]|${roomReference}|${memoryReference})`;
-const citationPattern = new RegExp(
-  String.raw`([ \t\u3000]*)(${SESSION_ITEM_LABELS.evidence}: )?(${citationLabel}(?:\s*[,，、;；]?\s*${citationLabel})*)`,
-  "gu",
-);
+let cachedCitationPattern: RegExp | undefined;
+
+function getCitationPattern(): RegExp {
+  cachedCitationPattern ??= new RegExp(
+    String.raw`([ \t\u3000]*)(${SESSION_ITEM_LABELS.evidence}: )?(${citationLabel}(?:\s*[,，、;；]?\s*${citationLabel})*)`,
+    "gu",
+  );
+  return cachedCitationPattern;
+}
 
 /**
  * Text ranges of inline OpenWiki citation labels (`[R1]`, `[R1, R2]`,
@@ -59,7 +69,7 @@ const citationPattern = new RegExp(
  */
 export function knowledgeCitationRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
-  for (const match of text.matchAll(citationPattern)) {
+  for (const match of text.matchAll(getCitationPattern())) {
     const [whole, lead = "", prefix = ""] = match;
     // A memory link standing alone is navigation; only one after prose cites.
     if (
