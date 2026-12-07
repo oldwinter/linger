@@ -337,28 +337,28 @@ type Daemon struct {
 	activeOperations  map[string]*activeOperation
 	// A yielded Operation whose native cleanup is unknown still occupies this
 	// Computer. Its Runtime refuses new work until the Daemon restarts.
-	uncleanOperations  []OperationIdentity
-	preparationMu      sync.Mutex
-	preparedOperations map[string]*preparedOperation
-	providerPrepareMu  sync.Mutex
-	providerPrepares   map[string]*providerPrepare
-	sessionCompactMu   sync.Mutex
-	sessionCompacts    map[string]*sessionCompact
-	takeParkedSession  func(runtimeType, contextKey string) parkedSession
-	modelInvoker       ModelInvoker
-	modelInvokeMu      sync.Mutex
-	modelInvokes       map[string]*modelInvoke
+	uncleanOperations   []OperationIdentity
+	preparationMu       sync.Mutex
+	preparedOperations  map[string]*preparedOperation
+	providerPrepareMu   sync.Mutex
+	providerPrepares    map[string]*providerPrepare
+	sessionCompactMu    sync.Mutex
+	sessionCompacts     map[string]*sessionCompact
+	takeParkedSession   func(runtimeType, contextKey string) parkedSession
+	modelInvoker        ModelInvoker
+	modelInvokeMu       sync.Mutex
+	modelInvokes        map[string]*modelInvoke
 	localModels         LocalModelLibrary
 	localModelsStateDir string
 	basePiAgentDir      string
-	localModelsKit     LocalModelsKitUpdater
-	localSpeech        LocalSpeechLibrary
-	localTts           LocalTtsLibrary
-	localMedia         *LocalMediaService
-	modelSource        ModelSourceManager
-	systemTelemetry    SystemTelemetryProvider
-	localAiControl     *LocalAiController
-	telemetryTracker   *telemetry.Tracker
+	localModelsKit      LocalModelsKitUpdater
+	localSpeech         LocalSpeechLibrary
+	localTts            LocalTtsLibrary
+	localMedia          *LocalMediaService
+	modelSource         ModelSourceManager
+	systemTelemetry     SystemTelemetryProvider
+	localAiControl      *LocalAiController
+	telemetryTracker    *telemetry.Tracker
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
 	dialNetwork func(ctx context.Context, network, address string) error
