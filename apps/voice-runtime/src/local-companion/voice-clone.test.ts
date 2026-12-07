@@ -464,6 +464,52 @@ describe("VoiceCloneRegistry storage, path confinement, and loopback adapter", (
     ).rejects.toThrowError(
       expect.objectContaining({ code: "local_tts_failed" }),
     );
+
+    // Bearer authToken, speaker_role, and structured upstream_code are forwarded cleanly.
+    const authedFetch = vi.fn<typeof fetch>(async (url, init) => {
+      expect(requestUrlText(url)).toBe(
+        "http://127.0.0.1:4319/internal/v1/voice-companion/local-tts/v1/audio/speech",
+      );
+      const headers = new Headers(init?.headers);
+      expect(headers.get("authorization")).toBe("Bearer relay-secret-1");
+      const payload = JSON.parse(
+        typeof init?.body === "string" ? init.body : "{}",
+      ) as Record<string, unknown>;
+      expect(payload.speaker_role).toBe("co_host");
+      return Response.json(
+        {
+          error: {
+            code: "local_tts_not_ready",
+            message: "No local TTS model is installed",
+          },
+        },
+        {
+          status: 503,
+          headers: { "x-tts-error-code": "local_tts_not_ready" },
+        },
+      );
+    });
+    const authedAdapter = new HttpLoopbackTtsAdapter({
+      endpointUrl:
+        "http://127.0.0.1:4319/internal/v1/voice-companion/local-tts/v1/audio/speech",
+      authToken: "relay-secret-1",
+      fetchImpl: authedFetch,
+    });
+    await expect(
+      authedAdapter.synthesize({
+        text: "Co-host line",
+        speakerRole: "co_host",
+      }),
+    ).rejects.toThrowError(
+      expect.objectContaining({
+        code: "local_tts_failed",
+        details: expect.objectContaining({
+          status: 503,
+          upstream_code: "local_tts_not_ready",
+        }),
+      }),
+    );
+    expect(authedFetch).toHaveBeenCalledTimes(1);
   });
 
   it("defends against malformed WAV chunk floods, extreme float32 overflow, tampered profiles.json, prototype pollution, and symlink targets", async () => {

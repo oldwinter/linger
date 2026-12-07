@@ -12,6 +12,7 @@ import {
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import { CompanionLocalTtsUnavailableError } from "../../../src/companion-local-tts.js";
 import type { RunnerGatewayConnection } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import {
   LocalTtsActionTimeoutError,
@@ -647,5 +648,165 @@ describe("Runner Gateway local TTS", () => {
     await expect(reader2.read()).rejects.toBeInstanceOf(
       LocalComputerOfflineError,
     );
+  });
+
+  it("synthesizes companion audio with installed model selection and contrasting dual-host voices", async () => {
+    const { gateway, connection, nextSynthesizeCommand } = await connect();
+    const baseSnapshot = ttsSnapshot("v2");
+    const duoSnapshot: LocalTtsSnapshot = {
+      ...baseSnapshot,
+      models: [
+        {
+          ...baseSnapshot.models[0]!,
+          voices: [
+            { id: "zf_001", name: "Xiaobei", language: "zh", gender: "female" },
+            { id: "zm_009", name: "Yunyang", language: "zh", gender: "male" },
+            { id: "af_heart", name: "Heart", language: "en", gender: "female" },
+          ],
+        },
+        baseSnapshot.models[1]!,
+      ],
+    };
+    await connection.receive({
+      type: "runner.local_tts",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 1,
+      local_tts: duoSnapshot,
+    });
+
+    // Host chapter ignores synthetic voice profile ID and picks configured primary voice.
+    const hostPromise = gateway.synthesizeCompanionLocalTts({
+      input: "Good morning, here are your overnight highlights.",
+      modelId: "kokoro-v1.1-zh",
+      voice: "vp_custom_clone",
+      speakerRole: "podcast_host",
+      language: "zh",
+    });
+    const hostCmd = await nextSynthesizeCommand();
+    expect(hostCmd.model_id).toBe("kokoro-v1.1-zh");
+    expect(hostCmd.voice).toBe("zf_001");
+    await connection.receive({
+      type: "executed",
+      kind: "local_tts_synthesize",
+      ...identityOf(hostCmd),
+      outcome: "succeeded",
+      audio_wav_base64: Buffer.from("RIFFhostWAVE").toString("base64"),
+      content_type: "audio/wav",
+      sample_rate: 24_000,
+      duration_seconds: 2.1,
+      model: "kokoro-v1.1-zh",
+      voice: "zf_001",
+      requested_device: "cpu",
+      effective_device: "cpu",
+    });
+    const hostResult = await hostPromise;
+    expect(hostResult.voice).toBe("zf_001");
+
+    // Co-host chapter picks a distinct contrasting-gender voice in the same language.
+    const coHostPromise = gateway.synthesizeCompanionLocalTts({
+      input: "Let me add the two urgent calendar items.",
+      modelId: "kokoro-v1.1-zh",
+      voice: "default",
+      speakerRole: "co_host",
+      language: "zh",
+    });
+    const coHostCmd = await nextSynthesizeCommand();
+    expect(coHostCmd.model_id).toBe("kokoro-v1.1-zh");
+    expect(coHostCmd.voice).toBe("zm_009");
+    await connection.receive({
+      type: "executed",
+      kind: "local_tts_synthesize",
+      ...identityOf(coHostCmd),
+      outcome: "succeeded",
+      audio_wav_base64: Buffer.from("RIFFcohostWAVE").toString("base64"),
+      content_type: "audio/wav",
+      sample_rate: 24_000,
+      duration_seconds: 1.7,
+      model: "kokoro-v1.1-zh",
+      voice: "zm_009",
+      requested_device: "cpu",
+      effective_device: "cpu",
+    });
+    const coHostResult = await coHostPromise;
+    expect(coHostResult.voice).toBe("zm_009");
+  });
+
+  it("falls back to an installed local TTS model when requested model is absent and fails cleanly when none are installed", async () => {
+    const { gateway, connection, nextSynthesizeCommand } = await connect();
+    const baseSnapshot = ttsSnapshot("v3");
+    const mossOnlySnapshot: LocalTtsSnapshot = {
+      ...baseSnapshot,
+      config: {
+        ...baseSnapshot.config!,
+        model_id: "moss-tts-nano-100m",
+        voice: "Junhao",
+      },
+      runtime: {
+        ...baseSnapshot.runtime!,
+        running: false,
+        state: "standby",
+        active_model: undefined,
+        default_voice: "Junhao",
+      },
+      models: [
+        { ...baseSnapshot.models[0]!, state: "absent", active: false },
+        { ...baseSnapshot.models[1]!, state: "idle", active: true },
+      ],
+    };
+    await connection.receive({
+      type: "runner.local_tts",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 1,
+      local_tts: mossOnlySnapshot,
+    });
+
+    const synthPromise = gateway.synthesizeCompanionLocalTts({
+      input: "Fallback model test",
+      modelId: "kokoro-v1.1-zh",
+      speakerRole: "another_me",
+      language: "zh",
+    });
+    const cmd = await nextSynthesizeCommand();
+    expect(cmd.model_id).toBe("moss-tts-nano-100m");
+    expect(cmd.voice).toBe("Junhao");
+    await connection.receive({
+      type: "executed",
+      kind: "local_tts_synthesize",
+      ...identityOf(cmd),
+      outcome: "succeeded",
+      audio_wav_base64: Buffer.from("RIFFmossWAVE").toString("base64"),
+      content_type: "audio/wav",
+      sample_rate: 48_000,
+      duration_seconds: 1.0,
+      model: "moss-tts-nano-100m",
+      voice: "Junhao",
+      requested_device: "cpu",
+      effective_device: "cpu",
+    });
+    expect((await synthPromise).model).toBe("moss-tts-nano-100m");
+
+    // When every local TTS model is absent, fail fast with CompanionLocalTtsUnavailableError.
+    await connection.receive({
+      type: "runner.local_tts",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 2,
+      local_tts: {
+        ...mossOnlySnapshot,
+        models: mossOnlySnapshot.models.map((model) => ({
+          ...model,
+          state: "absent",
+          active: false,
+        })),
+      },
+    });
+    await expect(
+      gateway.synthesizeCompanionLocalTts({ input: "No model installed" }),
+    ).rejects.toBeInstanceOf(CompanionLocalTtsUnavailableError);
   });
 });
