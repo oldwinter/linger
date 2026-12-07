@@ -103,6 +103,8 @@ const fixture = async (
     ...stubModule("Updater"),
     state: () => updateState,
     install: vi.fn(async () => {}),
+    cancelDownload: vi.fn(async () => {}),
+    openDownloadPage: vi.fn(async () => {}),
     check: vi.fn(async () => {}),
   };
   let bundleState: BundleUpdaterState = { kind: "idle" };
@@ -1280,6 +1282,8 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       IPC.updateInstall,
       IPC.updateInstallNow,
       IPC.updateCancelWait,
+      IPC.updateCancelDownload,
+      IPC.updateOpenDownloadPage,
       IPC.localAccountSignIn,
       IPC.driverUpdateStartInstall,
       IPC.languageSet,
@@ -1309,6 +1313,13 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     // Oversized password sync payloads are silently ignored rather than forwarded.
     await f.invoke(IPC.localAccountSyncPassword, SERVER, "x".repeat(4097));
     expect(f.local.syncAccountPassword).not.toHaveBeenCalled();
+
+    // Main-frame calls to cancel download & open release page route cleanly.
+    f.setUpdate({ kind: "downloading", version: "0.3.6" });
+    await f.invoke(IPC.updateCancelDownload);
+    expect(f.updater.cancelDownload).toHaveBeenCalledOnce();
+    await f.invoke(IPC.updateOpenDownloadPage);
+    expect(f.updater.openDownloadPage).toHaveBeenCalledWith("0.3.6");
 
     await f.host.stop("quit");
   });

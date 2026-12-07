@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  cancelDownloadingDesktopUpdate,
   cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
+  openDesktopUpdateDownloadPage,
   shellUpdateView,
   toTrayUpdateState,
+  trayUpdateSignature,
 } from "./update-state.js";
 
 describe("update-state merging", () => {
@@ -169,5 +172,93 @@ describe("update-state merging", () => {
       },
     });
     expect(cancelOrchWait).toHaveBeenCalledOnce();
+  });
+
+  it("passes shell download progress through while keeping trayUpdateSignature stable", () => {
+    const first = mergeDesktopUpdateState({
+      shellState: shellUpdateView({
+        kind: "downloading",
+        version: "0.3.6",
+        progress: {
+          bytesDownloaded: 1024,
+          bytesTotal: 4096,
+          bytesPerSecond: 512,
+        },
+      }),
+      hasCustomV2Feed: false,
+    });
+    const second = mergeDesktopUpdateState({
+      shellState: shellUpdateView({
+        kind: "downloading",
+        version: "0.3.6",
+        progress: {
+          bytesDownloaded: 2048,
+          bytesTotal: 4096,
+          bytesPerSecond: 768,
+        },
+      }),
+      hasCustomV2Feed: false,
+    });
+    expect(first).toEqual({
+      kind: "downloading",
+      version: "0.3.6",
+      progress: {
+        bytesDownloaded: 1024,
+        bytesTotal: 4096,
+        bytesPerSecond: 512,
+      },
+    });
+    expect(trayUpdateSignature(toTrayUpdateState(first))).toBe(
+      trayUpdateSignature(toTrayUpdateState(second)),
+    );
+  });
+
+  it("routes cancelDownloadingDesktopUpdate and openDesktopUpdateDownloadPage safely", async () => {
+    const cancelDownload = vi.fn(async () => {});
+    const openDownloadPage = vi.fn(async () => {});
+
+    await cancelDownloadingDesktopUpdate({
+      updater: { state: () => ({ kind: "idle" }), cancelDownload },
+    });
+    expect(cancelDownload).not.toHaveBeenCalled();
+
+    await cancelDownloadingDesktopUpdate({
+      updater: {
+        state: () => ({ kind: "downloading", version: "0.3.6" }),
+        cancelDownload,
+      },
+    });
+    expect(cancelDownload).toHaveBeenCalledOnce();
+
+    await openDesktopUpdateDownloadPage({
+      updater: {
+        state: () => ({ kind: "downloading", version: "0.3.6" }),
+        openDownloadPage,
+      },
+    });
+    expect(openDownloadPage).toHaveBeenLastCalledWith("0.3.6");
+
+    await openDesktopUpdateDownloadPage({
+      updater: {
+        state: () => ({ kind: "failed", error: "network" }),
+        openDownloadPage,
+      },
+      bundleUpdater: {
+        state: () => ({
+          kind: "shell-required",
+          version: "0.4.0",
+          minShellVersion: "0.4.0",
+        }),
+      },
+    });
+    expect(openDownloadPage).toHaveBeenLastCalledWith("0.4.0");
+
+    await openDesktopUpdateDownloadPage({
+      updater: {
+        state: () => ({ kind: "failed", error: "network" }),
+        openDownloadPage,
+      },
+    });
+    expect(openDownloadPage).toHaveBeenLastCalledWith();
   });
 });

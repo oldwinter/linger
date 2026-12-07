@@ -1,17 +1,18 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, type Hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   constants as fsConstants,
   createReadStream,
-  createWriteStream,
   type Stats,
+  type WriteStream,
 } from "node:fs";
 import {
   access,
   chmod,
   copyFile,
   cp,
+  type FileHandle,
   lstat,
   mkdir,
   open,
@@ -33,7 +34,7 @@ import { allowLoopbackUpdateFeed, configuredUpdateFeedUrl } from "./config.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
-import { updateFetch } from "./update-fetch.js";
+import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 import {
   DEFAULT_FEED_URL,
   ManifestError,
@@ -50,10 +51,20 @@ import {
   type UpdatePackage,
 } from "./update-manifest.js";
 
+export interface UpdateDownloadProgress {
+  readonly bytesDownloaded: number;
+  readonly bytesTotal: number;
+  readonly bytesPerSecond?: number;
+}
+
 export type UpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
-  | { readonly kind: "downloading"; readonly version: string }
+  | {
+      readonly kind: "downloading";
+      readonly version: string;
+      readonly progress?: UpdateDownloadProgress;
+    }
   | { readonly kind: "ready"; readonly version: string }
   // Restart was chosen while tasks ran; it happens once they finish.
   | { readonly kind: "waiting"; readonly version: string }
@@ -115,7 +126,7 @@ export interface UpdaterOptions {
     signal: AbortSignal,
   ) => Promise<void>;
   // Defaults to updateFetch, not the global fetch.
-  readonly fetch?: (url: URL) => Promise<Response>;
+  readonly fetch?: (url: URL, init?: RequestInit) => Promise<Response>;
   // Unpacks the archive into `directory`: on macOS the staging folder holding
   // the app bundle, on Windows the staged app folder itself.
   readonly extract?: (archive: string, directory: string) => Promise<void>;
@@ -136,6 +147,10 @@ export interface UpdaterOptions {
   readonly retryDelayMs?: number;
   readonly cleanupDelayMs?: number;
   readonly spawnRetryDelayMs?: number;
+  readonly downloadIdleTimeoutMs?: number;
+  readonly downloadRetryCount?: number;
+  readonly downloadRetryDelayMs?: number;
+  readonly progressThrottleMs?: number;
 }
 
 export interface SetupProcess {
@@ -184,6 +199,14 @@ const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
 // A dropped connection should not cost a whole check interval.
 const RETRY_DELAY_MS = 5 * 60_000;
+const DOWNLOAD_RETRY_COUNT = 2;
+const DOWNLOAD_RETRY_DELAY_MS = 1_500;
+const PROGRESS_THROTTLE_MS = 250;
+const SPEED_MIN_SAMPLE_MS = 100;
+const SPEED_EMA_ALPHA = 0.3;
+const RESUMABLE_PART_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\.[0-9a-f]{12}\.part$/;
+const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const CLEANUP_DELAY_MS = 60_000;
 const POST_BUSY_CLEANUP_DELAY_MS = 5_000;
 const STAGED_PREFIX = ".LingerX-update-";
@@ -206,6 +229,211 @@ const FORBIDDEN_MANIFEST_KEYS = new Set([
 ]);
 
 export class UpdateError extends Error {}
+
+class DownloadCanceledError extends Error {
+  constructor() {
+    super("Update download canceled");
+  }
+}
+
+class DownloadTimeoutError extends Error {}
+
+class DownloadIntegrityError extends UpdateError {}
+
+class DownloadHttpStatusError extends UpdateError {
+  readonly retryable: boolean;
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.retryable = retryable;
+  }
+}
+
+class RestartFromZeroError extends Error {
+  constructor(reason: string) {
+    super(reason);
+  }
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function isRetryableDownloadError(error: unknown): boolean {
+  if (
+    error instanceof DownloadCanceledError ||
+    error instanceof DownloadIntegrityError ||
+    error instanceof RestartFromZeroError
+  ) {
+    return false;
+  }
+  if (error instanceof DownloadHttpStatusError) return error.retryable;
+  if (error instanceof DownloadTimeoutError) return true;
+  if (error instanceof UpdateError || error instanceof ManifestError) {
+    return false;
+  }
+  return true;
+}
+
+function abortReasonToError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+}
+
+function resumablePartPath(file: string, pkg: UpdatePackage): string {
+  return `${file}.${pkg.sha256.slice(0, 12)}.part`;
+}
+
+function parseContentRange(
+  header: string | null,
+):
+  | { readonly start: number; readonly end: number; readonly total: number }
+  | undefined {
+  if (!header) return undefined;
+  const match = CONTENT_RANGE_RE.exec(header.trim());
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = Number(match[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start < 0 ||
+    end < start ||
+    total <= end
+  ) {
+    return undefined;
+  }
+  return { start, end, total };
+}
+
+function writeExclusiveNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return (
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow
+  );
+}
+
+function writeAppendNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow;
+}
+
+async function seedHashFromRegularFileNoFollow(
+  filePath: string,
+  expectedSize: number,
+  expectedUid: number | undefined,
+  signal?: AbortSignal,
+): Promise<Hash | undefined> {
+  const handle = await open(filePath, readOnlyNoFollowFlags());
+  try {
+    const fdInfo = await handle.stat();
+    if (!fdInfo.isFile() || fdInfo.size !== expectedSize) return undefined;
+    if (process.platform !== "win32") {
+      if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
+        return undefined;
+      }
+      if ((fdInfo.mode & 0o077) !== 0) {
+        return undefined;
+      }
+    }
+    const hash = createHash("sha256");
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > expectedSize) return undefined;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return total === expectedSize ? hash : undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function delayWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw abortReasonToError(signal);
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(abortReasonToError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function raceWithSignalAndTimeout<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  timeoutLabel: string,
+  onTimeout: () => void,
+  onAbandonedResolve?: (value: T) => void,
+): Promise<T> {
+  if (signal?.aborted) {
+    void promise.then(
+      (value) => onAbandonedResolve?.(value),
+      () => undefined,
+    );
+    throw abortReasonToError(signal);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = signal
+      ? () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(abortReasonToError(signal));
+        }
+      : undefined;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onTimeout();
+      reject(new DownloadTimeoutError(`${timeoutLabel} timed out`));
+    }, timeoutMs);
+    timer.unref?.();
+    if (signal && onAbort) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    promise.then(
+      (value) => {
+        if (settled) {
+          onAbandonedResolve?.(value);
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
 
 export type VerifyMacAppSignature = (
   stagedApp: string,
@@ -1202,6 +1430,10 @@ export class UpdaterModule implements Module {
   #cleanupRunning = false;
   #checking: Promise<void> | undefined;
   #checkAbort: AbortController | undefined;
+  #activeCheckAbort: AbortController | undefined;
+  #activePartFile: string | undefined;
+  #checkRunId = 0;
+  #lastKnownVersion: string | undefined;
   #prepareAbort: AbortController | undefined;
   #generation = 0;
   #stopped = false;
@@ -1225,6 +1457,10 @@ export class UpdaterModule implements Module {
     if (this.#state.kind === "checking" || this.#state.kind === "downloading") {
       this.#state = { kind: "idle" };
     }
+    this.#activeCheckAbort?.abort();
+    this.#activeCheckAbort = undefined;
+    this.#activePartFile = undefined;
+    this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = new AbortController();
     const generation = ++this.#generation;
@@ -1281,6 +1517,10 @@ export class UpdaterModule implements Module {
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
+    this.#activeCheckAbort?.abort();
+    this.#activeCheckAbort = undefined;
+    this.#activePartFile = undefined;
+    this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = undefined;
     this.#prepareAbort?.abort();
@@ -1307,6 +1547,35 @@ export class UpdaterModule implements Module {
     this.#setState({ kind: "ready", version: this.#state.version });
   }
 
+  // Cancels an active update check or download, deletes its partial download
+  // file, and returns to "idle". Idempotent when no check/download is active.
+  async cancelDownload(): Promise<void> {
+    if (this.#stopped) return;
+    if (this.#state.kind !== "downloading" && this.#state.kind !== "checking") {
+      return;
+    }
+    const canceledRunId = ++this.#checkRunId;
+    const partFile = this.#activePartFile;
+    const activeAbort = this.#activeCheckAbort;
+    const pending = this.#checking;
+    this.#activePartFile = undefined;
+    this.#activeCheckAbort = undefined;
+    this.#checking = undefined;
+    activeAbort?.abort(new DownloadCanceledError());
+    this.#prepareAbort?.abort();
+    this.#setState({ kind: "idle" });
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
+    if (
+      partFile &&
+      this.#checkRunId === canceledRunId &&
+      this.#activePartFile !== partFile
+    ) {
+      await rm(partFile, this.#rmOptions()).catch(() => undefined);
+    }
+  }
+
   state(): UpdateState {
     return this.#state;
   }
@@ -1328,17 +1597,24 @@ export class UpdaterModule implements Module {
     return pending;
   }
 
-  // Opens the Shell download page for `minShellVersion` when the V2
-  // BundleUpdater reports a newer Shell is required and the Shell updater
-  // does not yet have an actionable installer available/staged.
-  async openDownloadPage(minShellVersion: string): Promise<void> {
-    if (!isValidVersion(minShellVersion)) {
+  // Opens the Shell download page for `minShellVersion` (or the active / last
+  // known update version, falling back to `<feed>/latest`) after validating the
+  // version and feed URL.
+  async openDownloadPage(minShellVersion?: string): Promise<void> {
+    if (minShellVersion !== undefined && !isValidVersion(minShellVersion)) {
       throw new UpdateError("Invalid minimum shell version");
     }
+    const resolvedVersion =
+      minShellVersion ?? this.#currentDownloadPageVersion();
     const feed =
       configuredUpdateFeedUrl(this.#ctx?.config.get() ?? {}) ??
       DEFAULT_FEED_URL;
-    const pageUrl = new URL(releasePageUrl(feed, minShellVersion));
+    const feedBase = feed.endsWith("/") ? feed : `${feed}/`;
+    const targetUrl =
+      resolvedVersion && isValidVersion(resolvedVersion)
+        ? releasePageUrl(feed, resolvedVersion)
+        : new URL("latest", feedBase).toString();
+    const pageUrl = new URL(targetUrl);
     if (
       !isAllowedUpdateFeedUrl(pageUrl, {
         allowLoopback: allowLoopbackUpdateFeed(),
@@ -1347,6 +1623,12 @@ export class UpdaterModule implements Module {
       throw new UpdateError("The update feed must use https");
     }
     await this.#options.openExternal(pageUrl.toString());
+  }
+
+  #currentDownloadPageVersion(): string | undefined {
+    const state = this.#state;
+    if ("version" in state) return state.version;
+    return this.#lastKnownVersion;
   }
 
   // "Restart to Update" or "Download". With tasks running, the restart
@@ -1410,7 +1692,20 @@ export class UpdaterModule implements Module {
 
   async #check(): Promise<void> {
     const generation = this.#generation;
-    const signal = this.#checkAbort?.signal;
+    const runId = ++this.#checkRunId;
+    const parentSignal = this.#checkAbort?.signal;
+    if (parentSignal?.aborted) return;
+    const runAbort = new AbortController();
+    this.#activeCheckAbort = runAbort;
+    const forwardParentAbort = (): void => {
+      runAbort.abort(parentSignal?.reason);
+    };
+    parentSignal?.addEventListener("abort", forwardParentAbort, { once: true });
+    const signal = runAbort.signal;
+    const isCurrent = (): boolean =>
+      this.#generation === generation &&
+      this.#checkRunId === runId &&
+      !signal.aborted;
     const ctx = this.#ctx!;
     const install = this.#options.install!;
     const feed = ctx.config.get().updateFeedUrl ?? DEFAULT_FEED_URL;
@@ -1424,7 +1719,7 @@ export class UpdaterModule implements Module {
         this.#get(urls.manifest, MAX_MANIFEST_BYTES, signal),
         this.#get(urls.signature, MAX_SIGNATURE_BYTES, signal),
       ]);
-      if (this.#generation !== generation || signal?.aborted) return;
+      if (!isCurrent()) return;
       // The newest release was published without a manifest: nothing to
       // offer until one is.
       if (!bytes || !signature) {
@@ -1456,6 +1751,7 @@ export class UpdaterModule implements Module {
         compareVersions(manifest.version, this.#options.version) <= 0 ||
         !selectedPkg
       ) {
+        this.#lastKnownVersion = undefined;
         this.#allowPreserveStaged = false;
         this.#clearCheckFailures();
         this.#setState({ kind: "idle" });
@@ -1466,6 +1762,7 @@ export class UpdaterModule implements Module {
         return;
       }
       const version = manifest.version;
+      this.#lastKnownVersion = version;
       if (install.kind === "download") {
         this.#clearCheckFailures();
         ctx.log.info("update.available", { version });
@@ -1476,10 +1773,10 @@ export class UpdaterModule implements Module {
         });
         return;
       }
-      if (this.#generation !== generation) return;
+      if (!isCurrent()) return;
       if (install.kind === "app-bundle") {
         await access(path.dirname(install.appBundle), fsConstants.W_OK);
-        if (this.#generation !== generation) return;
+        if (!isCurrent()) return;
       }
       const checkActiveUntrackers: (() => void)[] = [];
       const trackCheckPath = (target: string): void => {
@@ -1493,11 +1790,11 @@ export class UpdaterModule implements Module {
             version,
             selectedPkg,
           );
-          if (this.#generation !== generation) return;
+          if (!isCurrent()) return;
           if (reusedPath) {
             trackCheckPath(path.dirname(reusedPath));
             await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-            if (this.#generation !== generation) return;
+            if (!isCurrent()) return;
             ctx.log.info("update.reused_staged", { version });
             staged = {
               mode: "app-bundle",
@@ -1508,21 +1805,30 @@ export class UpdaterModule implements Module {
           }
         }
         if (!staged) {
-          this.#setState({ kind: "downloading", version });
-          await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-          if (this.#generation !== generation) return;
           const file = path.join(
             this.#options.downloadDirectory,
             selectedPkg.file,
           );
+          const partFile = resumablePartPath(file, selectedPkg);
+          // Track the deterministic .part before cleanup so a resumable partial
+          // download for this exact checksum survives while stale releases'
+          // partial files are swept.
           trackCheckPath(file);
+          trackCheckPath(partFile);
+          this.#setState({ kind: "downloading", version });
+          await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+          if (!isCurrent()) return;
           await this.#download(
             packageUrl(feed, version, selectedPkg.file),
             file,
+            partFile,
             selectedPkg,
+            version,
+            generation,
+            runId,
             signal,
           );
-          if (this.#generation !== generation || signal?.aborted) {
+          if (!isCurrent()) {
             await rm(file, this.#rmOptions()).catch(() => undefined);
             return;
           }
@@ -1578,7 +1884,7 @@ export class UpdaterModule implements Module {
             };
           }
         }
-        if (this.#generation !== generation) return;
+        if (!isCurrent()) return;
         this.#staged = staged;
       } finally {
         for (const untrack of checkActiveUntrackers) untrack();
@@ -1606,16 +1912,16 @@ export class UpdaterModule implements Module {
           if (this.#prepareAbort === prepareAbort)
             this.#prepareAbort = undefined;
         }
-        if (this.#generation !== generation || prepareAbort.signal.aborted)
-          return;
+        if (!isCurrent() || prepareAbort.signal.aborted) return;
       }
       this.#clearCheckFailures();
       ctx.log.info("update.ready", { version });
       this.#announce({ kind: "ready", version });
     } catch (error) {
-      if (this.#generation !== generation || signal?.aborted) {
+      if (!isCurrent()) {
         if (
           this.#generation === generation &&
+          this.#checkRunId === runId &&
           (this.#state.kind === "checking" ||
             this.#state.kind === "downloading")
         ) {
@@ -1624,7 +1930,57 @@ export class UpdaterModule implements Module {
         return;
       }
       this.#failCheck(error);
+    } finally {
+      parentSignal?.removeEventListener("abort", forwardParentAbort);
+      if (this.#activeCheckAbort === runAbort) {
+        this.#activeCheckAbort = undefined;
+      }
     }
+  }
+
+  #downloadIdleTimeoutMs(): number {
+    const raw = this.#options.downloadIdleTimeoutMs;
+    if (raw === undefined) return DEFAULT_UPDATE_IDLE_TIMEOUT_MS;
+    return Number.isFinite(raw) && raw > 0
+      ? Math.max(1, Math.floor(raw))
+      : DEFAULT_UPDATE_IDLE_TIMEOUT_MS;
+  }
+
+  async #fetchResponse(
+    url: URL,
+    options: {
+      readonly signal?: AbortSignal;
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly idleTimeoutMs?: number;
+      readonly onTimeout?: () => void;
+    } = {},
+  ): Promise<Response> {
+    const idleTimeoutMs =
+      options.idleTimeoutMs ?? this.#downloadIdleTimeoutMs();
+    if (!this.#options.fetch) {
+      return updateFetch(url, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.headers ? { headers: options.headers } : {}),
+        idleTimeoutMs,
+      });
+    }
+    if (options.signal?.aborted) {
+      throw abortReasonToError(options.signal);
+    }
+    const init: RequestInit = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.headers ? { headers: options.headers } : {}),
+    };
+    return raceWithSignalAndTimeout(
+      this.#options.fetch(url, init),
+      options.signal,
+      idleTimeoutMs,
+      url.pathname,
+      () => options.onTimeout?.(),
+      (lateResponse) => {
+        void lateResponse.body?.cancel().catch(() => undefined);
+      },
+    );
   }
 
   // Follows redirects: GitHub sends release files from another host. The
@@ -1635,18 +1991,35 @@ export class UpdaterModule implements Module {
     maxBytes: number,
     signal?: AbortSignal,
   ): Promise<Buffer | undefined> {
-    const response = this.#options.fetch
-      ? await this.#options.fetch(url)
-      : await updateFetch(url, signal ? { signal } : undefined);
-    if (response.status === 404) {
-      await response.body?.cancel().catch(() => undefined);
-      return undefined;
+    const reqAbort = new AbortController();
+    const forwardAbort = (): void => {
+      reqAbort.abort(signal?.reason);
+    };
+    if (signal?.aborted) throw abortReasonToError(signal);
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+    try {
+      const response = await this.#fetchResponse(url, {
+        signal: reqAbort.signal,
+        onTimeout: () =>
+          reqAbort.abort(new DownloadTimeoutError(`${url.pathname} timed out`)),
+      });
+      if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new UpdateError(`${url.pathname} returned ${response.status}`);
+      }
+      return await readBoundedResponseBytes(
+        response,
+        maxBytes,
+        url.pathname,
+        reqAbort.signal,
+      );
+    } finally {
+      signal?.removeEventListener("abort", forwardAbort);
     }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new UpdateError(`${url.pathname} returned ${response.status}`);
-    }
-    return readBoundedResponseBytes(response, maxBytes, url.pathname, signal);
   }
 
   async #ensureSafeDownloadDirectory(): Promise<void> {
@@ -1683,54 +2056,389 @@ export class UpdaterModule implements Module {
     }
   }
 
-  // Streams to an exclusive temporary file while hashing, then atomically
-  // renames into place; a mismatch deletes the partial file without ever
-  // following a symlink at `file`.
+  async #inspectExistingPart(
+    partFile: string,
+    pkg: UpdatePackage,
+  ): Promise<
+    | { readonly kind: "none" }
+    | { readonly kind: "complete" }
+    | { readonly kind: "partial"; readonly size: number }
+  > {
+    const info = await lstat(partFile).catch(() => undefined);
+    if (!info) return { kind: "none" };
+    if (info.isSymbolicLink() || !info.isFile()) {
+      await rm(partFile, this.#rmOptions(info.isDirectory())).catch(
+        () => undefined,
+      );
+      throw new DownloadIntegrityError(
+        "Update partial file is not a regular file",
+      );
+    }
+    if (process.platform !== "win32") {
+      const uid = this.#expectedUid();
+      if (uid !== undefined && info.uid !== uid) {
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        throw new DownloadIntegrityError(
+          "Update partial file is not owned by the current user",
+        );
+      }
+      if ((info.mode & 0o077) !== 0) {
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        return { kind: "none" };
+      }
+    }
+    if (info.size <= 0 || info.size > pkg.size) {
+      await rm(partFile, this.#rmOptions()).catch(() => undefined);
+      return { kind: "none" };
+    }
+    if (info.size === pkg.size) {
+      try {
+        const hashed = await sha256RegularFileNoFollow(
+          partFile,
+          this.#expectedUid(),
+        );
+        if (hashed.size === pkg.size && hashed.sha256 === pkg.sha256) {
+          return { kind: "complete" };
+        }
+      } catch {
+        // Re-download from scratch below after deleting the unreadable/invalid file.
+      }
+      await rm(partFile, this.#rmOptions()).catch(() => undefined);
+      return { kind: "none" };
+    }
+    return { kind: "partial", size: info.size };
+  }
+
+  // Streams to a deterministic partial file while hashing, supporting HTTP
+  // Range resume across transient drops and restarts, then atomically renames
+  // into place once full-file size and SHA-256 match. Checksum/size errors,
+  // symlinks, invalid ranges, and explicit cancelDownload() delete the partial
+  // file; transient network/stall errors and stop() retain it for resume.
   async #download(
     url: URL,
     file: string,
+    partFile: string,
     pkg: UpdatePackage,
+    version: string,
+    generation: number,
+    runId: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const response = this.#options.fetch
-      ? await this.#options.fetch(url)
-      : await updateFetch(url, signal ? { signal } : undefined);
-    if (!response.ok || !response.body) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new UpdateError(`${url.pathname} returned ${response.status}`);
-    }
-    try {
-      await this.#ensureSafeDownloadDirectory();
-    } catch (error) {
-      await response.body.cancel().catch(() => undefined);
-      throw error;
-    }
-    const partFile = `${file}.${randomUUID()}.part`;
     const untrackPart = this.#trackActivePath(partFile);
-    let sink: ReturnType<typeof createWriteStream> | undefined;
+    this.#activePartFile = partFile;
+    const throttleMs = Math.max(
+      0,
+      this.#options.progressThrottleMs ?? PROGRESS_THROTTLE_MS,
+    );
+    const maxRetries = Math.max(
+      0,
+      this.#options.downloadRetryCount ?? DOWNLOAD_RETRY_COUNT,
+    );
+    const defaultRetryDelay = Math.min(
+      DOWNLOAD_RETRY_DELAY_MS,
+      Math.max(0, this.#options.retryDelayMs ?? DOWNLOAD_RETRY_DELAY_MS),
+    );
+    const retryDelayBase = Math.max(
+      0,
+      this.#options.downloadRetryDelayMs ?? defaultRetryDelay,
+    );
+    let lastEmitAt: number | undefined;
+    let sampleAt: number | undefined;
+    let sampleBytes = 0;
+    let smoothedSpeed: number | undefined;
+
+    const resetSpeedWindow = (bytesDownloaded: number): void => {
+      sampleAt = Date.now();
+      sampleBytes = bytesDownloaded;
+      smoothedSpeed = undefined;
+    };
+
+    const emitProgress = (bytesDownloaded: number, force: boolean): void => {
+      if (
+        this.#generation !== generation ||
+        this.#checkRunId !== runId ||
+        signal?.aborted
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (!force && lastEmitAt !== undefined && now - lastEmitAt < throttleMs) {
+        return;
+      }
+      if (sampleAt !== undefined) {
+        const elapsedMs = now - sampleAt;
+        const deltaBytes = bytesDownloaded - sampleBytes;
+        if (elapsedMs >= SPEED_MIN_SAMPLE_MS && deltaBytes >= 0) {
+          const instant = (deltaBytes * 1000) / elapsedMs;
+          smoothedSpeed =
+            smoothedSpeed === undefined
+              ? instant
+              : smoothedSpeed * (1 - SPEED_EMA_ALPHA) +
+                instant * SPEED_EMA_ALPHA;
+          sampleAt = now;
+          sampleBytes = bytesDownloaded;
+        }
+      }
+      lastEmitAt = now;
+      const bytesPerSecond =
+        smoothedSpeed !== undefined &&
+        Number.isFinite(smoothedSpeed) &&
+        smoothedSpeed >= 1
+          ? Math.round(smoothedSpeed)
+          : undefined;
+      this.#setState({
+        kind: "downloading",
+        version,
+        progress: {
+          bytesDownloaded: Math.min(pkg.size, Math.max(0, bytesDownloaded)),
+          bytesTotal: pkg.size,
+          ...(bytesPerSecond !== undefined ? { bytesPerSecond } : {}),
+        },
+      });
+    };
+
     try {
-      sink = createWriteStream(partFile, { flags: "wx", mode: 0o600 });
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          for (let restarts = 0; ; restarts += 1) {
+            signal?.throwIfAborted();
+            const hasExistingPart =
+              (await lstat(partFile).catch(() => undefined)) !== undefined;
+            if (hasExistingPart) {
+              await this.#ensureSafeDownloadDirectory();
+            }
+            const existing = hasExistingPart
+              ? await this.#inspectExistingPart(partFile, pkg)
+              : ({ kind: "none" } as const);
+            if (existing.kind === "complete") {
+              emitProgress(pkg.size, true);
+              await rename(partFile, file);
+              return;
+            }
+            const offset = existing.kind === "partial" ? existing.size : 0;
+            try {
+              await this.#downloadAttempt(
+                url,
+                file,
+                partFile,
+                pkg,
+                offset,
+                resetSpeedWindow,
+                emitProgress,
+                signal,
+              );
+              return;
+            } catch (error) {
+              if (error instanceof RestartFromZeroError && restarts < 1) {
+                continue;
+              }
+              throw error;
+            }
+          }
+        } catch (error) {
+          if (
+            signal?.reason instanceof DownloadCanceledError ||
+            error instanceof DownloadCanceledError
+          ) {
+            await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            throw error;
+          }
+          if (
+            !isRetryableDownloadError(error) ||
+            attempt >= maxRetries ||
+            signal?.aborted ||
+            this.#generation !== generation ||
+            this.#checkRunId !== runId
+          ) {
+            throw error;
+          }
+          const retryNumber = attempt + 1;
+          this.#ctx?.log.info("update.download_retry", {
+            version,
+            attempt: retryNumber,
+            max_retries: maxRetries,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          await delayWithSignal(retryDelayBase * retryNumber, signal);
+        }
+      }
+    } finally {
+      if (this.#activePartFile === partFile) {
+        this.#activePartFile = undefined;
+      }
+      untrackPart();
+    }
+  }
+
+  async #downloadAttempt(
+    url: URL,
+    file: string,
+    partFile: string,
+    pkg: UpdatePackage,
+    offset: number,
+    resetSpeedWindow: (bytesDownloaded: number) => void,
+    emitProgress: (bytesDownloaded: number, force: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const idleTimeoutMs = this.#downloadIdleTimeoutMs();
+    const attemptAbort = new AbortController();
+    const forwardAbort = (): void => {
+      attemptAbort.abort(signal?.reason);
+    };
+    if (signal?.aborted) throw abortReasonToError(signal);
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+
+    let idleTimer: NodeJS.Timeout | undefined;
+    const armIdleTimer = (): void => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        attemptAbort.abort(
+          new DownloadTimeoutError(`${url.pathname} timed out`),
+        );
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+
+    let response: Response | undefined;
+    let fileHandle: FileHandle | undefined;
+    let sink: WriteStream | undefined;
+    try {
+      response = await this.#fetchResponse(url, {
+        signal: attemptAbort.signal,
+        ...(offset > 0 ? { headers: { range: `bytes=${offset}-` } } : {}),
+        idleTimeoutMs,
+        onTimeout: () =>
+          attemptAbort.abort(
+            new DownloadTimeoutError(`${url.pathname} timed out`),
+          ),
+      });
+
+      if (offset > 0 && response.status === 416) {
+        await response.body?.cancel().catch(() => undefined);
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        throw new RestartFromZeroError("Range not satisfiable (416)");
+      }
+
+      if (!response.ok || !response.body) {
+        const status = response.status;
+        await response.body?.cancel().catch(() => undefined);
+        throw new DownloadHttpStatusError(
+          `${url.pathname} returned ${status}`,
+          isRetryableHttpStatus(status),
+        );
+      }
+
+      await this.#ensureSafeDownloadDirectory();
+
+      let startOffset = 0;
+      let hash = createHash("sha256");
+      if (offset > 0 && response.status === 206) {
+        const parsedRange = parseContentRange(
+          response.headers.get("content-range"),
+        );
+        if (
+          !parsedRange ||
+          parsedRange.start !== offset ||
+          parsedRange.end !== pkg.size - 1 ||
+          parsedRange.total !== pkg.size
+        ) {
+          await response.body.cancel().catch(() => undefined);
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          throw new RestartFromZeroError("Invalid Content-Range header");
+        }
+        const seeded = await seedHashFromRegularFileNoFollow(
+          partFile,
+          offset,
+          this.#expectedUid(),
+          attemptAbort.signal,
+        );
+        if (!seeded) {
+          await response.body.cancel().catch(() => undefined);
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          throw new RestartFromZeroError("Partial file changed before resume");
+        }
+        fileHandle = await open(partFile, writeAppendNoFollowFlags(), 0o600);
+        const appendInfo = await fileHandle.stat();
+        if (!appendInfo.isFile() || appendInfo.size !== offset) {
+          await fileHandle.close().catch(() => undefined);
+          fileHandle = undefined;
+          await response.body.cancel().catch(() => undefined);
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          throw new RestartFromZeroError("Partial file changed before append");
+        }
+        hash = seeded;
+        startOffset = offset;
+      } else if (offset > 0 && response.status === 200) {
+        // Server ignored Range and returned the full representation.
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        fileHandle = await open(partFile, writeExclusiveNoFollowFlags(), 0o600);
+      } else if (offset === 0 && response.status === 206) {
+        await response.body.cancel().catch(() => undefined);
+        throw new DownloadHttpStatusError(
+          `${url.pathname} returned unexpected 206`,
+          false,
+        );
+      } else {
+        fileHandle = await open(partFile, writeExclusiveNoFollowFlags(), 0o600);
+      }
+
+      sink = fileHandle.createWriteStream({ autoClose: true });
+      fileHandle = undefined;
+
+      resetSpeedWindow(startOffset);
+      emitProgress(startOffset, true);
+      armIdleTimer();
       await this.#verify(
         Readable.fromWeb(response.body as never),
         pkg,
         sink,
-        signal,
+        attemptAbort.signal,
+        {
+          hash,
+          initialBytes: startOffset,
+          onChunk: (receivedBytes) => {
+            armIdleTimer();
+            emitProgress(receivedBytes, false);
+          },
+        },
       );
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      signal?.throwIfAborted();
       await rename(partFile, file);
+      emitProgress(pkg.size, true);
     } catch (error) {
-      // A body that fails early can do so before the file has even opened;
-      // removed before it closes, the file would be created again behind
-      // the removal and left half-written.
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      // Ensure the write handle closes before any removal so Windows/POSIX
+      // never leave an orphan file created behind `rm()`.
       if (sink) {
         if (!sink.destroyed) sink.destroy();
         if (!sink.closed) await once(sink, "close").catch(() => {});
+      } else if (fileHandle) {
+        await fileHandle.close().catch(() => undefined);
+        await response?.body?.cancel().catch(() => undefined);
       } else {
-        await response.body.cancel().catch(() => undefined);
+        await response?.body?.cancel().catch(() => undefined);
       }
-      await rm(partFile, this.#rmOptions()).catch(() => undefined);
-      throw error;
+
+      const mappedError = signal?.aborted
+        ? abortReasonToError(signal)
+        : attemptAbort.signal.reason instanceof DownloadTimeoutError
+          ? attemptAbort.signal.reason
+          : error;
+
+      const shouldDeletePart =
+        mappedError instanceof DownloadCanceledError ||
+        mappedError instanceof DownloadIntegrityError ||
+        mappedError instanceof RestartFromZeroError;
+      if (shouldDeletePart) {
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+      }
+      throw mappedError;
     } finally {
-      untrackPart();
+      clearTimeout(idleTimer);
+      signal?.removeEventListener("abort", forwardAbort);
     }
   }
 
@@ -1739,23 +2447,34 @@ export class UpdaterModule implements Module {
     pkg: UpdatePackage,
     sink?: NodeJS.WritableStream,
     signal?: AbortSignal,
+    options?: {
+      readonly hash?: Hash;
+      readonly initialBytes?: number;
+      readonly onChunk?: (receivedBytes: number) => void;
+    },
   ): Promise<void> {
-    const hash = createHash("sha256");
-    let received = 0;
+    const hash = options?.hash ?? createHash("sha256");
+    let received = options?.initialBytes ?? 0;
+    const onChunk = options?.onChunk;
     async function* meter(chunks: AsyncIterable<Buffer>) {
       for await (const chunk of chunks) {
         signal?.throwIfAborted();
         received += chunk.length;
         if (received > pkg.size)
-          throw new UpdateError("Update package is larger than announced");
+          throw new DownloadIntegrityError(
+            "Update package is larger than announced",
+          );
         hash.update(chunk);
+        onChunk?.(received);
         yield chunk;
       }
     }
     if (sink) await pipeline(source, meter, sink, signal ? { signal } : {});
     else for await (const _chunk of meter(source));
     if (received !== pkg.size || hash.digest("hex") !== pkg.sha256)
-      throw new UpdateError("Update package does not match its checksum");
+      throw new DownloadIntegrityError(
+        "Update package does not match its checksum",
+      );
   }
 
   // Checks the setup program again, since it waited on disk, then starts it
@@ -2458,6 +3177,24 @@ export class UpdaterModule implements Module {
     };
   }
 
+  async #isPreservablePartialDownload(
+    dir: string,
+    name: string,
+  ): Promise<boolean> {
+    if (!RESUMABLE_PART_RE.test(name)) return false;
+    const candidate = path.join(dir, name);
+    const info = await lstat(candidate).catch(() => undefined);
+    if (!info || info.isSymbolicLink() || !info.isFile() || info.size <= 0) {
+      return false;
+    }
+    if (process.platform !== "win32") {
+      const uid = this.#expectedUid();
+      if (uid !== undefined && info.uid !== uid) return false;
+      if ((info.mode & 0o077) !== 0) return false;
+    }
+    return true;
+  }
+
   // Leftovers from an earlier update: downloads, the replaced bundle and
   // unused stages in downloadDirectory as well as legacy .LingerX-old-* /
   // .Linger-old-* and .LingerX-update-* / .Linger-update-* entries beside the
@@ -2501,6 +3238,16 @@ export class UpdaterModule implements Module {
               this.#options.downloadDirectory,
               name,
               install,
+            ))
+          ) {
+            this.#preservedStaged = true;
+            continue;
+          }
+          if (
+            preserveVerifiedNewer &&
+            (await this.#isPreservablePartialDownload(
+              this.#options.downloadDirectory,
+              name,
             ))
           ) {
             this.#preservedStaged = true;
