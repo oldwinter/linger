@@ -65,83 +65,32 @@ func IsReadOnlyHerdrCoreTool(toolName string) bool {
 // ReadOnlySweepAllowedAction reports whether action is permitted under
 // policy_mode == "read_only_sweep". Only read-only queries, read-only
 // herdr-core inspection tools, and create_look_around_suggestion are allowed.
+// Unregistered actions fail closed.
 func ReadOnlySweepAllowedAction(ctx context.Context, action string) bool {
-	switch action {
-	case "create_look_around_suggestion",
-		"get_look_around_config", "list_look_around_suggestions",
-		"search_knowledge", "read_knowledge", "list_tracking_items",
-		"list_agent_templates", "list_available_agents", "get_agent",
-		"list_routines",
-		"list_connected_apps", "search_app_tools",
-		"get_personal_profile", "get_account_profile",
-		"read_computer_permissions",
-		"web_search", "list_mcp_servers",
-		"list_proactive_subscriptions",
-		"list_webhooks", "get_webhook", "list_webhook_deliveries",
-		"list_subscription_accounts", "read_subscription_accounts_usage",
-		"list_external_askers", "list_external_channel_bindings", "list_external_conversation_links",
-		"get_document_comment_thread":
-		return true
-	case "call_herdr_core":
-		return IsReadOnlyHerdrCoreTool(HerdrCoreToolFromContext(ctx))
-	default:
+	policy, ok := LookupActionPolicy(action)
+	if !ok {
 		return false
 	}
+	return policyReadOnlySweepAllowed(ctx, action, policy)
 }
 
 func externalNonOwnerBlockedAction(action string) bool {
-	switch action {
-	case "allow_external_asker", "revoke_external_asker",
-		"upsert_external_channel_binding", "delete_external_channel_binding",
-		"leave_external_thread",
-		"dispatch_agent",
-		"export_agent_package", "import_agent_package",
-		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export",
-		"update_look_around_config", "trigger_look_around_run",
-		"create_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook",
-		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown",
-		"create_agent", "update_agent",
-		"write_personal_profile", "start_personal_profile_build", "update_account_profile",
-		"manage_auto_reminders", "drop_proactive_subscription",
-		"ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
-		"request_computer_permission", "request_browser_connection",
-		"add_room_member", "hand_off_to_room", "create_room", "create_team_md":
+	policy, ok := LookupActionPolicy(action)
+	if !ok {
 		return true
 	}
-	return false
+	return policyExternalNonOwnerBlocked(policy)
 }
 
-func externalChannelWriteAction(action string) bool {
-	switch action {
-	case "allow_external_asker", "revoke_external_asker",
-		"upsert_external_channel_binding", "delete_external_channel_binding",
-		"leave_external_thread":
-		return true
-	}
-	return false
-}
-
-// stage1SensitiveWriteAction lists every sensitive write action subject to
-// Stage 1 Fail-Closed protection when called with a legacy th_agent_* token.
+// stage1SensitiveWriteAction reports whether action is subject to Stage 1
+// Fail-Closed protection when called with a legacy th_agent_* token.
+// Unregistered actions fail closed as sensitive writes.
 func stage1SensitiveWriteAction(ctx context.Context, action string) bool {
-	if taskContextBlocked(action) {
+	policy, ok := LookupActionPolicy(action)
+	if !ok {
 		return true
 	}
-	if action == "call_herdr_core" {
-		return !IsReadOnlyHerdrCoreTool(HerdrCoreToolFromContext(ctx))
-	}
-	switch action {
-	case "execute_app_tool", "prepare_external_reply",
-		"create_routine", "update_routine", "delete_routine", "enable_routine", "pause_routine", "run_routine",
-		"create_agent", "update_agent",
-		"manage_auto_reminders", "generate_local_media",
-		"apply_document_semantic_mutation", "reply_document_comment", "replace_document_comment_text",
-		"write_personal_profile", "start_personal_profile_build", "update_account_profile",
-		"act_under_mandate", "add_room_member",
-		"ask_herdr_pane", "ask_herdr_core_terminal":
-		return true
-	}
-	return false
+	return policyStage1SensitiveWrite(ctx, action, policy)
 }
 
 // enforceStage1LegacyRunBinding protects sensitive write endpoints during
@@ -153,7 +102,7 @@ func stage1SensitiveWriteAction(ctx context.Context, action string) bool {
 // agent_local_runs row matching the caller's target context. For any durable
 // credential, active run policy_mode, task context, and immutable external
 // taint are loaded and enforced server-side.
-func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authorization, action string) error {
+func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authorization, action string, policy ActionPolicy) error {
 	if auth == nil || auth.Principal == nil || auth.Principal.IsRunToken() {
 		return nil
 	}
@@ -172,13 +121,13 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 		return err
 	}
 
-	if !stage1SensitiveWriteAction(ctx, action) {
+	if !policyStage1SensitiveWrite(ctx, action, policy) {
 		return nil
 	}
 
 	// External channel administrative writes and thread leaving can never run
 	// without an explicit Room context (preventing header-omission bypasses).
-	if externalChannelWriteAction(action) && (auth.Target.Kind != "room" || auth.RoomID == "") {
+	if policy.ExternalChannelWrite && (auth.Target.Kind != "room" || auth.RoomID == "") {
 		return ErrForbidden
 	}
 

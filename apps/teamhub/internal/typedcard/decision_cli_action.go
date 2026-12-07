@@ -1,0 +1,477 @@
+package typedcard
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+const (
+	maxCliActionCodeLen            = 96
+	maxCliActionDomainLen          = 48
+	maxCliActionParamsBytes        = 32 * 1024
+	maxCliActionRationaleRunes     = 240
+	maxCliActionTargetSummaryRunes = 240
+	maxCliActionDiffItems          = 50
+	maxCliActionDiffFieldRunes     = 120
+	maxCliActionDiffValueRunes     = 500
+	maxCliActionOutcomeRunes       = 400
+)
+
+var (
+	cliActionCodePattern   = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`)
+	cliActionDomainPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+	cliActionDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+	hostPathPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`/Users/[^/\s"'` + "`" + `<>|;,)\]}]+/Library/Application Support(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`/Library/Application Support/LingerX(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`(?:/Users|/home|/private|/var/folders)/[^\s"'` + "`" + `<>|;,)\]}]+`),
+		regexp.MustCompile(`~/(?:\.lingerx|Library)(?:/[^\s"'` + "`" + `<>|;,)\]}]+)*`),
+		regexp.MustCompile(`[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>|;,)\]}]+`),
+		regexp.MustCompile(`[A-Za-z]:/Users/[^\s"'` + "`" + `<>|;,)\]}]+`),
+	}
+)
+
+// CliActionConfirmationDecision binds a cli_action_confirmation decision card
+// to the server-frozen high-risk CLI action request and Sponsor-facing view.
+type CliActionConfirmationDecision struct {
+	Request CliActionConfirmationRequest
+	View    CliActionConfirmationView
+}
+
+// CliActionConfirmationRequest is the server-frozen Tier C CLI action payload
+// persisted on a cli_action_confirmation decision and re-verified before the
+// executor runs.
+type CliActionConfirmationRequest struct {
+	ActionCode           string          `json:"action_code"`
+	ActionDigest         string          `json:"action_digest"`
+	Domain               string          `json:"domain"`
+	ComputerID           string          `json:"computer_id,omitempty"`
+	HostOwnerRequired    bool            `json:"host_owner_required,omitempty"`
+	ExpectedStateVersion string          `json:"expected_state_version,omitempty"`
+	SponsorActorID       string          `json:"sponsor_actor_id"`
+	SponsorAccountID     string          `json:"sponsor_account_id,omitempty"`
+	Params               json.RawMessage `json:"params"`
+}
+
+// CliActionDiffItem displays one server-computed before/after field transition
+// on a cli_action_confirmation card.
+type CliActionDiffItem struct {
+	Field  string `json:"field"`
+	Before string `json:"before,omitempty"`
+	After  string `json:"after,omitempty"`
+}
+
+// CliActionConfirmationView is the Sponsor-facing view serialized onto a
+// cli_action_confirmation Typed Card. CanRemember is always false.
+type CliActionConfirmationView struct {
+	ActionCode     string              `json:"action_code"`
+	Domain         string              `json:"domain"`
+	RiskLevel      string              `json:"risk_level"`
+	FrozenDiff     []CliActionDiffItem `json:"frozen_diff,omitempty"`
+	AgentRationale string              `json:"agent_rationale,omitempty"`
+	TargetSummary  string              `json:"target_summary,omitempty"`
+	ActionDigest   string              `json:"action_digest"`
+	CanRemember    bool                `json:"can_remember"`
+}
+
+type cliActionDigestPayload struct {
+	Version              int             `json:"v"`
+	ActionCode           string          `json:"action_code"`
+	Domain               string          `json:"domain"`
+	ComputerID           string          `json:"computer_id"`
+	HostOwnerRequired    bool            `json:"host_owner_required"`
+	ExpectedStateVersion string          `json:"expected_state_version"`
+	SponsorActorID       string          `json:"sponsor_actor_id"`
+	SponsorAccountID     string          `json:"sponsor_account_id"`
+	Params               json.RawMessage `json:"params"`
+}
+
+// ValidCliActionCode reports whether code conforms to the canonical
+// domain.action identifier format.
+func ValidCliActionCode(code string) bool {
+	return len(code) > 0 && len(code) <= maxCliActionCodeLen && cliActionCodePattern.MatchString(code)
+}
+
+// ComputeCliActionDigest computes the canonical 64-character lowercase hex
+// SHA-256 digest of a CliActionConfirmationRequest. Params are normalized as a
+// canonical JSON object so PostgreSQL jsonb round-trips preserve the exact
+// digest.
+func ComputeCliActionDigest(req CliActionConfirmationRequest) (string, error) {
+	normalized, err := normalizeCliActionRequest(req)
+	if err != nil {
+		return "", err
+	}
+	payload := cliActionDigestPayload{
+		Version:              1,
+		ActionCode:           normalized.ActionCode,
+		Domain:               normalized.Domain,
+		ComputerID:           normalized.ComputerID,
+		HostOwnerRequired:    normalized.HostOwnerRequired,
+		ExpectedStateVersion: normalized.ExpectedStateVersion,
+		SponsorActorID:       normalized.SponsorActorID,
+		SponsorAccountID:     normalized.SponsorAccountID,
+		Params:               normalized.Params,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// VerifyCliActionDigest recomputes the canonical digest for req and checks it
+// in constant time against req.ActionDigest.
+func VerifyCliActionDigest(req CliActionConfirmationRequest) bool {
+	if !cliActionDigestPattern.MatchString(req.ActionDigest) {
+		return false
+	}
+	expected, err := ComputeCliActionDigest(req)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(req.ActionDigest)) == 1
+}
+
+// SanitizeCliActionRationale removes ASCII/C1 control characters and Unicode
+// bidirectional override/isolate controls, collapses whitespace to single
+// spaces, and truncates to at most 240 runes.
+func SanitizeCliActionRationale(raw string) string {
+	return sanitizeCliActionPlainText(raw, maxCliActionRationaleRunes)
+}
+
+// SanitizeCliActionOutcome sanitizes an executor outcome fragment for safe
+// storage and display on decision cards and handoff notices.
+func SanitizeCliActionOutcome(raw string) string {
+	return sanitizeCliActionPlainText(StripHostPaths(raw), maxCliActionOutcomeRunes)
+}
+
+// StripHostPaths redacts local host filesystem paths (macOS, Linux, and
+// Windows user/private paths) before returning text to Agents or confirmation
+// card views.
+func StripHostPaths(value string) string {
+	out := value
+	for _, pattern := range hostPathPatterns {
+		out = pattern.ReplaceAllString(out, "[redacted-path]")
+	}
+	return out
+}
+
+func sanitizeCliActionPlainText(raw string, maxRunes int) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if isBidiControlRune(r) {
+			return -1
+		}
+		switch r {
+		case '\n', '\r', '\t':
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return -1
+		}
+		return r
+	}, raw)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	return truncateRunes(cleaned, maxRunes)
+}
+
+func isBidiControlRune(r rune) bool {
+	return r == 0x061c ||
+		r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069)
+}
+
+func validOpaqueIdentifier(value string, maxBytes int) bool {
+	if value == "" || len(value) > maxBytes || strings.TrimSpace(value) != value || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || isBidiControlRune(r) || r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalizeCliActionParams(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return json.RawMessage("{}"), nil
+	}
+	if len(trimmed) > maxCliActionParamsBytes {
+		return nil, ErrInvalid
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, ErrInvalid
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, ErrInvalid
+	}
+	canonical, err := json.Marshal(obj)
+	if err != nil || len(canonical) > maxCliActionParamsBytes {
+		return nil, ErrInvalid
+	}
+	return json.RawMessage(canonical), nil
+}
+
+func normalizeCliActionRequest(req CliActionConfirmationRequest) (CliActionConfirmationRequest, error) {
+	if !ValidCliActionCode(req.ActionCode) {
+		return CliActionConfirmationRequest{}, ErrInvalid
+	}
+	if len(req.Domain) == 0 || len(req.Domain) > maxCliActionDomainLen || !cliActionDomainPattern.MatchString(req.Domain) {
+		return CliActionConfirmationRequest{}, ErrInvalid
+	}
+	if !validOpaqueIdentifier(req.SponsorActorID, 128) {
+		return CliActionConfirmationRequest{}, ErrInvalid
+	}
+	if req.ComputerID != "" && !validOpaqueIdentifier(req.ComputerID, 128) {
+		return CliActionConfirmationRequest{}, ErrInvalid
+	}
+	if req.HostOwnerRequired && !validOpaqueIdentifier(req.SponsorAccountID, 128) {
+		return CliActionConfirmationRequest{}, ErrInvalid
+	}
+	if req.SponsorAccountID != "" && !validOpaqueIdentifier(req.SponsorAccountID, 128) {
+		return CliActionConfirmationRequest{}, ErrInvalid
+	}
+	if req.ExpectedStateVersion != "" {
+		if len(req.ExpectedStateVersion) > 256 || strings.TrimSpace(req.ExpectedStateVersion) != req.ExpectedStateVersion || !utf8.ValidString(req.ExpectedStateVersion) {
+			return CliActionConfirmationRequest{}, ErrInvalid
+		}
+		for _, r := range req.ExpectedStateVersion {
+			if r < 0x20 || r == 0x7f || isBidiControlRune(r) {
+				return CliActionConfirmationRequest{}, ErrInvalid
+			}
+		}
+	}
+	params, err := canonicalizeCliActionParams(req.Params)
+	if err != nil {
+		return CliActionConfirmationRequest{}, err
+	}
+	req.Params = params
+	return req, nil
+}
+
+func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
+	req, err := normalizeCliActionRequest(c.Request)
+	if err != nil {
+		return decisionDraft{}, err
+	}
+	digest, err := ComputeCliActionDigest(req)
+	if err != nil {
+		return decisionDraft{}, err
+	}
+	if req.ActionDigest != "" {
+		if !cliActionDigestPattern.MatchString(req.ActionDigest) ||
+			subtle.ConstantTimeCompare([]byte(digest), []byte(req.ActionDigest)) != 1 {
+			return decisionDraft{}, ErrInvalid
+		}
+	}
+	req.ActionDigest = digest
+
+	view := c.View
+	if view.CanRemember {
+		return decisionDraft{}, ErrInvalid
+	}
+	if view.RiskLevel != "high" && view.RiskLevel != "critical" {
+		return decisionDraft{}, ErrInvalid
+	}
+	if view.ActionCode == "" {
+		view.ActionCode = req.ActionCode
+	} else if view.ActionCode != req.ActionCode {
+		return decisionDraft{}, ErrInvalid
+	}
+	if view.Domain == "" {
+		view.Domain = req.Domain
+	} else if view.Domain != req.Domain {
+		return decisionDraft{}, ErrInvalid
+	}
+	if view.ActionDigest != "" {
+		if !cliActionDigestPattern.MatchString(view.ActionDigest) ||
+			subtle.ConstantTimeCompare([]byte(digest), []byte(view.ActionDigest)) != 1 {
+			return decisionDraft{}, ErrInvalid
+		}
+	}
+	view.ActionDigest = digest
+	view.AgentRationale = SanitizeCliActionRationale(view.AgentRationale)
+	view.TargetSummary = sanitizeCliActionPlainText(StripHostPaths(view.TargetSummary), maxCliActionTargetSummaryRunes)
+	if len(view.FrozenDiff) > maxCliActionDiffItems {
+		return decisionDraft{}, ErrInvalid
+	}
+	if len(view.FrozenDiff) > 0 {
+		diff := make([]CliActionDiffItem, 0, len(view.FrozenDiff))
+		for _, item := range view.FrozenDiff {
+			field := sanitizeCliActionPlainText(item.Field, maxCliActionDiffFieldRunes)
+			if field == "" {
+				return decisionDraft{}, ErrInvalid
+			}
+			diff = append(diff, CliActionDiffItem{
+				Field:  field,
+				Before: sanitizeCliActionPlainText(StripHostPaths(item.Before), maxCliActionDiffValueRunes),
+				After:  sanitizeCliActionPlainText(StripHostPaths(item.After), maxCliActionDiffValueRunes),
+			})
+		}
+		view.FrozenDiff = diff
+	}
+	view.CanRemember = false
+
+	return decisionDraft{
+		kind:     DecisionKindCliActionConfirmation,
+		text:     "Approval needed: " + cliActionConfirmationTitle(view),
+		request:  req,
+		view:     view,
+		lifetime: decisionTTL,
+	}, nil
+}
+
+func cliActionConfirmationTitle(view CliActionConfirmationView) string {
+	if view.TargetSummary != "" {
+		return truncateRunes("Confirm "+view.ActionCode+" - "+view.TargetSummary, 240)
+	}
+	return "Confirm action: " + view.ActionCode
+}
+
+func cliActionConfirmationNoticeText(decisionID string, view CliActionConfirmationView, status, comment string, result decisionStoredResult) string {
+	prefix := fmt.Sprintf("CLI action confirmation %s (%s): ", decisionID, view.ActionCode)
+	switch status {
+	case "succeeded":
+		text := prefix + "the sponsor approved it and TeamHub ran it."
+		if len(result.Data) > 0 && string(result.Data) != "null" {
+			text += "\nResult: " + truncateText(string(result.Data), 3000)
+		}
+		return text
+	case "failed":
+		return prefix + "the sponsor approved it, but it did not run: " + result.Outcome + "\nNothing was changed by this call."
+	case "unknown":
+		return prefix + "the sponsor approved it, but its result is unknown: " + result.Outcome + "\nCheck the target before submitting it again."
+	case "denied":
+		return deniedNotice(prefix+"the sponsor denied it, so it did not run.", comment)
+	default:
+		return prefix + "nobody decided it before the card expired, so it did not run."
+	}
+}
+
+// reusePendingCliActionConfirmation returns an identical pending
+// cli_action_confirmation card in the same Room so repeated calls do not flood
+// the Sponsor's chat or Needs You inbox.
+func reusePendingCliActionConfirmation(
+	ctx context.Context, tx pgx.Tx, queries *store.Queries,
+	tenantID, roomID, agentActorID, deciderActorID, actionDigest, alterEgoTaskID string,
+) (CreateResult, bool, error) {
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "cli-action-confirmation|"+agentActorID+"|"+actionDigest); err != nil {
+		return CreateResult{}, false, err
+	}
+	var (
+		pending   CreateResult
+		expiresAt pgtype.Timestamptz
+	)
+	err := tx.QueryRow(ctx, `SELECT message_id, id, expires_at FROM decisions
+ WHERE tenant_id=$1 AND requested_by_actor_id=$2 AND decider_actor_id=$3
+   AND kind='cli_action_confirmation' AND request->>'action_digest'=$4
+   AND room_id=$5 AND status='pending' AND expires_at>clock_timestamp()
+   AND alter_ego_task_id IS NOT DISTINCT FROM $6
+ ORDER BY created_at DESC LIMIT 1`,
+		tenantID, agentActorID, deciderActorID, actionDigest, roomID, optionalText(alterEgoTaskID),
+	).Scan(&pending.MessageID, &pending.DecisionID, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CreateResult{}, false, nil
+	}
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	if expiresAt.Valid {
+		exp := expiresAt.Time.UTC()
+		pending.ExpiresAt = &exp
+	}
+	pending.Status, pending.Replay = http.StatusOK, true
+	return pending, true, nil
+}
+
+// VerifyCliActionExecutionOwnership re-verifies in PostgreSQL that
+// sponsorActorID is still the active Sponsor of agentActorID in tenantID, and
+// when computerID is set, that the local_computers row still belongs to
+// tenantID and sponsorActorID and is not removed.
+func (s *Service) VerifyCliActionExecutionOwnership(
+	ctx context.Context,
+	tenantID, agentActorID, sponsorActorID, computerID string,
+) error {
+	if s == nil || s.pool == nil ||
+		strings.TrimSpace(tenantID) == "" ||
+		strings.TrimSpace(agentActorID) == "" ||
+		strings.TrimSpace(sponsorActorID) == "" {
+		return ErrForbidden
+	}
+	var actualSponsor string
+	err := s.pool.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
+ WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
+		agentActorID, tenantID).Scan(&actualSponsor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare([]byte(actualSponsor), []byte(sponsorActorID)) != 1 {
+		return ErrForbidden
+	}
+	if strings.TrimSpace(computerID) == "" {
+		return nil
+	}
+	var (
+		ownerActorID string
+		status       string
+	)
+	err = s.pool.QueryRow(ctx, `SELECT owner_actor_id, status FROM local_computers
+ WHERE computer_id=$1 AND owner_tenant_id=$2 AND removed_at IS NULL`,
+		computerID, tenantID).Scan(&ownerActorID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+	if status == "removed" || subtle.ConstantTimeCompare([]byte(ownerActorID), []byte(sponsorActorID)) != 1 {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, *time.Time, error) {
+	var (
+		id        string
+		expiresAt pgtype.Timestamptz
+	)
+	err := tx.QueryRow(ctx, `SELECT id, expires_at FROM decisions WHERE message_id=$1`, messageID).Scan(&id, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, ErrIdempotencyConflict
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if expiresAt.Valid {
+		exp := expiresAt.Time.UTC()
+		return id, &exp, nil
+	}
+	return id, nil, nil
+}

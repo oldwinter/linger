@@ -69,23 +69,14 @@ func AllowsRoomTarget(authority Authorization, roomID string) bool {
 const TaskContextForbiddenMessage = "A Task cannot send messages, create Documents, Rooms or Tasks, or manage Tasks. " +
 	"In a Task, put what the Meta needs into your final reply and write files to ./playground/<taskId>/"
 
-// taskContextBlocked lists what a Task Context may not do: only its Meta
-// speaks and publishes; the AlterEgo reports through its final reply.
-func taskContextBlocked(tool string) bool {
-	switch tool {
-	case "send_message", "send_message_sequence", "send_direct_message", "hand_off_to_room", "send_emoji", "ask_user", "show_fragment",
-		"create_document", "create_room", "create_team_md",
-		"create_task", "check_task", "send_task", "stop_task", "update_task", "dispatch_agent",
-		"list_proactive_subscriptions", "drop_proactive_subscription",
-		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
-		"update_look_around_config", "trigger_look_around_run",
-		"export_agent_package", "import_agent_package",
-		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export",
-		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown",
-		"allow_external_asker", "revoke_external_asker", "upsert_external_channel_binding", "delete_external_channel_binding", "leave_external_thread":
+// taskContextBlocked reports whether a Task Context AlterEgo is forbidden from
+// running action. Unregistered actions fail closed.
+func taskContextBlocked(action string) bool {
+	policy, ok := LookupActionPolicy(action)
+	if !ok {
 		return true
 	}
-	return false
+	return policyTaskContextBlocked(policy)
 }
 
 // A target selects a business resource. It never contributes authority.
@@ -306,7 +297,20 @@ func (s *Service) checkActionConfiguredForAccount(ctx context.Context, tenantID,
 }
 
 func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action string) (Authorization, error) {
-	if !businessAction(action) {
+	return authorizeAgentPrincipalWithLookup(ctx, tx, token, action, LookupActionPolicy)
+}
+
+func authorizeAgentPrincipalWithLookup(
+	ctx context.Context,
+	tx pgx.Tx,
+	token, action string,
+	lookup func(string) (ActionPolicy, bool),
+) (Authorization, error) {
+	if lookup == nil {
+		return Authorization{}, ErrForbidden
+	}
+	policy, ok := lookup(action)
+	if !ok || ValidateActionPolicy(action, policy) != nil {
 		return Authorization{}, ErrForbidden
 	}
 	p, err := agentcredential.AuthenticateInTx(ctx, tx, token)
@@ -381,7 +385,7 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 			return Authorization{}, ErrForbidden
 		}
 	case "thread":
-		if !commentAction(action) {
+		if !policy.CommentAction {
 			return Authorization{}, ErrForbidden
 		}
 		// Resolve and authorize the thread's Document in this transaction. A
@@ -401,7 +405,7 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
  WHERE document.id=$2 AND document.tenant_id=$3 AND document.status='active'
  AND (EXISTS(SELECT 1 FROM resolve_agent_document_access_v2($1,$2) access
  WHERE access.tenant_id=$3 AND access.actor_id=$4 AND access.can_read)
- OR ($5 AND document_comment_agent_readable($3,$2,$4)))`, p.AgentID, target.ID, p.TenantID, p.AgentActorID, commentAction(action)).Scan(&allowed)
+ OR ($5 AND document_comment_agent_readable($3,$2,$4)))`, p.AgentID, target.ID, p.TenantID, p.AgentActorID, policy.CommentAction).Scan(&allowed)
 		if err == nil {
 			i.DocumentID = target.ID
 		}
@@ -414,20 +418,11 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 	if err != nil {
 		return Authorization{}, err
 	}
-	if err := enforceStage1LegacyRunBinding(ctx, tx, &i, action); err != nil {
+	if err := enforceStage1LegacyRunBinding(ctx, tx, &i, action, policy); err != nil {
 		return Authorization{}, err
 	}
-	if !validPolicyMode(i.PolicyMode) {
-		return Authorization{}, ErrForbidden
-	}
-	if i.PolicyMode == agentcredential.PolicyModeReadOnlySweep && !ReadOnlySweepAllowedAction(ctx, action) {
-		return Authorization{}, ErrReadOnlySweepForbidden
-	}
-	if i.ParticipantTaskID != "" && taskContextBlocked(action) {
-		return Authorization{}, ErrTaskContextForbidden
-	}
-	if i.ExternalAttribution.ExternalNonOwner && externalNonOwnerBlockedAction(action) {
-		return Authorization{}, ErrExternalNonOwnerForbidden
+	if err := enforceActionPolicy(ctx, i, action, policy); err != nil {
+		return Authorization{}, err
 	}
 	// Delegated Tasks and specialist Agent dispatch belong to the caller's Room Context.
 	if (action == "create_task" || action == "check_task" || action == "send_task" || action == "stop_task" || action == "update_task" || action == "dispatch_agent") &&
@@ -441,36 +436,23 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 			return Authorization{}, err
 		}
 	}
-	if connectedAppAction(action) {
+	if connectedAppAction(action) || policy.Tier != ActionTierLegacy {
 		i.SponsorAccountID, err = resolveSponsorAccountID(ctx, store.New(tx), p.TenantID, p.SponsorActorID)
 		if err != nil {
 			return Authorization{}, err
 		}
 	}
-	if !businessCapability(i, action) || (knowledge && p.UserArtifactOwnerActorID == "") {
+	if !businessCapabilityForPolicy(i, action, policy) || (knowledge && p.UserArtifactOwnerActorID == "") {
 		return Authorization{}, ErrForbidden
 	}
 	return i, nil
 }
 
-// This is an API action allowlist, not a transport inventory. Each owning
+// This is an API action allowlist backed by ActionPolicyTable. Each owning
 // service independently enforces the action's current permissions.
 func businessAction(action string) bool {
-	switch action {
-	case "apply_document_semantic_mutation", "ask_user", "check_task", "create_document", "create_task", "create_room", "create_routine", "create_team_md", "delete_routine", "enable_routine", "get_document_comment_thread", "hand_off_to_room", "list_agent_templates", "list_available_agents", "list_routines", "pause_routine", "replace_document_comment_text", "reply_document_comment", "run_routine", "send_direct_message", "send_emoji", "send_message", "send_message_sequence", "send_task", "show_fragment", "stop_task", "update_routine", "update_task", "upload_artifact_tree", "upload_artifacts",
-		"add_room_member", "create_agent", "dispatch_agent", "get_agent", "update_agent", "export_agent_package", "import_agent_package", "list_connected_apps", "search_app_tools", "execute_app_tool", "manage_auto_reminders",
-		"get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile",
-		"request_browser_connection", "read_computer_permissions", "request_computer_permission", "web_search", "list_mcp_servers", "generate_local_media",
-		"record_shadow_divergence", "act_under_mandate", "list_proactive_subscriptions", "drop_proactive_subscription", "ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
-		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
-		"get_look_around_config", "update_look_around_config", "trigger_look_around_run", "list_look_around_suggestions", "create_look_around_suggestion",
-		"list_subscription_accounts", "add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown", "read_subscription_accounts_usage",
-		"list_external_askers", "allow_external_asker", "revoke_external_asker",
-		"list_external_channel_bindings", "upsert_external_channel_binding", "delete_external_channel_binding",
-		"list_external_conversation_links", "leave_external_thread", "prepare_external_reply":
-		return true
-	}
-	return knowledgeAction(action)
+	_, ok := LookupActionPolicy(action)
+	return ok
 }
 
 // Knowledge actions read the Agent owner's personal knowledge and tracking items.
@@ -483,14 +465,18 @@ func knowledgeAction(action string) bool {
 	return false
 }
 
-func commentAction(action string) bool {
-	return action == "get_document_comment_thread" || action == "reply_document_comment" || action == "replace_document_comment_text"
-}
-
 // Admit actions using the current Agent type and resolved resource role.
 // Target is only request shape; ParticipantTaskID comes from current database membership.
 func businessCapability(i Authorization, action string) bool {
-	if i.Principal == nil || !businessAction(action) {
+	policy, ok := LookupActionPolicy(action)
+	if !ok {
+		return false
+	}
+	return businessCapabilityForPolicy(i, action, policy)
+}
+
+func businessCapabilityForPolicy(i Authorization, action string, policy ActionPolicy) bool {
+	if i.Principal == nil || ValidateActionPolicy(action, policy) != nil {
 		return false
 	}
 	if i.AgentType != "general" && i.AgentType != "anotherme" {
@@ -503,12 +489,27 @@ func businessCapability(i Authorization, action string) bool {
 		if action == "call_herdr_core" {
 			return i.Target.Kind != "document"
 		}
-		if !ReadOnlySweepAllowedAction(context.Background(), action) {
+		if !policyReadOnlySweepAllowed(context.Background(), action, policy) {
 			return false
 		}
 	}
-	if i.ExternalAttribution.ExternalNonOwner && externalNonOwnerBlockedAction(action) {
+	if i.ExternalAttribution.ExternalNonOwner && policyExternalNonOwnerBlocked(policy) {
 		return false
+	}
+	if i.ParticipantTaskID != "" && policyTaskContextBlocked(policy) {
+		return false
+	}
+	if policy.Tier == ActionTierB && i.AgentType != "anotherme" {
+		return false
+	}
+	if !policy.GeneralAgentAllowed && i.AgentType != "anotherme" {
+		return false
+	}
+	if policy.Tier != ActionTierLegacy {
+		if policy.CommentAction {
+			return i.Target.Kind == "document"
+		}
+		return i.Target.Kind != "document"
 	}
 	switch action {
 	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "export_agent_package", "import_agent_package":

@@ -33,6 +33,7 @@ type CreateResult struct {
 	Replay     bool
 	MessageID  string
 	DecisionID string
+	ExpiresAt  *time.Time
 }
 
 type Service struct {
