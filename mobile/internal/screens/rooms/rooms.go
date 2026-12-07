@@ -57,6 +57,10 @@ type Controller struct {
 	selectedPeers            map[string]bool
 	creatingRoom             bool
 	inlineNotice             string
+	inlineUndoRoomID         string
+	inlineUndoRoomName       string
+	archivedExpanded         bool
+	archiveBusyRoomID        string
 	orgMenuOpen              bool
 	orgVisibleUnpinnedIDs    []string
 	manageSectionsOpen       bool
@@ -467,6 +471,8 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 	ctl.mu.Lock()
 	filter := ctl.filter
 	notice := ctl.inlineNotice
+	undoRoomID := ctl.inlineUndoRoomID
+	undoRoomName := ctl.inlineUndoRoomName
 	ctl.mu.Unlock()
 
 	scroll := ui.Scroll(c).FillWidth().Grow(1).Basis(0)
@@ -506,11 +512,28 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				})
 			}
 			if notice != "" {
-				components.StatusBanner(c, components.ToneSuccess, notice, i18n.T("common.ok"), func() {
+				actionLbl := i18n.T("common.ok")
+				onAction := func() {
 					ctl.mu.Lock()
 					ctl.inlineNotice = ""
+					ctl.inlineUndoRoomID = ""
+					ctl.inlineUndoRoomName = ""
 					ctl.mu.Unlock()
-				})
+				}
+				if undoRoomID != "" {
+					actionLbl = i18n.T("rooms.action.undo")
+					rid, rname := undoRoomID, undoRoomName
+					onAction = func() {
+						components.HapticLight()
+						ctl.mu.Lock()
+						ctl.inlineNotice = ""
+						ctl.inlineUndoRoomID = ""
+						ctl.inlineUndoRoomName = ""
+						ctl.mu.Unlock()
+						ctl.setRoomArchiveAsync(rid, rname, false, false)
+					}
+				}
+				components.StatusBanner(c, components.ToneSuccess, notice, actionLbl, onAction)
 			}
 
 			if snap.ActiveHost == nil && len(snap.Rooms) == 0 {
@@ -527,6 +550,14 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 			// Precompute visible sections so the Organize toolbar button can seed
 			// manual_order cleanly from the current visible room order.
 			sections := buildVisibleRoomSections(snap, filter, ctl.roomSearchQuery)
+			_, allArchivedRooms := state.PartitionArchivedRooms(snap.Rooms)
+			searching := strings.TrimSpace(ctl.roomSearchQuery) != ""
+			var visibleArchivedRooms []api.RoomListItem
+			if searching {
+				visibleArchivedRooms = filterRoomsByQuery(allArchivedRooms, ctl.roomSearchQuery)
+			} else if filter == 0 {
+				visibleArchivedRooms = allArchivedRooms
+			}
 			var visibleUnpinnedIDs []string
 			totalVisibleRooms := 0
 			for _, sec := range sections {
@@ -627,7 +658,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 			// Non-default sort mode status indicator with one-tap reset.
 			ctl.renderActiveSortModeBar(c, snap.RoomOrganization)
 
-			if totalVisibleRooms == 0 && len(sections) == 0 {
+			if totalVisibleRooms == 0 && len(sections) == 0 && len(visibleArchivedRooms) == 0 {
 				components.EmptyState(c, theme.IconRooms, i18n.T("rooms.empty_filtered_title"),
 					i18n.T("rooms.empty_filtered_body"), i18n.T("rooms.show_all"), func() {
 						ctl.SetFilter(0)
@@ -836,9 +867,223 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 						})
 					})
 				}
+				if len(visibleArchivedRooms) > 0 {
+					ctl.renderArchivedRoomsSection(c, snap, visibleArchivedRooms, selectedRoomID, inSplitPane, searching)
+				}
 			})
 		})
 	})
+}
+
+func (ctl *Controller) renderArchivedRoomsSection(
+	c *ui.Context,
+	snap state.Snapshot,
+	archivedRooms []api.RoomListItem,
+	selectedRoomID string,
+	inSplitPane bool,
+	forceExpanded bool,
+) {
+	if len(archivedRooms) == 0 {
+		return
+	}
+	t := c.Theme()
+	ex := theme.Extra(t)
+	ctl.mu.Lock()
+	expanded := ctl.archivedExpanded || forceExpanded
+	busyRoomID := ctl.archiveBusyRoomID
+	ctl.mu.Unlock()
+
+	toggleLabel := i18n.Tf("rooms.archived_section_toggle", map[string]any{"count": len(archivedRooms)})
+	ui.Column(c.Key("sec_archived")).FillWidth().Gap(4).Padding(4, 0, 0, 0).Children(func() {
+		chev := theme.IconChevronRight
+		if expanded {
+			chev = theme.IconChevronDown
+		}
+		hdr := ui.Row(c.Key("sec_archived_toggle")).FillWidth().MinHeight(theme.TouchTarget).Padding(4, 6).Radius(10).
+			AlignItems(ui.Center).Gap(6).Role(ui.RoleButton).Label(toggleLabel)
+		if hdr.Pressed() {
+			hdr.Background(ex.MutedBg.Alpha(0.75))
+		}
+		hdr.Children(func() {
+			theme.IconBox(c, 13, ex.TextSubtle, chev)
+			theme.IconBox(c, 14, ex.TextSubtle, theme.IconIssueArchived)
+			ui.Text(c, toggleLabel).FontSize(12.5).FontWeight(600).TextColor(t.TextMuted).NoWrap().MaxLines(1).Grow(1).Basis(0)
+		})
+		if hdr.Clicked() {
+			components.HapticLight()
+			ctl.mu.Lock()
+			ctl.archivedExpanded = !ctl.archivedExpanded
+			ctl.mu.Unlock()
+		}
+		if !expanded {
+			return
+		}
+		components.GroupedCard(c, func() {
+			for idx, rm := range archivedRooms {
+				rm := rm
+				if idx > 0 {
+					components.InsetDivider(c, 68)
+				}
+				displayName := roomDisplayName(rm)
+				selected := inSplitPane && selectedRoomID == rm.ID
+				rowBg := t.Surface
+				if selected {
+					rowBg = ex.BrandTint
+				}
+				ui.Row(c.Key("archived_"+rm.ID)).FillWidth().Background(rowBg).AlignItems(ui.Center).Padding(4, 8, 4, 12).Gap(8).Children(func() {
+					tapRow := ui.Row(c.Key("archived_open_" + rm.ID)).Grow(1).Basis(0).MinHeight(54).AlignItems(ui.Center).Gap(10).
+						Role(ui.RoleButton).Label(i18n.Tf("rooms.archived_a11y_row", map[string]any{"name": displayName}))
+					if tapRow.Pressed() {
+						tapRow.Background(t.SurfacePressed)
+					}
+					tapRow.Children(func() {
+						renderRoomAvatarMosaic(c, rm, false, nil, rowBg)
+						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, displayName).FontSize(14.5).FontWeight(600).TextColor(t.TextMuted).MaxLines(1).Grow(1).Basis(0)
+								components.StatusPill(c, i18n.T("rooms.archived_badge"), components.ToneNeutral)
+							})
+							if rm.LatestMessage != nil && strings.TrimSpace(rm.LatestMessage.RawMessage) != "" {
+								ui.Text(c, rm.LatestMessage.Author.DisplayName+": "+rm.LatestMessage.RawMessage).
+									FontSize(12.5).TextColor(ex.TextSubtle).MaxLines(1)
+							}
+						})
+					})
+					if tapRow.Clicked() {
+						components.HapticLight()
+						ctl.selectRoom(rm.ID, inSplitPane)
+					}
+					if canManageRoomArchive(snap, &rm, nil) {
+						restoreBtn := components.CompactSecondaryButton(c, i18n.T("rooms.action.restore"), nil, busyRoomID == rm.ID)
+						restoreBtn.Label(i18n.Tf("rooms.archived_restore_a11y", map[string]any{"name": displayName}))
+						if restoreBtn.Clicked() {
+							components.HapticLight()
+							ctl.setRoomArchiveAsync(rm.ID, displayName, false, false)
+						}
+					}
+				})
+			}
+		})
+	})
+}
+
+func (ctl *Controller) setRoomArchiveAsync(roomID, roomName string, archived, closeInspector bool) {
+	if strings.TrimSpace(roomID) == "" {
+		return
+	}
+	ctl.mu.Lock()
+	ctl.archiveBusyRoomID = roomID
+	if closeInspector || ctl.inspectorRoomID == roomID {
+		ctl.inspBusy = true
+		ctl.inspError = ""
+	}
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+
+	go func() {
+		_, err := ctl.store.SetRoomArchive(context.Background(), roomID, archived)
+		ctl.store.EnqueueUI(func() {
+			ctl.mu.Lock()
+			if ctl.archiveBusyRoomID == roomID {
+				ctl.archiveBusyRoomID = ""
+			}
+			if closeInspector || ctl.inspectorRoomID == roomID {
+				ctl.inspBusy = false
+			}
+			if err != nil {
+				msg := api.PresentError(err)
+				if ctl.inspectorRoomID == roomID {
+					ctl.inspError = msg
+				}
+				ctl.mu.Unlock()
+				ctl.store.SetTransientError(msg)
+				return
+			}
+			label := strings.TrimSpace(roomName)
+			if label == "" {
+				label = roomID
+			}
+			if archived {
+				ctl.inlineNotice = i18n.Tf("rooms.toast_archived", map[string]any{"name": label})
+				ctl.inlineUndoRoomID = roomID
+				ctl.inlineUndoRoomName = label
+			} else {
+				ctl.inlineNotice = i18n.Tf("rooms.toast_restored", map[string]any{"name": label})
+				ctl.inlineUndoRoomID = ""
+				ctl.inlineUndoRoomName = ""
+			}
+			if closeInspector {
+				ctl.inspectorOpen = false
+			}
+			ctl.mu.Unlock()
+			if archived {
+				ctl.store.SetStatusMessage(i18n.Tf("rooms.toast_archived", map[string]any{"name": label}))
+			} else {
+				ctl.store.SetStatusMessage(i18n.Tf("rooms.toast_restored", map[string]any{"name": label}))
+			}
+		})
+	}()
+}
+
+func findRoomByID(snap state.Snapshot, roomID string) *api.RoomListItem {
+	for i := range snap.Rooms {
+		if snap.Rooms[i].ID == roomID {
+			rm := snap.Rooms[i]
+			return &rm
+		}
+	}
+	return nil
+}
+
+func roomDisplayName(rm api.RoomListItem) string {
+	if rm.Kind == "direct" && rm.DirectPeer != nil && strings.TrimSpace(rm.DirectPeer.DisplayName) != "" {
+		return rm.DirectPeer.DisplayName
+	}
+	return rm.Name
+}
+
+func currentActorIDForTenant(snap state.Snapshot) string {
+	if snap.Identity == nil || len(snap.Identity.Actors) == 0 {
+		return ""
+	}
+	for _, a := range snap.Identity.Actors {
+		if snap.TenantID != "" && a.TenantID == snap.TenantID {
+			return a.ID
+		}
+	}
+	return snap.Identity.Actors[0].ID
+}
+
+func isActiveSideChat(rm *api.RoomListItem) bool {
+	if rm == nil || rm.SideChatOfRoomID == nil || strings.TrimSpace(*rm.SideChatOfRoomID) == "" {
+		return false
+	}
+	return rm.DirectPeerActive == nil || *rm.DirectPeerActive
+}
+
+func isCurrentActorRoomOwner(snap state.Snapshot, rm *api.RoomListItem, members []api.RoomMember) bool {
+	myID := currentActorIDForTenant(snap)
+	if myID != "" && len(members) > 0 {
+		for _, m := range members {
+			if m.Actor.ID == myID {
+				return m.Role == "owner"
+			}
+		}
+	}
+	if rm != nil && rm.Kind == "direct" && rm.DirectPeerActive != nil && !*rm.DirectPeerActive {
+		return true
+	}
+	if rm != nil && myID != "" && rm.CreatedBy.ID == myID {
+		return true
+	}
+	return false
+}
+
+func canManageRoomArchive(snap state.Snapshot, rm *api.RoomListItem, members []api.RoomMember) bool {
+	if rm == nil || isActiveSideChat(rm) || !api.IsArchivableRoom(rm.Kind, rm.DirectPeerActive) {
+		return false
+	}
+	return isCurrentActorRoomOwner(snap, rm, members)
 }
 
 func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool, bgTasks []api.TenantRunningTask, haloBg ui.Color) {
@@ -907,7 +1152,7 @@ func (ctl *Controller) viewCatchUpSheet(c *ui.Context, snap state.Snapshot) {
 	}, func() {
 		var unread []api.RoomListItem
 		for _, rm := range snap.Rooms {
-			if rm.UnreadMessageCount > 0 {
+			if rm.ArchivedAt == nil && rm.Kind != "thread" && rm.UnreadMessageCount > 0 {
 				unread = append(unread, rm)
 			}
 		}
@@ -1174,7 +1419,7 @@ func buildVisibleRoomSections(snap state.Snapshot, filter int, query string) []s
 func filterRoomsByTab(rooms []api.RoomListItem, snap state.Snapshot, filter int) []api.RoomListItem {
 	out := make([]api.RoomListItem, 0, len(rooms))
 	for _, rm := range rooms {
-		if rm.Kind == "thread" {
+		if rm.Kind == "thread" || rm.ArchivedAt != nil {
 			continue
 		}
 		switch filter {
@@ -1224,6 +1469,9 @@ func filterRoomsByQuery(rooms []api.RoomListItem, query string) []api.RoomListIt
 func countUnreadRooms(rooms []api.RoomListItem) int {
 	n := 0
 	for _, rm := range rooms {
+		if rm.ArchivedAt != nil || rm.Kind == "thread" {
+			continue
+		}
 		if rm.UnreadMessageCount > 0 {
 			n++
 		}
