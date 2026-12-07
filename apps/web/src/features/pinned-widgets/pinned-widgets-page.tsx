@@ -225,6 +225,7 @@ export function PinnedWidgetsPage() {
       ) : null}
       {desktopState.available && desktopState.items.length > 0 ? (
         <Button
+          data-voice-close
           disabled={closingAll}
           onClick={() => void handleCloseAllFloating()}
           size="compact"
@@ -270,6 +271,7 @@ export function PinnedWidgetsPage() {
           <button
             aria-label={t(commonMessages.close)}
             className="inline-flex size-6 shrink-0 items-center justify-center rounded-md opacity-75 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-close
             onClick={() => setBanner(null)}
             type="button"
           >
@@ -797,6 +799,7 @@ function PinnedWidgetCardTile({
         <div className="flex flex-wrap items-center gap-1.5">
           {desktopAvailable ? (
             <Button
+              data-voice-close={isFloating ? "" : undefined}
               disabled={busy !== null}
               onClick={() => void handleToggleFloat()}
               size="compact"
@@ -811,6 +814,7 @@ function PinnedWidgetCardTile({
           {confirmingRemove ? (
             <div className="flex items-center gap-1">
               <Button
+                data-voice-risk="never"
                 disabled={busy !== null}
                 onClick={() => void handleRemove()}
                 size="compact"
@@ -831,6 +835,7 @@ function PinnedWidgetCardTile({
             </div>
           ) : (
             <Button
+              data-voice-risk="never"
               disabled={busy !== null}
               onClick={() => setConfirmingRemove(true)}
               size="compact"

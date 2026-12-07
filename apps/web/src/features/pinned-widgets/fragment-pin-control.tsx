@@ -370,6 +370,7 @@ function ConnectedFragmentPinControl({
                 : "border-app-border/70 bg-app-surface/90 text-app-muted hover:bg-app-hover hover:text-app-ink",
             )}
             data-testid="fragment-desktop-float-button"
+            data-voice-close={isFloating ? "" : undefined}
             disabled={busyAction !== null}
             onClick={() => void handleDesktopFloat()}
             title={t(isFloating ? m.closeFloatingWindow : m.floatOnDesktop)}

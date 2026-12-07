@@ -275,6 +275,8 @@ export function AgentPackageTrialModal({
               </Button>
             ) : null}
             <Button
+              data-voice-close
+              data-voice-risk="never"
               onClick={onClose}
               size="compact"
               tone="secondary"
@@ -484,6 +486,7 @@ export function AgentPackageTrialModal({
           />
           <Button
             className="shrink-0"
+            data-voice-risk="never"
             disabled={busy || trialComplete || !draft.trim()}
             size="compact"
             tone="primary"
