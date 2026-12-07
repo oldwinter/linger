@@ -6026,7 +6026,9 @@ function run() {
 var readMacPasteboardChangeCount = func(ctx context.Context) (int64, error) {
 	readCtx, cancel := context.WithTimeout(ctx, pasteboardTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(readCtx, "/usr/bin/osascript", "-l", "JavaScript", "-e", pasteboardChangeCountScript).Output()
+	cmd := exec.CommandContext(readCtx, "/usr/bin/osascript", "-l", "JavaScript", "-e", pasteboardChangeCountScript)
+	process.Prepare(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return 0, err
 	}
