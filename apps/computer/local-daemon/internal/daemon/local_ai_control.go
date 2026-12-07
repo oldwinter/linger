@@ -104,6 +104,7 @@ type LocalAiController struct {
 	overrides             []approvedDecisionOverride
 	decisionSeq           uint64
 	localMedia            *LocalMediaService
+	externalGateway       *ExternalGatewayService
 	localModelsSnapshot   func() *wire.LocalModelsSnapshot
 	onAirlockPolicyChange func()
 	classifierTimeout     time.Duration
@@ -521,8 +522,22 @@ func (c *LocalAiController) SetLocalMedia(svc *LocalMediaService) {
 	c.localMedia = svc
 }
 
+// SetExternalGateway attaches the Daemon's orthogonal local gateway service so
+// local_gateway_* commands execute over local_ai_control.
+func (c *LocalAiController) SetExternalGateway(svc *ExternalGatewayService) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.externalGateway = svc
+}
+
 // Execute runs one validated local_ai_control action and returns its JSON payload.
 func (c *LocalAiController) Execute(action string, rawPayload json.RawMessage) (map[string]any, error) {
+	return c.ExecuteContext(context.Background(), action, rawPayload)
+}
+
+// ExecuteContext runs one validated local_ai_control action using ctx for
+// bounded loopback gateway probes.
+func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, rawPayload json.RawMessage) (map[string]any, error) {
 	switch action {
 	case "mesh_status":
 		return c.meshStatus(), nil
@@ -585,6 +600,26 @@ func (c *LocalAiController) Execute(action string, rawPayload json.RawMessage) (
 		svc := c.localMedia
 		c.mu.RUnlock()
 		return svc.StatusPayload(), nil
+	case "local_gateway_status":
+		c.mu.RLock()
+		svc := c.externalGateway
+		c.mu.RUnlock()
+		return svc.StatusPayload(ctx, rawPayload)
+	case "local_gateway_models":
+		c.mu.RLock()
+		svc := c.externalGateway
+		c.mu.RUnlock()
+		return svc.ModelsPayload(ctx)
+	case "local_gateway_takeover":
+		c.mu.RLock()
+		svc := c.externalGateway
+		c.mu.RUnlock()
+		return svc.TakeoverPayload(ctx, rawPayload)
+	case "local_gateway_restore":
+		c.mu.RLock()
+		svc := c.externalGateway
+		c.mu.RUnlock()
+		return svc.RestorePayload(ctx)
 	default:
 		return nil, errors.New("unsupported local_ai_control action")
 	}
@@ -920,8 +955,13 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 		return sendFailed("LOCAL_AI_CONTROL_UNSUPPORTED", "Local AI control is not enabled on this Computer.", false)
 	}
 
-	result, err := d.localAiControl.Execute(request.Action, request.Payload)
+	result, err := d.localAiControl.ExecuteContext(ctx, request.Action, request.Payload)
 	if err != nil {
+		var gwErr *ExternalGatewayActionError
+		if errors.As(err, &gwErr) {
+			slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", gwErr.Code)
+			return sendFailed(gwErr.Code, gwErr.Message, gwErr.Retryable)
+		}
 		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "error", err)
 		return sendFailed("LOCAL_AI_CONTROL_INVALID", err.Error(), false)
 	}

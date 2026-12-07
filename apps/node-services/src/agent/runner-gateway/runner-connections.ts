@@ -659,6 +659,7 @@ export class RunnerConnections {
               "local_models_kit_current_engines",
               "local_models_engine_upgrade",
               "byok_concurrency",
+              "local_gateway_v1",
             ],
           }
         : {}),

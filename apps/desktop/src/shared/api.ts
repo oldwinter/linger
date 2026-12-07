@@ -475,6 +475,55 @@ export interface LingerDesktopApi {
   readonly screenRecall?: DesktopScreenRecallApi;
   // Isolated zero-preload floating windows for personal pinned live cards (max 3).
   readonly pinnedCards?: DesktopPinnedCardsApi;
+  readonly localGateway?: DesktopLocalGatewayApi;
+}
+
+export interface DesktopLocalGatewayDisclosure {
+  readonly id: "posthog_telemetry" | "macos_keychain_discovery" | "auto_update";
+  readonly title: string;
+  readonly summary: string;
+}
+
+export interface DesktopLocalGatewayInstallSpec {
+  readonly sponsorConfirmationRequired: true;
+  readonly homebrewCask: "homebrew/cask/magpie";
+  readonly homebrewCommand: readonly [
+    "brew",
+    "install",
+    "--cask",
+    "homebrew/cask/magpie",
+  ];
+  readonly releasesUrl: "https://github.com/yetone/magpie-releases";
+  readonly shellPipeAllowed: false;
+  readonly disclosures: readonly DesktopLocalGatewayDisclosure[];
+}
+
+export interface DesktopLocalGatewayInstallRequest {
+  readonly method: "homebrew_cask" | "open_releases";
+  readonly sponsorConfirmed: boolean;
+  readonly acknowledgedDisclosures: readonly string[];
+}
+
+export interface DesktopLocalGatewayInstallResult {
+  readonly ok: boolean;
+  readonly method: "homebrew_cask" | "open_releases";
+  readonly status:
+    | "installed"
+    | "opened_releases"
+    | "cancelled"
+    | "rejected"
+    | "unsupported_platform"
+    | "failed";
+  readonly code?: string;
+  readonly message: string;
+  readonly releasesUrl: "https://github.com/yetone/magpie-releases";
+}
+
+export interface DesktopLocalGatewayApi {
+  getInstallSpec(): Promise<DesktopLocalGatewayInstallSpec>;
+  installMagpie(
+    request: DesktopLocalGatewayInstallRequest,
+  ): Promise<DesktopLocalGatewayInstallResult>;
 }
 
 export interface DesktopAmbientSentinelApi {
@@ -688,4 +737,6 @@ export const IPC = {
   pinnedCardsClose: "pinned-cards.close",
   pinnedCardsCloseAll: "pinned-cards.close-all",
   pinnedCardsStateEvent: "pinned-cards.state.event",
+  localGatewayGetInstallSpec: "local-gateway.get-install-spec",
+  localGatewayInstallMagpie: "local-gateway.install-magpie",
 } as const;

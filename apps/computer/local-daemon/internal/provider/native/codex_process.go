@@ -66,6 +66,7 @@ type codexProcess struct {
 	home       string
 	executable string
 	pathEnv    string
+	envDigest  string
 	configArgs []string
 	// withoutWebTools records that web_search was launched disabled.
 	withoutWebTools bool
@@ -180,6 +181,7 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 		stdout:    stdoutR, stderrR: stderrR, release: release,
 		baseLog: logger,
 		key:     key, home: home, executable: executable, pathEnv: profile.Env["PATH"],
+		envDigest:       codexEnvDigest(profile.Env),
 		configArgs:      codexLaunchConfigArgs(profile, spec, home, slog.New(slog.DiscardHandler)),
 		withoutWebTools: spec.WithoutNativeWebTools,
 		readOnlySweep:   spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep,

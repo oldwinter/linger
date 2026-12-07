@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +59,8 @@ var (
 	ErrExternalGatewayProxyClosed = errors.New("external gateway proxy is closed")
 	// ErrExternalGatewayLeaseLimit is returned when active operation leases reach the safety cap.
 	ErrExternalGatewayLeaseLimit = errors.New("external gateway proxy active lease limit reached")
+	// ErrExternalGatewaySelfLoop is returned when UpstreamPort matches the proxy's own bound port.
+	ErrExternalGatewaySelfLoop = errors.New("external gateway upstream port cannot match proxy listening port")
 )
 
 type extgwContextKey int
@@ -311,6 +314,13 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 	}
 	boundAddr := listener.Addr().String()
 	_, boundPort, _ := net.SplitHostPort(boundAddr)
+	if strconv.Itoa(port) == boundPort {
+		_ = listener.Close()
+		if ownedTrans != nil {
+			ownedTrans.CloseIdleConnections()
+		}
+		return nil, ErrExternalGatewaySelfLoop
+	}
 
 	p := &ExternalGatewayProxy{
 		addr:        boundAddr,
@@ -343,7 +353,11 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			// only server-side validated identity and attribution reach Magpie.
 			for _, hdr := range []string{
 				"Authorization",
+				"Proxy-Authorization",
+				"Cookie",
 				"X-Api-Key",
+				"Api-Key",
+				"X-Goog-Api-Key",
 				ExternalGatewayHeaderSession,
 				privacy.HeaderSessionID,
 				privacy.HeaderDecisionChoice,
@@ -419,13 +433,17 @@ func (p *ExternalGatewayProxy) UpstreamPort() int {
 }
 
 // SetUpstreamPort updates the loopback Magpie target port without tearing down
-// active listener bindings. Rejects ports outside [1, 65535].
+// active listener bindings. Rejects ports outside [1, 65535] and rejects self-loops
+// against the proxy's own listening port.
 func (p *ExternalGatewayProxy) SetUpstreamPort(port int) error {
 	if p == nil {
 		return ErrExternalGatewayProxyClosed
 	}
 	if !ValidExternalGatewayPort(port) {
 		return ErrExternalGatewayInvalidPort
+	}
+	if p.boundPort != "" && strconv.Itoa(port) == p.boundPort {
+		return ErrExternalGatewaySelfLoop
 	}
 	p.upstreamPort.Store(int32(port))
 	return nil
@@ -524,31 +542,59 @@ func (p *ExternalGatewayProxy) lookupLease(candidate string) (*externalGatewayLe
 	return matched, matched != nil
 }
 
-func (p *ExternalGatewayProxy) revokeToken(token string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	tokBytes := []byte(token)
-	for i, rec := range p.leases {
-		if subtle.ConstantTimeCompare(tokBytes, []byte(rec.token)) == 1 {
-			last := len(p.leases) - 1
-			p.leases[i] = p.leases[last]
-			p.leases[last] = nil
-			p.leases = p.leases[:last]
-			return
+func (p *ExternalGatewayProxy) purgeVaultSessions(sessionIDs ...string) {
+	if p == nil || p.airlock == nil || len(sessionIDs) == 0 {
+		return
+	}
+	cfg := p.airlock.AirlockConfig()
+	if cfg == nil || cfg.Vault == nil {
+		return
+	}
+	for _, id := range sessionIDs {
+		if id != "" {
+			cfg.Vault.Purge(id)
 		}
 	}
 }
 
-// Close revokes all active leases and shuts down the loopback proxy listener.
+func (p *ExternalGatewayProxy) revokeToken(token string) {
+	var purgedSession string
+	p.mu.Lock()
+	tokBytes := []byte(token)
+	for i, rec := range p.leases {
+		if subtle.ConstantTimeCompare(tokBytes, []byte(rec.token)) == 1 {
+			purgedSession = rec.vaultSessionID
+			last := len(p.leases) - 1
+			p.leases[i] = p.leases[last]
+			p.leases[last] = nil
+			p.leases = p.leases[:last]
+			break
+		}
+	}
+	p.mu.Unlock()
+	if purgedSession != "" {
+		p.purgeVaultSessions(purgedSession)
+	}
+}
+
+// Close revokes all active leases, purges their Privacy Airlock Vault sessions,
+// and shuts down the loopback proxy listener.
 func (p *ExternalGatewayProxy) Close() {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	p.closed = true
+	sessions := make([]string, 0, len(p.leases))
+	for _, rec := range p.leases {
+		if rec != nil && rec.vaultSessionID != "" {
+			sessions = append(sessions, rec.vaultSessionID)
+		}
+	}
 	clear(p.leases)
 	p.leases = nil
 	p.mu.Unlock()
+	p.purgeVaultSessions(sessions...)
 
 	if p.server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -571,7 +617,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Cross-origin requests are not allowed.")
 		return
 	}
-	if r.Header.Get("Sec-Fetch-Site") != "" {
+	if r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Sec-Fetch-Mode") != "" {
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Browser fetch requests are not allowed.")
 		return
 	}
@@ -645,19 +691,27 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		// Reject ?kind=all or any non-chat kind query so image/video/embedding
-		// models cannot be requested via the chat proxy.
+		// Reject ?kind=all (case-insensitive, e.g. ?KIND=all) or any non-chat kind
+		// query so image/video/embedding models cannot be requested via the chat proxy,
+		// and clear all query parameters before forwarding upstream.
 		if r.URL.RawQuery != "" {
-			q := r.URL.Query()
-			for _, kindVal := range q["kind"] {
-				norm := strings.ToLower(strings.TrimSpace(kindVal))
-				if norm != "" && norm != "chat" {
-					writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Non-chat model kinds are disabled on this proxy.")
-					return
+			q, parseErr := url.ParseQuery(r.URL.RawQuery)
+			if parseErr != nil {
+				writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Malformed query parameters are not allowed on this proxy.")
+				return
+			}
+			for key, vals := range q {
+				if strings.EqualFold(key, "kind") {
+					for _, kindVal := range vals {
+						norm := strings.ToLower(strings.TrimSpace(kindVal))
+						if norm != "" && norm != "chat" {
+							writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Non-chat model kinds are disabled on this proxy.")
+							return
+						}
+					}
 				}
 			}
-			q.Del("kind")
-			rawQuery = q.Encode()
+			rawQuery = ""
 		}
 		family = extgwProtoOpenAI
 	case "/v1/chat/completions":
@@ -678,6 +732,15 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
+		}
+		// Exact query whitelist for Claude Code Anthropic beta calls (?beta=true);
+		// all other query parameters are dropped.
+		if r.URL.RawQuery != "" {
+			if q, parseErr := url.ParseQuery(r.URL.RawQuery); parseErr == nil {
+				if vals, ok := q["beta"]; ok && len(vals) == 1 && vals[0] == "true" {
+					rawQuery = "beta=true"
+				}
+			}
 		}
 		wireProto = privacy.ProtocolAnthropicMessages
 		family = extgwProtoAnthropic
@@ -737,9 +800,60 @@ func (p *ExternalGatewayProxy) emitBlockedAudit(vaultSessionID, endpoint, reason
 	})
 }
 
+type airlockTransportCacheKey struct {
+	detector        *privacy.HybridDetector
+	policy          *privacy.PolicyEngine
+	vault           *privacy.Vault
+	auditSinkType   reflect.Type
+	auditSinkPtr    uintptr
+	auditSinkValid  bool
+	resolverPtr     uintptr
+	clockPtr        uintptr
+	maxPayloadBytes int64
+}
+
+func makeAirlockTransportCacheKey(cfg *privacy.AirlockConfig) (airlockTransportCacheKey, bool) {
+	key := airlockTransportCacheKey{
+		detector:        cfg.Detector,
+		policy:          cfg.Policy,
+		vault:           cfg.Vault,
+		maxPayloadBytes: cfg.MaxPayloadBytes,
+	}
+	if cfg.AuditSink != nil {
+		rv := reflect.ValueOf(cfg.AuditSink)
+		key.auditSinkType = rv.Type()
+		switch rv.Kind() {
+		case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+			key.auditSinkPtr = rv.Pointer()
+			key.auditSinkValid = true
+		default:
+			return airlockTransportCacheKey{}, false
+		}
+	}
+	if cfg.DecisionResolver != nil {
+		key.resolverPtr = reflect.ValueOf(cfg.DecisionResolver).Pointer()
+	}
+	if cfg.Clock != nil {
+		key.clockPtr = reflect.ValueOf(cfg.Clock).Pointer()
+	}
+	return key, true
+}
+
+func extgwLeaseVaultSessionID(r *http.Request) string {
+	if lease, ok := r.Context().Value(extgwCtxKeyLease).(*externalGatewayLeaseRecord); ok && lease != nil {
+		return lease.vaultSessionID
+	}
+	return ""
+}
+
 type dynamicExternalGatewayTransport struct {
 	base    http.RoundTripper
 	airlock AirlockProvider
+
+	mu        sync.Mutex
+	hasCached bool
+	cachedKey airlockTransportCacheKey
+	cachedRT  *privacy.AirlockRoundTripper
 }
 
 func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -747,8 +861,9 @@ func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Re
 		return t.base.RoundTrip(req)
 	}
 	cfg := t.airlock.AirlockConfig()
-	if cfg == nil {
-		// Fail closed: never allow an uninspected bare request when Airlock claims active.
+	if cfg == nil || cfg.Policy == nil || cfg.Detector == nil || cfg.Vault == nil {
+		// Fail closed: never allow an uninspected bare request or fallback default
+		// PolicyEngine when Airlock claims active with an incomplete config.
 		payload, _ := json.Marshal(map[string]any{
 			"error": map[string]any{
 				"code":    ExternalGatewayErrAirlockUnavailable,
@@ -768,17 +883,29 @@ func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Re
 			Request:       req,
 		}, nil
 	}
+	if key, cacheable := makeAirlockTransportCacheKey(cfg); cacheable {
+		t.mu.Lock()
+		if t.hasCached && t.cachedKey == key && t.cachedRT != nil {
+			rt := t.cachedRT
+			t.mu.Unlock()
+			return rt.RoundTrip(req)
+		}
+		copied := *cfg
+		copied.DefaultProtocol = privacy.ProtocolUnknown
+		copied.SessionIDFunc = extgwLeaseVaultSessionID
+		rt := privacy.NewAirlockRoundTripper(t.base, copied)
+		t.cachedKey = key
+		t.cachedRT = rt
+		t.hasCached = true
+		t.mu.Unlock()
+		return rt.RoundTrip(req)
+	}
 	copied := *cfg
 	// Never default an unknown protocol when routing multi-protocol gateway traffic.
 	copied.DefaultProtocol = privacy.ProtocolUnknown
 	// Always scope Vault entries to the server-side per-Operation lease session ID,
 	// ignoring any client-supplied X-Linger-Privacy-Session header.
-	copied.SessionIDFunc = func(r *http.Request) string {
-		if lease, ok := r.Context().Value(extgwCtxKeyLease).(*externalGatewayLeaseRecord); ok && lease != nil {
-			return lease.vaultSessionID
-		}
-		return ""
-	}
+	copied.SessionIDFunc = extgwLeaseVaultSessionID
 	return privacy.NewAirlockRoundTripper(t.base, copied).RoundTrip(req)
 }
 

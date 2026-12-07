@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 // PiSourceEnvironment preserves one real auth.json path across Contexts, so
@@ -85,4 +88,78 @@ func PreparePiRuntimeHome(ctx context.Context, root string, identity RuntimeHome
 		return nil, err
 	}
 	return home, nil
+}
+
+// PreparePiExternalGatewayOverlay builds an isolated, owner-only (0700/0600)
+// per-Operation Pi agent directory cloned from sourcePiDir whose models.json
+// points providers[providerID].baseUrl to proxyBaseURL (/p/<opToken>/v1) and
+// apiKey to placeholderAPIKey, leaving all other providers (localmodels-lib-*,
+// localmodels-byok, and merged user providers) intact. This lets concurrent
+// multi-Bot Pi Operations each hold an isolated capability lease without racing
+// on the shared <stateDir>/pi-home/.pi/agent/models.json file or exposing
+// Magpie's real port.
+func PreparePiExternalGatewayOverlay(targetDir, sourcePiDir, providerID, proxyBaseURL, placeholderAPIKey string) error {
+	cleanTarget := filepath.Clean(strings.TrimSpace(targetDir))
+	if cleanTarget == "" || !filepath.IsAbs(cleanTarget) {
+		return errors.New("Pi gateway overlay target directory must be absolute")
+	}
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" {
+		providerID = "extgw-magpie"
+	}
+	proxyBaseURL = strings.TrimRight(strings.TrimSpace(proxyBaseURL), "/")
+	if proxyBaseURL == "" {
+		return errors.New("Pi gateway overlay requires proxy baseUrl")
+	}
+	if strings.TrimSpace(placeholderAPIKey) == "" {
+		placeholderAPIKey = "magpie-lingerx-proxy"
+	}
+	if err := privatefs.EnsureDir(cleanTarget); err != nil {
+		return err
+	}
+
+	const maxPiOverlayFileBytes = 512 * 1024
+	doc := map[string]any{}
+	if strings.TrimSpace(sourcePiDir) != "" {
+		srcModelsPath := filepath.Join(filepath.Clean(sourcePiDir), "models.json")
+		if raw, err := os.ReadFile(srcModelsPath); err == nil {
+			if len(raw) > maxPiOverlayFileBytes {
+				return errors.New("Pi source models.json exceeds 512 KiB overlay cap")
+			}
+			_ = json.Unmarshal(raw, &doc)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("read Pi source models.json: %w", err)
+		}
+		srcSettingsPath := filepath.Join(filepath.Clean(sourcePiDir), "settings.json")
+		if rawSettings, err := os.ReadFile(srcSettingsPath); err == nil && len(rawSettings) <= maxPiOverlayFileBytes {
+			if writeErr := writePrivateRuntimeFile(filepath.Join(cleanTarget, "settings.json"), rawSettings); writeErr != nil {
+				return writeErr
+			}
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("read Pi source settings.json: %w", err)
+		}
+	}
+
+	providers, ok := doc["providers"].(map[string]any)
+	if !ok || providers == nil {
+		providers = map[string]any{}
+	}
+	entry, ok := providers[providerID].(map[string]any)
+	if !ok || entry == nil {
+		entry = map[string]any{
+			"api":    "openai-completions",
+			"models": []any{},
+		}
+	}
+	entry["baseUrl"] = proxyBaseURL
+	entry["apiKey"] = placeholderAPIKey
+	providers[providerID] = entry
+	doc["providers"] = providers
+
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return writePrivateRuntimeFile(filepath.Join(cleanTarget, "models.json"), encoded)
 }

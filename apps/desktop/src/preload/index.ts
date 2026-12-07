@@ -272,6 +272,11 @@ const api: LingerDesktopApi = {
   piRuntime: {
     prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
   },
+  localGateway: {
+    getInstallSpec: () => ipcRenderer.invoke(IPC.localGatewayGetInstallSpec),
+    installMagpie: (request) =>
+      ipcRenderer.invoke(IPC.localGatewayInstallMagpie, request),
+  },
   pinnedCards: {
     list: () => ipcRenderer.invoke(IPC.pinnedCardsList),
     open: (request) => ipcRenderer.invoke(IPC.pinnedCardsOpen, request),
