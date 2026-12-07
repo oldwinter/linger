@@ -1037,18 +1037,17 @@ func paintWorkstationDesk(
 		baseRect := ui.Rect{X: avCX - avRadius, Y: avCY - avRadius, W: avRadius * 2, H: avRadius * 2}
 		p.Fill(baseRect, spec.Color, avRadius)
 
-		// Layer 3: Circular clipped embedded real animal .webp standee
+		// Layer 3: Pre-masked circular embedded real animal .webp standee
+		// (avoids nested rounded p.Clip mask passes on Android OpenGL ES / SwiftShader).
 		if bmp, err := avatars.Bitmap(spec.Figure); err == nil && bmp != nil {
-			innerPad := 1.4 * sc
+			innerPad := 1.2 * sc
 			imgRect := ui.Rect{
 				X: baseRect.X + innerPad,
 				Y: baseRect.Y + innerPad,
 				W: baseRect.W - innerPad*2,
 				H: baseRect.H - innerPad*2,
 			}
-			p.Clip(imgRect, imgRect.W*0.5, func() {
-				p.Image(bmp, imgRect, ui.Cover)
-			})
+			p.Image(bmp, imgRect, ui.Cover)
 		}
 
 		// Crisp standee rim ring colored by live state accent
@@ -1813,22 +1812,33 @@ func paintLuminousHandoffLane(
 	inv := 1 - u
 	tdx := 2*inv*(ctrl.X-aFrom.X) + 2*u*(aTo.X-ctrl.X)
 	tdy := 2*inv*(ctrl.Y-aFrom.Y) + 2*u*(aTo.Y-ctrl.Y)
-	deg := float32(math.Atan2(float64(tdy), float64(tdx)) * 180 / math.Pi)
+	rad := math.Atan2(float64(tdy), float64(tdx))
+	cosA, sinA := float32(math.Cos(rad)), float32(math.Sin(rad))
 
 	auraCol := studioLerpColor(fromCol, toCol, u)
 	p.Fill(ui.Rect{X: planePt.X - 7.5*sc, Y: planePt.Y - 7.5*sc, W: 15 * sc, H: 15 * sc}, studioWithAlpha(auraCol, 0.30*vis), 7.5*sc)
 
-	p.Transform(ui.Rotation(deg), planePt.X, planePt.Y, func() {
-		sz := 6.8 * sc
-		var upper, lower ui.Path
-		upper.MoveTo(planePt.X+sz, planePt.Y).LineTo(planePt.X-sz*0.8, planePt.Y-sz*0.56).LineTo(planePt.X-sz*0.34, planePt.Y).Close()
-		lower.MoveTo(planePt.X+sz, planePt.Y).LineTo(planePt.X-sz*0.34, planePt.Y).LineTo(planePt.X-sz*0.8, planePt.Y+sz*0.56).Close()
-		p.FillPath(&upper, studioWithAlpha(pal.PaperPlaneBody, 0.96*vis))
-		p.FillPath(&lower, studioWithAlpha(pal.PaperPlaneFold, 0.92*vis))
-		p.Line(planePt.X-sz*0.34, planePt.Y, planePt.X+sz, planePt.Y, 0.9*sc, studioWithAlpha(auraCol, vis))
-	})
+	// Rotate origami triangle vertices directly to avoid nested p.Transform inside the outer rounded clip.
+	sz := 6.8 * sc
+	nose := rotateOffset(planePt, sz, 0, cosA, sinA)
+	topWing := rotateOffset(planePt, -sz*0.8, -sz*0.56, cosA, sinA)
+	botWing := rotateOffset(planePt, -sz*0.8, sz*0.56, cosA, sinA)
+	notch := rotateOffset(planePt, -sz*0.34, 0, cosA, sinA)
+	var upper, lower ui.Path
+	upper.MoveTo(nose.X, nose.Y).LineTo(topWing.X, topWing.Y).LineTo(notch.X, notch.Y).Close()
+	lower.MoveTo(nose.X, nose.Y).LineTo(notch.X, notch.Y).LineTo(botWing.X, botWing.Y).Close()
+	p.FillPath(&upper, studioWithAlpha(pal.PaperPlaneBody, 0.96*vis))
+	p.FillPath(&lower, studioWithAlpha(pal.PaperPlaneFold, 0.92*vis))
+	p.Line(notch.X, notch.Y, nose.X, nose.Y, 0.9*sc, studioWithAlpha(auraCol, vis))
 
 	return mid
+}
+
+func rotateOffset(origin ui.Point, lx, ly, cosA, sinA float32) ui.Point {
+	return ui.Point{
+		X: origin.X + lx*cosA - ly*sinA,
+		Y: origin.Y + lx*sinA + ly*cosA,
+	}
 }
 
 func quadBezierPoint(a, ctrl, b ui.Point, u float32) ui.Point {
@@ -1854,16 +1864,19 @@ func paintLaneChevron(p *ui.Painter, a, ctrl, b ui.Point, u, sz float32, col ui.
 	inv := 1 - u
 	dx := 2*inv*(ctrl.X-a.X) + 2*u*(b.X-ctrl.X)
 	dy := 2*inv*(ctrl.Y-a.Y) + 2*u*(b.Y-ctrl.Y)
-	deg := float32(math.Atan2(float64(dy), float64(dx)) * 180 / math.Pi)
-	p.Transform(ui.Rotation(deg), pt.X, pt.Y, func() {
-		var arrow ui.Path
-		arrow.MoveTo(pt.X+sz*0.75, pt.Y).
-			LineTo(pt.X-sz*0.55, pt.Y-sz*0.58).
-			LineTo(pt.X-sz*0.20, pt.Y).
-			LineTo(pt.X-sz*0.55, pt.Y+sz*0.58).
-			Close()
-		p.FillPath(&arrow, col)
-	})
+	rad := math.Atan2(float64(dy), float64(dx))
+	cosA, sinA := float32(math.Cos(rad)), float32(math.Sin(rad))
+	tip := rotateOffset(pt, sz*0.75, 0, cosA, sinA)
+	top := rotateOffset(pt, -sz*0.55, -sz*0.58, cosA, sinA)
+	mid := rotateOffset(pt, -sz*0.20, 0, cosA, sinA)
+	bot := rotateOffset(pt, -sz*0.55, sz*0.58, cosA, sinA)
+	var arrow ui.Path
+	arrow.MoveTo(tip.X, tip.Y).
+		LineTo(top.X, top.Y).
+		LineTo(mid.X, mid.Y).
+		LineTo(bot.X, bot.Y).
+		Close()
+	p.FillPath(&arrow, col)
 }
 
 func paintLaneXRayMicroBadge(p *ui.Painter, canvasRect ui.Rect, mid ui.Point, h studioStageHandoff, placed []ui.Rect, pal StudioPalette) []ui.Rect {

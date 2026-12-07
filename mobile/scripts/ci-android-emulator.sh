@@ -288,7 +288,9 @@ pid_is_alive() {
   kill -0 "$pid" >/dev/null 2>&1 || return 1
   if [[ -r "/proc/${pid}/stat" ]]; then
     local stat_line stat_rest state
-    stat_line="$(<"/proc/${pid}/stat")"
+    # Guard against TOCTOU exit right after SIGKILL under set -e.
+    stat_line="$(cat "/proc/${pid}/stat" 2>/dev/null || true)"
+    [[ -n "$stat_line" ]] || return 1
     stat_rest="${stat_line##*) }"
     state="${stat_rest%% *}"
     if [[ "$state" == "Z" ]]; then

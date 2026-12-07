@@ -1047,14 +1047,12 @@ func (ctl *Controller) renderStudioCrewRow(c *ui.Context, ag api.LiveStudioAgent
 		row.Background(t.SurfacePressed)
 	}
 	row.Children(func() {
-		// Real embedded animal avatar circle (zero single-letter squares)
+		// Real embedded pre-masked circular animal avatar (zero single-letter squares, zero nested p.Clip)
 		ui.Box(c).Size(38, 38).Radius(19).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 			p.Fill(r, spec.Color, 19)
 			if bmp, err := avatars.Bitmap(spec.Figure); err == nil && bmp != nil {
-				inner := ui.Rect{X: r.X + 1.5, Y: r.Y + 1.5, W: r.W - 3, H: r.H - 3}
-				p.Clip(inner, inner.W*0.5, func() {
-					p.Image(bmp, inner, ui.Cover)
-				})
+				inner := ui.Rect{X: r.X + 1.2, Y: r.Y + 1.2, W: r.W - 2.4, H: r.H - 2.4}
+				p.Image(bmp, inner, ui.Cover)
 			}
 			p.Stroke(r, accent, 19, 2)
 		})

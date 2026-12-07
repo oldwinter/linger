@@ -65,8 +65,8 @@ func TestAll24CanonicalFiguresEmbedAndDecode(t *testing.T) {
 			t.Fatalf("Bitmap(%q) returned nil bitmap", w.figure)
 		}
 		bw, bh := bmp.Size()
-		if bw <= 0 || bh <= 0 {
-			t.Fatalf("Bitmap(%q) size = %dx%d, want >0", w.figure, bw, bh)
+		if bw != avatars.AvatarBitmapSize || bh != avatars.AvatarBitmapSize {
+			t.Fatalf("Bitmap(%q) size = %dx%d, want %dx%d", w.figure, bw, bh, avatars.AvatarBitmapSize, avatars.AvatarBitmapSize)
 		}
 		// Lazy sync.Once decode must return the exact same cached *ui.Bitmap pointer.
 		bmp2, err := avatars.Bitmap(w.figure)
