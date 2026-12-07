@@ -174,6 +174,35 @@ func roomLessByRunningPriority(
 	return fallback(a, b)
 }
 
+// PartitionArchivedRooms splits non-thread rooms into active and archived slices,
+// sorting archived rooms newest archived_at first (falling back to updated_at, then ID).
+func PartitionArchivedRooms(rooms []api.RoomListItem) (active []api.RoomListItem, archived []api.RoomListItem) {
+	for _, rm := range rooms {
+		if rm.Kind == "thread" {
+			continue
+		}
+		if rm.ArchivedAt != nil {
+			archived = append(archived, rm)
+		} else {
+			active = append(active, rm)
+		}
+	}
+	sort.SliceStable(archived, func(i, j int) bool {
+		ai, aj := archived[i].UpdatedAt, archived[j].UpdatedAt
+		if archived[i].ArchivedAt != nil {
+			ai = *archived[i].ArchivedAt
+		}
+		if archived[j].ArchivedAt != nil {
+			aj = *archived[j].ArchivedAt
+		}
+		if !ai.Equal(aj) {
+			return ai.After(aj)
+		}
+		return archived[i].ID < archived[j].ID
+	})
+	return active, archived
+}
+
 // SummarizeRoomSection aggregates unread counts and active/running background
 // task counts across rooms in a section (deduplicating tasks shared across rooms).
 func SummarizeRoomSection(
@@ -260,7 +289,7 @@ func BuildRoomSections(params RoomSectionBuildParams) []RoomSection {
 	promoteRunningTop := org.SortMode == config.RoomSortModeRunningFirst && !params.FilterRunningOnly
 
 	for _, rm := range params.Rooms {
-		if rm.Kind == "thread" {
+		if rm.Kind == "thread" || rm.ArchivedAt != nil {
 			continue
 		}
 		if promoteRunningTop && activeSet[rm.ID] {

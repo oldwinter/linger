@@ -19,20 +19,22 @@ type LatestMessageSummary struct {
 
 // Room represents a Room detail record from GET/POST/PATCH /v0/rooms/:roomId.
 type Room struct {
-	ID               string    `json:"id"`
-	TenantID         string    `json:"tenant_id"`
-	Kind             string    `json:"kind"` // "group" | "direct" | "thread" | "work"
-	Name             string    `json:"name"`
-	Description      *string   `json:"description,omitempty"`
-	CreatedBy        ActorRef  `json:"created_by"`
-	DirectPeer       *ActorRef `json:"direct_peer,omitempty"`
-	DirectPeerActive *bool     `json:"direct_peer_active,omitempty"`
-	ParentRoomID     *string   `json:"parent_room_id,omitempty"`
-	RootMessageID    *string   `json:"root_message_id,omitempty"`
-	Participation    *string   `json:"participation,omitempty"`
-	SnapshotRoomSeq  *int64    `json:"snapshot_room_seq,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID               string     `json:"id"`
+	TenantID         string     `json:"tenant_id"`
+	Kind             string     `json:"kind"` // "group" | "direct" | "thread" | "work"
+	Name             string     `json:"name"`
+	Description      *string    `json:"description,omitempty"`
+	CreatedBy        ActorRef   `json:"created_by"`
+	DirectPeer       *ActorRef  `json:"direct_peer,omitempty"`
+	DirectPeerActive *bool      `json:"direct_peer_active,omitempty"`
+	ParentRoomID     *string    `json:"parent_room_id,omitempty"`
+	RootMessageID    *string    `json:"root_message_id,omitempty"`
+	SideChatOfRoomID *string    `json:"side_chat_of_room_id,omitempty"`
+	Participation    *string    `json:"participation,omitempty"`
+	SnapshotRoomSeq  *int64     `json:"snapshot_room_seq,omitempty"`
+	ArchivedAt       *time.Time `json:"archived_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // RoomListItem is returned by GET /v0/tenants/:tenantId/rooms.
@@ -47,6 +49,7 @@ type RoomListItem struct {
 	DirectPeerActive   *bool                 `json:"direct_peer_active,omitempty"`
 	ParentRoomID       *string               `json:"parent_room_id,omitempty"`
 	RootMessageID      *string               `json:"root_message_id,omitempty"`
+	SideChatOfRoomID   *string               `json:"side_chat_of_room_id,omitempty"`
 	Participation      *string               `json:"participation,omitempty"`
 	MemberPreview      []ActorRef            `json:"member_preview,omitempty"`
 	LatestMessage      *LatestMessageSummary `json:"latest_message,omitempty"`
@@ -55,8 +58,24 @@ type RoomListItem struct {
 	UnreadMessageCount int64                 `json:"unread_message_count"`
 	UnreadMentionCount int64                 `json:"unread_mention_count"`
 	PinnedAt           *time.Time            `json:"pinned_at,omitempty"`
+	ArchivedAt         *time.Time            `json:"archived_at,omitempty"`
 	CreatedAt          time.Time             `json:"created_at"`
 	UpdatedAt          time.Time             `json:"updated_at"`
+}
+
+// IsArchivableRoom reports whether a Room supports PUT /v0/rooms/:roomId/archive.
+// Matches TeamHub's backend rules: group Rooms ("room", or legacy fixture alias
+// "group") and inactive Direct Rooms (direct_peer_active == false) are archivable;
+// active Direct Rooms, active Side Chats, and Threads are not.
+func IsArchivableRoom(kind string, directPeerActive *bool) bool {
+	switch kind {
+	case "room", "group":
+		return true
+	case "direct":
+		return directPeerActive != nil && !*directPeerActive
+	default:
+		return false
+	}
 }
 
 // RoomListPage wraps GET /v0/tenants/:tenantId/rooms.

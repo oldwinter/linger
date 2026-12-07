@@ -373,6 +373,52 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 	return nil
 }
 
+// SetRoomArchive archives or restores a room via PUT /v0/rooms/:r/archive,
+// updates cached room & child thread archived_at state, and clears unread counts
+// when archiving.
+func (s *AppStore) SetRoomArchive(ctx context.Context, roomID string, archived bool) (api.Room, error) {
+	client := s.Client()
+	if client == nil {
+		return api.Room{}, errors.New(i18n.T("state.err.not_connected"))
+	}
+	updated, err := client.SetRoomArchive(ctx, roomID, archived)
+	if err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return api.Room{}, err
+	}
+	archivedAt := updated.ArchivedAt
+	if archived && archivedAt == nil {
+		now := time.Now().UTC()
+		archivedAt = &now
+	}
+	if !archived {
+		archivedAt = nil
+	}
+	s.mu.Lock()
+	for i := range s.rooms {
+		isTarget := s.rooms[i].ID == roomID
+		isChildThread := s.rooms[i].ParentRoomID != nil && *s.rooms[i].ParentRoomID == roomID
+		if !isTarget && !isChildThread {
+			continue
+		}
+		if archivedAt != nil {
+			ts := *archivedAt
+			s.rooms[i].ArchivedAt = &ts
+			s.rooms[i].UnreadMessageCount = 0
+			s.rooms[i].UnreadMentionCount = 0
+		} else {
+			s.rooms[i].ArchivedAt = nil
+		}
+		if isTarget && !updated.UpdatedAt.IsZero() {
+			s.rooms[i].UpdatedAt = updated.UpdatedAt
+		}
+	}
+	s.transientError = ""
+	s.mu.Unlock()
+	s.notify()
+	return updated, nil
+}
+
 // MarkRoomRead advances read_through_room_seq via PUT /v0/rooms/:r/read-state.
 func (s *AppStore) MarkRoomRead(ctx context.Context, roomID string) error {
 	client := s.Client()
@@ -407,10 +453,19 @@ func (s *AppStore) MarkRoomRead(ctx context.Context, roomID string) error {
 	return nil
 }
 
-// MarkAllRoomsRead marks every unread room as caught up.
+// MarkAllRoomsRead marks every unread active (non-archived) room as caught up.
 func (s *AppStore) MarkAllRoomsRead(ctx context.Context) error {
 	snap := s.Snapshot()
+	archivedIDs := make(map[string]bool)
 	for _, r := range snap.Rooms {
+		if r.ArchivedAt != nil {
+			archivedIDs[r.ID] = true
+		}
+	}
+	for _, r := range snap.Rooms {
+		if r.ArchivedAt != nil || (r.ParentRoomID != nil && archivedIDs[*r.ParentRoomID]) {
+			continue
+		}
 		if r.UnreadMessageCount > 0 {
 			_ = s.MarkRoomRead(ctx, r.ID)
 		}

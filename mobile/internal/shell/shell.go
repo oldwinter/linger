@@ -1161,8 +1161,17 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
+	archivedIDs := make(map[string]bool)
+	for _, rm := range snap.Rooms {
+		if rm.ArchivedAt != nil {
+			archivedIDs[rm.ID] = true
+		}
+	}
 	var unreadTotal int64
 	for _, rm := range snap.Rooms {
+		if rm.ArchivedAt != nil || (rm.ParentRoomID != nil && archivedIDs[*rm.ParentRoomID]) {
+			continue
+		}
 		unreadTotal += rm.UnreadMessageCount
 	}
 	roomsBadge := formatBadge(int(unreadTotal))

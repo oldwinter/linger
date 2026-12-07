@@ -72,6 +72,21 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 		visibleMsgs = filteredMsgs
 	}
 
+	targetRoomID := roomID
+	if isThread && parentRoomID != "" {
+		targetRoomID = parentRoomID
+	}
+	targetRoom := findRoomByID(snap, targetRoomID)
+	roomArchived := targetRoom != nil && targetRoom.ArchivedAt != nil
+	if !roomArchived {
+		if cur := findRoomByID(snap, roomID); cur != nil && cur.ArchivedAt != nil {
+			roomArchived = true
+			if targetRoom == nil {
+				targetRoom = cur
+			}
+		}
+	}
+
 	ui.Column(c).Fill().Children(func() {
 		// On phones, Room title + Search + Room info (i) live directly in the Shell top bar,
 		// reclaiming ~48pt of vertical reading space. Keep a slim header only for Threads or
@@ -80,11 +95,17 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 			ui.Row(c).FillWidth().Padding(6, 16).Gap(8).Background(t.Background).AlignItems(ui.Center).
 				Justify(ui.SpaceBetween).BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Text(c, i18n.Tf("chat.thread_in", map[string]any{"name": roomTitle(snap, parentRoomID)})).FontSize(12.5).FontWeight(600).TextColor(t.TextMuted).MaxLines(1).Grow(1).Basis(0)
+				if roomArchived {
+					components.StatusPill(c, i18n.T("rooms.archived_badge"), components.ToneNeutral)
+				}
 			})
 		} else if inSplitPane {
 			ui.Row(c).FillWidth().Padding(4, 14).Gap(6).Background(t.Background).AlignItems(ui.Center).
 				Justify(ui.SpaceBetween).BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Text(c, roomTitle(snap, roomID)).FontSize(16).FontWeight(700).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1).Grow(1).Basis(0)
+				if roomArchived {
+					components.StatusPill(c, i18n.T("rooms.archived_badge"), components.ToneNeutral)
+				}
 				searchBtn := components.CompactIconButton(c, i18n.T("chat.search_a11y"), theme.IconSearch, false)
 				if searchBtn.Clicked() {
 					components.HapticLight()
@@ -211,8 +232,12 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 			})
 		})
 
-		// Mobile IME-safe Composer docked cleanly above software keyboard.
-		ctl.viewComposer(c, snap, roomID)
+		// Mobile IME-safe Composer docked cleanly above software keyboard, or read-only banner while archived.
+		if roomArchived && targetRoom != nil {
+			ctl.viewArchivedComposerBanner(c, snap, *targetRoom)
+		} else {
+			ctl.viewComposer(c, snap, roomID)
+		}
 	})
 
 	// Overlay sheets for Chat actions, Inspector, Zoom, HTML Fragment, and Mail Canvas.
@@ -564,6 +589,40 @@ func (ctl *Controller) viewAttachment(c *ui.Context, idx int, att api.MessageAtt
 				ctl.downloadAndShareAttachment(att)
 			}
 		}
+	})
+}
+
+func (ctl *Controller) viewArchivedComposerBanner(c *ui.Context, snap state.Snapshot, target api.RoomListItem) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	ctl.mu.Lock()
+	var members []api.RoomMember
+	if ctl.inspectorRoomID == target.ID {
+		members = append([]api.RoomMember(nil), ctl.inspMembers...)
+	}
+	busy := ctl.archiveBusyRoomID == target.ID
+	ctl.mu.Unlock()
+
+	canRestore := canManageRoomArchive(snap, &target, members)
+	msg := i18n.T("chat.archived_banner_member")
+	if canRestore {
+		msg = i18n.T("chat.archived_banner_owner")
+	}
+	displayName := roomDisplayName(target)
+	ui.Column(c.Key("chat_archived_banner_"+target.ID)).FillWidth().Background(t.Background).
+		Padding(8, 12, 12, 12).BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Padding(10, 12).Radius(14).Background(ex.MutedBg).
+			Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(10).Children(func() {
+			theme.IconBox(c, 16, ex.TextSubtle, theme.IconIssueArchived)
+			ui.Text(c, msg).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted).Grow(1).Basis(0)
+			if canRestore {
+				btn := components.CompactPrimaryButton(c, i18n.T("chat.restore_room_btn"), nil, busy)
+				if btn.Clicked() {
+					components.HapticLight()
+					ctl.setRoomArchiveAsync(target.ID, displayName, false, false)
+				}
+			}
+		})
 	})
 }
 
