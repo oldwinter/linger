@@ -51,22 +51,22 @@ type SearchHit struct {
 
 // Deps supplies host services, file/media pickers, and callbacks for Library.
 type Deps struct {
-	Store            *state.AppStore
-	Client           *api.Client
-	Cache            *cache.Store
-	TenantID         string
-	Window           *mygo.Window
-	OnOpenRoom       func(roomID string)
-	OnOpenWorkItem   func(workItemID string)
+	Store             *state.AppStore
+	Client            *api.Client
+	Cache             *cache.Store
+	TenantID          string
+	Window            *mygo.Window
+	OnOpenRoom        func(roomID string)
+	OnOpenWorkItem    func(workItemID string)
 	OnOpenPocketNote  func(noteDate string)
 	OnOpenRoutine     func(routineID, roomID string)
 	OnOpenPinnedCards func(widgetID string)
 	ShowToast         func(msg string)
-	OnNotify         func()
-	Share            func(mygo.ShareOptions) error
-	OpenFile         func(mygo.OpenDialogOptions) ([]string, error)
-	SaveCopy         func(path, name string) (string, error)
-	PickImage        func(context.Context, imagepicker.Options) ([]string, error)
+	OnNotify          func()
+	Share             func(mygo.ShareOptions) error
+	OpenFile          func(mygo.OpenDialogOptions) ([]string, error)
+	SaveCopy          func(path, name string) (string, error)
+	PickImage         func(context.Context, imagepicker.Options) ([]string, error)
 }
 
 // Screen owns state and rendering for Tab 4 (Library).
@@ -214,6 +214,7 @@ func (s *Screen) Close() {
 	s.audioPlayer = nil
 	s.alchemy.resetLocked()
 	s.mu.Unlock()
+	s.clearAlchemyFeedbackDraftUI()
 
 	if cancel != nil {
 		cancel()
@@ -323,10 +324,30 @@ func (s *Screen) Refresh(ctx context.Context) {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.loading = true
 	s.syncError = ""
+	alchemyResetGen := s.alchemy.resetGen
 	s.mu.Unlock()
 	s.notify()
+
+	// Fetch #05 Life Waste Alchemy overview in parallel with Library trees/wiki/memory
+	// so tab refresh does not pay an extra serial RTT (strictly RAM-only, redact=true).
+	var (
+		alchemyWG  sync.WaitGroup
+		alchemyPtr *api.LifeAlchemyOverviewResponse
+	)
+	alchemyWG.Add(1)
+	go func() {
+		defer alchemyWG.Done()
+		if ov, err := client.GetLifeAlchemyOverview(ctx, tenantID, api.LifeAlchemyOverviewOptions{}); err == nil {
+			cp := ov
+			alchemyPtr = &cp
+		}
+	}()
 
 	var firstErr error
 	var rooms []api.RoomListItem
@@ -387,14 +408,14 @@ func (s *Screen) Refresh(ctx context.Context) {
 		}
 	}
 
-	// #05 Life Waste Alchemy overview stays strictly in memory (redact=true, no-store).
-	var alchemyPtr *api.LifeAlchemyOverviewResponse
-	if ov, err := client.GetLifeAlchemyOverview(ctx, tenantID, api.LifeAlchemyOverviewOptions{}); err == nil {
-		alchemyPtr = &ov
-	}
+	alchemyWG.Wait()
 
 	s.mu.Lock()
 	s.loading = false
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	if len(rooms) > 0 {
 		s.rooms = rooms
 	}
@@ -423,7 +444,7 @@ func (s *Screen) Refresh(ctx context.Context) {
 	if activeCapPtr != nil {
 		s.activeCapture = activeCapPtr
 	}
-	if alchemyPtr != nil && s.clientLocked() == client {
+	if alchemyPtr != nil && s.alchemy.resetGen == alchemyResetGen && s.clientLocked() == client {
 		if s.alchemy.lastClient == nil {
 			s.alchemy.lastClient = client
 		}

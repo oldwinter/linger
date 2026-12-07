@@ -65,6 +65,7 @@ type Screen struct {
 	deps Deps
 
 	mu              sync.Mutex
+	closed          bool
 	pending         []func()
 	loading         bool
 	syncError       string
@@ -140,10 +141,10 @@ type Screen struct {
 	searchKeyDelBackendName string
 
 	// Privacy Airlock & Savings Cockpit (#07, strictly RAM-only; never touches SQLite).
-	privacyRouter privacyRouterState
-	sonioxKeyInput          string
-	xaiKeyInput             string
-	voiceKeyBusy            string
+	privacyRouter  privacyRouterState
+	sonioxKeyInput string
+	xaiKeyInput    string
+	voiceKeyBusy   string
 
 	// Security & Preferences UI state.
 	updatesFocused     bool
@@ -178,6 +179,15 @@ func New(deps Deps) *Screen {
 		})
 	}
 	return s
+}
+
+// Close permanently fences in-flight async refreshes and wipes RAM-only host-scoped state.
+func (s *Screen) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.pending = nil
+	s.privacyRouter.resetLocked()
+	s.mu.Unlock()
 }
 
 // SelectSection switches between Overview (0), My Rules (1), Profile (2), Connectors (3), and Prefs (4).
@@ -238,10 +248,40 @@ func (s *Screen) Refresh(ctx context.Context) {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.loading = true
 	s.syncError = ""
+	prResetGen := s.privacyRouter.gen
 	s.mu.Unlock()
 	s.notify()
+
+	var (
+		prWG       sync.WaitGroup
+		prOv       *api.PrivacyRouterOverview
+		prCompID   string
+		prCompName string
+	)
+	if tenantID != "" {
+		// Fetch RAM-only #07 Privacy Airlock overview concurrently so Settings refresh
+		// avoids two extra serial RTTs (never written to SQLite).
+		prWG.Add(1)
+		go func() {
+			defer prWG.Done()
+			if comps, err := client.ListLocalComputers(ctx, tenantID); err == nil {
+				if cid, cname := pickPrimaryComputer(comps); cid != "" {
+					if ov, err := client.GetPrivacyRouterOverview(ctx, tenantID, cid); err == nil {
+						cp := ov
+						prOv = &cp
+						prCompID = cid
+						prCompName = cname
+					}
+				}
+			}
+		}()
+	}
 
 	var firstErr error
 	var book api.ProactiveRuleBookC2
@@ -274,40 +314,29 @@ func (s *Screen) Refresh(ctx context.Context) {
 			vp = pol
 			hasVP = true
 		}
-		// Best-effort RAM-only refresh for #07 Privacy Airlock & Savings (never written to SQLite).
-		var prOv *api.PrivacyRouterOverview
-		var prCompID, prCompName string
-		if comps, err := client.ListLocalComputers(ctx, tenantID); err == nil {
-			if cid, cname := pickPrimaryComputer(comps); cid != "" {
-				if ov, err := client.GetPrivacyRouterOverview(ctx, tenantID, cid); err == nil {
-					cp := ov
-					prOv = &cp
-					prCompID = cid
-					prCompName = cname
-				}
-			}
-		}
-		if prOv != nil {
-			s.mu.Lock()
-			if s.clientLocked() == client {
-				if s.privacyRouter.lastClient == nil {
-					s.privacyRouter.lastClient = client
-				}
-				s.privacyRouter.computerID = prCompID
-				s.privacyRouter.computerName = prCompName
-				s.privacyRouter.overview = prOv
-				s.privacyRouter.errMsg = ""
-			}
-			s.mu.Unlock()
-		}
 	}
 
 	extApps, _ := client.ListExternalApps(ctx)
 	conns, _ := client.ListExternalConnectionsC2(ctx)
 	ws, _ := client.ListWebSearchBackends(ctx)
 
+	prWG.Wait()
+
 	s.mu.Lock()
 	s.loading = false
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if prOv != nil && s.privacyRouter.gen == prResetGen && s.clientLocked() == client {
+		if s.privacyRouter.lastClient == nil {
+			s.privacyRouter.lastClient = client
+		}
+		s.privacyRouter.computerID = prCompID
+		s.privacyRouter.computerName = prCompName
+		s.privacyRouter.overview = prOv
+		s.privacyRouter.errMsg = ""
+	}
 	if len(book.Rules) > 0 || book.Version > 0 {
 		s.ruleBook = book
 	}
