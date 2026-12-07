@@ -31,9 +31,9 @@ type packageTrialState struct {
 	openReq        bool
 	sheetOpen      bool // UI-thread-only mirror passed to mobile.Sheet
 	gen            uint64
+	reqCancel      context.CancelFunc
 	filename       string
 	archiveSize    int
-	archiveRaw     []byte
 	archiveB64     string
 	manifest       *api.AgentPackageManifestSummary
 	messages       []api.AgentPackagePreviewMessage
@@ -51,8 +51,10 @@ type packageTrialState struct {
 
 func (s *packageTrialState) resetLocked() {
 	s.gen++
-	api.ZeroBytes(s.archiveRaw)
-	s.archiveRaw = nil
+	if s.reqCancel != nil {
+		s.reqCancel()
+		s.reqCancel = nil
+	}
 	s.archiveB64 = ""
 	s.filename = ""
 	s.archiveSize = 0
@@ -107,7 +109,9 @@ func (ctl *Controller) LoadPackageTrialBytes(filename string, raw []byte) error 
 		return err
 	}
 	copied := append([]byte(nil), raw...)
+	archiveSize := len(copied)
 	encoded := base64.StdEncoding.EncodeToString(copied)
+	api.ZeroBytes(copied)
 	cleanName := strings.TrimSpace(filepath.Base(filename))
 	if cleanName == "" || cleanName == "." || cleanName == string(filepath.Separator) {
 		cleanName = "agent.linger-agent.zip"
@@ -116,8 +120,7 @@ func (ctl *Controller) LoadPackageTrialBytes(filename string, raw []byte) error 
 	ctl.mu.Lock()
 	ctl.pkgTrial.resetLocked()
 	ctl.pkgTrial.filename = cleanName
-	ctl.pkgTrial.archiveSize = len(copied)
-	ctl.pkgTrial.archiveRaw = copied
+	ctl.pkgTrial.archiveSize = archiveSize
 	ctl.pkgTrial.archiveB64 = encoded
 	mCopy := manifest
 	ctl.pkgTrial.manifest = &mCopy
@@ -131,7 +134,7 @@ func (ctl *Controller) LoadPackageTrialBytes(filename string, raw []byte) error 
 func (ctl *Controller) PackageTrialHasArchive() bool {
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
-	return len(ctl.pkgTrial.archiveRaw) > 0 || ctl.pkgTrial.archiveB64 != "" || len(ctl.pkgTrial.messages) > 0
+	return ctl.pkgTrial.archiveB64 != "" || len(ctl.pkgTrial.messages) > 0
 }
 
 func presentPackageInspectError(err error) string {
@@ -304,6 +307,11 @@ func (ctl *Controller) sendPackageTrialTurn(tenantID, prompt string) {
 	}
 	b64 := ctl.pkgTrial.archiveB64
 	gen := ctl.pkgTrial.gen
+	ctx, cancel := context.WithTimeout(context.Background(), api.DefaultAgentPackagePreviewTimeout)
+	if ctl.pkgTrial.reqCancel != nil {
+		ctl.pkgTrial.reqCancel()
+	}
+	ctl.pkgTrial.reqCancel = cancel
 	ctl.pkgTrial.messages = nextMsgs
 	ctl.pkgTrial.draft = ""
 	ctl.pkgTrial.busy = true
@@ -312,7 +320,6 @@ func (ctl *Controller) sendPackageTrialTurn(tenantID, prompt string) {
 	ctl.store.Notify()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), api.DefaultAgentPackagePreviewTimeout)
 		defer cancel()
 		resp, err := cl.PreviewChatAgentPackage(ctx, tenantID, api.AgentPackagePreviewChatRequest{
 			ArchiveBase64: b64,
@@ -324,6 +331,7 @@ func (ctl *Controller) sendPackageTrialTurn(tenantID, prompt string) {
 			ctl.mu.Unlock()
 			return
 		}
+		ctl.pkgTrial.reqCancel = nil
 		ctl.pkgTrial.busy = false
 		if err != nil {
 			// Roll back optimistic user message so alternating turns stay valid on retry.
@@ -380,6 +388,10 @@ func (ctl *Controller) resetPackageTrialTranscript() {
 		return
 	}
 	ctl.pkgTrial.gen++
+	if ctl.pkgTrial.reqCancel != nil {
+		ctl.pkgTrial.reqCancel()
+		ctl.pkgTrial.reqCancel = nil
+	}
 	ctl.pkgTrial.messages = nil
 	ctl.pkgTrial.draft = ""
 	ctl.pkgTrial.turnIndex = 0

@@ -46,6 +46,7 @@ type Screen struct {
 	filterDesktop   bool
 	showWidgetPrev  bool
 	opBusy          bool
+	opGen           uint64
 	inlineNotice    string
 	inlineErr       string
 	lastClient      *api.Client
@@ -88,6 +89,7 @@ func (s *Screen) SetWindow(w *mygo.Window) {
 func (s *Screen) Close() {
 	s.destroyHTMLWebView()
 	s.mu.Lock()
+	s.opGen++
 	s.open = false
 	s.detailOpen = false
 	s.unpinConfirm = false
@@ -101,6 +103,7 @@ func (s *Screen) Close() {
 func (s *Screen) ResetForHostChange() {
 	s.destroyHTMLWebView()
 	s.mu.Lock()
+	s.opGen++
 	s.focusedID = ""
 	s.inlineNotice = ""
 	s.inlineErr = ""
@@ -742,6 +745,7 @@ func (s *Screen) viewDetailSheet(c *ui.Context, snap state.Snapshot) {
 				if components.SecondaryTouchButton(c, i18n.T("common.close"), false).Clicked() {
 					s.mu.Lock()
 					s.detailOpen = false
+					s.focusedID = ""
 					s.mu.Unlock()
 					s.detailSheetOpen = false
 				}
@@ -764,7 +768,11 @@ func (s *Screen) viewDetailSheet(c *ui.Context, snap state.Snapshot) {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 					ui.Text(c, i18n.T("pinned.detail_title")).FontSize(17).Bold().TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
 					if components.CompactSecondaryButton(c, i18n.T("common.close"), nil, false).Clicked() {
+						s.mu.Lock()
 						s.detailOpen = false
+						s.focusedID = ""
+						s.mu.Unlock()
+						s.detailSheetOpen = false
 					}
 				})
 
@@ -849,13 +857,21 @@ func (s *Screen) viewDetailSheet(c *ui.Context, snap state.Snapshot) {
 			})
 		})
 	})
+	if wantOpen && !s.detailSheetOpen {
+		s.mu.Lock()
+		s.detailOpen = false
+		s.focusedID = ""
+		s.mu.Unlock()
+	}
 }
 
 func (s *Screen) saveChangesAsync(orig api.PinnedWidget) {
 	if s.deps.Store == nil {
 		return
 	}
+	startClient := s.deps.Store.Client()
 	s.mu.Lock()
+	opGen := s.opGen
 	title := strings.TrimSpace(s.editTitle)
 	headline := strings.TrimSpace(s.editHeadline)
 	preset := indexToSizePreset(s.editSizeIdx)
@@ -877,11 +893,16 @@ func (s *Screen) saveChangesAsync(orig api.PinnedWidget) {
 	go func() {
 		_, err := s.deps.Store.UpdatePinnedWidget(context.Background(), orig.ID, req)
 		s.mu.Lock()
+		if s.opGen != opGen || s.deps.Store.Client() != startClient {
+			s.mu.Unlock()
+			return
+		}
 		s.opBusy = false
 		if err != nil {
 			s.editErr = api.PresentError(err)
 		} else {
 			s.detailOpen = false
+			s.focusedID = ""
 			s.inlineNotice = i18n.T("pinned.saved_toast")
 		}
 		s.mu.Unlock()
@@ -925,7 +946,9 @@ func (s *Screen) deleteWidgetAsync(widgetID string) {
 	if s.deps.Store == nil || strings.TrimSpace(widgetID) == "" {
 		return
 	}
+	startClient := s.deps.Store.Client()
 	s.mu.Lock()
+	opGen := s.opGen
 	s.opBusy = true
 	s.editErr = ""
 	s.inlineErr = ""
@@ -935,6 +958,10 @@ func (s *Screen) deleteWidgetAsync(widgetID string) {
 	go func() {
 		err := s.deps.Store.DeletePinnedWidget(context.Background(), widgetID)
 		s.mu.Lock()
+		if s.opGen != opGen || s.deps.Store.Client() != startClient {
+			s.mu.Unlock()
+			return
+		}
 		s.opBusy = false
 		if err != nil {
 			s.editErr = api.PresentError(err)

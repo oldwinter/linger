@@ -205,6 +205,18 @@ func TestPinnedCardsWallRenderCopyLimitAndReset(t *testing.T) {
 	testutil.SettleAnimations(ttDetail)
 	savePreviewPNG(t, previewDir, "05_pinned_detail_limit_light_390x844.png", ttDetail)
 
+	// 5b. Tapping Close inside detail sheet clears detailOpen & focusedID cleanly under lock.
+	if err := ttDetail.Click(i18n.T("common.close")); err != nil {
+		t.Fatalf("click detail Close: %v", err)
+	}
+	testutil.SettleAnimations(ttDetail)
+	scr.mu.Lock()
+	if scr.detailOpen || scr.focusedID != "" {
+		scr.mu.Unlock()
+		t.Fatalf("expected detail Close to clear detailOpen & focusedID")
+	}
+	scr.mu.Unlock()
+
 	// 6. ResetForHostChange wipes detail, draft, HTML preview, and focus.
 	scr.mu.Lock()
 	scr.htmlOpen = true

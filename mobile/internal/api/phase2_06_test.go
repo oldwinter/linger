@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -413,5 +415,33 @@ func TestPreviewChatAgentPackageEndToEndAndErrors(t *testing.T) {
 		if b != 0 {
 			t.Fatalf("ZeroBytes left non-zero byte at %d: %d", i, b)
 		}
+	}
+
+	// Verify PreviewChatAgentPackage uses c.sseHTTP (Timeout: 0) and honors caller
+	// context deadline instead of being silently truncated by short c.http.Timeout.
+	shortCl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          srv.ValidToken,
+		TLSFingerprint: srv.Fingerprint,
+		Timeout:        40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(short timeout): %v", err)
+	}
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/agents/package-preview-chat") {
+			time.Sleep(90 * time.Millisecond)
+		}
+		return false
+	})
+	defer srv.SetBeforeServe(nil)
+	longCtx, cancelLong := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelLong()
+	if _, err := shortCl.PreviewChatAgentPackage(longCtx, srv.TenantID, api.AgentPackagePreviewChatRequest{
+		ArchiveBase64: b64,
+		Messages:      []api.AgentPackagePreviewMessage{{Role: "user", Content: "Slow model turn"}},
+	}); err != nil {
+		t.Fatalf("PreviewChatAgentPackage should outlive short c.http.Timeout when ctx permits: %v", err)
 	}
 }

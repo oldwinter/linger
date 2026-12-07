@@ -386,6 +386,12 @@ func (c *Client) PreviewChatAgentPackage(ctx context.Context, tenantID string, r
 	if err != nil {
 		return AgentPackagePreviewChatResponse{}, err
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultAgentPackagePreviewTimeout)
+		defer cancel()
+	}
+
 	httpReq, err := c.buildRequest(ctx, http.MethodPost, fullURL, bytes.NewReader(payload), map[string]string{
 		"Content-Type":  "application/json",
 		"Cache-Control": "no-store",
@@ -394,8 +400,15 @@ func (c *Client) PreviewChatAgentPackage(ctx context.Context, tenantID string, r
 		return AgentPackagePreviewChatResponse{}, err
 	}
 
+	// Route through c.sseHTTP (same pinned TLS / Relay transport and redirect
+	// guard, Timeout: 0) so the 35s preview deadline is not silently truncated
+	// by the default 20s c.http.Timeout.
+	httpClient := c.sseHTTP
+	if httpClient == nil {
+		httpClient = c.http
+	}
 	start := time.Now()
-	resp, err := c.http.Do(httpReq)
+	resp, err := httpClient.Do(httpReq)
 	rtt := time.Since(start)
 	if err != nil {
 		return AgentPackagePreviewChatResponse{}, err
