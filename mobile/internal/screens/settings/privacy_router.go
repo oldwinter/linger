@@ -22,6 +22,7 @@ import (
 type privacyRouterState struct {
 	lastClient       *api.Client
 	gen              uint64
+	overviewGen      uint64
 	computerID       string
 	computerName     string
 	overview         *api.PrivacyRouterOverview
@@ -41,6 +42,7 @@ type privacyRouterState struct {
 
 func (p *privacyRouterState) resetLocked() {
 	p.gen++
+	p.overviewGen++
 	p.computerID = ""
 	p.computerName = ""
 	p.overview = nil
@@ -118,8 +120,8 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 		s.mu.Unlock()
 		return
 	}
-	s.privacyRouter.gen++
-	gen := s.privacyRouter.gen
+	s.privacyRouter.overviewGen++
+	ovGen := s.privacyRouter.overviewGen
 	s.privacyRouter.loading = true
 	s.privacyRouter.errMsg = ""
 	existingCompID := s.privacyRouter.computerID
@@ -136,7 +138,7 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 			comps, err := cl.ListLocalComputers(ctx, tid)
 			if err != nil {
 				s.mu.Lock()
-				if s.privacyRouter.gen == gen && s.clientLocked() == cl {
+				if s.privacyRouter.overviewGen == ovGen && s.clientLocked() == cl {
 					s.privacyRouter.loading = false
 					s.privacyRouter.errMsg = api.PresentError(err)
 				}
@@ -148,7 +150,7 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 		}
 		if compID == "" {
 			s.mu.Lock()
-			if s.privacyRouter.gen == gen && s.clientLocked() == cl {
+			if s.privacyRouter.overviewGen == ovGen && s.clientLocked() == cl {
 				s.privacyRouter.loading = false
 				s.privacyRouter.overview = nil
 			}
@@ -158,7 +160,7 @@ func (s *Screen) refreshPrivacyRouterAsync() {
 		}
 		ov, err := cl.GetPrivacyRouterOverview(ctx, tid, compID)
 		s.mu.Lock()
-		if s.privacyRouter.gen != gen || s.clientLocked() != cl {
+		if s.privacyRouter.overviewGen != ovGen || s.clientLocked() != cl {
 			s.mu.Unlock()
 			return
 		}
@@ -467,9 +469,11 @@ func (s *Screen) viewSavingsMetricGrid(c *ui.Context, sav api.SavingsCockpitSnap
 				"local": sav.TotalLocalCalls,
 				"cloud": sav.TotalCloudCalls,
 			})).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
-			ui.Text(c, i18n.Tf("privacy.cloud_spent", map[string]any{
-				"usd": fmt.Sprintf("$%.2f", sav.MonthCloudSpentUSD),
-			})).FontSize(11).TextColor(ex.TextSubtle).MaxLines(1)
+			if sav.TotalCloudCalls > 0 || sav.MonthCloudSpentUSD > 0 {
+				ui.Text(c, i18n.Tf("privacy.cloud_spent", map[string]any{
+					"usd": fmt.Sprintf("$%.2f", sav.MonthCloudSpentUSD),
+				})).FontSize(11).TextColor(ex.TextSubtle).MaxLines(1)
+			}
 		})
 	})
 }
@@ -680,7 +684,13 @@ func (s *Screen) ViewPrivacyRouterContent(c *ui.Context, showClose bool) {
 												"cloud": row.CloudCalls,
 											})).FontSize(10.5).TextColor(t.TextMuted).MaxLines(1)
 										})
-										ui.Text(c, fmt.Sprintf("-$%.2f", row.SavedUSD)).FontSize(13).Bold().TextColor(t.Success).Shrink(0)
+										rowSaved := "—"
+										rowColor := t.TextMuted
+										if row.SavedUSD > 0 {
+											rowSaved = fmt.Sprintf("-$%.2f", row.SavedUSD)
+											rowColor = t.Success
+										}
+										ui.Text(c, rowSaved).FontSize(13).Bold().TextColor(rowColor).Shrink(0)
 									})
 								}
 							}

@@ -246,15 +246,21 @@ func (ctl *Controller) runJuryDebateAsync() {
 	}
 
 	// Build strict persona list honoring 24 GB single distinct local model guard.
+	// Every local juror shares one non-empty local model ID (preferring the active
+	// loaded model from LocalModels, falling back to "local-default"); hybrid cloud
+	// juror uses "cloud-default" matching Web's jury-composer-dialog.tsx.
+	localModelID := ctl.resolveJuryLocalModelID()
 	personas := make([]api.LocalArenaDebatePersonaInput, 0, len(chosen))
 	for i, pid := range chosen {
 		prov := api.JuryProviderLocal
+		modelID := localModelID
 		if hybrid && i == 1 {
 			prov = api.JuryProviderCloud
+			modelID = api.DefaultJuryCloudModelID
 		}
 		personas = append(personas, api.LocalArenaDebatePersonaInput{
 			PresetID: pid,
-			ModelID:  "",
+			ModelID:  modelID,
 			Provider: prov,
 		})
 	}
@@ -374,6 +380,33 @@ func (ctl *Controller) postJuryVerdictToRoomAsync() {
 	}()
 }
 
+func (ctl *Controller) resolveJuryLocalModelID() string {
+	if ctl.store != nil {
+		if lm := ctl.store.Snapshot().LocalModels; lm != nil {
+			for _, mv := range lm.Models {
+				if strings.EqualFold(strings.TrimSpace(mv.Model.State), "loaded") {
+					if id := strings.TrimSpace(mv.Model.ID); id != "" {
+						return id
+					}
+				}
+			}
+			for _, mv := range lm.Models {
+				if strings.EqualFold(strings.TrimSpace(mv.Model.State), "idle") {
+					if id := strings.TrimSpace(mv.Model.ID); id != "" {
+						return id
+					}
+				}
+			}
+			for _, mv := range lm.Models {
+				if id := strings.TrimSpace(mv.Model.ID); id != "" {
+					return id
+				}
+			}
+		}
+	}
+	return api.DefaultJuryLocalModelID
+}
+
 func newJuryIdempotencyKey() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
@@ -411,7 +444,7 @@ func (ctl *Controller) viewJuryComposerAssist(c *ui.Context, roomID, draft strin
 	// Quiet DraftGuard Shield capsule when composing text with on-device guard active.
 	if draftGuardEnabled && strings.TrimSpace(draft) != "" && (guardRes == nil || len(guardRes.Findings) == 0) {
 		ui.Row(c.Key("dg_capsule_" + roomID)).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
-			capBtn := ui.Row(c).MinHeight(32).Padding(4, 10).Radius(999).
+			capBtn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(8, 12).Radius(22).
 				Background(ex.OKTint).Border(0.75, t.Success.Alpha(0.3)).
 				AlignItems(ui.Center).Gap(5).
 				Role(ui.RoleButton).Label(i18n.T("privacy.shield_capsule_label"))
@@ -894,7 +927,19 @@ func (ctl *Controller) ViewJuryRunnerContent(c *ui.Context, showClose bool) {
 									if chip.Clicked() {
 										pid := opt.ID
 										ctl.mu.Lock()
-										ctl.jury.selectedPresets[pid] = !ctl.jury.selectedPresets[pid]
+										if ctl.jury.selectedPresets[pid] {
+											selectedCount := 0
+											for _, p := range builtInJuryPresets {
+												if ctl.jury.selectedPresets[p.ID] {
+													selectedCount++
+												}
+											}
+											if selectedCount > api.MinJuryJurors {
+												ctl.jury.selectedPresets[pid] = false
+											}
+										} else {
+											ctl.jury.selectedPresets[pid] = true
+										}
 										ctl.mu.Unlock()
 										ctl.store.Notify()
 									}

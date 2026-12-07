@@ -12,21 +12,21 @@ import (
 
 // PrivacyJuryServerState backs fake handlers for the 6 allowlisted #07 routes.
 type PrivacyJuryServerState struct {
-	ComputerID          string
-	Policy              api.PrivacyPolicyState
-	GlossaryWire        []map[string]any // intentionally secret-bearing sentinel terms that mobile MUST drop
-	SessionAudit        api.PrivacySessionAudit
-	PendingDecisions    []api.PendingAirlockDecision
-	RoutingPolicies     map[string]api.TaskRoutingPolicy
-	Savings             api.SavingsCockpitSnapshot
-	Guard               api.JuryMemoryGuardStatus
-	ForceBusy           bool
-	ForceCloudDown      bool
-	SensitiveWord       string
-	ResolvedDecisions   map[string]api.PrivacyDecisionChoice
-	PostedIdempotency   map[string]api.PostRoomJuryVerdictResponse
-	LastDebateRequest   *api.LocalArenaDebateRequest
-	DebateCounter       int
+	ComputerID        string
+	Policy            api.PrivacyPolicyState
+	GlossaryWire      []map[string]any // intentionally secret-bearing sentinel terms that mobile MUST drop
+	SessionAudit      api.PrivacySessionAudit
+	PendingDecisions  []api.PendingAirlockDecision
+	RoutingPolicies   map[string]api.TaskRoutingPolicy
+	Savings           api.SavingsCockpitSnapshot
+	Guard             api.JuryMemoryGuardStatus
+	ForceBusy         bool
+	ForceCloudDown    bool
+	SensitiveWord     string
+	ResolvedDecisions map[string]api.PrivacyDecisionChoice
+	PostedIdempotency map[string]api.PostRoomJuryVerdictResponse
+	LastDebateRequest *api.LocalArenaDebateRequest
+	DebateCounter     int
 }
 
 // PrivacyJuryState lazily returns the #07 fake server state.
@@ -297,13 +297,24 @@ func (f *FakeServer) handlePhase207Routes(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusTooManyRequests, "jury_busy", "another /jury debate is active")
 			return true
 		}
+		// Mirror node-services validateLocalModelId: reject <2 personas or empty modelId.
+		if len(req.Personas) < api.MinJuryJurors || len(req.Personas) > api.MaxJuryJurors {
+			f.mu.Unlock()
+			writeJSONError(w, http.StatusBadRequest, "debate_failed", "personas must contain between 2 and 8 participants")
+			return true
+		}
 		// Enforce 24 GB single distinct local model guardrail.
 		localModels := map[string]struct{}{}
 		hasCloud := false
 		for _, p := range req.Personas {
+			if strings.TrimSpace(p.ModelID) == "" {
+				f.mu.Unlock()
+				writeJSONError(w, http.StatusBadRequest, "debate_failed", fmt.Sprintf("Persona %q modelId must not be empty", p.PresetID))
+				return true
+			}
 			if p.Provider == api.JuryProviderCloud {
 				hasCloud = true
-			} else if strings.TrimSpace(p.ModelID) != "" {
+			} else {
 				localModels[p.ModelID] = struct{}{}
 			}
 		}

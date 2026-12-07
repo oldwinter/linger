@@ -109,8 +109,8 @@ func TestPrivacyRouterAndJuryClientRoutes(t *testing.T) {
 	deb, err := shortCl.RunLocalArenaDebate(longCtx, api.LocalArenaDebateRequest{
 		Topic: "Should we adopt hybrid search?",
 		Personas: []api.LocalArenaDebatePersonaInput{
-			{PresetID: "pragmatic_architect", Provider: api.JuryProviderLocal},
-			{PresetID: "sharp_pm", Provider: api.JuryProviderCloud},
+			{PresetID: "pragmatic_architect", ModelID: api.DefaultJuryLocalModelID, Provider: api.JuryProviderLocal},
+			{PresetID: "sharp_pm", ModelID: api.DefaultJuryCloudModelID, Provider: api.JuryProviderCloud},
 		},
 		Rounds: 2,
 	})
@@ -120,6 +120,24 @@ func TestPrivacyRouterAndJuryClientRoutes(t *testing.T) {
 	}
 	if deb.VerdictCard.SchemaVersion != 1 || deb.VerdictCard.JuryMode != api.JuryModeHybridCloud || len(deb.VerdictCard.Jurors) != 3 {
 		t.Fatalf("unexpected debate verdict card: %+v", deb.VerdictCard)
+	}
+	// Reject empty modelId and <2 personas locally before hitting node-services.
+	if _, err := cl.RunLocalArenaDebate(ctx, api.LocalArenaDebateRequest{
+		Topic: "Empty modelId rejected",
+		Personas: []api.LocalArenaDebatePersonaInput{
+			{PresetID: "pragmatic_architect", ModelID: "", Provider: api.JuryProviderLocal},
+			{PresetID: "sharp_pm", ModelID: api.DefaultJuryLocalModelID, Provider: api.JuryProviderLocal},
+		},
+	}); err == nil {
+		t.Fatalf("expected empty persona modelId rejection")
+	}
+	if _, err := cl.RunLocalArenaDebate(ctx, api.LocalArenaDebateRequest{
+		Topic: "Single juror rejected",
+		Personas: []api.LocalArenaDebatePersonaInput{
+			{PresetID: "pragmatic_architect", ModelID: api.DefaultJuryLocalModelID, Provider: api.JuryProviderLocal},
+		},
+	}); err == nil {
+		t.Fatalf("expected <2 personas rejection")
 	}
 
 	// 6. 24 GB guard blocks multi-local models & maps error cleanly with empty detail.

@@ -143,6 +143,27 @@ func TestDraftGuardDualViewAndJuryWorkflowAndPreviews(t *testing.T) {
 		defer ctl.mu.Unlock()
 		return !ctl.jury.running && ctl.jury.previewCard != nil
 	})
+	lastDeb := fs.PrivacyJuryState().LastDebateRequest
+	if lastDeb == nil || len(lastDeb.Personas) < api.MinJuryJurors {
+		t.Fatalf("expected recorded debate request with >=2 personas, got %+v", lastDeb)
+	}
+	localModelSeen := ""
+	for _, p := range lastDeb.Personas {
+		if strings.TrimSpace(p.ModelID) == "" {
+			t.Fatalf("persona %q sent empty ModelID", p.PresetID)
+		}
+		if p.Provider == api.JuryProviderCloud {
+			if p.ModelID != api.DefaultJuryCloudModelID {
+				t.Fatalf("expected cloud juror ModelID %q, got %q", api.DefaultJuryCloudModelID, p.ModelID)
+			}
+		} else {
+			if localModelSeen == "" {
+				localModelSeen = p.ModelID
+			} else if p.ModelID != localModelSeen {
+				t.Fatalf("expected shared local model ID across local jurors, got %q vs %q", localModelSeen, p.ModelID)
+			}
+		}
+	}
 
 	ttRunner := testutil.NewPhoneTester(func(c *ui.Context) {
 		c.SetTheme(theme.TownLight())

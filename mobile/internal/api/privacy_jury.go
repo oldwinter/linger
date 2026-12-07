@@ -19,6 +19,12 @@ const (
 	// MaxJuryVerdictHTMLBytes mirrors backend juryverdict.MaxRequestBytes (96 KiB)
 	// so extracting embedded verdict JSON stays strictly bounded.
 	MaxJuryVerdictHTMLBytes = 96 * 1024
+	// DefaultJuryLocalModelID & DefaultJuryCloudModelID match Web's
+	// jury-composer-dialog.tsx defaults required by node-services validateLocalModelId.
+	DefaultJuryLocalModelID = "local-default"
+	DefaultJuryCloudModelID = "cloud-default"
+	// MinJuryJurors mirrors node-services cyber-debate.ts minimum persona count.
+	MinJuryJurors = 2
 	// MaxJuryJurors mirrors backend juryverdict.MaxJurors.
 	MaxJuryJurors = 8
 	// MaxJuryTopicRunes mirrors OpenAPI JuryVerdictCard.topic maxLength.
@@ -71,15 +77,15 @@ type PrivacyPolicyPatch struct {
 
 // PrivacySessionAudit summarizes aggregate Airlock masking counts for the active session.
 type PrivacySessionAudit struct {
-	SessionID         string         `json:"session_id"`
-	TotalRequests     int            `json:"total_requests"`
-	Pseudonymized     int            `json:"pseudonymized_count"`
-	BlockedCount      int            `json:"blocked_count"`
-	AllowedCount      int            `json:"allowed_count"`
-	TotalMasked       int            `json:"total_masked"`
-	TotalRehydrated   int            `json:"total_rehydrated"`
-	EntityCounts      map[string]int `json:"entity_counts"`
-	LastActivity      string         `json:"last_activity"`
+	SessionID       string         `json:"session_id"`
+	TotalRequests   int            `json:"total_requests"`
+	Pseudonymized   int            `json:"pseudonymized_count"`
+	BlockedCount    int            `json:"blocked_count"`
+	AllowedCount    int            `json:"allowed_count"`
+	TotalMasked     int            `json:"total_masked"`
+	TotalRehydrated int            `json:"total_rehydrated"`
+	EntityCounts    map[string]int `json:"entity_counts"`
+	LastActivity    string         `json:"last_activity"`
 }
 
 // PendingAirlockDecision represents one paused cloud call waiting for human choice.
@@ -104,16 +110,16 @@ type TaskRoutingPolicy struct {
 
 // TaskSavingsBreakdown reports monthly local vs cloud usage for one task class.
 type TaskSavingsBreakdown struct {
-	TaskKind           string  `json:"taskKind"`
-	LocalCalls         int     `json:"localCalls"`
-	CloudCalls         int     `json:"cloudCalls"`
-	EscalatedCalls     int     `json:"escalatedCalls"`
-	LocalInputTokens   int64   `json:"localInputTokens"`
-	LocalOutputTokens  int64   `json:"localOutputTokens"`
-	CloudInputTokens   int64   `json:"cloudInputTokens"`
-	CloudOutputTokens  int64   `json:"cloudOutputTokens"`
-	SavedUSD           float64 `json:"savedUsd"`
-	CloudSpentUSD      float64 `json:"cloudSpentUsd"`
+	TaskKind          string  `json:"taskKind"`
+	LocalCalls        int     `json:"localCalls"`
+	CloudCalls        int     `json:"cloudCalls"`
+	EscalatedCalls    int     `json:"escalatedCalls"`
+	LocalInputTokens  int64   `json:"localInputTokens"`
+	LocalOutputTokens int64   `json:"localOutputTokens"`
+	CloudInputTokens  int64   `json:"cloudInputTokens"`
+	CloudOutputTokens int64   `json:"cloudOutputTokens"`
+	SavedUSD          float64 `json:"savedUsd"`
+	CloudSpentUSD     float64 `json:"cloudSpentUsd"`
 }
 
 // SavingsCockpitSnapshot summarizes monthly local offload savings on the host.
@@ -266,42 +272,42 @@ type JuryVerdictMemoryGuard struct {
 
 // JuryVerdictCard matches OpenAPI JuryVerdictCard (schema_version = 1).
 type JuryVerdictCard struct {
-	SchemaVersion            int                    `json:"schema_version"`
-	DebateID                 string                 `json:"debate_id"`
-	Topic                    string                 `json:"topic"`
-	JuryMode                 JuryMode               `json:"jury_mode"`
-	Summary                  string                 `json:"summary"`
-	VerdictLabel             JuryVerdictLabel       `json:"verdict_label"`
-	Tallies                  JuryVerdictTallies     `json:"tallies"`
-	Jurors                   []JuryJurorVerdict     `json:"jurors"`
-	Consensus                []string               `json:"consensus"`
-	Divergences              []JuryDivergence       `json:"divergences"`
-	RecommendedNextSteps     []string               `json:"recommended_next_steps"`
-	RoundsCompleted          int                    `json:"rounds_completed"`
-	TotalTokens              int                    `json:"total_tokens"`
-	BudgetExhausted          bool                   `json:"budget_exhausted"`
-	ParseMode                string                 `json:"parse_mode"`
-	MemoryGuard              JuryVerdictMemoryGuard `json:"memory_guard"`
-	DetailsCollapsedByDefault bool                  `json:"details_collapsed_by_default"`
-	CreatedAt                string                 `json:"created_at"`
-	AirlockRedactedCount     *int                   `json:"airlock_redacted_count,omitempty"`
+	SchemaVersion             int                    `json:"schema_version"`
+	DebateID                  string                 `json:"debate_id"`
+	Topic                     string                 `json:"topic"`
+	JuryMode                  JuryMode               `json:"jury_mode"`
+	Summary                   string                 `json:"summary"`
+	VerdictLabel              JuryVerdictLabel       `json:"verdict_label"`
+	Tallies                   JuryVerdictTallies     `json:"tallies"`
+	Jurors                    []JuryJurorVerdict     `json:"jurors"`
+	Consensus                 []string               `json:"consensus"`
+	Divergences               []JuryDivergence       `json:"divergences"`
+	RecommendedNextSteps      []string               `json:"recommended_next_steps"`
+	RoundsCompleted           int                    `json:"rounds_completed"`
+	TotalTokens               int                    `json:"total_tokens"`
+	BudgetExhausted           bool                   `json:"budget_exhausted"`
+	ParseMode                 string                 `json:"parse_mode"`
+	MemoryGuard               JuryVerdictMemoryGuard `json:"memory_guard"`
+	DetailsCollapsedByDefault bool                   `json:"details_collapsed_by_default"`
+	CreatedAt                 string                 `json:"created_at"`
+	AirlockRedactedCount      *int                   `json:"airlock_redacted_count,omitempty"`
 }
 
 // JuryMemoryGuardStatus matches GET /v0/local-arena/guard.
 type JuryMemoryGuardStatus struct {
-	HostTotalMemoryBytes       int64   `json:"host_total_memory_bytes"`
-	Constrained16GB            bool    `json:"constrained_16gb"`
-	Constrained24GB            bool    `json:"constrained_24gb"`
-	MaxActiveDebates           int     `json:"max_active_debates"`
-	ActiveDebates              int     `json:"active_debates"`
-	MaxConcurrency             int     `json:"max_concurrency"`
-	MaxDistinctLocalModels     *int    `json:"max_distinct_local_models"`
-	ActiveLocalModelBytes      int64   `json:"active_local_model_bytes"`
-	HeavyModelSingleConcurrency bool   `json:"heavy_model_single_concurrency"`
-	DefaultMaxTokensPerTurn    int     `json:"default_max_tokens_per_turn"`
-	HardMaxTokensPerTurn       int     `json:"hard_max_tokens_per_turn"`
-	DefaultMaxTotalTokens      int     `json:"default_max_total_tokens"`
-	HardMaxTotalTokens         int     `json:"hard_max_total_tokens"`
+	HostTotalMemoryBytes        int64   `json:"host_total_memory_bytes"`
+	Constrained16GB             bool    `json:"constrained_16gb"`
+	Constrained24GB             bool    `json:"constrained_24gb"`
+	MaxActiveDebates            int     `json:"max_active_debates"`
+	ActiveDebates               int     `json:"active_debates"`
+	MaxConcurrency              int     `json:"max_concurrency"`
+	MaxDistinctLocalModels      *int    `json:"max_distinct_local_models"`
+	ActiveLocalModelBytes       int64   `json:"active_local_model_bytes"`
+	HeavyModelSingleConcurrency bool    `json:"heavy_model_single_concurrency"`
+	DefaultMaxTokensPerTurn     int     `json:"default_max_tokens_per_turn"`
+	HardMaxTokensPerTurn        int     `json:"hard_max_tokens_per_turn"`
+	DefaultMaxTotalTokens       int     `json:"default_max_total_tokens"`
+	HardMaxTotalTokens          int     `json:"hard_max_total_tokens"`
 	EstimatedKVBudgetCeilingMiB float64 `json:"estimated_kv_budget_ceiling_mib"`
 }
 
@@ -466,8 +472,13 @@ func (c *Client) RunLocalArenaDebate(ctx context.Context, req LocalArenaDebateRe
 	if req.Topic == "" {
 		return LocalArenaDebateResponse{}, errors.New("api: jury debate topic is required")
 	}
-	if len(req.Personas) == 0 || len(req.Personas) > MaxJuryJurors {
-		return LocalArenaDebateResponse{}, fmt.Errorf("api: personas must contain 1 to %d items", MaxJuryJurors)
+	if len(req.Personas) < MinJuryJurors || len(req.Personas) > MaxJuryJurors {
+		return LocalArenaDebateResponse{}, fmt.Errorf("api: personas must contain %d to %d items", MinJuryJurors, MaxJuryJurors)
+	}
+	for i, p := range req.Personas {
+		if strings.TrimSpace(p.ModelID) == "" {
+			return LocalArenaDebateResponse{}, fmt.Errorf("api: personas[%d].modelId must not be empty", i)
+		}
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
