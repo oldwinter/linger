@@ -63,3 +63,52 @@ func TestReconcilePiProviderAfterUnloadClearsManagedDirAndLocalDefault(t *testin
 		t.Fatalf("expected stale managed PI_CODING_AGENT_DIR to be removed, got %q", got.Environment["PI_CODING_AGENT_DIR"])
 	}
 }
+
+func TestReconcilePiProviderAfterUnloadClearsUnloadedDefaultWhenGatewayStaysActive(t *testing.T) {
+	stateDir := t.TempDir()
+	managedDir := localmodels.ManagedPiDir(stateDir)
+	unloadedModel := "localmodels-lib-inkling/inkling"
+	remainingSpec := localmodels.DirectPiModelSpec{
+		Provider:      "localmodels-lib-qwen",
+		Model:         "qwen",
+		PiModel:       "localmodels-lib-qwen/qwen",
+		Name:          "Qwen",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18101/v1",
+		ContextTokens: 32768,
+	}
+	if _, _, err := localmodels.SyncLocalPiProfile(stateDir, []localmodels.DirectPiModelSpec{remainingSpec}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	catalog := lingercontext.NewProviderCatalog(map[string]lingercontext.ProviderInstallation{
+		"pi": {
+			Type:         "pi",
+			ModelGateway: true,
+			DefaultModel: unloadedModel,
+			Environment: map[string]string{
+				"PI_CODING_AGENT_DIR": managedDir,
+			},
+			Models: []provider.RuntimeModel{
+				{ID: "magpie/cursor/grok-4.7@500k", Label: "Grok 4.7", IsDefault: true, Link: "api"},
+				{ID: unloadedModel, Label: "Inkling", Link: "api"},
+				{ID: remainingSpec.PiModel, Label: "Qwen", Link: "api"},
+			},
+		},
+	})
+
+	reconcilePiProviderAfterUnload(catalog, map[string]string{
+		"PI_CODING_AGENT_DIR": managedDir,
+	}, stateDir, "inkling")
+
+	got, ok, err := catalog.Lookup(context.Background(), "pi")
+	if err != nil || !ok {
+		t.Fatalf("catalog.Lookup(pi) ok=%v err=%v", ok, err)
+	}
+	if !got.ModelGateway {
+		t.Fatal("ModelGateway should stay true while another managed local model remains loaded")
+	}
+	if got.DefaultModel != "magpie/cursor/grok-4.7@500k" {
+		t.Fatalf("DefaultModel = %q, want personal default magpie/cursor/grok-4.7@500k after default local model unloaded", got.DefaultModel)
+	}
+}

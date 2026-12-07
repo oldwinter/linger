@@ -363,3 +363,104 @@ func TestLibraryUnloadFiresOnModelUnloadedAndClearsManagedPiProvider(t *testing.
 		t.Fatalf("expected managed Pi profile to remove %q immediately on unload", backend.piModel)
 	}
 }
+
+func TestModelSourceApplyLocalPreservesUserPiProvidersFromHome(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	writePersonalPiModelsJSON(t, home)
+
+	backend := &stubUnloadableBackend{
+		loaded:  true,
+		modelID: "Qwen3.5-9B-MLX-4bit",
+		piModel: "localmodels-lib-omlx-qwen35/Qwen3.5-9B-MLX-4bit",
+		spec: DirectPiModelSpec{
+			Provider:      "localmodels-lib-omlx-qwen35",
+			Model:         "Qwen3.5-9B-MLX-4bit",
+			PiModel:       "localmodels-lib-omlx-qwen35/Qwen3.5-9B-MLX-4bit",
+			Name:          "Qwen3.5 9B",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:18100/v1",
+			ContextTokens: 32768,
+		},
+	}
+	lib := New(Options{
+		StateDirectory: stateDir,
+		Environment:    map[string]string{"HOME": home},
+		Backends:       []LocalModelBackend{backend},
+	})
+	t.Cleanup(lib.Close)
+
+	source := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		Library:        lib,
+		Environment:    map[string]string{"HOME": home},
+	})
+	t.Cleanup(source.Close)
+
+	if _, err := source.Apply(context.Background(), ModelSourceApply{
+		Mode:         "local",
+		LocalModelID: backend.modelID,
+	}); err != nil {
+		t.Fatalf("ModelSource.Apply(local) = %v", err)
+	}
+	if !ManagedPiHasModel(stateDir, backend.piModel) {
+		t.Fatalf("expected local model %q in managed pi-home after Apply(local)", backend.piModel)
+	}
+	if !ManagedPiHasModel(stateDir, "magpie/cursor/grok-4.7@500k") {
+		t.Fatal("expected personal ~/.pi/agent/models.json provider to survive ModelSource.Apply(local)")
+	}
+}
+
+func TestResetStateAfterStopPreservesUserPiProvidersAndFiresOnModelUnloaded(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	writePersonalPiModelsJSON(t, home)
+
+	backend := &stubUnloadableBackend{
+		loaded:  true,
+		modelID: "Qwen3.5-9B-MLX-4bit",
+		piModel: "localmodels-lib-omlx-qwen35/Qwen3.5-9B-MLX-4bit",
+		spec: DirectPiModelSpec{
+			Provider:      "localmodels-lib-omlx-qwen35",
+			Model:         "Qwen3.5-9B-MLX-4bit",
+			PiModel:       "localmodels-lib-omlx-qwen35/Qwen3.5-9B-MLX-4bit",
+			Name:          "Qwen3.5 9B",
+			API:           "openai-completions",
+			BaseURL:       "http://127.0.0.1:18100/v1",
+			ContextTokens: 32768,
+		},
+	}
+	var mu sync.Mutex
+	var unloadedIDs []string
+	lib := New(Options{
+		StateDirectory: stateDir,
+		Environment:    map[string]string{"HOME": home},
+		Backends:       []LocalModelBackend{backend},
+		OnModelUnloaded: func(modelID string) {
+			mu.Lock()
+			unloadedIDs = append(unloadedIDs, modelID)
+			mu.Unlock()
+		},
+	})
+	t.Cleanup(lib.Close)
+
+	lib.Refresh(context.Background())
+	if !ManagedPiHasModel(stateDir, backend.piModel) || !ManagedPiHasModel(stateDir, "magpie/cursor/grok-4.7@500k") {
+		t.Fatal("expected both local and personal providers in managed pi-home before stop")
+	}
+
+	lib.resetStateAfterStop(stateDir)
+
+	mu.Lock()
+	gotUnloaded := slices.Clone(unloadedIDs)
+	mu.Unlock()
+	if !slices.Equal(gotUnloaded, []string{backend.modelID}) {
+		t.Fatalf("resetStateAfterStop OnModelUnloaded = %v, want [%s]", gotUnloaded, backend.modelID)
+	}
+	if ManagedPiHasModel(stateDir, backend.piModel) {
+		t.Fatalf("expected unloaded local model %q removed after resetStateAfterStop", backend.piModel)
+	}
+	if !ManagedPiHasModel(stateDir, "magpie/cursor/grok-4.7@500k") {
+		t.Fatal("expected personal ~/.pi/agent/models.json provider preserved after resetStateAfterStop")
+	}
+}

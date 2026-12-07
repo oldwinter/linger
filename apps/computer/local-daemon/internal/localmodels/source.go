@@ -1060,7 +1060,7 @@ func (m *ModelSource) withSettingsSyncWriteLocked(fn func() (wire.ModelSourceSta
 	m.settingsSyncMu.Lock()
 	defer func() {
 		if m.settingsSyncMissed.Swap(false) && m.library != nil {
-			_, _, _ = SyncLocalPiProfile(m.stateDir, m.library.Specs(), "")
+			_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "")
 		}
 		m.settingsSyncMu.Unlock()
 	}()
@@ -1236,7 +1236,7 @@ func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
 			_, _, _ = m.runToolOnce(ctx, Action{Name: ActionUnload, Model: row.ID})
 		}
 	}
-	_, _, _ = SyncLocalPiProfile(m.stateDir, nil, "")
+	_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), nil, "")
 }
 
 func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName string, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
@@ -1260,7 +1260,7 @@ func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName s
 	if m.library != nil {
 		remainingSpecs = m.library.Specs()
 	}
-	_, _, _ = syncLocalPiProfileWithMode(m.stateDir, remainingSpecs, "", false)
+	_, _, _ = syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false)
 	if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
 		Schema:       modelSourceSchema,
 		Mode:         "subscription",
@@ -1429,7 +1429,7 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 			_, _, _ = SyncByokProviderOnly(m.stateDir, *creds, piBaseURL, piAPI)
 		}
 	}
-	piDir, activePiModel, err := syncLocalPiProfileWithMode(m.stateDir, specs, preferredPiModel, false)
+	piDir, activePiModel, err := syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), specs, preferredPiModel, false)
 	if err != nil {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:      CodeToolFailed,

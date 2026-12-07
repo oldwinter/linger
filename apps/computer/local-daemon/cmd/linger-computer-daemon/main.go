@@ -1852,7 +1852,8 @@ func reconcilePiProviderAfterUnload(providerCatalog *lingercontext.ProviderCatal
 			}
 		}
 		install.ModelGateway = gateway
-		if !gateway && localmodels.IsLocalRuntimeModel(install.DefaultModel) {
+		if localmodels.IsLocalRuntimeModel(install.DefaultModel) &&
+			(!gateway || !localmodels.ManagedPiHasModel(localModelsStateDir, install.DefaultModel)) {
 			install.DefaultModel = ""
 			for _, model := range install.Models {
 				if model.IsDefault && !localmodels.IsLocalRuntimeModel(model.ID) && !localmodels.IsByokRuntimeModel(model.ID) {
