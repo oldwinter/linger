@@ -1,10 +1,15 @@
 {
   "accountMenu": {
     "available": "LingerX {version} 可以更新了",
+    "cancelDownload": "取消下载",
     "cancelUpdateWait": "取消等待",
     "checking": "正在检查更新…",
+    "downloadInBrowser": "在浏览器中下载",
+    "downloadProgressDetail": "{downloaded} / {total}",
+    "downloadProgressDetailWithSpeed": "{downloaded} / {total} · {speed}",
     "downloadUpdate": "下载更新",
     "downloading": "正在下载 LingerX {version}…",
+    "downloadingProgress": "正在下载 LingerX {version}… {percent}%",
     "failed": "更新失败：{error}",
     "installing": "正在更新到 {version}…",
     "label": "账号菜单",
@@ -13,6 +18,7 @@
     "ready": "LingerX {version} 已可安装",
     "restartToUpdate": "重启并更新",
     "serviceDownloading": "正在下载服务更新…",
+    "serviceDownloadingProgress": "正在下载服务更新… {percent}%",
     "serviceInstalling": "正在更新服务…",
     "serviceReady": "有可用的服务更新",
     "serviceWaiting": "任务完成后更新服务",

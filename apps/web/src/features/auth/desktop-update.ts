@@ -4,6 +4,13 @@ import { useEffect, useState } from "react";
 // its tray shows.
 export type DesktopUpdateScope = "web" | "backend" | "shell";
 
+export interface DesktopUpdateProgress {
+  readonly bytesDownloaded: number;
+  readonly bytesTotal: number;
+  readonly bytesPerSecond?: number;
+  readonly changedModules?: readonly string[];
+}
+
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
@@ -16,6 +23,7 @@ export type DesktopUpdateState =
         | "available";
       readonly version: string;
       readonly scope?: DesktopUpdateScope;
+      readonly progress?: DesktopUpdateProgress;
     }
   | { readonly kind: "failed"; readonly error: string };
 
@@ -26,6 +34,8 @@ interface DesktopUpdateApi {
   install(): Promise<void>;
   installNow?(): Promise<void>;
   cancelWait?(): Promise<void>;
+  cancelDownload?(): Promise<void>;
+  openDownloadPage?(): Promise<void>;
   check(): Promise<void>;
 }
 
@@ -47,6 +57,10 @@ export interface DesktopUpdate {
   readonly installNow?: () => void;
   // Cancel waiting for running tasks and return the update to ready.
   readonly cancelWait?: () => void;
+  // Cancel an active shell update download and remove its partial file.
+  readonly cancelDownload?: () => void;
+  // Open the release download page in the system browser.
+  readonly openDownloadPage?: () => void;
   check(): void;
 }
 
@@ -106,6 +120,18 @@ export function useDesktopUpdate(): DesktopUpdate | undefined {
       : {}),
     ...(api?.cancelWait
       ? { cancelWait: () => void api.cancelWait?.().catch(() => undefined) }
+      : {}),
+    ...(api?.cancelDownload
+      ? {
+          cancelDownload: () =>
+            void api.cancelDownload?.().catch(() => undefined),
+        }
+      : {}),
+    ...(api?.openDownloadPage
+      ? {
+          openDownloadPage: () =>
+            void api.openDownloadPage?.().catch(() => undefined),
+        }
       : {}),
     check: () => void api?.check().catch(() => undefined),
   };

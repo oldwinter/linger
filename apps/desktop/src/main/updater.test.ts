@@ -365,19 +365,34 @@ describe("UpdaterModule", () => {
     );
     const { port } = server.address() as AddressInfo;
     // The feed stays https; only the host is swapped for the local server.
-    vi.mocked(updateFetch).mockImplementation((url) =>
-      realUpdateFetch(new URL(url.pathname, `http://127.0.0.1:${port}`)),
+    vi.mocked(updateFetch).mockImplementation((url, options) =>
+      realUpdateFetch(
+        new URL(url.pathname, `http://127.0.0.1:${port}`),
+        options,
+      ),
     );
     vi.stubGlobal("fetch", () => {
       throw new Error("The updater must not use the global fetch");
     });
     try {
-      const { updater, downloads } = await setup(feed, { fetch: undefined });
+      const { updater, downloads } = await setup(feed, {
+        fetch: undefined,
+        downloadRetryCount: 0,
+      });
       await updater.check();
       expect(updater.state().kind).toBe("failed");
-      expect(readdirSync(downloads)).toEqual([]);
+      // Transient mid-body drop retains the deterministic .part file for resume.
+      const entries = readdirSync(downloads);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatch(/\.tar\.gz\.[0-9a-f]{12}\.part$/);
+      expect(
+        statSync(path.join(downloads, entries[0]!)).size,
+      ).toBeLessThanOrEqual(4);
       await updater.check();
       expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(
+        readdirSync(downloads).filter((name) => name.endsWith(".part")),
+      ).toEqual([]);
       expect(vi.mocked(updateFetch)).toHaveBeenCalledTimes(6);
     } finally {
       vi.unstubAllGlobals();
@@ -674,9 +689,13 @@ describe("UpdaterModule", () => {
       },
       prepareUpdate: async (stagedPath, signal) => {
         expect(signal.aborted).toBe(false);
-        expect(updater.state()).toEqual({
+        expect(updater.state()).toMatchObject({
           kind: "downloading",
           version: "0.17.0",
+          progress: {
+            bytesDownloaded: 15,
+            bytesTotal: 15,
+          },
         });
         expect(announced).toEqual([]);
         prepared.push(stagedPath);
@@ -736,9 +755,13 @@ describe("UpdaterModule", () => {
     releasePrepare();
     await checking;
     expect(announced).toEqual([]);
-    expect(updater.state()).toEqual({
+    expect(updater.state()).toMatchObject({
       kind: "downloading",
       version: "0.17.0",
+      progress: {
+        bytesDownloaded: 15,
+        bytesTotal: 15,
+      },
     });
   });
 
@@ -1506,7 +1529,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
       },
       prepareUpdate: async (stagedPath, signal) => {
         expect(signal.aborted).toBe(false);
-        expect(updater.state()).toEqual({
+        expect(updater.state()).toMatchObject({
           kind: "downloading",
           version: "0.17.0",
         });
@@ -2670,9 +2693,13 @@ describe("UpdaterModule deferred startup cleanup", () => {
 
       const checking = readyRun.updater.check();
       await waitForIo(() => inPrepare);
-      expect(readyRun.updater.state()).toEqual({
+      expect(readyRun.updater.state()).toMatchObject({
         kind: "downloading",
         version: "0.17.0",
+        progress: {
+          bytesDownloaded: 15,
+          bytesTotal: 15,
+        },
       });
       expect(readdirSync(readyRun.applications)).toEqual(["LingerX.app"]);
       expect(readdirSync(readyRun.downloads)).toEqual([
@@ -4071,6 +4098,394 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     await expect(updater.openDownloadPage("0.18.0")).rejects.toThrow(
       "The update feed must use https",
     );
+    await host.stop("quit");
+  });
+
+  const signedPayloadRelease = (version: string, payload: Buffer) => {
+    const file = `LingerX-${version}-macos-arm64.app.tar.gz`;
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const manifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version,
+        packages: {
+          "darwin-arm64": {
+            file,
+            sha256,
+            size: payload.length,
+          },
+        },
+      }),
+    );
+    const files: Record<string, Buffer> = {
+      [`${RELEASES}/latest/download/manifest.json`]: manifest,
+      [`${RELEASES}/latest/download/manifest.json.sig`]: Buffer.from(
+        sign(null, manifest, privateKey).toString("base64"),
+      ),
+      [`${RELEASES}/download/v${version}/${file}`]: payload,
+    };
+    const requested: string[] = [];
+    const fetch = (async (url: URL) => {
+      requested.push(url.toString());
+      const content = files[url.toString()];
+      return content
+        ? new Response(new Uint8Array(content))
+        : new Response("missing", { status: 404 });
+    }) as unknown as typeof globalThis.fetch;
+    return {
+      fetch,
+      files,
+      requested,
+      publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      partName: `${file}.${sha256.slice(0, 12)}.part`,
+    };
+  };
+
+  it("emits throttled downloading progress with smoothed bytesPerSecond and final 100%", async () => {
+    const payload = Buffer.alloc(4096, 0x61);
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const progressEvents: Array<{
+      bytesDownloaded: number;
+      bytesTotal: number;
+      bytesPerSecond?: number;
+    }> = [];
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const { updater, host } = await setup(feed, {
+        progressThrottleMs: 250,
+        fetch: async (url) => {
+          if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              // 3 quick bursts within 250ms should be throttled.
+              controller.enqueue(payload.subarray(0, 512));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              now += 50;
+              controller.enqueue(payload.subarray(512, 1024));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              now += 50;
+              controller.enqueue(payload.subarray(1024, 1536));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              // Cross 250ms throttle window -> emits intermediate update with speed.
+              now += 200;
+              controller.enqueue(payload.subarray(1536, 2560));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              // Next window -> another update.
+              now += 300;
+              controller.enqueue(payload.subarray(2560, 4096));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        },
+      });
+      host.ctx.bus.on("update.changed", () => {
+        const s = updater.state();
+        if (s.kind === "downloading" && s.progress) {
+          progressEvents.push(s.progress);
+        }
+      });
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(progressEvents[0]).toEqual({
+        bytesDownloaded: 0,
+        bytesTotal: payload.length,
+      });
+      expect(progressEvents.at(-1)?.bytesDownloaded).toBe(payload.length);
+      expect(progressEvents.at(-1)?.bytesTotal).toBe(payload.length);
+      // 5 chunks collapsed into fewer intermediate emissions due to 250ms throttle.
+      expect(progressEvents.length).toBeGreaterThanOrEqual(3);
+      expect(progressEvents.length).toBeLessThan(7);
+      expect(
+        progressEvents.some(
+          (event) =>
+            event.bytesPerSecond !== undefined && event.bytesPerSecond > 0,
+        ),
+      ).toBe(true);
+      await host.stop("quit");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("resumes partial downloads via HTTP 206, falls back on 200/416/bad Content-Range, and promotes complete .part files", async () => {
+    const payload = Buffer.from(
+      "LingerX resumable archive payload with plenty of verified bytes!",
+    );
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const partName = feed.partName;
+
+    // 1. 206 resume from pre-existing deterministic .part while sweeping stale legacy .part.
+    const seenRanges: (string | null)[] = [];
+    const r206 = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        const range = new Headers(init?.headers).get("range");
+        seenRanges.push(range);
+        expect(range).toBe("bytes=20-");
+        return new Response(payload.subarray(20), {
+          status: 206,
+          headers: {
+            "content-range": `bytes 20-${payload.length - 1}/${payload.length}`,
+            "content-length": String(payload.length - 20),
+          },
+        });
+      },
+    });
+    mkdirSync(r206.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(r206.downloads, partName),
+      payload.subarray(0, 20),
+      {
+        mode: 0o600,
+      },
+    );
+    writeFileSync(
+      path.join(
+        r206.downloads,
+        "LingerX-0.16.0-macos-arm64.app.tar.gz.deadbeef1234.part",
+      ),
+      "stale",
+      { mode: 0o600 },
+    );
+    await r206.updater.check();
+    expect(r206.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(seenRanges).toEqual(["bytes=20-"]);
+    expect(
+      readdirSync(r206.downloads).filter((name) => name.endsWith(".part")),
+    ).toEqual([]);
+    await r206.host.stop("quit");
+
+    // 2. 416 Range Not Satisfiable cleans .part and restarts from byte 0 automatically.
+    const ranges416: (string | null)[] = [];
+    const r416 = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        const range = new Headers(init?.headers).get("range");
+        ranges416.push(range);
+        if (range) return new Response(null, { status: 416 });
+        return feed.fetch(url);
+      },
+    });
+    mkdirSync(r416.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(r416.downloads, partName),
+      payload.subarray(0, 12),
+      {
+        mode: 0o600,
+      },
+    );
+    await r416.updater.check();
+    expect(r416.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(ranges416).toEqual(["bytes=12-", null]);
+    await r416.host.stop("quit");
+
+    // 3. Invalid Content-Range rejects append, deletes .part, and restarts from byte 0.
+    const rangesBad: (string | null)[] = [];
+    const rBad = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        const range = new Headers(init?.headers).get("range");
+        rangesBad.push(range);
+        if (range) {
+          return new Response(payload.subarray(10), {
+            status: 206,
+            headers: {
+              "content-range": `bytes 9-${payload.length - 1}/${payload.length}`,
+            },
+          });
+        }
+        return feed.fetch(url);
+      },
+    });
+    mkdirSync(rBad.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(rBad.downloads, partName),
+      payload.subarray(0, 10),
+      {
+        mode: 0o600,
+      },
+    );
+    await rBad.updater.check();
+    expect(rBad.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(rangesBad).toEqual(["bytes=10-", null]);
+    await rBad.host.stop("quit");
+
+    // 4. Already-complete valid .part promotes immediately without hitting network.
+    let packageFetches = 0;
+    const rComplete = await setup(feed, {
+      fetch: async (url) => {
+        if (url.pathname.endsWith(".tar.gz")) packageFetches += 1;
+        return feed.fetch(url);
+      },
+    });
+    mkdirSync(rComplete.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(rComplete.downloads, partName), payload, {
+      mode: 0o600,
+    });
+    await rComplete.updater.check();
+    expect(rComplete.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.17.0",
+    });
+    expect(packageFetches).toBe(0);
+    await rComplete.host.stop("quit");
+  });
+
+  it("auto-retries stalled streams via idle timeout and resumes from retained .part", async () => {
+    const payload = Buffer.from("Resumed after stream stall timeout cleanly!");
+    const feed = signedPayloadRelease("0.17.0", payload);
+    let pkgCalls = 0;
+    const seenRanges: (string | null)[] = [];
+    const { updater, host } = await setup(feed, {
+      downloadIdleTimeoutMs: 60,
+      downloadRetryCount: 2,
+      downloadRetryDelayMs: 5,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        pkgCalls += 1;
+        const range = new Headers(init?.headers).get("range");
+        seenRanges.push(range);
+        if (pkgCalls === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(payload.subarray(0, 15));
+              // Intentionally stall until idle watchdog aborts.
+              init?.signal?.addEventListener("abort", () => {
+                controller.error(init.signal?.reason ?? new Error("aborted"));
+              });
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        }
+        const offset = range === "bytes=15-" ? 15 : 0;
+        return new Response(payload.subarray(offset), {
+          status: offset > 0 ? 206 : 200,
+          headers:
+            offset > 0
+              ? {
+                  "content-range": `bytes ${offset}-${payload.length - 1}/${payload.length}`,
+                  "content-length": String(payload.length - offset),
+                }
+              : { "content-length": String(payload.length) },
+        });
+      },
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(pkgCalls).toBe(2);
+    expect(seenRanges).toEqual([null, "bytes=15-"]);
+    await host.stop("quit");
+  });
+
+  it("rejects symlink .part files without touching their target", async () => {
+    if (process.platform === "win32") return;
+    const payload = Buffer.from("symlink safety test payload");
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const partName = feed.partName;
+    const victimDir = tempDirectory();
+    const victimFile = path.join(victimDir, "secret.txt");
+    writeFileSync(victimFile, "original-secret");
+
+    const { updater, downloads, host } = await setup(feed, {
+      downloadRetryCount: 2,
+      downloadRetryDelayMs: 1,
+    });
+    mkdirSync(downloads, { recursive: true, mode: 0o700 });
+    symlinkSync(victimFile, path.join(downloads, partName));
+
+    await updater.check();
+    expect(updater.state()).toEqual({
+      kind: "failed",
+      error: "Update partial file is not a regular file",
+    });
+    expect(readFileSync(victimFile, "utf8")).toBe("original-secret");
+    expect(existsSync(path.join(downloads, partName))).toBe(false);
+    await host.stop("quit");
+  });
+
+  it("aborts in-flight options.fetch via cancelDownload(), deletes .part, stays idempotent, allows re-check, and resolves openDownloadPage()", async () => {
+    const payload = Buffer.from("cancelable download package content");
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const opened: string[] = [];
+    let firstAborted = false;
+    let chunkDelivered!: () => void;
+    const gotChunk = new Promise<void>((resolve) => {
+      chunkDelivered = resolve;
+    });
+    let attempt = 0;
+
+    const { updater, downloads, host } = await setup(feed, {
+      openExternal: async (url) => {
+        opened.push(url);
+      },
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        attempt += 1;
+        if (attempt === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(payload.subarray(0, 10));
+              chunkDelivered();
+              init?.signal?.addEventListener("abort", () => {
+                firstAborted = true;
+                controller.error(init.signal?.reason ?? new Error("aborted"));
+              });
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        }
+        return feed.fetch(url);
+      },
+    });
+
+    // Before discovering any version, openDownloadPage() falls back to <feed>/latest.
+    await updater.openDownloadPage();
+    expect(opened.at(-1)).toBe(
+      "https://github.com/oldwinter/linger/releases/latest",
+    );
+
+    const pending = updater.check();
+    await gotChunk;
+    // While downloading, openDownloadPage() opens the active version's release tag.
+    await updater.openDownloadPage();
+    expect(opened.at(-1)).toBe(
+      "https://github.com/oldwinter/linger/releases/tag/v0.17.0",
+    );
+
+    await updater.cancelDownload();
+    await pending;
+    expect(firstAborted).toBe(true);
+    expect(updater.state()).toEqual({ kind: "idle" });
+    expect(readdirSync(downloads)).toEqual([]);
+
+    // Repeated cancelDownload() is a safe no-op.
+    await expect(updater.cancelDownload()).resolves.toBeUndefined();
+    expect(updater.state()).toEqual({ kind: "idle" });
+
+    // Last known version is remembered after cancel/failure.
+    await updater.openDownloadPage();
+    expect(opened.at(-1)).toBe(
+      "https://github.com/oldwinter/linger/releases/tag/v0.17.0",
+    );
+
+    // Subsequent check() uses a fresh AbortController and succeeds cleanly.
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
     await host.stop("quit");
   });
 });

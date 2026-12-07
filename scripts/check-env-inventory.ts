@@ -32,6 +32,7 @@ const SOURCE_PATHSPECS = [
 
 // Process and toolchain variables that are never product configuration.
 const SYSTEM_VARIABLES = new Set([
+  "ALL_PROXY",
   "APPDATA",
   "CI",
   "COLUMNS",

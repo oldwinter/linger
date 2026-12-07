@@ -410,4 +410,103 @@ describe("AccountMenu unsaved document logout confirmation", () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it("shows download progress, speed, Cancel Download, and Download in Browser when supported", async () => {
+    const cancelDownload = vi.fn(async () => {});
+    const openDownloadPage = vi.fn(async () => {});
+    const { update, push } = installDesktop({
+      kind: "downloading",
+      version: "0.3.6",
+      progress: {
+        bytesDownloaded: 279 * 1024 * 1024,
+        bytesTotal: 371 * 1024 * 1024,
+        bytesPerSecond: 120 * 1024,
+      },
+    });
+    (update as Record<string, unknown>).cancelDownload = cancelDownload;
+    (update as Record<string, unknown>).openDownloadPage = openDownloadPage;
+
+    renderMenu();
+    const menu = await openMenu();
+    await vi.waitFor(() =>
+      expect(menu).toHaveTextContent("Downloading LingerX 0.3.6… 75%"),
+    );
+    expect(menu).toHaveTextContent("279 MB / 371 MB · 120 KB/s");
+    expect(screen.getByRole("progressbar")).toHaveAttribute(
+      "aria-valuenow",
+      "75",
+    );
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Cancel Download" }));
+    expect(cancelDownload).toHaveBeenCalledOnce();
+
+    await openMenu();
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Download in Browser" }),
+    );
+    expect(openDownloadPage).toHaveBeenCalledOnce();
+
+    // Without bytesPerSecond, omits the speed suffix cleanly.
+    const reopened = await openMenu();
+    push({
+      kind: "downloading",
+      version: "0.3.6",
+      progress: {
+        bytesDownloaded: 50 * 1024 * 1024,
+        bytesTotal: 100 * 1024 * 1024,
+      },
+    });
+    expect(reopened).toHaveTextContent("Downloading LingerX 0.3.6… 50%");
+    expect(reopened).toHaveTextContent("50.0 MB / 100 MB");
+    expect(reopened).not.toHaveTextContent("/s");
+
+    // Service updates show progress percentage without shell-only actions.
+    push({
+      kind: "downloading",
+      version: "0.3.6",
+      scope: "web",
+      progress: {
+        bytesDownloaded: 5 * 1024 * 1024,
+        bytesTotal: 10 * 1024 * 1024,
+        changedModules: ["web"],
+      },
+    });
+    expect(reopened).toHaveTextContent("Downloading service update… 50%");
+    expect(
+      screen.queryByRole("menuitem", { name: "Cancel Download" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: "Download in Browser" }),
+    ).not.toBeInTheDocument();
+
+    // Failed state keeps Try Again and adds Download in Browser fallback.
+    push({ kind: "failed", error: "timed out" });
+    expect(
+      screen.getByRole("menuitem", { name: "Try Again" }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Download in Browser" }),
+    );
+    expect(openDownloadPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("omits Cancel Download and Download in Browser on older desktop bridges", async () => {
+    installDesktop({
+      kind: "downloading",
+      version: "0.3.6",
+    });
+
+    renderMenu();
+    const menu = await openMenu();
+    await vi.waitFor(() =>
+      expect(menu).toHaveTextContent("Downloading LingerX 0.3.6…"),
+    );
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: "Cancel Download" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: "Download in Browser" }),
+    ).not.toBeInTheDocument();
+  });
 });
