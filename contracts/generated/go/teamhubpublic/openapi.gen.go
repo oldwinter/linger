@@ -2660,6 +2660,147 @@ func (e HerdrCoreWorktreeTreeEntryKind) Valid() bool {
 	}
 }
 
+// Defines values for JuryMode.
+const (
+	HybridLocalPlusCloud    JuryMode = "hybrid_local_plus_cloud"
+	MultiLocal              JuryMode = "multi_local"
+	SingleLocalMultiPersona JuryMode = "single_local_multi_persona"
+)
+
+// Valid indicates whether the value is a known member of the JuryMode enum.
+func (e JuryMode) Valid() bool {
+	switch e {
+	case HybridLocalPlusCloud:
+		return true
+	case MultiLocal:
+		return true
+	case SingleLocalMultiPersona:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryParseMode.
+const (
+	Fallback   JuryParseMode = "fallback"
+	Structured JuryParseMode = "structured"
+)
+
+// Valid indicates whether the value is a known member of the JuryParseMode enum.
+func (e JuryParseMode) Valid() bool {
+	switch e {
+	case Fallback:
+		return true
+	case Structured:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryPersonaProvider.
+const (
+	JuryPersonaProviderCloud JuryPersonaProvider = "cloud"
+	JuryPersonaProviderLocal JuryPersonaProvider = "local"
+)
+
+// Valid indicates whether the value is a known member of the JuryPersonaProvider enum.
+func (e JuryPersonaProvider) Valid() bool {
+	switch e {
+	case JuryPersonaProviderCloud:
+		return true
+	case JuryPersonaProviderLocal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVerdictCardSchemaVersion.
+const (
+	N1 JuryVerdictCardSchemaVersion = 1
+)
+
+// Valid indicates whether the value is a known member of the JuryVerdictCardSchemaVersion enum.
+func (e JuryVerdictCardSchemaVersion) Valid() bool {
+	switch e {
+	case N1:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVerdictLabel.
+const (
+	Caution   JuryVerdictLabel = "caution"
+	Consensus JuryVerdictLabel = "consensus"
+	Split     JuryVerdictLabel = "split"
+)
+
+// Valid indicates whether the value is a known member of the JuryVerdictLabel enum.
+func (e JuryVerdictLabel) Valid() bool {
+	switch e {
+	case Caution:
+		return true
+	case Consensus:
+		return true
+	case Split:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVoteLight.
+const (
+	JuryVoteLightAmber   JuryVoteLight = "amber"
+	JuryVoteLightGreen   JuryVoteLight = "green"
+	JuryVoteLightNeutral JuryVoteLight = "neutral"
+	JuryVoteLightRed     JuryVoteLight = "red"
+)
+
+// Valid indicates whether the value is a known member of the JuryVoteLight enum.
+func (e JuryVoteLight) Valid() bool {
+	switch e {
+	case JuryVoteLightAmber:
+		return true
+	case JuryVoteLightGreen:
+		return true
+	case JuryVoteLightNeutral:
+		return true
+	case JuryVoteLightRed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for JuryVoteStance.
+const (
+	JuryVoteStanceAbstain JuryVoteStance = "abstain"
+	JuryVoteStanceCaution JuryVoteStance = "caution"
+	JuryVoteStanceOppose  JuryVoteStance = "oppose"
+	JuryVoteStanceSupport JuryVoteStance = "support"
+)
+
+// Valid indicates whether the value is a known member of the JuryVoteStance enum.
+func (e JuryVoteStance) Valid() bool {
+	switch e {
+	case JuryVoteStanceAbstain:
+		return true
+	case JuryVoteStanceCaution:
+		return true
+	case JuryVoteStanceOppose:
+		return true
+	case JuryVoteStanceSupport:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LiveActivityRiskTier.
 const (
 	LiveActivityRiskTierHigh   LiveActivityRiskTier = "high"
@@ -5822,6 +5963,24 @@ func (e RoomEventType) Valid() bool {
 	case RoomEventTypeTeamMdPublished:
 		return true
 	case RoomEventTypeWorkItemChanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomJuryVerdictFormat.
+const (
+	HtmlCard    RoomJuryVerdictFormat = "html_card"
+	TextSummary RoomJuryVerdictFormat = "text_summary"
+)
+
+// Valid indicates whether the value is a known member of the RoomJuryVerdictFormat enum.
+func (e RoomJuryVerdictFormat) Valid() bool {
+	switch e {
+	case HtmlCard:
+		return true
+	case TextSummary:
 		return true
 	default:
 		return false
@@ -12010,6 +12169,125 @@ type IdempotencyKey = string
 // JsonObjectPayload defines model for JsonObjectPayload.
 type JsonObjectPayload map[string]interface{}
 
+// JuryDivergence defines model for JuryDivergence.
+type JuryDivergence struct {
+	Positions []JuryDivergencePosition `json:"positions"`
+	Topic     string                   `json:"topic"`
+}
+
+// JuryDivergencePosition defines model for JuryDivergencePosition.
+type JuryDivergencePosition struct {
+	PersonaId string `json:"personaId"`
+	Stance    string `json:"stance"`
+}
+
+// JuryJurorVerdict defines model for JuryJurorVerdict.
+type JuryJurorVerdict struct {
+	Headline  string `json:"headline"`
+	LatencyMs int    `json:"latency_ms"`
+
+	// Light Lamp color derived from stance for compact card rendering.
+	Light     JuryVoteLight `json:"light"`
+	ModelId   string        `json:"model_id"`
+	Name      string        `json:"name"`
+	PersonaId string        `json:"persona_id"`
+
+	// Provider Execution provider backing an individual juror persona.
+	Provider  JuryPersonaProvider `json:"provider"`
+	RoleLabel string              `json:"role_label"`
+
+	// Stance Structured stance cast by one juror during synthesis.
+	Stance JuryVoteStance `json:"stance"`
+}
+
+// JuryMemoryGuardStatus Live 24 GB unified-memory guard status reported by local-arena.
+type JuryMemoryGuardStatus struct {
+	ActiveDebates               int     `json:"active_debates"`
+	ActiveLocalModelBytes       int64   `json:"active_local_model_bytes"`
+	Constrained16gb             bool    `json:"constrained_16gb"`
+	Constrained24gb             bool    `json:"constrained_24gb"`
+	DefaultMaxTokensPerTurn     int     `json:"default_max_tokens_per_turn"`
+	DefaultMaxTotalTokens       int     `json:"default_max_total_tokens"`
+	EstimatedKvBudgetCeilingMib float32 `json:"estimated_kv_budget_ceiling_mib"`
+	HardMaxTokensPerTurn        int     `json:"hard_max_tokens_per_turn"`
+	HardMaxTotalTokens          int     `json:"hard_max_total_tokens"`
+	HeavyModelSingleConcurrency bool    `json:"heavy_model_single_concurrency"`
+	HostTotalMemoryBytes        int64   `json:"host_total_memory_bytes"`
+	MaxActiveDebates            int     `json:"max_active_debates"`
+	MaxConcurrency              int     `json:"max_concurrency"`
+	MaxDistinctLocalModels      *int    `json:"max_distinct_local_models"`
+}
+
+// JuryMode Execution topology enforced by the 24 GB local memory guard.
+type JuryMode string
+
+// JuryParseMode Whether moderator synthesis parsed structured JSON cleanly or fell back.
+type JuryParseMode string
+
+// JuryPersonaProvider Execution provider backing an individual juror persona.
+type JuryPersonaProvider string
+
+// JuryVerdictCard Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output.
+type JuryVerdictCard struct {
+	// AirlockRedactedCount Optional count of entities redacted by the Privacy Airlock during hybrid jury calls.
+	AirlockRedactedCount      *int               `json:"airlock_redacted_count,omitempty"`
+	BudgetExhausted           bool               `json:"budget_exhausted"`
+	Consensus                 []string           `json:"consensus"`
+	CreatedAt                 time.Time          `json:"created_at"`
+	DebateId                  string             `json:"debate_id"`
+	DetailsCollapsedByDefault bool               `json:"details_collapsed_by_default"`
+	Divergences               []JuryDivergence   `json:"divergences"`
+	Jurors                    []JuryJurorVerdict `json:"jurors"`
+
+	// JuryMode Execution topology enforced by the 24 GB local memory guard.
+	JuryMode    JuryMode               `json:"jury_mode"`
+	MemoryGuard JuryVerdictMemoryGuard `json:"memory_guard"`
+
+	// ParseMode Whether moderator synthesis parsed structured JSON cleanly or fell back.
+	ParseMode            JuryParseMode                `json:"parse_mode"`
+	RecommendedNextSteps []string                     `json:"recommended_next_steps"`
+	RoundsCompleted      int                          `json:"rounds_completed"`
+	SchemaVersion        JuryVerdictCardSchemaVersion `json:"schema_version"`
+	Summary              string                       `json:"summary"`
+	Tallies              JuryVerdictTallies           `json:"tallies"`
+	Topic                string                       `json:"topic"`
+	TotalTokens          int                          `json:"total_tokens"`
+
+	// VerdictLabel Overall verdict lamp synthesized across jurors.
+	VerdictLabel JuryVerdictLabel `json:"verdict_label"`
+}
+
+// JuryVerdictCardSchemaVersion defines model for JuryVerdictCard.SchemaVersion.
+type JuryVerdictCardSchemaVersion int
+
+// JuryVerdictLabel Overall verdict lamp synthesized across jurors.
+type JuryVerdictLabel string
+
+// JuryVerdictMemoryGuard defines model for JuryVerdictMemoryGuard.
+type JuryVerdictMemoryGuard struct {
+	ActiveLocalModelId       *string `json:"active_local_model_id"`
+	Constrained24gb          bool    `json:"constrained_24gb"`
+	EffectiveConcurrency     int     `json:"effective_concurrency"`
+	EstimatedKvDeltaMib      float32 `json:"estimated_kv_delta_mib"`
+	MaxActiveDebates         int     `json:"max_active_debates"`
+	MultiLocalBlocked        bool    `json:"multi_local_blocked"`
+	SharedPrefixCacheEnabled bool    `json:"shared_prefix_cache_enabled"`
+}
+
+// JuryVerdictTallies defines model for JuryVerdictTallies.
+type JuryVerdictTallies struct {
+	Abstain int `json:"abstain"`
+	Caution int `json:"caution"`
+	Oppose  int `json:"oppose"`
+	Support int `json:"support"`
+}
+
+// JuryVoteLight Lamp color derived from stance for compact card rendering.
+type JuryVoteLight string
+
+// JuryVoteStance Structured stance cast by one juror during synthesis.
+type JuryVoteStance string
+
 // LatestMessageSummary defines model for LatestMessageSummary.
 type LatestMessageSummary struct {
 	Author ActorRef `json:"author"`
@@ -14741,6 +15019,25 @@ type PocketNoteUpdateRequest struct {
 	Text              PocketNoteText `json:"text"`
 }
 
+// PostRoomJuryVerdictRequest defines model for PostRoomJuryVerdictRequest.
+type PostRoomJuryVerdictRequest struct {
+	// Format Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+	Format *RoomJuryVerdictFormat `json:"format,omitempty"`
+
+	// VerdictCard Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output.
+	VerdictCard JuryVerdictCard `json:"verdict_card"`
+}
+
+// PostRoomJuryVerdictResponse defines model for PostRoomJuryVerdictResponse.
+type PostRoomJuryVerdictResponse struct {
+	// Format Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+	Format  RoomJuryVerdictFormat `json:"format"`
+	Message Message               `json:"message"`
+
+	// VerdictCard Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output.
+	VerdictCard JuryVerdictCard `json:"verdict_card"`
+}
+
 // PrivacyDecisionSubmitRequest defines model for PrivacyDecisionSubmitRequest.
 type PrivacyDecisionSubmitRequest struct {
 	Choice PrivacyDecisionSubmitRequestChoice `json:"choice"`
@@ -15201,6 +15498,9 @@ type RoomHistorySnapshot struct {
 	NextAfter int64                `json:"next_after"`
 	Share     RoomHistoryShare     `json:"share"`
 }
+
+// RoomJuryVerdictFormat Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+type RoomJuryVerdictFormat string
 
 // RoomKind defines model for RoomKind.
 type RoomKind string
@@ -18604,6 +18904,12 @@ type ListRoomEventsParams struct {
 	Limit *Limit        `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// PostRoomJuryVerdictParams defines parameters for PostRoomJuryVerdict.
+type PostRoomJuryVerdictParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ListRoomMembersParams defines parameters for ListRoomMembers.
 type ListRoomMembersParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -19250,6 +19556,9 @@ type UploadRoomDocumentMultipartRequestBody = ContextDocumentUploadRequest
 
 // CreateRoomHistoryShareJSONRequestBody defines body for CreateRoomHistoryShare for application/json ContentType.
 type CreateRoomHistoryShareJSONRequestBody = CreateRoomHistoryShare
+
+// PostRoomJuryVerdictJSONRequestBody defines body for PostRoomJuryVerdict for application/json ContentType.
+type PostRoomJuryVerdictJSONRequestBody = PostRoomJuryVerdictRequest
 
 // PutRoomMemberJSONRequestBody defines body for PutRoomMember for application/json ContentType.
 type PutRoomMemberJSONRequestBody = RoomMemberPutRequest

@@ -1,0 +1,73 @@
+arenaGuard:
+  get:
+    tags: [Local AI Lab]
+    operationId: getLocalArenaGuard
+    summary: Read the live 24 GB unified-memory guard status for /jury multi-persona debates.
+    description: >-
+      Proxies the host-owner-scoped local-arena guard status from node-services so
+      Web, Desktop, and companion UIs can inspect active debate counts, concurrency
+      ceilings, and estimated KV memory budgets before starting a /jury run.
+    responses:
+      "200":
+        description: Live /jury memory guard limits and active usage.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/jury-verdict.yaml#/components/schemas/JuryMemoryGuardStatus"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+roomJuryVerdicts:
+  parameters:
+    - name: roomId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Messages]
+    operationId: postRoomJuryVerdict
+    summary: Commit one validated /jury verdict as a single collapsed card Message in a Room.
+    description: >-
+      Accepts a structured JuryVerdictCard (schema_version 1), validates all bounds
+      and enums, scans for obvious secret patterns, and posts a single idempotent
+      conversation Message into the Room (no multi-turn chat spam). Every field in
+      the optional html_card fragment is server-escaped with zero untrusted client
+      HTML accepted.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/jury-verdict.yaml#/components/schemas/PostRoomJuryVerdictRequest"
+    responses:
+      "201":
+        description: Single collapsed /jury verdict Message committed to the Room.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/jury-verdict.yaml#/components/schemas/PostRoomJuryVerdictResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Verdict payload blocked because potential credentials were detected.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

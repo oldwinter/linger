@@ -1,0 +1,355 @@
+components:
+  schemas:
+    JuryPersonaProvider:
+      type: string
+      enum: [local, cloud]
+      x-enum-varnames: [JuryPersonaProviderLocal, JuryPersonaProviderCloud]
+      description: Execution provider backing an individual juror persona.
+
+    JuryVoteStance:
+      type: string
+      enum: [support, caution, oppose, abstain]
+      description: Structured stance cast by one juror during synthesis.
+
+    JuryVoteLight:
+      type: string
+      enum: [green, amber, red, neutral]
+      x-enum-varnames:
+        - JuryVoteLightGreen
+        - JuryVoteLightAmber
+        - JuryVoteLightRed
+        - JuryVoteLightNeutral
+      description: Lamp color derived from stance for compact card rendering.
+
+    JuryMode:
+      type: string
+      enum:
+        - single_local_multi_persona
+        - hybrid_local_plus_cloud
+        - multi_local
+      description: Execution topology enforced by the 24 GB local memory guard.
+
+    JuryVerdictLabel:
+      type: string
+      enum: [consensus, split, caution]
+      description: Overall verdict lamp synthesized across jurors.
+
+    JuryParseMode:
+      type: string
+      enum: [structured, fallback]
+      description: Whether moderator synthesis parsed structured JSON cleanly or fell back.
+
+    JuryVerdictTallies:
+      type: object
+      additionalProperties: false
+      required: [support, caution, oppose, abstain]
+      properties:
+        support:
+          type: integer
+          minimum: 0
+          maximum: 16
+        caution:
+          type: integer
+          minimum: 0
+          maximum: 16
+        oppose:
+          type: integer
+          minimum: 0
+          maximum: 16
+        abstain:
+          type: integer
+          minimum: 0
+          maximum: 16
+
+    JuryJurorVerdict:
+      type: object
+      additionalProperties: false
+      required:
+        - persona_id
+        - name
+        - role_label
+        - model_id
+        - provider
+        - stance
+        - light
+        - headline
+        - latency_ms
+      properties:
+        persona_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        provider:
+          $ref: "#/components/schemas/JuryPersonaProvider"
+        stance:
+          $ref: "#/components/schemas/JuryVoteStance"
+        light:
+          $ref: "#/components/schemas/JuryVoteLight"
+        headline:
+          type: string
+          minLength: 1
+          maxLength: 320
+        latency_ms:
+          type: integer
+          minimum: 0
+
+    JuryDivergencePosition:
+      type: object
+      additionalProperties: false
+      required: [personaId, stance]
+      properties:
+        personaId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        stance:
+          type: string
+          minLength: 1
+          maxLength: 320
+
+    JuryDivergence:
+      type: object
+      additionalProperties: false
+      required: [topic, positions]
+      properties:
+        topic:
+          type: string
+          minLength: 1
+          maxLength: 240
+        positions:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/JuryDivergencePosition"
+
+    JuryVerdictMemoryGuard:
+      type: object
+      additionalProperties: false
+      required:
+        - constrained_24gb
+        - max_active_debates
+        - effective_concurrency
+        - active_local_model_id
+        - multi_local_blocked
+        - shared_prefix_cache_enabled
+        - estimated_kv_delta_mib
+      properties:
+        constrained_24gb:
+          type: boolean
+        max_active_debates:
+          type: integer
+          minimum: 1
+        effective_concurrency:
+          type: integer
+          minimum: 1
+        active_local_model_id:
+          type: string
+          nullable: true
+          maxLength: 200
+        multi_local_blocked:
+          type: boolean
+        shared_prefix_cache_enabled:
+          type: boolean
+        estimated_kv_delta_mib:
+          type: number
+          minimum: 0
+
+    JuryVerdictCard:
+      type: object
+      additionalProperties: false
+      description: >-
+        Structured /jury single-card verdict payload (schema_version = 1),
+        aligned byte-for-byte with node-services local-arena CyberDebate output.
+      required:
+        - schema_version
+        - debate_id
+        - topic
+        - jury_mode
+        - summary
+        - verdict_label
+        - tallies
+        - jurors
+        - consensus
+        - divergences
+        - recommended_next_steps
+        - rounds_completed
+        - total_tokens
+        - budget_exhausted
+        - parse_mode
+        - memory_guard
+        - details_collapsed_by_default
+        - created_at
+      properties:
+        schema_version:
+          type: integer
+          enum: [1]
+        debate_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        topic:
+          type: string
+          minLength: 1
+          maxLength: 500
+        jury_mode:
+          $ref: "#/components/schemas/JuryMode"
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        verdict_label:
+          $ref: "#/components/schemas/JuryVerdictLabel"
+        tallies:
+          $ref: "#/components/schemas/JuryVerdictTallies"
+        jurors:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/JuryJurorVerdict"
+        consensus:
+          type: array
+          maxItems: 12
+          items:
+            type: string
+            minLength: 1
+            maxLength: 400
+        divergences:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/JuryDivergence"
+        recommended_next_steps:
+          type: array
+          maxItems: 12
+          items:
+            type: string
+            minLength: 1
+            maxLength: 400
+        rounds_completed:
+          type: integer
+          minimum: 1
+          maximum: 12
+        total_tokens:
+          type: integer
+          minimum: 0
+        budget_exhausted:
+          type: boolean
+        parse_mode:
+          $ref: "#/components/schemas/JuryParseMode"
+        memory_guard:
+          $ref: "#/components/schemas/JuryVerdictMemoryGuard"
+        details_collapsed_by_default:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        airlock_redacted_count:
+          type: integer
+          minimum: 0
+          description: Optional count of entities redacted by the Privacy Airlock during hybrid jury calls.
+
+    JuryMemoryGuardStatus:
+      type: object
+      additionalProperties: false
+      description: Live 24 GB unified-memory guard status reported by local-arena.
+      required:
+        - host_total_memory_bytes
+        - constrained_16gb
+        - constrained_24gb
+        - max_active_debates
+        - active_debates
+        - max_concurrency
+        - max_distinct_local_models
+        - active_local_model_bytes
+        - heavy_model_single_concurrency
+        - default_max_tokens_per_turn
+        - hard_max_tokens_per_turn
+        - default_max_total_tokens
+        - hard_max_total_tokens
+        - estimated_kv_budget_ceiling_mib
+      properties:
+        host_total_memory_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        constrained_16gb:
+          type: boolean
+        constrained_24gb:
+          type: boolean
+        max_active_debates:
+          type: integer
+          minimum: 1
+        active_debates:
+          type: integer
+          minimum: 0
+        max_concurrency:
+          type: integer
+          minimum: 1
+        max_distinct_local_models:
+          type: integer
+          nullable: true
+          minimum: 1
+        active_local_model_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        heavy_model_single_concurrency:
+          type: boolean
+        default_max_tokens_per_turn:
+          type: integer
+          minimum: 1
+        hard_max_tokens_per_turn:
+          type: integer
+          minimum: 1
+        default_max_total_tokens:
+          type: integer
+          minimum: 1
+        hard_max_total_tokens:
+          type: integer
+          minimum: 1
+        estimated_kv_budget_ceiling_mib:
+          type: number
+          minimum: 0
+
+    RoomJuryVerdictFormat:
+      type: string
+      enum: [html_card, text_summary]
+      description: >-
+        Single-message rendering format posted into the Room. html_card renders
+        a server-escaped collapsible HTML verdict card alongside a plain-text
+        summary; text_summary writes only the compact plain-text verdict.
+
+    PostRoomJuryVerdictRequest:
+      type: object
+      additionalProperties: false
+      required: [verdict_card]
+      properties:
+        verdict_card:
+          $ref: "#/components/schemas/JuryVerdictCard"
+        format:
+          $ref: "#/components/schemas/RoomJuryVerdictFormat"
+
+    PostRoomJuryVerdictResponse:
+      type: object
+      additionalProperties: false
+      required: [message, verdict_card, format]
+      properties:
+        message:
+          $ref: "./messages.yaml#/components/schemas/Message"
+        verdict_card:
+          $ref: "#/components/schemas/JuryVerdictCard"
+        format:
+          $ref: "#/components/schemas/RoomJuryVerdictFormat"

@@ -6560,6 +6560,8 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterTaskPolicy'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterReferenceModel'
+  /v0/local-arena/guard:
+    $ref: '../paths/teamhub-public-jury-verdict.yaml#/arenaGuard'
   /v0/local-arena/debates:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaDebates'
   /v0/local-arena/battles:
@@ -6674,6 +6676,8 @@ paths:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidgets'
   /v0/tenants/{tenantId}/pinned-widgets/{widgetId}:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidget'
+  /v0/rooms/{roomId}/jury-verdicts:
+    $ref: '../paths/teamhub-public-jury-verdict.yaml#/roomJuryVerdicts'
 components:
   schemas:
     VoiceLiveClientEvent:
