@@ -1130,10 +1130,6 @@ func syncLocalPiProfileWithMode(stateDir string, specs []DirectPiModelSpec, pref
 	return syncLocalPiProfileInternal(stateDir, "", specs, preferredPiModel, allowByokDefault, true)
 }
 
-func upsertLocalPiModelSpecs(stateDir string, specs []DirectPiModelSpec, preferredPiModel string) (piDir, defaultPiModel string, err error) {
-	return upsertLocalPiModelSpecsWithUserHome(stateDir, "", specs, preferredPiModel)
-}
-
 func upsertLocalPiModelSpecsWithUserHome(stateDir, userHomeDir string, specs []DirectPiModelSpec, preferredPiModel string) (piDir, defaultPiModel string, err error) {
 	overlay := ReadOverlay(stateDir)
 	allowByokDefault := overlay != nil && overlay.Mode == "byok"
