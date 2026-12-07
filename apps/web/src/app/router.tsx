@@ -934,6 +934,17 @@ function createSettingsRoute(): RouteObject {
     );
   }
 
+  function openBriefing({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): never {
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(`/t/${tenantId}/briefing${new URL(request.url).search}`);
+  }
+
   function openModels({
     params,
     request,
@@ -981,7 +992,8 @@ function createSettingsRoute(): RouteObject {
       { loader: openModelArena, path: "local-arena" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
       { lazy: lazySettingsRoute("ambient-recall"), path: "ambient-recall" },
-      { lazy: lazySettingsRoute("voice-companion"), path: "voice-companion" },
+      // Legacy settings URL redirects to the top-level Briefing workspace.
+      { loader: openBriefing, path: "voice-companion" },
       { lazy: lazySettingsRoute("model-arena"), path: "model-arena" },
       { lazy: lazySettingsRoute("language"), path: "language" },
       { loader: openModels, path: "local-models" },

@@ -1533,3 +1533,111 @@ components:
         debug:
           $ref: "#/components/schemas/LocalModelsDebugInfo"
           description: Present only when localmodels debug mode is active on the Computer; config_path is omitted for non-owners.
+    LocalMultimodalArbiterStatus:
+      description: Live unified-memory MemoryArbiter status reported by an online Local Computer.
+      type: object
+      additionalProperties: false
+      required:
+        - safe_budget_bytes
+        - host_total_memory_bytes
+        - pinned_bytes
+        - loaded_llm_bytes
+        - active_multimodal_bytes
+        - active_leases
+        - exclusive_active
+        - queued_waiters
+      properties:
+        safe_budget_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        host_total_memory_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        pinned_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        loaded_llm_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        active_multimodal_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        yielded_to_modality:
+          type: string
+          maxLength: 64
+        yielded_models:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 256
+        active_leases:
+          type: integer
+          minimum: 0
+        exclusive_active:
+          type: boolean
+        queued_waiters:
+          type: integer
+          minimum: 0
+    LocalMultimodalImageStatus:
+      description: Live local mflux image generation engine status.
+      type: object
+      additionalProperties: false
+      required: [installed, running, attached]
+      properties:
+        installed:
+          type: boolean
+        running:
+          type: boolean
+        attached:
+          type: boolean
+        active_model:
+          type: string
+          maxLength: 128
+        idle_ttl_seconds:
+          type: integer
+          minimum: 0
+        preset_availability:
+          type: object
+          additionalProperties:
+            type: boolean
+    LocalMultimodalVideoStatus:
+      description: Live local Wan2.1 exclusive video generation engine status.
+      type: object
+      additionalProperties: false
+      required: [installed, running, attached]
+      properties:
+        installed:
+          type: boolean
+        running:
+          type: boolean
+        attached:
+          type: boolean
+        active_model:
+          type: string
+          maxLength: 128
+    LocalMultimodalStatusView:
+      description: >-
+        Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter
+        status queried from an online owned Local Computer.
+      type: object
+      additionalProperties: false
+      required: [computer_id, online, available]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        available:
+          type: boolean
+        image:
+          $ref: "#/components/schemas/LocalMultimodalImageStatus"
+        video:
+          $ref: "#/components/schemas/LocalMultimodalVideoStatus"
+        arbiter:
+          $ref: "#/components/schemas/LocalMultimodalArbiterStatus"

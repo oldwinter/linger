@@ -1,4 +1,8 @@
 import { INTERACTIVE_PRIORITY, type ModelLease } from "../../model-tasks.js";
+import type {
+  CompanionLocalTtsRequest,
+  CompanionLocalTtsResult,
+} from "../../companion-local-tts.js";
 import {
   RunnerComputerTools,
   type ComputerToolRequest,
@@ -587,6 +591,12 @@ export class RunnerGateway
     command: LocalTtsSynthesizeCommand,
   ): Promise<LocalTtsSynthesizeResult> {
     return this.#localTts.synthesize(command);
+  }
+
+  async synthesizeCompanionLocalTts(
+    request: CompanionLocalTtsRequest,
+  ): Promise<CompanionLocalTtsResult> {
+    return this.#localTts.synthesizeCompanion(request);
   }
 
   async streamLocalTts(

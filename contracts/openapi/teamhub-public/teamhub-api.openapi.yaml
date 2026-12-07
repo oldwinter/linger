@@ -1221,6 +1221,33 @@ paths:
           $ref: '../components/local-models-kit.yaml#/components/responses/LocalModelsKitRefused'
         '504':
           $ref: '../components/local-models-kit.yaml#/components/responses/LocalModelsKitRefused'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: getLocalComputerMultimodalStatus
+      summary: Read live local multimodal engine and unified-memory arbiter status from an owned Local Computer.
+      description: >-
+        Only the Computer owner may read live multimodal status. When the Computer is offline
+        or does not expose local_media_status, returns available=false so the UI falls back
+        to static budget derivation without erroring.
+      responses:
+        '200':
+          description: Live multimodal runtime and MemoryArbiter status (or available=false fallback).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalMultimodalStatusView'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models:
     parameters:
       - $ref: '#/components/parameters/TenantId'

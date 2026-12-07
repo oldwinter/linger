@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -1445,6 +1447,292 @@ func RemoveProxyByokPiProvider(stateDir string) error {
 	return nil
 }
 
+// IsManagedPiDir reports whether candidate lies inside a Daemon-managed Pi
+// profile directory (pi-home, byok-home, or gateway-home).
+func IsManagedPiDir(stateDir, candidate string) bool {
+	return isManagedProfilePath(stateDir, candidate, managedProfileHomes...)
+}
+
+// ManagedPiProfileHasActiveProviders reports whether pi-home/.pi/agent/models.json
+// currently holds at least one usable provider (loaded local model or active BYOK).
+func ManagedPiProfileHasActiveProviders(stateDir string, overlay *OverlayState) bool {
+	return managedPiProfileHasActiveProviders(stateDir, overlay)
+}
+
+// PersonalPiDir returns the user's non-managed Pi agent directory derived from
+// base: an explicit non-managed PI_CODING_AGENT_DIR when set, otherwise
+// <HOME>/.pi/agent (or <USERPROFILE>/.pi/agent on Windows when HOME is unset).
+func PersonalPiDir(base map[string]string, stateDir string) string {
+	if explicit := strings.TrimSpace(localworkspace.EnvLookup(base, "PI_CODING_AGENT_DIR")); explicit != "" &&
+		filepath.IsAbs(explicit) && !IsManagedPiDir(stateDir, explicit) {
+		return filepath.Clean(explicit)
+	}
+	home := strings.TrimSpace(localworkspace.EnvLookup(base, "HOME"))
+	if home == "" && runtime.GOOS == "windows" {
+		home = strings.TrimSpace(localworkspace.EnvLookup(base, "USERPROFILE"))
+	}
+	if home == "" || !filepath.IsAbs(home) {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(home), ".pi", "agent")
+}
+
+// HasPersonalPiProfile reports whether the user has a personal Pi profile
+// (non-managed providers in models.json or a non-empty auth.json file, without
+// reading credentials from auth.json) that OverlayEnvironment must not shadow
+// when loading a local model or configuring BYOK in nil/subscription modes.
+func HasPersonalPiProfile(base map[string]string, stateDir string) bool {
+	dir := PersonalPiDir(base, stateDir)
+	if dir == "" {
+		return false
+	}
+	if len(readNonSecretPiModelsCatalog(dir, false, nil)) > 0 {
+		return true
+	}
+	// Never read auth.json bytes; any valid non-empty JSON object (e.g. {"a":1})
+	// is larger than an empty "{}\n" placeholder.
+	if info, err := os.Stat(filepath.Join(dir, "auth.json")); err == nil && info.Mode().IsRegular() && info.Size() > 4 {
+		return true
+	}
+	return false
+}
+
+// PersonalPiCatalogModels returns non-secret model catalog entries declared in
+// the user's personal models.json (excluding Daemon-managed local/BYOK
+// providers). API keys, headers, and auth.json are never read.
+func PersonalPiCatalogModels(base map[string]string, stateDir string) []provider.RuntimeModel {
+	dir := PersonalPiDir(base, stateDir)
+	if dir == "" {
+		return nil
+	}
+	return readNonSecretPiModelsCatalog(dir, false, nil)
+}
+
+// ManagedPiCatalogModels returns non-secret model catalog entries for active
+// Daemon-managed providers currently materialized in pi-home/.pi/agent/models.json
+// (loaded localmodels-lib-* models and active localmodels-byok entries).
+func ManagedPiCatalogModels(stateDir string, overlay *OverlayState) []provider.RuntimeModel {
+	piDir := ManagedPiDir(stateDir)
+	if piDir == "" {
+		return nil
+	}
+	return readNonSecretPiModelsCatalog(piDir, true, func(providerID, baseURL string) bool {
+		if strings.HasPrefix(providerID, localPiProviderPrefix) {
+			return true
+		}
+		if providerID == byokPiProviderID {
+			return isActiveByokProvider(stateDir, baseURL, overlay)
+		}
+		return false
+	})
+}
+
+// ManagedPiHasModel reports whether pi-home/.pi/agent/models.json currently
+// declares qualifiedModel (provider/model).
+func ManagedPiHasModel(stateDir, qualifiedModel string) bool {
+	if stateDir == "" {
+		return false
+	}
+	providerID, modelID, ok := strings.Cut(strings.TrimSpace(qualifiedModel), "/")
+	if !ok || providerID == "" || modelID == "" {
+		return false
+	}
+	return providerHasModel(readManagedPiModels(ManagedPiDir(stateDir)), providerID, modelID)
+}
+
+// managedPiMissingPersonalProfile reports whether pointing PI_CODING_AGENT_DIR
+// at managed pi-home would hide any personal Pi configuration: a non-empty
+// auth.json (never copied into pi-home), an unmerged user provider/model in
+// <HOME>/.pi/agent/models.json, or an explicit non-managed PI_CODING_AGENT_DIR.
+func managedPiMissingPersonalProfile(base map[string]string, stateDir string) bool {
+	dir := PersonalPiDir(base, stateDir)
+	if dir == "" {
+		return false
+	}
+	// Never read auth.json bytes; any valid non-empty JSON object (e.g. {"a":1})
+	// is larger than an empty "{}\n" placeholder.
+	if info, err := os.Stat(filepath.Join(dir, "auth.json")); err == nil && info.Mode().IsRegular() && info.Size() > 4 {
+		return true
+	}
+	if managedPiMissingUserProviders(stateDir, localworkspace.EnvLookup(base, "HOME")) {
+		return true
+	}
+	personal := readNonSecretPiModelsCatalog(dir, false, nil)
+	if len(personal) == 0 {
+		return false
+	}
+	managed := readManagedPiModels(ManagedPiDir(stateDir))
+	for _, model := range personal {
+		providerID, modelID, ok := strings.Cut(model.ID, "/")
+		if !ok || !providerHasModel(managed, providerID, modelID) {
+			return true
+		}
+	}
+	return false
+}
+
+func isActiveByokProvider(stateDir, baseURL string, overlay *OverlayState) bool {
+	if creds, err := LoadByokCredentials(stateDir); err == nil && creds != nil {
+		if directBase, _, direct := DirectPiByokTarget(*creds); !direct || baseURL != directBase {
+			if overlay == nil || overlay.GatewayURL == "" {
+				return false
+			}
+		}
+	} else if _, loopback := parseLoopbackHTTPURL(baseURL, true); loopback && (overlay == nil || overlay.GatewayURL == "") {
+		return false
+	}
+	return true
+}
+
+// piCatalogModelsFile decodes only non-secret model discovery fields from a Pi
+// models.json file; apiKey and headers are intentionally omitted.
+type piCatalogModelsFile struct {
+	Providers map[string]struct {
+		BaseURL string `json:"baseUrl"`
+		Models  []struct {
+			ID               string             `json:"id"`
+			Name             string             `json:"name"`
+			Reasoning        bool               `json:"reasoning"`
+			ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+			ContextWindow    uint64             `json:"contextWindow"`
+		} `json:"models"`
+	} `json:"providers"`
+}
+
+func readNonSecretPiModelsCatalog(piDir string, managedOnly bool, allowProvider func(providerID, baseURL string) bool) []provider.RuntimeModel {
+	if piDir == "" {
+		return nil
+	}
+	modelsPath := filepath.Join(piDir, "models.json")
+	info, err := os.Stat(modelsPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	raw, err := readBounded(modelsPath, maxManagedPiModelsBytes)
+	if err != nil {
+		return nil
+	}
+	var doc piCatalogModelsFile
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Providers) == 0 {
+		return nil
+	}
+	var settings piSettingsFile
+	if managedOnly {
+		settings = readManagedPiSettings(piDir)
+	}
+	providerIDs := make([]string, 0, len(doc.Providers))
+	for id := range doc.Providers {
+		providerIDs = append(providerIDs, id)
+	}
+	slices.Sort(providerIDs)
+
+	var out []provider.RuntimeModel
+	seen := make(map[string]bool)
+	named := make(map[string]int)
+	hasNameLabel := make([]bool, 0)
+	for _, rawProviderID := range providerIDs {
+		providerID := strings.TrimSpace(rawProviderID)
+		if providerID == "" {
+			continue
+		}
+		isManaged := !isPreservableUserPiProvider(providerID)
+		if managedOnly != isManaged {
+			continue
+		}
+		entry := doc.Providers[rawProviderID]
+		if allowProvider != nil && !allowProvider(providerID, entry.BaseURL) {
+			continue
+		}
+		for _, model := range entry.Models {
+			modelID := strings.TrimSpace(model.ID)
+			if modelID == "" {
+				continue
+			}
+			qualifiedID := providerID + "/" + modelID
+			if seen[qualifiedID] || len([]rune(qualifiedID)) > provider.MaxRuntimeModelTextRunes {
+				continue
+			}
+			label := qualifiedID
+			nameLabel := false
+			if name := strings.TrimSpace(model.Name); name != "" && name != modelID && name != qualifiedID {
+				label = name
+				nameLabel = true
+			}
+			preferredThinking := ""
+			if managedOnly {
+				if level := strings.TrimSpace(settings.ModelThinkingLevels[qualifiedID]); level != "" {
+					preferredThinking = level
+				} else if settings.DefaultProvider == providerID && settings.DefaultModel == modelID {
+					preferredThinking = strings.TrimSpace(settings.DefaultThinkingLevel)
+				}
+			}
+			allowed, defaultEffort := runtimeEffortsFromThinkingLevelMap(model.Reasoning, model.ThinkingLevelMap, preferredThinking)
+			candidate := provider.RuntimeModel{
+				ID:                     qualifiedID,
+				Label:                  provider.ClipRuntimeModelLabel(label),
+				AllowedReasoningEffort: allowed,
+				DefaultReasoningEffort: defaultEffort,
+				ContextWindow:          clampContextWindowTokens(model.ContextWindow),
+				Link:                   "api",
+			}
+			if !provider.ValidRuntimeModel(candidate) {
+				continue
+			}
+			seen[qualifiedID] = true
+			out = append(out, candidate)
+			hasNameLabel = append(hasNameLabel, nameLabel)
+			if nameLabel {
+				named[candidate.Label]++
+			}
+		}
+	}
+	for i := range out {
+		if hasNameLabel[i] && named[out[i].Label] > 1 {
+			out[i].Label = provider.ClipRuntimeModelLabel(out[i].Label + " (" + out[i].ID + ")")
+		}
+	}
+	return out
+}
+
+var piCatalogThinkingOrder = []struct {
+	key      string
+	value    string
+	optional bool
+}{
+	{"off", "none", false},
+	{"minimal", "minimal", false},
+	{"low", "low", false},
+	{"medium", "medium", false},
+	{"high", "high", false},
+	{"xhigh", "xhigh", true},
+	{"max", "max", true},
+}
+
+// runtimeEffortsFromThinkingLevelMap mirrors native.piEffortSupport so catalog
+// entries synthesized from models.json match Pi's own RPC discovery exactly.
+func runtimeEffortsFromThinkingLevelMap(reasoning bool, levels map[string]*string, preferred string) ([]string, string) {
+	if !reasoning {
+		return []string{}, ""
+	}
+	allowed := make([]string, 0, len(piCatalogThinkingOrder))
+	for _, level := range piCatalogThinkingOrder {
+		mapped, present := levels[level.key]
+		isNull := present && mapped == nil
+		if level.optional && (!present || isNull) || !level.optional && isNull {
+			continue
+		}
+		allowed = append(allowed, level.value)
+	}
+	if len(allowed) == 0 {
+		return []string{}, ""
+	}
+	defaultEffort := ""
+	if trimmed := strings.TrimSpace(preferred); trimmed != "" {
+		defaultEffort = native.NormalizeReasoningEffort(trimmed, allowed, "")
+	}
+	return allowed, defaultEffort
+}
+
 // managedPiProfileHasActiveProviders reports whether pi-home/.pi/agent/models.json
 // currently holds at least one usable provider (loaded local model or active BYOK).
 // A stopped loopback-proxy BYOK entry is not counted so Pi is never hijacked to
@@ -1460,13 +1748,7 @@ func managedPiProfileHasActiveProviders(stateDir string, overlay *OverlayState) 
 			return true
 		}
 		if id == byokPiProviderID {
-			if creds, err := LoadByokCredentials(stateDir); err == nil && creds != nil {
-				if directBase, _, direct := DirectPiByokTarget(*creds); !direct || entry.BaseURL != directBase {
-					if overlay == nil || overlay.GatewayURL == "" {
-						continue
-					}
-				}
-			} else if _, loopback := parseLoopbackHTTPURL(entry.BaseURL, true); loopback && (overlay == nil || overlay.GatewayURL == "") {
+			if !isActiveByokProvider(stateDir, entry.BaseURL, overlay) {
 				continue
 			}
 			return true

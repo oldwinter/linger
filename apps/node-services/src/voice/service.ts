@@ -11,6 +11,7 @@ import {
   type JsonLogger,
 } from "@linger/service-kit/node";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
+import type { CompanionLocalTtsSynthesizer } from "../companion-local-tts.js";
 import type { HttpHost } from "../http-host.js";
 import {
   installModelPackages,
@@ -24,6 +25,10 @@ import {
   proxyVoiceCompanionRequest,
   VOICE_COMPANION_PREFIX,
 } from "./companion-proxy.js";
+import {
+  COMPANION_LOCAL_TTS_PATH,
+  handleCompanionLocalTtsRequest,
+} from "./companion-tts-relay.js";
 import { readVoiceConfig, type VoiceConfig } from "./config.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 
@@ -247,6 +252,7 @@ export async function startVoiceService(options: {
   fetch?: typeof fetch;
   probeWorker?: (port: number) => Promise<boolean>;
   allocatePort?: () => Promise<number>;
+  synthesizeLocalTts?: () => CompanionLocalTtsSynthesizer | undefined;
 }) {
   const env = options.environment ?? process.env;
   const config = readVoiceConfig(env);
@@ -577,7 +583,16 @@ export async function startVoiceService(options: {
   // skip eager child spawn only when a unit test supplies a provider-only
   // spawnWorker spy without opting into companion supervision.
   const companionToken = randomBytes(32).toString("base64url");
+  const companionTtsToken = randomBytes(32).toString("base64url");
   const companion = entries.get("companion")!;
+  const explicitLocalTtsUrl = env.VOICE_LOCAL_TTS_URL?.trim();
+  const companionRelayTtsEnv: Record<string, string> =
+    !explicitLocalTtsUrl && options.http.url
+      ? {
+          VOICE_LOCAL_TTS_URL: `${options.http.url}${COMPANION_LOCAL_TTS_PATH}`,
+          VOICE_LOCAL_TTS_TOKEN: companionTtsToken,
+        }
+      : {};
   if (!options.spawnWorker) {
     companion.activation = {
       env: {
@@ -586,6 +601,7 @@ export async function startVoiceService(options: {
           mirrorHome(env),
           "voice-companion",
         ),
+        ...companionRelayTtsEnv,
       },
       digest: "companion",
     };
@@ -658,9 +674,22 @@ export async function startVoiceService(options: {
   // Readiness may fail while media reconnects; liveness continues to keep the
   // Agent and other media workers running. No provider credentials are returned.
   const unmount = options.http.mount({
-    prefixes: ["/voice/health", RECONCILE_PATH, VOICE_COMPANION_PREFIX],
+    prefixes: [
+      "/voice/health",
+      RECONCILE_PATH,
+      VOICE_COMPANION_PREFIX,
+      COMPANION_LOCAL_TTS_PATH,
+    ],
     fetch: (request) => {
       const pathname = new URL(request.url).pathname;
+      if (pathname === COMPANION_LOCAL_TTS_PATH) {
+        return handleCompanionLocalTtsRequest({
+          request,
+          token: companionTtsToken,
+          synthesize: options.synthesizeLocalTts,
+          logger: options.logger,
+        });
+      }
       if (
         pathname === VOICE_COMPANION_PREFIX ||
         pathname.startsWith(`${VOICE_COMPANION_PREFIX}/`)

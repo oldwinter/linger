@@ -93,6 +93,12 @@ type Options struct {
 	// LocalModels runs owner-chosen localmodels library actions; nil
 	// refuses each with TOOL_NOT_INSTALLED.
 	LocalModels LocalModelLibrary
+	// LocalModelsStateDir is the shared directory holding model-source.json,
+	// byok.json, and managed pi-home/.pi/agent.
+	LocalModelsStateDir string
+	// BasePiAgentDir is an optional non-managed PI_CODING_AGENT_DIR from the
+	// user's base environment restored when a Pi call targets a personal model.
+	BasePiAgentDir string
 	// LocalModelsKit manages decoupled localmodels kit updates; nil refuses
 	// kit update commands with KIT_UPDATE_DISABLED.
 	LocalModelsKit LocalModelsKitUpdater
@@ -348,7 +354,9 @@ type Daemon struct {
 	modelInvoker       ModelInvoker
 	modelInvokeMu      sync.Mutex
 	modelInvokes       map[string]*modelInvoke
-	localModels        LocalModelLibrary
+	localModels         LocalModelLibrary
+	localModelsStateDir string
+	basePiAgentDir      string
 	localModelsKit     LocalModelsKitUpdater
 	localSpeech        LocalSpeechLibrary
 	localTts           LocalTtsLibrary
@@ -520,6 +528,8 @@ func New(options Options) (*Daemon, error) {
 		modelInvoker:          options.ModelInvoker,
 		modelInvokes:          make(map[string]*modelInvoke),
 		localModels:           options.LocalModels,
+		localModelsStateDir:   options.LocalModelsStateDir,
+		basePiAgentDir:        options.BasePiAgentDir,
 		localSpeech:           options.LocalSpeech,
 		localTts:              options.LocalTts,
 		localMedia:            resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),

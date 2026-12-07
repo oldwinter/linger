@@ -77,6 +77,36 @@ describe("evaluateIdleGate", () => {
     expect(lowMem.checks.find((c) => c.id === "memory")?.passed).toBe(false);
   });
 
+  it("enforces an 8 GiB default free memory floor for unified memory safety unless explicitly overridden", () => {
+    const tight24Gb = evaluateIdleGate(
+      healthyTelemetry({
+        freeMemoryBytes: 6 * GIB,
+        totalMemoryBytes: 24 * GIB,
+      }),
+    );
+    expect(tight24Gb.permitted).toBe(false);
+    expect(tight24Gb.checks.find((c) => c.id === "memory")?.detail).toContain(
+      "8.0 GiB",
+    );
+
+    const healthy24Gb = evaluateIdleGate(
+      healthyTelemetry({
+        freeMemoryBytes: 9 * GIB,
+        totalMemoryBytes: 24 * GIB,
+      }),
+    );
+    expect(healthy24Gb.permitted).toBe(true);
+
+    const overridden24Gb = evaluateIdleGate(
+      healthyTelemetry({
+        freeMemoryBytes: 6 * GIB,
+        totalMemoryBytes: 24 * GIB,
+      }),
+      { minFreeMemoryBytes: 6 * GIB },
+    );
+    expect(overridden24Gb.permitted).toBe(true);
+  });
+
   it("fails closed on NaN, negative, inconsistent, or prototype-key telemetry values", () => {
     const nanMem = evaluateIdleGate(
       healthyTelemetry({ freeMemoryBytes: Number.NaN }),

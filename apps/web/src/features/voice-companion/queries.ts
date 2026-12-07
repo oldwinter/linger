@@ -189,8 +189,12 @@ export function usePlaybackControlMutation(
 export function useMeetingCoachState(
   client: VoiceCompanionClient,
   scope = "local",
+  enabled = true,
 ) {
-  return useQuery(meetingCoachQueryOptions(client, scope));
+  return useQuery({
+    ...meetingCoachQueryOptions(client, scope),
+    enabled,
+  });
 }
 
 export function useToggleCoachQuietModeMutation(

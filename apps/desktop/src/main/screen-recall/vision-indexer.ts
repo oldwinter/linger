@@ -5,12 +5,18 @@ import { z } from "zod";
 
 import { redactDiagnostics } from "../diagnostics-redaction.js";
 import {
+  createAppleVisionOcr,
+  type NativeOcrRecognizer,
+} from "./apple-vision-ocr.js";
+import { resolveLoopbackModelId } from "./loopback-model-discovery.js";
+import {
   assertLoopbackOnlyUrl,
   LocalOnlySecurityError,
   type CapturedFrame,
   type ExtractedVisionMetadata,
   type RecallRecord,
   type ScreenRecallConfig,
+  type ScreenRecallIndexingMode,
 } from "./types.js";
 
 const extractedSchema = z.object({
@@ -186,6 +192,86 @@ function parseVisionJson(
   }
 }
 
+function deriveNativeOcrTags(frame: CapturedFrame, ocrText: string): string[] {
+  const tags: string[] = [];
+  const appSlug = frame.window.appName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+  if (appSlug && appSlug.length <= 40) {
+    tags.push(appSlug);
+  }
+  const appLower = frame.window.appName.toLowerCase();
+  if (
+    appLower.includes("code") ||
+    appLower.includes("cursor") ||
+    appLower.includes("xcode") ||
+    appLower.includes("zed") ||
+    appLower.includes("intellij")
+  ) {
+    tags.push("code");
+  } else if (
+    appLower.includes("terminal") ||
+    appLower.includes("iterm") ||
+    appLower.includes("ghostty") ||
+    appLower.includes("warp")
+  ) {
+    tags.push("terminal");
+  } else if (
+    appLower.includes("chrome") ||
+    appLower.includes("safari") ||
+    appLower.includes("arc") ||
+    appLower.includes("firefox") ||
+    appLower.includes("edge")
+  ) {
+    tags.push("browser");
+  } else if (
+    appLower.includes("figma") ||
+    appLower.includes("sketch") ||
+    appLower.includes("linear")
+  ) {
+    tags.push("design");
+  }
+  if (ocrText.trim().length > 0) {
+    tags.push("ocr");
+  }
+  return normalizeTagList(tags, 16);
+}
+
+function buildNativeOcrMetadata(
+  frame: CapturedFrame,
+  ocrText: string,
+): ExtractedVisionMetadata {
+  const cleanUrls = new Set<string>();
+  for (const match of ocrText.match(URL_IN_TEXT_RE) ?? []) {
+    const clean = sanitizeExtractedUrl(match);
+    if (clean) cleanUrls.add(clean);
+  }
+  const firstSnippet = ocrText
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 3)
+    .slice(0, 2)
+    .join(" · ");
+  const header = [frame.window.appName.trim(), frame.window.windowTitle.trim()]
+    .filter(Boolean)
+    .join(" — ");
+  const summarySource = firstSnippet
+    ? `${header}: ${firstSnippet}`
+    : header || "Captured screen moment";
+
+  return {
+    app_name: frame.window.appName,
+    window_title: redactDiagnostics(frame.window.windowTitle),
+    summary: redactDiagnostics(summarySource.slice(0, 240)),
+    extracted_text: redactDiagnostics(ocrText.slice(0, 8_000)),
+    visual_tags: deriveNativeOcrTags(frame, ocrText),
+    dominant_colors: [],
+    urls: [...cleanUrls].slice(0, 20),
+  };
+}
+
 function fallbackMetadata(
   frame: CapturedFrame,
   ocrText: string,
@@ -218,19 +304,24 @@ interface OcrEndpointResponse {
   readonly text?: unknown;
 }
 
+export type VisionIndexerConfig = Pick<
+  ScreenRecallConfig,
+  "localVlmUrl" | "localVlmModelId" | "localOcrUrl" | "inferenceTimeoutMs"
+> & {
+  readonly indexingMode?: ScreenRecallIndexingMode;
+};
+
 export interface VisionIndexer {
   indexFrame(
     frame: CapturedFrame,
-    config: Pick<
-      ScreenRecallConfig,
-      "localVlmUrl" | "localVlmModelId" | "localOcrUrl" | "inferenceTimeoutMs"
-    >,
+    config: VisionIndexerConfig,
     signal?: AbortSignal,
   ): Promise<ExtractedVisionMetadata>;
 }
 
 export interface LocalVisionIndexerOptions {
   readonly fetchFn?: typeof fetch;
+  readonly nativeOcr?: NativeOcrRecognizer;
 }
 
 const VLM_SYSTEM_PROMPT = [
@@ -242,23 +333,24 @@ const VLM_SYSTEM_PROMPT = [
 ].join("\n");
 
 /**
- * Strictly 100% local OCR + VLM semantic extractor.
- * Every configured endpoint is validated via `assertLoopbackOnlyUrl` before any
- * request is sent; remote hosts throw `LocalOnlySecurityError` immediately.
+ * Strictly 100% local OCR + optional VLM semantic extractor.
+ * Defaults to zero-GPU native OCR (`native_ocr` via Apple Vision on macOS or
+ * configured loopback OCR) to avoid Metal/unified-memory contention on 24 GB
+ * Macs. Every configured HTTP endpoint is validated via `assertLoopbackOnlyUrl`
+ * before any request is sent; remote hosts throw `LocalOnlySecurityError`.
  */
 export class LocalVisionIndexer implements VisionIndexer {
   readonly #fetchFn: typeof fetch;
+  readonly #nativeOcr: NativeOcrRecognizer;
 
   constructor(options: LocalVisionIndexerOptions = {}) {
     this.#fetchFn = options.fetchFn ?? fetch;
+    this.#nativeOcr = options.nativeOcr ?? createAppleVisionOcr();
   }
 
   async indexFrame(
     frame: CapturedFrame,
-    config: Pick<
-      ScreenRecallConfig,
-      "localVlmUrl" | "localVlmModelId" | "localOcrUrl" | "inferenceTimeoutMs"
-    >,
+    config: VisionIndexerConfig,
     signal?: AbortSignal,
   ): Promise<ExtractedVisionMetadata> {
     const vlmUrl = assertLoopbackOnlyUrl(config.localVlmUrl);
@@ -268,7 +360,6 @@ export class LocalVisionIndexer implements VisionIndexer {
     signal?.throwIfAborted();
 
     const base64Image = frame.imageBytes.toString("base64");
-    const dataUri = `data:${frame.mimeType};base64,${base64Image}`;
 
     let ocrText = "";
     if (ocrUrl) {
@@ -280,7 +371,32 @@ export class LocalVisionIndexer implements VisionIndexer {
         signal,
       );
       signal?.throwIfAborted();
+    } else if (this.#nativeOcr.supported) {
+      try {
+        ocrText = await this.#nativeOcr.recognize(
+          frame,
+          config.inferenceTimeoutMs,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        ocrText = "";
+      }
+      signal?.throwIfAborted();
     }
+
+    if (config.indexingMode === "native_ocr") {
+      return buildNativeOcrMetadata(frame, ocrText);
+    }
+
+    const dataUri = `data:${frame.mimeType};base64,${base64Image}`;
+    const resolvedModelId = await resolveLoopbackModelId({
+      endpointUrl: vlmUrl,
+      configuredModelId: config.localVlmModelId,
+      fetchFn: this.#fetchFn,
+      signal,
+    });
+    signal?.throwIfAborted();
 
     const safeAppName = sanitizeUntrustedFenceData(frame.window.appName, 160);
     const safeWindowTitle = sanitizeUntrustedFenceData(
@@ -327,7 +443,7 @@ export class LocalVisionIndexer implements VisionIndexer {
       redirect: "error",
       signal: requestSignal,
       body: JSON.stringify({
-        model: config.localVlmModelId,
+        model: resolvedModelId,
         temperature: 0,
         max_tokens: 512,
         response_format: { type: "json_object" },

@@ -122,6 +122,9 @@ export async function runWorkerMain(options: WorkerMainOptions = {}) {
       options.logger ?? createJsonLogger({ service: "voice-companion" });
     const ttsAdapter = new HttpLoopbackTtsAdapter({
       endpointUrl: companionConfig.ttsEndpointUrl,
+      ...(companionConfig.ttsAuthToken
+        ? { authToken: companionConfig.ttsAuthToken }
+        : {}),
       logger: logger.child({ module: "local-tts" }),
     });
     const llmClient = companionConfig.llmEndpointUrl

@@ -183,6 +183,7 @@ export interface VoiceCompanionWorkerConfig {
   storageDir: string;
   asrEndpointUrl: string;
   ttsEndpointUrl: string;
+  ttsAuthToken?: string;
   llmEndpointUrl?: string;
   llmModel: string;
 }
@@ -216,6 +217,11 @@ export function loadCompanionConfig(
   validateUrl(ttsEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_TTS_URL");
   assertLoopbackEndpoint(ttsEndpointUrl, { label: "VOICE_LOCAL_TTS_URL" });
 
+  const ttsAuthToken = env.VOICE_LOCAL_TTS_TOKEN?.trim() || undefined;
+  if (ttsAuthToken && hasAsciiControlChars(ttsAuthToken)) {
+    throw new Error("VOICE_LOCAL_TTS_TOKEN is invalid");
+  }
+
   const llmCandidate: readonly [string, string] | undefined =
     env.VOICE_LOCAL_LLM_URL?.trim()
       ? ["VOICE_LOCAL_LLM_URL", env.VOICE_LOCAL_LLM_URL.trim()]
@@ -238,6 +244,7 @@ export function loadCompanionConfig(
     storageDir,
     asrEndpointUrl,
     ttsEndpointUrl,
+    ...(ttsAuthToken ? { ttsAuthToken } : {}),
     ...(llmEndpointUrl ? { llmEndpointUrl } : {}),
     llmModel,
   };

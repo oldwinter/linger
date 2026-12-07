@@ -46,6 +46,20 @@ export function runtimeFailureMessage(
   return runtimeFailureReason(t, failure) ?? t(m.runFailed);
 }
 
+const effortDetailPattern =
+  /\b(?:reasoning[\s_-]?effort|thinking[\s_-]?(?:level|effort)|effort)\b/i;
+const modelMissingDetailPattern =
+  /\bmodel\b[^\n]*\b(?:unavailable|not\s+(?:found|offered|available)|missing)\b/i;
+
+function isReasoningEffortNotOfferedDetail(detail?: string): boolean {
+  const trimmed = detail?.trim();
+  if (!trimmed) return false;
+  return (
+    effortDetailPattern.test(trimmed) &&
+    !modelMissingDetailPattern.test(trimmed)
+  );
+}
+
 /** The cause of a failed Run in words, when the client knows its code. The
  * Runtime and its version stay out of it: the reader acts on the cause. */
 export function runtimeFailureReason(
@@ -53,6 +67,12 @@ export function runtimeFailureReason(
   failure?: RuntimeExecutionFailure,
 ): string | undefined {
   if (!failure || !Object.hasOwn(messages, failure.code)) return undefined;
+  if (
+    failure.code === "model_not_offered" &&
+    isReasoningEffortNotOfferedDetail(failure.detail)
+  ) {
+    return t(m.failureReasoningEffortNotOffered);
+  }
   return t(messages[failure.code]);
 }
 

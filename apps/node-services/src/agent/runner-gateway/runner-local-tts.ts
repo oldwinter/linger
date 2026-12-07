@@ -8,17 +8,26 @@ import type {
   CapabilityLocalTtsSynthesizeSucceeded,
   DaemonToAgentEnvelope,
   LocalSpeechEffectiveDevice,
+  LocalSpeechModelState,
   LocalSpeechRequestedDevice,
   LocalTtsActionRefusal,
   LocalTtsFallbackReason,
+  LocalTtsModel,
   LocalTtsResponseFormat,
   LocalTtsSnapshot,
+  LocalTtsVoice,
   RunnerLocalTts as RunnerLocalTtsFrame,
 } from "@linger/wire-contracts/runner-gateway/types";
 import {
   RUNNER_GATEWAY_PROTOCOL_VERSION,
   parseAgentToDaemonEnvelope,
 } from "@linger/wire-contracts/runner-gateway/validator";
+import {
+  CompanionLocalTtsUnavailableError,
+  type CompanionLocalTtsRequest,
+  type CompanionLocalTtsResult,
+  type CompanionLocalTtsSpeakerRole,
+} from "../../companion-local-tts.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_LOCAL_TTS_STREAM_COMPUTER_VERSION,
@@ -199,6 +208,166 @@ const MAX_ACTION_ACK_WAIT_MS = 30_000;
 const LOCAL_TTS_SYNTHESIZE_TIMEOUT_MS = 60_000;
 const LOCAL_TTS_STREAM_IDLE_TIMEOUT_MS = 30_000;
 const LOCAL_TTS_STREAM_MAX_DURATION_MS = 5 * 60_000;
+
+const SYNTHETIC_VOICE_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  "default",
+  "another_me",
+  "podcast_host",
+  "co_host",
+]);
+
+function isReadyModelState(state: LocalSpeechModelState): boolean {
+  return state === "loaded" || state === "idle" || state === "loading";
+}
+
+function isSyntheticVoiceIdentifier(voice: string): boolean {
+  const normalized = voice.trim().toLowerCase();
+  return (
+    !normalized ||
+    SYNTHETIC_VOICE_PLACEHOLDERS.has(normalized) ||
+    normalized.startsWith("vp_") ||
+    normalized.startsWith("vp-")
+  );
+}
+
+function normalizeLanguagePrefix(language: string | undefined): string {
+  const trimmed = language?.trim().toLowerCase();
+  if (!trimmed) return "";
+  return trimmed.split(/[-_]/u)[0] ?? "";
+}
+
+function voiceMatchesLanguage(
+  voice: LocalTtsVoice,
+  languagePrefix: string,
+): boolean {
+  if (!languagePrefix) return true;
+  const voiceLang = normalizeLanguagePrefix(voice.language);
+  return voiceLang === languagePrefix;
+}
+
+function resolveCompanionModel(
+  snapshot: LocalTtsSnapshot | undefined,
+  requestedModelId: string | undefined,
+): { readonly modelId?: string; readonly model?: LocalTtsModel } {
+  if (!snapshot) {
+    return requestedModelId ? { modelId: requestedModelId } : {};
+  }
+  const readyModels = snapshot.models.filter((model) =>
+    isReadyModelState(model.state),
+  );
+  if (readyModels.length === 0) {
+    const fallbackId =
+      snapshot.runtime?.active_model ??
+      snapshot.config?.model_id ??
+      requestedModelId;
+    return fallbackId ? { modelId: fallbackId } : {};
+  }
+  const findReady = (id: string | undefined): LocalTtsModel | undefined =>
+    id ? readyModels.find((model) => model.id === id) : undefined;
+
+  const chosen =
+    findReady(requestedModelId) ??
+    findReady(snapshot.runtime?.active_model) ??
+    findReady(snapshot.config?.model_id) ??
+    readyModels.find((model) => model.active) ??
+    readyModels.find((model) => model.state === "loaded") ??
+    readyModels[0];
+
+  return chosen ? { modelId: chosen.id, model: chosen } : {};
+}
+
+function resolveCompanionVoice(
+  snapshot: LocalTtsSnapshot | undefined,
+  selectedModel: LocalTtsModel | undefined,
+  requestedVoice: string | undefined,
+  speakerRole: CompanionLocalTtsSpeakerRole | undefined,
+  language: string | undefined,
+): string | undefined {
+  const voices = selectedModel?.voices ?? [];
+  const trimmedRequested = requestedVoice?.trim();
+
+  if (voices.length === 0) {
+    if (trimmedRequested && !isSyntheticVoiceIdentifier(trimmedRequested)) {
+      return trimmedRequested;
+    }
+    return (
+      snapshot?.config?.voice ??
+      snapshot?.runtime?.default_voice ??
+      selectedModel?.default_voice
+    );
+  }
+
+  if (
+    trimmedRequested &&
+    !isSyntheticVoiceIdentifier(trimmedRequested) &&
+    voices.some((entry) => entry.id === trimmedRequested)
+  ) {
+    return trimmedRequested;
+  }
+
+  const languagePrefix = normalizeLanguagePrefix(language);
+  const findVoice = (id: string | undefined): LocalTtsVoice | undefined =>
+    id ? voices.find((entry) => entry.id === id) : undefined;
+
+  const primaryVoice =
+    findVoice(snapshot?.config?.voice) ??
+    findVoice(snapshot?.runtime?.default_voice) ??
+    findVoice(selectedModel?.default_voice) ??
+    (languagePrefix
+      ? voices.find((entry) => voiceMatchesLanguage(entry, languagePrefix))
+      : undefined) ??
+    voices[0];
+
+  if (speakerRole === "co_host" && primaryVoice) {
+    const distinctVoices = voices.filter(
+      (entry) => entry.id !== primaryVoice.id,
+    );
+    if (distinctVoices.length > 0) {
+      const langMatched = languagePrefix
+        ? distinctVoices.filter((entry) =>
+            voiceMatchesLanguage(entry, languagePrefix),
+          )
+        : [];
+      const candidatePool =
+        langMatched.length > 0 ? langMatched : distinctVoices;
+      const primaryGender = primaryVoice.gender?.trim().toLowerCase();
+      const contrastingGender = primaryGender
+        ? candidatePool.find((entry) => {
+            const candidateGender = entry.gender?.trim().toLowerCase();
+            return Boolean(
+              candidateGender && candidateGender !== primaryGender,
+            );
+          })
+        : undefined;
+      return (contrastingGender ?? candidatePool[0])?.id;
+    }
+  }
+
+  return primaryVoice?.id;
+}
+
+function rankCompanionConnection(connection: ConnectedRunner): number {
+  const snapshot = connection.localTtsSnapshot;
+  if (!snapshot) return 2;
+  if (!snapshot.available) return -1;
+  if (
+    snapshot.runtime?.running ||
+    snapshot.runtime?.state === "loaded" ||
+    snapshot.models.some((model) => model.state === "loaded")
+  ) {
+    return 4;
+  }
+  if (snapshot.models.some((model) => isReadyModelState(model.state))) {
+    return 3;
+  }
+  if (
+    snapshot.models.length === 0 &&
+    Boolean(snapshot.runtime?.active_model || snapshot.config?.model_id)
+  ) {
+    return 1;
+  }
+  return 0;
+}
 
 /**
  * Relays a Computer's local TTS snapshots to TeamHub, local TTS library
@@ -409,6 +578,130 @@ export class RunnerLocalTts {
         ? {}
         : { fallbackReason: result.fallback_reason }),
     };
+  }
+
+  /**
+   * Selects the best connected Computer with a ready local TTS runtime and
+   * synthesizes audio for the Voice Companion worker (Commute Briefing and
+   * Bot FM DJ drops), automatically choosing an installed model and distinct
+   * dual-host voices when `speakerRole === "co_host"`.
+   */
+  async synthesizeCompanion(
+    request: CompanionLocalTtsRequest,
+  ): Promise<CompanionLocalTtsResult> {
+    request.signal?.throwIfAborted();
+    let bestConnection: ConnectedRunner | undefined;
+    let bestRank = 0;
+    let sawCapableOnline = false;
+    let sawExplicitUnavailable = false;
+    let sawInstalledMissing = false;
+
+    for (const connection of this.owners.connections().allConnections()) {
+      if (!isServingConnection(connection)) continue;
+      if (connection.tenantOwners.size === 0) continue;
+      if (
+        !isComputerVersionAtLeast(
+          connection.hello.daemon_version,
+          FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
+        )
+      ) {
+        continue;
+      }
+      sawCapableOnline = true;
+      const rank = rankCompanionConnection(connection);
+      if (rank < 0) {
+        sawExplicitUnavailable = true;
+        continue;
+      }
+      if (rank === 0) {
+        sawInstalledMissing = true;
+        continue;
+      }
+      if (!bestConnection || rank > bestRank) {
+        bestConnection = connection;
+        bestRank = rank;
+      }
+    }
+
+    if (!bestConnection) {
+      if (!sawCapableOnline) {
+        throw new CompanionLocalTtsUnavailableError(
+          "No online local Computer supports local TTS",
+        );
+      }
+      if (sawInstalledMissing) {
+        throw new CompanionLocalTtsUnavailableError(
+          "No local TTS model is installed on the connected Computer",
+        );
+      }
+      if (sawExplicitUnavailable) {
+        throw new CompanionLocalTtsUnavailableError(
+          "Local TTS is unavailable on the connected Computer",
+        );
+      }
+      throw new CompanionLocalTtsUnavailableError(
+        "Local TTS is not ready on the connected Computer",
+      );
+    }
+
+    const ownerEntry = bestConnection.tenantOwners.entries().next().value;
+    if (!ownerEntry) {
+      throw new CompanionLocalTtsUnavailableError(
+        "Connected local Computer has no bound tenant owner",
+      );
+    }
+    const [tenantId, ownerActorId] = ownerEntry;
+    const snapshot = bestConnection.localTtsSnapshot;
+    const { modelId, model } = resolveCompanionModel(snapshot, request.modelId);
+    const voice = resolveCompanionVoice(
+      snapshot,
+      model,
+      request.voice,
+      request.speakerRole,
+      request.language,
+    );
+
+    try {
+      const result = await this.synthesize({
+        tenantId,
+        ownerActorId,
+        computerId: bestConnection.runnerId,
+        input: request.input,
+        ...(modelId ? { modelId } : {}),
+        ...(voice ? { voice } : {}),
+        ...(request.speed !== undefined ? { speed: request.speed } : {}),
+        responseFormat: "wav",
+        signal: request.signal,
+      });
+      return {
+        audioWavBase64: result.audioWavBase64,
+        contentType: result.contentType,
+        sampleRate: result.sampleRate,
+        durationSeconds: result.durationSeconds,
+        model: result.model,
+        voice: result.voice,
+      };
+    } catch (error) {
+      if (request.signal?.aborted) {
+        throw error;
+      }
+      if (
+        error instanceof LocalComputerOfflineError ||
+        error instanceof LocalComputerNotFoundError ||
+        error instanceof LocalComputerCapabilityError ||
+        error instanceof LocalTtsSynthesizeTimeoutError ||
+        error instanceof LocalTtsSynthesizeFailedError
+      ) {
+        throw new CompanionLocalTtsUnavailableError(
+          error.message,
+          error instanceof LocalTtsSynthesizeFailedError
+            ? error.code
+            : "local_tts_not_ready",
+          { cause: error },
+        );
+      }
+      throw error;
+    }
   }
 
   async stream(command: LocalTtsStreamCommand): Promise<LocalTtsStreamStart> {

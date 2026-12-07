@@ -944,6 +944,7 @@ export class VoiceCompanionService {
       const synthesized = await this.#ttsAdapter.synthesize({
         text,
         voiceProfileId,
+        speakerRole: "another_me",
         referenceAudioPath,
         language: locale,
         signal: input.signal,

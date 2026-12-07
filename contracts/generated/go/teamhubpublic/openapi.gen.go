@@ -13717,6 +13717,55 @@ type LocalModelsViewUnavailableReason struct {
 // LocalModelsViewUnavailableReasonCode NOT_REPORTED: the Computer never sent a snapshot. Otherwise the reason from its last snapshot.
 type LocalModelsViewUnavailableReasonCode string
 
+// LocalMultimodalArbiterStatus Live unified-memory MemoryArbiter status reported by an online Local Computer.
+type LocalMultimodalArbiterStatus struct {
+	ActiveLeases          int       `json:"active_leases"`
+	ActiveMultimodalBytes int64     `json:"active_multimodal_bytes"`
+	ExclusiveActive       bool      `json:"exclusive_active"`
+	HostTotalMemoryBytes  int64     `json:"host_total_memory_bytes"`
+	LoadedLlmBytes        int64     `json:"loaded_llm_bytes"`
+	PinnedBytes           int64     `json:"pinned_bytes"`
+	QueuedWaiters         int       `json:"queued_waiters"`
+	SafeBudgetBytes       int64     `json:"safe_budget_bytes"`
+	YieldedModels         *[]string `json:"yielded_models,omitempty"`
+	YieldedToModality     *string   `json:"yielded_to_modality,omitempty"`
+}
+
+// LocalMultimodalImageStatus Live local mflux image generation engine status.
+type LocalMultimodalImageStatus struct {
+	ActiveModel        *string          `json:"active_model,omitempty"`
+	Attached           bool             `json:"attached"`
+	IdleTtlSeconds     *int             `json:"idle_ttl_seconds,omitempty"`
+	Installed          bool             `json:"installed"`
+	PresetAvailability *map[string]bool `json:"preset_availability,omitempty"`
+	Running            bool             `json:"running"`
+}
+
+// LocalMultimodalStatusView Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
+type LocalMultimodalStatusView struct {
+	// Arbiter Live unified-memory MemoryArbiter status reported by an online Local Computer.
+	Arbiter   *LocalMultimodalArbiterStatus `json:"arbiter,omitempty"`
+	Available bool                          `json:"available"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// Image Live local mflux image generation engine status.
+	Image  *LocalMultimodalImageStatus `json:"image,omitempty"`
+	Online bool                        `json:"online"`
+
+	// Video Live local Wan2.1 exclusive video generation engine status.
+	Video *LocalMultimodalVideoStatus `json:"video,omitempty"`
+}
+
+// LocalMultimodalVideoStatus Live local Wan2.1 exclusive video generation engine status.
+type LocalMultimodalVideoStatus struct {
+	ActiveModel *string `json:"active_model,omitempty"`
+	Attached    bool    `json:"attached"`
+	Installed   bool    `json:"installed"`
+	Running     bool    `json:"running"`
+}
+
 // LocalRuntimeDiagnosticErrorCode defines model for LocalRuntimeDiagnosticErrorCode.
 type LocalRuntimeDiagnosticErrorCode string
 
