@@ -952,7 +952,7 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 		return
 	}
 	syncProfile := func() {
-		if _, _, err := SyncLocalPiProfile(stateDir, loadedSpecs, ""); err != nil {
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, l.environment["HOME"], loadedSpecs, ""); err != nil {
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}
@@ -1137,7 +1137,7 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		l.mu.Unlock()
 		if toolStateDir != "" {
 			syncProfile := func() {
-				if _, _, err := SyncLocalPiProfile(toolStateDir, effectiveSpecs, ""); err != nil {
+				if _, _, err := SyncLocalPiProfileWithUserHome(toolStateDir, l.environment["HOME"], effectiveSpecs, ""); err != nil {
 					slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 				}
 			}

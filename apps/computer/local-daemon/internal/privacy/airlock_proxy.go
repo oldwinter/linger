@@ -548,17 +548,64 @@ func NewAirlockRoundTripper(next http.RoundTripper, cfg AirlockConfig) *AirlockR
 	}
 }
 
+func isSafeReadOnlyMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *airlockCore) rejectUnsupportedProtocol(r *http.Request) (*inspectedRequest, *airlockRejection) {
+	sessionID := c.resolveSessionID(r)
+	endpoint := c.resolveAuditEndpoint(r)
+	reason := "unsupported_protocol"
+	msg := "Wire protocol is not supported by Privacy Airlock; forwarding blocked fail-closed."
+	if strings.HasPrefix(strings.ToLower(endpoint), "/v1beta/") || strings.EqualFold(endpoint, "/v1beta") {
+		reason = "unsupported_protocol_gemini"
+		msg = "Privacy Airlock does not yet support the Gemini wire protocol; forwarding blocked fail-closed."
+	}
+	inspected := &inspectedRequest{
+		sessionID: sessionID,
+		protocol:  ProtocolUnknown,
+		endpoint:  endpoint,
+		action:    ActionBlock,
+		resolved: ResolvedDecision{
+			Action:  ActionBlock,
+			Aborted: true,
+			Reason:  reason,
+		},
+	}
+	rej := &airlockRejection{
+		status: http.StatusForbidden,
+		code:   "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL",
+		msg:    msg,
+		reason: reason,
+	}
+	return inspected, rej
+}
+
 // RoundTrip implements http.RoundTripper.
 func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	proto := t.core.resolveWireProtocol(req)
-	if proto == ProtocolUnknown {
-		return t.next.RoundTrip(req)
-	}
 	if t.core.policy.Config().Mode == PolicyModeOff {
 		outReq := req.Clone(req.Context())
 		outReq.Header.Del(HeaderSessionID)
 		outReq.Header.Del(HeaderDecisionChoice)
 		return t.next.RoundTrip(outReq)
+	}
+	proto := t.core.resolveWireProtocol(req)
+	if proto == ProtocolUnknown {
+		if isSafeReadOnlyMethod(req.Method) {
+			outReq := req.Clone(req.Context())
+			outReq.Header.Del(HeaderSessionID)
+			outReq.Header.Del(HeaderDecisionChoice)
+			return t.next.RoundTrip(outReq)
+		}
+		inspected, rej := t.core.rejectUnsupportedProtocol(req)
+		t.core.emitAudit(inspected, 0)
+		status, body, headers := t.core.buildRejectionResponse(inspected, rej)
+		return buildSyntheticResponse(req, status, body, headers), nil
 	}
 
 	inspected, rej, err := t.core.inspectAndRewriteRequest(req.Context(), req, proto)
@@ -670,16 +717,30 @@ func buildSyntheticResponse(req *http.Request, status int, body []byte, headers 
 
 // ServeHTTP implements http.Handler.
 func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	proto := h.core.resolveWireProtocol(r)
-	if proto == ProtocolUnknown {
-		h.next.ServeHTTP(w, r)
-		return
-	}
 	if h.core.policy.Config().Mode == PolicyModeOff {
 		outReq := r.Clone(r.Context())
 		outReq.Header.Del(HeaderSessionID)
 		outReq.Header.Del(HeaderDecisionChoice)
 		h.next.ServeHTTP(w, outReq)
+		return
+	}
+	proto := h.core.resolveWireProtocol(r)
+	if proto == ProtocolUnknown {
+		if isSafeReadOnlyMethod(r.Method) {
+			outReq := r.Clone(r.Context())
+			outReq.Header.Del(HeaderSessionID)
+			outReq.Header.Del(HeaderDecisionChoice)
+			h.next.ServeHTTP(w, outReq)
+			return
+		}
+		inspected, rej := h.core.rejectUnsupportedProtocol(r)
+		h.core.emitAudit(inspected, 0)
+		status, body, headers := h.core.buildRejectionResponse(inspected, rej)
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
 		return
 	}
 

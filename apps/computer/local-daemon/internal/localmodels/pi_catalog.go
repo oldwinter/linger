@@ -27,6 +27,12 @@ const piCatalogFileName = "pi-catalog.json"
 // piCatalogTempPrefix names the files a write renames into place.
 const piCatalogTempPrefix = ".pi-catalog-"
 
+// DefaultLocalPiCatalogReserve caps how many slots local library models
+// (prioritizing loaded and oMLX models) can reclaim from trailing non-default
+// external gateway (extgw-magpie/*) entries so large gateway catalogs never
+// evict direct local oMLX models at provider.MaxRuntimeModels.
+const DefaultLocalPiCatalogReserve = 20
+
 type piCatalogFile struct {
 	Schema string                           `json:"schema"`
 	Models map[string]provider.RuntimeModel `json:"models"`
@@ -172,14 +178,47 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlaySt
 			}
 		}
 	}
+	hasExternalGateway := slices.ContainsFunc(models, func(model provider.RuntimeModel) bool {
+		return IsExternalGatewayRuntimeModel(model.ID)
+	})
+	if hasExternalGateway && len(library) > 1 {
+		loadedByID := make(map[string]bool)
+		omlxByID := make(map[string]bool)
+		if snapshot != nil && snapshot.Available {
+			for _, row := range snapshot.Models {
+				if row.State == "loaded" {
+					loadedByID[NormalizeLocalPiModel(row.PiModel)] = true
+				}
+				if strings.EqualFold(row.Engine, EngineOMLX) || strings.EqualFold(row.Engine, EngineMLX) {
+					omlxByID[NormalizeLocalPiModel(row.PiModel)] = true
+				}
+			}
+		}
+		priorityOf := func(id string) int {
+			norm := NormalizeLocalPiModel(id)
+			isLoaded := loadedByID[norm]
+			isOMLX := omlxByID[norm] || strings.HasPrefix(strings.ToLower(norm), "localmodels-lib-omlx-") || strings.HasPrefix(strings.ToLower(norm), "localmodels-lib-mlx-")
+			switch {
+			case isLoaded && isOMLX:
+				return 0
+			case isLoaded:
+				return 1
+			case isOMLX:
+				return 2
+			default:
+				return 3
+			}
+		}
+		slices.SortStableFunc(library, func(a, b provider.RuntimeModel) int {
+			return priorityOf(a.ID) - priorityOf(b.ID)
+		})
+	}
+
+	var pendingLocal []provider.RuntimeModel
 	dropped := 0
 	for _, entry := range library {
 		if entry.ID == "" || len([]rune(entry.ID)) > provider.MaxRuntimeModelTextRunes ||
 			slices.ContainsFunc(models, func(model provider.RuntimeModel) bool { return sameLocalPiModel(model.ID, entry.ID) }) {
-			continue
-		}
-		if len(models) >= provider.MaxRuntimeModels {
-			dropped++
 			continue
 		}
 		if entry.Label == "" {
@@ -193,7 +232,43 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlaySt
 		if !provider.ValidRuntimeModel(entry) {
 			continue
 		}
+		if hasExternalGateway {
+			pendingLocal = append(pendingLocal, entry)
+			continue
+		}
+		if len(models) >= provider.MaxRuntimeModels {
+			dropped++
+			continue
+		}
 		models = append(models, entry)
+	}
+	if hasExternalGateway && len(pendingLocal) > 0 {
+		existingLocal := 0
+		for _, m := range models {
+			if IsLocalRuntimeModel(m.ID) {
+				existingLocal++
+			}
+		}
+		reserveRemaining := max(0, DefaultLocalPiCatalogReserve-existingLocal)
+		for _, entry := range pendingLocal {
+			if len(models) < provider.MaxRuntimeModels {
+				models = insertLocalBeforeExternalGateway(models, entry)
+				if reserveRemaining > 0 {
+					reserveRemaining--
+				}
+				continue
+			}
+			if reserveRemaining > 0 {
+				if trimIdx := lastEvictableExternalGatewayIndex(models); trimIdx >= 0 {
+					models = append(models[:trimIdx], models[trimIdx+1:]...)
+					models = insertLocalBeforeExternalGateway(models, entry)
+					reserveRemaining--
+					updatedModels = true
+					continue
+				}
+			}
+			dropped++
+		}
 	}
 	truncated := ""
 	if dropped > 0 {
@@ -215,6 +290,28 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlaySt
 	shaped := slices.Clone(diagnostics)
 	shaped[index] = pi
 	return shaped
+}
+
+func insertLocalBeforeExternalGateway(models []provider.RuntimeModel, entry provider.RuntimeModel) []provider.RuntimeModel {
+	firstGW := slices.IndexFunc(models, func(m provider.RuntimeModel) bool {
+		return IsExternalGatewayRuntimeModel(m.ID) && !m.IsDefault
+	})
+	if firstGW < 0 {
+		return append(models, entry)
+	}
+	models = append(models, provider.RuntimeModel{})
+	copy(models[firstGW+1:], models[firstGW:])
+	models[firstGW] = entry
+	return models
+}
+
+func lastEvictableExternalGatewayIndex(models []provider.RuntimeModel) int {
+	for i := len(models) - 1; i >= 0; i-- {
+		if IsExternalGatewayRuntimeModel(models[i].ID) && !models[i].IsDefault {
+			return i
+		}
+	}
+	return -1
 }
 
 func clampContextWindowTokens(tokens uint64) int {

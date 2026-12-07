@@ -178,13 +178,31 @@ type Policy struct {
 }
 
 // DefaultSensitivePaths returns the standard host credential directories and
-// files under hostHome that Runtime subprocesses must never read or write.
+// files under hostHome that Runtime subprocesses must never read or write,
+// including ~/.config/magpie and (when set and validated) $XDG_CONFIG_HOME/magpie
+// so sandboxed runtimes cannot read upstream provider keys in providers.json or
+// tamper with settings.json.
+//
 // On macOS, ~/Library/Keychains is intentionally excluded because native macOS
 // runtimes and CLIs (Antigravity, Claude Code, GitHub CLI, and
 // Security.framework TLS trust checks) authenticate via Apple Keychain; denying
 // ~/Library/Keychains at the OS sandbox layer breaks sign-in for non-prestarted
 // Runs and background Tasks.
+//
+// Platform limitation disclosure: on Windows, BackendWindowsACLJob enforces
+// protected read-only DACLs on ReadOnlyPaths plus restricted tokens and Job
+// Objects, but does not enforce kernel-level read denial on arbitrary
+// DeniedPaths owned by the current user SID (unlike macOS Seatbelt and Linux
+// Landlock/bubblewrap).
 func DefaultSensitivePaths(hostHome string) []string {
+	return DefaultSensitivePathsWithEnv(hostHome, nil)
+}
+
+// DefaultSensitivePathsWithEnv behaves like DefaultSensitivePaths and resolves
+// XDG_CONFIG_HOME from env when non-nil (falling back to os.Getenv when env is
+// nil). Any XDG_CONFIG_HOME value that is relative, contains control chars or
+// ".." traversal segments, or points to the filesystem root is ignored.
+func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []string {
 	trimmed := strings.TrimSpace(hostHome)
 	if trimmed == "" || !filepath.IsAbs(trimmed) {
 		return nil
@@ -197,12 +215,51 @@ func DefaultSensitivePaths(hostHome string) []string {
 		".kube",
 		".docker",
 		".netrc",
+		filepath.Join(".config", "magpie"),
 	}
-	out := make([]string, 0, len(relPaths))
+	out := make([]string, 0, len(relPaths)+1)
 	for _, rel := range relPaths {
 		out = append(out, filepath.Join(cleanHome, rel))
 	}
+	rawXDG := ""
+	if env != nil {
+		if val, ok := env["XDG_CONFIG_HOME"]; ok {
+			rawXDG = val
+		} else {
+			for k, v := range env {
+				if strings.EqualFold(k, "XDG_CONFIG_HOME") {
+					rawXDG = v
+					break
+				}
+			}
+		}
+	} else {
+		rawXDG = os.Getenv("XDG_CONFIG_HOME")
+	}
+	if xdgDir, ok := sanitizeSensitiveBaseDir(rawXDG); ok {
+		magpieXDG := filepath.Join(xdgDir, "magpie")
+		if !slices.Contains(out, magpieXDG) {
+			out = append(out, magpieXDG)
+		}
+	}
 	return out
+}
+
+func sanitizeSensitiveBaseDir(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") || !filepath.IsAbs(trimmed) {
+		return "", false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == filepath.Dir(cleaned) {
+		return "", false
+	}
+	return cleaned, true
 }
 
 // StandardPolicy constructs a default-mode sandbox Policy protecting host
