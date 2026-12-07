@@ -169,6 +169,12 @@ var mobileRoutes = []struct {
 	{"DELETE", "/v0/tenants/:/pinned-widgets/:"},
 	// Stateless 3-turn Agent package blind-box trial (export/import remain blocked on mobile).
 	{"POST", "/v0/tenants/:/agents/package-preview-chat"},
+	// Personal Life Waste Alchemy (#05 light): monthly stubs, single slow flashback, and 14-day undercurrent actions.
+	{"GET", "/v0/tenants/:/life-alchemy/overview"},
+	{"POST", "/v0/tenants/:/life-alchemy/tickets/generate"},
+	{"PATCH", "/v0/tenants/:/life-alchemy/tickets/:"},
+	{"POST", "/v0/tenants/:/life-alchemy/flashback/action"},
+	{"POST", "/v0/tenants/:/life-alchemy/undercurrents/:/action"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {

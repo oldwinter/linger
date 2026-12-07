@@ -61,6 +61,8 @@ tags:
     description: Local model Silicon Leaderboard, Compute Mesh, Privacy Airlock, Hybrid Router, Model Arena, LoRA Forge, and Offline Voice Companion.
   - name: Pinned Widgets
     description: Human-private pinned live chat cards synced across Web, Desktop floating windows, and Mobile companion widgets.
+  - name: Life Alchemy
+    description: Human-private monthly perforated receipt stubs, single cross-time slow flashback cards, and silent 14-day undercurrent observations with permanent secret and path redaction.
 security:
   - sessionCookie: []
 paths:
@@ -6716,6 +6718,16 @@ paths:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidget'
   /v0/rooms/{roomId}/jury-verdicts:
     $ref: '../paths/teamhub-public-jury-verdict.yaml#/roomJuryVerdicts'
+  /v0/tenants/{tenantId}/life-alchemy/overview:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyOverview'
+  /v0/tenants/{tenantId}/life-alchemy/tickets/generate:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyTicketsGenerate'
+  /v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyTicket'
+  /v0/tenants/{tenantId}/life-alchemy/flashback/action:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyFlashbackAction'
+  /v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyUndercurrentAction'
 components:
   schemas:
     VoiceLiveClientEvent:

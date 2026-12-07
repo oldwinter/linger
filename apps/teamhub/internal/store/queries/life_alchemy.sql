@@ -1,0 +1,498 @@
+-- name: LockLifeAlchemyOwner :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended('life_alchemy:' || sqlc.arg(tenant_id)::text || ':' || sqlc.arg(owner_actor_id)::text, 0)
+);
+
+-- name: ListLifeTicketsByOwner :many
+SELECT
+    id,
+    tenant_id,
+    owner_actor_id,
+    month_key,
+    serial_no,
+    title,
+    redacted_title,
+    subtitle,
+    stamp_kind,
+    stats_json,
+    highlights_json,
+    redacted_highlights_json,
+    source_refs_json,
+    redaction_count,
+    flipped_note,
+    generated_at,
+    created_at,
+    updated_at
+FROM public.life_tickets
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY month_key DESC, id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: GetLifeTicketByIDForOwner :one
+SELECT
+    id,
+    tenant_id,
+    owner_actor_id,
+    month_key,
+    serial_no,
+    title,
+    redacted_title,
+    subtitle,
+    stamp_kind,
+    stats_json,
+    highlights_json,
+    redacted_highlights_json,
+    source_refs_json,
+    redaction_count,
+    flipped_note,
+    generated_at,
+    created_at,
+    updated_at
+FROM public.life_tickets
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
+
+-- name: GetLifeTicketByMonthForOwner :one
+SELECT
+    id,
+    tenant_id,
+    owner_actor_id,
+    month_key,
+    serial_no,
+    title,
+    redacted_title,
+    subtitle,
+    stamp_kind,
+    stats_json,
+    highlights_json,
+    redacted_highlights_json,
+    source_refs_json,
+    redaction_count,
+    flipped_note,
+    generated_at,
+    created_at,
+    updated_at
+FROM public.life_tickets
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND month_key = sqlc.arg(month_key)::text;
+
+-- name: CountLifeTicketsByOwner :one
+SELECT count(*)::bigint
+FROM public.life_tickets
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
+
+-- name: UpsertLifeTicket :one
+INSERT INTO public.life_tickets (
+    id,
+    tenant_id,
+    owner_actor_id,
+    month_key,
+    serial_no,
+    title,
+    redacted_title,
+    subtitle,
+    stamp_kind,
+    stats_json,
+    highlights_json,
+    redacted_highlights_json,
+    source_refs_json,
+    redaction_count,
+    flipped_note,
+    generated_at
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(month_key)::text,
+    sqlc.arg(serial_no)::text,
+    sqlc.arg(title)::text,
+    sqlc.arg(redacted_title)::text,
+    sqlc.arg(subtitle)::text,
+    sqlc.arg(stamp_kind)::text,
+    sqlc.arg(stats_json)::jsonb,
+    sqlc.arg(highlights_json)::jsonb,
+    sqlc.arg(redacted_highlights_json)::jsonb,
+    sqlc.arg(source_refs_json)::jsonb,
+    sqlc.arg(redaction_count)::integer,
+    sqlc.arg(flipped_note)::text,
+    sqlc.arg(generated_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id, month_key) DO UPDATE
+SET serial_no = excluded.serial_no,
+    title = excluded.title,
+    redacted_title = excluded.redacted_title,
+    subtitle = excluded.subtitle,
+    stamp_kind = CASE
+        WHEN life_tickets.stamp_kind <> 'paper' THEN life_tickets.stamp_kind
+        ELSE excluded.stamp_kind
+    END,
+    stats_json = excluded.stats_json,
+    highlights_json = excluded.highlights_json,
+    redacted_highlights_json = excluded.redacted_highlights_json,
+    source_refs_json = excluded.source_refs_json,
+    redaction_count = excluded.redaction_count,
+    generated_at = excluded.generated_at,
+    updated_at = now()
+RETURNING
+    id,
+    tenant_id,
+    owner_actor_id,
+    month_key,
+    serial_no,
+    title,
+    redacted_title,
+    subtitle,
+    stamp_kind,
+    stats_json,
+    highlights_json,
+    redacted_highlights_json,
+    source_refs_json,
+    redaction_count,
+    flipped_note,
+    generated_at,
+    created_at,
+    updated_at;
+
+-- name: UpdateLifeTicketAnnotation :one
+UPDATE public.life_tickets
+SET flipped_note = sqlc.arg(flipped_note)::text,
+    stamp_kind = sqlc.arg(stamp_kind)::text,
+    updated_at = now()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+RETURNING
+    id,
+    tenant_id,
+    owner_actor_id,
+    month_key,
+    serial_no,
+    title,
+    redacted_title,
+    subtitle,
+    stamp_kind,
+    stats_json,
+    highlights_json,
+    redacted_highlights_json,
+    source_refs_json,
+    redaction_count,
+    flipped_note,
+    generated_at,
+    created_at,
+    updated_at;
+
+-- name: DeleteOldestLifeTicketForOwner :exec
+DELETE FROM public.life_tickets
+WHERE id IN (
+    SELECT id
+    FROM public.life_tickets
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND month_key <> sqlc.arg(keep_month_key)::text
+    ORDER BY month_key ASC, id ASC
+    LIMIT 1
+);
+
+-- name: ListLifeUndercurrentsByOwner :many
+SELECT
+    id,
+    tenant_id,
+    owner_actor_id,
+    pattern_key,
+    title,
+    hypothesis,
+    evidence_summary,
+    signal_json,
+    evidence_days,
+    required_days,
+    status,
+    started_at,
+    ends_at,
+    feedback_note,
+    created_at,
+    updated_at
+FROM public.life_undercurrent_experiments
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+ORDER BY
+    CASE status
+        WHEN 'trying' THEN 0
+        WHEN 'surfaced' THEN 1
+        WHEN 'collecting' THEN 2
+        WHEN 'dismissed' THEN 3
+        ELSE 4
+    END,
+    updated_at DESC,
+    id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: GetLifeUndercurrentByIDForOwner :one
+SELECT
+    id,
+    tenant_id,
+    owner_actor_id,
+    pattern_key,
+    title,
+    hypothesis,
+    evidence_summary,
+    signal_json,
+    evidence_days,
+    required_days,
+    status,
+    started_at,
+    ends_at,
+    feedback_note,
+    created_at,
+    updated_at
+FROM public.life_undercurrent_experiments
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
+
+-- name: UpsertLifeUndercurrentObservation :one
+INSERT INTO public.life_undercurrent_experiments (
+    id,
+    tenant_id,
+    owner_actor_id,
+    pattern_key,
+    title,
+    hypothesis,
+    evidence_summary,
+    signal_json,
+    evidence_days,
+    required_days,
+    status,
+    started_at,
+    ends_at
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(pattern_key)::text,
+    sqlc.arg(title)::text,
+    sqlc.arg(hypothesis)::text,
+    sqlc.arg(evidence_summary)::text,
+    sqlc.arg(signal_json)::jsonb,
+    sqlc.arg(evidence_days)::integer,
+    sqlc.arg(required_days)::integer,
+    sqlc.arg(status)::text,
+    sqlc.narg(started_at)::timestamptz,
+    sqlc.narg(ends_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id, pattern_key) DO UPDATE
+SET title = excluded.title,
+    hypothesis = excluded.hypothesis,
+    evidence_summary = excluded.evidence_summary,
+    signal_json = excluded.signal_json,
+    evidence_days = GREATEST(life_undercurrent_experiments.evidence_days, excluded.evidence_days),
+    status = CASE
+        WHEN life_undercurrent_experiments.status IN ('muted', 'dismissed', 'trying') THEN life_undercurrent_experiments.status
+        WHEN GREATEST(life_undercurrent_experiments.evidence_days, excluded.evidence_days) >= life_undercurrent_experiments.required_days THEN 'surfaced'
+        ELSE 'collecting'
+    END,
+    updated_at = now()
+RETURNING
+    id,
+    tenant_id,
+    owner_actor_id,
+    pattern_key,
+    title,
+    hypothesis,
+    evidence_summary,
+    signal_json,
+    evidence_days,
+    required_days,
+    status,
+    started_at,
+    ends_at,
+    feedback_note,
+    created_at,
+    updated_at;
+
+-- name: ApplyLifeUndercurrentAction :one
+UPDATE public.life_undercurrent_experiments
+SET status = sqlc.arg(status)::text,
+    started_at = CASE
+        WHEN sqlc.arg(status)::text = 'trying' THEN coalesce(started_at, sqlc.arg(now_at)::timestamptz)
+        ELSE started_at
+    END,
+    ends_at = CASE
+        WHEN sqlc.arg(status)::text = 'trying' THEN coalesce(ends_at, sqlc.arg(trial_ends_at)::timestamptz)
+        ELSE ends_at
+    END,
+    feedback_note = CASE
+        WHEN sqlc.arg(update_note)::boolean THEN sqlc.arg(feedback_note)::text
+        ELSE feedback_note
+    END,
+    updated_at = sqlc.arg(now_at)::timestamptz
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND (
+      sqlc.arg(status)::text IN ('muted', 'dismissed')
+      OR evidence_days >= required_days
+  )
+RETURNING
+    id,
+    tenant_id,
+    owner_actor_id,
+    pattern_key,
+    title,
+    hypothesis,
+    evidence_summary,
+    signal_json,
+    evidence_days,
+    required_days,
+    status,
+    started_at,
+    ends_at,
+    feedback_note,
+    created_at,
+    updated_at;
+
+-- name: ListLifeFlashbackDismissalsForDate :many
+SELECT source_ref
+FROM public.life_flashback_dismissals
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND flashback_date = sqlc.arg(flashback_date)::date
+ORDER BY created_at DESC
+LIMIT 64;
+
+-- name: UpsertLifeFlashbackDismissal :exec
+INSERT INTO public.life_flashback_dismissals (
+    tenant_id,
+    owner_actor_id,
+    flashback_date,
+    source_ref,
+    action
+)
+VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(flashback_date)::date,
+    sqlc.arg(source_ref)::text,
+    sqlc.arg(action)::text
+)
+ON CONFLICT (tenant_id, owner_actor_id, flashback_date, source_ref) DO UPDATE
+SET action = excluded.action;
+
+-- Human-only source queries (strictly excludes agent_memory_journal_entries).
+
+-- name: ListPocketNotesInDateRange :many
+SELECT note_date, body, updated_at
+FROM public.pocket_notes
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND hidden_at IS NULL
+  AND note_date >= sqlc.arg(start_date)::date
+  AND note_date < sqlc.arg(end_date)::date
+ORDER BY note_date DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListPocketNotesOlderThanDate :many
+SELECT note_date, body, updated_at
+FROM public.pocket_notes
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND hidden_at IS NULL
+  AND note_date <= sqlc.arg(max_date)::date
+ORDER BY note_date DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListOwnerWorkItemsInRange :many
+SELECT id, title, state, resolution, created_at, updated_at
+FROM public.work_items
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND created_by_actor_id = sqlc.arg(owner_actor_id)::text
+  AND archived_at IS NULL
+  AND updated_at >= sqlc.arg(start_at)::timestamptz
+  AND updated_at < sqlc.arg(end_at)::timestamptz
+ORDER BY updated_at DESC, id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListOwnerTrackingItemsInRange :many
+SELECT id, kind, content, status, source_date, updated_at
+FROM memory_index.tracking_items
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND source_date >= sqlc.arg(start_date)::date
+  AND source_date < sqlc.arg(end_date)::date
+ORDER BY source_date DESC, id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListOwnerFinalizedMeetingsInRange :many
+SELECT
+    capture.id,
+    capture.room_id,
+    capture.created_at,
+    coalesce(
+        CASE
+            WHEN capture.quick_notes_state = 'ready' THEN NULLIF(btrim(capture.quick_notes ->> 'title'), '')
+            ELSE NULL
+        END,
+        ''
+    )::text AS title
+FROM public.capture_sessions capture
+JOIN public.rooms room
+  ON room.id = capture.room_id
+ AND room.tenant_id = capture.tenant_id
+ AND room.deleted_at IS NULL
+JOIN public.room_members membership
+  ON membership.tenant_id = capture.tenant_id
+ AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+ AND membership.actor_id = sqlc.arg(owner_actor_id)::text
+WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
+  AND capture.status = 'finalized'
+  AND capture.hidden_at IS NULL
+  AND capture.created_at >= sqlc.arg(start_at)::timestamptz
+  AND capture.created_at < sqlc.arg(end_at)::timestamptz
+ORDER BY capture.created_at DESC, capture.id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListOwnerActivityDatesSince :many
+SELECT activity_date::date AS activity_date, count(*)::bigint AS event_count
+FROM (
+    SELECT note_date AS activity_date
+    FROM public.pocket_notes
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND hidden_at IS NULL
+      AND note_date >= sqlc.arg(since_date)::date
+    UNION ALL
+    SELECT (updated_at AT TIME ZONE 'UTC')::date AS activity_date
+    FROM public.work_items
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      AND archived_at IS NULL
+      AND updated_at >= sqlc.arg(since_at)::timestamptz
+    UNION ALL
+    SELECT source_date AS activity_date
+    FROM memory_index.tracking_items
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND source_date >= sqlc.arg(since_date)::date
+    UNION ALL
+    SELECT (capture.created_at AT TIME ZONE 'UTC')::date AS activity_date
+    FROM public.capture_sessions capture
+    JOIN public.rooms room
+      ON room.id = capture.room_id
+     AND room.tenant_id = capture.tenant_id
+     AND room.deleted_at IS NULL
+    JOIN public.room_members membership
+      ON membership.tenant_id = capture.tenant_id
+     AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+     AND membership.actor_id = sqlc.arg(owner_actor_id)::text
+    WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
+      AND capture.status = 'finalized'
+      AND capture.hidden_at IS NULL
+      AND capture.created_at >= sqlc.arg(since_at)::timestamptz
+) events
+GROUP BY activity_date
+ORDER BY activity_date ASC;

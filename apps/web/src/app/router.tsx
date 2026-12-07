@@ -851,6 +851,11 @@ function createLibraryRoute(): RouteObject {
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
+        lazy: lazyLibraryRoute("life-alchemy"),
+        path: "life-alchemy",
+      },
+      {
+        ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("changed"),
         path: "changed",
       },

@@ -14,6 +14,8 @@ export const wikiMessages = defineMessages("wiki", {
   loadingReports: "Loading reports…",
   reportsUnavailable: "Reports are unavailable.",
   noDailyReports: "No daily reports yet.",
+  ticketStubsTeaserTitle: "Monthly ticket stubs",
+  ticketStubsTeaserSubtitle: "Redacted receipts and quiet slow flashback",
   noProjects: "No projects yet.",
   noTopics: "No topics yet.",
   noPeople: "No people yet.",

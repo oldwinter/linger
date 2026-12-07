@@ -740,6 +740,24 @@ function WikiOverview({
               ) : (
                 <p className="landing-empty">{t(m.noDailyReports)}</p>
               )}
+              <Link
+                className="wiki-alchemy-teaser mt-3"
+                to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="wiki-alchemy-teaser-title">
+                    {t(m.ticketStubsTeaserTitle)}
+                  </span>
+                  <span className="wiki-alchemy-teaser-sub">
+                    {t(m.ticketStubsTeaserSubtitle)}
+                  </span>
+                </span>
+                <Icon
+                  className="shrink-0 opacity-70"
+                  icon={ArrowRight02Icon}
+                  size={14}
+                />
+              </Link>
             </section>
             <EntryCards
               {...card}

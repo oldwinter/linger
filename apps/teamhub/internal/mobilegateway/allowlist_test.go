@@ -47,6 +47,12 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"DELETE", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
 		// Stateless 3-turn Agent package blind-box trial (export/import remain blocked).
 		{"POST", "/v0/tenants/tenant_1/agents/package-preview-chat"},
+		// Personal Life Waste Alchemy (#05 light) mobile routes.
+		{"GET", "/v0/tenants/tenant_1/life-alchemy/overview"},
+		{"POST", "/v0/tenants/tenant_1/life-alchemy/tickets/generate"},
+		{"PATCH", "/v0/tenants/tenant_1/life-alchemy/tickets/lt_1"},
+		{"POST", "/v0/tenants/tenant_1/life-alchemy/flashback/action"},
+		{"POST", "/v0/tenants/tenant_1/life-alchemy/undercurrents/lue_1/action"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -96,6 +102,11 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"PUT", "/v0/tenants/ten_1/pinned-widgets/pw_1"},
 		{"GET", "/v0/tenants/ten_1/pinned-widgets/pw_1/extra"},
 		{"DELETE", "/v0/tenants/ten_1/pinned-widgets"},
+		// Unexpected methods or nested paths under life-alchemy stay blocked.
+		{"DELETE", "/v0/tenants/ten_1/life-alchemy/tickets/lt_1"},
+		{"GET", "/v0/tenants/ten_1/life-alchemy/tickets/lt_1/raw"},
+		{"POST", "/v0/tenants/ten_1/life-alchemy/overview"},
+		{"DELETE", "/v0/tenants/ten_1/life-alchemy/undercurrents/lue_1/action"},
 		// Path traversal, duplicate slashes, trailing slashes, encoded delimiters, and control chars.
 		{"GET", "///v0/me///"},
 		{"GET", "/v0/me/"},
