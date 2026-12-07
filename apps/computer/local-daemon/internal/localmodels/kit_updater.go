@@ -32,6 +32,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
 const (
@@ -51,10 +52,13 @@ const (
 
 	maxKitNpmMetadataBytes    int64 = 2 * 1024 * 1024
 	maxKitNpmMetaTarballBytes int64 = 4 * 1024 * 1024
+	maxKitErrorBodyBytes      int64 = 512
+	maxKitErrorBodySnippet          = 240
 	maxKitRedirects                 = 5
 	kitCandidateMaxAge              = 15 * time.Minute
 
 	defaultKitCheckTimeout      = 30 * time.Second
+	defaultKitFeedDiagTimeout   = 2 * time.Second
 	defaultKitDownloadTimeout   = 10 * time.Minute
 	defaultKitInitialPollDelay  = 90 * time.Second
 	defaultKitInitialPollJitter = 30 * time.Second
@@ -211,12 +215,21 @@ type verifiedKitCandidate struct {
 	checkedAt   time.Time
 	feedURL     string
 	channelReq  string
+	source      KitManifestSource
 }
 
 type kitUpdaterError struct {
-	code    string
-	message string
-	err     error
+	code         string
+	message      string
+	err          error
+	statusCode   int
+	finalURL     string
+	bodySnippet  string
+	server       string
+	cdnCache     string
+	cdnPop       string
+	cdnRequestID string
+	reason       string
 }
 
 func (e *kitUpdaterError) Error() string {
@@ -282,6 +295,7 @@ type KitUpdater struct {
 	jobPollInterval         time.Duration
 	progressInterval        time.Duration
 	now                     func() time.Time
+	lookupDNS               func(ctx context.Context, host string) (cname string, addrs []string, err error)
 	logger                  *slog.Logger
 
 	ctx  context.Context
@@ -290,13 +304,14 @@ type KitUpdater struct {
 
 	notifyMu sync.Mutex
 
-	mu        sync.Mutex
-	closed    bool
-	started   bool
-	opBusy    bool
-	status    KitUpdateStatus
-	candidate *verifiedKitCandidate
-	observers []func(KitUpdateStatus)
+	mu              sync.Mutex
+	closed          bool
+	started         bool
+	opBusy          bool
+	status          KitUpdateStatus
+	candidate       *verifiedKitCandidate
+	observers       []func(KitUpdateStatus)
+	diagLoggedHosts map[string]bool
 }
 
 // NewKitUpdater constructs a KitUpdater for the given ToolHandle and toolsRoot.
@@ -699,7 +714,7 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 	)
 
 	for _, ch := range channels {
-		rawManifest, sig, fromPrimaryFeed, fetchErr := u.fetchChannelManifest(ctx, feedURL, ch, isDirectManifest)
+		rawManifest, sig, manifestSource, fetchErr := u.fetchChannelManifest(ctx, feedURL, ch, isDirectManifest)
 		if fetchErr != nil {
 			if firstErr == nil {
 				firstErr = fetchErr
@@ -723,7 +738,7 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 			}
 			continue
 		}
-		if fromPrimaryFeed && manifest.Channel != ch {
+		if manifestSource == KitManifestSourceChannel && manifest.Channel != ch {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("channel feed %q returned manifest for channel %q", ch, manifest.Channel)
 				firstErrCode = "channel_mismatch"
@@ -826,6 +841,7 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 			checkedAt:   checkedAt,
 			feedURL:     feedURL,
 			channelReq:  requestedChannel,
+			source:      manifestSource,
 		}
 		if bestCandidate == nil || candidateBetter(cand, bestCandidate) {
 			bestCandidate = cand
@@ -1182,6 +1198,7 @@ func (u *KitUpdater) commitActivationLocked(
 			Target:      existingActive.Record.Target,
 			KitDir:      existingActive.Record.KitDir,
 			UpdatedAt:   existingActive.Record.UpdatedAt,
+			Source:      existingActive.Record.Source,
 		}
 	}
 
@@ -1203,6 +1220,7 @@ func (u *KitUpdater) commitActivationLocked(
 		Target:      cand.target,
 		KitDir:      staged.KitDir,
 		UpdatedAt:   nowStr,
+		Source:      cand.source,
 		Previous:    prevSnapshot,
 	}
 	if err := WriteActiveKitRecord(u.toolsRoot, newRecord); err != nil {
@@ -1245,18 +1263,41 @@ func (u *KitUpdater) commitActivationLocked(
 		migrateRes, migrateErr := runKitMigrate(ctx, newTool, u.environment, "", u.migrateTimeout)
 		if migrateErr != nil {
 			skipPrune = true
-			u.logger.Warn("localmodels.kit_migrate.failed",
+			warnAttrs := []any{
+				"from_version", prevVersion,
+				"to_version", cand.manifest.Version,
 				"version", cand.manifest.Version,
+				"source", newRecord.EffectiveSource(),
 				"error", migrateErr,
-			)
+			}
+			if migrateRes.Schema != "" {
+				warnAttrs = append(warnAttrs,
+					"schema", migrateRes.Schema,
+					"tool_version", migrateRes.ToolVersion,
+					"migrated", len(migrateRes.Migrated),
+					"skipped_running", len(migrateRes.SkippedRunning),
+					"unchanged", len(migrateRes.Unchanged),
+					"foundations", len(migrateRes.Foundations),
+					"errors", len(migrateRes.Errors),
+				)
+			}
+			u.logger.Warn("localmodels.kit_migrate.failed", warnAttrs...)
 		} else {
 			u.logger.Info("localmodels.kit_migrate.completed",
+				"from_version", prevVersion,
+				"to_version", cand.manifest.Version,
 				"version", cand.manifest.Version,
+				"tool_version", migrateRes.ToolVersion,
+				"schema", migrateRes.Schema,
+				"source", newRecord.EffectiveSource(),
+				"ok", migrateRes.isOK(),
 				"migrated", len(migrateRes.Migrated),
 				"skipped_running", len(migrateRes.SkippedRunning),
+				"unchanged", len(migrateRes.Unchanged),
+				"foundations", len(migrateRes.Foundations),
 				"errors", len(migrateRes.Errors),
 			)
-			if len(migrateRes.SkippedRunning) > 0 || len(migrateRes.Errors) > 0 {
+			if len(migrateRes.SkippedRunning) > 0 || len(migrateRes.Errors) > 0 || !migrateRes.isOK() {
 				skipPrune = true
 			}
 		}
@@ -1329,6 +1370,14 @@ func (u *KitUpdater) commitActivationLocked(
 	if forceRetry {
 		_ = ClearRejectedKit(u.toolsRoot, cand.manifest.Version, cand.kit.SHA256)
 	}
+	u.logger.Info("localmodels.active_kit_selected",
+		"version", cand.manifest.Version,
+		"from_version", prevVersion,
+		"channel", cand.manifest.Channel,
+		"sequence", cand.manifest.Sequence,
+		"source", newRecord.EffectiveSource(),
+		"kit_dir", staged.KitDir,
+	)
 	u.mu.Lock()
 	u.candidate = nil
 	u.mu.Unlock()
@@ -1581,6 +1630,7 @@ func (u *KitUpdater) commitRollbackLocked(ctx context.Context) (KitUpdateStatus,
 			Target:      prevSnap.Target,
 			KitDir:      prevDir,
 			UpdatedAt:   u.now().UTC().Format(time.RFC3339),
+			Source:      prevSnap.Source,
 		}
 		writePrevious = &rec
 	} else {
@@ -1640,8 +1690,23 @@ func (u *KitUpdater) commitRollbackLocked(ctx context.Context) (KitUpdateStatus,
 	u.tts.ResetKitCaches()
 
 	if targetTool.BaseDirectory != "" {
-		if _, migrateErr := runKitMigrate(ctx, targetTool, u.environment, "", u.migrateTimeout); migrateErr != nil {
-			u.logger.Warn("localmodels.kit_rollback.migrate_failed", "error", migrateErr)
+		if migrateRes, migrateErr := runKitMigrate(ctx, targetTool, u.environment, "", u.migrateTimeout); migrateErr != nil {
+			u.logger.Warn("localmodels.kit_rollback.migrate_failed",
+				"from_version", fromVersion,
+				"to_version", targetVersion,
+				"error", migrateErr,
+			)
+		} else {
+			u.logger.Info("localmodels.kit_rollback.migrate_completed",
+				"from_version", fromVersion,
+				"to_version", targetVersion,
+				"tool_version", migrateRes.ToolVersion,
+				"schema", migrateRes.Schema,
+				"migrated", len(migrateRes.Migrated),
+				"skipped_running", len(migrateRes.SkippedRunning),
+				"unchanged", len(migrateRes.Unchanged),
+				"errors", len(migrateRes.Errors),
+			)
 		}
 	}
 
@@ -1727,7 +1792,7 @@ func (u *KitUpdater) waitForActiveJobs(ctx context.Context, deadline time.Time) 
 	}
 }
 
-func (u *KitUpdater) fetchChannelManifest(ctx context.Context, feedBaseURL, channel string, directManifest bool) (rawManifest []byte, sig string, fromPrimaryFeed bool, err error) {
+func (u *KitUpdater) fetchChannelManifest(ctx context.Context, feedBaseURL, channel string, directManifest bool) (rawManifest []byte, sig string, source KitManifestSource, err error) {
 	var manifestURL, sigURL string
 	if directManifest {
 		manifestURL = feedBaseURL
@@ -1740,21 +1805,157 @@ func (u *KitUpdater) fetchChannelManifest(ctx context.Context, feedBaseURL, chan
 
 	rawManifest, sig, primaryErr := u.fetchManifestPair(ctx, manifestURL, sigURL)
 	if primaryErr == nil {
-		return rawManifest, sig, !directManifest, nil
+		if directManifest {
+			return rawManifest, sig, KitManifestSourceDirect, nil
+		}
+		return rawManifest, sig, KitManifestSourceChannel, nil
 	}
 	if directManifest || u.disableNpmFallback {
-		return nil, "", false, primaryErr
+		return nil, "", KitManifestSourceUnknown, primaryErr
 	}
 
-	u.logger.Info("localmodels.kit_update.channel_feed_fallback_npm",
-		"channel", channel,
-		"error", primaryErr,
-	)
+	u.logChannelFeedFallback(ctx, channel, manifestURL, primaryErr)
 	rawManifest, sig, fallbackErr := u.fetchManifestViaNpmFallback(ctx, feedBaseURL, channel)
 	if fallbackErr != nil {
-		return nil, "", false, fmt.Errorf("channel feed failed (%w); npm fallback failed: %w", primaryErr, fallbackErr)
+		return nil, "", KitManifestSourceUnknown, fmt.Errorf("channel feed failed (%w); npm fallback failed: %w", primaryErr, fallbackErr)
 	}
-	return rawManifest, sig, false, nil
+	return rawManifest, sig, KitManifestSourceNpm, nil
+}
+
+func (u *KitUpdater) logChannelFeedFallback(ctx context.Context, channel, requestedURL string, primaryErr error) {
+	finalURL := sanitizeURLForLog(requestedURL)
+	var (
+		statusCode   int
+		reason       string
+		bodySnippet  string
+		server       string
+		cdnCache     string
+		cdnPop       string
+		cdnRequestID string
+	)
+	var updErr *kitUpdaterError
+	if errors.As(primaryErr, &updErr) {
+		if updErr.finalURL != "" {
+			finalURL = updErr.finalURL
+		}
+		statusCode = updErr.statusCode
+		reason = updErr.reason
+		bodySnippet = updErr.bodySnippet
+		server = updErr.server
+		cdnCache = updErr.cdnCache
+		cdnPop = updErr.cdnPop
+		cdnRequestID = updErr.cdnRequestID
+	}
+	if reason == "" {
+		reason = classifyFetchErrorReason(primaryErr)
+	}
+
+	attrs := []any{
+		"channel", channel,
+		"url", finalURL,
+		"reason", reason,
+	}
+	if statusCode > 0 {
+		attrs = append(attrs, "status_code", statusCode)
+	}
+	if bodySnippet != "" {
+		attrs = append(attrs, "body_snippet", bodySnippet)
+	}
+	if server != "" {
+		attrs = append(attrs, "server", server)
+	}
+	if cdnCache != "" {
+		attrs = append(attrs, "x_cache", cdnCache)
+	}
+	if cdnPop != "" {
+		attrs = append(attrs, "x_amz_cf_pop", cdnPop)
+	}
+	if cdnRequestID != "" {
+		attrs = append(attrs, "cdn_request_id", cdnRequestID)
+	}
+	attrs = append(attrs, "error", primaryErr)
+	u.logger.Warn("localmodels.kit_update.channel_feed_fallback_npm", attrs...)
+
+	u.logFeedDiagnosticOnce(ctx, finalURL, statusCode, reason, server, cdnCache, cdnPop, cdnRequestID, bodySnippet)
+}
+
+func (u *KitUpdater) logFeedDiagnosticOnce(
+	ctx context.Context,
+	finalURL string,
+	statusCode int,
+	reason string,
+	server string,
+	cdnCache string,
+	cdnPop string,
+	cdnRequestID string,
+	bodySnippet string,
+) {
+	host := sanitizeURLHost(finalURL)
+	if host == "" || host == "<invalid-url>" {
+		return
+	}
+	if hostname, _, splitErr := net.SplitHostPort(host); splitErr == nil && hostname != "" {
+		host = hostname
+	}
+
+	u.mu.Lock()
+	if u.diagLoggedHosts == nil {
+		u.diagLoggedHosts = make(map[string]bool)
+	}
+	if u.diagLoggedHosts[host] {
+		u.mu.Unlock()
+		return
+	}
+	u.diagLoggedHosts[host] = true
+	u.mu.Unlock()
+
+	lookup := u.lookupDNS
+	if lookup == nil && !u.customHTTPClient {
+		lookup = func(lookupCtx context.Context, targetHost string) (string, []string, error) {
+			cname, _ := net.DefaultResolver.LookupCNAME(lookupCtx, targetHost)
+			addrs, err := net.DefaultResolver.LookupHost(lookupCtx, targetHost)
+			return strings.TrimSuffix(cname, "."), addrs, err
+		}
+	}
+
+	attrs := []any{
+		"host", host,
+		"url", finalURL,
+		"reason", reason,
+	}
+	if statusCode > 0 {
+		attrs = append(attrs, "status_code", statusCode)
+	}
+	if server != "" {
+		attrs = append(attrs, "server", server)
+	}
+	if cdnCache != "" {
+		attrs = append(attrs, "x_cache", cdnCache)
+	}
+	if cdnPop != "" {
+		attrs = append(attrs, "x_amz_cf_pop", cdnPop)
+	}
+	if cdnRequestID != "" {
+		attrs = append(attrs, "cdn_request_id", cdnRequestID)
+	}
+	if bodySnippet != "" {
+		attrs = append(attrs, "body_snippet", bodySnippet)
+	}
+	if lookup != nil {
+		diagCtx, cancel := context.WithTimeout(ctx, defaultKitFeedDiagTimeout)
+		cname, addrs, dnsErr := lookup(diagCtx, host)
+		cancel()
+		if cname != "" {
+			attrs = append(attrs, "dns_cname", cname)
+		}
+		if len(addrs) > 0 {
+			attrs = append(attrs, "dns_addrs", strings.Join(addrs, ","))
+		}
+		if dnsErr != nil {
+			attrs = append(attrs, "dns_error", dnsErr.Error())
+		}
+	}
+	u.logger.Warn("localmodels.kit_update.channel_feed_diagnostic", attrs...)
 }
 
 func (u *KitUpdater) fetchManifestPair(ctx context.Context, manifestURL, sigURL string) ([]byte, string, error) {
@@ -2117,14 +2318,42 @@ func (u *KitUpdater) fetchBoundedBytes(ctx context.Context, rawURL string, maxBy
 	}
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
-		return nil, &kitUpdaterError{code: "fetch_failed", message: err.Error(), err: err}
+		return nil, &kitUpdaterError{
+			code:     "fetch_failed",
+			message:  err.Error(),
+			err:      err,
+			finalURL: sanitizeURLForLog(rawURL),
+			reason:   classifyFetchErrorReason(err),
+		}
 	}
 	defer resp.Body.Close()
 
+	finalURL := sanitizeURLForLog(rawURL)
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = sanitizeURLForLog(resp.Request.URL.String())
+	}
+
 	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxKitErrorBodyBytes))
+		snippet := summarizeHTTPBodySnippet(errBody, maxKitErrorBodySnippet)
+		server := strings.TrimSpace(resp.Header.Get("Server"))
+		xCache := strings.TrimSpace(resp.Header.Get("X-Cache"))
+		cfPop := strings.TrimSpace(resp.Header.Get("X-Amz-Cf-Pop"))
+		cdnReqID := strings.TrimSpace(resp.Header.Get("X-Amz-Cf-Id"))
+		if cdnReqID == "" {
+			cdnReqID = strings.TrimSpace(resp.Header.Get("Cf-Ray"))
+		}
 		return nil, &kitUpdaterError{
-			code:    "http_status_error",
-			message: fmt.Sprintf("HTTP %d from %s", resp.StatusCode, sanitizeURLHost(rawURL)),
+			code:         "http_status_error",
+			message:      fmt.Sprintf("HTTP %d from %s", resp.StatusCode, sanitizeURLHost(finalURL)),
+			statusCode:   resp.StatusCode,
+			finalURL:     finalURL,
+			bodySnippet:  snippet,
+			server:       server,
+			cdnCache:     xCache,
+			cdnPop:       cfPop,
+			cdnRequestID: cdnReqID,
+			reason:       classifyHTTPStatusReason(resp.StatusCode, server, snippet),
 		}
 	}
 	if resp.ContentLength > maxBytes {
@@ -2548,4 +2777,72 @@ func sanitizeURLHost(raw string) string {
 		return "<invalid-url>"
 	}
 	return parsed.Host
+}
+
+func sanitizeURLForLog(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return "<invalid-url>"
+	}
+	clean := url.URL{
+		Scheme:  parsed.Scheme,
+		Host:    parsed.Host,
+		Path:    parsed.Path,
+		RawPath: parsed.RawPath,
+	}
+	return clean.String()
+}
+
+func summarizeHTTPBodySnippet(body []byte, maxLen int) string {
+	text := strings.TrimSpace(redact.Text(string(body)))
+	if text == "" {
+		return ""
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if maxLen > 0 && len(text) > maxLen {
+		return text[:maxLen] + "..."
+	}
+	return text
+}
+
+func classifyHTTPStatusReason(statusCode int, server, bodySnippet string) string {
+	switch statusCode {
+	case http.StatusUnauthorized:
+		return "unauthorized"
+	case http.StatusForbidden:
+		if strings.EqualFold(strings.TrimSpace(server), "AmazonS3") && strings.Contains(bodySnippet, "AccessDenied") {
+			return "s3_access_denied_or_missing_object"
+		}
+		return "forbidden"
+	case http.StatusNotFound:
+		return "not_found"
+	case http.StatusTooManyRequests:
+		return "rate_limited"
+	default:
+		if statusCode >= http.StatusInternalServerError {
+			return "upstream_server_error"
+		}
+		return "http_status_error"
+	}
+}
+
+func classifyFetchErrorReason(err error) string {
+	if err == nil {
+		return "fetch_failed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return "fetch_failed"
 }

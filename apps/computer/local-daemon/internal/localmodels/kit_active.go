@@ -47,13 +47,42 @@ const (
 	maxLauncherScanFiles = 2048
 )
 
+// KitManifestSource identifies how an active kit's signed manifest was discovered.
+type KitManifestSource string
+
+const (
+	// KitManifestSourceChannel indicates the manifest came from the primary channel feed.
+	KitManifestSourceChannel KitManifestSource = "channel"
+	// KitManifestSourceNpm indicates the manifest was resolved via the npm dist-tag fallback.
+	KitManifestSourceNpm KitManifestSource = "npm"
+	// KitManifestSourceDirect indicates the manifest came from an explicit direct manifest.json URL.
+	KitManifestSourceDirect KitManifestSource = "direct"
+	// KitManifestSourceUnknown indicates legacy records written before source tracking.
+	KitManifestSourceUnknown KitManifestSource = "unknown"
+)
+
+// NormalizeKitManifestSource normalizes persisted kit source labels.
+func NormalizeKitManifestSource(raw string) KitManifestSource {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(KitManifestSourceChannel):
+		return KitManifestSourceChannel
+	case string(KitManifestSourceNpm):
+		return KitManifestSourceNpm
+	case string(KitManifestSourceDirect):
+		return KitManifestSourceDirect
+	default:
+		return KitManifestSourceUnknown
+	}
+}
+
 // ActiveKitSnapshot stores one signed manifest and its unpacked kit directory.
 type ActiveKitSnapshot struct {
-	ManifestRaw string `json:"manifestRaw"`
-	Signature   string `json:"signature"`
-	Target      string `json:"target"`
-	KitDir      string `json:"kitDir"`
-	UpdatedAt   string `json:"updatedAt"`
+	ManifestRaw string            `json:"manifestRaw"`
+	Signature   string            `json:"signature"`
+	Target      string            `json:"target"`
+	KitDir      string            `json:"kitDir"`
+	UpdatedAt   string            `json:"updatedAt"`
+	Source      KitManifestSource `json:"source,omitempty"`
 }
 
 // ActiveKitRecord is the persisted <toolsRoot>/active.json pointer.
@@ -64,7 +93,14 @@ type ActiveKitRecord struct {
 	Target      string             `json:"target"`
 	KitDir      string             `json:"kitDir"`
 	UpdatedAt   string             `json:"updatedAt"`
+	Source      KitManifestSource  `json:"source,omitempty"`
 	Previous    *ActiveKitSnapshot `json:"previous,omitempty"`
+}
+
+// EffectiveSource returns the normalized discovery source ("channel", "npm",
+// "direct", or "unknown" for legacy active.json records).
+func (r ActiveKitRecord) EffectiveSource() KitManifestSource {
+	return NormalizeKitManifestSource(string(r.Source))
 }
 
 // VerifiedActiveKit holds a cryptographically verified active.json entry and its
@@ -271,6 +307,7 @@ func WriteActiveKitRecord(toolsRoot string, record ActiveKitRecord) error {
 		Target:      record.Target,
 		KitDir:      record.KitDir,
 		UpdatedAt:   record.UpdatedAt,
+		Source:      record.Source,
 	}); err != nil {
 		return err
 	}
@@ -299,6 +336,9 @@ func validateActiveKitSnapshot(cleanRoot string, snap ActiveKitSnapshot) error {
 	}
 	if _, err := time.Parse(time.RFC3339, snap.UpdatedAt); err != nil {
 		return errors.New("active kit updatedAt must be RFC3339")
+	}
+	if snap.Source != "" && NormalizeKitManifestSource(string(snap.Source)) == KitManifestSourceUnknown {
+		return fmt.Errorf("active kit source %q is invalid", snap.Source)
 	}
 	rawKitDir := strings.TrimSpace(snap.KitDir)
 	if !isSafeKitAbsPath(rawKitDir) || hasDotDotSegment(rawKitDir) {

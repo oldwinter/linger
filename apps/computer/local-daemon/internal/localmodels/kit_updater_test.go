@@ -2,11 +2,13 @@ package localmodels
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1058,7 +1060,7 @@ func TestKitUpdaterHotSwapMigrateCacheInvalidationAndPruneSafety(t *testing.T) {
 
 	migrateLog := filepath.Join(t.TempDir(), "migrate.log")
 	arch := buildRunnableKitArchive(t, "0.1.0.dev126", strings.Repeat("f", 40), fakeKitPythonConfig{
-		MigrateJSON:    `{"migrated":["m1"],"skipped_running":["running-llm"],"errors":[]}`,
+		MigrateJSON:    `{"schema":"localmodels.kit-migrate/v1","tool_version":"0.1.0.dev126","python":"/kit/dev126/python/bin/python3.12","python_minor":"3.12","ok":true,"migrated":[{"kind":"deployment","name":"m1","path":"/models/deployments/m1","previous_python":"/kit/dev111/python/bin/python3.12","target_python":"/kit/dev126/python/bin/python3.12"}],"skipped_running":[{"kind":"deployment","name":"running-llm","path":"/models/deployments/running-llm","reason":"process active"}],"unchanged":[],"foundations":[],"errors":[]}`,
 		MigrateLogFile: migrateLog,
 	})
 	rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 126, arch, nil, nil)
@@ -2198,5 +2200,235 @@ func TestKitUpdaterRollbackRefreshCancelsImmediatelyOnClose(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Apply goroutine did not exit after updater.Close()")
+	}
+}
+
+func TestKitUpdaterChannelFeedFallbackLogsWarnDiagnosticsAndNpmSource(t *testing.T) {
+	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	arch := buildRunnableKitArchive(t, "0.1.0.dev120", strings.Repeat("9", 40), fakeKitPythonConfig{
+		ToolVersion: "0.1.0.dev120",
+		MigrateJSON: `{"schema":"localmodels.kit-migrate/v1","tool_version":"0.1.0.dev120","python":"/kit/dev120/python/bin/python3.12","python_minor":"3.12","ok":true,"migrated":[{"kind":"deployment","name":"demo","path":"/models/deployments/demo","previous_python":"/kit/dev111/python/bin/python3.12","target_python":"/kit/dev120/python/bin/python3.12"}],"skipped_running":[],"unchanged":[],"foundations":[],"errors":[]}`,
+	})
+	rawManifest, sig := signKitManifestForArchive(t, env.signer, KitChannelNext, 120, arch, nil, nil)
+	target := CurrentKitTarget()
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/cli/localmodels/channels/"):
+			w.Header().Set("Content-Type", "application/xml")
+			w.Header().Set("Server", "AmazonS3")
+			w.Header().Set("X-Cache", "Error from cloudfront")
+			w.Header().Set("X-Amz-Cf-Pop", "LAX53-P6")
+			w.Header().Set("X-Amz-Cf-Id", "cf-test-req-123")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"))
+		case r.URL.Path == "/@simplexai/localmodels/next":
+			_, _ = w.Write([]byte(`{"name":"@simplexai/localmodels","version":"0.1.0-dev.120"}`))
+		case r.URL.Path == "/@simplexai/localmodels/latest":
+			http.NotFound(w, r)
+		case r.URL.Path == "/cli/localmodels/0.1.0.dev120/manifest.json":
+			_, _ = w.Write(rawManifest)
+		case r.URL.Path == "/cli/localmodels/0.1.0.dev120/manifest.json.sig":
+			_, _ = w.Write([]byte(sig))
+		case r.URL.Path == "/cli/localmodels/0.1.0.dev120/"+target+".tgz":
+			_, _ = w.Write(arch.archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	var dnsCalls atomic.Int32
+
+	updater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:       env.handle,
+		BundledTool:      env.bundled,
+		ToolsRoot:        env.toolsRoot,
+		StateDirectory:   env.stateDir,
+		BaseDirectory:    env.baseDir,
+		ComputerID:       "comp-1",
+		LingerVersion:    "0.2.5",
+		DaemonVersion:    "0.75.0",
+		PublicKeys:       env.signer.publicKeys(),
+		HTTPClient:       newRoutedTLSClient(ts),
+		DisableAutoCheck: true,
+		Logger:           logger,
+	})
+	updater.lookupDNS = func(_ context.Context, _ string) (string, []string, error) {
+		dnsCalls.Add(1)
+		return "d2ikbbcl3j6jz9.cloudfront.net", []string{"3.175.214.52"}, nil
+	}
+	defer updater.Close()
+
+	st, err := updater.Apply(context.Background(), KitApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply via npm fallback: %v", err)
+	}
+	if st.State != KitUpdateStateUpToDate || st.CurrentVersion != "0.1.0.dev120" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	active, err := ReadVerifiedActiveKit(env.toolsRoot, VerifyKitManifestOptions{
+		PublicKeys:    env.signer.publicKeys(),
+		LingerVersion: "0.2.5",
+		DaemonVersion: "0.75.0",
+	})
+	if err != nil {
+		t.Fatalf("ReadVerifiedActiveKit: %v", err)
+	}
+	if active.Record.Source != KitManifestSourceNpm || active.Record.EffectiveSource() != KitManifestSourceNpm {
+		t.Fatalf("expected active.json source=npm, got %q", active.Record.Source)
+	}
+
+	logs := logBuf.String()
+	// Fallback must be logged at WARN with final URL, S3 AccessDenied snippet, CDN headers, and classified reason.
+	if !strings.Contains(logs, "level=WARN msg=localmodels.kit_update.channel_feed_fallback_npm") {
+		t.Fatalf("expected WARN channel_feed_fallback_npm log, got:\n%s", logs)
+	}
+	for _, want := range []string{
+		"url=https://releases.heylinger.com/cli/localmodels/channels/next/manifest.json",
+		"status_code=403",
+		"reason=s3_access_denied_or_missing_object",
+		"server=AmazonS3",
+		"x_amz_cf_pop=LAX53-P6",
+		"cdn_request_id=cf-test-req-123",
+		"<Code>AccessDenied</Code>",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in fallback log, got:\n%s", want, logs)
+		}
+	}
+	// One-time diagnostic should run exactly once for releases.heylinger.com even though both next and stable failed.
+	if dnsCalls.Load() != 1 {
+		t.Fatalf("expected one-time DNS diagnostic call count=1, got %d", dnsCalls.Load())
+	}
+	if !strings.Contains(logs, "msg=localmodels.kit_update.channel_feed_diagnostic") ||
+		!strings.Contains(logs, "dns_cname=d2ikbbcl3j6jz9.cloudfront.net") ||
+		!strings.Contains(logs, "dns_addrs=3.175.214.52") {
+		t.Fatalf("expected one-time DNS diagnostic log, got:\n%s", logs)
+	}
+	// Migrate log must include from_version -> to_version and source=npm, and active_kit_selected must show source=npm.
+	for _, want := range []string{
+		"msg=localmodels.kit_migrate.completed",
+		"from_version=0.1.0.dev111",
+		"to_version=0.1.0.dev120",
+		"source=npm",
+		"migrated=1",
+		"msg=localmodels.active_kit_selected",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs, got:\n%s", want, logs)
+		}
+	}
+}
+
+func TestKitUpdaterChannelFeedPersistsChannelSourceAndRollbackPreservesSource(t *testing.T) {
+	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	arch1 := buildRunnableKitArchive(t, "0.1.0.dev120", strings.Repeat("a", 40), fakeKitPythonConfig{ToolVersion: "0.1.0.dev120"})
+	raw1, sig1 := signKitManifestForArchive(t, env.signer, KitChannelNext, 120, arch1, nil, nil)
+	arch2 := buildRunnableKitArchive(t, "0.1.0.dev121", strings.Repeat("b", 40), fakeKitPythonConfig{ToolVersion: "0.1.0.dev121"})
+	raw2, sig2 := signKitManifestForArchive(t, env.signer, KitChannelNext, 121, arch2, nil, nil)
+	target := CurrentKitTarget()
+
+	var phase atomic.Int32
+	phase.Store(1)
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if phase.Load() == 1 {
+			switch r.URL.Path {
+			case "/cli/localmodels/channels/next/manifest.json":
+				_, _ = w.Write(raw1)
+			case "/cli/localmodels/channels/next/manifest.json.sig":
+				_, _ = w.Write([]byte(sig1))
+			case "/cli/localmodels/0.1.0.dev120/" + target + ".tgz":
+				_, _ = w.Write(arch1.archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
+		switch r.URL.Path {
+		case "/cli/localmodels/channels/next/manifest.json":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/@simplexai/localmodels/next":
+			_, _ = w.Write([]byte(`{"name":"@simplexai/localmodels","version":"0.1.0-dev.121"}`))
+		case "/cli/localmodels/0.1.0.dev121/manifest.json":
+			_, _ = w.Write(raw2)
+		case "/cli/localmodels/0.1.0.dev121/manifest.json.sig":
+			_, _ = w.Write([]byte(sig2))
+		case "/cli/localmodels/0.1.0.dev121/" + target + ".tgz":
+			_, _ = w.Write(arch2.archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	var logBuf bytes.Buffer
+	updater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:       env.handle,
+		BundledTool:      env.bundled,
+		ToolsRoot:        env.toolsRoot,
+		StateDirectory:   env.stateDir,
+		BaseDirectory:    env.baseDir,
+		ComputerID:       "comp-1",
+		LingerVersion:    "0.2.5",
+		DaemonVersion:    "0.75.0",
+		PublicKeys:       env.signer.publicKeys(),
+		HTTPClient:       newRoutedTLSClient(ts),
+		DisableAutoCheck: true,
+		Logger:           slog.New(slog.NewTextHandler(&logBuf, nil)),
+	})
+	defer updater.Close()
+
+	if _, err := updater.Apply(context.Background(), KitApplyOptions{Channel: KitChannelNext}); err != nil {
+		t.Fatalf("first Apply via channel: %v", err)
+	}
+	active1, err := ReadVerifiedActiveKit(env.toolsRoot, VerifyKitManifestOptions{
+		PublicKeys:    env.signer.publicKeys(),
+		LingerVersion: "0.2.5",
+		DaemonVersion: "0.75.0",
+	})
+	if err != nil {
+		t.Fatalf("ReadVerifiedActiveKit 1: %v", err)
+	}
+	if active1.Record.EffectiveSource() != KitManifestSourceChannel {
+		t.Fatalf("expected source=channel, got %q", active1.Record.EffectiveSource())
+	}
+
+	phase.Store(2)
+	if _, err := updater.Apply(context.Background(), KitApplyOptions{Channel: KitChannelNext}); err != nil {
+		t.Fatalf("second Apply via npm fallback: %v", err)
+	}
+	active2, err := ReadVerifiedActiveKit(env.toolsRoot, VerifyKitManifestOptions{
+		PublicKeys:    env.signer.publicKeys(),
+		LingerVersion: "0.2.5",
+		DaemonVersion: "0.75.0",
+	})
+	if err != nil {
+		t.Fatalf("ReadVerifiedActiveKit 2: %v", err)
+	}
+	if active2.Record.EffectiveSource() != KitManifestSourceNpm {
+		t.Fatalf("expected source=npm, got %q", active2.Record.EffectiveSource())
+	}
+	if active2.Record.Previous == nil || active2.Record.Previous.Source != KitManifestSourceChannel {
+		t.Fatalf("expected previous.source=channel, got %+v", active2.Record.Previous)
+	}
+
+	if _, err := updater.Rollback(context.Background()); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	activeRolledBack, err := ReadVerifiedActiveKit(env.toolsRoot, VerifyKitManifestOptions{
+		PublicKeys:    env.signer.publicKeys(),
+		LingerVersion: "0.2.5",
+		DaemonVersion: "0.75.0",
+	})
+	if err != nil {
+		t.Fatalf("ReadVerifiedActiveKit after rollback: %v", err)
+	}
+	if activeRolledBack.Record.EffectiveSource() != KitManifestSourceChannel {
+		t.Fatalf("expected rolled-back source=channel, got %q", activeRolledBack.Record.EffectiveSource())
 	}
 }

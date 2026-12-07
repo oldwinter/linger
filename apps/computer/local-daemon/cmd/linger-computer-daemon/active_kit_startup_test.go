@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -148,6 +150,7 @@ func TestResolveStartupLocalModelsToolUsesVerifiedActiveKit(t *testing.T) {
 		Target:      target,
 		KitDir:      activeDir,
 		UpdatedAt:   "2026-12-06T01:02:03Z",
+		Source:      localmodels.KitManifestSourceNpm,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +162,12 @@ func TestResolveStartupLocalModelsToolUsesVerifiedActiveKit(t *testing.T) {
 		BaseDirectory:   filepath.Join(base, "models"),
 	}
 
-	// 1. Compatible Linger app version boots on verified active.json kit.
+	// 1. Compatible Linger app version boots on verified active.json kit and logs its source.
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
 	handle, res := resolveStartupLocalModelsToolWithKeys(bundledTool, map[string]string{
 		"LINGER_APP_VERSION": "0.2.5",
 	}, true, keys)
@@ -168,6 +176,9 @@ func TestResolveStartupLocalModelsToolUsesVerifiedActiveKit(t *testing.T) {
 	}
 	if cur := handle.Current(); cur == nil || cur.Python != activePy || cur.ModuleDirectory != activeMod {
 		t.Fatalf("expected active python/moduleDir, got %+v", cur)
+	}
+	if !strings.Contains(logBuf.String(), "msg=localmodels.active_kit_selected") || !strings.Contains(logBuf.String(), "source=npm") {
+		t.Fatalf("expected localmodels.active_kit_selected log with source=npm, got:\n%s", logBuf.String())
 	}
 
 	// 2. Dev override bypasses active.json without retiring it.
