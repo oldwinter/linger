@@ -269,6 +269,7 @@ func run(args []string) (resultErr error) {
 	}
 	var warmupPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	var warmupOMLXPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
+	var onLocalModelUnloaded atomic.Pointer[func(string)]
 	localModels := localmodels.New(localmodels.Options{
 		ToolHandle: localModelsToolHandle, Environment: baseProviderEnvironment,
 		Backends:                 localBackends,
@@ -293,6 +294,11 @@ func run(args []string) (resultErr error) {
 			select {
 			case runtimeRefresh <- struct{}{}:
 			default:
+			}
+		},
+		OnModelUnloaded: func(modelID string) {
+			if fn := onLocalModelUnloaded.Load(); fn != nil {
+				(*fn)(modelID)
 			}
 		},
 		WarmupPrefix: func(warmupCtx context.Context, target localmodels.PrefixWarmupTarget) (bool, error) {
@@ -350,7 +356,8 @@ func run(args []string) (resultErr error) {
 		}
 	}
 	shapeDiscovered := func(result provider.DiscoveryResult) provider.DiscoveryResult {
-		return shapeDiscoveredResult(result, localModelsStateDir, piCatalog, localModels.Snapshot())
+		effectiveEnv := currentProviderEnvironment()
+		return shapeDiscoveredResultWithEnv(result, localModelsStateDir, baseProviderEnvironment, effectiveEnv, piCatalog, localModels.Snapshot())
 	}
 	terminalCache := provider.NewTerminalEnvironmentCache()
 	discover := func(ctx context.Context, options provider.DiscoveryOptions) (provider.DiscoveryResult, error) {
@@ -696,6 +703,8 @@ func run(args []string) (resultErr error) {
 		HerdrCore:           herdrCore,
 		WindowsGitBash:      daemonWindowsGitBash,
 		LocalModels:         localModels,
+		LocalModelsStateDir: localModelsStateDir,
+		BasePiAgentDir:      baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
 		DownloadSourceFile:  downloadSourceFile,
 		DownloadSourceEnv:   baseProviderEnvironment,
 		LocalSpeech:         localSpeech,
@@ -723,6 +732,12 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	handleLocalModelUnloaded := func(modelID string) {
+		env := currentProviderEnvironment()
+		reconcilePiProviderAfterUnload(providerCatalog, env, localModelsStateDir, modelID)
+		localDaemon.InvalidateManagedPiResidents(localmodels.ManagedPiDir(localModelsStateDir), "local_model_unloaded")
+	}
+	onLocalModelUnloaded.Store(&handleLocalModelUnloaded)
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(signalCtx)
@@ -1772,13 +1787,83 @@ func runtimeModelCatalogs(diagnostics []provider.RuntimeDiagnostic) map[string][
 // Pi catalog entries without mutating the input, and rebuilds Installations so
 // provider lookup sees the same shaped catalog.
 func shapeDiscoveredResult(result provider.DiscoveryResult, localModelsStateDir string, piCatalog *localmodels.PiCatalog, snapshot *wire.LocalModelsSnapshot) provider.DiscoveryResult {
+	return shapeDiscoveredResultWithEnv(result, localModelsStateDir, nil, nil, piCatalog, snapshot)
+}
+
+func shapeDiscoveredResultWithEnv(
+	result provider.DiscoveryResult,
+	localModelsStateDir string,
+	baseEnvironment map[string]string,
+	effectiveEnvironment map[string]string,
+	piCatalog *localmodels.PiCatalog,
+	snapshot *wire.LocalModelsSnapshot,
+) provider.DiscoveryResult {
 	source := localmodels.ReadOverlay(localModelsStateDir)
-	diagnostics := byokRuntimeCatalogs(result.Diagnostics, source)
-	diagnostics = piCatalog.Merge(diagnostics, source, snapshot)
+	managedProbe := localmodels.GatewayRuntime(effectiveEnvironment, localModelsStateDir, "pi")
+	var diagnostics []provider.RuntimeDiagnostic
+	if source != nil && source.Mode == "byok" {
+		diagnostics = byokRuntimeCatalogs(result.Diagnostics, source)
+		diagnostics = piCatalog.MergeWithContext(diagnostics, source, snapshot, localModelsStateDir, baseEnvironment, managedProbe)
+	} else {
+		diagnostics = piCatalog.MergeWithContext(result.Diagnostics, source, snapshot, localModelsStateDir, baseEnvironment, managedProbe)
+		diagnostics = byokRuntimeCatalogs(diagnostics, source)
+	}
 	return provider.DiscoveryResult{
 		Diagnostics:   diagnostics,
 		Installations: provider.InstallationsFromDiagnostics(diagnostics),
 	}
+}
+
+func baseNonManagedPiDir(baseEnvironment map[string]string, localModelsStateDir string) string {
+	for key, value := range baseEnvironment {
+		if !strings.EqualFold(key, "PI_CODING_AGENT_DIR") {
+			continue
+		}
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" && filepath.IsAbs(trimmed) && !localmodels.IsManagedPiDir(localModelsStateDir, trimmed) {
+			return filepath.Clean(trimmed)
+		}
+		return ""
+	}
+	return ""
+}
+
+// reconcilePiProviderAfterUnload updates Pi's cached ProviderInstallation
+// immediately when a local model unloads so Operations admitted before the
+// asynchronous Runtime discovery completes no longer carry a stale managed
+// PI_CODING_AGENT_DIR or unloaded DefaultModel.
+func reconcilePiProviderAfterUnload(providerCatalog *lingercontext.ProviderCatalog, environment map[string]string, localModelsStateDir, modelID string) {
+	if providerCatalog == nil {
+		return
+	}
+	gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, "pi")
+	nextPiDir := strings.TrimSpace(environment["PI_CODING_AGENT_DIR"])
+	providerCatalog.Update("pi", func(install *lingercontext.ProviderInstallation) {
+		if install.Environment == nil {
+			install.Environment = make(map[string]string)
+		}
+		if nextPiDir != "" {
+			setEnvFold(install.Environment, "PI_CODING_AGENT_DIR", nextPiDir)
+		} else {
+			for key, value := range install.Environment {
+				if strings.EqualFold(key, "PI_CODING_AGENT_DIR") && localmodels.IsManagedPiDir(localModelsStateDir, value) {
+					delete(install.Environment, key)
+				}
+			}
+		}
+		install.ModelGateway = gateway
+		if !gateway && localmodels.IsLocalRuntimeModel(install.DefaultModel) {
+			install.DefaultModel = ""
+			for _, model := range install.Models {
+				if model.IsDefault && !localmodels.IsLocalRuntimeModel(model.ID) && !localmodels.IsByokRuntimeModel(model.ID) {
+					install.DefaultModel = model.ID
+					break
+				}
+			}
+		}
+		install.APILink = gateway || slices.ContainsFunc(install.Models, provider.RuntimeModel.OnAPILink)
+	})
+	slog.Info("local_models.pi_route_reconciled", "model", modelID, "model_gateway", gateway, "managed_pi_dir", localmodels.IsManagedPiDir(localModelsStateDir, nextPiDir))
 }
 
 // byokRuntimeCatalogs shapes Pi's BYOK catalog entries across every source mode

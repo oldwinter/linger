@@ -86,6 +86,10 @@ type Options struct {
 	// CatalogChanged is told that the downloaded library models the Pi
 	// catalog lists changed, including on the first read that finds any.
 	CatalogChanged func()
+	// OnModelUnloaded runs synchronously after a local model is unloaded or
+	// removed and purged from pi-home/.pi/agent/models.json, so the Daemon can
+	// drop stale provider routing and parked Pi residents before replying.
+	OnModelUnloaded func(modelID string)
 	// ProgressInterval bounds how often job progress is published.
 	ProgressInterval time.Duration
 	StatusTimeout    time.Duration
@@ -144,6 +148,7 @@ type Library struct {
 	publish                  func(wire.LocalModelsSnapshot)
 	runtimeChanged           func()
 	catalogChanged           func()
+	onModelUnloaded          func(modelID string)
 	progressInterval         time.Duration
 	statusTimeout            time.Duration
 	actionTimeout            time.Duration
@@ -315,6 +320,7 @@ func New(options Options) *Library {
 	library := &Library{
 		toolHandle: handle, stateDir: strings.TrimSpace(options.StateDirectory), backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
+		onModelUnloaded:  options.OnModelUnloaded,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
 		ensureLoadTimeout:        options.EnsureLoadTimeout,
 		warmupPrefix:             options.WarmupPrefix,
@@ -1136,16 +1142,7 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		l.specs = effectiveSpecs
 		l.mu.Unlock()
 		if toolStateDir != "" {
-			syncProfile := func() {
-				if _, _, err := SyncLocalPiProfileWithUserHome(toolStateDir, l.environment["HOME"], effectiveSpecs, ""); err != nil {
-					slog.Warn("local_models.pi_profile_sync_failed", "error", err)
-				}
-			}
-			if l.withPiSettingsSync != nil {
-				l.withPiSettingsSync(syncProfile)
-			} else {
-				syncProfile()
-			}
+			l.syncLocalPiProfile(toolStateDir, effectiveSpecs)
 		}
 		l.reconcilePrefixWarmups(&snapshot)
 	} else {
@@ -1394,7 +1391,7 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		}
 	}
 	if len(unloadedIDs) > 0 {
-		l.markModelsUnloaded(unloadedIDs)
+		l.finalizeUnloadedModels(unloadedIDs)
 		l.scheduleBackgroundRefresh()
 	}
 }
@@ -1486,6 +1483,9 @@ func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 		}
 		l.specs = remaining
 	}
+	for id := range unloadedIDs {
+		delete(l.healthURLs, id)
+	}
 	for key := range l.diskEngines {
 		if _, dropModel := unloadedPiModels[key]; dropModel {
 			delete(l.diskEngines, key)
@@ -1496,6 +1496,47 @@ func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 				delete(l.diskEngines, key)
 			}
 		}
+	}
+}
+
+func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec) {
+	if stateDir == "" {
+		return
+	}
+	syncProfile := func() {
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, l.environment["HOME"], specs, ""); err != nil {
+			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
+		}
+	}
+	if l.withPiSettingsSync != nil {
+		l.withPiSettingsSync(syncProfile)
+		return
+	}
+	syncProfile()
+}
+
+// finalizeUnloadedModels clears in-memory loaded/endpoint state, immediately
+// removes the unloaded provider(s) from pi-home/.pi/agent/models.json even
+// before or if a trailing Python status read fails, and invokes onModelUnloaded
+// so parked Pi residents and stale provider routing are cleared synchronously.
+func (l *Library) finalizeUnloadedModels(unloadedIDs map[string]struct{}) {
+	if len(unloadedIDs) == 0 {
+		return
+	}
+	l.markModelsUnloaded(unloadedIDs)
+	if stateDir := l.effectiveStateDir(); stateDir != "" {
+		l.syncLocalPiProfile(stateDir, l.Specs())
+	}
+	if l.onModelUnloaded == nil {
+		return
+	}
+	ids := make([]string, 0, len(unloadedIDs))
+	for id := range unloadedIDs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		l.onModelUnloaded(id)
 	}
 }
 
@@ -1835,9 +1876,22 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 	go func() {
 		defer l.wg.Done()
 		cancelledProbe := false
-		if action.Name == ActionUnload || action.Name == ActionRemove {
+		marksUnloading := action.Name == ActionUnload || action.Name == ActionRemove
+		clearUnloading := func() {
+			if !marksUnloading {
+				return
+			}
+			l.mu.Lock()
+			delete(l.unloading, action.Model)
+			l.mu.Unlock()
+		}
+		if marksUnloading {
 			cancelledProbe = l.cancelProbe(action.Model)
-			l.cancelPrefixWarmup(action.Model)
+			l.mu.Lock()
+			l.cancelPrefixWarmupLocked(action.Model)
+			l.unloading[action.Model] = struct{}{}
+			l.mu.Unlock()
+			defer clearUnloading()
 		}
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		defer cancel()
@@ -1848,16 +1902,21 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		// Publish the refreshed snapshot before answering a successful action so
 		// the gateway receives the updated state ahead of the reply.
 		if refusal == nil {
+			if marksUnloading {
+				l.finalizeUnloadedModels(map[string]struct{}{action.Model: {}})
+			}
 			snap := l.Refresh(l.ctx)
-			if action.Name == ActionUnload || action.Name == ActionRemove {
+			if marksUnloading {
 				l.persistStandbyResumeIfIdle(snap)
 			}
+			clearUnloading()
 			answer.give(nil)
 			if action.Name != ActionCancel {
 				l.runtimeChanged()
 			}
 			return
 		}
+		clearUnloading()
 		answer.give(refusal)
 		if answer.missed() || cancelledProbe {
 			// Nobody heard the refusal, or an active concurrency probe was
@@ -1975,18 +2034,20 @@ func (l *Library) runBackendUnloadAction(
 	go func() {
 		defer l.wg.Done()
 		cancelledProbe := l.cancelProbe(modelID)
+		clearUnloading := func() {
+			l.mu.Lock()
+			delete(l.unloading, modelID)
+			l.mu.Unlock()
+		}
 		l.mu.Lock()
 		l.cancelPrefixWarmupLocked(modelID)
 		l.unloading[modelID] = struct{}{}
 		l.mu.Unlock()
+		defer clearUnloading()
 
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		err := backend.UnloadModel(runCtx, modelID)
 		cancel()
-
-		l.mu.Lock()
-		delete(l.unloading, modelID)
-		l.mu.Unlock()
 
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
@@ -1998,13 +2059,15 @@ func (l *Library) runBackendUnloadAction(
 		slog.Info("local_models.action_finished", "action", ActionUnload, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
-			l.markModelsUnloaded(map[string]struct{}{modelID: {}})
+			l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
 			snap := l.Refresh(l.ctx)
 			l.persistStandbyResumeIfIdle(snap)
+			clearUnloading()
 			answer.give(nil)
 			l.runtimeChanged()
 			return
 		}
+		clearUnloading()
 		answer.give(refusal)
 		if answer.missed() || cancelledProbe {
 			l.Refresh(l.ctx)
@@ -3941,6 +4004,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 			l.Refresh(l.ctx)
 			return
 		}
+		l.finalizeUnloadedModels(map[string]struct{}{id: {}})
 		snap := l.Refresh(l.ctx)
 		l.persistStandbyResumeIfIdle(snap)
 		l.runtimeChanged()
@@ -3968,6 +4032,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		l.Refresh(l.ctx)
 		return
 	}
+	l.finalizeUnloadedModels(map[string]struct{}{id: {}})
 	snap := l.Refresh(l.ctx)
 	l.persistStandbyResumeIfIdle(snap)
 	l.runtimeChanged()

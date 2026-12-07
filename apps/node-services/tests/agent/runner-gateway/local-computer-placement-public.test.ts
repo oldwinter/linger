@@ -4,6 +4,7 @@ import type {
   LocalModelsSnapshot,
   RunnerHello,
 } from "@linger/wire-contracts/runner-gateway/types";
+import { setAgentLogOptions } from "../../../src/agent/observability/agent-log.js";
 import {
   DEFAULT_LOCAL_RUNTIME_MODELS,
   findRuntimeModel,
@@ -1992,5 +1993,84 @@ describe("RunnerGateway", () => {
       ]),
     );
     connection.disconnect();
+  });
+
+  it("logs a structured warn event with requested and offered metadata on model_not_offered", async () => {
+    const prevLevel = process.env.AGENT_LOG_LEVEL;
+    process.env.AGENT_LOG_LEVEL = "warn";
+    setAgentLogOptions({ format: "json" });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
+    const greeting = hello();
+    greeting.workspace_grants = greeting.workspace_grants.map((grant) => ({
+      ...grant,
+      scope: "owner",
+    }));
+    greeting.runtimes = ["pi"];
+    greeting.runtime_diagnostics = runtimeDiagnostics({
+      ready: ["pi"],
+    }).map((diag) =>
+      diag.type === "pi"
+        ? {
+            ...diag,
+            models: [
+              {
+                id: "localmodels-lib-inkling/inkling",
+                label: "Inkling",
+                allowed_reasoning_effort: ["none", "low", "medium", "high"],
+                default_reasoning_effort: "medium",
+              },
+            ],
+          }
+        : diag,
+    );
+    const connection = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      greeting,
+      new RecordingPeer(),
+    );
+    try {
+      await expect(
+        gateway.ensureReadyLocalAgentRunner({
+          placement: {
+            type: "local",
+            tenantId: "tenant-acme",
+            ownerActorId: "actor-alice",
+            computerId: "runner-local",
+            runtimeType: "pi",
+            workspaceGrantId: "grant-repo",
+            assignmentRevision: 1,
+          },
+          modelId: "magpie/cursor/grok-4.7@500k",
+          reasoningEffort: "high",
+          agentId: "agent-pi",
+        }),
+      ).rejects.toThrow(LocalComputerModelError);
+
+      const entries = warnSpy.mock.calls.map(
+        (call) => JSON.parse(String(call[0])) as Record<string, unknown>,
+      );
+      expect(entries).toContainEqual(
+        expect.objectContaining({
+          level: "warn",
+          event: "runner.model_not_offered",
+          runner_id: "runner-local",
+          runtime_type: "pi",
+          requested_model: "magpie/cursor/grok-4.7@500k",
+          requested_thinking: "high",
+          offered_models: 1,
+          reason: "model_missing",
+        }),
+      );
+    } finally {
+      connection.disconnect();
+      warnSpy.mockRestore();
+      setAgentLogOptions();
+      if (prevLevel === undefined) {
+        delete process.env.AGENT_LOG_LEVEL;
+      } else {
+        process.env.AGENT_LOG_LEVEL = prevLevel;
+      }
+    }
   });
 });
