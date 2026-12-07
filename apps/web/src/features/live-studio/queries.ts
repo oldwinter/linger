@@ -13,7 +13,37 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   LiveStudioSnapshotResponse,
   LiveStudioTimelapseResponse,
+  LiveStudioTimelapseSummary,
 } from "./types";
+
+const EMPTY_TIMELAPSE_SUMMARY: LiveStudioTimelapseSummary = {
+  active_duration_sec: 0,
+  completed_work_items: 0,
+  local_savings_usd: 0,
+  look_around_sweeps: 0,
+  merged_prs: 0,
+  quota_waits: 0,
+};
+
+/**
+ * Normalizes a timelapse payload so omitted/null `events` or `summary` fields
+ * never crash page or canvas consumers.
+ */
+export function normalizeLiveStudioTimelapse(
+  raw: Partial<LiveStudioTimelapseResponse> | null | undefined,
+): LiveStudioTimelapseResponse {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const rawSummary =
+    source.summary && typeof source.summary === "object" ? source.summary : {};
+  return {
+    ...(source as LiveStudioTimelapseResponse),
+    events: Array.isArray(source.events) ? source.events : [],
+    summary: {
+      ...EMPTY_TIMELAPSE_SUMMARY,
+      ...rawSummary,
+    },
+  };
+}
 
 const SNAPSHOT_POLL_INTERVAL_MS = 15_000;
 const SSE_REFRESH_DEBOUNCE_MS = 350;
@@ -241,14 +271,16 @@ export function useLiveStudioTimelapse(tenantId: string, redact = true) {
       if (!runtime) {
         throw new Error("TeamHub runtime is unavailable.");
       }
-      return await teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/studio/timelapse", {
-          params: {
-            path: { tenantId },
-            query: { redact },
-          },
-          signal,
-        }),
+      return normalizeLiveStudioTimelapse(
+        await teamHubData(
+          runtime.client.api.GET("/v0/tenants/{tenantId}/studio/timelapse", {
+            params: {
+              path: { tenantId },
+              query: { redact },
+            },
+            signal,
+          }),
+        ),
       );
     },
     placeholderData: keepPreviousData,
@@ -289,7 +321,8 @@ export function splitActiveDuration(activeDurationSec: number): {
   hours: number;
   mins: number;
 } {
-  const safe = Math.max(0, Math.floor(activeDurationSec));
+  const numeric = Number.isFinite(activeDurationSec) ? activeDurationSec : 0;
+  const safe = Math.max(0, Math.floor(numeric));
   const totalMinutes = Math.max(safe > 0 ? 1 : 0, Math.round(safe / 60));
   return {
     hours: Math.floor(totalMinutes / 60),

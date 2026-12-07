@@ -63,6 +63,14 @@ var (
 		"too many requests",
 		"quota exceeded",
 		"quota_exceeded",
+		"quota reached",
+		"individual quota reached",
+		"quota has been reached",
+		"quota limit reached",
+		"quota exhausted",
+		"daily quota reached",
+		"weekly quota reached",
+		"monthly quota reached",
 		"quota limit",
 		"subscription quota resets",
 		"insufficient_quota",
@@ -82,8 +90,8 @@ var (
 	// Explicit JSON or key-value reset epoch timestamps or relative reset seconds.
 	unixResetEpochPattern   = regexp.MustCompile(`(?i)(?:resets?_?at|reset_?timestamp)\s*["']?\s*[:=]\s*["']?(\d{10,13})\b`)
 	resetInSecondsPattern   = regexp.MustCompile(`(?i)(?:resets?_?in_?seconds|retry_?after_?seconds?)\s*["']?\s*[:=]\s*["']?(\d{1,7})\b`)
-	relativeDurationPattern = regexp.MustCompile(`(?i)\b(?:resets?\s+in|try\s+again\s+in|retry\s+in|available\s+in|wait(?:\s+for)?|continue(?:s)?\s+in|in)\s+((?:\d+\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?:[\s,]+(?:and\s+)?)?)+)`)
-	durationUnitPattern     = regexp.MustCompile(`(?i)(\d+)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b`)
+	relativeDurationPattern = regexp.MustCompile(`(?i)\b(?:resets?\s+in|try\s+again\s+in|retry\s+in|available\s+in|wait(?:\s+for)?|continue(?:s)?\s+in|in)\s+(\d+\s*(?:days?|hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec|d|h|m|s)(?:(?:[\s,]+(?:and\s+)?)?\d+\s*(?:days?|hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec|d|h|m|s))*)\b`)
+	durationUnitPattern     = regexp.MustCompile(`(?i)(\d+)\s*(days?|hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec|d|h|m|s)`)
 
 	// Month-day with optional year and clock time, e.g. "Dec 5 at 2:30pm UTC" or "Dec 5, 2026, 5pm (America/Los_Angeles)".
 	monthDayTimePattern = regexp.MustCompile(`(?i)\b(?:resets?(?:\s+on)?|continues?(?:\s+on)?|try\s+again(?:\s+on)?|until)?\s*(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:(?:,?\s*(?:at\s+)?|\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?(?:\s*(?:\(([A-Za-z0-9_/+ -]{2,40})\)|([A-Z]{2,5})))?`)

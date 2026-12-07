@@ -128,4 +128,35 @@ describe("MeetingCoachSidebar", () => {
     );
     expect(screen.getByRole("button", { name: "Quiet" })).toBeInTheDocument();
   });
+
+  it("falls back safely when a coach card has an unknown or empty category enum", () => {
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={vi.fn()}
+        onToggleQuietMode={vi.fn()}
+        state={{
+          ...sampleCoachState,
+          cards: [
+            {
+              ...sampleCoachState.cards[0]!,
+              id: "card-unknown-enum",
+              category: "action_item" as never,
+              title: "Unknown category card",
+            },
+            {
+              ...sampleCoachState.cards[0]!,
+              id: "card-empty-enum",
+              category: "" as never,
+              title: "Empty category card",
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Unknown category card")).toBeVisible();
+    expect(screen.getByText("action_item")).toBeVisible();
+    expect(screen.getByText("Empty category card")).toBeVisible();
+    expect(screen.getByText("Hint")).toBeVisible();
+  });
 });

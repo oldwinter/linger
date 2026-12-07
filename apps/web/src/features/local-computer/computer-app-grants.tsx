@@ -1,8 +1,9 @@
 import { LaptopIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -27,15 +28,22 @@ export function ComputerAppGrants({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const grants = useQuery(
     computerAppGrantsQueryOptions(client, tenantId, computerId),
   );
+  type AppGrantItem = NonNullable<typeof grants.data>["items"][number];
+  const [pendingRevokeGrant, setPendingRevokeGrant] =
+    useState<AppGrantItem | null>(null);
   const revokeMutation = useMutation({
     mutationFn: (grantId: string) =>
       revokeComputerAppGrant(client, tenantId, computerId, grantId),
     onMutate: (grantId) => {
       setRevokingId(grantId);
+    },
+    onSuccess: () => {
+      setPendingRevokeGrant(null);
     },
     onSettled: async () => {
       setRevokingId(null);
@@ -45,10 +53,10 @@ export function ComputerAppGrants({
     },
   });
 
-  const items = grants.data?.items ?? [];
+  const items = Array.isArray(grants.data?.items) ? grants.data.items : [];
 
   return (
-    <div className="divide-y divide-border/60">
+    <div className="divide-y divide-border/60" ref={containerRef}>
       <div className="px-4 py-2.5">
         <h4 className="text-xs font-medium text-muted-foreground">
           {t(computersMessages.allowedDesktopApps)}
@@ -72,7 +80,7 @@ export function ComputerAppGrants({
             {t(computersMessages.noAllowedDesktopApps)}
           </p>
         ) : null}
-        {revokeMutation.isError ? (
+        {revokeMutation.isError && !pendingRevokeGrant ? (
           <p className="mt-1 text-xs text-app-danger" role="alert">
             {t(computersMessages.revokeAppGrantError)}
           </p>
@@ -92,7 +100,10 @@ export function ComputerAppGrants({
               <Button
                 data-voice-risk="confirm"
                 disabled={pending}
-                onClick={() => revokeMutation.mutate(grant.id)}
+                onClick={() => {
+                  revokeMutation.reset();
+                  setPendingRevokeGrant(grant);
+                }}
                 size="compact"
                 tone="ghost"
               >
@@ -112,6 +123,43 @@ export function ComputerAppGrants({
           />
         );
       })}
+      {pendingRevokeGrant ? (
+        <ConfirmDialog
+          confirmLabel={t(computersMessages.revokeAppGrantConfirmAction)}
+          confirmTone="danger"
+          description={
+            pendingRevokeGrant.agent_display_name
+              ? t(computersMessages.revokeAppGrantConfirmDescription, {
+                  agent: pendingRevokeGrant.agent_display_name,
+                  app: pendingRevokeGrant.app_name,
+                })
+              : t(computersMessages.revokeAppGrantConfirmDescriptionGeneric, {
+                  app: pendingRevokeGrant.app_name,
+                })
+          }
+          error={
+            revokeMutation.isError
+              ? t(computersMessages.revokeAppGrantError)
+              : null
+          }
+          onCancel={() => {
+            revokeMutation.reset();
+            setPendingRevokeGrant(null);
+          }}
+          onConfirm={() => {
+            revokeMutation.mutate(pendingRevokeGrant.id);
+          }}
+          pending={revokeMutation.isPending}
+          returnFocusTo={() =>
+            containerRef.current?.querySelector<HTMLElement>(
+              "button:not([disabled])",
+            ) ?? null
+          }
+          title={t(computersMessages.revokeAppGrantConfirmTitle, {
+            app: pendingRevokeGrant.app_name,
+          })}
+        />
+      ) : null}
     </div>
   );
 }

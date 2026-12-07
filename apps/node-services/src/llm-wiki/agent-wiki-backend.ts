@@ -2169,11 +2169,13 @@ function tooLarge(error: unknown): error is ModelCallError {
   return error instanceof ModelCallError && error.kind === "invalid_request";
 }
 
-/** A step that timed out or passed its output cap past its kind's attempts. */
+/** A step that timed out, passed its output cap, or exhausted structured-output validation past its attempts. */
 function stalled(error: unknown): boolean {
   return (
     error instanceof ModelCallError &&
-    (error.kind === "timed_out" || error.kind === "output_limited")
+    (error.kind === "timed_out" ||
+      error.kind === "output_limited" ||
+      error.kind === "invalid_output")
   );
 }
 

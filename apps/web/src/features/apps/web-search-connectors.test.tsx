@@ -102,8 +102,13 @@ describe("Web search connectors", () => {
     renderPage(runtime);
 
     const section = await screen.findByRole("region", { name: "Web search" });
-    expect(card(section, "Tavily")).toHaveTextContent(
+    const tavilyCard = card(section, "Tavily");
+    expect(tavilyCard).toHaveTextContent(
       "Connected · 812 / 1,000 credits left",
+    );
+    expect(tavilyCard.querySelector("img")).toHaveAttribute(
+      "data-brand-monochrome",
+      "true",
     );
     expect(card(section, "Brave Search")).toHaveTextContent(
       "986 / 1,000 requests left, as of the last search 2 hours ago",

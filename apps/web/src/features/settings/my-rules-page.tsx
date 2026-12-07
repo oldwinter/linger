@@ -20,7 +20,6 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
-  TeamHubProactiveAction,
   TeamHubProactiveMandate,
   TeamHubProactiveRule,
   TeamHubProactiveRuleBook,
@@ -38,14 +37,12 @@ import {
   type MyRulesCommand,
 } from "./my-rules-queries";
 import { ruleNextPath } from "./rule-next";
-import { shadowRuleIds } from "./shadow-rule-review";
+import {
+  resolveRuleEnumLabel,
+  shadowDivergenceLine,
+  shadowRuleIds,
+} from "./shadow-rule-review";
 import { SettingsPageHeading } from "./settings-page-heading";
-
-const actionLabel: Record<TeamHubProactiveAction, Message<string>> = {
-  notify: m.actionNotify,
-  track: m.actionTrack,
-  silent: m.actionSilent,
-};
 
 const mandateLabel: Record<TeamHubProactiveMandate, Message<string>> = {
   none: m.mandateNone,
@@ -161,6 +158,10 @@ function RuleBook({
 }) {
   const t = useT();
   const [armedRuleId, setArmedRuleId] = useState<string | null>(null);
+  const rules = Array.isArray(book?.rules) ? book.rules : [];
+  const divergences = Array.isArray(book?.divergences) ? book.divergences : [];
+  const mandates = Array.isArray(book?.mandates) ? book.mandates : [];
+  const clues = Array.isArray(book?.clues) ? book.clues : [];
   const shadowCount = shadowRuleIds(book).length;
   return (
     <>
@@ -189,19 +190,19 @@ function RuleBook({
             {t(m.changeNotSaved)}
           </p>
         ) : null}
-        {book.rules.length === 0 ? (
+        {rules.length === 0 ? (
           <p className="text-sm text-muted-foreground">{t(m.noRulesYet)}</p>
         ) : (
           <ul className="flex flex-col divide-y divide-border">
-            {book.rules.map((rule) => (
+            {rules.map((rule) => (
               <RuleRow
                 armed={armedRuleId === rule.id}
                 busy={busy}
-                divergences={book.divergences.filter(
+                divergences={divergences.filter(
                   (divergence) => divergence.rule_id === rule.id,
                 )}
                 key={rule.id}
-                mandates={book.mandates.filter(
+                mandates={mandates.filter(
                   (mandate) => mandate.rule_id === rule.id,
                 )}
                 onArm={() => setArmedRuleId(rule.id)}
@@ -238,11 +239,11 @@ function RuleBook({
             {t(m.cluesDescription)}
           </p>
         </div>
-        {book.clues.length === 0 ? (
+        {clues.length === 0 ? (
           <p className="text-sm text-muted-foreground">{t(m.noClues)}</p>
         ) : (
           <ul className="flex flex-col divide-y divide-border">
-            {book.clues.map((clue) => (
+            {clues.map((clue) => (
               <li
                 className="flex flex-wrap items-center gap-x-3 gap-y-1 py-3 first:pt-1 last:pb-0 text-sm"
                 key={`${clue.matter}\u0000${clue.kind}`}
@@ -256,7 +257,11 @@ function RuleBook({
                 <span className="ml-auto tabular-nums text-muted-foreground">
                   {t(m.clueLeaningSeen, {
                     count: clue.seen,
-                    leaning: t(leaningLabel[clue.leaning]),
+                    leaning: resolveRuleEnumLabel(
+                      leaningLabel,
+                      clue.leaning,
+                      t,
+                    ),
                   })}
                 </span>
               </li>
@@ -510,27 +515,39 @@ function RuleRow({
           aria-label={t(m.actionsTakenUnderRule)}
           className="flex flex-col gap-1 text-xs text-muted-foreground"
         >
-          {mandates.map((mandate) => (
-            <li className="[overflow-wrap:anywhere]" key={mandate.work_item_id}>
-              <Link
-                className="rounded-sm font-medium text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                to={dashboardWorkItemPath(tenantId, mandate.work_item_id)}
+          {mandates.map((mandate) => {
+            const mandateAction = t(
+              mandate.strength === "create_and_delegate"
+                ? m.mandateCreatedAndDelegated
+                : m.mandateCreated,
+            );
+            const eventSource =
+              typeof mandate.event_source === "string"
+                ? mandate.event_source.trim()
+                : "";
+            return (
+              <li
+                className="[overflow-wrap:anywhere]"
+                key={mandate.work_item_id}
               >
-                <span className="tabular-nums">#{mandate.number}</span>{" "}
-                {mandate.title}
-              </Link>
-              {t(m.mandateEntrySeparator)}
-              {t(m.mandateForSource, {
-                action: t(
-                  mandate.strength === "create_and_delegate"
-                    ? m.mandateCreatedAndDelegated
-                    : m.mandateCreated,
-                ),
-                source: mandate.event_source,
-              })}
-              {mandate.revoked ? t(m.mandateRevoked) : ""}
-            </li>
-          ))}
+                <Link
+                  className="rounded-sm font-medium text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={dashboardWorkItemPath(tenantId, mandate.work_item_id)}
+                >
+                  <span className="tabular-nums">#{mandate.number}</span>{" "}
+                  {mandate.title}
+                </Link>
+                {t(m.mandateEntrySeparator)}
+                {eventSource
+                  ? t(m.mandateForSource, {
+                      action: mandateAction,
+                      source: eventSource,
+                    })
+                  : mandateAction}
+                {mandate.revoked ? t(m.mandateRevoked) : ""}
+              </li>
+            );
+          })}
         </ul>
       ) : null}
       {shadow && divergences.length > 0 ? (
@@ -540,11 +557,7 @@ function RuleRow({
         >
           {divergences.map((divergence) => (
             <li className="[overflow-wrap:anywhere]" key={divergence.id}>
-              {t(m.divergenceLine, {
-                matter: divergence.matter,
-                shadow: t(actionLabel[divergence.shadow_action]).toLowerCase(),
-                taken: t(actionLabel[divergence.taken_action]).toLowerCase(),
-              })}
+              {shadowDivergenceLine(divergence, t)}
             </li>
           ))}
         </ul>

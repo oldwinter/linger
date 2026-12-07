@@ -169,6 +169,7 @@ type Service struct {
 	objects                     artifactstore.ObjectStore
 	configMu                    sync.RWMutex
 	assetOptions                AssetOptions
+	wikiIncrementalTrigger      WikiIncrementalTrigger
 	connectionTokenKey          []byte
 	ephemeralConnectionTokenKey []byte
 	latestProjectionMu          sync.Mutex

@@ -126,7 +126,7 @@ describe("design-system guardrails", () => {
       ".auth-brand-wordmark-dot",
     );
     expect(wordmarkDotBlock).not.toBeNull();
-    expect(wordmarkDotBlock).toMatch(/\bfill:\s*#fda946\b/iu);
+    expect(wordmarkDotBlock).toMatch(/\bfill:\s*#38bdf8\b/iu);
   });
 
   it("calibrates all 11 Town nature 700 ink tokens for WCAG AA contrast in both Light and Town Dark", async () => {

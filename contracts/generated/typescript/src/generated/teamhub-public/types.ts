@@ -1633,6 +1633,63 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/queued-messages": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List unclaimed queued Human Messages waiting for an Agent in this Room or Thread */
+    get: operations["listRoomQueuedMessages"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/steer": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Promote an unclaimed queued Human Message to steer into the active running Run
+     * @description Moves an unclaimed queued Human Message from its queued Run into steering on each target Agent that currently has an active running Run, without creating a duplicate Room Message. When no target Agent has a running Run or the Message was already claimed, nothing is duplicated and the resulting status is reported.
+     */
+    post: operations["steerRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Cancel an unclaimed queued Human Message before an Agent claims it
+     * @description Withdraws an unclaimed queued Human Message from every queued Run waiting on it and records a Room Agent message cancellation so it is never re-queued. Other queued Messages and already-running Runs stay untouched.
+     */
+    post: operations["cancelRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/work-items": {
     parameters: {
       query?: never;
@@ -10092,6 +10149,11 @@ export interface components {
      * @enum {string}
      */
     MessageKind: "conversation" | "agent_runtime" | "room_notice";
+    /**
+     * @description How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+     * @enum {string}
+     */
+    MessageDeliveryMode: "queue" | "steer";
     ReferenceSegment: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -10614,6 +10676,7 @@ export interface components {
       room_seq?: number;
       author: components["schemas"]["ActorRef"];
       message_kind: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       /** @description Exact display text reconstructed by concatenating segment content in array order. */
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
@@ -10949,6 +11012,35 @@ export interface components {
        */
       status: "canceled" | "not_running";
     };
+    RoomQueuedMessage: {
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      raw_message: string;
+      author: components["schemas"]["ActorRef"];
+      /** @description Agents whose queued Local Run currently holds this unclaimed Message. */
+      target_agents: components["schemas"]["ActorRef"][];
+      /** @description Queued Local Run IDs holding this unclaimed Message. */
+      run_ids: string[];
+      /** @description True when at least one queued target Agent has an active running Run that can accept a steer. */
+      can_steer: boolean;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    RoomQueuedMessageList: {
+      /** @description Unclaimed queued Human conversation Messages waiting for an Agent in this Room or Thread, oldest first. */
+      items: components["schemas"]["RoomQueuedMessage"][];
+    };
+    RoomQueuedMessageSteerResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "steered" | "not_running" | "already_claimed" | "not_queued";
+      steered_count: number;
+    };
+    RoomQueuedMessageCancelResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "canceled" | "already_claimed" | "not_queued";
+      canceled_count: number;
+    };
     WorkItemPage: {
       items: components["schemas"]["WorkItem"][];
       page: components["schemas"]["PageMeta"];
@@ -11209,6 +11301,7 @@ export interface components {
     MessageCreateRequest: {
       /** @description Human Message creation only accepts conversation. TeamHub uses conversation when omitted. */
       message_kind?: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
       /** @description Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order. */
@@ -12186,6 +12279,93 @@ export interface components {
       | "runtime_incompatible"
       | "runtime_auth_required"
       | "runtime_unavailable";
+    /**
+     * @description Lifecycle status of the latest Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshStatus: "staging" | "settled" | "conflicted" | "failed";
+    /**
+     * @description Terminal settlement outcome of a finished Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshOutcomeKind: "applied" | "conflicted" | "failed";
+    /**
+     * @description Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+     * @enum {string}
+     */
+    PersonalWikiDispatchFailureReason:
+      | "object_unavailable"
+      | "object_mismatch"
+      | "candidate_unavailable"
+      | "candidate_invalid"
+      | "settlement_unavailable"
+      | "computer_offline"
+      | "runtime_incompatible"
+      | "runtime_auth_required"
+      | "runtime_unavailable";
+    PersonalWikiDiagnosticsLatestRefresh: {
+      id: components["schemas"]["Id"];
+      status: components["schemas"]["PersonalWikiRefreshStatus"];
+      outcome?: components["schemas"]["PersonalWikiRefreshOutcomeKind"];
+      error_code?: components["schemas"]["PersonalWikiDispatchFailureReason"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      sources_deferred: boolean;
+      followup_requested: boolean;
+      capture_id?: string;
+    };
+    PersonalWikiDeferredSourceSample: {
+      source_id: string;
+      /** @enum {string} */
+      source_kind: "document" | "session";
+      title: string;
+      /** @enum {string} */
+      status: "pending" | "unsettled";
+      tries: number;
+    };
+    /**
+     * @description Why a bound Wiki source document is currently excluded from refresh admission.
+     * @enum {string}
+     */
+    PersonalWikiSourceRejectionReason:
+      | "unsupported_type"
+      | "too_large"
+      | "unreadable"
+      | "scanned"
+      | "no_text"
+      | "import_pending"
+      | "text_pending";
+    PersonalWikiExcludedSourceSample: {
+      document_id: components["schemas"]["Id"];
+      title: string;
+      source: string;
+      reason: components["schemas"]["PersonalWikiSourceRejectionReason"];
+      decided_at?: components["schemas"]["Timestamp"];
+    };
+    PersonalWikiSourceDiagnostics: {
+      usable_count: number;
+      published_count: number;
+      pending_count: number;
+      deferred_count: number;
+      excluded_count: number;
+      deferred_samples: components["schemas"]["PersonalWikiDeferredSourceSample"][];
+      excluded_samples: components["schemas"]["PersonalWikiExcludedSourceSample"][];
+    };
+    PersonalWikiCollectionCounts: {
+      projects: number;
+      topics: number;
+      contacts: number;
+      clients: number;
+      sessions: number;
+      total: number;
+    };
+    PersonalWikiDiagnostics: {
+      last_succeeded_at?: components["schemas"]["Timestamp"];
+      last_failed_at?: components["schemas"]["Timestamp"];
+      latest_refresh?: components["schemas"]["PersonalWikiDiagnosticsLatestRefresh"];
+      sources: components["schemas"]["PersonalWikiSourceDiagnostics"];
+      collections: components["schemas"]["PersonalWikiCollectionCounts"];
+    };
     PersonalWiki: {
       /** @description Absent until a write (binding or uploading a source, a refresh request from Memory) creates the Wiki root. */
       id?: components["schemas"]["Id"];
@@ -12209,6 +12389,8 @@ export interface components {
       current_revision_id?: components["schemas"]["Id"];
       created_at?: components["schemas"]["Timestamp"];
       updated_at?: components["schemas"]["Timestamp"];
+      /** @description Structured refresh diagnostics including latest failure code, source pipeline counts, samples, and collection counts. */
+      diagnostics?: components["schemas"]["PersonalWikiDiagnostics"];
     };
     PersonalWikiRefreshRequest: {
       /**
@@ -12216,6 +12398,10 @@ export interface components {
        * @description The business date the refresh is for. It scopes the request's idempotency, not the sources; omit it for the current date.
        */
       date?: string;
+      /** @description Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources. */
+      page_keys?: string[];
+      /** @description Optional source Document IDs to refresh incrementally without admitting unrelated sources. */
+      document_ids?: components["schemas"]["Id"][];
     };
     /**
      * @description accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
@@ -12228,6 +12414,8 @@ export interface components {
       | "no_sources";
     PersonalWikiRefresh: {
       outcome: components["schemas"]["PersonalWikiRefreshOutcome"];
+      /** @description Present when a refresh was accepted or is already in progress. */
+      refresh_id?: components["schemas"]["Id"];
     };
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
@@ -19007,6 +19195,82 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listRoomQueuedMessages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Unclaimed queued Human conversation Messages for a Room member, oldest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  steerRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Promotion outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageSteerResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  cancelRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancellation outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageCancelResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   listRoomWorkItems: {

@@ -7,6 +7,7 @@ export const chatMessages = defineMessages("chat", {
   authorUnavailable: "{name} is unavailable right now",
   authorNotInRoom: "{name} is no longer in this Room",
   scheduledTask: "Scheduled task: {name}",
+  steeredMessageBadge: "Steered",
   replyContext: "Reply context",
   pendingReplyContext: "Pending reply context",
   forwardMessage: "Forward message",

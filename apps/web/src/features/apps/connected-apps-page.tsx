@@ -129,8 +129,10 @@ export function ConnectedAppsPage() {
     googleDirectOAuthQueryOptions(client, directGoogleTenantId),
   );
   // TeamHub lists only Connections that are not revoked.
-  const visibleConnections = connections.data?.connections ?? [];
-  const allApps = apps.data?.apps ?? [];
+  const visibleConnections = Array.isArray(connections.data?.connections)
+    ? connections.data.connections
+    : [];
+  const allApps = Array.isArray(apps.data?.apps) ? apps.data.apps : [];
   const groups = groupCatalogApps(allApps);
   const catalogApps = groups.flatMap((entry) => entry.apps);
   // Apps outside the groups are not offered, but an account already connected
@@ -304,7 +306,7 @@ export function ConnectedAppsPage() {
 
   // Groups decide only what the grid offers; the dialog opens for any app
   // TeamHub lists, so links like Agent Info's `?app=googledrive` still work.
-  const selectedApp = apps.data?.apps.find((app) => app.key === requestedApp);
+  const selectedApp = allApps.find((app) => app.key === requestedApp);
 
   function openApp(appKey: TeamHubExternalAppKey) {
     setSearchParams(
@@ -408,7 +410,7 @@ export function ConnectedAppsPage() {
               </div>
               <label
                 className={cn(
-                  "inline-flex h-7 shrink-0 cursor-pointer select-none items-center gap-2 text-sm transition-colors duration-150 motion-reduce:transition-none",
+                  "inline-flex min-h-10 shrink-0 cursor-pointer select-none items-center gap-2 text-sm transition-colors duration-150 motion-reduce:transition-none md:min-h-9",
                   connectedOnly
                     ? "text-foreground"
                     : "text-muted-foreground hover:text-foreground",

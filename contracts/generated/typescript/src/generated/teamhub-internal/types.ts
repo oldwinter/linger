@@ -4279,6 +4279,10 @@ export interface components {
       date: string;
       /** @description The recording whose transcript became ready. The refresh then admits only that meeting's recording Sessions, every other source staying at its published version, and its settlement queues no follow-up. While another refresh runs, the response is in_progress and the meeting is not admitted: request it again after that refresh finishes. Without it, the refresh admits every changed source (the nightly refresh). */
       capture_id?: string;
+      /** @description Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources. Mutually exclusive with capture_id. */
+      page_keys?: string[];
+      /** @description Optional source Document IDs to refresh incrementally without admitting unrelated sources. Mutually exclusive with capture_id. */
+      document_ids?: components["schemas"]["Id"][];
     };
     MemoryWikiRefreshResponse: {
       refresh_id?: components["schemas"]["Id"];

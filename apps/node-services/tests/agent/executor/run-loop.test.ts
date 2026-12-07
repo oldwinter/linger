@@ -381,6 +381,7 @@ describe("RunLoop", () => {
       inputId: string,
       queued: {
         readonly authorType: "agent" | "user";
+        readonly deliveryMode?: "queue" | "steer";
         readonly messageKind: string;
         readonly mentioned: boolean;
       },
@@ -571,7 +572,12 @@ describe("RunLoop", () => {
           mentioned: false,
         }),
         "",
-        humanMention("steered-mention"),
+        inboxInput("steered-mention", {
+          authorType: "user",
+          messageKind: "conversation",
+          mentioned: true,
+          deliveryMode: "steer",
+        }),
       );
 
       expect(run?.terminal).toMatchObject({
@@ -1807,7 +1813,7 @@ describe("RunLoop", () => {
     );
     const steer = selectSteer(
       harness.state,
-      chatMessage("preempt-chat", "thread:thread-1"),
+      chatMessage("preempt-chat", "thread:thread-1", "steer"),
     );
     const steering = harness.execution.steer(
       steer.groupId,
@@ -1879,7 +1885,7 @@ describe("RunLoop", () => {
     harness.provider.runs.push(chatRun, resumed);
     const steer = selectSteer(
       harness.state,
-      chatMessage("chat-after-yield", "room:room-1"),
+      chatMessage("chat-after-yield", "room:room-1", "steer"),
     );
     await harness.execution.steer(
       steer.groupId,
@@ -1924,7 +1930,7 @@ describe("RunLoop", () => {
     const priority = harness.provider.starts[0]!.spec.priority!;
     const steer = selectSteer(
       harness.state,
-      chatMessage("steered-chat", "thread:thread-1"),
+      chatMessage("steered-chat", "thread:thread-1", "steer"),
     );
     const steering = harness.execution.steer(
       steer.groupId,
@@ -1998,7 +2004,7 @@ describe("RunLoop", () => {
 
     const otherInboxChat = selectSteer(
       harness.state,
-      chatMessage("urgent-chat", "thread:thread-2"),
+      chatMessage("urgent-chat", "thread:thread-2", "steer"),
     );
     await harness.execution.steer(
       otherInboxChat.groupId,
@@ -2021,6 +2027,92 @@ describe("RunLoop", () => {
     harness.state.close();
   });
 
+  it.each([undefined, "queue"] as const)(
+    "queues conversation messages with deliveryMode=%s without preempting or calling provider.steer()",
+    async (deliveryMode) => {
+      const harness = createHarness();
+      const first = new FakeRun();
+      const second = new FakeRun();
+      harness.provider.runs.push(first, second);
+      enqueue(harness.state, message("active-turn", "room:room-1"));
+
+      harness.execution.start();
+      await vi.waitFor(() => expect(first.waitCalls).toBe(1));
+      const priority = harness.provider.starts[0]!.spec.priority!;
+      expect(priority.value).toBe(runPriorities.follow_up);
+
+      const queued = selectSteer(
+        harness.state,
+        chatMessage("queued-chat", "room:room-1", deliveryMode),
+      );
+      await harness.execution.steer(
+        queued.groupId,
+        queued.messages,
+        new AbortController().signal,
+        "room:room-1",
+      );
+      expect(harness.provider.steers).toHaveLength(0);
+      expect(priority.value).toBe(runPriorities.follow_up);
+      expect(harness.provider.starts[0]!.spec.preemptSignal?.aborted).toBe(
+        false,
+      );
+      expect(harness.state.hasQueuedRuns()).toBe(true);
+
+      first.complete("first done");
+      await vi.waitFor(() => expect(second.waitCalls).toBe(1));
+      expect(harness.provider.starts[1]!.input).toMatchObject({
+        type: "text",
+        text: "queued-chat",
+      });
+      second.complete("queued done");
+      await harness.execution.drain({ cancelActive: false });
+      harness.state.close();
+    },
+  );
+
+  it("still steers hidden agent_runtime humanWaiting card approvals immediately", async () => {
+    const harness = createHarness();
+    const first = new FakeRun();
+    harness.provider.runs.push(first);
+    enqueue(harness.state, message("active-turn", "room:room-1"));
+
+    harness.execution.start();
+    await vi.waitFor(() => expect(first.waitCalls).toBe(1));
+    const priority = harness.provider.starts[0]!.spec.priority!;
+    const cardApproval = {
+      ...message("card-approval", "room:room-1"),
+      acceptedNotification: {
+        inboxId: "room:room-1",
+        after: "0",
+        through: "1",
+        messages: [
+          {
+            id: "card-approval-message",
+            body: "approved",
+            author: "Leo",
+            authorType: "user",
+            messageKind: "agent_runtime",
+            humanWaiting: true,
+          },
+        ],
+      },
+    } as Message;
+    const steer = selectSteer(harness.state, cardApproval);
+    await harness.execution.steer(
+      steer.groupId,
+      steer.messages,
+      new AbortController().signal,
+      "room:room-1",
+    );
+    expect(priority.value).toBe(runPriorities.chat);
+    expect(harness.provider.steers).toHaveLength(1);
+    expect(harness.state.getSteerOutcome("card-approval")).toBe("applied");
+
+    first.complete("approved and done");
+    await harness.execution.drain({ cancelActive: false });
+    harness.state.close();
+  });
+
   it("keeps a Task Run at Task priority whatever reaches it", async () => {
     const harness = createHarness(undefined, undefined, undefined, undefined, {
       kind: "alter_ego",
@@ -2036,7 +2128,10 @@ describe("RunLoop", () => {
     expect(priority.value).toBe(runPriorities.task);
     enqueue(harness.state, chatMessage("queued-chat"));
     harness.execution.notifyWorkAvailable({ workStateAlreadyFresh: true });
-    const steer = selectSteer(harness.state, chatMessage("steered-chat"));
+    const steer = selectSteer(
+      harness.state,
+      chatMessage("steered-chat", "room:room-1", "steer"),
+    );
     const steering = harness.execution.steer(
       steer.groupId,
       steer.messages,
@@ -5181,7 +5276,11 @@ const selectSteer = (state: ContextRuntimeState, value: Message) =>
   state.openSteerGroup([value]);
 
 /** A Human's Room Message as its Inbox notification. */
-const chatMessage = (messageId: string, inboxId = "room:room-1"): Message =>
+const chatMessage = (
+  messageId: string,
+  inboxId = "room:room-1",
+  deliveryMode?: "queue" | "steer",
+): Message =>
   ({
     ...message(messageId, inboxId),
     acceptedNotification: {
@@ -5195,6 +5294,7 @@ const chatMessage = (messageId: string, inboxId = "room:room-1"): Message =>
           author: "Leo",
           authorType: "user",
           messageKind: "conversation",
+          ...(deliveryMode ? { deliveryMode } : {}),
         },
       ],
     },

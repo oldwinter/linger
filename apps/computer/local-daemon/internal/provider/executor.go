@@ -153,6 +153,9 @@ type Executor struct {
 	// SubscriptionPool manages multi-subscription account failover and usage
 	// telemetry when configured; nil keeps single-account behavior.
 	SubscriptionPool *SubscriptionPool
+	// QuotaCooldown tracks account-level quota cooldowns for single-account
+	// subscription runtimes so burst dispatches fail fast during cooldown.
+	QuotaCooldown *QuotaCooldownTracker
 	// Now overrides time.Now for deterministic quota reset parsing in tests.
 	Now func() time.Time
 }
@@ -226,6 +229,9 @@ type Result struct {
 	// QuotaLimit is populated when a subscription runtime hits quota/rate limits
 	// with no healthy failover profile remaining.
 	QuotaLimit *QuotaLimitEvent
+	// CooldownBlocked reports that the operation failed fast against an active
+	// provider quota cooldown without spawning a provider subprocess.
+	CooldownBlocked bool
 	// SubscriptionProfileID names the subscription pool profile used for this run.
 	SubscriptionProfileID string
 }
@@ -401,6 +407,45 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if spec.OperationKind == "run.start" && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
 		return e.startWithSubscriptionPool(ctx, spec, emit)
 	}
+	if spec.OperationKind == "run.start" && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
+		scopeKey := quotaCooldownScopeKey(spec)
+		if active, cooling := e.QuotaCooldown.Active(scopeKey); cooling {
+			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
+			if shouldLog {
+				logger := e.Logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
+				logger.Warn("runner.quota_cooldown.active",
+					"provider", spec.Provider,
+					"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
+					"retry_after_seconds", retryAfterSec,
+					"blocked_count", blockedCount,
+				)
+			}
+			reason := FormatQuotaWaitReason(spec.Provider, active.ResetsAt)
+			resultCh := make(chan Result, 1)
+			execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
+			execution.markReady()
+			resultCh <- Result{
+				Status:          "failed",
+				FailureCode:     "rate_limited",
+				Error:           reason,
+				PublicDetail:    reason,
+				CooldownBlocked: true,
+				QuotaLimit: &QuotaLimitEvent{
+					Runtime:           spec.Provider,
+					ResetsAt:          active.ResetsAt,
+					ParsedResetTime:   active.ParsedResetTime,
+					RawMessage:        reason,
+					FallbackAvailable: false,
+				},
+			}
+			close(resultCh)
+			return execution, nil
+		}
+	}
 	return e.startSingle(ctx, spec, emit)
 }
 
@@ -417,10 +462,11 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 		if earliest, hasReset := e.SubscriptionPool.EarliestReset(spec.Provider); hasReset {
 			reason := FormatQuotaWaitReason(spec.Provider, *earliest)
 			resultCh <- Result{
-				Status:       "failed",
-				FailureCode:  "rate_limited",
-				Error:        reason,
-				PublicDetail: reason,
+				Status:          "failed",
+				FailureCode:     "rate_limited",
+				Error:           reason,
+				PublicDetail:    reason,
+				CooldownBlocked: true,
 				QuotaLimit: &QuotaLimitEvent{
 					Runtime:           spec.Provider,
 					ResetsAt:          *earliest,
@@ -501,7 +547,7 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 				event.ProfileID = currentProfile.ID
 				isQuota = true
 			} else {
-				event, isQuota = ClassifyQuotaLimit(spec.Provider, currentProfile.ID, rawErr, result.Diagnostics, e.currentTime())
+				event, isQuota = classifyQuotaFailure(spec.Provider, currentProfile.ID, result, e.currentTime())
 			}
 			if isQuota {
 				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimited(currentProfile.ID, event.ResetsAt, event.RawMessage)
@@ -1183,12 +1229,33 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			TurnID:             providerResult.TurnID,
 			PreparedParked:     providerResult.Parked,
 		}
-		if result.Status != "completed" && spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
-			if event, isQuota := ClassifyQuotaLimit(spec.Provider, "", firstNonEmpty(result.PublicDetail, result.Error), result.Diagnostics, e.currentTime()); isQuota {
+		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
+			useSingleAccountCooldown := e.QuotaCooldown != nil && (e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider))
+			if result.Status == "completed" {
+				if useSingleAccountCooldown {
+					e.QuotaCooldown.Clear(quotaCooldownScopeKey(spec))
+				}
+			} else if event, isQuota := classifyQuotaFailure(spec.Provider, "", result, e.currentTime()); isQuota {
 				result.FailureCode = "rate_limited"
 				result.QuotaLimit = &event
 				if strings.TrimSpace(result.PublicDetail) == "" {
 					result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
+				}
+				if useSingleAccountCooldown {
+					scopeKey := quotaCooldownScopeKey(spec)
+					if entered, active := e.QuotaCooldown.Record(scopeKey, event); entered {
+						logger := e.Logger
+						if logger == nil {
+							logger = slog.Default()
+						}
+						retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
+						logger.Warn("runner.quota_cooldown.entered",
+							"provider", spec.Provider,
+							"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
+							"retry_after_seconds", retryAfterSec,
+							"parsed_reset_time", active.ParsedResetTime,
+						)
+					}
 				}
 			}
 		}

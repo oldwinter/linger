@@ -162,6 +162,7 @@ const setup = async (
     fetch: feed.fetch,
     publicKey: feed.publicKey,
     checkDelayMs: 60 * 60_000,
+    idleDebounceMs: 0,
     // The test archive holds the new version marker, not a real tarball.
     extract: async (archive, directory) => {
       const app = path.join(directory, "LingerX.app");
@@ -170,7 +171,10 @@ const setup = async (
     verifyMacAppSignature: async () => {},
     ...options,
   });
-  const host = testHost([stubModule("Config"), runtime, updater], config);
+  const host = testHost([stubModule("Config"), runtime, updater], {
+    autoInstallUpdatesWhenIdle: false,
+    ...config,
+  });
   await host.start();
   const setRunning = (n: number) => {
     running = n;
@@ -2184,7 +2188,9 @@ describe("UpdaterModule deferred startup cleanup", () => {
       verifyMacAppSignature: async () => {},
       ...options,
     });
-    const host = testHost([stubModule("Config"), runtime, updater]);
+    const host = testHost([stubModule("Config"), runtime, updater], {
+      autoInstallUpdatesWhenIdle: false,
+    });
     return {
       host,
       updater,
@@ -2972,11 +2978,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 0,
     });
-    const secondHost = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      second,
-    ]);
+    const secondHost = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        second,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await secondHost.start();
     try {
       // Startup cleanup sweeps legacy .Linger-update-* while preserving verified .LingerX-update-0.17.0 in downloadDirectory.
@@ -3022,11 +3031,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 0,
     });
-    const thirdHost = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      third,
-    ]);
+    const thirdHost = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        third,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await thirdHost.start();
     try {
       await third.check();
@@ -3179,11 +3191,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         checkDelayMs: 60 * 60_000,
         cleanupDelayMs: 60 * 60_000,
       });
-      const host1 = testHost([
-        stubModule("Config"),
-        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-        run1,
-      ]);
+      const host1 = testHost(
+        [
+          stubModule("Config"),
+          { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+          run1,
+        ],
+        { autoInstallUpdatesWhenIdle: false },
+      );
       await host1.start();
       try {
         await run1.check();
@@ -3226,11 +3241,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         checkDelayMs: 60 * 60_000,
         cleanupDelayMs: 60 * 60_000,
       });
-      const host2 = testHost([
-        stubModule("Config"),
-        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-        run2,
-      ]);
+      const host2 = testHost(
+        [
+          stubModule("Config"),
+          { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+          run2,
+        ],
+        { autoInstallUpdatesWhenIdle: false },
+      );
       await host2.start();
       try {
         await run2.check();
@@ -3278,11 +3296,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         checkDelayMs: 60 * 60_000,
         cleanupDelayMs: 60 * 60_000,
       });
-      const host3 = testHost([
-        stubModule("Config"),
-        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-        run3,
-      ]);
+      const host3 = testHost(
+        [
+          stubModule("Config"),
+          { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+          run3,
+        ],
+        { autoInstallUpdatesWhenIdle: false },
+      );
       await host3.start();
       try {
         await run3.check();
@@ -3334,11 +3355,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host1 = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      run1,
-    ]);
+    const host1 = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run1,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host1.start();
     try {
       await run1.check();
@@ -3380,11 +3404,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host2 = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      run2,
-    ]);
+    const host2 = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run2,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host2.start();
     try {
       await run2.check();
@@ -3459,11 +3486,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      run,
-    ]);
+    const host = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host.start();
     try {
       await run.check();
@@ -4037,11 +4067,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      updater,
-    ]);
+    const host = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        updater,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host.start();
     await updater.check();
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.5" });
@@ -4487,6 +4520,107 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     await updater.check();
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
     await host.stop("quit");
+  });
+
+  it("auto-installs verified updates after running tasks finish and the quiet debounce window elapses", async () => {
+    const feed = release("0.18.0");
+    const { updater, host, setRunning, restarts, announced } = await setup(
+      feed,
+      { idleDebounceMs: 40 },
+      { autoInstallUpdatesWhenIdle: true },
+    );
+    try {
+      setRunning(2);
+      await updater.check();
+      expect(announced).toEqual([{ kind: "ready", version: "0.18.0" }]);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+      expect(restarts()).toBe(0);
+
+      // Tasks drop to 0 -> quiet debounce starts, must not install immediately.
+      setRunning(0);
+      expect(restarts()).toBe(0);
+
+      // A new task begins inside the debounce window -> cancels timer and stays waiting.
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      setRunning(1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(restarts()).toBe(0);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      // Once running stays 0 past the debounce window, update installs automatically.
+      setRunning(0);
+      await waitFor(() => restarts() === 1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("waits for active voice sessions before auto-installing when idle", async () => {
+    const feed = release("0.18.0");
+    let voiceIdle = false;
+    const { updater, host, restarts } = await setup(
+      feed,
+      {
+        idleDebounceMs: 15,
+        isVoiceIdle: () => voiceIdle,
+      },
+      { autoInstallUpdatesWhenIdle: true },
+    );
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(restarts()).toBe(0);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      voiceIdle = true;
+      await waitFor(() => restarts() === 1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("stays in ready when autoInstallUpdatesWhenIdle is disabled and supports live toggle, cancelWait, and force install", async () => {
+    const feed = release("0.18.0");
+    const stopTasksBeforeUpdate = vi.fn(async () => {});
+    const { updater, host, setRunning, restarts } = await setup(
+      feed,
+      {
+        idleDebounceMs: 25,
+        stopTasksBeforeUpdate,
+      },
+      { autoInstallUpdatesWhenIdle: false },
+    );
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      expect(restarts()).toBe(0);
+
+      // Enabling preference while busy queues auto-waiting without interrupting.
+      setRunning(1);
+      host.ctx.config.update({ autoInstallUpdatesWhenIdle: true });
+      updater.onAutoInstallPreferenceChanged(true);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      // Cancel wait returns to ready and prevents automatic restart when idle.
+      updater.cancelWait();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      setRunning(0);
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      expect(restarts()).toBe(0);
+
+      // Re-enabling preference arms waiting again; force-install runs immediately.
+      setRunning(1);
+      updater.onAutoInstallPreferenceChanged(true);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+      await updater.install({ force: true });
+      expect(stopTasksBeforeUpdate).toHaveBeenCalledOnce();
+      expect(restarts()).toBe(1);
+    } finally {
+      await host.stop("quit");
+    }
   });
 });
 

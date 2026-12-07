@@ -185,11 +185,22 @@ async function setup(
   return { ...view, router, runtime, queryClient, pages };
 }
 describe("Wiki directory", () => {
-  it("opens Wiki on the Profile tab and switches to the Wiki tab", async () => {
-    await setup();
+  it("opens Wiki on the Wiki tab when pages exist and switches cleanly to the Profile tab", async () => {
+    const { router } = await setup();
     expect(
       screen.queryByRole("navigation", { name: "Wiki directory" }),
     ).toBeNull();
+    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Wiki" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      screen.getByRole("heading", { name: "Wiki", level: 1 }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Profile" }));
+    expect(router.state.location.search).toBe("?tab=profile");
     expect(screen.getByRole("tab", { name: "Profile" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -204,9 +215,6 @@ describe("Wiki directory", () => {
     // The page title is Wiki; the name appears once, in the details card.
     const name = within(details).getByRole("heading", { level: 2 }).textContent;
     expect(screen.getAllByRole("heading", { name })).toHaveLength(1);
-    expect(
-      screen.getByRole("heading", { name: "Wiki", level: 1 }),
-    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Change cover" })).toBeNull();
     expect(screen.queryByRole("textbox", { name: "Name" })).toBeNull();
     const content = screen.getByRole("article", { name: "Profile content" });
@@ -541,7 +549,7 @@ describe("Wiki directory", () => {
   });
   it("says the Profile is being written while an Agent builds it", async () => {
     await setup(
-      "/t/tenant-northstar/library/wiki",
+      "/t/tenant-northstar/library/wiki?tab=profile",
       undefined,
       {},
       {
@@ -553,7 +561,7 @@ describe("Wiki directory", () => {
   });
   it("keeps the current Profile under the update card", async () => {
     await setup(
-      "/t/tenant-northstar/library/wiki",
+      "/t/tenant-northstar/library/wiki?tab=profile",
       undefined,
       {},
       {

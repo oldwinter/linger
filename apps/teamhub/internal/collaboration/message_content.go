@@ -30,6 +30,7 @@ var (
 // MessageContent is a validated Human Message request.
 type MessageContent struct {
 	voiceLiveTurn             *httpapi.VoiceLiveTurnMarker
+	deliveryMode              string
 	rawMessage                string
 	segments                  []httpapi.MessageSegment
 	encoded                   []byte
@@ -81,6 +82,13 @@ func NewServerHTMLCardMessageContent(summaryText, fragmentStub, renderedHTML str
 func NormalizeMessageCreateRequest(request httpapi.MessageCreateRequest) (MessageContent, error) {
 	if request.MessageKind != nil && *request.MessageKind != httpapi.Conversation {
 		return MessageContent{}, errors.New("Human messages must use conversation kind")
+	}
+	deliveryMode := string(httpapi.MessageDeliveryModeQueue)
+	if request.DeliveryMode != nil {
+		if !request.DeliveryMode.Valid() {
+			return MessageContent{}, errors.New("delivery_mode must be queue or steer")
+		}
+		deliveryMode = string(*request.DeliveryMode)
 	}
 	if request.Segments == nil {
 		return MessageContent{}, errors.New("segments are required")
@@ -178,6 +186,7 @@ func NormalizeMessageCreateRequest(request httpapi.MessageCreateRequest) (Messag
 		}
 		seenVersions[id] = struct{}{}
 	}
+	content.deliveryMode = deliveryMode
 	content.voiceLiveTurn = request.VoiceLiveTurn
 	return content, nil
 }

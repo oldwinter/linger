@@ -177,6 +177,7 @@ func (s *Service) CreateMessage(ctx context.Context, accountID, roomID string, r
 	// skills, and admitted the mentioned Actors above.
 	message, err := messagecreation.Persist(ctx, queries, messagecreation.Draft{
 		ID: messageID, TenantID: room.TenantID, RoomID: room.ID, Author: actor,
+		DeliveryMode:      content.deliveryMode,
 		Content:           messagecreation.Content{RawMessage: content.rawMessage, Segments: segments},
 		ContextMessageIDs: content.contextMessageIDs, Attachments: attachments,
 		Validated: true, Mentions: mentionTargets, SuppressMentionSignals: content.voiceLiveTurn != nil,

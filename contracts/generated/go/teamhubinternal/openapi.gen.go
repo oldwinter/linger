@@ -5346,6 +5346,12 @@ type MemoryWikiRefreshRequest struct {
 	// Date The business date the request is for: the closed date of a nightly refresh, or the date of the meeting. It scopes the refresh intent, not the sources.
 	Date openapi_types.Date `json:"date"`
 
+	// DocumentIds Optional source Document IDs to refresh incrementally without admitting unrelated sources. Mutually exclusive with capture_id.
+	DocumentIds *[]Id `json:"document_ids,omitempty"`
+
+	// PageKeys Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources. Mutually exclusive with capture_id.
+	PageKeys *[]string `json:"page_keys,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id `json:"tenant_id"`
 }

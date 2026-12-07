@@ -167,9 +167,13 @@ func (g *HTTPWikiCandidateGenerator) GenerateWikiCandidates(
 		return WikiCandidateGenerationResult{}, fmt.Errorf("%w: Wiki candidate response exceeds %d bytes", ErrRuntimeUnavailable, maxWikiCandidateResponseBytes)
 	}
 	contentType := response.Header.Get("Content-Type")
+	var remoteErrorCode string
 	if response.StatusCode != http.StatusOK && strings.HasPrefix(strings.ToLower(contentType), "application/json") {
 		var failure nodeservicesinternal.WikiRefreshCandidateErrorResponse
 		decodeErr := json.Unmarshal(body, &failure)
+		if decodeErr == nil && wikiCandidateIDPattern.MatchString(failure.Error.Code) {
+			remoteErrorCode = failure.Error.Code
+		}
 		if decodeErr == nil && failure.Error.Code == wikiComputerOfflineCode {
 			return WikiCandidateGenerationResult{}, fmt.Errorf("%w: Wiki candidate response status=%d", ErrWikiCandidateComputerOffline, response.StatusCode)
 		}
@@ -191,11 +195,20 @@ func (g *HTTPWikiCandidateGenerator) GenerateWikiCandidates(
 			if response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusRequestEntityTooLarge {
 				sentinel = ErrWikiCandidateInvalidRequest
 			}
+			if remoteErrorCode != "" {
+				return WikiCandidateGenerationResult{}, fmt.Errorf("%w: Wiki candidate response status=%d code=%q", sentinel, response.StatusCode, remoteErrorCode)
+			}
 			return WikiCandidateGenerationResult{}, fmt.Errorf("%w: Wiki candidate response status=%d", sentinel, response.StatusCode)
 		}
 	}
 	if response.StatusCode != http.StatusOK ||
 		!strings.HasPrefix(strings.ToLower(contentType), "application/json") {
+		if remoteErrorCode != "" {
+			return WikiCandidateGenerationResult{}, fmt.Errorf(
+				"%w: Wiki candidate response status=%d code=%q content_type=%q",
+				ErrRuntimeUnavailable, response.StatusCode, remoteErrorCode, contentType,
+			)
+		}
 		return WikiCandidateGenerationResult{}, fmt.Errorf(
 			"%w: Wiki candidate response status=%d content_type=%q",
 			ErrRuntimeUnavailable, response.StatusCode, contentType,

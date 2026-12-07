@@ -1012,4 +1012,156 @@ describe("VoiceCompanionPage", () => {
       await screen.findByRole("heading", { name: "Bot FM Three-Track Radio" }),
     ).toBeVisible();
   });
+
+  it("handles HTTP 500 mutation failures without leaking unhandled promise rejections and keeps privacy badge wrap-safe", async () => {
+    setLocalAiLabEnabled(true);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/voices") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            profiles: [
+              {
+                id: "voice_1",
+                name: "Host Voice",
+                role: "podcast_host",
+                durationSec: 10,
+                sampleRate: 16_000,
+                qualityScore: 92,
+                snrDb: 28,
+                createdAt: "2026-12-01T00:00:00Z",
+              },
+            ],
+            assignments: {
+              another_me: null,
+              podcast_host: "voice_1",
+              co_host: null,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/briefings/latest") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            briefing: {
+              manifest: {
+                id: "brief_err",
+                dateLabel: "Today",
+                style: "duo",
+                title: "Morning Commute Briefing",
+                totalDurationMs: 120_000,
+                generatedBy: "fallback",
+                chapters: [
+                  {
+                    index: 0,
+                    chapterId: "ch_0",
+                    title: "Top Priority",
+                    summary: "Check launch readiness.",
+                    startMs: 0,
+                    durationMs: 120_000,
+                    segments: [],
+                  },
+                ],
+              },
+              playback: {
+                kind: "paused",
+                positionMs: 0,
+                chapterIndex: 0,
+                playbackRate: 1,
+                startedAtMs: 0,
+              },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/meeting-coach/state") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1:8765",
+              llmEndpointHost: "127.0.0.1:11434",
+            },
+            quietMode: false,
+            pinnedCardIds: [],
+            windowChunkCount: 1,
+            cards: [
+              {
+                id: "card_1",
+                category: "jargon_gloss",
+                title: "ARR",
+                summary: "Annual Recurring Revenue.",
+                speaker: "Alex",
+                sourceExcerpt: "ARR grew 20%.",
+                dedupeKey: "jargon:arr",
+                confidence: 0.9,
+                createdAtMs: 1_000,
+                pinned: false,
+                origin: "deterministic",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          error: { code: "INTERNAL_ERROR", message: "Simulated 500" },
+        }),
+        { status: 500, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    try {
+      const client = createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: mockFetch,
+      });
+
+      render(
+        <QueryClientProvider client={createQueryClient()}>
+          <VoiceCompanionPage client={client} scope="error-handling-scope" />
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByRole("button", { name: "Regenerate" }),
+      ).toBeVisible();
+
+      // Top privacy badge wraps between badge text and loopback host instead of breaking a single char.
+      const privacyBadgeText = screen.getAllByText(
+        "100% Local Audio — Zero Cloud Upload",
+      )[0]!;
+      expect(privacyBadgeText.parentElement?.className).toContain(
+        "whitespace-nowrap",
+      );
+
+      // Trigger generate, playback control, coach quiet mode, and pin card 500 failures.
+      fireEvent.click(screen.getByRole("button", { name: "Regenerate" }));
+      fireEvent.click(screen.getByRole("button", { name: "1.25x" }));
+      fireEvent.click(screen.getByRole("button", { name: "Active" }));
+      fireEvent.click(screen.getByRole("button", { name: "Pin to notes" }));
+
+      expect(await screen.findAllByText("Simulated 500")).not.toHaveLength(0);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

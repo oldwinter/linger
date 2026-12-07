@@ -56,7 +56,8 @@ export function requestedVoiceModelSnapshot(
   view: VoiceModelLibraryView | undefined,
   modelId: string | undefined,
 ): RequestedVoiceModelSnapshot {
-  const model = view?.models.find((item) => item.id === modelId);
+  const models = Array.isArray(view?.models) ? view.models : [];
+  const model = models.find((item) => item.id === modelId);
   return {
     modelError: model?.error?.message ?? undefined,
     modelState: model?.state,
@@ -273,7 +274,8 @@ export function useVoiceModelActionState<
       return VOICE_MODEL_DOWNLOAD_POLL_MS;
     }
     if (
-      view?.models.some(
+      Array.isArray(view?.models) &&
+      view.models.some(
         (model) => model.state === "downloading" || model.state === "loading",
       )
     ) {

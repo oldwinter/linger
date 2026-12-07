@@ -75,6 +75,25 @@ components:
             follow-up. While another refresh runs, the response is in_progress and the meeting is not admitted:
             request it again after that refresh finishes. Without it, the refresh admits every changed source
             (the nightly refresh).
+        page_keys:
+          type: array
+          maxItems: 50
+          description: >-
+            Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from
+            their cited sources without admitting unrelated sources. Mutually exclusive with capture_id.
+          items:
+            type: string
+            minLength: 3
+            maxLength: 512
+            pattern: "^[a-z0-9][a-z0-9._/-]*\\.md$"
+        document_ids:
+          type: array
+          maxItems: 100
+          description: >-
+            Optional source Document IDs to refresh incrementally without admitting unrelated sources.
+            Mutually exclusive with capture_id.
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
     MemoryWikiRefreshResponse:
       type: object
       additionalProperties: false

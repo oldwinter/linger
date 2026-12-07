@@ -1030,4 +1030,52 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(errorDesk.innerHTML).not.toContain("text-app-danger");
     expect(errorDesk.innerHTML).toContain("text-(--app-status-danger-text)");
   });
+
+  it.each([
+    ["empty object", {}],
+    ["null events", { events: null, summary: null }],
+    ["empty events without summary", { events: [] }],
+  ])(
+    "renders gracefully without crashing when timelapse returns %s",
+    async (_label, malformedPayload) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server
+        .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+          makeSevenStateSnapshot(),
+        )
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/studio/timelapse",
+          () => malformedPayload,
+        );
+
+      renderStudio(runtime);
+
+      expect(await screen.findByTestId("live-studio-page")).toBeVisible();
+      expect(await screen.findByTestId("timelapse-empty-state")).toBeVisible();
+      expect(
+        screen.queryByTestId("morning-timelapse-banner"),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("renders timelapse replay safely when events are present but summary is omitted", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const valid = makeOvernightTimelapse(true);
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+        events: valid.events,
+        summary: undefined,
+      }));
+
+    renderStudio(runtime);
+
+    expect(
+      await screen.findByTestId("morning-timelapse-banner"),
+    ).toHaveTextContent("While you slept · 0h 0m active");
+    expect(await screen.findByTestId("timelapse-canvas")).toBeVisible();
+  });
 });

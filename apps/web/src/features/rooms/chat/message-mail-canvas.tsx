@@ -83,7 +83,8 @@ export function MessageMailCanvas({
               size={16}
             />
             <span className="min-w-0 flex-1 text-sm font-semibold text-app-ink [overflow-wrap:anywhere]">
-              {subject.trim() || t(chatMessages.emailNoSubject)}
+              {(typeof subject === "string" ? subject.trim() : "") ||
+                t(chatMessages.emailNoSubject)}
             </span>
             <Icon
               className={cn(
@@ -107,7 +108,7 @@ export function MessageMailCanvas({
       </div>
       <AutoHeight open={!open}>
         <p className="pt-1 text-sm text-app-muted [overflow-wrap:anywhere]">
-          {to
+          {typeof to === "string" && to.trim()
             ? t(chatMessages.emailTo, { recipients: to })
             : t(chatMessages.emailNoRecipients)}
         </p>

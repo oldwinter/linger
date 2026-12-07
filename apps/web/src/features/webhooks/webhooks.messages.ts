@@ -170,6 +170,7 @@ export const webhooksMessages = defineMessages("webhooks", {
   deliveryStatusDisabled: "Endpoint disabled",
   deliveryStatusPayloadInvalid: "Invalid payload",
   deliveryStatusDeliveryFailed: "Delivery failed",
+  deliveryStatusUnknown: "Unknown",
 
   // Delivery error troubleshooting hints
   deliveryErrorSignatureInvalid:

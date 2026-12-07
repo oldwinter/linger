@@ -31,6 +31,7 @@ export const shortcutsSettingsMessages = defineMessages("shortcutsSettings", {
   actionJump: "Jump to a room, meeting, or library place",
   actionSearchInRoom: "Search in current room",
   actionToggleActionCenter: "Toggle Action Center",
+  actionOpenSideChat: "Open a new Side Chat in the current direct chat",
   actionOpenQuickNote: "Open Quick Note from any app",
   actionCloseSidebar: "Close the active sidebar tab, or collapse the sidebar",
   actionReopenSidebar: "Reopen the last closed sidebar tab",

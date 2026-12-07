@@ -47,6 +47,7 @@ import { ChangeAccountDialog } from "./change-account-dialog";
 import { ChangeDisplayNameDialog } from "./change-display-name-dialog";
 import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
+import { DesktopUpdatesSettings } from "./desktop-updates-settings";
 import { SettingsPageHeading } from "./settings-page-heading";
 import { settingsMessages } from "./settings.messages";
 
@@ -168,6 +169,8 @@ export function AccountSettingsPage() {
       <AppearanceSettings />
 
       <DesktopNotificationsSettings accountId={accountId} />
+
+      <DesktopUpdatesSettings />
 
       <BrowserPreferencesSettings />
 

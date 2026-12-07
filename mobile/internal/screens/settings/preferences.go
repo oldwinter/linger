@@ -349,7 +349,33 @@ func (s *Screen) viewEdgeAIPreferencesCard(c *ui.Context, prefs config.AppPrefer
 			saveEdge(edge)
 		}
 
-		if backendIdx != 1 {
+		// Honest tier summary so everyday users know whether they are on the
+		// zero-download built-in instant engine or an experimental native bridge.
+		modeHintKey := "edge.prefs.mode_hint_builtin"
+		if edgeStatus.BridgeReachable {
+			modeHintKey = "edge.prefs.mode_hint_bridge_active"
+		} else if backendIdx == 2 {
+			modeHintKey = "edge.prefs.mode_hint_bridge_lab"
+		}
+		ui.Text(c, i18n.T(modeHintKey)).FontSize(11.5).TextColor(t.TextMuted)
+
+		// Keep loopback bridge URL and neural model profiles tucked out of sight
+		// in default Auto/Built-in modes until explicitly requested or connected.
+		if backendIdx == 0 && !edgeStatus.BridgeReachable {
+			advLbl := i18n.T("edge.prefs.bridge_advanced_show")
+			if s.edgeBridgeAdvancedOpen {
+				advLbl = i18n.T("edge.prefs.bridge_advanced_hide")
+			}
+			advBtn := components.CompactSecondaryButton(c, advLbl, nil, false)
+			advBtn.MinHeight(theme.TouchTarget)
+			if advBtn.Clicked() {
+				components.HapticLight()
+				s.edgeBridgeAdvancedOpen = !s.edgeBridgeAdvancedOpen
+			}
+		}
+
+		showBridgeControls := backendIdx == 2 || edgeStatus.BridgeReachable || (backendIdx == 0 && s.edgeBridgeAdvancedOpen)
+		if showBridgeControls {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 				in := ui.TextInput(c.Key("edge_bridge_url"), &s.edgeBridgeDraft).Grow(1).Basis(0).MinHeight(theme.TouchTarget).
 					Placeholder(edgemodel.DefaultLocalBridgeURL).
@@ -375,52 +401,52 @@ func (s *Screen) viewEdgeAIPreferencesCard(c *ui.Context, prefs config.AppPrefer
 				ui.Text(c, i18n.Tf("edge.prefs.bridge_fallback_hint", map[string]any{"err": edgeStatus.LastProbeErr})).
 					FontSize(11.5).TextColor(t.TextMuted)
 			}
-		}
 
-		// Curated mini-model catalog (4 on-device profiles).
-		components.InsetDivider(c, 0)
-		ui.Text(c, i18n.Tf("edge.prefs.models_title", map[string]any{"count": len(edgeStatus.Models)})).
-			FontSize(12).FontWeight(600).TextColor(t.TextMuted)
-		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			for _, prof := range edgeStatus.Models {
-				prof := prof
-				stTone := components.ToneNeutral
-				switch prof.State {
-				case edgemodel.ModelStateLoaded:
-					stTone = components.ToneSuccess
-				case edgemodel.ModelStateReady:
-					stTone = components.ToneInfo
-				case edgemodel.ModelStatePaused:
-					stTone = components.ToneWarning
-				}
-				ui.Row(c.Key("edge_m_"+string(prof.ID))).FillWidth().Padding(9, 10).Radius(11).
-					Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-						ui.Text(c, prof.DisplayName).FontSize(13).FontWeight(600).TextColor(t.Text).MaxLines(1)
-						ui.Text(c, i18n.Tf("edge.prefs.model_meta", map[string]any{
-							"id":    string(prof.ID),
-							"quant": prof.Quant,
-							"ram":   i18n.FormatMemorySize(prof.MemoryBytes),
-						})).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
-					})
-					components.StatusPill(c, i18n.StatusLabel(string(prof.State)), stTone)
-					actLbl := i18n.T("edge.prefs.load_btn")
-					if prof.State == edgemodel.ModelStateLoaded {
-						actLbl = i18n.T("edge.prefs.unload_btn")
+			// Curated bridge model profiles (only surfaced alongside bridge controls).
+			components.InsetDivider(c, 0)
+			ui.Text(c, i18n.Tf("edge.prefs.models_title", map[string]any{"count": len(edgeStatus.Models)})).
+				FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				for _, prof := range edgeStatus.Models {
+					prof := prof
+					stTone := components.ToneNeutral
+					switch prof.State {
+					case edgemodel.ModelStateLoaded:
+						stTone = components.ToneSuccess
+					case edgemodel.ModelStateReady:
+						stTone = components.ToneInfo
+					case edgemodel.ModelStatePaused:
+						stTone = components.ToneWarning
 					}
-					actBtn := components.CompactSecondaryButton(c, actLbl, nil, false)
-					actBtn.MinHeight(theme.TouchTarget)
-					if actBtn.Clicked() && s.deps.Store != nil {
-						components.HapticLight()
+					ui.Row(c.Key("edge_m_"+string(prof.ID))).FillWidth().Padding(9, 10).Radius(11).
+						Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+							ui.Text(c, prof.DisplayName).FontSize(13).FontWeight(600).TextColor(t.Text).MaxLines(1)
+							ui.Text(c, i18n.Tf("edge.prefs.model_meta", map[string]any{
+								"id":    string(prof.ID),
+								"quant": prof.Quant,
+								"ram":   i18n.FormatMemorySize(prof.MemoryBytes),
+							})).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+						})
+						components.StatusPill(c, i18n.StatusLabel(string(prof.State)), stTone)
+						actLbl := i18n.T("edge.prefs.load_btn")
 						if prof.State == edgemodel.ModelStateLoaded {
-							_ = s.deps.Store.UnloadEdgeModel(prof.ID)
-						} else if err := s.deps.Store.LoadEdgeModel(prof.ID); err != nil {
-							s.prefsError = api.PresentError(err)
+							actLbl = i18n.T("edge.prefs.unload_btn")
 						}
-					}
-				})
-			}
-		})
+						actBtn := components.CompactSecondaryButton(c, actLbl, nil, false)
+						actBtn.MinHeight(theme.TouchTarget)
+						if actBtn.Clicked() && s.deps.Store != nil {
+							components.HapticLight()
+							if prof.State == edgemodel.ModelStateLoaded {
+								_ = s.deps.Store.UnloadEdgeModel(prof.ID)
+							} else if err := s.deps.Store.LoadEdgeModel(prof.ID); err != nil {
+								s.prefsError = api.PresentError(err)
+							}
+						}
+					})
+				}
+			})
+		}
 
 		// Memory, Battery & Thermal Guardrails.
 		components.InsetDivider(c, 0)

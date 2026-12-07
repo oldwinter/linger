@@ -583,8 +583,10 @@ func ReadTask(ctx context.Context, queries *store.Queries, taskID string) (TaskV
 
 func taskActivity(fact Fact) TaskActivity {
 	var payload struct {
-		Delivery         string `json:"delivery"`
-		PendingApprovals int    `json:"pending_approvals"`
+		Delivery            string `json:"delivery"`
+		PendingApprovals    int    `json:"pending_approvals"`
+		InterruptAutoResume bool   `json:"interrupt_auto_resume"`
+		QuotaAutoResume     bool   `json:"quota_auto_resume"`
 	}
 	_ = json.Unmarshal(fact.Payload, &payload)
 	activity := TaskActivity{At: fact.CreatedAt, Kind: fact.ExecutionStatus, Summary: fact.ExecutionStatus}
@@ -593,10 +595,18 @@ func taskActivity(fact Fact) TaskActivity {
 		activity.Kind, activity.Summary = "started", "Task created and started"
 	case fact.ReasonCode == TaskInputMetaMessage:
 		activity.Kind, activity.Summary = "message", "Meta message "+payload.Delivery
+	case fact.ReasonCode == TaskInputSystem && payload.InterruptAutoResume:
+		activity.Kind, activity.Summary = "interrupt_auto_resume", "interrupted task auto-resumed "+payload.Delivery
+	case fact.ReasonCode == TaskInputSystem && payload.QuotaAutoResume:
+		activity.Kind, activity.Summary = "quota_auto_resume", "quota task auto-resumed "+payload.Delivery
 	case fact.ReasonCode == TaskInputSystem:
 		activity.Kind, activity.Summary = "approval_result", "approval result "+payload.Delivery
 	case fact.ReasonCode == TaskInputSubscriptionEvent:
 		activity.Kind, activity.Summary = "subscription_event", "subscribed thread update "+payload.Delivery
+	case fact.ExecutionStatus == "idle" && fact.ReasonCode == InterruptStopReasonCode:
+		activity.Kind, activity.Summary = "interrupted_for_recovery", "interrupted by update or restart; waiting to auto-resume"
+	case fact.ExecutionStatus == "idle" && fact.ReasonCode == InterruptResumeLimitReasonCode:
+		activity.Kind, activity.Summary = "interrupt_resume_limit_reached", "paused after reaching automatic recovery limit"
 	case fact.ExecutionStatus == "idle":
 		activity.Summary = "turn finished and reported"
 	case fact.ExecutionStatus == "waiting_for_approval":

@@ -2199,6 +2199,12 @@ paths:
     $ref: '../paths/room-run-control.yaml#/backgroundTasks'
   /v0/rooms/{roomId}/background-tasks/{taskId}/cancel:
     $ref: '../paths/room-run-control.yaml#/cancelBackgroundTask'
+  /v0/rooms/{roomId}/queued-messages:
+    $ref: '../paths/room-run-control.yaml#/queuedMessages'
+  /v0/rooms/{roomId}/queued-messages/{messageId}/steer:
+    $ref: '../paths/room-run-control.yaml#/steerQueuedMessage'
+  /v0/rooms/{roomId}/queued-messages/{messageId}/cancel:
+    $ref: '../paths/room-run-control.yaml#/cancelQueuedMessage'
   /v0/rooms/{roomId}/work-items:
     parameters:
       - $ref: '#/components/parameters/RoomId'

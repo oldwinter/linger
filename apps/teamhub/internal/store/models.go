@@ -1580,6 +1580,7 @@ type Message struct {
 	HumanWaiting            bool               `json:"human_waiting"`
 	Continues               bool               `json:"continues"`
 	TeamProtocolSnapshot    []byte             `json:"team_protocol_snapshot"`
+	DeliveryMode            string             `json:"delivery_mode"`
 }
 
 type MessageCard struct {

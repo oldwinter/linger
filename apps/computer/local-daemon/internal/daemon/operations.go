@@ -120,10 +120,21 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 			result.FailureCode = "byok_authentication_failed"
 		}
 	}
-	slog.Info("runner.operation.finished", "operation_id", command.OperationID, "kind", spec.OperationKind,
+	finishLogArgs := []any{
+		"operation_id", command.OperationID, "kind", spec.OperationKind,
 		"provider", spec.Provider, "status", terminalType, "provider_status", result.Status,
 		"scheduler_yield_requested", yieldRequested, "failure_code", result.FailureCode,
-		"error", receiptReason(redact.Text(result.Error)))
+		"error", receiptReason(redact.Text(result.Error)),
+	}
+	if result.QuotaLimit != nil {
+		retryAfterSec := max(int64(0), int64(time.Until(result.QuotaLimit.ResetsAt).Round(time.Second)/time.Second))
+		finishLogArgs = append(finishLogArgs,
+			"cooldown_until", result.QuotaLimit.ResetsAt.UTC().Format(time.RFC3339),
+			"retry_after_seconds", retryAfterSec,
+			"cooldown_blocked", result.CooldownBlocked,
+		)
+	}
+	slog.Info("runner.operation.finished", finishLogArgs...)
 	includeDetail := d.runtimeFailureDetail.Load()
 	includeQuotaMetadata := d.quotaLimitMetadata.Load()
 	payload := terminalPayloadForWithQuota(spec, result, includeDetail, includeQuotaMetadata, canonicalUsageProviderFeatures)
