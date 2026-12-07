@@ -91,6 +91,7 @@ import { MobileCompanionModule } from "./mobile-companion.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { openWithXdg } from "./open-url.js";
+import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
 import { QuickNoteModule } from "./quick-note.js";
@@ -900,6 +901,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     sessionCookie: webSessionCookie,
   });
   mobileCompanionRef.current = mobileCompanion;
+  const pinnedCards = new PinnedCardsModule();
   const modules: Module[] = [
     {
       name: "Config",
@@ -954,6 +956,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
     }),
+    pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),
       sessionCookie: webSessionCookie,
@@ -994,6 +997,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       screenRecall,
       piPrewarmer,
       mobileCompanion,
+      pinnedCards,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
         openPath: (directoryPath) => shell.openPath(directoryPath),

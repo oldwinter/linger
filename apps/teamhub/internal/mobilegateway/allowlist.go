@@ -161,6 +161,11 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/local-computers/:/privacy-router"},
 	{"PATCH", "/v0/tenants/:/local-computers/:/privacy-router/policy"},
 	{"POST", "/v0/tenants/:/local-computers/:/privacy-router/decisions/:"},
+	// Personal Pinned Live Cards synced between Web, Desktop, and Mobile companion.
+	{"GET", "/v0/tenants/:/pinned-widgets"},
+	{"POST", "/v0/tenants/:/pinned-widgets"},
+	{"PATCH", "/v0/tenants/:/pinned-widgets/:"},
+	{"DELETE", "/v0/tenants/:/pinned-widgets/:"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {

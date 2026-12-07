@@ -6967,6 +6967,53 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/pinned-widgets": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List the signed-in Human's pinned live cards in a Tenant.
+     * @description Returns up to 20 active pinned live cards owned by the authenticated Human Actor in the specified Tenant, ordered newest first, together with cloud and Desktop floating window capacity limits.
+     */
+    get: operations["listPinnedWidgets"];
+    put?: never;
+    /**
+     * Pin an interactive chat HTML card for Web, Desktop, and Mobile sync.
+     * @description Saves a personal pinned live card linked to a conversation Message the caller can read. Enforces a maximum of 20 active cards per owner, 3 desktop-pinned floating windows per owner, a 128 KiB UTF-8 ceiling on html_fragment, and secret scanning on summary_json.
+     */
+    post: operations["createPinnedWidget"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove a pinned live card owned by the signed-in Human. */
+    delete: operations["deletePinnedWidget"];
+    options?: never;
+    head?: never;
+    /** Update metadata, size preset, summary, or Desktop pin state of a pinned live card. */
+    patch: operations["updatePinnedWidget"];
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -15088,6 +15135,67 @@ export interface components {
       reply_audio_base64?: string;
       content_type?: string;
       friendly_status_message?: string;
+    };
+    /**
+     * @description Semantic tone hint for a structured companion widget metric.
+     * @enum {string}
+     */
+    PinnedWidgetMetricTone: "neutral" | "positive" | "warning" | "danger";
+    PinnedWidgetSummaryMetric: {
+      /** @description Short metric label without sensitive plaintext. */
+      label: string;
+      /** @description Formatted metric value without sensitive plaintext. */
+      value: string;
+      tone?: components["schemas"]["PinnedWidgetMetricTone"];
+    };
+    /** @description Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext. */
+    PinnedWidgetSummary: {
+      headline?: string;
+      metrics?: components["schemas"]["PinnedWidgetSummaryMetric"][];
+      updated_label?: string;
+    };
+    /**
+     * @description Floating window and companion card size preset.
+     * @enum {string}
+     */
+    PinnedWidgetSizePreset: "compact" | "medium" | "wide";
+    PinnedWidget: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      source_room_id: components["schemas"]["Id"];
+      source_message_id: components["schemas"]["Id"];
+      title: string;
+      /** @description Sandboxed HTML/SVG fragment capped at 128 KiB UTF-8 bytes. */
+      html_fragment: string;
+      summary_json: components["schemas"]["PinnedWidgetSummary"];
+      size_preset: components["schemas"]["PinnedWidgetSizePreset"];
+      desktop_pinned: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    PinnedWidgetListResponse: {
+      items: components["schemas"]["PinnedWidget"][];
+      max_widgets: number;
+      max_desktop_pinned: number;
+      desktop_pinned_count: number;
+    };
+    CreatePinnedWidgetRequest: {
+      source_room_id: components["schemas"]["Id"];
+      source_message_id: components["schemas"]["Id"];
+      title: string;
+      html_fragment: string;
+      summary_json?: components["schemas"]["PinnedWidgetSummary"];
+      size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
+      desktop_pinned?: boolean;
+    };
+    UpdatePinnedWidgetRequest: {
+      title?: string;
+      size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
+      desktop_pinned?: boolean;
+      summary_json?: components["schemas"]["PinnedWidgetSummary"];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -27685,6 +27793,134 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listPinnedWidgets: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Active pinned live cards for the signed-in Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedWidgetListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createPinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreatePinnedWidgetRequest"];
+      };
+    };
+    responses: {
+      /** @description Pinned live card created. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedWidget"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Structured summary_json was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  deletePinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Pinned live card deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdatePinnedWidgetRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated pinned live card. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedWidget"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Structured summary_json was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
 }

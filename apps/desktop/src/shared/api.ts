@@ -27,6 +27,24 @@ import type {
   MobileCompanionCommand,
   MobileCompanionState,
 } from "./mobile-companion.js";
+import type {
+  DesktopPinnedCardOpenRequest,
+  DesktopPinnedCardOpenResult,
+  DesktopPinnedCardState,
+  DesktopPinnedCardUpdatePatch,
+  DesktopPinnedCardWindowView,
+  DesktopPinnedCardsApi,
+  PinnedCardSizePreset,
+} from "./pinned-cards.js";
+export type {
+  DesktopPinnedCardOpenRequest,
+  DesktopPinnedCardOpenResult,
+  DesktopPinnedCardState,
+  DesktopPinnedCardUpdatePatch,
+  DesktopPinnedCardWindowView,
+  DesktopPinnedCardsApi,
+  PinnedCardSizePreset,
+};
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 
@@ -448,6 +466,8 @@ export interface LingerDesktopApi {
   };
   readonly ambientSentinel?: DesktopAmbientSentinelApi;
   readonly screenRecall?: DesktopScreenRecallApi;
+  // Isolated zero-preload floating windows for personal pinned live cards (max 3).
+  readonly pinnedCards?: DesktopPinnedCardsApi;
 }
 
 export interface DesktopAmbientSentinelApi {
@@ -653,4 +673,10 @@ export const IPC = {
   screenRecallResume: "screen-recall.resume",
   screenRecallDeleteLastHour: "screen-recall.delete-last-hour",
   screenRecallDeleteRecord: "screen-recall.delete-record",
+  pinnedCardsList: "pinned-cards.list",
+  pinnedCardsOpen: "pinned-cards.open",
+  pinnedCardsUpdate: "pinned-cards.update",
+  pinnedCardsClose: "pinned-cards.close",
+  pinnedCardsCloseAll: "pinned-cards.close-all",
+  pinnedCardsStateEvent: "pinned-cards.state.event",
 } as const;

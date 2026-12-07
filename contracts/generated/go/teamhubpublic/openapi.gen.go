@@ -5396,6 +5396,51 @@ func (e PhonePlatform) Valid() bool {
 	}
 }
 
+// Defines values for PinnedWidgetMetricTone.
+const (
+	Danger   PinnedWidgetMetricTone = "danger"
+	Neutral  PinnedWidgetMetricTone = "neutral"
+	Positive PinnedWidgetMetricTone = "positive"
+	Warning  PinnedWidgetMetricTone = "warning"
+)
+
+// Valid indicates whether the value is a known member of the PinnedWidgetMetricTone enum.
+func (e PinnedWidgetMetricTone) Valid() bool {
+	switch e {
+	case Danger:
+		return true
+	case Neutral:
+		return true
+	case Positive:
+		return true
+	case Warning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PinnedWidgetSizePreset.
+const (
+	Compact PinnedWidgetSizePreset = "compact"
+	Medium  PinnedWidgetSizePreset = "medium"
+	Wide    PinnedWidgetSizePreset = "wide"
+)
+
+// Valid indicates whether the value is a known member of the PinnedWidgetSizePreset enum.
+func (e PinnedWidgetSizePreset) Valid() bool {
+	switch e {
+	case Compact:
+		return true
+	case Medium:
+		return true
+	case Wide:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PrivacyDecisionSubmitRequestChoice.
 const (
 	Abort               PrivacyDecisionSubmitRequestChoice = "abort"
@@ -9782,6 +9827,25 @@ type CreateMobileRelayNodeRequest struct {
 
 	// Url ws or wss origin of a Relay node, such as ws://203.0.113.7:7787. Plain ws is allowed: the session through it is end-to-end encrypted.
 	Url string `json:"url"`
+}
+
+// CreatePinnedWidgetRequest defines model for CreatePinnedWidgetRequest.
+type CreatePinnedWidgetRequest struct {
+	DesktopPinned *bool  `json:"desktop_pinned,omitempty"`
+	HtmlFragment  string `json:"html_fragment"`
+
+	// SizePreset Floating window and companion card size preset.
+	SizePreset *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
+
+	// SourceMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceMessageId Id `json:"source_message_id"`
+
+	// SourceRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceRoomId Id `json:"source_room_id"`
+
+	// SummaryJson Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext.
+	SummaryJson *PinnedWidgetSummary `json:"summary_json,omitempty"`
+	Title       string               `json:"title"`
 }
 
 // CreateRoomHistoryShare defines model for CreateRoomHistoryShare.
@@ -14501,6 +14565,71 @@ type PhonePushPreferences struct {
 	WhenActive bool `json:"when_active"`
 }
 
+// PinnedWidget defines model for PinnedWidget.
+type PinnedWidget struct {
+	CreatedAt     time.Time `json:"created_at"`
+	DesktopPinned bool      `json:"desktop_pinned"`
+
+	// HtmlFragment Sandboxed HTML/SVG fragment capped at 128 KiB UTF-8 bytes.
+	HtmlFragment string `json:"html_fragment"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId Id `json:"owner_actor_id"`
+
+	// SizePreset Floating window and companion card size preset.
+	SizePreset PinnedWidgetSizePreset `json:"size_preset"`
+
+	// SourceMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceMessageId Id `json:"source_message_id"`
+
+	// SourceRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceRoomId Id `json:"source_room_id"`
+
+	// SummaryJson Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext.
+	SummaryJson PinnedWidgetSummary `json:"summary_json"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId  Id        `json:"tenant_id"`
+	Title     string    `json:"title"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// PinnedWidgetListResponse defines model for PinnedWidgetListResponse.
+type PinnedWidgetListResponse struct {
+	DesktopPinnedCount int            `json:"desktop_pinned_count"`
+	Items              []PinnedWidget `json:"items"`
+	MaxDesktopPinned   int            `json:"max_desktop_pinned"`
+	MaxWidgets         int            `json:"max_widgets"`
+}
+
+// PinnedWidgetMetricTone Semantic tone hint for a structured companion widget metric.
+type PinnedWidgetMetricTone string
+
+// PinnedWidgetSizePreset Floating window and companion card size preset.
+type PinnedWidgetSizePreset string
+
+// PinnedWidgetSummary Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext.
+type PinnedWidgetSummary struct {
+	Headline     *string                      `json:"headline,omitempty"`
+	Metrics      *[]PinnedWidgetSummaryMetric `json:"metrics,omitempty"`
+	UpdatedLabel *string                      `json:"updated_label,omitempty"`
+}
+
+// PinnedWidgetSummaryMetric defines model for PinnedWidgetSummaryMetric.
+type PinnedWidgetSummaryMetric struct {
+	// Label Short metric label without sensitive plaintext.
+	Label string `json:"label"`
+
+	// Tone Semantic tone hint for a structured companion widget metric.
+	Tone *PinnedWidgetMetricTone `json:"tone,omitempty"`
+
+	// Value Formatted metric value without sensitive plaintext.
+	Value string `json:"value"`
+}
+
 // PocketNote defines model for PocketNote.
 type PocketNote struct {
 	// Date Calendar day in the TeamHub process time zone (TZ) that owns one Pocket Note page.
@@ -16718,6 +16847,18 @@ type UnifiedDocumentVersionRef struct {
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
+}
+
+// UpdatePinnedWidgetRequest defines model for UpdatePinnedWidgetRequest.
+type UpdatePinnedWidgetRequest struct {
+	DesktopPinned *bool `json:"desktop_pinned,omitempty"`
+
+	// SizePreset Floating window and companion card size preset.
+	SizePreset *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
+
+	// SummaryJson Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext.
+	SummaryJson *PinnedWidgetSummary `json:"summary_json,omitempty"`
+	Title       *string              `json:"title,omitempty"`
 }
 
 // UpdateRoomSidebarOrganizationRequest defines model for UpdateRoomSidebarOrganizationRequest.
@@ -19263,6 +19404,12 @@ type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest
 
 // RefreshPersonalWikiJSONRequestBody defines body for RefreshPersonalWiki for application/json ContentType.
 type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest
+
+// CreatePinnedWidgetJSONRequestBody defines body for CreatePinnedWidget for application/json ContentType.
+type CreatePinnedWidgetJSONRequestBody = CreatePinnedWidgetRequest
+
+// UpdatePinnedWidgetJSONRequestBody defines body for UpdatePinnedWidget for application/json ContentType.
+type UpdatePinnedWidgetJSONRequestBody = UpdatePinnedWidgetRequest
 
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest

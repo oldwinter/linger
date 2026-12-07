@@ -430,5 +430,10 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v1/voice-companion/meeting-coach/state", httpapi.GetVoiceCompanionMeetingCoachStateParams{}, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/meeting-coach/mode", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/meeting-coach/cards/:cardId/pin", nil, session, a.proxyVoiceCompanionRoute),
+		// Personal Pinned Live Cards (#06-A).
+		route(http.MethodGet, "/v0/tenants/:tenantId/pinned-widgets", nil, session, a.listPinnedWidgets),
+		route(http.MethodPost, "/v0/tenants/:tenantId/pinned-widgets", nil, session, a.createPinnedWidget),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/pinned-widgets/:widgetId", nil, session, a.updatePinnedWidget),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/pinned-widgets/:widgetId", nil, session, a.deletePinnedWidget),
 	}
 }

@@ -1988,6 +1988,10 @@ describe("CompanionGateway end-to-end", () => {
         "POST",
         "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/decisions/dec_1",
       ],
+      ["GET", "/v0/tenants/ten_1/pinned-widgets"],
+      ["POST", "/v0/tenants/ten_1/pinned-widgets"],
+      ["PATCH", "/v0/tenants/ten_1/pinned-widgets/pw_1"],
+      ["DELETE", "/v0/tenants/ten_1/pinned-widgets/pw_1"],
     ];
 
     for (const [method, allowedPath] of allowedTop3) {

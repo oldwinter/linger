@@ -59,6 +59,8 @@ tags:
     description: Phones paired with this computer through the Mobile Gateway.
   - name: Local AI Lab
     description: Local model Silicon Leaderboard, Compute Mesh, Privacy Airlock, Hybrid Router, Model Arena, LoRA Forge, and Offline Voice Companion.
+  - name: Pinned Widgets
+    description: Human-private pinned live chat cards synced across Web, Desktop floating windows, and Mobile companion widgets.
 security:
   - sessionCookie: []
 paths:
@@ -6666,6 +6668,10 @@ paths:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/liveStudioTimelapse'
   /v0/tenants/{tenantId}/quick-ask:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/tenantQuickAsk'
+  /v0/tenants/{tenantId}/pinned-widgets:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidgets'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidget'
 components:
   schemas:
     VoiceLiveClientEvent:
