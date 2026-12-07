@@ -43,6 +43,9 @@ interface LocalServerStatusReader extends Module {
     location: { path: string };
     phase: string;
     step?: string;
+    installerStage?: string;
+    errorCode?: string;
+    errorCauseCode?: string;
     message?: string;
     origin?: string;
   };
