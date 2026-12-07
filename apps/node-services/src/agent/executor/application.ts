@@ -759,7 +759,7 @@ export const createAgentManagerApplication = (
             )
           ).has_pending_work
         : true,
-    restoreConcurrency: 2,
+    restoreConcurrency: 10,
     parseRuntime: parseRuntimeSettings,
     executorServices: {
       activator: runtimeActivator,

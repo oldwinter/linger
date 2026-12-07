@@ -12,8 +12,10 @@ import (
 )
 
 // defaultContextDispatchLimit caps how many queued Runner Gateway commands run
-// at once across all execution Contexts of one connection.
-const defaultContextDispatchLimit = 8
+// at once across all execution Contexts of one connection (per-Context order
+// stays strictly FIFO). Local inference engines enforce their own lower caps
+// (for example oMLX --max-concurrent-requests 2 on 24 GiB Macs).
+const defaultContextDispatchLimit = 40
 
 // commandDispatcher runs one connection's Context-scoped Runner Gateway
 // commands. Commands of one execution Context run FIFO on a single worker, so

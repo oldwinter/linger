@@ -641,6 +641,14 @@ func TestContextViewFailureIsNotConnectionFatal(t *testing.T) {
 	}
 }
 
+func TestDefaultContextDispatchLimitIs40(t *testing.T) {
+	dispatcher := newCommandDispatcher(t.Context(), nil, 0)
+	defer dispatcher.cancel()
+	if got := cap(dispatcher.slots); got != 40 {
+		t.Fatalf("default commandDispatcher slot capacity = %d, want 40", got)
+	}
+}
+
 func eventually(t *testing.T, what string, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
