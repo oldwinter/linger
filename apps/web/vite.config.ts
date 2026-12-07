@@ -10,8 +10,6 @@ const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
 const defaultAllowedDevHosts = ["127.0.0.1"];
 
 const roomChatEntrySuffix = "/src/features/rooms/chat/room-chat.tsx";
-const isolatedHeavyAppModulePattern =
-  /[\\/]src[\\/](?:components[\\/](?:read-only-blocknote-document|knowledge-reading-extension)|features[\\/](?:herdr-core|system-monitor|rooms[\\/](?:documents[\\/](?!document-(?:route|editor)-preload|document-clipboard-link)|chat[\\/](?:message-mail-canvas|inline-mermaid-block|voice-mode[\\/](?:voice-mode-transport|live[\\/]voice-live-transport))|files[\\/](?:office-preview-|pdf-preview-|data-preview-|artifact-content-renderer\.)|pocket-notes[\\/]pocket-note-(?:editor|panel)|runtime-status[\\/]runtime-(?:activity-path-view|tool-presentation)|task-sidebar[\\/](?:room-task-sidebar|task-sidebar|adapters[\\/])|voice-control[\\/](?:voice-listener-connection|voice-media-connection|recording-questions|voice-focus-surface)|mermaid-|agent-creation-progress|room-work-page)|wiki[\\/]wiki-(?:home|preview|profile)-page|wiki[\\/]wiki-working-card|memory[\\/](?:meeting-page|meetings-panel|wiki-graph-daily-panel)))|\.css$/;
 
 interface ModuleGraphContext {
   getModuleInfo(
@@ -292,33 +290,29 @@ export default defineConfig(({ command, mode }) => {
                 test: /\.messages\.ts$/,
               },
               {
+                includeDependenciesRecursively: false,
+                minShareCount: 2,
+                minSize: 0,
+                name: "workspace-shared",
+                priority: 56,
+                test: /[\\/]packages[\\/]/,
+              },
+              {
                 minShareCount: 2,
                 name: "shared-vendor",
                 priority: 55,
                 test: /[\\/]node_modules[\\/]/,
               },
+              // Keep lazy-feature splitting under Rolldown's native acyclic
+              // chunker (manual `feature-*-shared` merging created circular
+              // static chunk graphs and top-level TDZ crashes).
               {
                 entriesAware: true,
-                entriesAwareMergeThreshold: 24_000,
+                includeDependenciesRecursively: false,
                 minShareCount: 2,
                 name: "shared-ui",
                 priority: 50,
                 test: /[\\/]src[\\/](components[\\/]ui|lib|i18n|features[\\/]teamhub)[\\/]/,
-              },
-              {
-                entriesAware: true,
-                entriesAwareMergeThreshold: 24_000,
-                minShareCount: 2,
-                minSize: 20_000,
-                name: (moduleId) => {
-                  if (isolatedHeavyAppModulePattern.test(moduleId)) return null;
-                  const match = /[\\/]src[\\/]features[\\/]([^\\/]+)[\\/]/.exec(
-                    moduleId,
-                  );
-                  if (!match) return null;
-                  return `feature-${match[1]}-shared`;
-                },
-                priority: 40,
               },
             ],
           },

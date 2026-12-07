@@ -127,4 +127,102 @@ describe("Vite build configuration", () => {
       );
     },
   );
+
+  it("emits an acyclic static JavaScript chunk graph for the production bundle", async () => {
+    const config = viteConfig({ command: "build", mode: "production" });
+    const result = await build({
+      ...config,
+      configFile: false,
+      logLevel: "silent",
+      mode: "production",
+      build: {
+        ...config.build,
+        cssMinify: false,
+        manifest: false,
+        write: false,
+      },
+    });
+    if (!("output" in result)) {
+      throw new Error("Expected a single build output");
+    }
+
+    const chunks = result.output.filter(
+      (
+        output,
+      ): output is Extract<(typeof result.output)[number], { type: "chunk" }> =>
+        output.type === "chunk" && /\.m?js$/i.test(output.fileName),
+    );
+    expect(chunks.length).toBeGreaterThan(0);
+
+    const cycles = findStronglyConnectedCycles(
+      new Map(chunks.map((chunk) => [chunk.fileName, chunk.imports])),
+    );
+    expect(
+      cycles,
+      "Production static JS chunks must remain acyclic to prevent top-level TDZ crashes.",
+    ).toEqual([]);
+
+    const sectionsChunks = chunks
+      .filter((chunk) =>
+        Object.keys(chunk.modules).some((moduleId) =>
+          moduleId
+            .split("\\")
+            .join("/")
+            .endsWith("packages/knowledge-format/src/sections.ts"),
+        ),
+      )
+      .map((chunk) => chunk.fileName);
+    expect(sectionsChunks.length).toBeGreaterThan(0);
+    for (const fileName of sectionsChunks) {
+      expect(fileName).not.toMatch(/feature-.*-shared/);
+    }
+  });
 });
+
+function findStronglyConnectedCycles(
+  adjacency: ReadonlyMap<string, readonly string[]>,
+): string[][] {
+  let nextIndex = 0;
+  const indices = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const cycles: string[][] = [];
+
+  const strongConnect = (node: string) => {
+    const index = nextIndex;
+    nextIndex += 1;
+    indices.set(node, index);
+    lowlink.set(node, index);
+    stack.push(node);
+    onStack.add(node);
+
+    for (const neighbor of adjacency.get(node) ?? []) {
+      if (!adjacency.has(neighbor)) continue;
+      if (!indices.has(neighbor)) {
+        strongConnect(neighbor);
+        lowlink.set(node, Math.min(lowlink.get(node)!, lowlink.get(neighbor)!));
+      } else if (onStack.has(neighbor)) {
+        lowlink.set(node, Math.min(lowlink.get(node)!, indices.get(neighbor)!));
+      }
+    }
+
+    if (lowlink.get(node) === indices.get(node)) {
+      const component: string[] = [];
+      while (true) {
+        const member = stack.pop()!;
+        onStack.delete(member);
+        component.push(member);
+        if (member === node) break;
+      }
+      if (component.length > 1) {
+        cycles.push(component.sort());
+      }
+    }
+  };
+
+  for (const node of [...adjacency.keys()].sort()) {
+    if (!indices.has(node)) strongConnect(node);
+  }
+  return cycles;
+}
