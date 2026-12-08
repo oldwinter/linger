@@ -10,10 +10,10 @@ tidy:
 	go mod tidy
 
 fmt:
-	gofmt -w cmd corebridge internal
+	gofmt -w cmd internal corebridge
 
 fmt-check:
-	@unformatted="$$(gofmt -l cmd corebridge internal)"; \
+	@unformatted="$$(gofmt -l cmd internal corebridge)"; \
 	if [ -n "$$unformatted" ]; then \
 		echo "The following Mobile Go files are not gofmt-formatted:"; \
 		printf '%s\n' "$$unformatted"; \

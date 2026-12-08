@@ -312,7 +312,9 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: mobile-hybrid-gradle-${{ runner.os }}-${{ hashFiles('mobile/android/gradle/libs.versions.toml', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
-          restore-keys: mobile-hybrid-gradle-${{ runner.os }}-
+          restore-keys: |
+            mobile-hybrid-gradle-${{ runner.os }}-
+            mobile-gradle-${{ runner.os }}-
       - name: Install Android SDK platform, build-tools, NDK & CMake
         run: |
           set -euo pipefail
@@ -341,7 +343,40 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+          init_script="$(mktemp /tmp/linger-gradle-mirror.XXXXXX.gradle)"
+          trap 'rm -f "$init_script"' EXIT
+          cat >"$init_script" <<'EOF'
+          beforeSettings { settings ->
+            settings.pluginManagement {
+              repositories {
+                google {
+                  content {
+                    includeGroupByRegex("com\\.android.*")
+                    includeGroupByRegex("com\\.google.*")
+                    includeGroupByRegex("androidx.*")
+                  }
+                }
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+              }
+            }
+            settings.dependencyResolutionManagement {
+              repositories {
+                google()
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+              }
+            }
+          }
+          EOF
+          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
+            -Dorg.gradle.internal.repository.max.retries=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            :app:testDebugUnitTest :app:assembleDebug
       - name: Verify APK native libraries, 16 KB zipalign, and signature
         run: |
           set -euo pipefail
