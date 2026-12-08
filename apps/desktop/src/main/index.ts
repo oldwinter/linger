@@ -489,6 +489,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ]);
       return roomStop.status === "fulfilled" ? roomStop.value : undefined;
     },
+    isVoiceIdle: () => !windows.hasVoiceWindow(),
     openExternal: (url) => shell.openExternal(url),
   });
   // The app's own macOS permissions, which the daemon asks about over stdio
@@ -669,11 +670,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     deferStartupRecovery: true,
     activeOperations: () =>
       daemon.running() +
+      daemon.modelInvokes() +
       (!app.isPackaged &&
       process.env.LINGER_TEST_BUSY_FILE &&
       existsSync(process.env.LINGER_TEST_BUSY_FILE)
         ? 1
         : 0),
+    isVoiceIdle: () => !windows.hasVoiceWindow(),
     stopActiveOperations: async () => {
       const current = config.get();
       await stopActiveRoomRunsBeforeQuit({
