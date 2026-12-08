@@ -11,12 +11,20 @@ import {
   UserEdit01Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
-import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
+import {
+  lazy,
+  type ReactNode,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ExternalAccessRequestDecisionView } from "@/features/external-channels/external-access-request-view";
 import type { VoiceRisk } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
+import { commonMessages } from "@/i18n/common.messages";
 import {
   formatLocale,
   translate,
@@ -263,6 +271,7 @@ function ApprovalDecision({
   const { now, refreshNow } = useDecisionClock(card);
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const state = decisionState(card, now);
   const isCliAction = isCliActionConfirmationCard(card);
@@ -305,13 +314,12 @@ function ApprovalDecision({
       remember?: boolean;
     },
   ) {
-    if (
-      card.expires_at !== undefined &&
-      Date.parse(card.expires_at) <= Date.now()
-    ) {
+    if (submittingRef.current) return;
+    if (isDecisionLapsed(card, Date.now())) {
       refreshNow();
       return;
     }
+    submittingRef.current = true;
     setDecisionError(null);
     setSubmitting(true);
     try {
@@ -331,6 +339,7 @@ function ApprovalDecision({
           : translate(cardsMessages.cardDecisionFailed),
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -583,7 +592,9 @@ function ApprovalDecisionActions({
               ? (cliActionPresentation?.requireSecondConfirm ?? true)
               : false
           }
-          secondConfirmCancelLabel={isCliAction ? t(words.deny) : undefined}
+          secondConfirmCancelLabel={
+            isCliAction ? t(commonMessages.cancel) : undefined
+          }
           secondConfirmLabel={
             isCliAction
               ? t(cliActionCardsMessages.secondConfirmSubmit)
@@ -601,9 +612,18 @@ function ApprovalDecisionActions({
   );
 }
 
+function isDecisionLapsed(card: DecisionMessageCard, now: number): boolean {
+  if (card.expires_at === undefined) return false;
+  const parsed = Date.parse(card.expires_at);
+  if (!Number.isFinite(parsed)) {
+    // Fail closed for Tier C CLI confirmations when expires_at is malformed.
+    return isCliActionConfirmationCard(card);
+  }
+  return parsed <= now;
+}
+
 function decisionState(card: DecisionMessageCard, now: number): DecisionState {
-  const lapsed =
-    card.expires_at !== undefined && Date.parse(card.expires_at) <= now;
+  const lapsed = isDecisionLapsed(card, now);
   if (card.kind === "runtime_permission") {
     if (card.status === "consumed") return "used";
     if (card.status === "approved") {

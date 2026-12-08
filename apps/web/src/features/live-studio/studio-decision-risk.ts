@@ -1,8 +1,13 @@
 import {
+  CLI_ACTION_CONFIRMATION_KIND,
+  cliActionAuthoritativeHeading,
   getCliActionConfirmationView,
   isCliActionConfirmationCard,
+  stripUnsafeDisplayChars,
 } from "@/features/rooms/cards/cli-action-confirmation";
+import { cliActionCardsMessages } from "@/features/rooms/cards/cli-action-confirmation.messages";
 import type { DecisionMessageCard } from "@/features/rooms/cards/room-message-card-contract";
+import type { Translate } from "@/i18n/language";
 
 import type { DecisionRiskLevel } from "./types";
 
@@ -77,13 +82,32 @@ export function classifyDecisionRisk(
   return "high";
 }
 
+export function decisionDrawerTitle(
+  card: DecisionMessageCard,
+  t: Translate,
+): string {
+  if (isCliActionConfirmationCard(card)) {
+    const cliAction = getCliActionConfirmationView(card);
+    return cliAction
+      ? cliActionAuthoritativeHeading(cliAction, t)
+      : t(cliActionCardsMessages.unknownActionTitle);
+  }
+  return stripUnsafeDisplayChars(card.title);
+}
+
 export function summarizeDecisionCard(card: DecisionMessageCard): string {
   const cliAction = getCliActionConfirmationView(card);
   if (cliAction) {
-    const header = `${cliAction.domain} · ${cliAction.action_code}`;
-    return cliAction.target_summary
-      ? `${header} — ${cliAction.target_summary}`
-      : header;
+    const clean = (value: string) =>
+      stripUnsafeDisplayChars(value).replace(/\s+/gu, " ").trim();
+    const header = `${clean(cliAction.domain)} · ${clean(cliAction.action_code)}`;
+    const summary = cliAction.target_summary
+      ? clean(cliAction.target_summary)
+      : "";
+    return summary ? `${header} — ${summary}` : header;
+  }
+  if (isCliActionConfirmationCard(card)) {
+    return CLI_ACTION_CONFIRMATION_KIND;
   }
   if (card.runtime_permission?.rationale) {
     return card.runtime_permission.rationale;

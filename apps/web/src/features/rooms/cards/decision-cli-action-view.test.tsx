@@ -17,7 +17,9 @@ import {
   CLI_ACTION_CONFIRMATION_KIND,
   type CliActionConfirmationView,
   type CliActionDecisionCard,
+  localizeCliDiffField,
   lookupCliActionCatalog,
+  sanitizeAgentRationaleText,
 } from "./cli-action-confirmation";
 import { DecisionCard, type DecisionMessageCard } from "./decision-card";
 
@@ -148,10 +150,16 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     );
     expect(rationaleEl.textContent?.endsWith("\u2026")).toBe(true);
     expect([...(rationaleEl.textContent ?? "")].length).toBe(241);
+
+    // Consecutive blank lines are collapsed to prevent vertical card stretching.
+    expect(
+      sanitizeAgentRationaleText("Line 1\n\n   \n\t\n\nLine 2\r\n\r\nLine 3"),
+    ).toBe("Line 1\nLine 2\nLine 3");
   });
 
-  it("arms 2-step confirmation with focus on safe cancel, locks voice-risk=never, and blocks can_remember", async () => {
+  it("arms 2-step confirmation with Cancel label, alert role, Escape isolation, voice-risk=never on all controls, and blocks can_remember", async () => {
     const onDecision = vi.fn().mockResolvedValue(undefined);
+    const onOuterKeyDown = vi.fn();
     const hostileCard = buildCliCard({
       action_code: "privacy.vault.purge",
       // Simulate a hostile wire payload attempting to enable Always Allow.
@@ -159,63 +167,85 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
       risk_flags: ["irreversible"],
     });
 
-    render(
-      <DecisionCard
-        card={hostileCard}
-        currentActorId={sponsor.id}
-        messageId="msg_2"
-        onDecision={onDecision}
-        roomId="room_1"
-        tenantId="tenant_1"
-      />,
-    );
+    document.addEventListener("keydown", onOuterKeyDown);
+    try {
+      render(
+        <DecisionCard
+          card={hostileCard}
+          currentActorId={sponsor.id}
+          messageId="msg_2"
+          onDecision={onDecision}
+          roomId="room_1"
+          tenantId="tenant_1"
+        />,
+      );
 
-    expect(screen.queryByText(/Always allow/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Always allow/i)).not.toBeInTheDocument();
 
-    const approveBtn = screen.getByRole("button", { name: "Clear vault" });
-    expect(approveBtn).toHaveAttribute("data-approve-tone", "danger");
-    expect(approveBtn).toHaveAttribute("data-voice-risk", "never");
+      const approveBtn = screen.getByRole("button", { name: "Clear vault" });
+      expect(approveBtn).toHaveAttribute("data-approve-tone", "danger");
+      expect(approveBtn).toHaveAttribute("data-voice-risk", "never");
 
-    const denyBtn = screen.getByRole("button", { name: "Keep vault" });
-    expect(denyBtn).toHaveAttribute("data-voice-risk", "never");
+      const denyBtn = screen.getByRole("button", { name: "Keep vault" });
+      expect(denyBtn).toHaveAttribute("data-voice-risk", "never");
 
-    // First click arms second confirmation instead of submitting.
-    fireEvent.click(approveBtn);
-    expect(onDecision).not.toHaveBeenCalled();
+      const addReasonBtn = screen.getByRole("button", { name: "Add a reason" });
+      expect(addReasonBtn).toHaveAttribute("data-voice-risk", "never");
 
-    const confirmBox = screen.getByTestId("second-confirm-box");
-    const cancelArmBtn = within(confirmBox).getByTestId(
-      "second-confirm-cancel",
-    );
-    const confirmSubmitBtn = within(confirmBox).getByTestId(
-      "second-confirm-submit",
-    );
-    expect(document.activeElement).toBe(cancelArmBtn);
-    expect(confirmSubmitBtn).toHaveAttribute("data-voice-risk", "never");
+      // First click arms second confirmation instead of submitting.
+      fireEvent.click(approveBtn);
+      expect(onDecision).not.toHaveBeenCalled();
 
-    // Pressing Escape disarms cleanly without calling onDecision.
-    fireEvent.keyDown(cancelArmBtn, { key: "Escape" });
-    expect(screen.queryByTestId("second-confirm-box")).not.toBeInTheDocument();
-    expect(onDecision).not.toHaveBeenCalled();
+      const confirmBox = screen.getByTestId("second-confirm-box");
+      expect(within(confirmBox).getByRole("alert")).toHaveTextContent(
+        "Review the impact above before continuing.",
+      );
+      const cancelArmBtn = within(confirmBox).getByTestId(
+        "second-confirm-cancel",
+      );
+      const confirmSubmitBtn = within(confirmBox).getByTestId(
+        "second-confirm-submit",
+      );
+      expect(cancelArmBtn).toHaveTextContent("Cancel");
+      expect(cancelArmBtn).toHaveAttribute("data-voice-risk", "never");
+      expect(document.activeElement).toBe(cancelArmBtn);
+      expect(confirmSubmitBtn).toHaveAttribute("data-voice-risk", "never");
 
-    // Re-arm and explicitly confirm.
-    fireEvent.click(screen.getByRole("button", { name: "Clear vault" }));
-    fireEvent.click(screen.getByTestId("second-confirm-submit"));
+      // Pressing Escape disarms cleanly without calling onDecision or bubbling to outer drawers.
+      fireEvent.keyDown(cancelArmBtn, { key: "Escape" });
+      expect(
+        screen.queryByTestId("second-confirm-box"),
+      ).not.toBeInTheDocument();
+      expect(onDecision).not.toHaveBeenCalled();
+      expect(onOuterKeyDown).not.toHaveBeenCalled();
 
-    expect(onDecision).toHaveBeenCalledTimes(1);
-    expect(onDecision).toHaveBeenCalledWith({
-      approvalScope: undefined,
-      decision: "approve",
-      expectedVersion: 1,
-      feedback: undefined,
-      messageId: "msg_2",
-      remember: undefined,
-      requestId: "decision_cli_1",
-    });
+      // Re-arm and explicitly confirm.
+      fireEvent.click(screen.getByRole("button", { name: "Clear vault" }));
+      fireEvent.click(screen.getByTestId("second-confirm-submit"));
+
+      expect(onDecision).toHaveBeenCalledTimes(1);
+      expect(onDecision).toHaveBeenCalledWith({
+        approvalScope: undefined,
+        decision: "approve",
+        expectedVersion: 1,
+        feedback: undefined,
+        messageId: "msg_2",
+        remember: undefined,
+        requestId: "decision_cli_1",
+      });
+    } finally {
+      document.removeEventListener("keydown", onOuterKeyDown);
+    }
   });
 
-  it("allows single-step primary approval for non-destructive Tier C actions while still enforcing voice-risk=never", () => {
-    const onDecision = vi.fn().mockResolvedValue(undefined);
+  it("allows single-step primary approval for non-destructive Tier C actions, deduplicates rapid double-clicks, and enforces voice-risk=never", () => {
+    let resolveDecision!: () => void;
+    const onDecision = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDecision = resolve;
+        }),
+    );
     const card = buildCliCard({
       action_code: "models.download",
       domain: "models",
@@ -238,6 +268,8 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     expect(downloadBtn).toHaveAttribute("data-approve-tone", "primary");
     expect(downloadBtn).toHaveAttribute("data-voice-risk", "never");
 
+    // Two synchronous clicks before React re-renders disabled state submit only once.
+    fireEvent.click(downloadBtn);
     fireEvent.click(downloadBtn);
     expect(onDecision).toHaveBeenCalledTimes(1);
     expect(onDecision).toHaveBeenCalledWith(
@@ -247,6 +279,7 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
         remember: undefined,
       }),
     );
+    resolveDecision();
   });
 
   it("strictly locks Sponsor-only ownership and ignores roomMemberDecisionAllowed", () => {
@@ -293,6 +326,28 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     expect(screen.queryByText(/Routine self-check/i)).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /approve|run|lower/i }),
+    ).not.toBeInTheDocument();
+
+    cleanup();
+
+    // Malformed expires_at must fail closed to Expired rather than remaining open forever.
+    const malformedExpiryCard = buildCliCard(
+      {},
+      { expires_at: "not-a-valid-timestamp" },
+    );
+    render(
+      <DecisionCard
+        card={malformedExpiryCard}
+        currentActorId={sponsor.id}
+        messageId="msg_bad_expiry"
+        onDecision={vi.fn()}
+        roomId="room_1"
+        tenantId="tenant_1"
+      />,
+    );
+    expect(screen.getByText("Expired · Not executed")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Lower shield" }),
     ).not.toBeInTheDocument();
   });
 
@@ -364,9 +419,44 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     expect(lookupCliActionCatalog("widgets.desktop_pin")).toBeDefined();
     expect(lookupCliActionCatalog("models.kit.apply")).toBeDefined();
     expect(lookupCliActionCatalog("models.source.switch")).toBeDefined();
+    expect(lookupCliActionCatalog("privacy.policy.downgrade")).toBe(
+      CLI_ACTION_CATALOG["privacy.mode.downgrade"],
+    );
     expect(lookupCliActionCatalog("privacy.vault.clear")).toBe(
       CLI_ACTION_CATALOG["privacy.vault.purge"],
     );
+    expect(lookupCliActionCatalog("toString")).toBeUndefined();
+    expect(lookupCliActionCatalog("constructor")).toBeUndefined();
+
+    // Verify all canonical frozen_diff[].field keys localize cleanly (zero raw snake_case).
+    const canonicalDiffFields = [
+      "privacy_mode",
+      "require_airlock",
+      "glossary_count",
+      "gateway_target",
+      "gateway_port",
+      "room_state",
+      "setting_key",
+      "inference_source",
+      "kit_version",
+    ];
+    for (const field of canonicalDiffFields) {
+      expect(localizeCliDiffField(field, translate)).not.toBe(field);
+    }
+
+    // Verify Magpie takeover/restore reflect Harness routing (never local port takeover).
+    expect(
+      translate(CLI_ACTION_CATALOG["models.magpie.takeover"]!.approve),
+    ).toBe("Enable takeover");
+    expect(
+      translate(CLI_ACTION_CATALOG["models.magpie.takeover"]!.impact),
+    ).toContain("Harness");
+    expect(translate(CLI_ACTION_CATALOG["models.magpie.restore"]!.title)).toBe(
+      "Restore direct Harness routing",
+    );
+    expect(
+      translate(CLI_ACTION_CATALOG["models.magpie.restore"]!.approve),
+    ).toBe("Restore direct");
 
     for (const [code, entry] of Object.entries(CLI_ACTION_CATALOG)) {
       const enApprove = translate(entry.approve);
@@ -409,11 +499,15 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     expect(
       screen.getByRole("button", { name: "\u7f6e\u9876\u684c\u9762" }),
     ).toBeInTheDocument();
+    for (const field of canonicalDiffFields) {
+      expect(localizeCliDiffField(field, translate)).not.toBe(field);
+    }
 
     cleanup();
     resetLanguageForTest();
 
-    // Verify models.kit.apply stays 1-step primary even at risk_level="high".
+    // Verify models.kit.apply stays 1-step primary at risk_level="high",
+    // but escalates to 2-step danger when server marks risk_level="critical".
     const kitCard = buildCliCard({
       action_code: "models.kit.apply",
       domain: "models",
@@ -436,6 +530,33 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     expect(applyBtn).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(applyBtn);
     expect(onKitDecision).toHaveBeenCalledTimes(1);
+
+    cleanup();
+
+    const criticalKitCard = buildCliCard({
+      action_code: "models.kit.apply",
+      domain: "models",
+      risk_flags: [],
+      risk_level: "critical",
+    });
+    const onCriticalKitDecision = vi.fn().mockResolvedValue(undefined);
+    render(
+      <DecisionCard
+        card={criticalKitCard}
+        currentActorId={sponsor.id}
+        messageId="msg_kit_critical"
+        onDecision={onCriticalKitDecision}
+        roomId="room_1"
+        tenantId="tenant_1"
+      />,
+    );
+    const criticalApplyBtn = screen.getByRole("button", {
+      name: "Apply update",
+    });
+    expect(criticalApplyBtn).toHaveAttribute("data-approve-tone", "danger");
+    fireEvent.click(criticalApplyBtn);
+    expect(onCriticalKitDecision).not.toHaveBeenCalled();
+    expect(screen.getByTestId("second-confirm-box")).toBeInTheDocument();
 
     cleanup();
 

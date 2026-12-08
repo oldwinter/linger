@@ -254,6 +254,7 @@ export const CLI_ACTION_CATALOG: Readonly<
 };
 
 const ACTION_CODE_ALIASES: Readonly<Record<string, string>> = {
+  "privacy.policy.downgrade": "privacy.mode.downgrade",
   "privacy.vault.clear": "privacy.vault.purge",
 };
 
@@ -265,25 +266,36 @@ const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
   desktop_pinned: m.diffFieldDesktopPin,
   disk_size: m.diffFieldSize,
   entry_count: m.diffFieldVaultEntries,
+  gateway_port: m.diffFieldGatewayPort,
+  gateway_target: m.diffFieldGatewayTarget,
+  glossary_count: m.diffFieldGlossaryCount,
   glossary_terms: m.diffFieldGlossaryTerms,
   host: m.diffFieldComputer,
+  inference_source: m.diffFieldInferenceSource,
+  kit_version: m.diffFieldVersion,
   memory_guard: m.diffFieldMemoryGuard,
   mode: m.diffFieldMode,
   model: m.diffFieldModel,
   model_id: m.diffFieldModel,
+  model_source: m.diffFieldInferenceSource,
   policy_mode: m.diffFieldMode,
   port: m.diffFieldPort,
   preference: m.diffFieldSetting,
+  privacy_mode: m.diffFieldMode,
   provider: m.diffFieldRuntime,
+  require_airlock: m.diffFieldRequireAirlock,
   room: m.diffFieldRoom,
   room_name: m.diffFieldRoom,
+  room_state: m.diffFieldRoomState,
   route_tier: m.diffFieldRouteTier,
   routing_tier: m.diffFieldRouteTier,
   runtime: m.diffFieldRuntime,
   screen_recall: m.diffFieldScreenRecall,
   setting: m.diffFieldSetting,
+  setting_key: m.diffFieldSetting,
   size: m.diffFieldSize,
   size_bytes: m.diffFieldSize,
+  source: m.diffFieldInferenceSource,
   status: m.diffFieldStatus,
   target: m.diffFieldRuntime,
   target_port: m.diffFieldPort,
@@ -293,6 +305,7 @@ const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
   tier: m.diffFieldRouteTier,
   time_window: m.diffFieldWindow,
   vault_entries: m.diffFieldVaultEntries,
+  version: m.diffFieldVersion,
   widget: m.diffFieldWidget,
   widget_title: m.diffFieldWidget,
   window: m.diffFieldWindow,
@@ -404,7 +417,9 @@ export function getCliActionConfirmationView(
 export function lookupCliActionCatalog(
   actionCode: string,
 ): CliActionCatalogEntry | undefined {
-  const key = ACTION_CODE_ALIASES[actionCode] ?? actionCode;
+  const key = Object.hasOwn(ACTION_CODE_ALIASES, actionCode)
+    ? ACTION_CODE_ALIASES[actionCode]!
+    : actionCode;
   return Object.hasOwn(CLI_ACTION_CATALOG, key)
     ? CLI_ACTION_CATALOG[key]
     : undefined;
@@ -440,14 +455,18 @@ export function resolveCliActionPresentation(
     flags.add(flag);
   }
   const normalizedLevel = view.risk_level.toLowerCase();
-  const serverHighRisk =
-    normalizedLevel === "high" || normalizedLevel === "critical";
+  const isCritical = normalizedLevel === "critical";
+  const serverHighRisk = normalizedLevel === "high" || isCritical;
   const hasDangerFlag =
     flags.has("security_downgrade") || flags.has("irreversible");
   const isDanger =
-    hasDangerFlag || entry?.tone === "danger" || (!entry && serverHighRisk);
+    hasDangerFlag ||
+    isCritical ||
+    entry?.tone === "danger" ||
+    (!entry && serverHighRisk);
   const requireSecondConfirm =
     hasDangerFlag ||
+    isCritical ||
     Boolean(entry?.requireSecondConfirm) ||
     (!entry && serverHighRisk);
 
@@ -523,7 +542,9 @@ export function stripUnsafeDisplayChars(raw: string): string {
  * characters so untrusted text cannot visually spoof surrounding UI.
  */
 export function sanitizeAgentRationaleText(raw: string): string {
-  const cleaned = stripUnsafeDisplayChars(raw).trim();
+  const cleaned = stripUnsafeDisplayChars(raw)
+    .replace(/\n[ \t\n]*\n/gu, "\n")
+    .trim();
   const chars = [...cleaned];
   if (chars.length <= MAX_AGENT_RATIONALE_RUNES) return cleaned;
   return `${chars.slice(0, MAX_AGENT_RATIONALE_RUNES).join("")}\u2026`;

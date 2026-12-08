@@ -21,7 +21,6 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   expiresSoon: "Expires in <1m",
   secondConfirmPrompt: "Review the impact above before continuing.",
   secondConfirmSubmit: "Confirm action",
-  keepCurrentState: "Keep current state",
   expiredNotExecuted: "Expired · Not executed",
   executed: "Executed",
   actionCodeLabel: "Action · {code}",
@@ -40,21 +39,28 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
 
   // Localized labels for stable server-frozen `frozen_diff[].field` keys.
   diffFieldMode: "Protection mode",
+  diffFieldRequireAirlock: "Require Privacy Airlock",
   diffFieldTaskKind: "Task type",
   diffFieldRouteTier: "Routing tier",
   diffFieldModel: "Model",
+  diffFieldInferenceSource: "Inference source",
+  diffFieldVersion: "Version",
   diffFieldSize: "Size",
   diffFieldComputer: "Computer",
   diffFieldPort: "Port",
+  diffFieldGatewayTarget: "Gateway target",
+  diffFieldGatewayPort: "Gateway port",
   diffFieldRuntime: "Runtime",
   diffFieldMemoryGuard: "Memory guard",
   diffFieldGlossaryTerms: "Glossary terms",
+  diffFieldGlossaryCount: "Glossary count",
   diffFieldVaultEntries: "Vault entries",
   diffFieldWindow: "Time window",
   diffFieldScreenRecall: "Screen Recall",
   diffFieldDesktopPin: "Desktop pin",
   diffFieldWidget: "Widget",
   diffFieldRoom: "Room",
+  diffFieldRoomState: "Room state",
   diffFieldSetting: "Setting",
   diffFieldStatus: "Status",
 
@@ -130,20 +136,20 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   // 8. models.magpie.takeover
   modelsMagpieTakeoverTitle: "Enable Magpie gateway takeover",
   modelsMagpieTakeoverImpact:
-    "Rebinds local model inference traffic to the LingerX Magpie gateway.",
-  modelsMagpieTakeoverApprove: "Take over port",
+    "Routes supported Harness requests through the local Magpie gateway (direct local oMLX stays untouched).",
+  modelsMagpieTakeoverApprove: "Enable takeover",
   modelsMagpieTakeoverDeny: "Keep current",
   modelsMagpieTakeoverApproved: "Takeover active",
   modelsMagpieTakeoverDenied: "Kept current",
   modelsMagpieTakeoverRunning: "Switching…",
 
   // 9. models.magpie.restore
-  modelsMagpieRestoreTitle: "Restore original local model port",
+  modelsMagpieRestoreTitle: "Restore direct Harness routing",
   modelsMagpieRestoreImpact:
-    "Stops Magpie takeover and restores the previous local model runtime.",
-  modelsMagpieRestoreApprove: "Restore port",
+    "Stops Magpie takeover and restores direct routing for supported Harnesses (direct local oMLX stays untouched).",
+  modelsMagpieRestoreApprove: "Restore direct",
   modelsMagpieRestoreDeny: "Keep Magpie",
-  modelsMagpieRestoreApproved: "Port restored",
+  modelsMagpieRestoreApproved: "Direct restored",
   modelsMagpieRestoreDenied: "Kept Magpie",
   modelsMagpieRestoreRunning: "Restoring…",
 

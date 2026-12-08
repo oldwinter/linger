@@ -18,6 +18,7 @@ import { AutoHeight } from "@/components/ui/auto-height";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { VoiceRisk } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
@@ -165,7 +166,10 @@ function SecondConfirmBox({
       data-testid="second-confirm-box"
       role="group"
     >
-      <p className="text-xs leading-5 text-app-ink [overflow-wrap:anywhere]">
+      <p
+        className="text-xs leading-5 text-app-ink [overflow-wrap:anywhere]"
+        role="alert"
+      >
         {promptText}
       </p>
       <div className="flex flex-wrap items-center gap-2">
@@ -298,7 +302,13 @@ function DenyReasonControl({
         aria-label={toggleLabel}
         aria-pressed={composing}
         data-voice-close={composing && reasonRequired ? "" : undefined}
-        data-voice-risk={composing && !reasonRequired ? "confirm" : undefined}
+        data-voice-risk={
+          denyRisk === "never"
+            ? "never"
+            : composing && !reasonRequired
+              ? "confirm"
+              : undefined
+        }
         className={cn(
           "group/tip relative inline-flex size-9 shrink-0 items-center justify-center rounded-r-lg",
           subtleControl,
@@ -418,8 +428,8 @@ export function DecisionActions({
       setComposing(false);
       setArmed(true);
     });
-    // Default focus lands on the safe "keep current state" cancel button so
-    // muscle-memory Enter or double-click cannot accidentally execute Tier C.
+    // Default focus lands on the safe cancel button so muscle-memory Enter or
+    // double-click cannot accidentally execute Tier C.
     cancelArmRef.current?.focus({ preventScroll: true });
   }
 
@@ -431,6 +441,7 @@ export function DecisionActions({
   function onArmedButtonKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       disarmSecondConfirm();
     }
   }
@@ -454,9 +465,7 @@ export function DecisionActions({
     return (
       <SecondConfirmBox
         cancelRef={cancelArmRef}
-        cancelText={
-          secondConfirmCancelLabel ?? t(cliActionCardsMessages.keepCurrentState)
-        }
+        cancelText={secondConfirmCancelLabel ?? t(commonMessages.cancel)}
         confirmText={
           secondConfirmLabel ?? t(cliActionCardsMessages.secondConfirmSubmit)
         }

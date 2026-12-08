@@ -16,6 +16,7 @@ import {
   needsYouInboxQueryKey,
   useNeedsYouInbox,
 } from "@/features/rooms/action-center/use-needs-you-inbox";
+import { isCliActionConfirmationCard } from "@/features/rooms/cards/cli-action-confirmation";
 import { diffStats } from "@/features/rooms/cards/decision-runtime-permission-view";
 import { resolveAgentAvatarKey } from "@/features/rooms/members/agent-avatar";
 import { AgentAvatarPortrait } from "@/features/rooms/members/agent-avatar-portrait";
@@ -31,6 +32,7 @@ import { liveStudioMessages as m } from "./live-studio.messages";
 import { liveStudioSnapshotQueryKey } from "./queries";
 import {
   classifyDecisionRisk,
+  decisionDrawerTitle,
   summarizeDecisionCard,
 } from "./studio-decision-risk";
 import type {
@@ -288,7 +290,7 @@ export function StudioApprovalDrawer({
 
               <div className="rounded-xl border border-border bg-app-surface-soft p-3">
                 <p className="text-sm font-medium text-app-ink">
-                  {matchedDecision.card.title}
+                  {decisionDrawerTitle(matchedDecision.card, t)}
                 </p>
                 <p className="mt-1 text-xs leading-5 text-app-body">
                   {summarizeDecisionCard(matchedDecision.card)}
@@ -341,7 +343,11 @@ export function StudioApprovalDrawer({
                 ) : null}
 
                 <Button
-                  data-voice-risk="confirm"
+                  data-voice-risk={
+                    isCliActionConfirmationCard(matchedDecision.card)
+                      ? "never"
+                      : "confirm"
+                  }
                   disabled={submitting !== null}
                   loading={submitting === "deny"}
                   onClick={() => void submitDecision("deny")}
