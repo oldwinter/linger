@@ -1581,14 +1581,6 @@ a[href][aria-disabled="true"],
     color 120ms ease;
 }
 
-@media (max-width: 767px), (pointer: coarse) {
-  .room-nav-rename-btn::before {
-    content: "";
-    position: absolute;
-    inset: -9px;
-  }
-}
-
 .room-nav-rename-btn:hover {
   background: rgb(26 25 23 / 7%);
   color: hsl(var(--town-foreground));
@@ -5870,6 +5862,11 @@ button.question-choice:focus-visible {
 @media (max-width: 767px), (pointer: coarse) {
   .primary-navigation-items {
     padding-inline: 6px;
+  }
+  .room-nav-rename-btn::before {
+    content: "";
+    position: absolute;
+    inset: -9px;
   }
   .app-navigation[data-expanded="true"] .primary-navigation-items {
     padding-inline: 12px;
