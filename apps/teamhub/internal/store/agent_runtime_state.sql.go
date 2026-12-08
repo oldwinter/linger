@@ -225,6 +225,34 @@ func (q *Queries) BumpAgentExecutionContextStateRevision(ctx context.Context, co
 	return state_revision, err
 }
 
+const canAgentActorSteerRun = `-- name: CanAgentActorSteerRun :one
+SELECT agent_actor_can_steer_run(
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text
+)::boolean
+`
+
+type CanAgentActorSteerRunParams struct {
+	TenantID   string `json:"tenant_id"`
+	ContextKey string `json:"context_key"`
+	RunID      string `json:"run_id"`
+	ActorID    string `json:"actor_id"`
+}
+
+func (q *Queries) CanAgentActorSteerRun(ctx context.Context, arg CanAgentActorSteerRunParams) (bool, error) {
+	row := q.db.QueryRow(ctx, canAgentActorSteerRun,
+		arg.TenantID,
+		arg.ContextKey,
+		arg.RunID,
+		arg.ActorID,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const checkpointAgentRuntimeSession = `-- name: CheckpointAgentRuntimeSession :one
 UPDATE agent_execution_contexts
 SET session=$1::jsonb,
@@ -1624,7 +1652,7 @@ func (q *Queries) GetMaterializableAgentRuntimeRegistrationByManagementID(ctx co
 }
 
 const getMessageSteerSafety = `-- name: GetMessageSteerSafety :one
-SELECT message_kind, delivery_mode, external_trigger, external_non_owner
+SELECT message_kind, delivery_mode, human_waiting, external_trigger, external_non_owner, author_actor_id
 FROM messages
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -1638,8 +1666,10 @@ type GetMessageSteerSafetyParams struct {
 type GetMessageSteerSafetyRow struct {
 	MessageKind      string `json:"message_kind"`
 	DeliveryMode     string `json:"delivery_mode"`
+	HumanWaiting     bool   `json:"human_waiting"`
 	ExternalTrigger  bool   `json:"external_trigger"`
 	ExternalNonOwner bool   `json:"external_non_owner"`
+	AuthorActorID    string `json:"author_actor_id"`
 }
 
 func (q *Queries) GetMessageSteerSafety(ctx context.Context, arg GetMessageSteerSafetyParams) (GetMessageSteerSafetyRow, error) {
@@ -1648,8 +1678,10 @@ func (q *Queries) GetMessageSteerSafety(ctx context.Context, arg GetMessageSteer
 	err := row.Scan(
 		&i.MessageKind,
 		&i.DeliveryMode,
+		&i.HumanWaiting,
 		&i.ExternalTrigger,
 		&i.ExternalNonOwner,
+		&i.AuthorActorID,
 	)
 	return i, err
 }
