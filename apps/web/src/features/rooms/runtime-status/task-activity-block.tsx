@@ -103,11 +103,18 @@ export function TaskActivityBlock({
     taskId && title !== undefined && links?.openTask
       ? () => links.openTask?.(taskId, title)
       : undefined;
+  const glyph =
+    (GLYPHS as Partial<Record<string, typeof TaskDaily01Icon>>)[
+      command.operation
+    ] ?? TaskDaily01Icon;
+  const verb = (VERBS as Partial<Record<string, Message<string>>>)[
+    command.operation
+  ];
   const row = (
     <>
-      <Icon className="shrink-0" icon={GLYPHS[command.operation]} size={15} />
+      <Icon className="shrink-0" icon={glyph} size={15} />
       <span className={`shrink-0 ${active ? "town-shimmer-text" : ""}`}>
-        {t(VERBS[command.operation])}
+        {verb ? t(verb) : String(command.operation)}
       </span>
       <span className="min-w-0 flex-1 truncate text-app-ink">{title}</span>
       {failed ? (
@@ -178,5 +185,7 @@ export function TaskStatusPill({
       return <StatusPill tone="danger">{t(m.taskStatusFailed)}</StatusPill>;
     case "canceled":
       return <StatusPill>{t(m.taskStatusStopped)}</StatusPill>;
+    default:
+      return <StatusPill>{String(status)}</StatusPill>;
   }
 }

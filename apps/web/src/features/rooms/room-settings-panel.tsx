@@ -89,15 +89,21 @@ export function RoomSettingsPanel({
         </Button>
       </div>
     );
-  const actorId = identity.data.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  )?.id;
-  const owner = members.data.items.some(
-    (member) => member.actor.id === actorId && member.role === "owner",
+  const actors = Array.isArray(identity.data.actors)
+    ? identity.data.actors
+    : [];
+  const memberItems = Array.isArray(members.data.items)
+    ? members.data.items
+    : [];
+  const actorId = actors.find((actor) => actor.tenant_id === tenantId)?.id;
+  const owner = memberItems.some(
+    (member) => member.actor?.id === actorId && member.role === "owner",
   );
   return (
     <RoomSettingsContent
-      members={members.data.items.map((member) => member.actor)}
+      members={memberItems.flatMap((member) =>
+        member.actor ? [member.actor] : [],
+      )}
       onOpenProfile={onOpenProfile}
       onOpenRoutines={onOpenRoutines}
       owner={owner}

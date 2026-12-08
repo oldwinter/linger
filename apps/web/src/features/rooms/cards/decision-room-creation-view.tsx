@@ -24,6 +24,7 @@ export function RoomCreationDecisionView({
   view: RoomCreationView;
 }) {
   const t = useT();
+  const memberIds = Array.isArray(view.member_ids) ? view.member_ids : [];
   return (
     <div className="space-y-1.5 text-xs text-app-muted">
       <p className="[overflow-wrap:anywhere]">
@@ -35,7 +36,7 @@ export function RoomCreationDecisionView({
             ),
           }}
           values={{
-            names: view.member_ids
+            names: memberIds
               .map((actorId) => actorDisplayNames[actorId] ?? actorId)
               .join(t(cardsMessages.listSeparator)),
           }}

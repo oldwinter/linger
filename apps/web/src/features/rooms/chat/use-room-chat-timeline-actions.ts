@@ -204,8 +204,10 @@ export function useRoomChatTimelineActions(
   // not queued behind a cold lazy import. Editor and comment code stay lazy.
   usePrefetchPanelAfterPaint(
     timeline.initialScrollReady &&
-      interactionMessages.some((message) =>
-        message.segments.some((segment) => segment.type === "document"),
+      interactionMessages.some(
+        (message) =>
+          Array.isArray(message.segments) &&
+          message.segments.some((segment) => segment.type === "document"),
       ),
     prefetchDocumentSurface,
   );

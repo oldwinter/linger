@@ -38,7 +38,7 @@ export function messageBodyBlocks(
     textSegments = [];
   };
 
-  for (const segment of segments) {
+  for (const segment of Array.isArray(segments) ? segments : []) {
     if (segment.type === "artifact_tree") {
       flushText();
       blocks.push({ kind: "artifact_tree", segment });
@@ -64,7 +64,7 @@ export function messageBodyBlocks(
       blocks.push({ kind: "meeting_notes", segment });
       continue;
     }
-    text += segment.content;
+    text += segment.content ?? "";
     textSegments.push(segment);
   }
   flushText();
@@ -92,7 +92,7 @@ export function messageBodyRuns<
 ): MessageBodyRun<Attachment>[] {
   const runs: MessageBodyRun<Attachment>[] = [];
   const shown = new Set<string>();
-  for (const block of blocks) {
+  for (const block of Array.isArray(blocks) ? blocks : []) {
     if (block.kind === "text") {
       const last = runs.at(-1);
       if (last?.kind === "bubble") last.blocks.push(block);
@@ -105,7 +105,7 @@ export function messageBodyRuns<
     }
     runs.push({ kind: "block", block });
   }
-  for (const attachment of attachments) {
+  for (const attachment of Array.isArray(attachments) ? attachments : []) {
     if (shown.has(attachment.document.id)) continue;
     shown.add(attachment.document.id);
     runs.push({ kind: "attachment", attachment });

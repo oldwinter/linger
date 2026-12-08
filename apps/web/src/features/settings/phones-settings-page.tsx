@@ -114,6 +114,8 @@ function RelayPhonesSettingsPage() {
     );
   }
 
+  const phoneItems = Array.isArray(phones.data?.items) ? phones.data.items : [];
+
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -140,7 +142,7 @@ function RelayPhonesSettingsPage() {
             {t(commonMessages.retry)}
           </Button>
         </div>
-      ) : phones.data.items.length === 0 ? (
+      ) : phoneItems.length === 0 ? (
         <section className="rounded-2xl border border-border bg-background px-6 py-8 text-center text-sm text-muted-foreground">
           {t(m.empty)}
         </section>
@@ -149,7 +151,7 @@ function RelayPhonesSettingsPage() {
           aria-label={t(m.listLabel)}
           className="divide-y divide-border rounded-2xl border border-border bg-background"
         >
-          {phones.data.items.map((phone) => (
+          {phoneItems.map((phone) => (
             <PhoneRow
               key={phone.id}
               onRemove={() => setRemoving(phone)}
@@ -158,7 +160,7 @@ function RelayPhonesSettingsPage() {
           ))}
         </ul>
       )}
-      {phones.data && phones.data.items.length > 0 ? (
+      {phones.data && phoneItems.length > 0 ? (
         <p className="text-sm text-muted-foreground">{t(m.keepOpenHint)}</p>
       ) : null}
 
@@ -171,7 +173,7 @@ function RelayPhonesSettingsPage() {
 
       {pairing && phones.data ? (
         <PhonePairingDialog
-          knownPhoneIds={phones.data.items.map((phone) => phone.id)}
+          knownPhoneIds={phoneItems.map((phone) => phone.id)}
           onClose={() => setPairing(false)}
           onPaired={(phone) => {
             setPairing(false);

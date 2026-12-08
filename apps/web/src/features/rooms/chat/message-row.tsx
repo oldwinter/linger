@@ -526,7 +526,7 @@ function ConversationMessageRow({
     : EMPTY_MESSAGE_MENTIONS;
   const documentSegments = useMemo(
     () =>
-      message.segments.filter(
+      (Array.isArray(message.segments) ? message.segments : []).filter(
         (segment): segment is TeamHubMessageDocumentSegment =>
           segment.type === "document" && !isDocumentCardSegment(segment),
       ),

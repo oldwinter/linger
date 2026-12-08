@@ -44,7 +44,10 @@ export const patternTitles: Record<
 
 /** Relationship names are local to team.md; Actor IDs are the graph identity. */
 export function teamEdges(document: TeamHubTeamMdDocument): TeamEdge[] {
-  const people = [document.orchestrator, ...document.members];
+  const members = Array.isArray(document.members) ? document.members : [];
+  const people = document.orchestrator
+    ? [document.orchestrator, ...members]
+    : members;
   const byName = new Map(
     people.map((person) => [person.name, person.actor_id]),
   );
@@ -61,9 +64,13 @@ export function teamEdges(document: TeamHubTeamMdDocument): TeamEdge[] {
     edges.set(id, edge);
   }
   for (const person of people) {
-    for (const name of person.receive_from)
+    const receiveFrom = Array.isArray(person.receive_from)
+      ? person.receive_from
+      : [];
+    const reportTo = Array.isArray(person.report_to) ? person.report_to : [];
+    for (const name of receiveFrom)
       add(byName.get(name), person.actor_id, "handoff");
-    for (const name of person.report_to)
+    for (const name of reportTo)
       add(person.actor_id, byName.get(name), "report");
   }
   return [...edges.values()];
@@ -89,7 +96,7 @@ export function layoutTeamGraph(
   const edges = teamEdges(document);
   const coordinator = document.orchestrator.actor_id;
   const pattern = document.collaborate_pattern;
-  const members = document.members;
+  const members = Array.isArray(document.members) ? document.members : [];
   const memberLinks = edges.filter(
     (edge) =>
       edge.kinds.includes("handoff") &&

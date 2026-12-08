@@ -63,9 +63,23 @@ export function agentRuntimeUpdate(
   };
 }
 
+function computerRuntimes(computer: LocalComputer | undefined) {
+  return Array.isArray(computer?.runtimes) ? computer.runtimes : [];
+}
+
+function computerGrants(computer: LocalComputer | undefined) {
+  return Array.isArray(computer?.workspace_grants)
+    ? computer.workspace_grants
+    : [];
+}
+
+function runtimeModels(runtime: LocalComputerRuntime | undefined) {
+  return Array.isArray(runtime?.models) ? runtime.models : [];
+}
+
 /** The first writable workspace; a Computer without one is not a valid target. */
 export function findWritableGrant(computer: LocalComputer) {
-  return computer.workspace_grants.find(
+  return computerGrants(computer).find(
     (grant) => grant.mode === "workspace-write",
   );
 }
@@ -80,7 +94,7 @@ export function findReadyRuntime(
   computer: LocalComputer,
   type: TeamHubLocalRuntimeType | undefined,
 ) {
-  const runtime = computer.runtimes.find((item) => item.type === type);
+  const runtime = computerRuntimes(computer).find((item) => item.type === type);
   return runtime?.status === "ready" ? runtime : undefined;
 }
 
@@ -90,7 +104,9 @@ export function resolveReasoningEffort(
   model: AgentModel | undefined,
   preferred: TeamHubAgentReasoningEffort | undefined,
 ) {
-  const allowed = model?.allowed_reasoning_effort ?? [];
+  const allowed = Array.isArray(model?.allowed_reasoning_effort)
+    ? model.allowed_reasoning_effort
+    : [];
   if (preferred && allowed.includes(preferred)) return preferred;
   const fallback = model?.default_reasoning_effort;
   if (fallback && allowed.includes(fallback)) return fallback;
@@ -104,8 +120,9 @@ export function resolveModelOnRuntime(
   agent: TeamHubTenantAgent,
   runtime: LocalComputerRuntime,
 ) {
+  const models = runtimeModels(runtime);
   const matched = findRuntimeModelMatch(
-    runtime.models,
+    models,
     runtime.type,
     agent.runtime.model,
   );
@@ -118,16 +135,14 @@ export function resolveModelOnRuntime(
   // move; if the target Computer lacks that source category, leave the model
   // empty so the owner selects explicitly instead of crossing local <-> BYOK.
   const matchingSourceModels = requestedSource
-    ? runtime.models.filter(
-        (item) => managedPiModelSource(item.id) === requestedSource,
-      )
+    ? models.filter((item) => managedPiModelSource(item.id) === requestedSource)
     : undefined;
   const model =
     matched ??
     (matchingSourceModels
       ? (matchingSourceModels.find((item) => item.is_default) ??
         matchingSourceModels[0])
-      : runtime.models[0]);
+      : models[0]);
   return {
     model: model?.id ?? "",
     reasoningEffort: resolveReasoningEffort(
@@ -181,7 +196,7 @@ export function moveTargetOptions(
   computers: readonly LocalComputer[],
 ): AgentMoveTargetOption[] {
   return moveTargetComputers(agent, computers).flatMap((computer) =>
-    computer.runtimes.flatMap((runtime) => {
+    computerRuntimes(computer).flatMap((runtime) => {
       const target = resolveMoveTarget(agent, computer, runtime.type);
       return target
         ? [
@@ -220,11 +235,12 @@ export function describeMoveTarget(
   computer: LocalComputer | undefined,
   t: Translate = translate,
 ) {
-  const runtime = computer?.runtimes.find(
+  const runtime = computerRuntimes(computer).find(
     (item) => item.type === target.runtimeType,
   );
+  const models = runtimeModels(runtime);
   const modelLabel = runtimeModelLabel(
-    runtime?.models.find((item) => item.id === target.model) ?? {
+    models.find((item) => item.id === target.model) ?? {
       id: target.model,
       label: target.model,
     },
@@ -245,7 +261,7 @@ export function describeMoveTarget(
     target.model === agent.runtime.model ||
     (target.runtimeType === "pi" &&
       runtime !== undefined &&
-      findRuntimeModelMatch(runtime.models, "pi", agent.runtime.model)?.id ===
+      findRuntimeModelMatch(models, "pi", agent.runtime.model)?.id ===
         target.model);
   const kept =
     sameRuntime &&

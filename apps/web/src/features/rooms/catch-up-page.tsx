@@ -82,10 +82,10 @@ export function CatchUpPage() {
   return (
     <main className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface px-6 py-10">
       <div className="mx-auto flex w-full max-w-lg flex-col gap-6">
-        <header className="flex items-baseline justify-between gap-3">
+        <header className="flex items-center justify-between gap-3">
           <h1 className="text-xl text-app-ink">{t(m.catchUpTitle)}</h1>
           <Link
-            className="text-sm text-app-muted hover:text-app-ink"
+            className="inline-flex min-h-8 items-center rounded-md px-2 py-1.5 text-sm text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             to={chatsPath}
           >
             {t(m.backToChats)}

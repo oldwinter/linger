@@ -37,19 +37,25 @@ export function useDocumentCardMetadata(
   >,
   options: { documentsPending?: boolean } = {},
 ): Record<string, DocumentCardMetadata> {
+  const safeDocuments = Array.isArray(documents) ? documents : [];
+  const safeMessages = Array.isArray(messages) ? messages : [];
   const referencedIds = new Set(
-    messages.flatMap((message) => [
-      ...(message.attachments ?? []).map(
-        (attachment) => attachment.document_id,
-      ),
-      ...message.segments.flatMap((segment) =>
-        segment.type === "document" || segment.type === "file"
-          ? [segment.document_id]
-          : [],
-      ),
-    ]),
+    safeMessages.flatMap((message) => {
+      const attachments = Array.isArray(message.attachments)
+        ? message.attachments
+        : [];
+      const segments = Array.isArray(message.segments) ? message.segments : [];
+      return [
+        ...attachments.map((attachment) => attachment.document_id),
+        ...segments.flatMap((segment) =>
+          segment.type === "document" || segment.type === "file"
+            ? [segment.document_id]
+            : [],
+        ),
+      ];
+    }),
   );
-  const knownIds = new Set(documents.map((document) => document.id));
+  const knownIds = new Set(safeDocuments.map((document) => document.id));
   const missingIds = [...referencedIds].filter((id) => !knownIds.has(id));
   const missingDocuments = useQueries({
     queries: missingIds.map((id) => ({
@@ -70,7 +76,7 @@ export function useDocumentCardMetadata(
     })),
   });
   const availableDocuments = [
-    ...documents,
+    ...safeDocuments,
     ...missingDocuments.flatMap((result) => (result.data ? [result.data] : [])),
   ];
   const versionDocuments = availableDocuments.filter(

@@ -382,7 +382,7 @@ export function useAgentRename(tenantId: string) {
 // Row actions sit flat until the pointer is on the icon itself (or its menu is
 // open); the row's own hover tint is enough to announce them.
 const roomNavActionClass =
-  "flex size-[26px] shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground aria-expanded:bg-foreground/[0.075] aria-expanded:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "flex size-8 shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground aria-expanded:bg-foreground/[0.075] aria-expanded:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:size-10";
 
 /** The row action, present only when the Room has a cursor to acknowledge. */
 function roomMarkReadItems(
@@ -626,15 +626,16 @@ export function RoomRowMenu({
     ...roomMembersQueryOptions(client, tenantId, room.id),
     enabled: open !== false,
   });
-  const currentActorId = identity?.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  )?.id;
-  const isOwner = members
-    ? members.items.some(
+  const currentActorId = (
+    Array.isArray(identity?.actors) ? identity.actors : []
+  ).find((actor) => actor.tenant_id === tenantId)?.id;
+  const memberItems = Array.isArray(members?.items) ? members.items : undefined;
+  const isOwner = memberItems
+    ? memberItems.some(
         (member) =>
-          member.actor.id === currentActorId && member.role === "owner",
+          member.actor?.id === currentActorId && member.role === "owner",
       )
-    : currentActorId !== undefined && room.created_by.id === currentActorId;
+    : currentActorId !== undefined && room.created_by?.id === currentActorId;
   const pinned = Boolean(room.pinned_at);
 
   return (
@@ -816,17 +817,16 @@ export function AgentRowMenu({
     ...tenantAgentsQueryOptions(client, tenantId),
     enabled: agentId !== undefined,
   });
-  const currentActorId = identity?.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  )?.id;
-  const registration = agents?.items.find(
-    (agent) => agent.actor.id === agentId,
-  );
+  const currentActorId = (
+    Array.isArray(identity?.actors) ? identity.actors : []
+  ).find((actor) => actor.tenant_id === tenantId)?.id;
+  const agentItems = Array.isArray(agents?.items) ? agents.items : [];
+  const registration = agentItems.find((agent) => agent.actor?.id === agentId);
   const canDelete = canDeleteTenantAgent(registration, currentActorId);
   const canRename =
     Boolean(onStartRename) &&
     registration !== undefined &&
-    registration.created_by.id === currentActorId &&
+    registration.created_by?.id === currentActorId &&
     !working;
   const link = useRoomClipboardCopy(() => roomChatPath(tenantId, roomId));
   const markRead = useRoomMarkRead(tenantId);

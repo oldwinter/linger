@@ -14,6 +14,7 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { StatusPill } from "@/components/ui/status-pill";
+import { agentMcpServerMessages } from "@/features/apps/agent-mcp-servers.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -89,6 +90,23 @@ export function BotFmControls() {
             : botFm.hasActiveSession
               ? t(m.statusPaused)
               : t(m.statusOff);
+
+  const isLivePlaying = botFm.enabled && botFm.audioStatus === "playing";
+  const trackStatusLabel = (trackEnabled: boolean): string =>
+    trackEnabled
+      ? isLivePlaying
+        ? t(m.statusOnAir)
+        : t(agentMcpServerMessages.enabled)
+      : t(m.statusOff);
+  const trackToggleClass = (trackEnabled: boolean): string =>
+    cn(
+      "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none",
+      trackEnabled
+        ? isLivePlaying
+          ? "border-app-action bg-app-action text-app-action-foreground"
+          : "border-app-border-strong bg-app-surface-soft text-app-ink hover:bg-app-hover"
+        : "border-app-border bg-app-surface-soft text-app-muted hover:text-app-ink",
+    );
 
   return (
     <div
@@ -166,20 +184,13 @@ export function BotFmControls() {
           <button
             aria-label={t(m.track1ToggleLabel)}
             aria-pressed={botFm.ambientEnabled}
-            className={cn(
-              "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none",
-              botFm.ambientEnabled
-                ? "border-app-action bg-app-action text-app-action-foreground"
-                : "border-app-border bg-app-surface-soft text-app-muted hover:text-app-ink",
-            )}
+            className={trackToggleClass(botFm.ambientEnabled)}
             data-voice-risk="confirm"
             onClick={() => setBotFmAmbientEnabled(!botFm.ambientEnabled)}
             type="button"
           >
             <Icon icon={HeadphonesIcon} size={13} />
-            <span>
-              {botFm.ambientEnabled ? t(m.statusOnAir) : t(m.statusOff)}
-            </span>
+            <span>{trackStatusLabel(botFm.ambientEnabled)}</span>
           </button>
         </div>
 
@@ -223,20 +234,13 @@ export function BotFmControls() {
           <button
             aria-label={t(m.track2ToggleLabel)}
             aria-pressed={botFm.earconsEnabled}
-            className={cn(
-              "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none",
-              botFm.earconsEnabled
-                ? "border-app-action bg-app-action text-app-action-foreground"
-                : "border-app-border bg-app-surface-soft text-app-muted hover:text-app-ink",
-            )}
+            className={trackToggleClass(botFm.earconsEnabled)}
             data-voice-risk="confirm"
             onClick={() => setBotFmEarconsEnabled(!botFm.earconsEnabled)}
             type="button"
           >
             <Icon icon={AudioWave01Icon} size={13} />
-            <span>
-              {botFm.earconsEnabled ? t(m.statusOnAir) : t(m.statusOff)}
-            </span>
+            <span>{trackStatusLabel(botFm.earconsEnabled)}</span>
           </button>
         </div>
 

@@ -191,6 +191,7 @@ export function buildLiveTopologyGraph({
   t = translate,
 }: LiveTopologyInput): LiveTopologyGraph {
   const actorById = new Map(actors.map((actor) => [actor.id, actor]));
+  const members = Array.isArray(document.members) ? document.members : [];
   const coordinatorId = document.orchestrator.actor_id;
   const teamMdEdges = teamEdges(document);
 
@@ -266,7 +267,9 @@ export function buildLiveTopologyGraph({
     let externalUrl: string | undefined;
     const externalLinks: LiveTopologyExternalLink[] = [];
     const seenLinkUrls = new Set<string>();
-    for (const link of item.external_links ?? []) {
+    for (const link of Array.isArray(item.external_links)
+      ? item.external_links
+      : []) {
       if (link.kind === "worktree") {
         worktrees.push(link.label || link.ref || "worktree");
       }
@@ -297,10 +300,11 @@ export function buildLiveTopologyGraph({
       externalUrl,
       ...(externalLinks.length > 0 ? { externalLinks } : {}),
     };
-    const targets =
-      item.assignees.length > 0
-        ? item.assignees.map((assignment) => assignment.actor.id)
-        : [coordinatorId];
+    const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+    const assigneeIds = assignees
+      .map((assignment) => assignment?.actor?.id)
+      .filter((id): id is string => Boolean(id));
+    const targets = assigneeIds.length > 0 ? assigneeIds : [coordinatorId];
     for (const targetId of targets) {
       attachTask(targetId, summary);
     }
@@ -353,15 +357,15 @@ export function buildLiveTopologyGraph({
       edge.from !== edge.to,
   );
   const memberDepths = computeDepths(
-    document.members.map((member) => member.actor_id),
+    members.map((member) => member.actor_id),
     memberLinks,
   );
   const maxMemberDepth =
-    document.members.length > 0 ? Math.max(0, ...memberDepths.values()) : -1;
+    members.length > 0 ? Math.max(0, ...memberDepths.values()) : -1;
 
   const teamMdActorIds = new Set<string>([
     coordinatorId,
-    ...document.members.map((member) => member.actor_id),
+    ...members.map((member) => member.actor_id),
   ]);
   const extraAgents = actors.filter(
     (actor) => actor.kind === "agent" && !teamMdActorIds.has(actor.id),
@@ -412,7 +416,7 @@ export function buildLiveTopologyGraph({
       { length: maxMemberDepth + 1 },
       () => [] as (typeof columnsList)[number],
     );
-    for (const member of document.members) {
+    for (const member of members) {
       const depth = memberDepths.get(member.actor_id) ?? 0;
       memberColumns[depth]!.push({
         actorId: member.actor_id,

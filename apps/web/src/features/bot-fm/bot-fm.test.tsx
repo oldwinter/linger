@@ -9,6 +9,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import {
   createBotFmAudioEngine,
   DJ_DUCK_FACTOR,
@@ -235,6 +238,7 @@ function createQueryClient() {
 afterEach(() => {
   cleanup();
   resetBotFmForTest();
+  resetLanguageForTest();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -793,5 +797,87 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("shows Enabled instead of On air on track toggles whenever Bot FM is off, muted, or suspended (#603)", async () => {
+    let engineStatus: "playing" | "suspended" = "suspended";
+    const mockEngine: BotFmAudioEngine = {
+      start: vi.fn(async () => engineStatus),
+      resume: vi.fn(async () => {
+        engineStatus = "playing";
+        return engineStatus;
+      }),
+      updateConfig: vi.fn(),
+      playEarcon: vi.fn(async () => engineStatus),
+      playVoiceDrop: vi.fn(async () => true),
+      stop: vi.fn(),
+      getStatus: () => engineStatus,
+    };
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine: () => mockEngine,
+    }));
+
+    const { rerender } = render(<BotFmControls />);
+
+    const track1 = () => screen.getByRole("button", { name: "Ambient bed" });
+    const track2 = () => screen.getByRole("button", { name: "Status earcons" });
+
+    // Master switch OFF: enabled sub-tracks must say "Enabled", never "On air", without solid highlight.
+    expect(track1()).toHaveTextContent("Enabled");
+    expect(track1()).not.toHaveTextContent("On air");
+    expect(track1()).toHaveAttribute("aria-pressed", "true");
+    expect(track1()).not.toHaveClass("bg-app-action");
+
+    expect(track2()).toHaveTextContent("Enabled");
+    expect(track2()).not.toHaveTextContent("On air");
+    expect(track2()).toHaveAttribute("aria-pressed", "true");
+    expect(track2()).not.toHaveClass("bg-app-action");
+
+    // In zh-CN while OFF: shows localized "Enabled", never localized "On air".
+    await setLanguage("zh-CN");
+    rerender(<BotFmControls />);
+    const zhTrack1 = screen.getByRole("button", {
+      name: zhCN.botFm.track1ToggleLabel,
+    });
+    const zhTrack2 = screen.getByRole("button", {
+      name: zhCN.botFm.track2ToggleLabel,
+    });
+    expect(zhTrack1).toHaveTextContent(zhCN.agentMcpServers.enabled);
+    expect(zhTrack1).not.toHaveTextContent(zhCN.botFm.statusOnAir);
+    expect(zhTrack2).toHaveTextContent(zhCN.agentMcpServers.enabled);
+    expect(zhTrack2).not.toHaveTextContent(zhCN.botFm.statusOnAir);
+
+    // Back to English: suspended state still shows "Enabled", not "On air".
+    await setLanguage("en");
+    rerender(<BotFmControls />);
+    fireEvent.click(screen.getByRole("button", { name: "Start Bot FM" }));
+    await waitFor(() => {
+      expect(getBotFmState().audioStatus).toBe("suspended");
+    });
+    expect(track1()).toHaveTextContent("Enabled");
+    expect(track2()).toHaveTextContent("Enabled");
+
+    // Once actually playing, enabled tracks show "On air" with solid highlight.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Tap to enable companion audio" }),
+    );
+    await waitFor(() => {
+      expect(getBotFmState().audioStatus).toBe("playing");
+    });
+    expect(track1()).toHaveTextContent("On air");
+    expect(track1()).toHaveClass("bg-app-action");
+    expect(track2()).toHaveTextContent("On air");
+    expect(track2()).toHaveClass("bg-app-action");
+
+    // Muting drops track labels back to "Enabled".
+    fireEvent.click(screen.getByRole("button", { name: "Mute Bot FM" }));
+    expect(getBotFmState().audioStatus).toBe("muted");
+    expect(track1()).toHaveTextContent("Enabled");
+    expect(track2()).toHaveTextContent("Enabled");
+
+    // Turning Track 1 off displays "Off".
+    fireEvent.click(track1());
+    expect(track1()).toHaveTextContent("Off");
+    expect(track1()).toHaveAttribute("aria-pressed", "false");
   });
 });

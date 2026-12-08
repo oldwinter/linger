@@ -12,6 +12,7 @@ import {
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import {
+  Component,
   lazy,
   type ReactNode,
   Suspense,
@@ -293,8 +294,8 @@ function ApprovalDecision({
     state === "pending" &&
     Boolean(currentActorId) &&
     (isCliAction
-      ? Boolean(cliActionView) && currentActorId === card.decision_owner.id
-      : currentActorId === card.decision_owner.id ||
+      ? Boolean(cliActionView) && currentActorId === card.decision_owner?.id
+      : currentActorId === card.decision_owner?.id ||
         (roomCreation && Boolean(roomMemberDecisionAllowed)));
 
   const expiringMinutes = (() => {
@@ -361,8 +362,8 @@ function ApprovalDecision({
   const done = doneLine(state, card, words, translation);
   const screenshot = card.runtime_permission?.screenshot ? (
     <PermissionScreenshot
-      canSee={currentActorId === card.decision_owner.id}
-      ownerName={card.decision_owner.display_name}
+      canSee={currentActorId === card.decision_owner?.id}
+      ownerName={card.decision_owner?.display_name ?? ""}
       screenshot={card.runtime_permission.screenshot}
     />
   ) : null;
@@ -377,7 +378,7 @@ function ApprovalDecision({
           <CliActionDecisionView
             expiringMinutes={expiringMinutes}
             presentation={cliActionPresentation}
-            requesterName={card.requester.display_name}
+            requesterName={card.requester?.display_name ?? ""}
             view={cliActionView}
           />
         ) : isCliAction ? (
@@ -426,27 +427,31 @@ function ApprovalDecision({
           </p>
         ) : null}
         <CardRowDetails open={!email && !isCliAction && open}>
-          {state === "pending" ? null : screenshot}
-          {card.connector_write ? (
-            <ConnectorWriteDecisionView view={card.connector_write} />
-          ) : null}
-          {card.agent_change ? (
-            <AgentChangeDecisionView view={card.agent_change} />
-          ) : null}
-          {card.runtime_permission ? (
-            <RuntimePermissionDecisionView view={card.runtime_permission} />
-          ) : null}
-          {card.room_creation ? (
-            <RoomCreationDecisionView
-              actorDisplayNames={actorDisplayNames}
-              view={card.room_creation}
-            />
-          ) : null}
-          {card.external_access_request ? (
-            <ExternalAccessRequestDecisionView
-              view={card.external_access_request}
-            />
-          ) : null}
+          <DecisionDetailsErrorBoundary
+            resetKey={`${card.decision_id}:${card.version}`}
+          >
+            {state === "pending" ? null : screenshot}
+            {card.connector_write ? (
+              <ConnectorWriteDecisionView view={card.connector_write} />
+            ) : null}
+            {card.agent_change ? (
+              <AgentChangeDecisionView view={card.agent_change} />
+            ) : null}
+            {card.runtime_permission ? (
+              <RuntimePermissionDecisionView view={card.runtime_permission} />
+            ) : null}
+            {card.room_creation ? (
+              <RoomCreationDecisionView
+                actorDisplayNames={actorDisplayNames}
+                view={card.room_creation}
+              />
+            ) : null}
+            {card.external_access_request ? (
+              <ExternalAccessRequestDecisionView
+                view={card.external_access_request}
+              />
+            ) : null}
+          </DecisionDetailsErrorBoundary>
         </CardRowDetails>
         {state === "pending" && screenshot ? (
           <div className="pb-2">{screenshot}</div>
@@ -768,10 +773,15 @@ function approvalSummary(
 ): { detail?: string; icon: ReactNode; title: string } {
   const write = card.connector_write;
   if (write) {
-    const source = [connectedAppDisplayName(write.app), write.account.trim()]
+    const source = [
+      connectedAppDisplayName(write.app),
+      (write.account ?? "").trim(),
+    ]
       .filter(Boolean)
       .join(" · ");
-    const to = write.message?.to?.join(", ");
+    const to = Array.isArray(write.message?.to)
+      ? write.message.to.join(", ")
+      : undefined;
     const subject = write.message?.subject?.trim();
     const title = to ? [to, subject].filter(Boolean).join(" · ") : write.title;
     // A change titled like the bubble names its app and account instead.
@@ -816,10 +826,11 @@ function approvalSummary(
   const change = card.agent_change;
   if (change) {
     const create = change.action === "create";
-    const description = change.changes.find(
+    const changes = Array.isArray(change.changes) ? change.changes : [];
+    const description = changes.find(
       (item) => item.field === "description",
     )?.after;
-    const changed = change.changes.map((item) => {
+    const changed = changes.map((item) => {
       const name = fieldNames[item.field];
       return name ? t(name) : item.field;
     });
@@ -842,7 +853,11 @@ function approvalSummary(
         ? "Slack"
         : externalAccess.provider === "github"
           ? "GitHub"
-          : "Linear";
+          : externalAccess.provider === "linear"
+            ? "Linear"
+            : externalAccess.provider
+              ? capitalize(String(externalAccess.provider))
+              : "";
     return {
       detail: externalAccess.workspace_name || externalAccess.workspace_id,
       icon: <Icon icon={UserAdd01Icon} size={16} />,
@@ -854,8 +869,9 @@ function approvalSummary(
   }
   const room = card.room_creation;
   if (room) {
-    const count = room.member_ids.length;
-    const names = room.member_ids
+    const memberIds = Array.isArray(room.member_ids) ? room.member_ids : [];
+    const count = memberIds.length;
+    const names = memberIds
       .map((id) => actorDisplayNames[id])
       .filter(Boolean)
       .join(t(cardsMessages.listSeparator));
@@ -998,4 +1014,32 @@ function formatTime(value: string, translation: Translation) {
     expiryOptions,
     formatLocale(translation.language),
   );
+}
+
+class DecisionDetailsErrorBoundary extends Component<
+  { children: ReactNode; resetKey: string },
+  { hasError: boolean; resetKey: string }
+> {
+  override state = { hasError: false, resetKey: this.props.resetKey };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  static getDerivedStateFromProps(
+    props: { resetKey: string },
+    state: { hasError: boolean; resetKey: string },
+  ) {
+    if (props.resetKey !== state.resetKey) {
+      return { hasError: false, resetKey: props.resetKey };
+    }
+    return null;
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      return null;
+    }
+    return this.props.children;
+  }
 }

@@ -445,7 +445,7 @@ export function RoomSecondaryNavigation({
     (room.kind === "direct" && room.direct_peer_active === false) ||
     (room.kind === "room" &&
       Boolean(actorId) &&
-      room.created_by.id === actorId);
+      room.created_by?.id === actorId);
   const roomPin = useRoomPin(tenant.id);
   const markAllRead = useMarkAllRoomsRead(tenant.id);
   // Every chat row can acknowledge a cursor, including a filtered-out or
@@ -973,7 +973,7 @@ export function RoomSecondaryNavigation({
                     disabled={unreadRoomCount === 0}
                     loading={markAllRead.running}
                     onClick={() => void markAllRead.markAll(chats)}
-                    size="compactIcon"
+                    size="icon"
                     title={t(roomListMessages.markAllAsRead)}
                     tone="ghost"
                   >

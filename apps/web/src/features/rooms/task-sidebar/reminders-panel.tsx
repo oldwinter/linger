@@ -737,7 +737,7 @@ function RoutineRow({
   );
 }
 
-function formatFireStatus(
+export function formatFireStatus(
   status: NonNullable<TeamHubRoutine["last_fire_status"]>,
   t: ReturnType<typeof useT>,
 ): string {
@@ -756,6 +756,8 @@ function formatFireStatus(
       return t(m.fireStatusEventTriggered);
     case "deadline_triggered":
       return t(m.fireStatusDeadlineTriggered);
+    default:
+      return String(status);
   }
 }
 

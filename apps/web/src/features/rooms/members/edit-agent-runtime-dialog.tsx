@@ -119,7 +119,10 @@ export function EditAgentRuntimeDialog({
     retry: false,
     refetchInterval: 5_000,
   });
-  const selection = useAgentMoveTarget(registration, computers.data?.items);
+  const computerItems = Array.isArray(computers.data?.items)
+    ? computers.data.items
+    : undefined;
+  const selection = useAgentMoveTarget(registration, computerItems);
   const {
     computer,
     grant,
@@ -132,10 +135,11 @@ export function EditAgentRuntimeDialog({
     target,
   } = selection;
   const modelIsAvailable = Boolean(selection.selectedModel);
-  const piAuthRequiredOnComputer = Boolean(
-    computer?.runtimes.some(
-      (item) => item.type === "pi" && item.status === "authentication_required",
-    ),
+  const computerRuntimes = Array.isArray(computer?.runtimes)
+    ? computer.runtimes
+    : [];
+  const piAuthRequiredOnComputer = computerRuntimes.some(
+    (item) => item.type === "pi" && item.status === "authentication_required",
   );
   const localModels = useQuery({
     ...localModelsQueryOptions(
@@ -178,7 +182,10 @@ export function EditAgentRuntimeDialog({
   });
   const routeGroupModelIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const entry of localGatewayModels.data?.models ?? []) {
+    const gatewayModels = Array.isArray(localGatewayModels.data?.models)
+      ? localGatewayModels.data.models
+      : [];
+    for (const entry of gatewayModels) {
       if (isMagpieRouteGroupModel(entry)) {
         ids.add(entry.id.trim().toLowerCase());
       }
@@ -238,7 +245,8 @@ export function EditAgentRuntimeDialog({
     selection.runtimeType &&
     (selection.runtimeType === "pi"
       ? isExternalGatewayPiModel(model)
-      : gatewayStatus.taken_over_runtimes.includes(selection.runtimeType)),
+      : Array.isArray(gatewayStatus.taken_over_runtimes) &&
+        gatewayStatus.taken_over_runtimes.includes(selection.runtimeType)),
   );
   const attributionId = useMemo(
     () => formatMagpieAttributionId(registration.actor.id),
@@ -274,9 +282,12 @@ export function EditAgentRuntimeDialog({
       ? localPiModelMap(localModels.data)
       : undefined;
   const showStandardEngine = hasMultipleLocalPiEngines(localPiModels);
+  const localModelEntries = Array.isArray(localModels.data?.models)
+    ? localModels.data.models
+    : [];
   const unavailableModelLabel =
     (selection.runtimeType === "pi" && localModels.data?.available
-      ? localModels.data.models.find((item) =>
+      ? localModelEntries.find((item) =>
           sameLocalPiModel(item.model.pi_model, model),
         )?.model.name
       : undefined) ?? model;
@@ -369,7 +380,7 @@ export function EditAgentRuntimeDialog({
             placeholder={t(agentRuntimeMessages.chooseComputer)}
             value={selection.computerId}
           >
-            {(computers.data?.items ?? []).map((item) => (
+            {(computerItems ?? []).map((item) => (
               <SelectItem
                 disabled={item.upgrade_required}
                 key={item.computer_id}
@@ -398,7 +409,7 @@ export function EditAgentRuntimeDialog({
             placeholder={t(agentRuntimeMessages.chooseRuntime)}
             value={selection.runtimeType}
           >
-            {(computer?.runtimes ?? []).map((item) => (
+            {computerRuntimes.map((item) => (
               <SelectItem
                 key={item.type}
                 triggerLabel={
