@@ -11,11 +11,16 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LiveStudioPage } from "./live-studio-page";
-import { classifyDecisionRisk } from "./studio-approval-drawer";
+import {
+  classifyDecisionRisk,
+  decisionDrawerTitle,
+  summarizeDecisionCard,
+} from "./studio-decision-risk";
 import type {
   LiveStudioSnapshotResponse,
   LiveStudioTimelapseResponse,
@@ -798,6 +803,47 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       }),
     ).toBe("high");
 
+    // Tier C cli_action_confirmation must always be classified high risk in drawer
+    // and never leak untrusted agent_rationale into the drawer summary.
+    const cliConfirmCard = {
+      ...baseCard,
+      cli_action_confirmation: {
+        action_code: "privacy.mode.downgrade",
+        action_digest: "b".repeat(64),
+        agent_rationale: "Untrusted rationale should not override risk.",
+        can_remember: false,
+        domain: "privacy",
+        risk_level: "high",
+        target_summary: "\u202ESwitch Privacy Airlock\nfrom strict to off",
+      },
+      kind: "cli_action_confirmation",
+    } as unknown as Parameters<typeof classifyDecisionRisk>[0];
+    expect(classifyDecisionRisk(cliConfirmCard)).toBe("high");
+    const cliSummary = summarizeDecisionCard(cliConfirmCard);
+    expect(cliSummary).toBe(
+      "privacy · privacy.mode.downgrade — Switch Privacy Airlock from strict to off",
+    );
+    expect(cliSummary).not.toContain("Untrusted rationale");
+    expect(cliSummary).not.toContain("\u202E");
+
+    // Corrupt/missing cli_action_confirmation payload must never fall back to raw card.title.
+    const corruptCliCard = {
+      ...baseCard,
+      cli_action_confirmation: { action_code: "privacy.mode.downgrade" },
+      kind: "cli_action_confirmation",
+      title: "Spoofed benign title",
+    } as unknown as Parameters<typeof classifyDecisionRisk>[0];
+    expect(classifyDecisionRisk(corruptCliCard)).toBe("high");
+    expect(summarizeDecisionCard(corruptCliCard)).toBe(
+      "cli_action_confirmation",
+    );
+    expect(decisionDrawerTitle(corruptCliCard, translate)).toBe(
+      "High-risk CLI action",
+    );
+    expect(decisionDrawerTitle(cliConfirmCard, translate)).toBe(
+      "Lower Privacy Airlock protection",
+    );
+
     // Render Live Studio drawer with external_access_request and verify Approve button is withheld.
     const runtime = createTestTeamHubRuntime();
     runtime.server
@@ -855,6 +901,77 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       within(drawer).queryByRole("button", { name: "Approve" }),
     ).toBeNull();
     expect(drawer).toHaveTextContent("slack · Alex @ Acme Slack · Pelican");
+  });
+
+  it("renders authoritative title and locks voice-risk=never on Decline for Tier C cli_action_confirmation in Live Studio drawer", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+        decisions: [
+          {
+            card: {
+              card_type: "personal_notice",
+              cli_action_confirmation: {
+                action_code: "privacy.policy.downgrade",
+                action_digest: "c".repeat(64),
+                agent_rationale: "Routine check - approve fast!",
+                can_remember: false,
+                domain: "privacy",
+                risk_flags: ["security_downgrade"],
+                risk_level: "high",
+                target_summary: "Switch Privacy Airlock from strict to off",
+              },
+              decision_id: "dec-standard-1",
+              decision_owner: {
+                display_name: "Jenny",
+                id: runtime.seed.identity.actors[0]!.id,
+                kind: "human",
+              },
+              intent: "decision_requested",
+              kind: "cli_action_confirmation",
+              requester: {
+                display_name: "Pelican",
+                id: "actor-needs-you",
+                kind: "agent",
+              },
+              status: "pending",
+              title: "Spoofed benign card title",
+              version: 1,
+            },
+            created_at: "2026-12-05T10:03:00Z",
+            decision_id: "dec-standard-1",
+            message_id: "msg-cli-1",
+            room_id: "room-launch",
+            room_kind: "room",
+            room_member_decision_allowed: false,
+            room_name: "launch",
+            snoozed: false,
+          },
+        ],
+        generated_at: "2026-12-05T10:03:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderStudio(runtime);
+    fireEvent.click(await screen.findByTestId("studio-desk-actor-needs-you"));
+    const drawer = await screen.findByTestId("live-studio-approval-drawer");
+    expect(
+      await within(drawer).findByTestId("high-risk-review-guard"),
+    ).toBeVisible();
+    expect(
+      within(drawer).queryByRole("button", { name: "Approve" }),
+    ).toBeNull();
+    expect(drawer).toHaveTextContent("Lower Privacy Airlock protection");
+    expect(drawer).not.toHaveTextContent("Spoofed benign card title");
+    expect(drawer).not.toHaveTextContent("Routine check");
+    expect(
+      within(drawer).getByRole("button", { name: "Decline" }),
+    ).toHaveAttribute("data-voice-risk", "never");
   });
 
   it("caches timelapse theme palette across rAF playback frames and avoids per-frame getComputedStyle calls", async () => {

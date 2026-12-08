@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import type { DecisionMessageCard } from "@/features/rooms/cards/room-message-card-contract";
 
-import { classifyDecisionRisk } from "./studio-approval-drawer";
+import { classifyDecisionRisk } from "./studio-decision-risk";
 import {
   collectDeskAnchors,
   measureCanvasTextWidth,
