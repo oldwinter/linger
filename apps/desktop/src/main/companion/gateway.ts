@@ -653,30 +653,39 @@ export type ReadJsonBodyResult =
       readonly closeConnection?: boolean;
     };
 
+function isDeclaredBodyOversized(
+  req: IncomingMessage,
+  maxBytes: number,
+): boolean {
+  const rawContentLength = req.headers["content-length"];
+  const lengthHeader = Array.isArray(rawContentLength)
+    ? rawContentLength[0]
+    : rawContentLength;
+  if (lengthHeader === undefined) {
+    return false;
+  }
+  const trimmedLen = lengthHeader.trim();
+  if (!/^\d+$/u.test(trimmedLen)) {
+    return false;
+  }
+  const declared = Number(trimmedLen);
+  return !Number.isSafeInteger(declared) || declared > maxBytes;
+}
+
 export function readJsonBody(
   req: IncomingMessage,
   maxBytes: number,
   timeoutMs = DEFAULT_BODY_READ_TIMEOUT_MS,
 ): Promise<ReadJsonBodyResult> {
-  const rawContentLength = req.headers["content-length"];
-  const lengthHeader = Array.isArray(rawContentLength)
-    ? rawContentLength[0]
-    : rawContentLength;
-  if (lengthHeader !== undefined) {
-    const trimmedLen = lengthHeader.trim();
-    if (/^\d+$/u.test(trimmedLen)) {
-      const declared = Number(trimmedLen);
-      if (!Number.isSafeInteger(declared) || declared > maxBytes) {
-        req.pause();
-        return Promise.resolve({
-          ok: false,
-          status: 413,
-          code: "INVALID_REQUEST",
-          message: "Request body is too large.",
-          closeConnection: true,
-        });
-      }
-    }
+  if (isDeclaredBodyOversized(req, maxBytes)) {
+    req.pause();
+    return Promise.resolve({
+      ok: false,
+      status: 413,
+      code: "INVALID_REQUEST",
+      message: "Request body is too large.",
+      closeConnection: true,
+    });
   }
 
   if (req.aborted || req.destroyed) {
@@ -989,6 +998,35 @@ export class CompanionGateway {
     server.maxHeadersCount = 100;
     server.maxConnections =
       this.#options.maxConnections ?? DEFAULT_MAX_HTTP_CONNECTIONS;
+
+    server.on("checkContinue", (req, res) => {
+      const guard = this.#checkRequestGuards(req);
+      if (!guard.ok) {
+        writeError(res, guard.status, guard.code, guard.message, {
+          connection: "close",
+        });
+        return;
+      }
+      const parsedPath = normalizeRequestPath(req.url);
+      if (!parsedPath.ok) {
+        writeError(res, 400, "INVALID_REQUEST", "Invalid request path.", {
+          connection: "close",
+        });
+        return;
+      }
+      if (
+        parsedPath.pathname === "/companion/v1/pair" &&
+        (req.method ?? "GET").toUpperCase() === "POST" &&
+        isDeclaredBodyOversized(req, MAX_JSON_BODY_BYTES)
+      ) {
+        // Reject oversized pairing payloads cleanly without emitting 100 Continue
+        // so clients do not race uploading body bytes into a closing socket.
+        onRequest(req, res);
+        return;
+      }
+      res.writeContinue();
+      onRequest(req, res);
+    });
 
     server.on("connection", (socket) => {
       this.#sockets.add(socket);
@@ -1388,7 +1426,19 @@ export class CompanionGateway {
           const socket = req.socket;
           if (!res.destroyed && !res.writableEnded) {
             res.once("finish", () => {
-              if (socket && !socket.destroyed) socket.destroy();
+              if (!socket || socket.destroyed) return;
+              // Allow Node's Connection: close shutdown (TLS close_notify +
+              // TCP FIN) to flush cleanly instead of synchronously destroying
+              // the socket on res.finish, which can race in-flight response
+              // bytes and emit TCP RST before the peer reads 413/408.
+              if (!socket.writableEnded) {
+                socket.end();
+              }
+              const forceCloseTimer = setTimeout(() => {
+                if (!socket.destroyed) socket.destroy();
+              }, 250);
+              forceCloseTimer.unref?.();
+              socket.once("close", () => clearTimeout(forceCloseTimer));
             });
             writeError(
               res,
