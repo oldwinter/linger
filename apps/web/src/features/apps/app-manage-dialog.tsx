@@ -452,6 +452,7 @@ function ConnectionWritePolicies({
             {!access.isPending && !access.error && grantedAgents.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <Button
+                  data-voice-risk="confirm"
                   disabled={isMutating}
                   onClick={() =>
                     updateDefault.mutate({
