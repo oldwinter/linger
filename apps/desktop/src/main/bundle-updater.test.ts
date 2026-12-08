@@ -2135,6 +2135,7 @@ describe("BundleUpdaterModule", () => {
       stagedEvents.push({ version, changed }),
     );
 
+    const realSetTimeout = globalThis.setTimeout;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const updater = new BundleUpdaterModule({
@@ -2217,15 +2218,23 @@ describe("BundleUpdaterModule", () => {
         // Transient 503 on periodic background poll MUST preserve staged state
         // and changedModules, emit no failed transition, record diagnostics,
         // and schedule backoff retry (30ms, not 500ms).
-        const flushIo = async (ready: () => boolean): Promise<void> => {
-          for (let i = 0; i < 50; i += 1) {
-            if (ready()) return;
-            await new Promise<void>((resolve) => setImmediate(resolve));
+        const flushBackgroundPoll = async (
+          ready: () => boolean,
+        ): Promise<void> => {
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline) {
+            if (ready() && vi.getTimerCount() > 0) return;
+            await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
           }
+          throw new Error("Timed out waiting for background poll to settle");
         };
         feedMode = "503";
         await vi.advanceTimersByTimeAsync(500);
-        await flushIo(() => updater.diagnostics().consecutiveFailures === 1);
+        await flushBackgroundPoll(
+          () =>
+            manifestFetches === 2 &&
+            updater.diagnostics().consecutiveFailures === 1,
+        );
         expect(manifestFetches).toBe(2);
         expect(updater.state()).toEqual({
           kind: "staged",
@@ -2243,7 +2252,11 @@ describe("BundleUpdaterModule", () => {
         // state while descriptor remains intact on disk.
         feedMode = "404";
         await vi.advanceTimersByTimeAsync(30);
-        await flushIo(() => updater.diagnostics().consecutiveFailures === 0);
+        await flushBackgroundPoll(
+          () =>
+            manifestFetches === 3 &&
+            updater.diagnostics().consecutiveFailures === 0,
+        );
         expect(manifestFetches).toBe(3);
         expect(updater.state()).toEqual({
           kind: "staged",
@@ -2257,7 +2270,7 @@ describe("BundleUpdaterModule", () => {
         // release without re-emitting bundle.staged or losing changedModules.
         feedMode = "ok";
         await vi.advanceTimersByTimeAsync(500);
-        await flushIo(() => manifestFetches === 4);
+        await flushBackgroundPoll(() => manifestFetches === 4);
         expect(manifestFetches).toBe(4);
         expect(updater.state()).toEqual({
           kind: "staged",
