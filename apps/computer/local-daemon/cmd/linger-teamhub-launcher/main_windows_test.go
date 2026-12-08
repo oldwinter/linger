@@ -32,7 +32,8 @@ func TestWindowsPowerShellMultilineArgumentViaTeamHubExe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	buildCmd := exec.Command("go", "build", "-o", exePath, ".")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", exePath, ".")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build teamhub.exe failed: %v\n%s", err, string(out))
 	}

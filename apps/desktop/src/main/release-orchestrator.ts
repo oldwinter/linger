@@ -451,6 +451,7 @@ export class ReleaseOrchestratorModule implements Module {
       }
       if (this.#state.kind === "waiting") {
         if (this.#state.version === appVersion) return;
+        this.#clearCooldownTimer();
         this.#stagedVersion = appVersion;
         this.#setState({ kind: "waiting", version: appVersion, diff });
         if (!diff.requiresDrain || this.#hooks.activeOperations() === 0) {
@@ -500,6 +501,11 @@ export class ReleaseOrchestratorModule implements Module {
     this.#idleDebounceTimer = undefined;
   }
 
+  #clearCooldownTimer(): void {
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
+  }
+
   #scheduleIdleApply(version: string, delayOverrideMs?: number): void {
     this.#clearIdleDebounceTimer();
     if (this.#shuttingDown || !this.#ctx) return;
@@ -522,6 +528,7 @@ export class ReleaseOrchestratorModule implements Module {
     }
     const waitingState = this.#state;
     if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
+      this.#clearCooldownTimer();
       this.#clearIdleDebounceTimer();
       this.#waitingSource = undefined;
       this.#setState({
@@ -546,6 +553,7 @@ export class ReleaseOrchestratorModule implements Module {
           return;
         }
         if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
+          this.#clearCooldownTimer();
           this.#clearIdleDebounceTimer();
           this.#waitingSource = undefined;
           this.#setState({
@@ -573,8 +581,7 @@ export class ReleaseOrchestratorModule implements Module {
   }
 
   cancelWait(): void {
-    clearTimeout(this.#cooldownTimer);
-    this.#cooldownTimer = undefined;
+    this.#clearCooldownTimer();
     if (this.#shuttingDown || this.#state.kind !== "waiting") return;
     this.#clearIdleDebounceTimer();
     this.#waitingSource = undefined;
@@ -602,6 +609,7 @@ export class ReleaseOrchestratorModule implements Module {
     }
     if (this.#state.kind === "waiting" && this.#waitingSource === "auto") {
       const { version, diff } = this.#state;
+      this.#clearCooldownTimer();
       this.#clearIdleDebounceTimer();
       this.#waitingSource = undefined;
       this.#setState({ kind: "ready", version, diff });
@@ -662,11 +670,27 @@ export class ReleaseOrchestratorModule implements Module {
     diff: ReleaseDiff,
     delayMs: number,
   ): void {
-    clearTimeout(this.#cooldownTimer);
+    this.#clearCooldownTimer();
     this.#setState({ kind: "waiting", version, diff });
     this.#cooldownTimer = setTimeout(() => {
       this.#cooldownTimer = undefined;
-      if (this.#shuttingDown || this.#state.kind !== "waiting") return;
+      if (
+        this.#shuttingDown ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
+        this.#clearIdleDebounceTimer();
+        this.#waitingSource = undefined;
+        this.#setState({
+          kind: "ready",
+          version: this.#state.version,
+          diff: this.#state.diff,
+        });
+        return;
+      }
       void this.applyStaged().catch((err) => {
         this.#ctx?.log.warn("release_orchestrator.apply_failed", {
           error: err instanceof Error ? err.message : String(err),
@@ -700,7 +724,7 @@ export class ReleaseOrchestratorModule implements Module {
             ...(last ? { last_version: last.version } : {}),
             remaining_ms: remainingCooldownMs,
           });
-        } else if (force || (!userInitiated && last?.forced === true)) {
+        } else if (force || !userInitiated) {
           ctx.log.info("release_orchestrator.apply_deferred_cooldown", {
             version,
             ...(last ? { last_version: last.version } : {}),

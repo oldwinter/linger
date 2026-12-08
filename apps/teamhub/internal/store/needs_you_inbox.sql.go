@@ -158,7 +158,8 @@ WITH decision_counts AS (
           'room_creation'::text,
           'computer_permission'::text,
           'search_key'::text,
-          'external_access_request'::text
+          'external_access_request'::text,
+          'cli_action_confirmation'::text
       ])
       AND (
           decision.decider_actor_id = $2::text
@@ -696,7 +697,8 @@ WHERE decision.tenant_id = $2::text
       'room_creation'::text,
       'computer_permission'::text,
       'search_key'::text,
-      'external_access_request'::text
+      'external_access_request'::text,
+      'cli_action_confirmation'::text
   ])
   AND (
       decision.decider_actor_id = $1::text

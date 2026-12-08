@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -262,11 +261,11 @@ func TestConcurrentLocaleTransitionsInvariant(t *testing.T) {
 }
 
 func TestNoUnusedCatalogKeys(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve caller path")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
 	}
-	mobileRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	mobileRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
 	var corpus strings.Builder
 	for _, sub := range []string{"cmd", "internal"} {
 		root := filepath.Join(mobileRoot, sub)
@@ -307,11 +306,11 @@ func TestNoUnusedCatalogKeys(t *testing.T) {
 }
 
 func TestAllReferencedCatalogKeysExist(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve caller path")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
 	}
-	mobileRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	mobileRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
 	enMap := loadRawCatalog(t, LocaleEN)
 	zhMap := loadRawCatalog(t, LocaleZhHans)
 
@@ -621,11 +620,11 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 }
 
 func TestNoHardcodedUIVisibleLiterals(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve caller path")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
 	}
-	mobileRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	mobileRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
 	patterns := []struct {
 		name string
 		re   *regexp.Regexp

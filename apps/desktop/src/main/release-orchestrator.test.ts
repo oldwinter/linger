@@ -131,6 +131,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       ],
       completePauseMs: 0,
       rollbackPauseMs: 0,
+      updateCooldownMs: 0,
       healthGateTimeoutMs: 60,
       healthGateIntervalMs: 15,
       observationWindowMs: 5_000,
@@ -259,6 +260,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       },
       completePauseMs: 0,
       rollbackPauseMs: 0,
+      updateCooldownMs: 0,
       healthGateTimeoutMs: 60,
       healthGateIntervalMs: 15,
     });
@@ -472,6 +474,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       buildHealthProbes: () => [{ name: "healthz", check: async () => true }],
       completePauseMs: 0,
       rollbackPauseMs: 0,
+      updateCooldownMs: 0,
       healthGateTimeoutMs: 60,
       healthGateIntervalMs: 15,
     });
@@ -1147,6 +1150,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       },
       completePauseMs: 0,
       rollbackPauseMs: 0,
+      updateCooldownMs: 0,
       healthGateTimeoutMs: 45,
       healthGateIntervalMs: 15,
     });
@@ -1935,6 +1939,7 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       activeOperations: () => 0,
       completePauseMs: 0,
       rollbackPauseMs: 0,
+      updateCooldownMs: 0,
       healthGateTimeoutMs: 200,
       healthGateIntervalMs: 10,
       observationWindowMs: 5_000,
@@ -2723,6 +2728,255 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
             entry.event === "release_orchestrator.cooldown_bypassed_by_user",
         ),
       ).toBe(true);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("defers back-to-back automatic non-forced apply inside the cooldown window unless explicitly user-initiated", async () => {
+    const home = await makeTempDir("linger-orch-auto-cooldown-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"));
+    const bus = new EventBus();
+    const restartServices = vi.fn(async () => {});
+    let currentTimeMs = Date.parse("2026-12-08T00:00:00.000Z");
+    const logs: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const testLog = {
+      info: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+      warn: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+      error: (event: string, fields: Record<string, unknown>) =>
+        logs.push({ event, fields }),
+    };
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      restartServices,
+      buildHealthProbes: () => [{ name: "teamhub", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      idleDebounceMs: 60_000,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+      updateCooldownMs: 10 * 60_000,
+      now: () => currentTimeMs,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: testLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.3.6"));
+      await store.beginPending({
+        appVersion: "0.3.6",
+        releaseFile: "releases/0.3.6/release.json",
+        updatedAt: new Date(currentTimeMs).toISOString(),
+      });
+      await store.commitPending();
+
+      // First automatic non-forced update installs 0.3.7 with forced: false.
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.7", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.3.7");
+      expect(await orch.applyStaged()).toBe(true);
+      expect(config.get().lastUpdateInstall).toMatchObject({
+        version: "0.3.7",
+        forced: false,
+      });
+      expect(restartServices).toHaveBeenCalledTimes(1);
+
+      // Two minutes later (< 10m cooldown), 0.3.8 arrives: automatic non-forced
+      // apply must still defer rather than bypassing cooldown.
+      currentTimeMs += 2 * 60_000;
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.8", { backend: "3" }),
+      );
+      await orch.onBundleStaged("0.3.8");
+      expect(await orch.applyStaged()).toBe(false);
+      expect(restartServices).toHaveBeenCalledTimes(1);
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.7");
+      expect(orch.state().kind).toBe("waiting");
+      expect(
+        logs.some(
+          (entry) =>
+            entry.event === "release_orchestrator.apply_deferred_cooldown" &&
+            entry.fields.version === "0.3.8" &&
+            entry.fields.forced === false,
+        ),
+      ).toBe(true);
+
+      // Explicit user-initiated click bypasses cooldown even without force.
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(true);
+      expect(restartServices).toHaveBeenCalledTimes(2);
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.8");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("clears #cooldownTimer when disabling auto-install so re-entering waiting honors idleDebounceMs", async () => {
+    const home = await makeTempDir("linger-orch-cooldown-toggle-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"));
+    config.update({
+      autoInstallUpdatesWhenIdle: true,
+      lastUpdateInstall: {
+        version: "0.3.6",
+        installedAt: new Date(Date.now() - 10).toISOString(),
+        forced: false,
+      },
+    });
+    const bus = new EventBus();
+    let activeOps = 0;
+    const restartServices = vi.fn(async () => {});
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => activeOps,
+      restartServices,
+      buildHealthProbes: () => [{ name: "teamhub", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      idleDebounceMs: 1_000,
+      updateCooldownMs: 80,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.3.6"));
+      await store.beginPending({
+        appVersion: "0.3.6",
+        releaseFile: "releases/0.3.6/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.7", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.3.7");
+      // Arms #cooldownTimer (~70ms remaining) while waitingSource === "auto".
+      expect(await orch.applyStaged()).toBe(false);
+      expect(orch.state().kind).toBe("waiting");
+
+      // User disables auto-install while cooldown timer is armed.
+      config.update({ autoInstallUpdatesWhenIdle: false });
+      orch.onAutoInstallPreferenceChanged(false);
+      expect(orch.state().kind).toBe("ready");
+
+      // Re-enter waiting with activeOps = 1, then drain to 0. The cleared
+      // cooldown timer must NOT fire early before the 1000ms idle debounce.
+      activeOps = 1;
+      config.update({ autoInstallUpdatesWhenIdle: true });
+      orch.onAutoInstallPreferenceChanged(true);
+      expect(orch.state().kind).toBe("waiting");
+      activeOps = 0;
+      bus.emit("runtime.activity", 0);
+
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      expect(restartServices).not.toHaveBeenCalled();
+      expect(orch.state().kind).toBe("waiting");
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.6");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("guards #deferUntilCooldown callback when auto-install was turned off in config", async () => {
+    const home = await makeTempDir("linger-orch-cooldown-guard-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"));
+    config.update({
+      autoInstallUpdatesWhenIdle: true,
+      lastUpdateInstall: {
+        version: "0.3.6",
+        installedAt: new Date(Date.now() - 10).toISOString(),
+        forced: false,
+      },
+    });
+    const bus = new EventBus();
+    const restartServices = vi.fn(async () => {});
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      restartServices,
+      buildHealthProbes: () => [{ name: "teamhub", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      idleDebounceMs: 60_000,
+      updateCooldownMs: 60,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.3.6"));
+      await store.beginPending({
+        appVersion: "0.3.6",
+        releaseFile: "releases/0.3.6/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.7", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.3.7");
+      expect(await orch.applyStaged()).toBe(false);
+      expect(orch.state().kind).toBe("waiting");
+
+      // Flip config without invoking onAutoInstallPreferenceChanged(false).
+      config.update({ autoInstallUpdatesWhenIdle: false });
+
+      await vi.waitFor(() => {
+        expect(orch.state().kind).toBe("ready");
+      });
+      expect(restartServices).not.toHaveBeenCalled();
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.6");
     } finally {
       await host.stop("quit");
     }

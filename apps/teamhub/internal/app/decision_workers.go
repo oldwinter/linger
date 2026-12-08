@@ -80,4 +80,9 @@ func (a *App) registerDecisionExecutors() {
 	a.typedCards.RegisterDecisionExecutor(typedcard.DecisionKindAgentChange, typedcard.DecisionExecutor{
 		Rerun: true, Run: a.agents.RunAgentChangeDecision,
 	})
+	// A Tier C CLI action may have already mutated host or service state, so it
+	// never reruns automatically on worker restart.
+	a.typedCards.RegisterDecisionExecutor(typedcard.DecisionKindCliActionConfirmation, typedcard.DecisionExecutor{
+		Rerun: false, Run: a.runCliActionConfirmationDecision,
+	})
 }

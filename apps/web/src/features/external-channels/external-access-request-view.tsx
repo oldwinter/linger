@@ -20,6 +20,8 @@ function providerDisplayName(
       return t(m.providerGitHub);
     case "linear":
       return t(m.providerLinear);
+    default:
+      return String(provider ?? "");
   }
 }
 

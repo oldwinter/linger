@@ -1,0 +1,504 @@
+package agentauth
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+)
+
+func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
+	t.Parallel()
+
+	all := AllActionPolicies()
+	if len(all) != 95 {
+		t.Fatalf("expected all 95 pre-Wave-0 actions in policy table, got %d", len(all))
+	}
+	for _, wikiAction := range []string{"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export"} {
+		policy, ok := LookupActionPolicy(wikiAction)
+		if !ok {
+			t.Fatalf("missing wiki sync legacy action %q in actionPolicyTable", wikiAction)
+		}
+		if policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed ||
+			policy.ExternalNonOwnerAllowed || !policy.Stage1SensitiveWrite || !policy.GeneralAgentAllowed {
+			t.Fatalf("unexpected policy for %q: %+v", wikiAction, policy)
+		}
+		if !knowledgeAction(wikiAction) {
+			t.Fatalf("%q must be classified as knowledgeAction", wikiAction)
+		}
+		metaWithOwner := Authorization{
+			Principal:  &agentcredential.Principal{AgentType: "general", UserArtifactOwnerActorID: "actor_owner"},
+			PolicyMode: agentcredential.PolicyModeDefault,
+		}
+		if !businessCapability(metaWithOwner, wikiAction) {
+			t.Fatalf("general meta with owner should be allowed %q", wikiAction)
+		}
+		metaNoOwner := Authorization{
+			Principal:  &agentcredential.Principal{AgentType: "general"},
+			PolicyMode: agentcredential.PolicyModeDefault,
+		}
+		if businessCapability(metaNoOwner, wikiAction) {
+			t.Fatalf("general meta without owner must be denied %q", wikiAction)
+		}
+	}
+
+	for action, policy := range all {
+		if err := ValidateActionPolicy(action, policy); err != nil {
+			t.Errorf("ValidateActionPolicy(%q) failed: %v", action, err)
+		}
+		if policy.Tier == ActionTierB || policy.Tier == ActionTierC {
+			if policy.ReadOnlySweepAllowed {
+				t.Errorf("%s (%s): ReadOnlySweepAllowed must be false", action, policy.Tier)
+			}
+			if policy.ExternalNonOwnerAllowed {
+				t.Errorf("%s (%s): ExternalNonOwnerAllowed must be false", action, policy.Tier)
+			}
+			if policy.TaskContextAllowed {
+				t.Errorf("%s (%s): TaskContextAllowed must be false", action, policy.Tier)
+			}
+			if !policy.Stage1SensitiveWrite {
+				t.Errorf("%s (%s): Stage1SensitiveWrite must be true", action, policy.Tier)
+			}
+		}
+		if policy.Tier == ActionTierB && policy.GeneralAgentAllowed {
+			t.Errorf("%s (tier_b): GeneralAgentAllowed must be false", action)
+		}
+		if policy.Tier == ActionTierC && !policy.RequiresConfirmationCard {
+			t.Errorf("%s (tier_c): RequiresConfirmationCard must be true", action)
+		}
+	}
+
+	// Mutating the defensive copy must not affect the underlying policy table.
+	all["injected_evil_action"] = ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: true,
+		GeneralAgentAllowed:     true,
+	}
+	delete(all, "send_message")
+	if _, ok := LookupActionPolicy("injected_evil_action"); ok {
+		t.Fatal("mutating AllActionPolicies() copy leaked into actionPolicyTable")
+	}
+	if _, ok := LookupActionPolicy("send_message"); !ok {
+		t.Fatal("deleting from AllActionPolicies() copy mutated actionPolicyTable")
+	}
+}
+
+func TestUnregisteredActionFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	const unknown = "unregistered_wave1_action"
+	if _, ok := LookupActionPolicy(unknown); ok {
+		t.Fatalf("LookupActionPolicy(%q) = true, want false", unknown)
+	}
+	if businessAction(unknown) {
+		t.Fatalf("businessAction(%q) = true, want false", unknown)
+	}
+	if ReadOnlySweepAllowedAction(context.Background(), unknown) {
+		t.Fatalf("ReadOnlySweepAllowedAction(%q) = true, want false", unknown)
+	}
+	if !taskContextBlocked(unknown) {
+		t.Fatalf("taskContextBlocked(%q) = false, want true", unknown)
+	}
+	if !externalNonOwnerBlockedAction(unknown) {
+		t.Fatalf("externalNonOwnerBlockedAction(%q) = false, want true", unknown)
+	}
+	if !stage1SensitiveWriteAction(context.Background(), unknown) {
+		t.Fatalf("stage1SensitiveWriteAction(%q) = false, want true", unknown)
+	}
+	if _, err := authorizeAgentPrincipal(context.Background(), nil, "th_agent_any", unknown); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("authorizeAgentPrincipal(%q) err=%v, want ErrForbidden", unknown, err)
+	}
+}
+
+func TestValidateActionPolicyRejectsWeakenedTierDefinitions(t *testing.T) {
+	t.Parallel()
+
+	validTierB := ActionPolicy{
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	}
+	if err := ValidateActionPolicy("privacy_router.update_mode", validTierB); err != nil {
+		t.Fatalf("valid tier_b rejected: %v", err)
+	}
+
+	validTierC := ActionPolicy{
+		Tier:                     ActionTierC,
+		ReadOnlySweepAllowed:     false,
+		TaskContextAllowed:       false,
+		ExternalNonOwnerAllowed:  false,
+		GeneralAgentAllowed:      false,
+		Stage1SensitiveWrite:     true,
+		RequiresConfirmationCard: true,
+	}
+	if err := ValidateActionPolicy("host.reset_key", validTierC); err != nil {
+		t.Fatalf("valid tier_c rejected: %v", err)
+	}
+
+	badCases := map[string]struct {
+		action string
+		policy ActionPolicy
+	}{
+		"empty action":           {"", validTierB},
+		"surrounding whitespace": {" send_message ", validTierB},
+		"unknown tier":           {"x", ActionPolicy{Tier: ActionTier("tier_z")}},
+		"tier_a requires card":   {"x", ActionPolicy{Tier: ActionTierA, RequiresConfirmationCard: true}},
+		"tier_b allows sweep":    {"x", func() ActionPolicy { p := validTierB; p.ReadOnlySweepAllowed = true; return p }()},
+		"tier_b allows ext":      {"x", func() ActionPolicy { p := validTierB; p.ExternalNonOwnerAllowed = true; return p }()},
+		"tier_b allows task":     {"x", func() ActionPolicy { p := validTierB; p.TaskContextAllowed = true; return p }()},
+		"tier_b skips stage1":    {"x", func() ActionPolicy { p := validTierB; p.Stage1SensitiveWrite = false; return p }()},
+		"tier_b allows general":  {"x", func() ActionPolicy { p := validTierB; p.GeneralAgentAllowed = true; return p }()},
+		"tier_c allows sweep":    {"x", func() ActionPolicy { p := validTierC; p.ReadOnlySweepAllowed = true; return p }()},
+		"tier_c allows ext":      {"x", func() ActionPolicy { p := validTierC; p.ExternalNonOwnerAllowed = true; return p }()},
+		"tier_c allows task":     {"x", func() ActionPolicy { p := validTierC; p.TaskContextAllowed = true; return p }()},
+		"tier_c skips stage1":    {"x", func() ActionPolicy { p := validTierC; p.Stage1SensitiveWrite = false; return p }()},
+		"tier_c omits confirm":   {"x", func() ActionPolicy { p := validTierC; p.RequiresConfirmationCard = false; return p }()},
+	}
+	for name, tc := range badCases {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateActionPolicy(tc.action, tc.policy); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("ValidateActionPolicy(%s) err=%v, want ErrForbidden", name, err)
+			}
+		})
+	}
+}
+
+func TestTierBAndTierCEnforcementRules(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tierA := ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: true,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    false,
+	}
+	tierB := ActionPolicy{
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	}
+	tierC := ActionPolicy{
+		Tier:                     ActionTierC,
+		ReadOnlySweepAllowed:     false,
+		TaskContextAllowed:       false,
+		ExternalNonOwnerAllowed:  false,
+		GeneralAgentAllowed:      false,
+		Stage1SensitiveWrite:     true,
+		RequiresConfirmationCard: true,
+	}
+	tierCGeneralAllowed := tierC
+	tierCGeneralAllowed.GeneralAgentAllowed = true
+
+	anotherMeMeta := Authorization{
+		Principal:  &agentcredential.Principal{AgentType: "anotherme", SponsorActorID: "actor_owner"},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	generalMeta := Authorization{
+		Principal:  &agentcredential.Principal{AgentType: "general", SponsorActorID: "actor_owner"},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	sweepAuth := anotherMeMeta
+	sweepAuth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
+
+	taskAuth := anotherMeMeta
+	taskAuth.ParticipantTaskID = "task_1"
+	taskAuth.Target = Target{Kind: "task", ID: "task_1"}
+
+	taintedRunAuth := anotherMeMeta
+	taintedRunAuth.Principal = &agentcredential.Principal{
+		AgentType:      "anotherme",
+		SponsorActorID: "actor_owner",
+		RunToken: &agentcredential.RunTokenClaims{
+			PolicyMode:       agentcredential.PolicyModeDefault,
+			ExternalNonOwner: true,
+		},
+	}
+	taintedRunAuth.ExternalAttribution = ExternalAttribution{
+		ExternalNonOwner: true,
+		AskerDisplayName: "External Caller",
+	}
+
+	taintedLegacyAuth := anotherMeMeta
+	taintedLegacyAuth.ExternalAttribution = ExternalAttribution{
+		ExternalNonOwner: true,
+		AskerDisplayName: "External Caller",
+	}
+
+	// Tier A allows AnotherMe, general, read_only_sweep, Task, and external non-Owner.
+	for name, auth := range map[string]Authorization{
+		"anotherme": anotherMeMeta,
+		"general":   generalMeta,
+		"sweep":     sweepAuth,
+		"task":      taskAuth,
+		"tainted":   taintedRunAuth,
+	} {
+		if err := enforceActionPolicy(ctx, auth, "lab.read_status", tierA); err != nil {
+			t.Errorf("tier_a %s rejected: %v", name, err)
+		}
+		if !businessCapabilityForPolicy(auth, "lab.read_status", tierA) {
+			t.Errorf("tier_a %s businessCapabilityForPolicy=false, want true", name)
+		}
+	}
+
+	// Tier B: AnotherMe meta succeeds; general fails with ErrForbidden;
+	// read_only_sweep, alter_ego task, and external non-Owner fail with their typed errors.
+	if err := enforceActionPolicy(ctx, anotherMeMeta, "privacy.update_mode", tierB); err != nil {
+		t.Fatalf("tier_b anotherme meta rejected: %v", err)
+	}
+	if !businessCapabilityForPolicy(anotherMeMeta, "privacy.update_mode", tierB) {
+		t.Fatal("tier_b anotherme meta businessCapabilityForPolicy=false, want true")
+	}
+	if err := enforceActionPolicy(ctx, generalMeta, "privacy.update_mode", tierB); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("tier_b general err=%v, want ErrForbidden", err)
+	}
+	if businessCapabilityForPolicy(generalMeta, "privacy.update_mode", tierB) {
+		t.Fatal("tier_b general must fail businessCapabilityForPolicy")
+	}
+	if err := enforceActionPolicy(ctx, sweepAuth, "privacy.update_mode", tierB); !errors.Is(err, ErrReadOnlySweepForbidden) {
+		t.Fatalf("tier_b sweep err=%v, want ErrReadOnlySweepForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, taskAuth, "privacy.update_mode", tierB); !errors.Is(err, ErrTaskContextForbidden) {
+		t.Fatalf("tier_b task err=%v, want ErrTaskContextForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, taintedRunAuth, "privacy.update_mode", tierB); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("tier_b tainted th_run err=%v, want ErrExternalNonOwnerForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, taintedLegacyAuth, "privacy.update_mode", tierB); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("tier_b tainted legacy err=%v, want ErrExternalNonOwnerForbidden", err)
+	}
+
+	// Tier C: read_only_sweep, alter_ego task, and external non-Owner fail immediately;
+	// GeneralAgentAllowed controls whether general may propose a confirmation card.
+	if err := enforceActionPolicy(ctx, anotherMeMeta, "host.danger", tierC); err != nil {
+		t.Fatalf("tier_c anotherme meta rejected: %v", err)
+	}
+	if err := enforceActionPolicy(ctx, generalMeta, "host.danger", tierC); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("tier_c anotherme-only general err=%v, want ErrForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, generalMeta, "host.danger_shared", tierCGeneralAllowed); err != nil {
+		t.Fatalf("tier_c general-allowed rejected: %v", err)
+	}
+	if err := enforceActionPolicy(ctx, sweepAuth, "host.danger", tierC); !errors.Is(err, ErrReadOnlySweepForbidden) {
+		t.Fatalf("tier_c sweep err=%v, want ErrReadOnlySweepForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, taskAuth, "host.danger", tierC); !errors.Is(err, ErrTaskContextForbidden) {
+		t.Fatalf("tier_c task err=%v, want ErrTaskContextForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, taintedRunAuth, "host.danger", tierC); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("tier_c tainted th_run err=%v, want ErrExternalNonOwnerForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, taintedLegacyAuth, "host.danger", tierC); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("tier_c tainted legacy err=%v, want ErrExternalNonOwnerForbidden", err)
+	}
+
+	// Stage 1 sensitivity is automatically enforced for all Tier B and Tier C actions,
+	// as well as any non-Legacy Tier A read-only action that forbids external non-Owner calls.
+	if !policyStage1SensitiveWrite(ctx, "privacy.update_mode", ActionPolicy{Tier: ActionTierB}) {
+		t.Fatal("Tier B must automatically enforce Stage1SensitiveWrite")
+	}
+	if !policyStage1SensitiveWrite(ctx, "host.danger", ActionPolicy{Tier: ActionTierC}) {
+		t.Fatal("Tier C must automatically enforce Stage1SensitiveWrite")
+	}
+	if !policyStage1SensitiveWrite(ctx, "privacy.status", ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		Stage1SensitiveWrite:    false,
+	}) {
+		t.Fatal("non-Legacy Tier A with ExternalNonOwnerAllowed=false must enforce Stage1SensitiveWrite")
+	}
+	if policyStage1SensitiveWrite(ctx, "studio.snapshot", ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: true,
+		Stage1SensitiveWrite:    false,
+	}) {
+		t.Fatal("non-Legacy Tier A with ExternalNonOwnerAllowed=true should not force Stage1SensitiveWrite")
+	}
+}
+
+type stubPolicyTx struct {
+	pgx.Tx
+	queryRowFn func(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s stubPolicyTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return s.queryRowFn(ctx, sql, args...)
+}
+
+type stubPolicyRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r stubPolicyRow) Scan(dest ...any) error {
+	return r.scanFn(dest...)
+}
+
+var _ pgconn.CommandTag
+
+func TestStage1LegacyRunBindingProtectsTierBAndTierC(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tierB := ActionPolicy{
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	}
+	tierC := ActionPolicy{
+		Tier:                     ActionTierC,
+		ReadOnlySweepAllowed:     false,
+		TaskContextAllowed:       false,
+		ExternalNonOwnerAllowed:  false,
+		GeneralAgentAllowed:      false,
+		Stage1SensitiveWrite:     true,
+		RequiresConfirmationCard: true,
+	}
+
+	// Placement-bound legacy th_agent_* token without Target context must fail closed
+	// for both Tier B and Tier C actions.
+	noLookAroundTx := stubPolicyTx{
+		queryRowFn: func(_ context.Context, _ string, _ ...any) pgx.Row {
+			return stubPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+		},
+	}
+	for name, policy := range map[string]ActionPolicy{"tier_b": tierB, "tier_c": tierC} {
+		auth := Authorization{
+			Principal: &agentcredential.Principal{
+				TenantID:       "tenant_1",
+				AgentActorID:   "actor_agent_1",
+				AgentType:      "anotherme",
+				PlacementBound: true,
+			},
+			PolicyMode: agentcredential.PolicyModeDefault,
+		}
+		if err := enforceStage1LegacyRunBinding(ctx, noLookAroundTx, &auth, "cli.action", policy); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s placement-bound legacy token without target: err=%v, want ErrForbidden", name, err)
+		}
+	}
+
+	// Non-placement-bound legacy token with omitted target must fail closed when
+	// PostgreSQL reports an active tainted/restricted Run.
+	restrictedTx := stubPolicyTx{
+		queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+			return stubPolicyRow{scanFn: func(dest ...any) error {
+				if len(dest) == 1 {
+					if b, ok := dest[0].(*bool); ok {
+						*b = true
+						return nil
+					}
+				}
+				return pgx.ErrNoRows
+			}}
+		},
+	}
+	for name, policy := range map[string]ActionPolicy{"tier_b": tierB, "tier_c": tierC} {
+		auth := Authorization{
+			Principal: &agentcredential.Principal{
+				TenantID:       "tenant_1",
+				AgentActorID:   "actor_agent_1",
+				AgentType:      "anotherme",
+				PlacementBound: false,
+			},
+			PolicyMode: agentcredential.PolicyModeDefault,
+		}
+		if err := enforceStage1LegacyRunBinding(ctx, restrictedTx, &auth, "cli.action", policy); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s non-placement legacy token with active restricted run: err=%v, want ErrForbidden", name, err)
+		}
+	}
+
+	// Non-Legacy sensitive Tier A action (ExternalNonOwnerAllowed=false, Stage1SensitiveWrite=false)
+	// must also enforce Stage 1 legacy run binding, including explicit target without X-TeamHub-Run-Id.
+	sensitiveTierA := ActionPolicy{
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    false,
+	}
+	placementTierA := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			PlacementBound: true,
+		},
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if err := enforceStage1LegacyRunBinding(ctx, noLookAroundTx, &placementTierA, "privacy.status", sensitiveTierA); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sensitive tier_a placement-bound legacy token without target: err=%v, want ErrForbidden", err)
+	}
+	omittedTargetTierA := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			PlacementBound: false,
+		},
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if err := enforceStage1LegacyRunBinding(ctx, restrictedTx, &omittedTargetTierA, "privacy.status", sensitiveTierA); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("sensitive tier_a non-placement legacy token without target on active restricted run: err=%v, want ErrForbidden", err)
+	}
+	taintedTargetTx := stubPolicyTx{
+		queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+			return stubPolicyRow{scanFn: func(dest ...any) error {
+				if strings.Contains(sql, "SELECT run.run_id, run.policy_mode") && len(dest) == 5 {
+					*(dest[0].(*string)) = "run_tainted_1"
+					*(dest[1].(*string)) = agentcredential.PolicyModeDefault
+					*(dest[2].(*string)) = "meta"
+					*(dest[3].(*pgtype.Text)) = pgtype.Text{}
+					*(dest[4].(*[]byte)) = []byte(`{"tainted":true,"provider":"slack","asker_display_name":"Guest"}`)
+					return nil
+				}
+				return pgx.ErrNoRows
+			}}
+		},
+	}
+	explicitTargetTierA := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			PlacementBound: false,
+		},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if err := enforceStage1LegacyRunBinding(ctx, taintedTargetTx, &explicitTargetTierA, "privacy.status", sensitiveTierA); err != nil {
+		t.Fatalf("sensitive tier_a explicit target taint load err=%v", err)
+	}
+	if !explicitTargetTierA.ExternalAttribution.ExternalNonOwner || explicitTargetTierA.RunID != "run_tainted_1" {
+		t.Fatalf("expected active tainted run loaded on sensitive tier_a, got run=%q external=%+v", explicitTargetTierA.RunID, explicitTargetTierA.ExternalAttribution)
+	}
+	if err := enforceActionPolicy(ctx, explicitTargetTierA, "privacy.status", sensitiveTierA); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("expected ErrExternalNonOwnerForbidden after taint load, got %v", err)
+	}
+}

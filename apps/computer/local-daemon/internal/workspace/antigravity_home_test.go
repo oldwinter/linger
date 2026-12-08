@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"testing"
 )
@@ -679,4 +680,177 @@ func TestReconcileAntigravitySettingsStripsAutoApproveMCPAndHookKeys(t *testing.
 	if _, exists := seedGot["autoApprove"]; exists {
 		t.Fatalf("SeedAntigravityAppDataDir leaked autoApprove: %#v", seedGot)
 	}
+}
+
+var uuidv4Pattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func TestAntigravityRuntimeHomeEnsuresAndPreservesInstallationID(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	userHome := t.TempDir()
+	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenSrc := filepath.Join(sourceDir, antigravityOAuthTokenFile)
+	if err := os.WriteFile(tokenSrc, []byte(`{"access_token":"tok-1","account":"user@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": userHome}
+	identity := antigravityTestIdentity()
+
+	home, err := PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	homePath := home.Path
+	installIDPath := filepath.Join(AntigravityAppDataDir(homePath), antigravityInstallationIDFile)
+	rawID, err := os.ReadFile(installIDPath)
+	if err != nil {
+		t.Fatalf("missing installation_id: %v", err)
+	}
+	firstID := string(rawID)
+	if !uuidv4Pattern.MatchString(firstID) {
+		t.Fatalf("installation_id = %q, want RFC 4122 v4 UUID", firstID)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sequential host OAuth token refreshes must reuse the exact same home
+	// directory (never split into new <64-hex> directories) and preserve
+	// installation_id.
+	for _, tok := range []string{"tok-2", "tok-3", "tok-4"} {
+		if err := os.WriteFile(tokenSrc, []byte(`{"access_token":"`+tok+`","account":"user@example.com"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reused, err := PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, nil)
+		if err != nil {
+			t.Fatalf("prepare after token refresh %s: %v", tok, err)
+		}
+		if reused.Path != homePath {
+			_ = reused.Close()
+			t.Fatalf("token refresh %s split runtime home: got %q, want %q", tok, reused.Path, homePath)
+		}
+		gotID, err := os.ReadFile(installIDPath)
+		if err != nil || string(gotID) != firstID {
+			_ = reused.Close()
+			t.Fatalf("installation_id changed after refresh %s: got %q err=%v, want %q", tok, gotID, err, firstID)
+		}
+		if err := reused.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "antigravity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("antigravity home count after token refreshes = %d, want 1", len(entries))
+	}
+
+	// Empty installation_id is repopulated automatically.
+	if err := os.WriteFile(installIDPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRepaired, err := os.ReadFile(installIDPath)
+	_ = repaired.Close()
+	if err != nil || !uuidv4Pattern.MatchString(string(gotRepaired)) {
+		t.Fatalf("repaired installation_id = %q err=%v, want valid UUID v4", gotRepaired, err)
+	}
+
+	// SeedAntigravityAppDataDir also populates installation_id when absent, and
+	// ensureAntigravityInstallationIDAtDir preserves an existing value.
+	seedDest := filepath.Join(t.TempDir(), "probe", "gemini", "antigravity-cli")
+	if err := SeedAntigravityAppDataDir(seedDest, env); err != nil {
+		t.Fatal(err)
+	}
+	seedID, err := os.ReadFile(filepath.Join(seedDest, antigravityInstallationIDFile))
+	if err != nil || !uuidv4Pattern.MatchString(string(seedID)) {
+		t.Fatalf("seeded installation_id = %q err=%v, want valid UUID v4", seedID, err)
+	}
+	if err := ensureAntigravityInstallationIDAtDir(seedDest); err != nil {
+		t.Fatal(err)
+	}
+	seedID2, err := os.ReadFile(filepath.Join(seedDest, antigravityInstallationIDFile))
+	if err != nil || string(seedID2) != string(seedID) {
+		t.Fatalf("seeded installation_id changed: %q -> %q err=%v", seedID, seedID2, err)
+	}
+}
+
+func TestAntigravityRuntimeHomeReportsUnwritableInstallationID(t *testing.T) {
+	t.Run("directory_rejected_with_failure_code", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		userHome := t.TempDir()
+		identity := antigravityTestIdentity()
+		homePath, err := RuntimeHomePath(root, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(AntigravityAppDataDir(homePath), antigravityInstallationIDFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err = PrepareAntigravityRuntimeHome(context.Background(), root, map[string]string{"HOME": userHome}, identity, nil)
+		if !errors.Is(err, ErrRuntimeHomeUnwritable) {
+			t.Fatalf("err = %v, want errors.Is(_, ErrRuntimeHomeUnwritable)", err)
+		}
+	})
+
+	t.Run("symlink_rejected_with_failure_code", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink requires elevated privilege on Windows")
+		}
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		userHome := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside-id")
+		if err := os.WriteFile(outside, []byte("external"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		identity := antigravityTestIdentity()
+		homePath, err := RuntimeHomePath(root, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appData := AntigravityAppDataDir(homePath)
+		if err := os.MkdirAll(appData, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(appData, antigravityInstallationIDFile)); err != nil {
+			t.Fatal(err)
+		}
+		_, err = PrepareAntigravityRuntimeHome(context.Background(), root, map[string]string{"HOME": userHome}, identity, nil)
+		if !errors.Is(err, ErrRuntimeHomeUnwritable) {
+			t.Fatalf("err = %v, want errors.Is(_, ErrRuntimeHomeUnwritable)", err)
+		}
+	})
+
+	t.Run("readonly_appdata_dir_reports_unwritable", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX read-only directory test requires non-root Unix")
+		}
+		homePath := t.TempDir()
+		appDataRel := filepath.Join("gemini", "antigravity-cli")
+		appData := filepath.Join(homePath, appDataRel)
+		if err := os.MkdirAll(appData, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(appData, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(appData, 0o700) })
+		homeRoot, err := os.OpenRoot(homePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = homeRoot.Close() }()
+		if err := ensureAntigravityInstallationID(homeRoot, appDataRel); !errors.Is(err, ErrRuntimeHomeUnwritable) {
+			t.Fatalf("err = %v, want errors.Is(_, ErrRuntimeHomeUnwritable)", err)
+		}
+		if err := ensureAntigravityInstallationIDAtDir(appData); !errors.Is(err, ErrRuntimeHomeUnwritable) {
+			t.Fatalf("atDir err = %v, want errors.Is(_, ErrRuntimeHomeUnwritable)", err)
+		}
+	})
 }

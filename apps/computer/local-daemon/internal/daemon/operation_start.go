@@ -2,14 +2,57 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 )
+
+type acceptedLocalModelFeaturesKey struct{}
+
+// acceptedLocalModelFeatures carries the accept-time snapshot of welcomed
+// local-model feature flags on an Operation's context so a transient control
+// stream disconnect (which clears Daemon atomic flags via clearDiagnosticsStream)
+// cannot drop loading_local_model status events or downgrade failure_code from
+// local_model_unavailable to model_unavailable.
+type acceptedLocalModelFeatures struct {
+	loadingStatus  bool
+	unavailable    bool
+	emit           func(context.Context, protocol.Event) error
+	loadingEmitted *atomic.Bool
+}
+
+func withAcceptedLocalModelFeatures(ctx context.Context, snap acceptedLocalModelFeatures) context.Context {
+	return context.WithValue(ctx, acceptedLocalModelFeaturesKey{}, snap)
+}
+
+func acceptedLocalModelFeaturesFromContext(ctx context.Context) (acceptedLocalModelFeatures, bool) {
+	if ctx == nil {
+		return acceptedLocalModelFeatures{}, false
+	}
+	snap, ok := ctx.Value(acceptedLocalModelFeaturesKey{}).(acceptedLocalModelFeatures)
+	return snap, ok
+}
+
+func isLoadingLocalModelStatusEvent(event protocol.Event) bool {
+	if event.Type != protocol.EventOperationEvent || len(event.Payload) == 0 {
+		return false
+	}
+	var body struct {
+		Type   string `json:"type"`
+		Status string `json:"status"`
+		Stage  string `json:"stage"`
+	}
+	if err := json.Unmarshal(event.Payload, &body); err != nil {
+		return false
+	}
+	return body.Type == "status.changed" && body.Status == "queued" && body.Stage == "loading_local_model"
+}
 
 func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stream, command protocol.Command) error {
 	// Bring the Context to its View before admission, outside admissionMu so
@@ -168,6 +211,23 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	// already-accepted Operation.
 	modelGatewayUnavailable := d.modelGatewayUnavailable.Load()
 	operationBackgroundWait := d.operationBackgroundWait.Load()
+	localModelLoadingStatus := d.localModelLoadingStatus.Load()
+	localModelUnavailable := d.localModelUnavailable.Load()
+	localModelSnapshot := acceptedLocalModelFeatures{
+		loadingStatus:  localModelLoadingStatus,
+		unavailable:    localModelUnavailable,
+		emit:           emitEvent,
+		loadingEmitted: &atomic.Bool{},
+	}
+	startCtx := withAcceptedLocalModelFeatures(operationCtx, localModelSnapshot)
+	wrappedEmit := func(emitCtx context.Context, event protocol.Event) error {
+		if isLoadingLocalModelStatusEvent(event) {
+			if !localModelLoadingStatus || !localModelSnapshot.loadingEmitted.CompareAndSwap(false, true) {
+				return nil
+			}
+		}
+		return emitEvent(emitCtx, event)
+	}
 	d.operationWG.Add(1)
 	go func() {
 		defer d.operationWG.Done()
@@ -180,7 +240,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		if stopRenew != nil {
 			defer stopRenew()
 		}
-		d.startAcceptedOperation(operationCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, emitEvent, cancel)
+		d.startAcceptedOperation(startCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, wrappedEmit, cancel)
 	}()
 	return acceptanceSendErr
 }

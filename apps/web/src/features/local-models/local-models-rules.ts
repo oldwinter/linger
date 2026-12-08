@@ -1070,18 +1070,21 @@ function freedBytes(entries: ModelEntry[]) {
  * still not enough.
  */
 export function makeRoomSelection(check: LoadCheck): string[] {
+  const loaded = Array.isArray(check.loaded) ? check.loaded : [];
   const deficit = check.needBytes - check.freeBytes;
   const largestFirst = (a: ModelEntry, b: ModelEntry) =>
     b.model.memory_bytes - a.model.memory_bytes;
-  const unused = check.loaded
-    .filter((entry) => entry.used_by.length === 0)
+  const usedByLength = (entry: ModelEntry) =>
+    Array.isArray(entry.used_by) ? entry.used_by.length : 0;
+  const unused = loaded
+    .filter((entry) => usedByLength(entry) === 0)
     .sort(largestFirst);
-  const used = check.loaded
-    .filter((entry) => entry.used_by.length > 0)
+  const used = loaded
+    .filter((entry) => usedByLength(entry) > 0)
     .sort(largestFirst);
   // For a count and a number of used models, the largest of each group free
   // the most, so checking those picks is exhaustive.
-  for (let count = 1; count <= check.loaded.length; count += 1) {
+  for (let count = 1; count <= loaded.length; count += 1) {
     for (let usedCount = 0; usedCount <= count; usedCount += 1) {
       const pick = [
         ...unused.slice(0, count - usedCount),
@@ -1151,7 +1154,11 @@ export function usedByBadge(
   t: Translate,
   names?: readonly string[],
 ): string | undefined {
-  const count = names ? names.length : entry.used_by.length;
+  const count = names
+    ? names.length
+    : Array.isArray(entry.used_by)
+      ? entry.used_by.length
+      : 0;
   if (!isModelOnComputer(entry.model, entry.status) || !count) {
     return undefined;
   }
@@ -1275,9 +1282,13 @@ export function modelSourceLabel(url: string) {
  * only for legacy snapshots without structured ranks.
  */
 export function localSwitchTargets(view: LocalModelsView): LocalModel[] {
+  if (!Array.isArray(view?.models)) return [];
   return view.models
-    .map((item) => item.model)
-    .filter((model) => model.state === "loaded" || model.state === "idle")
+    .map((item) => item?.model)
+    .filter(
+      (model): model is LocalModel =>
+        Boolean(model) && (model.state === "loaded" || model.state === "idle"),
+    )
     .sort((left, right) => {
       if (left.state !== right.state) {
         return left.state === "loaded" ? -1 : 1;
@@ -1330,9 +1341,9 @@ export function diskStorageSummary(
   view: LocalModelsView,
   entries: readonly ModelEntry[] = view.available ? modelEntries(view) : [],
   isUnused: (entry: ModelEntry) => boolean = (entry) =>
-    entry.used_by.length === 0,
+    !Array.isArray(entry.used_by) || entry.used_by.length === 0,
 ): DiskStorageSummary {
-  const diskFreeBytes = view.computer.host?.disk_free_bytes;
+  const diskFreeBytes = view.computer?.host?.disk_free_bytes;
   const onDisk = entries.filter(
     (entry) =>
       entry.status === "loaded" ||

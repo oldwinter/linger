@@ -15,10 +15,11 @@ type WorkItemActor = TeamHubWorkItem["created_by"];
 export function delegatedSpecialistAgent(
   item: Pick<TeamHubWorkItem, "assignees" | "created_by" | "kind">,
 ): WorkItemActor | undefined {
-  if (item.kind !== "task" || item.created_by.kind !== "agent") {
+  if (item.kind !== "task" || item.created_by?.kind !== "agent") {
     return undefined;
   }
-  return item.assignees.find(
+  const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+  return assignees.find(
     ({ actor }) => actor.kind === "agent" && actor.id !== item.created_by.id,
   )?.actor;
 }

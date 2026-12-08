@@ -68,7 +68,7 @@ function resolveSpaceLabel(
   terminal: HerdrCoreTerminal,
   doc: HerdrAppParsedDoc,
 ): string | null {
-  const labelSpace = terminal.labels["herdr.space"]?.trim();
+  const labelSpace = terminal.labels?.["herdr.space"]?.trim();
   if (labelSpace) {
     const matched = doc.spaces.find((s) => s.id === labelSpace);
     return matched?.name ?? labelSpace;
@@ -659,8 +659,8 @@ function TerminalRowItem({
   const machine = extractMachineName(terminal.address);
   const cwd = terminalCurrentCwd(terminal);
   const spaceLabel = resolveSpaceLabel(terminal, herdrAppDoc);
-  const workItem = terminal.labels["linger.work_item"]?.trim();
-  const boundRoom = terminal.labels["linger.room"]?.trim();
+  const workItem = terminal.labels?.["linger.work_item"]?.trim();
+  const boundRoom = terminal.labels?.["linger.room"]?.trim();
 
   return (
     <li

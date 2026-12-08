@@ -185,7 +185,7 @@ export function WorktreeDiffStepInView({
   const isRemoteTerminal = terminal.address.includes("/");
   const isLive = terminal.state === "live";
   const displayName = terminalDisplayName(terminal);
-  const worktreeLabelPath = terminal.labels["linger.worktree"]?.trim() || "";
+  const worktreeLabelPath = terminal.labels?.["linger.worktree"]?.trim() || "";
   const resolvedFallbackCwd = worktreeLabelPath || terminalCurrentCwd(terminal);
   const supportsWorktreeApi = Boolean(client.getWorktreeStatus);
 
@@ -250,14 +250,21 @@ export function WorktreeDiffStepInView({
 
   const statusData: HerdrCoreWorktreeStatusResponse | undefined =
     statusQuery.data;
-  const worktreePath = statusData?.worktree.path || resolvedFallbackCwd;
+  const statusFiles = useMemo(
+    () => (Array.isArray(statusData?.files) ? statusData.files : []),
+    [statusData?.files],
+  );
+  const statusDiff =
+    typeof statusData?.diff === "string" ? statusData.diff : "";
+  const worktreePath = statusData?.worktree?.path || resolvedFallbackCwd;
 
   // Strictly filter the file list when the Staged sub-filter is active so the
   // left sidebar always matches the diff pane.
   const visibleChangedFiles = useMemo(() => {
-    const files = statusData?.files ?? [];
-    return stagedOnly ? files.filter((change) => change.staged) : files;
-  }, [stagedOnly, statusData?.files]);
+    return stagedOnly
+      ? statusFiles.filter((change) => change.staged)
+      : statusFiles;
+  }, [stagedOnly, statusFiles]);
 
   const effectiveSelectedDiffPath =
     selectedDiffPath &&
@@ -324,13 +331,16 @@ export function WorktreeDiffStepInView({
     retry: false,
   });
 
+  const treeEntries = Array.isArray(treeQuery.data?.entries)
+    ? treeQuery.data.entries
+    : [];
   const parsedDiffFiles = useMemo(
     () =>
       parseUnifiedDiff(
-        statusData?.diff ?? "",
+        statusDiff,
         statusData?.diff_path || effectiveSelectedDiffPath,
       ),
-    [effectiveSelectedDiffPath, statusData?.diff, statusData?.diff_path],
+    [effectiveSelectedDiffPath, statusData?.diff_path, statusDiff],
   );
 
   const canOpenLocally = Boolean(
@@ -339,13 +349,13 @@ export function WorktreeDiffStepInView({
   const canRemoveWorktree = Boolean(
     client.removeWorktree &&
     statusData?.is_git &&
-    statusData.worktree.path &&
+    statusData.worktree?.path &&
     !statusData.worktree.is_main &&
     (statusData.worktree.managed ||
       (statusData.worktree.repo_path &&
         statusData.worktree.repo_path !== statusData.worktree.path)),
   );
-  const prInfo = statusData?.pr ?? statusData?.worktree.pr ?? null;
+  const prInfo = statusData?.pr ?? statusData?.worktree?.pr ?? null;
   const prHref = prInfo && isSafeHttpUrl(prInfo.url) ? prInfo.url : null;
 
   function persistCurrentDraftIfNonEmpty(
@@ -989,7 +999,7 @@ export function WorktreeDiffStepInView({
                 }}
                 type="button"
               >
-                {t(m.worktreeChangesTab, { count: statusData.files.length })}
+                {t(m.worktreeChangesTab, { count: statusFiles.length })}
               </button>
               <button
                 aria-pressed={paneTab === "files"}
@@ -1037,7 +1047,7 @@ export function WorktreeDiffStepInView({
                       setStagedOnly(true);
                       if (
                         selectedDiffPath &&
-                        !statusData.files.some(
+                        !statusFiles.some(
                           (f) => f.path === selectedDiffPath && f.staged,
                         )
                       ) {
@@ -1169,12 +1179,12 @@ export function WorktreeDiffStepInView({
                 <div className="workspace-scrollbar flex min-h-0 flex-1 flex-col gap-0.5 overflow-auto">
                   {treeQuery.isPending ? (
                     <Skeleton className="h-16 w-full rounded-md" />
-                  ) : (treeQuery.data?.entries.length ?? 0) === 0 ? (
+                  ) : treeEntries.length === 0 ? (
                     <p className="px-2 py-4 text-center text-[11px] text-muted-foreground">
                       {t(m.worktreeTreeEmpty)}
                     </p>
                   ) : (
-                    treeQuery.data?.entries.map((entry) => (
+                    treeEntries.map((entry) => (
                       <button
                         className={cn(
                           "flex items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-[11px] transition-colors",
@@ -1314,7 +1324,7 @@ export function WorktreeDiffStepInView({
                   {t(m.worktreeNoStagedChangesBody)}
                 </p>
               </div>
-            ) : statusData.files.length === 0 && !statusData.diff.trim() ? (
+            ) : statusFiles.length === 0 && !statusDiff.trim() ? (
               <div
                 className="flex flex-1 flex-col items-center justify-center gap-1.5 px-4 py-8 text-center"
                 data-testid="worktree-clean-state"

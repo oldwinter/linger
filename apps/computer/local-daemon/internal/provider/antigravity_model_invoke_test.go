@@ -21,7 +21,8 @@ func buildAntigravityFakeBinary(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", bin, "./native")
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-trimpath", "-c", "-o", bin, "./native")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compile native test binary: %v\n%s", err, out)
 	}

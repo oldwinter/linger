@@ -13,6 +13,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import {
   SettingsGroup,
   SettingsRow,
@@ -71,6 +72,8 @@ function providerLabel(
       return t(m.providerGitHub);
     case "linear":
       return t(m.providerLinear);
+    default:
+      return String(provider ?? "");
   }
 }
 
@@ -446,25 +449,29 @@ export function AgentExternalChannelsSection({
             onSubmit={handleAllowAskerSubmit}
           >
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="space-y-1 text-xs" htmlFor={`${formId}-ap`}>
-                <span className="font-medium text-app-body">
+              <div className="space-y-1 text-xs">
+                <label
+                  className="block font-medium text-app-body"
+                  htmlFor={`${formId}-ap`}
+                >
                   {t(m.askerProviderLabel)}
-                </span>
-                <select
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                </label>
+                <Select
+                  aria-label={t(m.askerProviderLabel)}
+                  className="h-8 w-full px-2 text-xs"
                   id={`${formId}-ap`}
-                  onChange={(e) =>
-                    setAskerProvider(e.target.value as ExternalChannelProvider)
+                  onValueChange={(nextValue) =>
+                    setAskerProvider(nextValue as ExternalChannelProvider)
                   }
                   value={askerProvider}
                 >
                   {PROVIDERS.map((p) => (
-                    <option key={p} value={p}>
+                    <SelectItem key={p} value={p}>
                       {providerLabel(p, t)}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
-              </label>
+                </Select>
+              </div>
 
               <label className="space-y-1 text-xs" htmlFor={`${formId}-aw`}>
                 <span className="font-medium text-app-body">
@@ -594,27 +601,29 @@ export function AgentExternalChannelsSection({
             onSubmit={handleCreateBindingSubmit}
           >
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="space-y-1 text-xs" htmlFor={`${formId}-bp`}>
-                <span className="font-medium text-app-body">
+              <div className="space-y-1 text-xs">
+                <label
+                  className="block font-medium text-app-body"
+                  htmlFor={`${formId}-bp`}
+                >
                   {t(m.bindingProviderLabel)}
-                </span>
-                <select
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                </label>
+                <Select
+                  aria-label={t(m.bindingProviderLabel)}
+                  className="h-8 w-full px-2 text-xs"
                   id={`${formId}-bp`}
-                  onChange={(e) =>
-                    setBindingProvider(
-                      e.target.value as ExternalChannelProvider,
-                    )
+                  onValueChange={(nextValue) =>
+                    setBindingProvider(nextValue as ExternalChannelProvider)
                   }
                   value={bindingProvider}
                 >
                   {PROVIDERS.map((p) => (
-                    <option key={p} value={p}>
+                    <SelectItem key={p} value={p}>
                       {providerLabel(p, t)}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
-              </label>
+                </Select>
+              </div>
 
               <label className="space-y-1 text-xs" htmlFor={`${formId}-bw`}>
                 <span className="font-medium text-app-body">
@@ -1029,7 +1038,8 @@ function ThreadLinkRow({
             {t(m.threadLeave)}
           </Button>
         )}
-        {/^https?:\/\//iu.test(link.deep_link.url) ? (
+        {typeof link.deep_link?.url === "string" &&
+        /^https?:\/\//iu.test(link.deep_link.url) ? (
           <a
             className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
             href={link.deep_link.url}

@@ -405,6 +405,9 @@ export function WorkItemListView({
                       const selected = selection.isSelected(item.id);
                       const isFocused = item.id === focusedWorkItemId;
                       const isKeyboardFocused = item.id === keyboardFocusId;
+                      const assignees = Array.isArray(item.assignees)
+                        ? item.assignees
+                        : [];
                       return (
                         <tr
                           className={cn(
@@ -501,17 +504,17 @@ export function WorkItemListView({
                           <td
                             className={cn(assigneesColumnClass, "align-middle")}
                           >
-                            {item.assignees.length ? (
+                            {assignees.length ? (
                               <span
                                 aria-label={t(m.assignedTo, {
-                                  names: item.assignees
+                                  names: assignees
                                     .map(({ actor }) => actor.display_name)
                                     .join(", "),
                                 })}
                                 className="flex items-center -space-x-1"
                                 role="group"
                               >
-                                {item.assignees.slice(0, 4).map(({ actor }) => (
+                                {assignees.slice(0, 4).map(({ actor }) => (
                                   <span
                                     className="rounded-full ring-2 ring-card"
                                     key={actor.id}

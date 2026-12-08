@@ -62,9 +62,10 @@ export function WorkItemAssigneesSection({
   const assign = useAssignWorkItem(tenantId, item.id);
   const unassign = useUnassignWorkItem(tenantId, item.id);
 
+  const assignees = Array.isArray(item.assignees) ? item.assignees : [];
   const assignedToMe =
     currentActorId !== undefined &&
-    item.assignees.some(({ actor }) => actor.id === currentActorId);
+    assignees.some(({ actor }) => actor.id === currentActorId);
   const assignmentPending = assign.isPending || unassign.isPending;
   const assignmentError = assign.error ?? unassign.error;
 
@@ -87,9 +88,9 @@ export function WorkItemAssigneesSection({
   return (
     <section aria-label={t(m.assignees)} className="space-y-2">
       <h3 className="text-xs font-medium text-app-muted">{t(m.assignees)}</h3>
-      {item.assignees.length ? (
+      {assignees.length ? (
         <ul className="space-y-1.5">
-          {item.assignees.map(({ actor }) => (
+          {assignees.map(({ actor }) => (
             <li className="flex items-center gap-2 text-sm" key={actor.id}>
               <ActorAvatar
                 actorId={actor.id}
@@ -135,7 +136,7 @@ export function WorkItemAssigneesSection({
           </Button>
         ) : null}
         <WorkItemAssigneePicker
-          assignedActorIds={item.assignees.map(({ actor }) => actor.id)}
+          assignedActorIds={assignees.map(({ actor }) => actor.id)}
           disabled={assignmentPending}
           tenantId={tenantId}
           workItemId={item.id}
@@ -173,7 +174,7 @@ export function WorkItemTimelineSection({
     tenantWorkItemTimelineQueryOptions(client, tenantId, workItemId),
   );
   const [allTimeline, setAllTimeline] = useState(false);
-  const timelineEntries = timeline.data ?? [];
+  const timelineEntries = Array.isArray(timeline.data) ? timeline.data : [];
   const shownTimeline = allTimeline
     ? timelineEntries
     : timelineEntries.slice(-limit);
@@ -428,5 +429,7 @@ function activityAction(
       return t(m.timelineRecoveryDecision);
     case "mandate_recorded":
       return t(m.timelineMandateRecorded);
+    default:
+      return String(activity.kind ?? "");
   }
 }

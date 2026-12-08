@@ -210,6 +210,7 @@ func skillPackageAuditBinary(t *testing.T) string {
 	binary := filepath.Join(t.TempDir(), "skill-package-audit")
 	build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-o", binary, "./cmd/skill-package-audit")
 	build.Dir = repositoryPath("apps", "teamhub")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build skill-package-audit: %v %s", err, output)
 	}

@@ -25,6 +25,12 @@ export interface TerminalFilterCriteria {
   readonly showFinished: boolean;
 }
 
+function readTerminalLabels(
+  terminal: Pick<HerdrCoreTerminal, "labels">,
+): Readonly<Record<string, string>> {
+  return isRecord(terminal.labels) ? terminal.labels : {};
+}
+
 export function extractMachineName(address: string): string {
   const slash = address.indexOf("/");
   return slash === -1 ? "local" : address.slice(0, slash);
@@ -110,15 +116,16 @@ export function filterTerminals(
   const workItemTrimmed = criteria.workItemId.trim();
 
   return terminals.filter((term) => {
+    const labels = readTerminalLabels(term);
     if (!criteria.showFinished && term.state !== "live") return false;
     if (criteria.machine && criteria.machine !== "all") {
       if (extractMachineName(term.address) !== criteria.machine) return false;
     }
     if (criteria.roomOnly && criteria.roomId) {
-      if (term.labels["linger.room"] !== criteria.roomId) return false;
+      if (labels["linger.room"] !== criteria.roomId) return false;
     }
     if (workItemTrimmed) {
-      if (term.labels["linger.work_item"] !== workItemTrimmed) return false;
+      if (labels["linger.work_item"] !== workItemTrimmed) return false;
     }
     if (criteria.status && criteria.status !== "all") {
       const word = terminalStatusWord(term) ?? term.state;
@@ -134,7 +141,7 @@ export function filterTerminals(
         term.template ?? "",
         terminalCurrentCwd(term),
         term.status?.msg ?? "",
-        ...Object.values(term.labels),
+        ...Object.values(labels),
       ]
         .join(" ")
         .toLowerCase();
@@ -312,7 +319,7 @@ export function groupTerminalsBySpace(
   const unassigned: HerdrCoreTerminal[] = [];
 
   for (const term of terminals) {
-    const labelSpace = term.labels["herdr.space"]?.trim();
+    const labelSpace = readTerminalLabels(term)["herdr.space"]?.trim();
     const spaceId = labelSpace || spaceByTerminal.get(term.address);
     if (spaceId) {
       const list = buckets.get(spaceId) ?? [];
@@ -369,7 +376,7 @@ export function buildHerdrAppAdoption(options: {
       .replace(/^-|-$/gu, "") ||
       "space");
   const tabId =
-    options.terminal.labels["herdr.tab"]?.trim() ||
+    readTerminalLabels(options.terminal)["herdr.tab"]?.trim() ||
     `tab-${options.terminal.address.replace(/[^a-zA-Z0-9_-]+/gu, "-")}`;
   const tabTitle = terminalDisplayName(options.terminal);
 

@@ -110,7 +110,8 @@ export function isAgentUsingModel(
   agent: AssignableLocalModelAgent,
   computerId: string,
 ): boolean {
-  if (entry.used_by.some((user) => user.agent_id === agent.agentManagementId)) {
+  const usedBy = Array.isArray(entry.used_by) ? entry.used_by : [];
+  if (usedBy.some((user) => user.agent_id === agent.agentManagementId)) {
     return true;
   }
   return (
@@ -126,11 +127,12 @@ export function usedByAgentNames(
   assignableAgents: readonly AssignableLocalModelAgent[],
   computerId: string,
 ): string[] {
-  const names = entry.used_by.map((user) => user.name);
+  const usedBy = Array.isArray(entry.used_by) ? entry.used_by : [];
+  const names = usedBy.map((user) => user.name);
   for (const agent of assignableAgents) {
     if (
       isAgentUsingModel(entry, agent, computerId) &&
-      !entry.used_by.some((user) => user.agent_id === agent.agentManagementId)
+      !usedBy.some((user) => user.agent_id === agent.agentManagementId)
     ) {
       names.push(agent.name);
     }
@@ -158,8 +160,11 @@ export function buildLocalModelRuntimeUpdate(
   computerId: string,
   computer?: TeamHubLocalComputerPage["items"][number],
 ): NonNullable<TeamHubTenantAgentUpdateInput["runtime"]> {
-  const piRuntime = computer?.runtimes.find((item) => item.type === "pi");
-  const catalogModel = piRuntime?.models.find((item) => item.id === piModel);
+  const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
+  const piRuntime = runtimes.find((item) => item.type === "pi");
+  const catalogModel = Array.isArray(piRuntime?.models)
+    ? piRuntime.models.find((item) => item.id === piModel)
+    : undefined;
   let reasoningEffort: TeamHubAgentReasoningEffort | undefined;
   if (catalogModel) {
     const allowed = catalogModel.allowed_reasoning_effort ?? [];

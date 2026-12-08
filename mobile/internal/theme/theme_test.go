@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -69,11 +68,11 @@ func TestMyGoThemeAndSystemBarMapping(t *testing.T) {
 }
 
 func TestNoMagicColorsOutsideThemePackage(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve caller path")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
 	}
-	mobileRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	mobileRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
 	literal := regexp.MustCompile(`ui\.(?:Hex|RGBA)\(`)
 	for _, sub := range []string{"components", "screens", "shell"} {
 		root := filepath.Join(mobileRoot, "internal", sub)

@@ -56,10 +56,14 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
       teamhubMakefile.indexOf("\ntest:\n"),
       teamhubMakefile.indexOf("\ntest-race:\n"),
     );
-    expect(testTarget).toContain("TEST_DATABASE_URL= go test -race ");
-    expect(testTarget).toContain("cd ../../skills && go test -race ./...");
     expect(testTarget).toContain(
-      "cd ../../packages/secguard-go && go test -race ./...",
+      "CGO_ENABLED=1 TEST_DATABASE_URL= go test -race -trimpath ",
+    );
+    expect(testTarget).toContain(
+      "cd ../../skills && CGO_ENABLED=1 go test -race -trimpath ./...",
+    );
+    expect(testTarget).toContain(
+      "cd ../../packages/secguard-go && CGO_ENABLED=1 go test -race -trimpath ./...",
     );
   });
 
@@ -71,10 +75,10 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
     expect(targetSection).toContain("gofmt -l cmd internal");
     expect(targetSection).toContain("$(MAKE) -C apps/teamhub lint-go-daemon");
     expect(targetSection).toContain(
-      "go test -race $(COMPUTER_GO_RACE_PACKAGES)",
+      "CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath $(COMPUTER_GO_RACE_PACKAGES)",
     );
     expect(targetSection).toContain(
-      "go test -race ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'",
+      "CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'",
     );
     for (const pkg of [
       "./internal/daemon",

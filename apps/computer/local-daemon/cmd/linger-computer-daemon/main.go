@@ -98,6 +98,10 @@ func main() {
 		stop()
 		os.Exit(code)
 	}
+	// Stateless runtime-homes inspection and LRU pruning CLI.
+	if len(os.Args) >= 2 && os.Args[1] == "runtime-homes" {
+		os.Exit(runRuntimeHomesCLI(os.Args[2:], computerconfig.ProcessEnvironment(), os.Stdout, os.Stderr))
+	}
 	if handoff := recoverPendingUpgrade(os.Args[1:]); handoff != nil {
 		if execErr := handoff.Exec(); execErr != nil {
 			_, _ = fmt.Fprintln(os.Stderr, execErr)
@@ -233,6 +237,10 @@ func run(args []string) (resultErr error) {
 		return err
 	} else if removed > 0 {
 		slog.Info("pruned abandoned Operation temp directories", "removed", removed, "bytes_freed", bytesFreed)
+	}
+	runtimeHomeRoot := filepath.Join(computer.StateDirectory, "runtime-homes")
+	if _, err := localworkspace.PruneRuntimeHomes(runtimeHomeRoot, localworkspace.DefaultRuntimeHomePruneOptions(), slog.Default()); err != nil {
+		slog.Warn("runtime_homes.startup_prune_failed", "root", runtimeHomeRoot, "error", err)
 	}
 	native.ConfigureAntigravityHookTempBase(operationTempBase)
 	defer func() { _ = native.CloseAntigravitySharedHookEndpoint() }()
@@ -888,6 +896,7 @@ func run(args []string) (resultErr error) {
 	}
 	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
 	kitUpdater.Start(ctx)
+	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
 	monitorDone := make(chan error, 1)
 	go func() {
 		monitorDone <- provider.MonitorRuntimeDiagnostics(ctx, provider.RuntimeMonitorOptions{

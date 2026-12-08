@@ -27,7 +27,22 @@ else
 DEFAULT_TOOLS_BIN := .tools/bin
 endif
 TOOLS_BIN ?= $(DEFAULT_TOOLS_BIN)
-GO_TOOLCHAIN_VERSION := $(shell go env GOVERSION)
+# Pin Go commands to go.mod's Go 1.26 toolchain when a newer host Go (e.g.
+# Go 1.27 for mobile/) is installed and the caller has not explicitly selected
+# one. Keeps golangci-lint compatible and prevents duplicate GOCACHE entries.
+GO_PINNED_TOOLCHAIN := $(shell sed -n 's/^toolchain //p' go.mod 2>/dev/null | head -n 1)
+GO_PINNED_MINOR := $(word 1,$(subst ., ,$(GO_PINNED_TOOLCHAIN))).$(word 2,$(subst ., ,$(GO_PINNED_TOOLCHAIN)))
+GO_HOST_VERSION := $(shell go env GOVERSION)
+GO_TOOLCHAIN_VERSION := $(GO_HOST_VERSION)
+ifeq ($(filter-out auto,$(GOTOOLCHAIN)),)
+ifneq ($(GO_PINNED_TOOLCHAIN),)
+ifeq ($(filter $(GO_PINNED_MINOR).%,$(GO_HOST_VERSION)),)
+GOTOOLCHAIN := $(GO_PINNED_TOOLCHAIN)
+export GOTOOLCHAIN
+GO_TOOLCHAIN_VERSION := $(GO_PINNED_TOOLCHAIN)
+endif
+endif
+endif
 GOLANGCI_LINT_VERSION := v2.8.0
 GOVULNCHECK_VERSION := v1.1.4
 SQLC_VERSION := v1.29.0
@@ -59,7 +74,7 @@ $(SQLC_DEFAULT_BIN):
 	mkdir -p $(TOOLS_BIN)
 	gobin=$$(mktemp -d '$(abspath $(TOOLS_BIN))/install.XXXXXX') && \
 		trap 'rm -rf "$$gobin"' EXIT && \
-		GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) && \
+		CGO_ENABLED=0 GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install -trimpath github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) && \
 		mv -f "$$gobin/sqlc" $@
 
 fmt:
@@ -74,9 +89,9 @@ fmt-check:
 	fi
 
 static:
-	go vet ./...
-	cd ../../skills && go vet ./...
-	cd ../../packages/secguard-go && go vet ./...
+	CGO_ENABLED=0 go vet -trimpath ./...
+	cd ../../skills && CGO_ENABLED=0 go vet -trimpath ./...
+	cd ../../packages/secguard-go && CGO_ENABLED=0 go vet -trimpath ./...
 
 # A private GOBIN per install: parallel root make check targets and concurrent
 # worktrees sharing TOOLS_BIN may install at once.
@@ -84,12 +99,16 @@ $(GOLANGCI_LINT):
 	mkdir -p $(TOOLS_BIN)
 	gobin=$$(mktemp -d '$(abspath $(TOOLS_BIN))/install.XXXXXX') && \
 		trap 'rm -rf "$$gobin"' EXIT && \
-		GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) && \
+		CGO_ENABLED=0 GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install -trimpath github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) && \
 		mv -f "$$gobin/golangci-lint" $@
 
 # Root make check lints TeamHub and the Daemon in parallel; golangci-lint
-# otherwise refuses a second concurrent run.
-GOLANGCI_RUN = '$(abspath $(GOLANGCI_LINT))' run --allow-parallel-runners
+# otherwise refuses a second concurrent run. Align CGO_ENABLED=0 and -trimpath
+# so golangci-lint shares GOCACHE with go test and go build across worktrees,
+# while preserving any user-configured GOFLAGS (e.g. -p=4 in go env).
+GOLANGCI_BASE_GOFLAGS = $(if $(strip $(GOFLAGS)),$(GOFLAGS),$(shell go env GOFLAGS 2>/dev/null))
+GOLANGCI_GOFLAGS = $(strip $(GOLANGCI_BASE_GOFLAGS) $(if $(findstring -trimpath,$(GOLANGCI_BASE_GOFLAGS)),,-trimpath))
+GOLANGCI_RUN = CGO_ENABLED=0 GOFLAGS='$(GOLANGCI_GOFLAGS)' '$(abspath $(GOLANGCI_LINT))' run --allow-parallel-runners
 
 # With BASE set, doc comments are also required on declarations changed since BASE.
 DOC_COMMENTS_LINT = $(if $(strip $(BASE)),$(GOLANGCI_RUN) --config '$(abspath .golangci.doc-comments.yml)' --new-from-rev='$(BASE)' ./...)
@@ -106,13 +125,15 @@ lint-go-daemon: $(GOLANGCI_LINT)
 
 # Integration packages (tests/integration/...) run in test-integration, except
 # tests/integration/layout which enforces AST/boundary rules with no database.
+# Align non-race tests on CGO_ENABLED=0 -trimpath so concurrent worktrees share
+# one GOCACHE entry set; -race requires CGO_ENABLED=1 but still uses -trimpath.
 test:
-	TEST_DATABASE_URL= go test -race $$(go list ./... | grep -v '/tests/integration') ./tests/integration/layout
-	cd ../../skills && go test -race ./...
-	cd ../../packages/secguard-go && go test -race ./...
+	CGO_ENABLED=1 TEST_DATABASE_URL= go test -race -trimpath $$(go list ./... | grep -v '/tests/integration') ./tests/integration/layout
+	cd ../../skills && CGO_ENABLED=1 go test -race -trimpath ./...
+	cd ../../packages/secguard-go && CGO_ENABLED=1 go test -race -trimpath ./...
 
 test-race:
-	TEST_DATABASE_URL= go test -race ./...
+	CGO_ENABLED=1 TEST_DATABASE_URL= go test -race -trimpath ./...
 
 test-scripts:
 	bash ./scripts/test-migration-history.sh
@@ -123,31 +144,31 @@ test-scripts:
 # pnpm dev migrates the PostgreSQL that TEAMHUB_DATABASE_URL names; the
 # developer runs that database.
 dev-migrate:
-	$(NODE_ENV_RUNNER) go run ./cmd/migrate
+	CGO_ENABLED=0 $(NODE_ENV_RUNNER) go run -trimpath ./cmd/migrate
 
 dev: dev-migrate watch
 
 watch:
-	$(NODE_ENV_RUNNER) go run github.com/air-verse/air@v1.67.3 -c .air.toml
+	CGO_ENABLED=0 $(NODE_ENV_RUNNER) go run -trimpath github.com/air-verse/air@v1.67.3 -c .air.toml
 
 e2e-identity:
-	$(NODE_ENV_RUNNER) go run ./cmd/demo-seed e2e-identity
+	CGO_ENABLED=0 $(NODE_ENV_RUNNER) go run -trimpath ./cmd/demo-seed e2e-identity
 
 # CI and local runs use this same plain go test command. PARALLEL overrides the
 # default -parallel (GOMAXPROCS); GO_TEST_FLAGS adds flags such as -json.
 test-integration:
-	go test ./tests/integration/layout -count=1
-	./scripts/with-test-database.sh go test ./tests/integration/... -count=1 -timeout 15m $(if $(PARALLEL),-parallel $(PARALLEL)) $(GO_TEST_FLAGS)
+	CGO_ENABLED=0 go test -trimpath ./tests/integration/layout -count=1
+	CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath ./tests/integration/... -count=1 -timeout 15m $(if $(PARALLEL),-parallel $(PARALLEL)) $(GO_TEST_FLAGS)
 
 # Names of the top-level tests in files whose build line is exactly //go:build $(1).
 # -run pins them, because the untagged default suite compiles with the same tag set.
 tagged_test_pattern = $$(grep -lx '//go:build $(1)' tests/integration/*_test.go | xargs grep -ho '^func Test[A-Za-z0-9_]*' | sed 's/^func //' | paste -sd'|' -)
 
 test-integration-process:
-	./scripts/with-test-database.sh go test -tags=integration_process ./tests/integration -count=1 -timeout 15m -run "^($(call tagged_test_pattern,integration_process))$$"
+	CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_process ./tests/integration -count=1 -timeout 15m -run "^($(call tagged_test_pattern,integration_process))$$"
 
 test-integration-migrations:
-	./scripts/with-test-database.sh go test -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run "^($(call tagged_test_pattern,integration_migration_history))$$"
+	CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run "^($(call tagged_test_pattern,integration_migration_history))$$"
 
 # Optional shared PostgreSQL for repeated local runs; per-run databases stay isolated.
 test-db-up:
@@ -157,8 +178,8 @@ test-db-down:
 	./scripts/shared-test-database.sh down
 
 test-reliability:
-	go test ./internal/realtime -count=$(RELIABILITY_COUNT)
-	TEAMHUB_TEST_POSTGRES_PORT='$(TEAMHUB_TEST_POSTGRES_PORT)' TEST_DATABASE_URL='$(TEST_DATABASE_URL)' ./scripts/with-test-database.sh go test ./tests/integration -count=$(RELIABILITY_COUNT) -run '$(RELIABILITY_TESTS)' -v
+	CGO_ENABLED=0 go test -trimpath ./internal/realtime -count=$(RELIABILITY_COUNT)
+	CGO_ENABLED=0 TEAMHUB_TEST_POSTGRES_PORT='$(TEAMHUB_TEST_POSTGRES_PORT)' TEST_DATABASE_URL='$(TEST_DATABASE_URL)' ./scripts/with-test-database.sh go test -trimpath ./tests/integration -count=$(RELIABILITY_COUNT) -run '$(RELIABILITY_TESTS)' -v
 
 smoke-agent-compose:
 	./scripts/smoke-agent-compose.sh
@@ -168,7 +189,7 @@ $(GOVULNCHECK):
 	mkdir -p $(TOOLS_BIN)
 	gobin=$$(mktemp -d '$(abspath $(TOOLS_BIN))/install.XXXXXX') && \
 		trap 'rm -rf "$$gobin"' EXIT && \
-		GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
+		CGO_ENABLED=0 GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install -trimpath golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
 		mv -f "$$gobin/govulncheck" $@
 
 vulncheck: $(GOVULNCHECK)
@@ -180,7 +201,7 @@ check-builtin-skill-immutability:
 
 # Native installs on Windows compile these commands on the user's machine.
 build-windows:
-	GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/teamhub ./cmd/migrate ./cmd/account
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/teamhub ./cmd/migrate ./cmd/account
 
 check-code: check-builtin-skill-immutability fmt-check lint-go test build-windows
 

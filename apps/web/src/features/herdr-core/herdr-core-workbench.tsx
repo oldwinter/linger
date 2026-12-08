@@ -510,22 +510,23 @@ export function HerdrCoreWorkbench({
     };
     add(selectedCwd);
     for (const term of allTerminals) {
-      add(term.labels["linger.worktree"]);
+      add(term.labels?.["linger.worktree"]);
       add(terminalCurrentCwd(term));
     }
     return dirs;
   }, [allTerminals, selectedCwd]);
   const selectedSpace = selectedTerminal
-    ? (selectedTerminal.labels["herdr.space"] ??
+    ? (selectedTerminal.labels?.["herdr.space"] ??
       herdrAppDoc.spaces.find((s) =>
         s.tabs.some((tab) => tab.terminal === selectedTerminal.address),
       )?.name ??
       null)
     : null;
-  const selectedWorkItem = selectedTerminal?.labels["linger.work_item"]?.trim();
-  const selectedRoom = selectedTerminal?.labels["linger.room"]?.trim();
+  const selectedWorkItem =
+    selectedTerminal?.labels?.["linger.work_item"]?.trim();
+  const selectedRoom = selectedTerminal?.labels?.["linger.room"]?.trim();
   const selectedWorktreeBranch =
-    selectedTerminal?.labels["linger.worktree_branch"]?.trim();
+    selectedTerminal?.labels?.["linger.worktree_branch"]?.trim();
 
   const workbenchContent = (
     <div
@@ -807,8 +808,8 @@ export function HerdrCoreWorkbench({
               <>
                 <div className="flex flex-col gap-1.5 border-b border-border pb-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <h3 className="truncate text-sm font-semibold text-foreground">
+                    <div className="flex min-w-[min(100%,280px)] flex-1 items-center gap-1.5 overflow-hidden">
+                      <h3 className="min-w-0 truncate text-sm font-semibold text-foreground">
                         {terminalDisplayName(selectedTerminal)}
                       </h3>
                       <button
@@ -821,7 +822,7 @@ export function HerdrCoreWorkbench({
                                 address: selectedTerminal.address,
                               })
                         }
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="inline-flex min-w-0 max-w-[180px] shrink-0 items-center gap-1 rounded-md border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         data-testid="herdr-copy-address"
                         onClick={copySelectedAddress}
                         title={t(m.copyAddress, {
@@ -829,8 +830,11 @@ export function HerdrCoreWorkbench({
                         })}
                         type="button"
                       >
-                        <span>{selectedTerminal.address}</span>
+                        <span className="truncate">
+                          {selectedTerminal.address}
+                        </span>
                         <Icon
+                          className="shrink-0"
                           icon={copiedAddress ? Tick02Icon : ClipboardCopyIcon}
                           size={11}
                         />
@@ -847,7 +851,7 @@ export function HerdrCoreWorkbench({
 
                     <div
                       aria-label={t(m.viewModeLabel)}
-                      className="inline-flex shrink-0 rounded-lg border border-border bg-muted/50 p-0.5"
+                      className="inline-flex max-w-full shrink-0 overflow-x-auto rounded-lg border border-border bg-muted/50 p-0.5"
                       role="group"
                     >
                       <button

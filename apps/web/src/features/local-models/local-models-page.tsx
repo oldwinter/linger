@@ -1253,9 +1253,10 @@ function Library({
   const canManageAgents = !readOnly;
   const piReady =
     !computer ||
-    computer.runtimes.some(
-      (runtime) => runtime.type === "pi" && runtime.status === "ready",
-    );
+    (Array.isArray(computer.runtimes) &&
+      computer.runtimes.some(
+        (runtime) => runtime.type === "pi" && runtime.status === "ready",
+      ));
   const canSwitchAgents =
     !offline &&
     canManageAgents &&
@@ -1322,9 +1323,11 @@ function Library({
       hasUnifiedMultimodalHost(view),
     ),
   });
-  const currentActorId = identityQuery.data?.actors.find(
-    (candidate) => candidate.tenant_id === tenantId,
-  )?.id;
+  const currentActorId = Array.isArray(identityQuery.data?.actors)
+    ? identityQuery.data.actors.find(
+        (candidate) => candidate.tenant_id === tenantId,
+      )?.id
+    : undefined;
   const assignableAgents = useMemo(
     () =>
       canManageAgents
@@ -1506,26 +1509,29 @@ function Library({
             placement.runtime_type === "pi";
           return {
             ...current,
-            models: current.models.map((item) => {
-              const without = item.used_by.filter(
-                (user) => user.agent_id !== updated.agent_management_id,
-              );
-              const matches =
-                onThisComputerPi &&
-                sameLocalPiModel(item.model.pi_model, updated.runtime.model);
-              return {
-                ...item,
-                used_by: matches
-                  ? [
-                      ...without,
-                      {
-                        agent_id: updated.agent_management_id,
-                        name: updated.actor.display_name,
-                      },
-                    ]
-                  : without,
-              };
-            }),
+            models: (Array.isArray(current.models) ? current.models : []).map(
+              (item) => {
+                const usedBy = Array.isArray(item.used_by) ? item.used_by : [];
+                const without = usedBy.filter(
+                  (user) => user.agent_id !== updated.agent_management_id,
+                );
+                const matches =
+                  onThisComputerPi &&
+                  sameLocalPiModel(item.model.pi_model, updated.runtime.model);
+                return {
+                  ...item,
+                  used_by: matches
+                    ? [
+                        ...without,
+                        {
+                          agent_id: updated.agent_management_id,
+                          name: updated.actor.display_name,
+                        },
+                      ]
+                    : without,
+                };
+              },
+            ),
           };
         },
       );

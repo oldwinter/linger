@@ -34,6 +34,17 @@ import { workItemsMessages as m } from "./work-items.messages";
 
 export type TeamHubWorkItemComment = components["schemas"]["WorkItemComment"];
 
+/** Normalizes nullable collection and text fields on wire Work Item payloads. */
+export function normalizeWorkItem(item: TeamHubWorkItem): TeamHubWorkItem {
+  const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+  const description =
+    typeof item.description === "string" ? item.description : "";
+  if (assignees === item.assignees && description === item.description) {
+    return item;
+  }
+  return { ...item, assignees, description };
+}
+
 export function tenantWorkItemTargetQueryKey(
   tenantId: string,
   workItemId: string,
@@ -65,7 +76,7 @@ export function tenantWorkItemTargetQueryOptions(
           status: 404,
         });
       }
-      return item;
+      return normalizeWorkItem(item);
     },
     queryKey: tenantWorkItemTargetQueryKey(tenantId, workItemId),
     refetchOnWindowFocus: true,
@@ -132,7 +143,7 @@ export function tenantWorkItemTimelineQueryOptions(
           }),
         ),
       );
-      return page.items;
+      return Array.isArray(page.items) ? page.items : [];
     },
     queryKey: tenantWorkItemTimelineQueryKey(tenantId, workItemId),
     refetchOnWindowFocus: true,
@@ -212,7 +223,7 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
     onSuccess: (item) => {
       queryClient.setQueryData(
         tenantWorkItemTargetQueryKey(tenantId, workItemId),
-        item,
+        normalizeWorkItem(item),
       );
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
@@ -275,7 +286,7 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
     onSuccess: (item) => {
       queryClient.setQueryData(
         tenantWorkItemTargetQueryKey(tenantId, workItemId),
-        item,
+        normalizeWorkItem(item),
       );
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
@@ -304,7 +315,8 @@ export function refreshWorkItemsAfterArchive(
   tenantId: string,
   items: readonly TeamHubWorkItem[],
 ) {
-  for (const item of items) {
+  for (const rawItem of items) {
+    const item = normalizeWorkItem(rawItem);
     queryClient.setQueryData(
       tenantWorkItemTargetQueryKey(tenantId, item.id),
       item,
@@ -512,14 +524,16 @@ export function tenantAgentWorkItemsQueryOptions(
           }),
         ),
       );
-      if (page.items.some((item) => item.tenant_id !== tenantId)) {
+      const rawItems = Array.isArray(page.items) ? page.items : [];
+      if (rawItems.some((item) => item.tenant_id !== tenantId)) {
         throw new Error(translate(m.agentListTenantMismatch));
       }
+      const normalized = rawItems.map(normalizeWorkItem);
       return {
         ...page,
-        items: page.items.filter((item) =>
+        items: normalized.filter((item) =>
           item.assignees.some(
-            (assignment) => assignment.actor.id === agentActorId,
+            (assignment) => assignment?.actor?.id === agentActorId,
           ),
         ),
       };
@@ -553,10 +567,14 @@ export function tenantWorkItemsDashboardQueryOptions(
           }),
         ),
       );
-      if (page.items.some((item) => item.tenant_id !== tenantId)) {
+      const rawItems = Array.isArray(page.items) ? page.items : [];
+      if (rawItems.some((item) => item.tenant_id !== tenantId)) {
         throw new Error(translate(m.dashboardTenantMismatch));
       }
-      return page;
+      return {
+        ...page,
+        items: rawItems.map(normalizeWorkItem),
+      };
     },
     queryKey: tenantWorkItemsDashboardQueryKey(tenantId, filters),
     refetchOnWindowFocus: true,

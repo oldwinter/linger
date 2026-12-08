@@ -53,7 +53,7 @@ func antigravityShapeEnv(env []string) []string {
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
-		case "TMPDIR", "TMP", "TEMP":
+		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
 			continue
 		}
 		out = append(out, entry)

@@ -89,6 +89,8 @@ function stateLabel(
       return t(m.stateWaitingQuota);
     case "done":
       return t(m.stateDone);
+    default:
+      return String(state ?? "");
   }
 }
 
@@ -107,6 +109,7 @@ function statePillTone(
     case "done":
       return "success";
     case "idle":
+    default:
       return "neutral";
   }
 }
@@ -122,6 +125,8 @@ function laneModeLabel(
       return t(m.laneModeXray);
     case "hidden":
       return t(m.laneModeHidden);
+    default:
+      return String(mode ?? "");
   }
 }
 
@@ -137,6 +142,8 @@ function roleBadgeText(
       return `${t(m.handoffRoleIn)} ←`;
     case "both":
       return `${t(m.handoffRoleBoth)} ⇄`;
+    default:
+      return String(role ?? "");
   }
 }
 

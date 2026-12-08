@@ -57,8 +57,9 @@ func startRealRelayConnectorIngress(t *testing.T, ingressSecret []byte) string {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	buildCmd := exec.Command("go", "build", "-o", bin, "./cmd/relay")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/relay")
 	buildCmd.Dir = relayDir
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build apps/relay: %v\n%s", err, string(out))
 	}
