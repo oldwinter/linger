@@ -1466,6 +1466,40 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          computer_id: computer.computer_id,
+          online: computer.status === "online",
+          supported: false,
+          viewer_is_owner: true,
+        };
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/models",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          computer_id: computer.computer_id,
+          models: [],
+          port: 3425,
+          port_source: "default" as const,
+          provider: "extgw-magpie" as const,
+          total: 0,
+        };
+      },
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts",
       ({ params }) => {
         const computer = seed.localComputers.find(

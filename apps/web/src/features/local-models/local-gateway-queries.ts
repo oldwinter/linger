@@ -1,0 +1,323 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+import { queryOptions } from "@tanstack/react-query";
+
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+
+type Schemas = components["schemas"];
+
+export type LocalGatewayProvider = Schemas["LocalGatewayProvider"];
+export type LocalGatewayProbeCode = Schemas["LocalGatewayProbeCode"];
+export type LocalGatewayPortSource = Schemas["LocalGatewayPortSource"];
+export type LocalGatewayFallbackPolicy = Schemas["LocalGatewayFallbackPolicy"];
+export type LocalGatewayRuntimeTier = Schemas["LocalGatewayRuntimeTier"];
+export type LocalGatewayRuntimeStatus = Schemas["LocalGatewayRuntimeStatus"];
+export type LocalGatewayProbe = Schemas["LocalGatewayProbe"];
+export type LocalGatewayRuntimeCapability =
+  Schemas["LocalGatewayRuntimeCapability"];
+export type LocalGatewayInstallDisclosure =
+  Schemas["LocalGatewayInstallDisclosure"];
+export type LocalGatewayInstallSpec = Schemas["LocalGatewayInstallSpec"];
+export type LocalGatewaySnapshot = Schemas["LocalGatewaySnapshot"];
+export type LocalGatewayStatus = Schemas["LocalGatewayStatus"];
+export type LocalGatewayView = Schemas["LocalGatewayView"];
+export type LocalGatewayModel = Schemas["LocalGatewayModel"];
+export type LocalGatewayModelList = Schemas["LocalGatewayModelList"];
+export type LocalGatewayTakeoverRequest =
+  Schemas["LocalGatewayTakeoverRequest"];
+
+export const MAGPIE_GATEWAY_PROVIDER = "extgw-magpie" as const;
+export const MAGPIE_PROVIDER_PREFIX = "extgw-magpie/" as const;
+export const MAGPIE_ATTRIBUTION_PREFIX = "magpie-lingerx-" as const;
+
+/** S2 visible-tab handshake polling backoff schedule: 2s -> 5s -> 15s. */
+export const MAGPIE_HANDSHAKE_BACKOFF_MS = [2_000, 5_000, 15_000] as const;
+/** Frontend per-request Abort timeout ceiling (accommodating TeamHub -> daemon 1500ms probe). */
+export const MAGPIE_HANDSHAKE_REQUEST_TIMEOUT_MS = 2_500;
+/** Hard duration limit for S2 handshake polling (5 minutes). */
+export const MAGPIE_HANDSHAKE_MAX_DURATION_MS = 5 * 60_000;
+/** Hard attempt limit for S2 handshake polling (<= 45 attempts). */
+export const MAGPIE_HANDSHAKE_MAX_ATTEMPTS = 45;
+
+const localGatewayPath =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway";
+const localGatewayModelsPath =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/models";
+const localGatewayTakeoverPath =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/takeover";
+const localGatewayRestorePath =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/restore";
+
+export function tenantLocalGatewayQueryKey(tenantId: string) {
+  return ["teamhub", tenantId, "local-gateway"] as const;
+}
+
+export function localGatewayQueryKey(tenantId: string, computerId: string) {
+  return [...tenantLocalGatewayQueryKey(tenantId), computerId] as const;
+}
+
+export function localGatewayModelsQueryKey(
+  tenantId: string,
+  computerId: string,
+) {
+  return [...localGatewayQueryKey(tenantId, computerId), "models"] as const;
+}
+
+export function fetchLocalGatewayStatus(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+  options?: { readonly force?: boolean; readonly signal?: AbortSignal },
+) {
+  return teamHubData(
+    client.api.GET(localGatewayPath, {
+      params: {
+        path: { computerId, tenantId },
+        ...(options?.force ? { query: { force: true } } : {}),
+      },
+      signal: options?.signal,
+    }),
+  );
+}
+
+export function fetchLocalGatewayModels(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+  signal?: AbortSignal,
+) {
+  return teamHubData(
+    client.api.GET(localGatewayModelsPath, {
+      params: { path: { computerId, tenantId } },
+      signal,
+    }),
+  );
+}
+
+export function takeoverLocalGateway(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+  body?: LocalGatewayTakeoverRequest,
+) {
+  return teamHubData(
+    client.api.POST(localGatewayTakeoverPath, {
+      ...(body ? { body } : {}),
+      params: { path: { computerId, tenantId } },
+    }),
+  );
+}
+
+export function restoreLocalGateway(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+) {
+  return teamHubData(
+    client.api.POST(localGatewayRestorePath, {
+      params: { path: { computerId, tenantId } },
+    }),
+  );
+}
+
+/** Reads the Computer's orthogonal Magpie gateway overlay status and capability matrix. */
+export function localGatewayQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+) {
+  return queryOptions({
+    queryFn: ({ signal }) =>
+      fetchLocalGatewayStatus(client, tenantId, computerId, { signal }),
+    queryKey: localGatewayQueryKey(tenantId, computerId),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 30_000,
+  });
+}
+
+/** Reads the Computer's chat-only Magpie model catalog (without ?kind=all). */
+export function localGatewayModelsQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+) {
+  return queryOptions({
+    queryFn: ({ signal }) =>
+      fetchLocalGatewayModels(client, tenantId, computerId, signal),
+    queryKey: localGatewayModelsQueryKey(tenantId, computerId),
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 60_000,
+  });
+}
+
+/** Returns the backoff interval for a 0-based S2 handshake polling attempt: 2s -> 5s -> 15s. */
+export function handshakeDelayForAttempt(attemptIndex: number): number {
+  if (attemptIndex < 3) return MAGPIE_HANDSHAKE_BACKOFF_MS[0];
+  if (attemptIndex < 6) return MAGPIE_HANDSHAKE_BACKOFF_MS[1];
+  return MAGPIE_HANDSHAKE_BACKOFF_MS[2];
+}
+
+const SHORT_AGENT_ID_PATTERN = /^[a-z0-9-]{1,48}$/;
+
+/**
+ * Mirrors daemon `localmodels.NormalizeShortAgentID`: converts an opaque actor
+ * or agent ID into a compact, PII-free identifier matching `^[a-z0-9-]{1,48}$`.
+ */
+export function normalizeShortAgentId(raw: string | null | undefined): string {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (!lower) return "";
+  let out = "";
+  let lastDash = true;
+  for (let i = 0; i < lower.length && out.length < 48; i += 1) {
+    const code = lower.charCodeAt(i);
+    const isAlpha = code >= 97 && code <= 122;
+    const isDigit = code >= 48 && code <= 57;
+    if (isAlpha || isDigit) {
+      out += lower[i]!;
+      lastDash = false;
+    } else if (lower[i] === "-" || lower[i] === "_") {
+      if (!lastDash) {
+        out += "-";
+        lastDash = true;
+      }
+    }
+  }
+  out = out.replace(/^-+|-+$/g, "");
+  if (out.length > 48) {
+    out = out.slice(0, 48).replace(/-+$/g, "");
+  }
+  return SHORT_AGENT_ID_PATTERN.test(out) ? out : "";
+}
+
+/** Builds the desensitized per-Agent Magpie attribution ID (`magpie-lingerx-<short-agent-id>`). */
+export function formatMagpieAttributionId(
+  rawAgentId: string | null | undefined,
+): string {
+  const shortId = normalizeShortAgentId(rawAgentId) || "agent";
+  return `${MAGPIE_ATTRIBUTION_PREFIX}${shortId}`;
+}
+
+/** True when a Pi model selector belongs to the isolated `extgw-magpie` provider. */
+export function isExternalGatewayPiModel(
+  modelId: string | null | undefined,
+): boolean {
+  const trimmed = (modelId ?? "").trim().toLowerCase();
+  return trimmed.startsWith(MAGPIE_PROVIDER_PREFIX);
+}
+
+/** Strips the leading `extgw-magpie/` provider prefix from a Pi model ID when present. */
+export function stripExternalGatewayPiPrefix(modelId: string): string {
+  const trimmed = modelId.trim();
+  return trimmed.toLowerCase().startsWith(MAGPIE_PROVIDER_PREFIX)
+    ? trimmed.slice(MAGPIE_PROVIDER_PREFIX.length)
+    : trimmed;
+}
+
+/** True when a Pi model selector points to a direct local oMLX / local library model. */
+export function isLocalLibraryPiModel(
+  modelId: string | null | undefined,
+): boolean {
+  const trimmed = (modelId ?? "").trim().toLowerCase();
+  return (
+    trimmed.startsWith("localmodels-lib-") ||
+    trimmed.startsWith("localmodels-library/")
+  );
+}
+
+/**
+ * Conservatively identifies a Magpie route group entry from `LocalGatewayModel`
+ * metadata: only when `owned_by` explicitly names `"magpie"` and the ID has no
+ * upstream provider slash prefix (`provider/model`). Never guesses when absent.
+ */
+export function isMagpieRouteGroupModel(
+  model: Pick<LocalGatewayModel, "id" | "owned_by">,
+): boolean {
+  const owner = model.owned_by?.trim().toLowerCase();
+  const id = model.id.trim();
+  return owner === "magpie" && id.length > 0 && !id.includes("/");
+}
+
+/** Counts unambiguously identifiable Magpie route groups in a gateway model catalog. */
+export function countMagpieRouteGroups(
+  models: readonly Pick<LocalGatewayModel, "id" | "owned_by">[] | undefined,
+): number {
+  if (!models?.length) return 0;
+  let count = 0;
+  for (const model of models) {
+    if (isMagpieRouteGroupModel(model)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export type MagpieCardState =
+  | "hidden"
+  | "not_installed"
+  | "waiting_handshake"
+  | "stopped"
+  | "ready"
+  | "taken_over"
+  | "switching"
+  | "offline";
+
+/**
+ * Derives the 7-state Magpie gateway card state (+ `"hidden"` when an older
+ * daemon reports `supported: false` or before status loads).
+ */
+export function deriveMagpieCardState({
+  computerOffline,
+  isSwitching,
+  view,
+  waitingHandshake,
+}: {
+  readonly computerOffline: boolean;
+  readonly isSwitching: boolean;
+  readonly view: LocalGatewayView | undefined;
+  readonly waitingHandshake: boolean;
+}): MagpieCardState {
+  if (!view || view.supported === false) {
+    return "hidden";
+  }
+  if (computerOffline || !view.online) {
+    return "offline";
+  }
+  const status = view.status;
+  if (!status) {
+    return "hidden";
+  }
+  if (isSwitching) {
+    return "switching";
+  }
+  if (status.enabled) {
+    return status.probe.ready ? "taken_over" : "offline";
+  }
+  if (status.probe.ready) {
+    return "ready";
+  }
+  if (waitingHandshake) {
+    return "waiting_handshake";
+  }
+  if (status.probe.code === "not_installed") {
+    return "not_installed";
+  }
+  return "stopped";
+}
+
+/**
+ * True when Magpie should be promoted into the top banner below ModelSourceTabs
+ * (3-second visibility): detected ready, actively taken over, or taken over on
+ * an unreachable/offline gateway. Uninstalled or stopped Magpie stays quiet on
+ * the Local tab and appears only in BYOK / Subscription onboarding slots.
+ */
+export function shouldPromoteMagpieBanner(
+  view: LocalGatewayView | undefined,
+): boolean {
+  if (!view || view.supported === false || !view.status) {
+    return false;
+  }
+  return view.status.enabled || view.status.probe.ready;
+}

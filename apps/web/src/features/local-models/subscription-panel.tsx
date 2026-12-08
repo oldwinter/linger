@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -94,6 +95,7 @@ export function SubscriptionPanel({
   computer,
   computerName,
   disabled,
+  footerSlot,
   offline,
   status,
   switcher,
@@ -102,6 +104,7 @@ export function SubscriptionPanel({
   computer?: InventoryComputer;
   computerName: string;
   disabled: boolean;
+  footerSlot?: ReactNode;
   offline: boolean;
   status: ModelSourceStatus;
   switcher: ModelSourceSwitcher;
@@ -288,6 +291,7 @@ export function SubscriptionPanel({
         disabled={disabled}
         tenantId={tenantId}
       />
+      {footerSlot}
     </section>
   );
 }
