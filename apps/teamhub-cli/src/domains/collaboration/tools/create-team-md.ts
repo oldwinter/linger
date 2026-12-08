@@ -31,6 +31,11 @@ export const createTeamMdOutputSchema = z
       .describe(
         "Declared participants TeamHub notified, including the Orchestrator when it is another Agent. The publishing Agent is excluded.",
       ),
+    message_id: teamHubIdSchema
+      .optional()
+      .describe(
+        "Notification message posted to the Room when the protocol was published.",
+      ),
   })
   .strict()
   .describe("The persisted team.md and the Team Members it woke.");

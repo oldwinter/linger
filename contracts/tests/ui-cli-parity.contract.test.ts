@@ -1,0 +1,580 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { parse } from "yaml";
+import { describe, expect, it } from "vitest";
+
+import {
+  commandManifest,
+  legacyConfirmExitZeroCommands,
+} from "../../apps/teamhub-cli/src/command-manifest.js";
+
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+const publicOpenApiPath = path.join(
+  repoRoot,
+  "contracts/openapi/teamhub-public/teamhub-api.openapi.yaml",
+);
+const parityRegistryPath = path.join(
+  repoRoot,
+  "contracts/cli-parity/registry.yaml",
+);
+const goActionPolicyPath = path.join(
+  repoRoot,
+  "apps/teamhub/internal/agentauth/action_policy.go",
+);
+
+// Ratchet ceiling: Wave 1-3 PRs may only reduce planned_max_count, never raise it.
+const BASELINE_PLANNED_MAX_COUNT = 63;
+
+const CLOSED_EXEMPTION_REASONS = new Set([
+  "human_decider_only",
+  "human_auth_or_credentials",
+  "human_device_pairing",
+  "inbound_webhook_or_callback",
+  "sse_or_realtime_stream",
+  "binary_or_media_transport",
+  "browser_ephemeral",
+  "desktop_ipc_only",
+  "unfinished_or_retired_surface",
+  "ui_workflow_only",
+]);
+
+const ALLOWED_WAVES = new Set(["wave-1a", "wave-1b", "wave-2", "wave-3"]);
+const ALLOWED_TIERS = new Set(["A", "B", "C"]);
+const HTTP_METHODS = ["get", "post", "put", "patch", "delete"] as const;
+
+interface ParityOperation {
+  readonly method: string;
+  readonly path: string;
+  readonly operation_id: string;
+  readonly domain: string;
+  readonly status: "mapped" | "planned" | "exempt";
+  readonly tier?: "A" | "B" | "C";
+  readonly mapped_cli?: readonly string[];
+  readonly server_action?: string;
+  readonly wave?: string;
+  readonly planned_cli?: string;
+  readonly exemption_reason?: string;
+  readonly hard_deny?: boolean;
+  readonly notes?: string;
+}
+
+interface VirtualSurface {
+  readonly id: string;
+  readonly domain: string;
+  readonly status: "mapped" | "planned" | "exempt";
+  readonly wave?: string;
+  readonly tier?: "A" | "B" | "C";
+  readonly planned_cli?: string;
+  readonly mapped_cli?: readonly string[];
+  readonly exemption_reason?: string;
+  readonly notes: string;
+}
+
+interface ParityRegistry {
+  readonly schema_version: number;
+  readonly planned_max_count: number;
+  readonly exemption_reasons: readonly string[];
+  readonly virtual_surfaces: readonly VirtualSurface[];
+  readonly operations: readonly ParityOperation[];
+}
+
+interface GoActionPolicyEntry {
+  readonly tier: string;
+  readonly requiresConfirmationCard: boolean;
+}
+
+function loadPublicOpenApiOperations(): Map<string, string> {
+  const baseDir = path.dirname(publicOpenApiPath);
+  const root = parse(readFileSync(publicOpenApiPath, "utf8")) as {
+    paths?: Record<string, Record<string, unknown>>;
+  };
+  const cache = new Map<string, unknown>();
+  const resolveRef = (ref: string, fromDir: string): unknown => {
+    const [filePart, fragment] = ref.split("#");
+    const targetFile = path.resolve(fromDir, filePart ?? "");
+    if (!cache.has(targetFile)) {
+      cache.set(targetFile, parse(readFileSync(targetFile, "utf8")));
+    }
+    let current = cache.get(targetFile);
+    if (fragment) {
+      for (const segment of fragment.split("/").filter(Boolean)) {
+        const key = segment.replace(/~1/gu, "/").replace(/~0/gu, "~");
+        current =
+          current && typeof current === "object"
+            ? (current as Record<string, unknown>)[key]
+            : undefined;
+      }
+    }
+    return current;
+  };
+
+  const operations = new Map<string, string>();
+  for (const [routePath, rawItem] of Object.entries(root.paths ?? {})) {
+    const resolved = (
+      typeof rawItem?.$ref === "string"
+        ? resolveRef(rawItem.$ref, baseDir)
+        : rawItem
+    ) as Record<string, { operationId?: string }> | undefined;
+    if (!resolved) continue;
+    for (const method of HTTP_METHODS) {
+      const op = resolved[method];
+      if (!op) continue;
+      operations.set(
+        `${method.toUpperCase()} ${routePath}`,
+        op.operationId ?? "",
+      );
+    }
+  }
+  return operations;
+}
+
+/**
+ * Parses Go's single-source `actionPolicyTable` from
+ * `apps/teamhub/internal/agentauth/action_policy.go` (W0-1 PR #588) for
+ * 3-edge parity verification (`registry.yaml` <-> `command-manifest.ts` <->
+ * Go `ActionPolicyTable`).
+ */
+function parseGoActionPolicyTable(
+  source: string,
+): Map<string, GoActionPolicyEntry> {
+  const tableStart = source.indexOf(
+    "var actionPolicyTable = map[string]ActionPolicy{",
+  );
+  if (tableStart < 0) return new Map();
+  const tableEnd = source.indexOf("\n}", tableStart);
+  const body =
+    tableEnd > tableStart
+      ? source.slice(tableStart, tableEnd)
+      : source.slice(tableStart);
+  const entries = new Map<string, GoActionPolicyEntry>();
+  const entryPattern = /"([a-z0-9_.-]+)"\s*:\s*\{([^}]*)\}/gu;
+  for (const match of body.matchAll(entryPattern)) {
+    const actionName = match[1]!;
+    const block = match[2]!;
+    const tierMatch = /Tier\s*:\s*(ActionTier[A-Za-z0-9]+)/u.exec(block);
+    const requiresConfirm = /RequiresConfirmationCard\s*:\s*true/u.test(block);
+    entries.set(actionName, {
+      tier: tierMatch?.[1] ?? "unknown",
+      requiresConfirmationCard: requiresConfirm,
+    });
+  }
+  return entries;
+}
+
+const FORBIDDEN_HARD_DENY_SERVER_ACTIONS = [
+  "decide_decision",
+  "submit_privacy_router_decision",
+  "send_mail_canvas",
+  "decline_mail_canvas",
+];
+
+function auditActionPolicyParity(input: {
+  readonly registry: ParityRegistry;
+  readonly manifestByCommand: ReadonlyMap<
+    string,
+    { readonly approval: string }
+  >;
+  readonly legacyConfirmCommands: ReadonlySet<string>;
+  readonly goPolicyTable: ReadonlyMap<string, GoActionPolicyEntry>;
+}): string[] {
+  const violations: string[] = [];
+
+  for (const forbidden of FORBIDDEN_HARD_DENY_SERVER_ACTIONS) {
+    if (input.goPolicyTable.has(forbidden)) {
+      violations.push(
+        `Hard DENY human-only action "${forbidden}" must never appear in Go actionPolicyTable`,
+      );
+    }
+  }
+
+  for (const op of input.registry.operations) {
+    if (op.status !== "mapped") continue;
+    const commandKey = op.mapped_cli?.join(" ") ?? "";
+    const manifestEntry = input.manifestByCommand.get(commandKey);
+    if (!manifestEntry) continue;
+
+    if (op.server_action && !input.goPolicyTable.has(op.server_action)) {
+      violations.push(
+        `${op.method} ${op.path} (${commandKey}): server_action "${op.server_action}" missing from Go actionPolicyTable`,
+      );
+      continue;
+    }
+
+    if (
+      op.server_action &&
+      manifestEntry.approval === "confirm" &&
+      !input.legacyConfirmCommands.has(commandKey)
+    ) {
+      const policy = input.goPolicyTable.get(op.server_action);
+      if (!policy?.requiresConfirmationCard) {
+        violations.push(
+          `${op.method} ${op.path} (${commandKey}): command-manifest approval is "confirm" but Go actionPolicyTable["${op.server_action}"] lacks RequiresConfirmationCard: true`,
+        );
+      }
+    }
+  }
+
+  return violations;
+}
+
+describe("UI-CLI Sidecar Parity Gate", () => {
+  const registry = parse(
+    readFileSync(parityRegistryPath, "utf8"),
+  ) as ParityRegistry;
+  const publicOps = loadPublicOpenApiOperations();
+  const manifest = commandManifest();
+  const manifestByCommand = new Map(
+    manifest.commands.map((entry) => [entry.command.join(" "), entry]),
+  );
+
+  it("covers 100% of public OpenAPI operations with no missing, duplicate, or stale entries", () => {
+    expect(registry.schema_version).toBe(1);
+    expect(publicOps.size).toBeGreaterThan(300);
+
+    const seen = new Map<string, ParityOperation>();
+    const duplicates: string[] = [];
+    for (const op of registry.operations) {
+      const key = `${op.method} ${op.path}`;
+      if (seen.has(key)) duplicates.push(key);
+      seen.set(key, op);
+    }
+    expect(duplicates).toEqual([]);
+
+    const missing = [...publicOps.keys()].filter((key) => !seen.has(key));
+    const stale = [...seen.keys()].filter((key) => !publicOps.has(key));
+    expect(
+      missing,
+      "Public OpenAPI operations missing from registry.yaml",
+    ).toEqual([]);
+    expect(
+      stale,
+      "Stale operations in registry.yaml not present in OpenAPI",
+    ).toEqual([]);
+
+    const operationIdMismatches: string[] = [];
+    for (const [key, expectedId] of publicOps.entries()) {
+      const actualId = seen.get(key)?.operation_id;
+      if (actualId !== expectedId) {
+        operationIdMismatches.push(
+          `${key}: expected ${expectedId}, got ${actualId}`,
+        );
+      }
+    }
+    expect(operationIdMismatches).toEqual([]);
+  });
+
+  it("enforces strict tri-state schema, closed exemption enum, and planned-count ratchet", () => {
+    expect(new Set(registry.exemption_reasons)).toEqual(
+      CLOSED_EXEMPTION_REASONS,
+    );
+
+    let plannedCount = 0;
+    for (const op of registry.operations) {
+      const label = `${op.method} ${op.path}`;
+      expect(["mapped", "planned", "exempt"], label).toContain(op.status);
+      expect(op.domain.trim().length, label).toBeGreaterThan(0);
+
+      if (op.status === "mapped") {
+        expect(
+          Array.isArray(op.mapped_cli) && op.mapped_cli.length > 0,
+          label,
+        ).toBe(true);
+        expect(ALLOWED_TIERS.has(op.tier ?? ""), label).toBe(true);
+        expect(op.exemption_reason, label).toBeUndefined();
+        expect(op.hard_deny, label).toBeUndefined();
+      } else if (op.status === "planned") {
+        plannedCount += 1;
+        expect(ALLOWED_WAVES.has(op.wave ?? ""), label).toBe(true);
+        expect(ALLOWED_TIERS.has(op.tier ?? ""), label).toBe(true);
+        expect(
+          typeof op.planned_cli === "string" &&
+            op.planned_cli.trim().length > 0,
+          label,
+        ).toBe(true);
+        expect(op.exemption_reason, label).toBeUndefined();
+        expect(op.mapped_cli, label).toBeUndefined();
+      } else {
+        expect(
+          CLOSED_EXEMPTION_REASONS.has(op.exemption_reason ?? ""),
+          `${label}: invalid exemption_reason "${String(op.exemption_reason)}"`,
+        ).toBe(true);
+        expect(
+          typeof op.notes === "string" && op.notes.trim().length > 0,
+          label,
+        ).toBe(true);
+        expect(op.mapped_cli, label).toBeUndefined();
+      }
+    }
+
+    // Ratchet: planned_max_count may only decrease as Waves 1-3 land.
+    expect(registry.planned_max_count).toBeLessThanOrEqual(
+      BASELINE_PLANNED_MAX_COUNT,
+    );
+    expect(plannedCount).toBeLessThanOrEqual(registry.planned_max_count);
+  });
+
+  it("locks Hard DENY human-only endpoints, Local-First exemptions, and #604/#580 reality", () => {
+    const byKey = new Map(
+      registry.operations.map((op) => [`${op.method} ${op.path}`, op]),
+    );
+
+    const hardDenyEndpoints = [
+      "POST /v0/decisions/{decisionId}",
+      "POST /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}",
+      "POST /v0/documents/{documentId}/mail",
+      "POST /v0/documents/{documentId}/mail/decline",
+    ];
+    for (const key of hardDenyEndpoints) {
+      const entry = byKey.get(key);
+      expect(entry, `Missing Hard DENY endpoint ${key}`).toBeDefined();
+      expect(entry?.status, key).toBe("exempt");
+      expect(entry?.exemption_reason, key).toBe("human_decider_only");
+      expect(entry?.hard_deny, key).toBe(true);
+      expect(entry?.mapped_cli, key).toBeUndefined();
+    }
+
+    const retiredOrUnfinishedEndpoints = [
+      // 1. Retired Compute Mesh (LF-04 PR #553)
+      "GET /v0/local-computers/{computerId}/compute-mesh",
+      "PUT /v0/local-computers/{computerId}/compute-mesh/game-mode",
+      // 2. Retired duplicate Local Arena battles & self-refine (LF-04 PR #553)
+      "POST /v0/local-arena/battles",
+      "POST /v0/local-arena/battles/{battleId}/vote",
+      "GET /v0/local-arena/scoreboard",
+      "GET /v0/local-arena/self-refine/proposals",
+      "POST /v0/local-arena/self-refine/run",
+      "POST /v0/local-arena/self-refine/proposals/{proposalId}/accept",
+      "POST /v0/local-arena/self-refine/proposals/{proposalId}/dismiss",
+      // 3. Retired fake voice cloning /voices CRUD (LF-01 PR #559)
+      "GET /v1/voice-companion/voices",
+      "POST /v1/voice-companion/voices",
+      "DELETE /v1/voice-companion/voices/{profileId}",
+      "PUT /v1/voice-companion/voices/assignments/{role}",
+      // 4. Retired empty meeting-coach (LF-01 PR #559)
+      "GET /v1/voice-companion/meeting-coach/state",
+      "POST /v1/voice-companion/meeting-coach/mode",
+      "POST /v1/voice-companion/meeting-coach/cards/{cardId}/pin",
+    ];
+    for (const key of retiredOrUnfinishedEndpoints) {
+      const entry = byKey.get(key);
+      expect(entry, `Missing retired/unfinished endpoint ${key}`).toBeDefined();
+      expect(entry?.status, key).toBe("exempt");
+      expect(entry?.exemption_reason, key).toBe(
+        "unfinished_or_retired_surface",
+      );
+    }
+
+    // 5. LoRA Forge (PR #580 wired real host idle telemetry & 24GB MLX guardrails;
+    // kept exempt as ui_workflow_only outside Wave 0-2 CLI until scheduled).
+    const loraForgeEndpoints = [
+      "GET /v0/lora-forge/overview",
+      "POST /v0/lora-forge/datasets/build",
+      "POST /v0/lora-forge/jobs",
+      "POST /v0/lora-forge/jobs/{jobId}/cancel",
+      "POST /v0/lora-forge/adapters/{adapterId}/activate",
+      "POST /v0/lora-forge/adapters/rollback",
+      "POST /v0/lora-forge/sandbox/run",
+      "POST /v0/lora-forge/sandbox/{runId}/rate",
+    ];
+    for (const key of loraForgeEndpoints) {
+      const entry = byKey.get(key);
+      expect(entry, `Missing LoRA Forge endpoint ${key}`).toBeDefined();
+      expect(entry?.status, key).toBe("exempt");
+      expect(entry?.exemption_reason, key).toBe("ui_workflow_only");
+    }
+
+    // PR #604 Wiki P2-2 Knowledge Garden sanitized export ships with CLI support.
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/personal-wiki/garden-export"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["wiki", "export-garden"],
+      server_action: "wiki_garden_export",
+    });
+
+    // 6. AmbientSentinel + physical Desktop IPC / browser-ephemeral virtual surfaces
+    const virtualById = new Map(
+      registry.virtual_surfaces.map((surface) => [surface.id, surface]),
+    );
+    expect(virtualById.get("ambient.sentinel")).toMatchObject({
+      status: "exempt",
+      exemption_reason: "unfinished_or_retired_surface",
+    });
+    expect(virtualById.get("ambient.screen_recall")).toMatchObject({
+      status: "planned",
+      wave: "wave-2",
+      tier: "C",
+    });
+    expect(virtualById.get("bot_fm.browser_playback_store")).toMatchObject({
+      status: "exempt",
+      exemption_reason: "browser_ephemeral",
+    });
+    expect(virtualById.get("desktop.hud_window")).toMatchObject({
+      status: "exempt",
+      exemption_reason: "desktop_ipc_only",
+    });
+    expect(virtualById.get("desktop.quick_note_and_prefs")).toMatchObject({
+      status: "exempt",
+      exemption_reason: "desktop_ipc_only",
+    });
+
+    // SSE telemetry stream must remain exempt while snapshot is planned.
+    expect(
+      byKey.get(
+        "GET /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/stream",
+      ),
+    ).toMatchObject({
+      status: "exempt",
+      exemption_reason: "sse_or_realtime_stream",
+    });
+  });
+
+  it("cross-checks registry.yaml mapped_cli entries against command-manifest.ts approvals", () => {
+    expect(manifest.schema_version).toBe(2);
+    expect(manifestByCommand.get("capabilities search")?.approval).toBe(
+      "allow",
+    );
+
+    for (const op of registry.operations) {
+      if (op.status !== "mapped") continue;
+      const commandKey = op.mapped_cli!.join(" ");
+      const manifestEntry = manifestByCommand.get(commandKey);
+      expect(
+        manifestEntry,
+        `${op.method} ${op.path} maps to unknown CLI command "${commandKey}"`,
+      ).toBeDefined();
+
+      if (op.tier === "A") {
+        expect(
+          manifestEntry?.approval,
+          `Tier A read-only mapped command "${commandKey}" must resolve to "allow"`,
+        ).toBe("allow");
+      }
+
+      if (op.tier === "C" && !legacyConfirmExitZeroCommands.has(commandKey)) {
+        expect(
+          manifestEntry?.approval,
+          `Non-legacy Tier C command "${commandKey}" must never resolve to "allow" in command-manifest.ts`,
+        ).not.toBe("allow");
+      }
+    }
+  });
+
+  it("enforces 3rd-edge Go ActionPolicyTable parity when W0-1 action_policy.go is present and validates synthetic drift detection", () => {
+    if (existsSync(goActionPolicyPath)) {
+      const goSource = readFileSync(goActionPolicyPath, "utf8");
+      const goPolicyTable = parseGoActionPolicyTable(goSource);
+      expect(goPolicyTable.size).toBeGreaterThan(50);
+      expect(
+        auditActionPolicyParity({
+          registry,
+          manifestByCommand,
+          legacyConfirmCommands: legacyConfirmExitZeroCommands,
+          goPolicyTable,
+        }),
+      ).toEqual([]);
+    }
+
+    // Synthetic unit verification of the 3rd-edge cross-check hook so it is
+    // proven even before W0-1 PR #588 merges into main.
+    const syntheticValidGo = `
+package agentauth
+var actionPolicyTable = map[string]ActionPolicy{
+  "privacy_policy_set": {
+    Tier: ActionTierC,
+    RequiresConfirmationCard: true,
+  },
+  "list_available_agents": {
+    Tier: ActionTierLegacy,
+  },
+}
+`;
+    const parsedValid = parseGoActionPolicyTable(syntheticValidGo);
+    expect(parsedValid.get("privacy_policy_set")).toEqual({
+      tier: "ActionTierC",
+      requiresConfirmationCard: true,
+    });
+
+    const syntheticRegistry: ParityRegistry = {
+      schema_version: 1,
+      planned_max_count: 0,
+      exemption_reasons: [...CLOSED_EXEMPTION_REASONS],
+      virtual_surfaces: [],
+      operations: [
+        {
+          method: "PATCH",
+          path: "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/policy",
+          operation_id: "updatePrivacyRouterPolicy",
+          domain: "privacy",
+          status: "mapped",
+          tier: "C",
+          mapped_cli: ["privacy", "policy", "set"],
+          server_action: "privacy_policy_set",
+        },
+      ],
+    };
+    const syntheticManifest = new Map([
+      ["privacy policy set", { approval: "confirm" }],
+    ]);
+
+    expect(
+      auditActionPolicyParity({
+        registry: syntheticRegistry,
+        manifestByCommand: syntheticManifest,
+        legacyConfirmCommands: new Set(),
+        goPolicyTable: parsedValid,
+      }),
+    ).toEqual([]);
+
+    // Drift #1: command marked "confirm" in CLI manifest but missing RequiresConfirmationCard: true in Go!
+    const syntheticMissingConfirm = parseGoActionPolicyTable(`
+package agentauth
+var actionPolicyTable = map[string]ActionPolicy{
+  "privacy_policy_set": {
+    Tier: ActionTierB,
+    RequiresConfirmationCard: false,
+  },
+}
+`);
+    expect(
+      auditActionPolicyParity({
+        registry: syntheticRegistry,
+        manifestByCommand: syntheticManifest,
+        legacyConfirmCommands: new Set(),
+        goPolicyTable: syntheticMissingConfirm,
+      }),
+    ).toEqual([
+      expect.stringContaining("lacks RequiresConfirmationCard: true"),
+    ]);
+
+    // Drift #2: Hard DENY action accidentally added to Go actionPolicyTable!
+    const syntheticHardDenyLeak = parseGoActionPolicyTable(`
+package agentauth
+var actionPolicyTable = map[string]ActionPolicy{
+  "privacy_policy_set": {
+    Tier: ActionTierC,
+    RequiresConfirmationCard: true,
+  },
+  "submit_privacy_router_decision": {
+    Tier: ActionTierC,
+    RequiresConfirmationCard: true,
+  },
+}
+`);
+    expect(
+      auditActionPolicyParity({
+        registry: syntheticRegistry,
+        manifestByCommand: syntheticManifest,
+        legacyConfirmCommands: new Set(),
+        goPolicyTable: syntheticHardDenyLeak,
+      }),
+    ).toEqual([
+      expect.stringContaining(
+        'Hard DENY human-only action "submit_privacy_router_decision"',
+      ),
+    ]);
+  });
+});

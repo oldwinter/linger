@@ -240,6 +240,8 @@ export function formatCommandError(
       "request_id",
       "operation_id",
       "retryable",
+      "dispatched",
+      "next_command",
       "base_version_id",
       "current_version_id",
       "document_id",
@@ -278,6 +280,29 @@ export function formatCommandError(
     );
     if (candidates.length) details.candidates = candidates;
     else delete details.candidates;
+  }
+  if (
+    Object.hasOwn(details, "retryable") &&
+    typeof details.retryable !== "boolean"
+  ) {
+    delete details.retryable;
+  }
+  if (
+    Object.hasOwn(details, "dispatched") &&
+    typeof details.dispatched !== "boolean"
+  ) {
+    delete details.dispatched;
+  }
+  if (Object.hasOwn(details, "next_command")) {
+    const rawNext = details.next_command;
+    if (
+      typeof rawNext === "string" &&
+      /^teamhub [A-Za-z0-9][^\p{Cc}`$;|&<>]{0,500}$/u.test(rawNext.trim())
+    ) {
+      details.next_command = rawNext.trim();
+    } else {
+      delete details.next_command;
+    }
   }
   if (context.usage?.length) details.usage = context.usage;
   return {
@@ -362,6 +387,9 @@ export function renderCommandError(error: CommandError): string {
     ...(Array.isArray(error.details?.usage) ? error.details.usage : []).map(
       (line) => `Usage: ${singleLine(displayText(line))}`,
     ),
+    typeof error.details?.next_command === "string"
+      ? `Next: ${singleLine(error.details.next_command)}`
+      : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -375,9 +403,9 @@ export function errorExitCode(failure: CliError): number {
       ? 3
       : status === 401 || status === 403
         ? 4
-        : status === 404
+        : status === 404 || status === 410
           ? 5
-          : status === 400 || status === 413
+          : status === 400 || status === 413 || status === 422
             ? 2
             : 1;
 }

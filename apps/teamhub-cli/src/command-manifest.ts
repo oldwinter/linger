@@ -4,6 +4,14 @@ import type {
 } from "./command-definition.js";
 import { commandDefinitions } from "./domain-commands.js";
 
+export {
+  EXIT_CODE_PENDING_CONFIRMATION,
+  LEGACY_CONFIRM_STATUSES,
+  PENDING_CONFIRMATION_STATUS,
+  legacyConfirmExitZeroCommands,
+  pendingConfirmationOutputSchema,
+} from "./confirmation-contract.js";
+
 /**
  * Machine-readable command metadata written next to the built CLI, not a CLI
  * command, so Agents never read it. Hosts use it to decide which TeamHub

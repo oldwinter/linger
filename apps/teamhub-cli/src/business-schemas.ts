@@ -9,9 +9,11 @@ function rename(schema: Schema | undefined, from: string, to: string): void {
   schema.properties[to] = schema.properties[from];
   delete schema.properties[from];
   if (schema.required)
-    schema.required = schema.required.map((name: string) =>
-      name === from ? to : name,
-    );
+    schema.required = [
+      ...new Set(
+        schema.required.map((name: string) => (name === from ? to : name)),
+      ),
+    ];
 }
 function visit(value: Schema, callback: (item: Schema) => void): void {
   callback(value);
@@ -81,6 +83,30 @@ export function publicBusinessSchemas(
       };
       input.required = ["evidenceId", "sectionIds"];
     }
+  }
+  if (
+    [
+      "create_routine",
+      "pause_routine",
+      "enable_routine",
+      "run_routine",
+      "update_routine",
+    ].includes(tool) &&
+    !output.properties?.routine
+  ) {
+    const routineBody = { ...output };
+    const schemaHeader = routineBody.$schema;
+    delete routineBody.$schema;
+    return {
+      input_schema: input,
+      output_schema: {
+        ...(schemaHeader ? { $schema: schemaHeader } : {}),
+        type: "object",
+        additionalProperties: false,
+        required: ["routine"],
+        properties: { routine: routineBody },
+      },
+    };
   }
   return { input_schema: input, output_schema: output };
 }

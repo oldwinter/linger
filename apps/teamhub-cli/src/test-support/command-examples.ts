@@ -44,6 +44,7 @@ export const taskDetail = {
   queued_message_count: 0,
 };
 export const commandExamples: Record<string, string[]> = {
+  search_capabilities: ["local image", "--limit", "5"],
   get_room_members: [],
   get_team_md: [],
   read_messages: [],

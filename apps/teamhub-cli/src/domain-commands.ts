@@ -32,10 +32,12 @@ import { lookAroundCommandDefinitions } from "./look-around-commands.js";
 import { agentPackageCommandDefinitions } from "./agent-package-commands.js";
 import { computerAccountsCommandDefinitions } from "./computer-accounts-commands.js";
 import { wikiSyncCommandDefinitions } from "./wiki-sync-commands.js";
+import { capabilitiesCommandDefinitions } from "./capabilities-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
 export const commandDefinitions: readonly CommandDefinition[] = [
+  ...capabilitiesCommandDefinitions,
   ...messageCommandDefinitions,
   ...documentCommandDefinitions,
   ...documentImageCommandDefinitions,

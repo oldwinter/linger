@@ -1334,10 +1334,42 @@ const skillPublish = definition(
     };
   },
   {
-    schema: false,
+    schema: true,
     operationId: false,
     fileRoute: "skill/publish",
     arguments: ["<folder>"],
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["folder_path"],
+      properties: {
+        folder_path: {
+          type: "string",
+          minLength: 1,
+          description: "Local skill folder containing SKILL.md.",
+        },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: true,
+      required: [
+        "status",
+        "skill_id",
+        "name",
+        "manifest_version",
+        "binding_version",
+        "replayed",
+      ],
+      properties: {
+        status: { enum: ["published", "unchanged"] },
+        skill_id: { type: "string", minLength: 1 },
+        name: { type: "string", minLength: 1 },
+        manifest_version: { type: "string", minLength: 1 },
+        binding_version: { type: "integer", minimum: 1 },
+        replayed: { type: "boolean" },
+      },
+    },
   },
 );
 const roomCreate = definition(

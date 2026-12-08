@@ -344,12 +344,49 @@ export const documentCommandDefinitions: readonly CommandDefinition[] = [
     description:
       "List every Document your Human has; you can read, edit and manage each of them.",
     readOnly: true,
+    schema: true,
     fileRoute: "docs/ls",
     usage: ["[--shared] [--json]"],
     options: {
       "--shared": {
         description: "Only Documents someone shared with you to look at.",
         boolean: true,
+      },
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        shared_with_me: {
+          type: "boolean",
+          description: "Only return Documents shared with this Agent.",
+        },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["documents"],
+      properties: {
+        documents: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: true,
+            required: ["document_id", "name"],
+            properties: {
+              document_id: string,
+              name: string,
+              role: string,
+              editable: { type: "boolean" },
+              shared_with_me: { type: "boolean" },
+              version_id: string,
+              version_number: { type: "integer" },
+              read_only: { type: "boolean" },
+              sources: { type: "array", items: string },
+            },
+          },
+        },
       },
     },
     async normalize(args) {
@@ -385,6 +422,7 @@ export const documentCommandDefinitions: readonly CommandDefinition[] = [
     toolName: "get_document",
     description: "Download an authorized Document working copy or export.",
     readOnly: true,
+    schema: true,
     fileRoute: "docs/get",
     usage: ["<name-or-id> [flags]"],
     arguments: ["<name-or-id>  Exact name or Document ID."],
@@ -395,6 +433,32 @@ export const documentCommandDefinitions: readonly CommandDefinition[] = [
       "--raw": {
         description: "Keep original bytes without extracting embedded images.",
         boolean: true,
+      },
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["name", "target_path"],
+      properties: {
+        name: { type: "string", minLength: 1 },
+        target_path: { type: "string", minLength: 1 },
+        format: { enum: ["markdown", "blocks", "html"] },
+        raw: { type: "boolean" },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["status", "document_id", "version_id", "name", "file_path"],
+      properties: {
+        status: { const: "downloaded" },
+        document_id: { type: "string", minLength: 1 },
+        version_id: { type: "string", minLength: 1 },
+        name: { type: "string", minLength: 1 },
+        file_path: { type: "string", minLength: 1 },
+        save_command: { type: "string", minLength: 1 },
+        save_command_shell: { enum: ["powershell", "sh"] },
+        save_command_bash: { type: "string", minLength: 1 },
       },
     },
     async normalize(args, reader) {
@@ -644,6 +708,7 @@ export const documentCommandDefinitions: readonly CommandDefinition[] = [
     description:
       "Save a tracked Native blocks/HTML working copy using its original revision baseline.",
     readOnly: false,
+    schema: true,
     fileRoute: "docs/replace",
     usage: ["<document-id> <working-copy-path> [--json]"],
     arguments: [
@@ -651,6 +716,31 @@ export const documentCommandDefinitions: readonly CommandDefinition[] = [
       "<working-copy-path>  Tracked blocks or HTML file; stdin is not supported.",
     ],
     options: {},
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["document_id", "file_path"],
+      properties: {
+        document_id: {
+          type: "string",
+          pattern: "^document_[A-Za-z0-9_-]{1,119}$",
+        },
+        file_path: { type: "string", minLength: 1 },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["status", "document_id", "revision_id", "name", "unchanged"],
+      properties: {
+        status: { enum: ["replaced", "unchanged"] },
+        document_id: { type: "string", minLength: 1 },
+        revision_id: { type: "string", minLength: 1 },
+        history_entry_id: { type: "string", minLength: 1 },
+        name: { type: "string", minLength: 1 },
+        unchanged: { type: "boolean" },
+      },
+    },
     async normalize(args, reader) {
       assertPositionals(args, 2);
       const document_id = args.positionals[0]!;
