@@ -23,6 +23,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
   "features/life-alchemy/life-alchemy-page.tsx":
     "Per-Tenant muted undercurrent experiment marker (`lingerx:life-alchemy:muted-undercurrent:*`), toggled and unmuted inline on the Life Alchemy page.",
+  "features/live-studio/studio-whip-sound.ts":
+    "Live Studio Supervisor Whip sound toggle (`linger.live-studio.whip-sound`), toggled inline in the Live Studio HUD.",
   "features/local-models/featured-model-spotlight.tsx":
     "One-time dismissal marker for the Inkling 2 Mini spotlight banner; clearing it would replay a dismissed announcement.",
   "features/local-models/last-models-computer.ts":

@@ -644,7 +644,7 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     ) as unknown as CliActionDecisionCard;
 
     const lines = cardNoticeLines(
-      { card: settled as unknown as DecisionMessageCard, viewerId: sponsor.id },
+      { card: settled, viewerId: sponsor.id },
       {
         catalog: undefined,
         language: "en",
