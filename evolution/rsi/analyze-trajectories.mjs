@@ -15,8 +15,58 @@ import {
   computeFindingId,
   validateFinding,
 } from "../intake/finding-schema.mjs";
+import { redactString } from "./redact.mjs";
 
 export const SCHEMA_VERSION = 1;
+
+const ISO_DATE_RE =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+function parseValidIsoTimestamp(raw) {
+  if (raw === undefined || raw === null) {
+    return new Date().toISOString();
+  }
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (
+    !trimmed ||
+    !ISO_DATE_RE.test(trimmed) ||
+    Number.isNaN(Date.parse(trimmed))
+  ) {
+    throw new Error(
+      `Invalid --now timestamp (expected ISO-8601): ${String(raw)}`,
+    );
+  }
+  return trimmed;
+}
+
+function readJsonObjectOrDefault(filePath, fallback) {
+  if (!existsSync(filePath)) {
+    return fallback;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed)
+    ) {
+      return parsed;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function assertValidFinding(finding) {
+  const result = validateFinding(finding);
+  if (!result.valid) {
+    throw new Error(
+      `Invalid intake finding "${finding.title}": ${result.errors.join("; ")}`,
+    );
+  }
+  return result.normalized;
+}
 
 const HARNESS_INV_SIGNATURES = new Set([
   "read_file:relative_path_rejected",
@@ -158,33 +208,36 @@ function buildIntakeFindings({
   toolClusters,
   runFailureClusters,
   daemonSignals,
-  analysisDir,
   measuredAt,
 }) {
   const findings = [];
+  const relativeEvidencePath = "diagnostics.json";
 
   for (const cluster of toolClusters.slice(0, 5)) {
     if (cluster.occurrences < 10) continue;
     const isHarnessFixable = cluster.lever !== "runtime_infra";
     const severity = cluster.occurrences >= 100 ? "p1" : "p2";
+    const sampleExcerpt = cluster.samples[0]
+      ? redactString(String(cluster.samples[0].excerpt ?? ""))
+      : "";
     const base = {
       schema_version: 1,
       source: "dogfood-probe",
       severity,
       owner_role: cluster.owner_role,
       change_kind: isHarnessFixable ? "bugfix" : "bugfix",
-      title: `[RSI Trajectory] Recurring tool failure "${cluster.signature}" (${cluster.occurrences}x across ${cluster.affected_runs} runs)`,
+      title: `[RSI Trajectory] Recurring tool failure "${cluster.signature}"`,
       summary: [
         `Observed ${cluster.occurrences} failed tool calls across ${cluster.affected_runs} LingerX runs in ${cluster.affected_domains.length} domain(s).`,
         `Recommended RSI lever: ${cluster.lever} -> ${cluster.recommended_component}.`,
         cluster.samples[0]
-          ? `Sample error (run ${cluster.samples[0].run_id}): ${cluster.samples[0].excerpt}`
+          ? `Sample error (run ${cluster.samples[0].run_id}): ${sampleExcerpt}`
           : "",
       ]
         .filter(Boolean)
         .join(" "),
       repro_command: `node evolution/rsi/analyze-trajectories.mjs --raw-dir <raw-export-dir> --out <analysis-dir> # cluster=${cluster.signature}`,
-      evidence_paths: [path.join(analysisDir, "diagnostics.json")],
+      evidence_paths: [relativeEvidencePath],
       estimated_score_impact: Number(
         Math.min(
           5,
@@ -197,23 +250,25 @@ function buildIntakeFindings({
     const tier = classifyAutonomyTier(base);
     const id = computeFindingId(base);
     const full = { ...base, autonomy_tier: tier, id };
-    validateFinding(full);
-    findings.push(full);
+    findings.push(assertValidFinding(full));
   }
 
   for (const cluster of runFailureClusters.slice(0, 4)) {
     if (cluster.bucket === "run:canceled" || cluster.count < 5) continue;
     const severity = cluster.count >= 25 ? "p1" : "p2";
+    const sampleMessage = redactString(
+      String(cluster.sample_message || cluster.bucket),
+    );
     const base = {
       schema_version: 1,
       source: "perf-audit",
       severity,
       owner_role: "perf-engineer",
       change_kind: "bugfix",
-      title: `[RSI Trajectory] Recurring run termination "${cluster.bucket}" (${cluster.count} runs)`,
-      summary: `Observed ${cluster.count} failed LingerX runs terminating with ${cluster.bucket} across ${cluster.affected_domains.length} specialist domain(s). Sample: ${cluster.sample_message || cluster.bucket}`,
+      title: `[RSI Trajectory] Recurring run termination "${cluster.bucket}"`,
+      summary: `Observed ${cluster.count} failed LingerX runs terminating with ${cluster.bucket} across ${cluster.affected_domains.length} specialist domain(s). Sample: ${sampleMessage}`,
       repro_command: `node evolution/rsi/analyze-trajectories.mjs --raw-dir <raw-export-dir> --out <analysis-dir> # run_error=${cluster.bucket}`,
-      evidence_paths: [path.join(analysisDir, "diagnostics.json")],
+      evidence_paths: [relativeEvidencePath],
       estimated_score_impact: Number(
         Math.min(5, Math.max(0.5, Math.log10(cluster.count + 1) * 1.6)).toFixed(
           2,
@@ -225,23 +280,24 @@ function buildIntakeFindings({
     const tier = classifyAutonomyTier(base);
     const id = computeFindingId(base);
     const full = { ...base, autonomy_tier: tier, id };
-    validateFinding(full);
-    findings.push(full);
+    findings.push(assertValidFinding(full));
   }
 
-  const hookUnmatched = daemonSignals?.signals?.hook_unmatched ?? 0;
+  const hookUnmatched =
+    Number(daemonSignals?.signals?.hook_unmatched ?? 0) || 0;
   if (hookUnmatched >= 20) {
+    const filesScanned = Number(daemonSignals?.files_scanned ?? 0) || 0;
     const base = {
       schema_version: 1,
       source: "dogfood-probe",
       severity: "p2",
       owner_role: "perf-engineer",
       change_kind: "bugfix",
-      title: `[RSI Daemon] High-frequency hook.unmatched warnings (${hookUnmatched} events in daemon logs)`,
-      summary: `Scanned ${daemonSignals.files_scanned} local daemon log files and detected ${hookUnmatched} hook.unmatched warnings.`,
+      title: "[RSI Daemon] High-frequency hook.unmatched warnings",
+      summary: `Scanned ${filesScanned} local daemon log files and detected ${hookUnmatched} hook.unmatched warnings.`,
       repro_command:
         "node evolution/rsi/analyze-trajectories.mjs --raw-dir <raw-export-dir> --out <analysis-dir> # daemon=hook_unmatched",
-      evidence_paths: [path.join(analysisDir, "diagnostics.json")],
+      evidence_paths: [relativeEvidencePath],
       estimated_score_impact: 1.0,
       upstream_touch_risk: "low",
       created_at: measuredAt,
@@ -249,8 +305,7 @@ function buildIntakeFindings({
     const tier = classifyAutonomyTier(base);
     const id = computeFindingId(base);
     const full = { ...base, autonomy_tier: tier, id };
-    validateFinding(full);
-    findings.push(full);
+    findings.push(assertValidFinding(full));
   }
 
   return findings;
@@ -291,7 +346,7 @@ export function renderDiagnosticsMarkdown(report) {
     "| --- | ---: | ---: | --- |",
   );
   for (const r of report.run_failure_clusters.slice(0, 12)) {
-    const sample = String(r.sample_message || "")
+    const sample = redactString(String(r.sample_message || ""))
       .replace(/\|/g, "\\|")
       .slice(0, 110);
     lines.push(
@@ -330,7 +385,7 @@ export function renderDiagnosticsMarkdown(report) {
 export async function analyzeTrajectories(options = {}) {
   const rawDir = path.resolve(options.rawDir);
   const outDir = path.resolve(options.outDir || path.join(rawDir, "analysis"));
-  const measuredAt = options.now || new Date().toISOString();
+  const measuredAt = parseValidIsoTimestamp(options.now);
   mkdirSync(outDir, { recursive: true });
 
   const statusCounts = {
@@ -379,9 +434,11 @@ export async function analyzeTrajectories(options = {}) {
   }
 
   await readJsonlStream(path.join(rawDir, "raw", "runs.jsonl"), (run) => {
+    if (!run || typeof run !== "object") return;
     totalRuns += 1;
-    const st = run.status || "other";
-    if (st in statusCounts) {
+    const st =
+      typeof run.status === "string" && run.status ? run.status : "other";
+    if (Object.hasOwn(statusCounts, st)) {
       statusCounts[st] += 1;
     } else {
       statusCounts.other += 1;
@@ -409,7 +466,10 @@ export async function analyzeTrajectories(options = {}) {
     totalToolCalls += toolCalls;
     totalFailedToolCalls += failedTools;
 
-    const domain = run.domain || "general";
+    const domain =
+      typeof run.domain === "string" && run.domain.trim()
+        ? run.domain.trim()
+        : "general";
     const db = getDomainBucket(domain);
     db.runs += 1;
     if (st === "succeeded") db.succeeded += 1;
@@ -426,7 +486,11 @@ export async function analyzeTrajectories(options = {}) {
       : [];
     const seenInRun = new Set();
     for (const sigObj of sigs) {
-      const sig = sigObj.signature || "unknown";
+      if (!sigObj || typeof sigObj !== "object") continue;
+      const sig =
+        typeof sigObj.signature === "string" && sigObj.signature.trim()
+          ? sigObj.signature.trim()
+          : "unknown";
       db.signature_counts.set(sig, (db.signature_counts.get(sig) ?? 0) + 1);
 
       let cluster = toolClustersMap.get(sig);
@@ -454,7 +518,7 @@ export async function analyzeTrajectories(options = {}) {
           domain,
           event_ordinal: sigObj.event_ordinal ?? null,
           tool_title: sigObj.tool_title ?? null,
-          excerpt: sigObj.excerpt ?? "",
+          excerpt: redactString(String(sigObj.excerpt ?? "")),
         });
       }
     }
@@ -468,7 +532,7 @@ export async function analyzeTrajectories(options = {}) {
           count: 0,
           affected_domains_set: new Set(),
           sample_run_ids: [],
-          sample_message: run.error_message || st,
+          sample_message: redactString(String(run.error_message || st)),
         };
         runErrorMap.set(bucketKey, errBucket);
       }
@@ -513,6 +577,7 @@ export async function analyzeTrajectories(options = {}) {
     quota_paused_attempts: 0,
   };
   await readJsonlStream(path.join(rawDir, "raw", "tasks.jsonl"), (task) => {
+    if (!task || typeof task !== "object") return;
     taskSummary.total += 1;
     if (
       task.resolution === "completed" ||
@@ -531,6 +596,7 @@ export async function analyzeTrajectories(options = {}) {
       Number(task.human_or_meta_interventions ?? 0) || 0;
     const attempts = Array.isArray(task.attempts) ? task.attempts : [];
     for (const att of attempts) {
+      if (!att || typeof att !== "object") continue;
       if (att.stop_reason_code === "quota_rate_limited") {
         taskSummary.quota_paused_attempts += 1;
       }
@@ -538,9 +604,10 @@ export async function analyzeTrajectories(options = {}) {
   });
 
   // Read runtime-transcripts.jsonl summary
+  const runtimeCounts = Object.create(null);
   const runtimeTranscriptSummary = {
     total: 0,
-    by_runtime: {},
+    by_runtime: runtimeCounts,
     total_steps: 0,
     total_tool_calls: 0,
     total_error_steps: 0,
@@ -548,10 +615,13 @@ export async function analyzeTrajectories(options = {}) {
   await readJsonlStream(
     path.join(rawDir, "raw", "runtime-transcripts.jsonl"),
     (tr) => {
+      if (!tr || typeof tr !== "object") return;
       runtimeTranscriptSummary.total += 1;
-      const rt = tr.runtime || "unknown";
-      runtimeTranscriptSummary.by_runtime[rt] =
-        (runtimeTranscriptSummary.by_runtime[rt] ?? 0) + 1;
+      const rt =
+        typeof tr.runtime === "string" && tr.runtime.trim()
+          ? tr.runtime.trim()
+          : "unknown";
+      runtimeCounts[rt] = (runtimeCounts[rt] ?? 0) + 1;
       runtimeTranscriptSummary.total_steps += Number(tr.step_count ?? 0) || 0;
       runtimeTranscriptSummary.total_tool_calls +=
         Number(tr.tool_call_count ?? 0) || 0;
@@ -561,9 +631,12 @@ export async function analyzeTrajectories(options = {}) {
   );
 
   const daemonSignalsPath = path.join(rawDir, "raw", "daemon-signals.json");
-  const daemonSignals = existsSync(daemonSignalsPath)
-    ? JSON.parse(readFileSync(daemonSignalsPath, "utf8"))
-    : { files_scanned: 0, warn_lines: 0, error_lines: 0, signals: {} };
+  const daemonSignals = readJsonObjectOrDefault(daemonSignalsPath, {
+    files_scanned: 0,
+    warn_lines: 0,
+    error_lines: 0,
+    signals: {},
+  });
 
   const toolFailureClusters = [...toolClustersMap.values()]
     .map((c) => ({
@@ -638,13 +711,19 @@ export async function analyzeTrajectories(options = {}) {
 
   // Select top Harness2 RSI candidates from exported corpus index
   const corpusIndexPath = path.join(rawDir, "harness2-corpus", "index.json");
-  const corpusIndex = existsSync(corpusIndexPath)
-    ? JSON.parse(readFileSync(corpusIndexPath, "utf8"))
-    : { tasks: [] };
+  const corpusIndex = readJsonObjectOrDefault(corpusIndexPath, { tasks: [] });
+  const rawCorpusTasks = Array.isArray(corpusIndex.tasks)
+    ? corpusIndex.tasks
+    : [];
 
-  const rsiCandidates = [...(corpusIndex.tasks ?? [])]
-    .filter((t) => t.has_failure || t.failed_tool_call_count > 0)
-    .sort((a, b) => b.signal_score - a.signal_score)
+  const rsiCandidates = rawCorpusTasks
+    .filter(
+      (t) =>
+        t !== null &&
+        typeof t === "object" &&
+        (t.has_failure || t.failed_tool_call_count > 0),
+    )
+    .sort((a, b) => (b.signal_score ?? 0) - (a.signal_score ?? 0))
     .slice(0, 30);
 
   const relDenom = statusCounts.succeeded + statusCounts.failed;
@@ -685,7 +764,6 @@ export async function analyzeTrajectories(options = {}) {
     toolClusters: toolFailureClusters,
     runFailureClusters,
     daemonSignals,
-    analysisDir: outDir,
     measuredAt,
   });
 

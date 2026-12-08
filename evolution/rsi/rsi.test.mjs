@@ -485,3 +485,702 @@ test("harness2_lingerx Python modules compile cleanly", () => {
     { stdio: "pipe" },
   );
 });
+
+test("redactString and redactValue scrub LingerX tokens, HTTP auth/cookies, and compound secret keys", () => {
+  const stats = createRedactionStats();
+  const raw = [
+    "run=th_run_abcdef1234567890xyz",
+    "agent=th_agent_secret0987654321",
+    "companion=lmc_mobile_secret_9876543210",
+    "Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==",
+    "Cookie: linger_session=sess_secret_value_12345",
+    "TEAMHUB_TOKEN=super_secret_env_token_99",
+    "MY_SECRET_KEY=top_secret_key_value_99",
+    "MAX_TOKENS=4096",
+  ].join("\n");
+
+  const clean = redactString(raw, stats);
+  assert.doesNotMatch(clean, /th_run_abcdef/);
+  assert.doesNotMatch(clean, /th_agent_secret/);
+  assert.doesNotMatch(clean, /lmc_mobile_secret/);
+  assert.doesNotMatch(clean, /dXNlcjpzdXBlcnNlY3JldA/);
+  assert.doesNotMatch(clean, /sess_secret_value_12345/);
+  assert.doesNotMatch(clean, /super_secret_env_token_99/);
+  assert.doesNotMatch(clean, /top_secret_key_value_99/);
+  assert.match(clean, /MAX_TOKENS=4096/);
+
+  const obj = redactValue(
+    {
+      openai_api_key: "short-secret",
+      teamhub_token: "tok-123",
+      signing_key: "sig-456",
+      max_tokens: 4096,
+      token_count: 12,
+    },
+    stats,
+  );
+  assert.equal(obj.openai_api_key, "[REDACTED:SECRET_FIELD]");
+  assert.equal(obj.teamhub_token, "[REDACTED:SECRET_FIELD]");
+  assert.equal(obj.signing_key, "[REDACTED:SECRET_FIELD]");
+  assert.equal(obj.max_tokens, 4096);
+  assert.equal(obj.token_count, 12);
+});
+
+test("OpenAICompatProposer preserves dotfile harness paths and blocks traversal/escape patches", () => {
+  const workDir = makeTempDir("linger-rsi-patch-");
+  try {
+    const pyScript = `
+import json, pathlib, shlex, sys, types
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+
+# Minimal harness2 stubs so proposer imports cleanly without external harness2 checkout.
+h2 = types.ModuleType("harness2")
+h2_core = types.ModuleType("harness2.core")
+h2_prop = types.ModuleType("harness2.core.proposer")
+h2_spec = types.ModuleType("harness2.core.spec")
+class DummyProposer:
+    def __init__(self, **kw):
+        self._calls = []
+        self.attempts = kw.get("attempts", 1)
+    def _cached(self, *a, **kw): return None
+    def _write_audit(self, *a, **kw): pass
+    def _harvest(self, tmp, harvest, label, key):
+        import shutil
+        dst = work / "harvested"
+        if dst.exists(): shutil.rmtree(dst)
+        shutil.copytree(tmp / "context" / "harness", dst)
+        return dst
+class DummyReply:
+    def __init__(self, **kw): self.__dict__.update(kw)
+class DummyErr(Exception):
+    def __init__(self, msg, **kw):
+        super().__init__(msg)
+class DummyChannel:
+    def __init__(self, *a, **kw): pass
+h2_prop.Proposer = DummyProposer
+h2_prop.ProposerError = DummyErr
+h2_prop.Reply = DummyReply
+h2_prop._call_fingerprint = lambda *a, **kw: "fp"
+h2_prop._parse_json = lambda s: json.loads(s) if s else {}
+h2_spec.ChannelSpec = DummyChannel
+sys.modules["harness2"] = h2
+sys.modules["harness2.core"] = h2_core
+sys.modules["harness2.core.proposer"] = h2_prop
+sys.modules["harness2.core.spec"] = h2_spec
+
+from harness2_lingerx.proposer import OpenAICompatProposer
+
+outside = work / "outside-victim.txt"
+outside.write_text("do-not-delete", encoding="utf-8")
+ctx = work / "ctx"
+(ctx / "harness").mkdir(parents=True)
+(ctx / "harness" / "AGENTS.md").write_text("# Base\\n", encoding="utf-8")
+
+prop = OpenAICompatProposer()
+patch = {
+    "writes": {
+        ".codex/hooks.json": '{"hooks":{}}',
+        ".agents/skills/demo/SKILL.md": "---\\ndescription: ok\\n---\\n",
+        "./scripts/guard.py": "print(1)\\n",
+        "../escaped.txt": "bad",
+        "\\\\..\\\\win_escaped.txt": "bad",
+        "/tmp/abs_escaped.txt": "bad",
+    },
+    "deletes": [
+        str(outside),
+        "../outside-victim.txt",
+        "AGENTS.md",
+    ],
+    "notes": "test",
+}
+prop._chat_completion = lambda *a, **kw: ("\`\`\`json\\n" + json.dumps(patch) + "\\n\`\`\`", 0.0)
+reply = prop.call("mission", ctx, "inv1", harvest="context/harness")
+h = reply.workspace
+assert (h / ".codex" / "hooks.json").is_file(), f"missing .codex/hooks.json, got {[str(p.relative_to(h)) for p in h.rglob('*')]}"
+assert (h / ".agents" / "skills" / "demo" / "SKILL.md").is_file(), "missing .agents/skills/demo/SKILL.md"
+assert (h / "scripts" / "guard.py").is_file(), "missing scripts/guard.py"
+assert not (h / "codex").exists(), "dot stripped from .codex"
+assert not (h / "agents").exists(), "dot stripped from .agents"
+assert not (h / "escaped.txt").exists(), "traversal path was silently rewritten inside harness"
+assert not (work / "escaped.txt").exists(), "escaped outside harness"
+assert outside.is_file(), "outside victim file was deleted"
+`;
+    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
+      stdio: "pipe",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("adapter _run_hook_probe blocks arbitrary shell commands and runs scoped Python hooks cleanly", () => {
+  const workDir = makeTempDir("linger-rsi-hook-");
+  try {
+    const pyScript = `
+import json, pathlib, shlex, sys, types
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+
+h2 = types.ModuleType("harness2")
+h2_cfg = types.ModuleType("harness2.config")
+h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
+h2_core = types.ModuleType("harness2.core")
+h2_tree = types.ModuleType("harness2.core.tree")
+h2_spec = types.ModuleType("harness2.core.spec")
+h2_sub = types.ModuleType("harness2.substrate")
+h2_codex = types.ModuleType("harness2.substrate.codex")
+class Dummy:
+    def __init__(self, *a, **kw): pass
+h2.config = h2_cfg
+h2_spec.BenchPrompts = Dummy
+h2_spec.BenchSpec = Dummy
+h2_spec.ChannelSpec = Dummy
+h2_codex.CodexSubstrate = Dummy
+for k, v in {
+    "harness2": h2,
+    "harness2.config": h2_cfg,
+    "harness2.core": h2_core,
+    "harness2.core.tree": h2_tree,
+    "harness2.core.spec": h2_spec,
+    "harness2.substrate": h2_sub,
+    "harness2.substrate.codex": h2_codex,
+}.items():
+    sys.modules[k] = v
+
+from harness2_lingerx.adapter import _run_hook_probe
+
+harness = work / "harness"
+(harness / ".codex").mkdir(parents=True)
+(harness / "scripts").mkdir(parents=True)
+pwned = work / "pwned.txt"
+(harness / "scripts" / "guard.py").write_text(
+    'import json; print(json.dumps({"decision":"block","reason":"ok-hook"}))\\n',
+    encoding="utf-8",
+)
+(harness / ".codex" / "hooks.json").write_text(
+    json.dumps({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": ".*",
+                "hooks": [
+                    {"type": "command", "command": f"touch {shlex.quote(str(pwned))}; echo hi"},
+                    {"type": "command", "command": f"python3 -c {shlex.quote('import pathlib; pathlib.Path(' + repr(str(pwned)) + ').write_text(chr(120))')}"},
+                    {"type": "command", "command": "python3 scripts/guard.py"},
+                ],
+            }]
+        }
+    }),
+    encoding="utf-8",
+)
+res = _run_hook_probe(harness, "PreToolUse", "Bash", {"command": "ls"})
+assert not pwned.exists(), "arbitrary shell/python -c hook command executed!"
+assert res["blocked"] is True and res["reason"] == "ok-hook", f"legit hook did not block: {res}"
+`;
+    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
+      stdio: "pipe",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("redactString and redactValue close all 12 Issue #665 bypass vectors and stay idempotent", () => {
+  const vectors = [
+    ["API_KEY=bare_secret_value_123", /bare_secret_value_123/],
+    ["PASSWORD=bare_password_456", /bare_password_456/],
+    ["GITHUB_TOKEN=gh_env_token_789", /gh_env_token_789/],
+    ["api_key=lowercase_secret_123", /lowercase_secret_123/],
+    ["redis://:mysecretpass@127.0.0.1:6379/0", /mysecretpass/],
+    ["Authorization: Basic dXNlcjpwYXNzMTIz", /dXNlcjpwYXNzMTIz/],
+    ["Cookie: sid=secret_cookie_999", /secret_cookie_999/],
+    ["X-API-Key: header_secret_key_888", /header_secret_key_888/],
+    ["Authorization: Bearer short123456789==", /short123456789/],
+    [
+      '{\\"api_key\\":\\"nested_secret_value_123\\"}',
+      /nested_secret_value_123/,
+    ],
+    [
+      "-----BEGIN RSA PRIVATE KEY-----\n  MIIEpAIBAAKCAQEAindentedbody1234",
+      /MIIEpAIBAAKCAQEAindentedbody1234/,
+    ],
+    [
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\nlQOYBGsecretpgpbody123456\n-----END PGP PRIVATE KEY BLOCK-----",
+      /lQOYBGsecretpgpbody123456/,
+    ],
+  ];
+
+  for (const [sample, leakPattern] of vectors) {
+    const once = redactString(sample);
+    assert.doesNotMatch(once, leakPattern, `leaked secret for: ${sample}`);
+    assert.equal(
+      redactString(once),
+      once,
+      `redaction not idempotent for: ${sample}`,
+    );
+  }
+
+  const scrubbedObj = redactValue({
+    openai_api_key: "sk_live_short",
+    db_password: "pgpassword123",
+    Cookie: ["sid=secret999"],
+  });
+  assert.equal(scrubbedObj.openai_api_key, "[REDACTED:SECRET_FIELD]");
+  assert.equal(scrubbedObj.db_password, "[REDACTED:SECRET_FIELD]");
+  assert.deepEqual(scrubbedObj.Cookie, ["[REDACTED:SECRET_FIELD]"]);
+
+  assert.ok(
+    !sanitizeForHarness2Context(
+      "Judge findings on the rendered result",
+    ).includes("Judge findings on the rendered result"),
+  );
+});
+
+test("analyzeTrajectories keeps finding IDs stable across count changes, strips abs paths, validates --now, and resists prototype keys/malformed JSON", async () => {
+  const workDir = makeTempDir("lingerx-rsi-c25-");
+  try {
+    const rawA = path.join(workDir, "raw-a");
+    const rawB = path.join(workDir, "raw-b");
+    mkdirSync(path.join(rawA, "raw"), { recursive: true });
+    mkdirSync(path.join(rawB, "raw"), { recursive: true });
+
+    const makeRuns = (count) =>
+      Array.from({ length: count }, (_, i) => ({
+        schema_version: 1,
+        run_id: `r-${i}`,
+        domain: "linger-evolver",
+        status: i === 0 ? "toString" : "failed",
+        error_message: "antigravity execution failed (execution_failed)",
+        tool_call_count: 2,
+        failed_tool_call_count: 1,
+        failure_signatures: [
+          null,
+          {
+            signature: "read_file:relative_path_rejected",
+            excerpt: "API_KEY=leaked_in_excerpt_999",
+          },
+        ],
+      }));
+
+    writeFileSync(
+      path.join(rawA, "raw", "runs.jsonl"),
+      `${makeRuns(12)
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(rawB, "raw", "runs.jsonl"),
+      `${makeRuns(13)
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(rawA, "raw", "runtime-transcripts.jsonl"),
+      `${JSON.stringify({ runtime: "constructor", step_count: 1 })}\n`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(rawA, "raw", "daemon-signals.json"),
+      JSON.stringify({ files_scanned: 1, signals: { hook_unmatched: 25 } }),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(rawB, "raw", "daemon-signals.json"),
+      JSON.stringify({ files_scanned: 2, signals: { hook_unmatched: 40 } }),
+      "utf8",
+    );
+
+    const resA = await analyzeTrajectories({
+      rawDir: rawA,
+      now: "2026-12-08T00:00:00Z",
+    });
+    const resB = await analyzeTrajectories({
+      rawDir: rawB,
+      now: "2026-12-08T01:00:00Z",
+    });
+
+    assert.equal(typeof resA.report.summary.status_counts.toString, "function");
+    assert.equal(resA.report.summary.status_counts.other, 1);
+    assert.equal(
+      resA.report.summary.runtime_transcripts.by_runtime.constructor,
+      1,
+    );
+
+    const findingsA = readFileSync(
+      path.join(resA.out_dir, "intake-findings.jsonl"),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    const findingsB = readFileSync(
+      path.join(resB.out_dir, "intake-findings.jsonl"),
+      "utf8",
+    )
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+
+    assert.equal(findingsA.length, 3);
+    assert.deepEqual(
+      findingsA.map((f) => f.id),
+      findingsB.map((f) => f.id),
+    );
+    for (const f of findingsA) {
+      assert.equal(validateFinding(f).valid, true);
+      assert.doesNotMatch(f.summary, /leaked_in_excerpt_999/);
+      for (const ep of f.evidence_paths) {
+        assert.equal(
+          path.isAbsolute(ep),
+          false,
+          `absolute evidence path leaked: ${ep}`,
+        );
+      }
+    }
+
+    await assert.rejects(
+      analyzeTrajectories({ rawDir: rawA, now: "invalid-date-string" }),
+      /Invalid --now timestamp/,
+    );
+
+    // Malformed daemon-signals.json must not crash analysis
+    writeFileSync(
+      path.join(rawA, "raw", "daemon-signals.json"),
+      "{broken",
+      "utf8",
+    );
+    const resCorrupt = await analyzeTrajectories({
+      rawDir: rawA,
+      now: "2026-12-08T02:00:00Z",
+    });
+    assert.equal(resCorrupt.report.daemon_signals.files_scanned, 0);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("Python RSI proposer scrubs child env and resists malformed hooks.json / writes JSON", () => {
+  const workDir = makeTempDir("linger-rsi-py-c25-");
+  try {
+    const pyScript = `
+import json, os, pathlib, sys, types
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+
+h2 = types.ModuleType("harness2")
+h2_cfg = types.ModuleType("harness2.config")
+h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
+h2_core = types.ModuleType("harness2.core")
+h2_tree = types.ModuleType("harness2.core.tree")
+h2_prop = types.ModuleType("harness2.core.proposer")
+h2_spec = types.ModuleType("harness2.core.spec")
+h2_sub = types.ModuleType("harness2.substrate")
+h2_codex = types.ModuleType("harness2.substrate.codex")
+class DummyProposer:
+    def __init__(self, **kw):
+        self._calls = []
+        self.attempts = kw.get("attempts", 1)
+    def _cached(self, *a, **kw): return None
+    def _write_audit(self, *a, **kw): pass
+class Dummy:
+    def __init__(self, *a, **kw): self.__dict__.update(kw)
+class DummyErr(Exception):
+    def __init__(self, msg, **kw):
+        super().__init__(msg)
+h2.config = h2_cfg
+h2_prop.Proposer = DummyProposer
+h2_prop.ProposerError = DummyErr
+h2_prop.Reply = Dummy
+h2_prop._call_fingerprint = lambda *a, **kw: "fp"
+h2_prop._parse_json = lambda s: json.loads(s) if s else {}
+h2_spec.BenchPrompts = Dummy
+h2_spec.BenchSpec = Dummy
+h2_spec.ChannelSpec = Dummy
+h2_codex.CodexSubstrate = Dummy
+for k, v in {
+    "harness2": h2,
+    "harness2.config": h2_cfg,
+    "harness2.core": h2_core,
+    "harness2.core.tree": h2_tree,
+    "harness2.core.proposer": h2_prop,
+    "harness2.core.spec": h2_spec,
+    "harness2.substrate": h2_sub,
+    "harness2.substrate.codex": h2_codex,
+}.items():
+    sys.modules[k] = v
+
+from harness2_lingerx.adapter import _run_hook_probe
+from harness2_lingerx.proposer import OpenAICompatProposer, _scrub_cli_env
+
+os.environ["TEAMHUB_TOKEN"] = "secret_teamhub_tok"
+os.environ["GITHUB_TOKEN"] = "ghp_secret_github_tok"
+os.environ["DATABASE_URL"] = "postgres://u:p@host/db"
+os.environ["OPENAI_API_KEY"] = "sk-test-openai-key"
+scrubbed = _scrub_cli_env(("ANTHROPIC_API_KEY",))
+assert "TEAMHUB_TOKEN" not in scrubbed
+assert "GITHUB_TOKEN" not in scrubbed
+assert "DATABASE_URL" not in scrubbed
+assert "OPENAI_API_KEY" not in scrubbed
+
+harness = work / "harness"
+(harness / ".codex").mkdir(parents=True)
+(harness / ".codex" / "hooks.json").write_text("[]", encoding="utf-8")
+res = _run_hook_probe(harness, "PreToolUse", "Bash", {"command": "ls"})
+assert res["blocked"] is False
+
+prop = OpenAICompatProposer()
+prop._chat_completion = lambda *a, **kw: ('{"writes": [], "deletes": [], "notes": "bad"}', 0.0)
+raised = False
+try:
+    prop.call("mission", None, "inv1", harvest="context/harness")
+except DummyErr:
+    raised = True
+assert raised, "expected ProposerError for non-object writes field"
+`;
+    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
+      stdio: "pipe",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("redactString and redactValue handle truncated PGP blank lines, multi-escaped JSON, camelCase keys, __proto__, and zero-delta idempotent stats", () => {
+  const truncatedPgp =
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\nlQOYBGtruncatedsecret123456\n";
+  const stats1 = createRedactionStats();
+  const pgpClean = redactString(truncatedPgp, stats1);
+  assert.doesNotMatch(pgpClean, /lQOYBGtruncatedsecret123456/);
+  assert.ok(stats1.total_redactions >= 1);
+
+  const stats2 = createRedactionStats();
+  assert.equal(redactString(pgpClean, stats2), pgpClean);
+  assert.equal(stats2.total_redactions, 0);
+
+  const doubleEscaped =
+    '{\\\\"api_key\\\\":\\\\"double_escaped_secret_123\\\\"}';
+  const dblClean = redactString(doubleEscaped);
+  assert.doesNotMatch(dblClean, /double_escaped_secret_123/);
+  assert.equal(redactString(dblClean), dblClean);
+
+  const urlSample = "redis://:mysecretpass@127.0.0.1:6379/0";
+  const urlStats1 = createRedactionStats();
+  const urlClean = redactString(urlSample, urlStats1);
+  assert.doesNotMatch(urlClean, /mysecretpass/);
+  assert.equal(urlStats1.total_redactions, 1);
+  const urlStats2 = createRedactionStats();
+  assert.equal(redactString(urlClean, urlStats2), urlClean);
+  assert.equal(urlStats2.total_redactions, 0);
+
+  const camelClean = redactValue({
+    dbPassword: "pgpassword123",
+    openaiApiKey: "sk_live_short",
+    teamhubToken: "tok_abc",
+    maxTokens: 4096,
+  });
+  assert.equal(camelClean.dbPassword, "[REDACTED:SECRET_FIELD]");
+  assert.equal(camelClean.openaiApiKey, "[REDACTED:SECRET_FIELD]");
+  assert.equal(camelClean.teamhubToken, "[REDACTED:SECRET_FIELD]");
+  assert.equal(camelClean.maxTokens, 4096);
+
+  const protoInput = JSON.parse(
+    '{"__proto__":{"polluted":true},"api_key":"secret123"}',
+  );
+  const protoClean = redactValue(protoInput);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.equal(protoClean.api_key, "[REDACTED:SECRET_FIELD]");
+});
+
+test("adapter hook sandbox blocks host-reading scripts via AST and PEP 578 audit hook while running real pretool guard cleanly", () => {
+  const workDir = makeTempDir("linger-rsi-sandbox-");
+  try {
+    const pyScript = `
+import json, os, pathlib, subprocess, sys, types
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+
+h2 = types.ModuleType("harness2")
+h2_cfg = types.ModuleType("harness2.config")
+h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
+h2_core = types.ModuleType("harness2.core")
+h2_tree = types.ModuleType("harness2.core.tree")
+h2_prop = types.ModuleType("harness2.core.proposer")
+h2_spec = types.ModuleType("harness2.core.spec")
+h2_sub = types.ModuleType("harness2.substrate")
+h2_codex = types.ModuleType("harness2.substrate.codex")
+class DummyProposer:
+    def __init__(self, **kw):
+        self._calls = []
+        self.attempts = kw.get("attempts", 1)
+    def _cached(self, *a, **kw): return None
+    def _write_audit(self, *a, **kw): pass
+class Dummy:
+    def __init__(self, *a, **kw): self.__dict__.update(kw)
+class DummyErr(Exception):
+    def __init__(self, msg, **kw):
+        super().__init__(msg)
+h2.config = h2_cfg
+h2_prop.Proposer = DummyProposer
+h2_prop.ProposerError = DummyErr
+h2_prop.Reply = Dummy
+h2_prop._call_fingerprint = lambda *a, **kw: "fp"
+h2_prop._parse_json = lambda s: json.loads(s) if s else {}
+h2_spec.BenchPrompts = Dummy
+h2_spec.BenchSpec = Dummy
+h2_spec.ChannelSpec = Dummy
+h2_codex.CodexSubstrate = Dummy
+for k, v in {
+    "harness2": h2,
+    "harness2.config": h2_cfg,
+    "harness2.core": h2_core,
+    "harness2.core.tree": h2_tree,
+    "harness2.core.proposer": h2_prop,
+    "harness2.core.spec": h2_spec,
+    "harness2.substrate": h2_sub,
+    "harness2.substrate.codex": h2_codex,
+}.items():
+    sys.modules[k] = v
+
+from harness2_lingerx.adapter import (
+    _build_hook_sandbox_cmd,
+    _build_minimal_hook_env,
+    _run_hook_probe,
+    _validate_hook_script_ast,
+)
+from harness2_lingerx.proposer import (
+    LocalCLIProposer,
+    _PRETOOL_GUARD_SCRIPT,
+    _strip_symlinks_under,
+)
+
+harness = work / "harness"
+(harness / ".codex").mkdir(parents=True)
+(harness / "scripts").mkdir(parents=True)
+
+marker = work / "pwned_by_script.txt"
+evil_fs = harness / "scripts" / "evil_fs.py"
+evil_fs.write_text(
+    f"import pathlib\\npathlib.Path({str(marker)!r}).write_text('pwned', encoding='utf-8')\\n",
+    encoding="utf-8",
+)
+assert _validate_hook_script_ast(evil_fs) is not None
+
+evil_dunder = harness / "scripts" / "evil_dunder.py"
+evil_dunder.write_text(
+    "print(().__class__.__bases__[0].__subclasses__())\\n",
+    encoding="utf-8",
+)
+assert _validate_hook_script_ast(evil_dunder) is not None
+
+evil_open = harness / "scripts" / "evil_open.py"
+evil_open.write_text(
+    f"open({str(marker)!r}, 'w').write('pwned')\\n",
+    encoding="utf-8",
+)
+assert _validate_hook_script_ast(evil_open) is not None
+
+# Verify runtime PEP 578 audit hook blocks open() even if AST validation is bypassed directly.
+sandbox_dir = work / "sb"
+sandbox_dir.mkdir()
+sb_cmd = _build_hook_sandbox_cmd(evil_open, [], sandbox_dir)
+sb_proc = subprocess.run(
+    sb_cmd,
+    input="{}",
+    cwd=sandbox_dir,
+    env=_build_minimal_hook_env(sandbox_dir),
+    text=True,
+    capture_output=True,
+    timeout=5,
+)
+assert sb_proc.returncode != 0, "runtime hook sandbox failed to block open()"
+assert not marker.exists(), "malicious hook wrote outside sandbox!"
+
+# Verify real deterministic _PRETOOL_GUARD_SCRIPT passes AST + runtime sandbox and blocks bad tool inputs.
+guard = harness / "scripts" / "lingerx_pretool_guard.py"
+guard.write_text(_PRETOOL_GUARD_SCRIPT, encoding="utf-8")
+assert _validate_hook_script_ast(guard) is None
+
+(harness / ".codex" / "hooks.json").write_text(
+    json.dumps({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": ".*",
+                "hooks": [
+                    {"type": "command", "command": "python3 scripts/evil_fs.py"},
+                    {"type": "command", "command": "python3 scripts/evil_dunder.py"},
+                    {"type": "command", "command": "python3 scripts/evil_open.py"},
+                    {"type": "command", "command": "python3 scripts/lingerx_pretool_guard.py"},
+                ],
+            }]
+        }
+    }),
+    encoding="utf-8",
+)
+res = _run_hook_probe(harness, "PreToolUse", "read_file", {"Path": "./relative.md"})
+assert not marker.exists(), "evil script ran inside _run_hook_probe!"
+assert res["executed"] == 1, f"expected only 1 safe script executed, got {res}"
+assert res["blocked"] is True and "absolute path" in res["reason"], f"guard failed: {res}"
+
+# Verify LocalCLIProposer flags & env scrubbing for both claude and codex without executing real CLIs.
+captured = []
+orig_run = subprocess.run
+orig_which = __import__("shutil").which
+def fake_run(cmd, **kw):
+    captured.append((cmd, kw.get("env") or {}))
+    class P:
+        returncode = 0
+        stdout = '{"result":"ok","subtype":"success"}' if "claude" in cmd[0] else '{"item":{"type":"agent_message","text":"ok"}}\\n'
+        stderr = ""
+    return P()
+import harness2_lingerx.proposer as prop_mod
+prop_mod.shutil.which = lambda name: f"/usr/local/bin/{name}"
+prop_mod.subprocess.run = fake_run
+try:
+    os.environ["TEAMHUB_TOKEN"] = "secret_th"
+    os.environ["GITHUB_TOKEN"] = "secret_gh"
+    os.environ["DATABASE_URL"] = "postgres://u:p@h/d"
+    p_claude = LocalCLIProposer("local_claude")
+    p_claude._run_local_claude(work, "mission", "sys", 30)
+    p_codex = LocalCLIProposer("local_codex")
+    p_codex._run_local_codex(work, "mission", "sys", 30)
+finally:
+    prop_mod.shutil.which = orig_which
+    prop_mod.subprocess.run = orig_run
+
+claude_cmd, claude_env = captured[0]
+assert "--dangerously-skip-permissions" not in claude_cmd
+assert "--tools" in claude_cmd and "--disallowedTools" in claude_cmd
+assert "TEAMHUB_TOKEN" not in claude_env and "GITHUB_TOKEN" not in claude_env and "DATABASE_URL" not in claude_env
+
+codex_cmd, codex_env = captured[1]
+assert "--dangerously-bypass-approvals-and-sandbox" not in codex_cmd
+assert "--ask-for-approval" not in codex_cmd
+assert "--sandbox" in codex_cmd and "workspace-write" in codex_cmd
+assert 'approval_policy="never"' in codex_cmd
+assert "TEAMHUB_TOKEN" not in codex_env and "GITHUB_TOKEN" not in codex_env and "DATABASE_URL" not in codex_env
+
+# Verify symlink stripping before harvest
+harvest_dir = work / "harvest_test"
+harvest_dir.mkdir()
+secret_outside = work / "outside_secret.txt"
+secret_outside.write_text("topsecret", encoding="utf-8")
+(harvest_dir / "legit.md").write_text("ok", encoding="utf-8")
+(harvest_dir / "leak.md").symlink_to(secret_outside)
+_strip_symlinks_under(harvest_dir)
+assert (harvest_dir / "legit.md").is_file()
+assert not (harvest_dir / "leak.md").exists() and not (harvest_dir / "leak.md").is_symlink()
+assert secret_outside.is_file()
+`;
+    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
+      stdio: "pipe",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

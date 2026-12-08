@@ -8,13 +8,16 @@ and .codex/hooks.json).
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from harness2 import config as h2_config
@@ -191,6 +194,305 @@ def _extract_observed_failures(trajectory_text: str) -> list[dict[str, Any]]:
     return found
 
 
+_SAFE_HOOK_IMPORT_MODULES = frozenset(
+    {
+        "__future__",
+        "collections",
+        "dataclasses",
+        "fnmatch",
+        "functools",
+        "itertools",
+        "json",
+        "math",
+        "posixpath",
+        "re",
+        "shlex",
+        "string",
+        "sys",
+        "typing",
+        "urllib.parse",
+    }
+)
+
+_BLOCKED_HOOK_NAMES = frozenset(
+    {
+        "__builtins__",
+        "__import__",
+        "__loader__",
+        "__spec__",
+        "__file__",
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "input",
+        "memoryview",
+    }
+)
+
+_BLOCKED_HOOK_ATTRS = frozenset(
+    {
+        "_getframe",
+        "_current_frames",
+        "modules",
+        "meta_path",
+        "path_hooks",
+        "path_importer_cache",
+        "addaudithook",
+        "audit",
+        "excepthook",
+        "unraisablehook",
+        "settrace",
+        "setprofile",
+        "breakpointhook",
+    }
+)
+
+_MAX_HOOK_SCRIPT_BYTES = 256 * 1024
+
+_HOOK_SANDBOX_RUNNER = r"""
+import builtins, pathlib, sys
+
+_ALLOWED = frozenset({
+    "__future__", "collections", "dataclasses", "fnmatch", "functools",
+    "itertools", "json", "math", "posixpath", "re", "shlex", "string",
+    "sys", "typing", "urllib", "urllib.parse",
+})
+_DENY_PREFIXES = (
+    "subprocess.", "os.", "socket.", "http.", "urllib.", "ftplib.",
+    "smtplib.", "ctypes.", "cffi.", "webbrowser.", "pty.", "shutil.",
+    "tempfile.", "glob.", "pathlib.", "fcntl.", "resource.", "signal.",
+    "winreg.", "msvcrt.", "sqlite3.", "syslog.", "marshal.", "pickle.",
+)
+
+_script_path = pathlib.Path(sys.argv[1])
+_source = _script_path.read_text(encoding="utf-8")
+_code = compile(_source, str(_script_path), "exec")
+_orig_import = builtins.__import__
+
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level != 0:
+        raise ImportError("relative imports blocked in hook sandbox")
+    if name not in _ALLOWED:
+        raise ImportError(f"import blocked in hook sandbox: {name}")
+    if name == "urllib":
+        if not fromlist or any(item != "parse" for item in fromlist):
+            raise ImportError("only urllib.parse is allowed in hook sandbox")
+    return _orig_import(name, globals, locals, fromlist, 0)
+
+
+for _mod in (
+    "__future__", "collections", "dataclasses", "fnmatch", "functools",
+    "itertools", "json", "math", "posixpath", "re", "shlex", "string",
+    "typing", "urllib.parse",
+):
+    try:
+        _orig_import(_mod)
+    except Exception:
+        pass
+
+_SAFE_BUILTINS = {
+    k: getattr(builtins, k)
+    for k in (
+        "None", "False", "True", "abs", "all", "any", "ascii", "bin", "bool",
+        "bytes", "callable", "chr", "dict", "divmod", "enumerate", "filter",
+        "float", "format", "frozenset", "hash", "hex", "int", "isinstance",
+        "issubclass", "iter", "len", "list", "map", "max", "min", "next",
+        "object", "oct", "ord", "pow", "print", "range", "repr", "reversed",
+        "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip",
+        "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+        "RuntimeError", "StopIteration", "AttributeError", "LookupError",
+        "ZeroDivisionError", "SystemExit", "ImportError",
+    )
+    if hasattr(builtins, k)
+}
+_SAFE_BUILTINS["__import__"] = _safe_import
+
+
+def _audit(event, args):
+    if event == "open" or event == "compile":
+        raise PermissionError(f"blocked by hook sandbox: {event}")
+    if event == "exec":
+        if not (args and args[0] is _code):
+            raise PermissionError("blocked by hook sandbox: exec")
+        return
+    for pref in _DENY_PREFIXES:
+        if event.startswith(pref):
+            raise PermissionError(f"blocked by hook sandbox: {event}")
+    if event == "import":
+        mod = str(args[0]) if args else ""
+        if mod not in _ALLOWED and not mod.startswith("_"):
+            raise PermissionError(f"blocked import by hook sandbox: {mod}")
+
+
+sys.argv = [str(_script_path), *sys.argv[2:]]
+sys.addaudithook(_audit)
+exec(_code, {"__builtins__": _SAFE_BUILTINS, "__name__": "__main__"})
+"""
+
+
+def _validate_hook_script_ast(script_path: Path) -> str | None:
+    """Ensure a candidate hook script uses only pure stdin/stdout stdlib logic."""
+    try:
+        raw = script_path.read_bytes()
+    except OSError as exc:
+        return f"cannot read hook script: {exc}"
+    if len(raw) > _MAX_HOOK_SCRIPT_BYTES:
+        return "hook script exceeds maximum allowed size"
+    try:
+        source = raw.decode("utf-8")
+        tree = ast.parse(source, filename=str(script_path))
+    except (UnicodeDecodeError, SyntaxError) as exc:
+        return f"invalid hook script syntax: {exc}"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _SAFE_HOOK_IMPORT_MODULES:
+                    return f"disallowed hook import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0 or not node.module:
+                return "relative imports are disallowed in hook scripts"
+            for alias in node.names:
+                if alias.name == "*":
+                    return "wildcard imports are disallowed in hook scripts"
+                qualified = f"{node.module}.{alias.name}"
+                if (
+                    node.module not in _SAFE_HOOK_IMPORT_MODULES
+                    and qualified not in _SAFE_HOOK_IMPORT_MODULES
+                ):
+                    return f"disallowed hook import: {qualified}"
+                if node.module == "sys" and (
+                    alias.name.startswith("_") or alias.name in _BLOCKED_HOOK_ATTRS
+                ):
+                    return f"disallowed sys import in hook script: {alias.name}"
+        elif isinstance(node, ast.Name):
+            if node.id in _BLOCKED_HOOK_NAMES:
+                return f"disallowed identifier in hook script: {node.id}"
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") or node.attr in _BLOCKED_HOOK_ATTRS:
+                return f"disallowed attribute in hook script: {node.attr}"
+    return None
+
+
+def _escape_seatbelt_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _build_hook_sandbox_cmd(
+    script_path: Path,
+    extra_args: list[str],
+    sandbox_dir: Path,
+) -> list[str]:
+    """Build an isolated Python command, wrapped with macOS sandbox-exec when available."""
+    base_cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        _HOOK_SANDBOX_RUNNER,
+        str(script_path),
+        *extra_args,
+    ]
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        sandbox_real = _escape_seatbelt_string(str(sandbox_dir.resolve()))
+        script_real = _escape_seatbelt_string(str(script_path.resolve()))
+        rules = [
+            "(version 1)",
+            "(allow default)",
+            "(deny network*)",
+            "(deny file-write*)",
+            f'(allow file-write* (subpath "{sandbox_real}"))',
+        ]
+        real_home = Path.home().resolve()
+        for rel_secret in (
+            ".ssh",
+            ".lingerx",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            "Library/Application Support/LingerX",
+        ):
+            secret_path = real_home / rel_secret
+            if secret_path.exists():
+                escaped = _escape_seatbelt_string(str(secret_path.resolve()))
+                rules.append(f'(deny file-read* (subpath "{escaped}"))')
+        # Re-allow only the validated script file and ephemeral sandbox dir (in case
+        # TMPDIR or workspace lives under a denied parent directory).
+        rules.append(f'(allow file-read* (subpath "{sandbox_real}"))')
+        rules.append(f'(allow file-read* (literal "{script_real}"))')
+        return ["/usr/bin/sandbox-exec", "-p", "\n".join(rules), *base_cmd]
+    return base_cmd
+
+
+def _build_minimal_hook_env(sandbox_dir: Path) -> dict[str, str]:
+    """Return a minimal environment pointing HOME/TMPDIR strictly to the ephemeral sandbox dir."""
+    sd = str(sandbox_dir.resolve())
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": sd,
+        "TMPDIR": sd,
+        "TEMP": sd,
+        "TMP": sd,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def _resolve_hook_command(harness_dir: Path, cmd: str) -> list[str] | None:
+    """Validate a candidate hook command strictly to scoped Python scripts inside harness_dir.
+
+    Avoids executing arbitrary shell expressions or `python -c`/`-m` payloads from
+    candidate `.codex/hooks.json` proposals during replay probing.
+    """
+    if not cmd or "\x00" in cmd or any(ch in cmd for ch in (";", "|", "&", "`", "$", ">", "<", "\n", "\r")):
+        return None
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return None
+    if len(argv) < 2:
+        return None
+    exe = Path(argv[0]).name
+    if exe not in ("python", "python3"):
+        return None
+    script_arg = argv[1]
+    if not script_arg or script_arg.startswith("-") or "\\" in script_arg or script_arg.startswith("/"):
+        return None
+    while script_arg.startswith("./"):
+        script_arg = script_arg[2:]
+    parts = PurePosixPath(script_arg).parts
+    if not parts or any(part in ("", ".", "..") for part in parts) or not script_arg.endswith(".py"):
+        return None
+    in_scripts = len(parts) >= 2 and parts[0] == "scripts"
+    in_skill_scripts = len(parts) >= 5 and parts[0] == ".agents" and parts[1] == "skills" and parts[3] == "scripts"
+    if not (in_scripts or in_skill_scripts):
+        return None
+    harness_root = harness_dir.resolve()
+    cur = harness_root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    resolved = (harness_root / PurePosixPath(*parts)).resolve()
+    if not resolved.is_relative_to(harness_root) or not resolved.is_file():
+        return None
+    extra_args = argv[2:]
+    if any("\x00" in a for a in extra_args):
+        return None
+    return [sys.executable, "-I", "-B", str(resolved), *extra_args]
+
+
 def _run_hook_probe(
     harness_dir: Path,
     event_name: str,
@@ -206,7 +508,14 @@ def _run_hook_probe(
     except (OSError, json.JSONDecodeError) as exc:
         return {"matched": False, "blocked": False, "reason": f"invalid hooks.json: {exc}", "executed": 0}
 
-    entries = (doc.get("hooks") or {}).get(event_name) or []
+    if not isinstance(doc, dict):
+        return {"matched": False, "blocked": False, "reason": "invalid hooks.json: root must be a JSON object", "executed": 0}
+    hooks_map = doc.get("hooks")
+    if not isinstance(hooks_map, dict):
+        return {"matched": False, "blocked": False, "reason": "", "executed": 0}
+    entries = hooks_map.get(event_name)
+    if not isinstance(entries, list):
+        return {"matched": False, "blocked": False, "reason": "", "executed": 0}
     payload = json.dumps(
         {
             "hook_event_name": event_name,
@@ -217,6 +526,8 @@ def _run_hook_probe(
     executed = 0
     matched = False
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         matcher = str(entry.get("matcher") or "*")
         if matcher not in ("*", ".*"):
             try:
@@ -226,23 +537,37 @@ def _run_hook_probe(
                 if matcher.lower() != tool_name.lower():
                     continue
         matched = True
-        for hook in entry.get("hooks") or []:
+        hook_list = entry.get("hooks")
+        if not isinstance(hook_list, list):
+            continue
+        for hook in hook_list:
             if not isinstance(hook, dict) or hook.get("type") != "command":
                 continue
             cmd = str(hook.get("command") or "").strip()
             if not cmd:
                 continue
+            safe_argv = _resolve_hook_command(harness_dir, cmd)
+            if safe_argv is None:
+                continue
+            script_path = Path(safe_argv[3])
+            extra_args = safe_argv[4:]
+            ast_err = _validate_hook_script_ast(script_path)
+            if ast_err is not None:
+                continue
             executed += 1
             try:
-                proc = subprocess.run(
-                    ["/bin/sh", "-c", cmd],
-                    input=payload,
-                    cwd=harness_dir,
-                    env=h2_config.scrub_env(),
-                    text=True,
-                    capture_output=True,
-                    timeout=5,
-                )
+                with tempfile.TemporaryDirectory(prefix="lingerx-hook-sandbox-") as sandbox_tmp:
+                    sandbox_dir = Path(sandbox_tmp)
+                    sandbox_cmd = _build_hook_sandbox_cmd(script_path, extra_args, sandbox_dir)
+                    proc = subprocess.run(
+                        sandbox_cmd,
+                        input=payload,
+                        cwd=sandbox_dir,
+                        env=_build_minimal_hook_env(sandbox_dir),
+                        text=True,
+                        capture_output=True,
+                        timeout=5,
+                    )
             except subprocess.TimeoutExpired:
                 return {
                     "matched": True,
@@ -305,9 +630,16 @@ def _evaluate_replay_probe(
     for rel in sorted(cand_tree):
         if rel.startswith("scripts/") and rel.endswith(".py"):
             script_path = harness_dir / rel
-            lines.append(f"[ACTION] verify_script: python3 -m py_compile {rel}")
+            lines.append(f"[ACTION] verify_script: python3 -B -c ast.parse {rel}")
             proc = subprocess.run(
-                ["python3", "-m", "py_compile", str(script_path)],
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), sys.argv[1])',
+                    str(script_path),
+                ],
                 cwd=harness_dir,
                 env=h2_config.scrub_env(),
                 text=True,
@@ -595,11 +927,33 @@ class LingerXTrajectoryAdapter:
                 "tool-contract self-check for the following task without modifying external state:\n\n"
                 + self.task_prompt(task_id)[:6_000]
             )
+            probe_env = h2_config.scrub_env()
+            for auth_key in (
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CONFIG_DIR",
+            ):
+                if auth_key in os.environ:
+                    probe_env[auth_key] = os.environ[auth_key]
             proc = subprocess.run(
-                [cli, "-p", "--output-format", "json"],
+                [
+                    cli,
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    '{"mcpServers":{}}',
+                    "--no-session-persistence",
+                    "--tools",
+                    "",
+                    "--disallowedTools",
+                    "Bash,WebFetch,WebSearch,NotebookEdit",
+                    "-p",
+                    "--output-format",
+                    "json",
+                ],
                 input=prompt,
                 cwd=tmp,
-                env=dict(os.environ),
+                env=probe_env,
                 text=True,
                 capture_output=True,
                 timeout=180,
