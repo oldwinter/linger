@@ -465,6 +465,11 @@ export class WindowManagerModule implements Module {
     return this.#content?.webContents;
   }
 
+  // Reports whether a floating Voice Mode or Recording window is currently open.
+  hasVoiceWindow(): boolean {
+    return Boolean(this.#voiceWindow && !this.#voiceWindow.child.isDestroyed());
+  }
+
   // Delivers an in-app navigation intent to the SPA, queueing it until the
   // configured server document finishes loading during cold start or recovery.
   navigate(targetPath: string): void {
