@@ -260,7 +260,7 @@ export function WikiGardenExportDialog({
       title={t(m.gardenExportTitle)}
     >
       <div className="flex max-h-[72vh] min-h-[20rem] flex-col gap-3 overflow-hidden">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-app-border bg-app-surface-subtle px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs">
           <div className="flex items-center gap-1.5">
             <span className="font-medium text-app-muted">
               {t(m.gardenLinkFormatLabel)}
@@ -270,7 +270,7 @@ export function WikiGardenExportDialog({
                 aria-pressed={linkFormat === "markdown"}
                 className={
                   linkFormat === "markdown"
-                    ? "rounded px-2 py-0.5 font-medium text-app-ink bg-app-surface-subtle"
+                    ? "rounded px-2 py-0.5 font-medium text-app-ink bg-app-surface-soft"
                     : "rounded px-2 py-0.5 text-app-muted hover:text-app-ink"
                 }
                 onClick={() => setLinkFormat("markdown")}
@@ -282,7 +282,7 @@ export function WikiGardenExportDialog({
                 aria-pressed={linkFormat === "obsidian"}
                 className={
                   linkFormat === "obsidian"
-                    ? "rounded px-2 py-0.5 font-medium text-app-ink bg-app-surface-subtle"
+                    ? "rounded px-2 py-0.5 font-medium text-app-ink bg-app-surface-soft"
                     : "rounded px-2 py-0.5 text-app-muted hover:text-app-ink"
                 }
                 onClick={() => setLinkFormat("obsidian")}
@@ -381,7 +381,7 @@ export function WikiGardenExportDialog({
                   aria-pressed={previewTab === "diff"}
                   className={
                     previewTab === "diff"
-                      ? "rounded bg-app-surface-subtle px-2.5 py-1 font-medium text-app-ink"
+                      ? "rounded bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink"
                       : "rounded px-2.5 py-1 text-app-muted hover:text-app-ink"
                   }
                   onClick={() => setPreviewTab("diff")}
@@ -393,7 +393,7 @@ export function WikiGardenExportDialog({
                   aria-pressed={previewTab === "markdown"}
                   className={
                     previewTab === "markdown"
-                      ? "rounded bg-app-surface-subtle px-2.5 py-1 font-medium text-app-ink"
+                      ? "rounded bg-app-surface-soft px-2.5 py-1 font-medium text-app-ink"
                       : "rounded px-2.5 py-1 text-app-muted hover:text-app-ink"
                   }
                   onClick={() => setPreviewTab("markdown")}
@@ -408,7 +408,7 @@ export function WikiGardenExportDialog({
               <div className="flex flex-wrap gap-1.5">
                 {safePage.redactions.map((item) => (
                   <span
-                    className="rounded-md border border-app-border bg-app-surface-subtle px-2 py-0.5 text-[11px] text-app-muted"
+                    className="rounded-md border border-app-border bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted"
                     key={item.kind}
                     title={item.description}
                   >
@@ -429,7 +429,7 @@ export function WikiGardenExportDialog({
                   targetLabel={t(m.gardenAfterLabel)}
                 />
               ) : (
-                <pre className="max-h-[45vh] overflow-auto rounded-lg border border-app-border bg-app-surface-subtle p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-app-ink">
+                <pre className="max-h-[45vh] overflow-auto rounded-lg border border-app-border bg-app-surface-soft p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-app-ink">
                   {safePage.sanitized_markdown}
                 </pre>
               )}
