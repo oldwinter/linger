@@ -83,6 +83,7 @@
     "@vitejs/plugin-react": "6.0.3",
     "esbuild": "0.28.1",
     "fake-indexeddb": "6.2.5",
+    "fast-check": "4.11.0",
     "jsdom": "29.1.1",
     "micromark-util-types": "2.0.2",
     "motion-utils": "^13.0.0",

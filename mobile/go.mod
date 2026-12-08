@@ -13,6 +13,7 @@ require (
 	github.com/makiuchi-d/gozxing v0.1.1
 	github.com/pion/webrtc/v4 v4.2.15
 	golang.org/x/crypto v0.57.0
+	pgregory.net/rapid v1.3.0
 )
 
 require (

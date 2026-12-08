@@ -405,6 +405,7 @@ describe("active product development commands", () => {
       "@types/ws": "8.18.2",
       "@types/yauzl": "3.4.0",
       "@types/yazl": "3.3.1",
+      "fast-check": "4.11.0",
       tsx: "4.22.4",
       typescript: "6.0.3",
       vitest: "4.1.9",
