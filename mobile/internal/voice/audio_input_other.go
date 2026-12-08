@@ -1,4 +1,4 @@
-//go:build !darwin && !ios && !android
+//go:build !darwin && !ios && !android && !corebridge
 
 package voice
 

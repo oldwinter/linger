@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/deeplink"
@@ -225,7 +224,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": s.relayPendingCode})
 	}
 	s.mu.Unlock()
-	netimage.SetClient(client.AuthenticatedHTTPClient())
+	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 	s.notify()
 
 	if sess.Pending() {
@@ -538,22 +537,24 @@ func (s *AppStore) HandlePushOpened(h pushbridge.PushHandle) {
 			}
 		}
 	}
+	var navTab int
+	var navPath string
 	s.mu.Lock()
 	if h.Kind == "terminal_blocked" || h.RoomID == "" || h.RoomID == "needs_you" {
-		s.activeTab = TabLive
-		s.uiPending = append(s.uiPending, func() {
-			s.Routers[TabLive].Replace("/live")
-		})
+		navTab = TabLive
+		navPath = "/live"
+		s.activeTab = navTab
+		s.queuePlatformRouterLocked(navTab, navPath)
 	} else {
-		roomID := h.RoomID
-		s.activeTab = TabRooms
-		s.uiPending = append(s.uiPending, func() {
-			s.Routers[TabRooms].Replace("/rooms/" + roomID)
-		})
+		navTab = TabRooms
+		navPath = "/rooms/" + h.RoomID
+		s.activeTab = navTab
+		s.queuePlatformRouterLocked(navTab, navPath)
 	}
 	sessCtx := s.connSessionCtx
 	gen := s.connGen
 	s.mu.Unlock()
+	s.emitNavigate(navTab, navPath)
 	if sessCtx != nil {
 		s.scheduleCoalescedRefresh(sessCtx, gen)
 	}

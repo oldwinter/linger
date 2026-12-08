@@ -67,7 +67,7 @@ while IFS= read -r -d '' file; do
   esac
   # Translation catalogs (Web, desktop shell, mobile) and the bilingual release changelog catalog.
   case "$file" in
-    apps/web/src/i18n/locales/* | apps/desktop/src/i18n/locales/* | mobile/internal/i18n/locales/* | docs/changelog/releases.json) ;;
+    apps/web/src/i18n/locales/* | apps/desktop/src/i18n/locales/* | mobile/internal/i18n/locales/* | mobile/android/app/src/main/res/values-zh-rCN/* | docs/changelog/releases.json) ;;
     *) english_only_files+=("$file") ;;
   esac
 done < <(list_changed)

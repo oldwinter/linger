@@ -1,0 +1,538 @@
+package dev.oldwinter.lingerx.ui.theme
+
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.ripple.RippleAlpha
+import androidx.compose.material3.LocalRippleConfiguration
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RippleConfiguration
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.ExperimentalTextApi
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.oldwinter.lingerx.R
+
+/**
+ * Locked Hybrid v2 ("Town Paper x Tactile Android") design tokens matching DESIGN.md section 8.
+ * Dynamic Material You wallpaper colors are intentionally disabled to preserve Town's warm
+ * olive-ivory and matte-obsidian achromatic ink-on-paper philosophy.
+ */
+@Immutable
+data class TownColors(
+    val isDark: Boolean,
+    val canvasFlush: Color,
+    val canvasChat: Color,
+    val canvas: Color,
+    val surface: Color,
+    val muted: Color,
+    val mutedHover: Color,
+    val ink: Color,
+    val inkSecondary: Color,
+    val inkMuted: Color,
+    val inkSubtle: Color,
+    val onPrimary: Color,
+    val bubblePeer: Color,
+    val bubbleOwn: Color,
+    val bubbleOwnInk: Color,
+    val mentionOwnBg: Color,
+    val mentionOwnInk: Color,
+    val borderHairline: Color,
+    val dividerInset: Color,
+    val unread: Color,
+    val danger: Color,
+    val dangerDot: Color,
+    val dangerSoft: Color,
+    val warn: Color,
+    val warnText: Color,
+    val warnSoft: Color,
+    val ok: Color,
+    val successText: Color,
+    val successDot: Color,
+    val successSoft: Color,
+    val info: Color,
+    val infoDot: Color,
+    val voiceEnd: Color,
+    val swipePin: Color,
+    val swipeRead: Color,
+    val codePlateBg: Color,
+    val codePlateHeader: Color,
+    val codePlateBorder: Color,
+    val codePlateInk: Color,
+    val codePlateMuted: Color,
+    val diffAdd: Color,
+    val diffAddBg: Color,
+    val diffDel: Color,
+    val diffDelBg: Color,
+    val diffHunk: Color,
+    val viewfinderTop: Color,
+    val viewfinderMid: Color,
+    val viewfinderBot: Color,
+    val viewfinderInk: Color,
+    val dockGlass: Color,
+)
+
+val TownLightColors = TownColors(
+    isDark = false,
+    canvasFlush = Color(0xFFFDFDFC),
+    canvasChat = Color(0xFFFFFFFF),
+    canvas = Color(0xFFF7F7F3),
+    surface = Color(0xFFFFFFFF),
+    muted = Color(0xFFF0F0EA),
+    mutedHover = Color(0xFFEAEAE3),
+    ink = Color(0xFF1A1A16),
+    inkSecondary = Color(0xFF414038),
+    inkMuted = Color(0xFF66655B),
+    inkSubtle = Color(0xFF7A796E),
+    onPrimary = Color(0xFFFFFFFF),
+    bubblePeer = Color(0xFFF2F2EC),
+    bubbleOwn = Color(0xFF1B1B18),
+    bubbleOwnInk = Color(0xFFFFFFFF),
+    mentionOwnBg = Color(0x24FFFFFF),
+    mentionOwnInk = Color(0xFFEAE3CE),
+    borderHairline = Color(0xFFE6E6DF),
+    dividerInset = Color(0xFFECECE6),
+    unread = Color(0xFFC6370C),
+    danger = Color(0xFFB8320A),
+    dangerDot = Color(0xFFC6370C),
+    dangerSoft = Color(0x14C6370C),
+    warn = Color(0xFFC77B00),
+    warnText = Color(0xFF8F5400),
+    warnSoft = Color(0x1CC77B00),
+    ok = Color(0xFF3D7D63),
+    successText = Color(0xFF3A6622),
+    successDot = Color(0xFF437128),
+    successSoft = Color(0x1A437128),
+    info = Color(0xFF0969B8),
+    infoDot = Color(0xFF0975CE),
+    voiceEnd = Color(0xFFD42734),
+    swipePin = Color(0xFF4A644E),
+    swipeRead = Color(0xFF356B70),
+    codePlateBg = Color(0xFF1B1B18),
+    codePlateHeader = Color(0xFF23231F),
+    codePlateBorder = Color(0xFF2E2E2A),
+    codePlateInk = Color(0xFFECEBE5),
+    codePlateMuted = Color(0xFFA3A29A),
+    diffAdd = Color(0xFF75BE55),
+    diffAddBg = Color(0x2675BE55),
+    diffDel = Color(0xFFF06542),
+    diffDelBg = Color(0x26F06542),
+    diffHunk = Color(0xFF58B2FA),
+    viewfinderTop = Color(0xFF161613),
+    viewfinderMid = Color(0xFF1F1E1A),
+    viewfinderBot = Color(0xFF131310),
+    viewfinderInk = Color(0xFFF9F9F4),
+    dockGlass = Color(0xE8FBFBF8),
+)
+
+val TownDarkColors = TownColors(
+    isDark = true,
+    canvasFlush = Color(0xFF141412),
+    canvasChat = Color(0xFF161614),
+    canvas = Color(0xFF161614),
+    surface = Color(0xFF1B1B18),
+    muted = Color(0xFF22221E),
+    mutedHover = Color(0xFF2C2C27),
+    ink = Color(0xFFE8E7E2),
+    inkSecondary = Color(0xFFD4D3CC),
+    inkMuted = Color(0xFFA3A29A),
+    inkSubtle = Color(0xFF7D7C74),
+    onPrimary = Color(0xFF161614),
+    bubblePeer = Color(0xFF22221E),
+    bubbleOwn = Color(0xFFE8E7E2),
+    bubbleOwnInk = Color(0xFF161614),
+    mentionOwnBg = Color(0x1C161614),
+    mentionOwnInk = Color(0xFF3E3A2B),
+    borderHairline = Color(0xFF2E2E2A),
+    dividerInset = Color(0xFF292925),
+    unread = Color(0xFFE45E3A),
+    danger = Color(0xFFF47453),
+    dangerDot = Color(0xFFF06542),
+    dangerSoft = Color(0x24F06542),
+    warn = Color(0xFFFAB22E),
+    warnText = Color(0xFFFAB22E),
+    warnSoft = Color(0x24FAB22E),
+    ok = Color(0xFF7FC9A9),
+    successText = Color(0xFF7BC45A),
+    successDot = Color(0xFF75BE55),
+    successSoft = Color(0x2475BE55),
+    info = Color(0xFF58B2FA),
+    infoDot = Color(0xFF47A7F5),
+    voiceEnd = Color(0xFFD42734),
+    swipePin = Color(0xFF3A523E),
+    swipeRead = Color(0xFF2A565A),
+    codePlateBg = Color(0xFF11110F),
+    codePlateHeader = Color(0xFF191917),
+    codePlateBorder = Color(0xFF2B2B27),
+    codePlateInk = Color(0xFFE8E7E2),
+    codePlateMuted = Color(0xFF96958D),
+    diffAdd = Color(0xFF75BE55),
+    diffAddBg = Color(0x2875BE55),
+    diffDel = Color(0xFFF06542),
+    diffDelBg = Color(0x28F06542),
+    diffHunk = Color(0xFF58B2FA),
+    viewfinderTop = Color(0xFF10100E),
+    viewfinderMid = Color(0xFF1A1916),
+    viewfinderBot = Color(0xFF0E0E0C),
+    viewfinderInk = Color(0xFFF5F5F0),
+    dockGlass = Color(0xE81F1F1B),
+)
+
+/**
+ * All 11 botanical entity swatches from DESIGN.md section 2.5 (including Butter).
+ * Used for human initial tiles, tags, and entity accents.
+ */
+object TownNaturePalette {
+    val Sun = Color(0xFFC85028)
+    val Lichen = Color(0xFF6C781E)
+    val Rain = Color(0xFF3A7E85)
+    val Butter = Color(0xFF857200)
+    val Lake = Color(0xFF3D7D63)
+    val Bubblegum = Color(0xFFC4406D)
+    val Grass = Color(0xFF497A4D)
+    val Lavender = Color(0xFF7F5D99)
+    val Acorn = Color(0xFF966718)
+    val Bluebell = Color(0xFF4D6FA8)
+    val Fawn = Color(0xFF8C5F57)
+
+    val HumanTileSwatches: List<Color> = listOf(Lake, Bluebell, Acorn, Grass, Fawn)
+}
+
+@Immutable
+data class TownShapes(
+    val badge: RoundedCornerShape = RoundedCornerShape(4.dp),
+    val thumb: RoundedCornerShape = RoundedCornerShape(6.dp),
+    val control: RoundedCornerShape = RoundedCornerShape(8.dp),
+    val card: RoundedCornerShape = RoundedCornerShape(12.dp),
+    val bubble: RoundedCornerShape = RoundedCornerShape(12.dp),
+    val composer: RoundedCornerShape = RoundedCornerShape(16.dp),
+    val sheet: RoundedCornerShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+    val avatar: RoundedCornerShape = RoundedCornerShape(percent = 20),
+    val pill: RoundedCornerShape = RoundedCornerShape(percent = 50),
+)
+
+@Immutable
+data class TownSpacing(
+    val unit: Dp = 4.dp,
+    val pageHorizontal: Dp = 16.dp,
+    val cardPadding: Dp = 14.dp,
+    val sectionGap: Dp = 12.dp,
+    val roomDividerInset: Dp = 66.dp,
+    val touchTarget: Dp = 44.dp,
+    val hairline: Dp = 0.5.dp,
+)
+
+private val NoFontPadding = PlatformTextStyle(includeFontPadding = false)
+
+/**
+ * Geist Variable Latin subset (SIL OFL 1.1, see DESIGN.md section 8.4) mapped to Town's
+ * calibrated optical weights (400 / 470 / 580 / 640); Android API 26+ automatically falls
+ * back to locale-aware Noto Sans CJK for Chinese and other non-Latin glyphs.
+ */
+@OptIn(ExperimentalTextApi::class)
+val GeistSansFamily: FontFamily = FontFamily(
+    Font(
+        resId = R.font.geist_variable,
+        weight = FontWeight.Normal,
+        variationSettings = FontVariation.Settings(FontVariation.weight(400)),
+    ),
+    Font(
+        resId = R.font.geist_variable,
+        weight = FontWeight.Medium,
+        variationSettings = FontVariation.Settings(FontVariation.weight(470)),
+    ),
+    Font(
+        resId = R.font.geist_variable,
+        weight = FontWeight.SemiBold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(580)),
+    ),
+    Font(
+        resId = R.font.geist_variable,
+        weight = FontWeight.Bold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(640)),
+    ),
+)
+
+@Immutable
+data class TownTypography(
+    val sansFamily: FontFamily = GeistSansFamily,
+    val monoFamily: FontFamily = FontFamily.Monospace,
+    val rootHeader: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
+        letterSpacing = (-0.45).sp,
+        platformStyle = NoFontPadding,
+    ),
+    val subScreenTitle: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 16.5.sp,
+        lineHeight = 21.sp,
+        letterSpacing = (-0.25).sp,
+        platformStyle = NoFontPadding,
+    ),
+    val cardTitle: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.5.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.22).sp,
+        platformStyle = NoFontPadding,
+    ),
+    val rowTitle: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.15).sp,
+        platformStyle = NoFontPadding,
+    ),
+    val body: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 14.5.sp,
+        lineHeight = 21.5.sp,
+        platformStyle = NoFontPadding,
+    ),
+    val button: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 13.sp,
+        lineHeight = 16.sp,
+        letterSpacing = (-0.05).sp,
+        platformStyle = NoFontPadding,
+    ),
+    val meta: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.5.sp,
+        lineHeight = 17.sp,
+        platformStyle = NoFontPadding,
+    ),
+    val eyebrow: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.1.sp,
+        platformStyle = NoFontPadding,
+    ),
+    val badge: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
+        platformStyle = NoFontPadding,
+    ),
+    val navLabel: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 10.sp,
+        lineHeight = 12.sp,
+        platformStyle = NoFontPadding,
+    ),
+    val voiceCaptionLive: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 21.sp,
+        lineHeight = 30.sp,
+        letterSpacing = (-0.35).sp,
+        platformStyle = NoFontPadding,
+    ),
+    val voiceCaptionPrev: TextStyle = TextStyle(
+        fontFamily = GeistSansFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
+        platformStyle = NoFontPadding,
+    ),
+    val code: TextStyle = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Normal,
+        fontSize = 11.5.sp,
+        lineHeight = 17.sp,
+        fontFeatureSettings = "tnum",
+        platformStyle = NoFontPadding,
+    ),
+)
+
+/** Returns a copy of this TextStyle with tabular numerals enabled for timestamps and counts. */
+fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")
+
+/**
+ * Tactile feedback wrapper governed by the user's haptics preference.
+ * Quietly no-ops when disabled so callers can trigger feedback unconditionally.
+ */
+@Stable
+class TownHaptics(
+    private val enabled: Boolean,
+    private val platform: HapticFeedback,
+) {
+    fun tick() {
+        if (!enabled) return
+        platform.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
+    fun confirm() {
+        if (!enabled) return
+        platform.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+}
+
+val LocalTownColors = staticCompositionLocalOf { TownLightColors }
+val LocalTownShapes = staticCompositionLocalOf { TownShapes() }
+val LocalTownTypography = staticCompositionLocalOf { TownTypography() }
+val LocalTownSpacing = staticCompositionLocalOf { TownSpacing() }
+val LocalTownHaptics = staticCompositionLocalOf<TownHaptics?> { null }
+
+object TownTheme {
+    val colors: TownColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownColors.current
+
+    val shapes: TownShapes
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownShapes.current
+
+    val typography: TownTypography
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownTypography.current
+
+    val spacing: TownSpacing
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownSpacing.current
+
+    val haptics: TownHaptics?
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownHaptics.current
+}
+
+@Composable
+fun TownTheme(
+    darkTheme: Boolean,
+    hapticsEnabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val colors = if (darkTheme) TownDarkColors else TownLightColors
+    val shapes = TownShapes()
+    val typography = TownTypography()
+    val spacing = TownSpacing()
+    val platformHaptics = LocalHapticFeedback.current
+    val haptics = remember(hapticsEnabled, platformHaptics) {
+        TownHaptics(enabled = hapticsEnabled, platform = platformHaptics)
+    }
+
+    // Override Material 3 defaults strictly to neutral Town ink-on-paper;
+    // surfaceTint = Color.Transparent kills purple/blue tonal elevation wash.
+    val m3Colors = if (darkTheme) {
+        darkColorScheme(
+            primary = colors.ink,
+            onPrimary = colors.onPrimary,
+            secondary = colors.muted,
+            onSecondary = colors.ink,
+            tertiary = colors.ok,
+            background = colors.canvas,
+            onBackground = colors.ink,
+            surface = colors.surface,
+            onSurface = colors.ink,
+            surfaceVariant = colors.muted,
+            onSurfaceVariant = colors.inkMuted,
+            surfaceTint = Color.Transparent,
+            outline = colors.borderHairline,
+            outlineVariant = colors.dividerInset,
+            error = colors.danger,
+            onError = colors.onPrimary,
+        )
+    } else {
+        lightColorScheme(
+            primary = colors.ink,
+            onPrimary = colors.onPrimary,
+            secondary = colors.muted,
+            onSecondary = colors.ink,
+            tertiary = colors.ok,
+            background = colors.canvas,
+            onBackground = colors.ink,
+            surface = colors.surface,
+            onSurface = colors.ink,
+            surfaceVariant = colors.muted,
+            onSurfaceVariant = colors.inkMuted,
+            surfaceTint = Color.Transparent,
+            outline = colors.borderHairline,
+            outlineVariant = colors.dividerInset,
+            error = colors.danger,
+            onError = colors.onPrimary,
+        )
+    }
+
+    val m3Shapes = Shapes(
+        extraSmall = shapes.badge,
+        small = shapes.thumb,
+        medium = shapes.control,
+        large = shapes.card,
+        extraLarge = shapes.composer,
+    )
+
+    val m3Typography = Typography(
+        titleLarge = typography.rootHeader,
+        titleMedium = typography.subScreenTitle,
+        titleSmall = typography.cardTitle,
+        bodyLarge = typography.body,
+        bodyMedium = typography.body,
+        bodySmall = typography.meta,
+        labelLarge = typography.button,
+        labelMedium = typography.badge,
+        labelSmall = typography.navLabel,
+    )
+
+    val quietRipple = RippleConfiguration(
+        color = colors.ink,
+        rippleAlpha = RippleAlpha(
+            draggedAlpha = 0.08f,
+            focusedAlpha = 0.08f,
+            hoveredAlpha = 0.04f,
+            pressedAlpha = 0.06f,
+        ),
+    )
+
+    CompositionLocalProvider(
+        LocalTownColors provides colors,
+        LocalTownShapes provides shapes,
+        LocalTownTypography provides typography,
+        LocalTownSpacing provides spacing,
+        LocalTownHaptics provides haptics,
+        LocalRippleConfiguration provides quietRipple,
+    ) {
+        MaterialTheme(
+            colorScheme = m3Colors,
+            shapes = m3Shapes,
+            typography = m3Typography,
+            content = content,
+        )
+    }
+}

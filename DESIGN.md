@@ -1,0 +1,324 @@
+# LingerX Visual Design System ("Town")
+
+> **Scope**: Authoritative cross-client visual style guide derived from the LingerX Web and Desktop clients (`apps/web/src/app/visual-theme.css`, `apps/web/src/app/globals.css`, `apps/web/src/app/live-studio.css`, `apps/web/src/features/herdr-core/xterm-theme.ts`, `apps/desktop/src/shell/`, and `apps/assets/logo/`) and mapped across the legacy Go Mobile App (`mobile/`) and the **Hybrid v2** native mobile architecture (Android Jetpack Compose, future iOS SwiftUI; see Section 8).
+
+---
+
+## 1. Visual Theme & Atmosphere
+
+LingerX uses the **Town** design system: a calm, editorial, paper-and-obsidian workspace where humans and personal agents collaborate inside Rooms.
+
+- **Mood**: Quiet architectural stationery in Light mode; warm matte obsidian in Dark mode. Confident, low-glare, and distraction-free — more like a well-lit design studio notebook than an alert-heavy developer dashboard.
+- **Density**: **Daily App Balanced (5/10)** — generous reading margins around messages and documents, compact crisp chrome for headers, segmented tracks, and metadata tags.
+- **Chromatic Philosophy — No Brand-Colored UI Chrome**: Town deliberately avoids painting buttons, tab underlines, dock capsules, or neutral pills with a loud brand accent. Primary actions, active selections, and focus cues speak in **ink against paper** (`#1A1A16` on warm ivory in Light; `#E8E7E2` on warm obsidian in Dark).
+- **Color Enters Only With Meaning**:
+  1. **App Identity Mark** — Deep Cobalt gradient (`#163E7A` → `#0B1F42`) + Glacier White (`#F5F8FF`) L-curve + Electric Cyan (`#38BDF8`) orb, strictly reserved for app launcher icons, splash screens, and onboarding/lock mastheads.
+  2. **Semantic Status** — 6px circular dots inside neutral muted badges, unread count pips, destructive boundaries, and active voice hang-up buttons.
+  3. **Nature Entity Palette** — Desaturated botanical tones for agent/room avatar tiles, file-type chips, wiki entity markers, telemetry segments, and directory icons.
+- **Light / Dark Parity**: Both modes share the same warm olive-ivory neutral axis (`hue 50°–75°`). Neither mode uses pure `#000000` black or cold blue-grey slate (`#F4F6F9` / `#0B0B0C`).
+
+---
+
+## 2. Color Palette & Semantic Roles
+
+### 2.1 Surfaces & Neutrals
+
+Every neutral carries a subtle warm undertone derived from `apps/web/src/app/visual-theme.css`.
+
+| Role                      | Web / Desktop Token (`visual-theme.css`)      | Town Light (Web → Hex)   | Town Light (Mobile Hex)                | Town Dark (Hex) | Functional Usage                                                                            |
+| ------------------------- | --------------------------------------------- | ------------------------ | -------------------------------------- | --------------- | ------------------------------------------------------------------------------------------- |
+| **Window Canvas**         | `--town-background`                           | `60 20% 99%` `#FDFDFC`   | `#F7F7F3`                              | `#161614`       | Root window canvas; Mobile uses `#F7F7F3` so white cards read cleanly without heavy shadows |
+| **Sidebar / Nav Chrome**  | `--town-sidebar`                              | `75 23% 96.5%` `#F7F8F4` | `#FFFFFF` (tab bar) / `#F3F3EE` (rail) | `#191917`       | Persistent rail, sidebar, and flush bottom navigation bar                                   |
+| **Card / Input Surface**  | `--town-card` / `--town-popover`              | `0 0% 100%` `#FFFFFF`    | `#FFFFFF`                              | `#1E1E1B`       | Grouped lists, decision cards, dialogs, inputs, composer island                             |
+| **Muted / Soft Surface**  | `--town-muted`                                | `60 16% 95%` `#F4F4F0`   | `#F0F0EA`                              | `#262622`       | Segmented control tracks, `.town-badge` fill, agent bubbles, inset panels                   |
+| **Hover / Active Row**    | `--town-muted / 0.7` / `--town-sidebar-muted` | `#EDEEE8`                | `#EAEAE3`                              | `#2C2C27`       | Hover states, selected navigation pill, raised dark segment thumb                           |
+| **Pressed Surface**       | —                                             | `#E2E2DA`                | `#E2E2DA`                              | `#33332D`       | Tactile press feedback on interactive rows and buttons                                      |
+| **Border (Default)**      | `--town-border` / `--town-input`              | `72 9% 92%` `#ECECE9`    | `#E6E6DF`                              | `#2E2E2A`       | 1px structural card outlines, input frames, navigation hairlines                            |
+| **Border (Strong/Hover)** | `--town-border-hover`                         | `72 9% 85%` `#DBDCD5`    | `#D5D5CC`                              | `#3E3E38`       | Button outlines, hovered inputs, active timeline dividers                                   |
+| **Inset Divider**         | `--town-border`                               | `#ECECE9`                | `#ECECE6`                              | `#292925`       | 1px internal row separators aligned after the leading icon/avatar                           |
+
+### 2.2 Ink & Primary Action Roles
+
+| Role               | Web Token                         | Town Light Hex            | Town Dark Hex | Contrast Notes                                   |
+| ------------------ | --------------------------------- | ------------------------- | ------------- | ------------------------------------------------ |
+| **Primary Ink**    | `--town-foreground`               | `#1A1A16`                 | `#E8E7E2`     | `16.2:1` on Light canvas, `14.6:1` on Dark       |
+| **Secondary Ink**  | `--town-secondary-foreground`     | `#414038`                 | `#D4D3CC`     | `.town-badge` text, secondary emphasis (`>9:1`)  |
+| **Muted Ink**      | `--town-muted-foreground`         | `#66655B` (Web `#737266`) | `#A3A29A`     | Descriptions, inactive tabs (`>=5.1:1` on muted) |
+| **Subtle Ink**     | —                                 | `#7A796E`                 | `#7D7C74`     | Timestamps, quiet metadata, disclosure chevrons  |
+| **Primary Action** | `--town-primary` / `--app-action` | `#1A1A16`                 | `#E8E7E2`     | Primary CTA fills, active underline, send button |
+| **On Primary**     | `--town-primary-foreground`       | `#FFFFFF`                 | `#161614`     | Label/icon inside primary ink buttons            |
+| **Action Pressed** | `--town-border-heavy`             | `#30302B`                 | `#D2D1CA`     | Pressed primary button fill                      |
+
+### 2.3 Semantic Status Roles
+
+Light-mode foreground tokens are darkened slightly on Mobile where needed so text on soft tinted banners (`8%–11%` fill) reliably clears **WCAG AA (>= 4.5:1)**.
+
+| Semantic Role         | Web Token            | Light Raw / Dot           | Light Accessible Text | Light Tinted Surface   | Dark Token / Text | Dark Tinted Surface     | Usage                                                           |
+| --------------------- | -------------------- | ------------------------- | --------------------- | ---------------------- | ----------------- | ----------------------- | --------------------------------------------------------------- |
+| **Info / Mention**    | `--town-info`        | `#0975CE`                 | `#0969B8`             | `rgba(9,117,206,0.09)` | `#58B2FA`         | `rgba(71,167,245,0.14)` | Links, `@mentions`, running progress, HTTPS                     |
+| **Success / Online**  | `--town-success`     | `#437128`                 | `#3A6622`             | `rgba(67,113,40,0.10)` | `#7BC45A`         | `rgba(117,190,85,0.14)` | Online hosts, TLS pinned, active work, done                     |
+| **Warning / Pending** | `--town-warning`     | `#C77B00`                 | `#8F5400`             | `rgba(199,123,0,0.11)` | `#FAB22E`         | `rgba(250,178,46,0.14)` | Pending approvals, blocked terminals, plain HTTP                |
+| **Danger / Unread**   | `--town-destructive` | `#C6370C`                 | `#B8320A`             | `rgba(198,55,12,0.08)` | `#F47453`         | `rgba(240,101,66,0.14)` | Destructive actions, errors, urgent Needs You, room unread pips |
+| **Voice End Call**    | `--app-voice-end`    | `#D42734` (Web `#E52E3B`) | `#FFFFFF` on fill     | —                      | `#D42734`         | `#FFFFFF` on fill       | Live Voice call hang-up circle                                  |
+
+### 2.4 Brand Identity Mark (Icon-Only Palette)
+
+Synchronized from `apps/assets/logo/source/linger.svg` (never used for generic buttons, tabs, or badges):
+
+- **Tile Gradient Start**: Deep Cobalt `#163E7A` (top-left, 0%)
+- **Tile Gradient End**: Midnight Navy `#0B1F42` (bottom-right, 100%; solid fallback `#102A54`)
+- **Curved L-Mark**: Glacier White `#F5F8FF`
+- **Precision Orb**: Electric Cyan `#38BDF8`
+
+### 2.5 Town Nature Palette (Entities, Avatars & File Types)
+
+Used deterministically for rounded-square agent/room avatars, document glyphs, wiki entity categories, and subtle directory icon tiles.
+
+| Swatch        | Web 500 Token | Web 700 Light Ink | Web 700 Dark Ink | Mobile Avatar Tile (AA w/ `#FFFFFF`) |
+| ------------- | ------------- | ----------------- | ---------------- | ------------------------------------ |
+| **Sun**       | `#D95B31`     | `#912B00`         | `#F29472`        | `#C85028`                            |
+| **Lichen**    | `#839127`     | `#515A16`         | `#BEC95F`        | `#6C781E`                            |
+| **Rain**      | `#4E9BA2`     | `#2C5B60`         | `#7FC9D0`        | `#3A7E85`                            |
+| **Butter**    | `#A08E00`     | `#5F5302`         | `#E0CE4C`        | `#857200`                            |
+| **Lake**      | `#509578`     | `#305D4A`         | `#7FC9A9`        | `#3D7D63`                            |
+| **Bubblegum** | `#DF5583`     | `#95154B`         | `#F48EB0`        | `#C4406D`                            |
+| **Grass**     | `#5E9662`     | `#39603C`         | `#8EC992`        | `#497A4D`                            |
+| **Lavender**  | `#A17CB9`     | `#65417B`         | `#CCB0DF`        | `#7F5D99`                            |
+| **Acorn**     | `#B88022`     | `#6E4B0F`         | `#E3B361`        | `#966718`                            |
+| **Bluebell**  | `#698CC7`     | `#2E518D`         | `#9BB9EA`        | `#4D6FA8`                            |
+| **Fawn**      | `#B07F77`     | `#6B4944`         | `#D9ACA4`        | `#8C5F57`                            |
+
+### 2.6 Chat & Terminal Plate Surfaces
+
+- **Own Message Bubble**:
+  - Light: `#1A1A16` fill, `#FFFFFF` text (`--chat-own-bubble-bg: var(--app-ink)`)
+  - Dark: `#E8E7E2` fill, `#161614` text (with inverted nested theme for readable links/markdown)
+- **Agent / Peer Message Bubble**:
+  - Light: `#F2F2EC` fill (`hsl(60 16% 95% / 0.7)` over `#FFFFFF`), `#1A1A16` text
+  - Dark: `#23231F` fill, `#E8E7E2` text
+- **Monospace Terminal / Diff Plate** (aligned with warm obsidian hue `60°`, zero cold blue-slate cast):
+  - Light plate (code/terminal frame inside white cards): `#1B1B18` body, `#23231F` header, `#2E2E2A` border, `#ECEBE5` ink, `#A3A29A` muted ink
+  - Dark plate: `#11110F` body, `#191917` header, `#2B2B27` border, `#E8E7E2` ink, `#96958D` muted ink
+  - Diff accents: Add `#75BE55`, Delete `#F06542`, Hunk `#58B2FA`
+  - Web `xterm.js` Light canvas alternative: `#FCFCFA` bg / `#1A1916` fg (`xterm-theme.ts`).
+
+---
+
+## 3. Typography Rules
+
+### 3.1 Font Stacks
+
+- **Web / Desktop Sans**: `Geist Variable`, OS Han fallback (`PingFang SC`, `Noto Sans SC Variable` when `data-han-font="sc"`), `ui-sans-serif`, `system-ui`, `-apple-system`, `sans-serif`.
+- **Web Editorial Display Slab** (auth hero & special editorial headings only): `Roboto Slab Variable`, `Georgia`, OS Han sans fallback (never Songti next to sans UI).
+- **Monospace**: `JetBrains Mono`, `SF Mono`, `Menlo`, `ui-monospace`, `Consolas`, `monospace`.
+- **Mobile Native (`mygo`)**: OS native sans (`SF Pro` / `Roboto` / `PingFang SC` / `Noto Sans CJK`) and `"monospace"` exclusively for code, terminal output, commands, diffs, work-item numbers (`#12`), and URLs/paths. **Never** use `"monospace"` for prose timestamps (`Jan 15`) where fixed-width spaces look awkwardly stretched.
+
+### 3.2 Weight Restraint
+
+Town avoids heavy, shouting bold weights (`700–800`). Hierarchy comes from size, spacing, contrast, and calibrated medium/semibold weights:
+
+| Role                  | Web Weight | Mobile Weight        | Size (Mobile DIP) | Line Height | Tracking |
+| --------------------- | ---------- | -------------------- | ----------------- | ----------- | -------- |
+| **Root Tab Header**   | `580`      | `600`                | `22` (`19` short) | `1.25`      | `-0.45`  |
+| **Sub-Screen Title**  | `580`      | `600`                | `16.5`            | `1.3`       | `-0.25`  |
+| **Card / Hero Title** | `580`      | `600`                | `15.5–16`         | `1.32`      | `-0.22`  |
+| **Row Title**         | `470–580`  | `500–600`            | `14.5–15`         | `1.34`      | `-0.15`  |
+| **Chat / Body Prose** | `400`      | `400`                | `14.5–15`         | `1.48`      | `0`      |
+| **Button Label**      | `470`      | `500–600`            | `12.5–14`         | `1.2`       | `-0.05`  |
+| **Secondary / Meta**  | `400`      | `400`                | `12.5–13`         | `1.38`      | `0`      |
+| **Section Eyebrow**   | `470`      | `500`                | `12`              | `1.3`       | `0.1`    |
+| **Town Badge / Chip** | `400`      | `500`                | `11.5`            | `1.3`       | `0`      |
+| **Nav Tab Label**     | `470`      | `500` (`600` active) | `10`              | `1.2`       | `0`      |
+
+- Never synthesize fake bold (`font-synthesis-weight: none` on Web).
+- Prefer sentence case on section labels, controls, and descriptions — avoid ALL-CAPS shouting labels.
+
+---
+
+## 4. Radii, Borders & Elevation
+
+Town favors **crisp architectural corners** over oversized puffy balloons:
+
+| Element                                | Web Token / Value            | Mobile Radius (DIP)            | Border / Shadow (Light)                                                    | Border / Shadow (Dark)                                    |
+| -------------------------------------- | ---------------------------- | ------------------------------ | -------------------------------------------------------------------------- | --------------------------------------------------------- |
+| **`.town-badge` / Micro Tag**          | `4px` (`--radius-sm`)        | `6`                            | None (flat `#F0F0EA` fill)                                                 | None (flat `#262622` fill)                                |
+| **Segmented Active Thumb**             | `6px` (`--radius-md`)        | `6`                            | `0 1px 2px rgba(26,26,22,0.07)`                                            | `0.75px #383832`, inset top sheen                         |
+| **Inputs, Buttons, Quick Keys**        | `6–8px` (`--radius-lg`)      | `8–9`                          | `1px #DCDCD3` (secondary/input); `0 1px 2px rgba(26,26,22,0.10)` (primary) | `1px #33332D` (secondary/input)                           |
+| **Segmented Control Track**            | `8px` (`--radius-lg`)        | `8–9`                          | Flat `#EFEFEA`                                                             | `#1E1E1B` + `1px #2E2E2A`                                 |
+| **Search Field**                       | `8px`                        | `10`                           | `1px #E2E2DA` on `#FFFFFF`                                                 | `1px #2E2E2A` on `#1E1E1B`                                |
+| **Cards, Grouped Lists, Chat Bubbles** | `12px` (`--radius-xl`)       | `12`                           | `1px #E6E6DF` + whisper `0 1px 3px rgba(26,26,22,0.04)`                    | `1px #2E2E2A` + subtle `rgba(255,255,255,0.04)` top inset |
+| **Composer Island / Panels / Sheets**  | `16px` (`--radius-2xl`)      | `14–16`                        | `1px #DEDED6` + soft `0 2px 10px rgba(26,26,22,0.055)`                     | `1px #32322D` + subtle top inset                          |
+| **Avatars & Icon Tiles**               | `20%` (`.agent-avatar-tile`) | `size * 0.22` (rounded square) | Subtle inset edge highlight                                                | Subtle inset edge highlight                               |
+| **Unread Pips & Voice Call Circles**   | `999px`                      | `size / 2`                     | Cutout halo matching parent surface                                        | Cutout halo matching parent surface                       |
+
+**Rule**: Never cast colored neon/blue drop shadows under buttons or heavy grey drop shadows under flat lists. Elevation is communicated first by background contrast (`#FFFFFF` on `#F7F7F3`), second by `1px` warm hairlines (`#E6E6DF`), and only whisper-light bottom drop shadows.
+
+---
+
+## 5. Component Specifications
+
+### 5.1 Buttons & Compact Touch Targets
+
+Every interactive control on Mobile maintains a **`>= 44×44` DIP** accessible hit target (`theme.TouchTarget`), **without inflating visual chrome to 44 DIP tall**:
+
+- **Full-Width / Form Buttons** (`PrimaryTouchButton`, `SecondaryTouchButton`, `DangerTouchButton`): `MinHeight(44)`, `Radius(9)`, horizontal padding `16`.
+  - **Primary**: Solid primary ink (`#1A1A16` / `#E8E7E2`), inverse text, whisper shadow in Light.
+  - **Secondary**: Clean surface (`#FFFFFF` / `#242420`), `1px` border (`#DCDCD3` / `#34342F`), primary ink text.
+  - **Danger**: Restrained transparent/whisper-tinted fill (`rgba(198,55,12,0.06)` / `rgba(240,101,66,0.12)`), `1px` vermilion border (`32%–38%` alpha), accessible vermilion text.
+- **Compact Toolbar Buttons** (`CompactPrimaryButton`, `CompactSecondaryButton`, `CompactIconButton`): Transparent `MinHeight(44)` outer hit-zone wrapping a crisp **`Height(32)` `Radius(8)`** visible button (`34×34` `Radius(9)` for icon buttons). Prevents bulky oversized buttons (`+ New`, `+ Launch`, `PIN Pair`, `Inspect`) from overwhelming section headers.
+
+### 5.2 Town Badges (`.town-badge`)
+
+- **`StatusDotPill`**: Neutral warm muted fill (`#F0F0EA` light / `#262622` dark), `Radius(6)`, compact padding (`3, 8`), **secondary neutral text (`#414038` / `#D4D3CC`)**, and a single crisp **`6px` semantic dot**. Eliminates pastel rainbow pill-soup.
+- **`StatusPill`** (dotless tag): `Radius(6)`, neutral muted fill for metadata (`Markdown`, `Tool: shell.exec`, accounts); subtle restrained tint only when categorical distinction is necessary.
+
+### 5.3 Segmented Controls & Underline Tabs
+
+- **`SegmentedControl`** (2–4 items): Mirrors `apps/web/src/components/ui/segmented-tabs.tsx`. Warm muted track (`Radius(8)`), `3px` padding, raised crisp active thumb (`Height(32)`, `Radius(6)`, `#FFFFFF` / `#2C2C27`, **primary ink text** — never colored blue).
+- **`AppearanceQuickCard`**: Theme and Language inline segmented tracks share an **identical fixed width** with equal-width segments so stacked settings rows align vertically down their left and right edges.
+- **`FilterPillBar` / `CompactFilterPillBar`** (underline tabs): Mirrors `apps/web/src/components/ui/underline-tabs.tsx`. `1px` bottom hairline divider, muted inactive labels, primary ink active label (`FontWeight(600)`), crisp `2px` primary ink underline indicator.
+
+### 5.4 Navigation Shell (Mobile)
+
+- **Phone Bottom Tab Bar**: Flush architectural rail (`#FFFFFF` light / `#191917` dark) spanning edge-to-edge above the safe-area bottom inset with a single `1px` top hairline (`#E6E6DF` / `#2B2B27`). No detached shadowed sausage pill.
+  - **Active State**: Soft warm muted icon backing (`44×28`, `Radius(9)`, `#F0F0EA` / `#262622`), duotone active icon + `FontWeight(600)` label in primary ink.
+  - **Badges**: `14px` miniature pills pinned cleanly to the **upper-right outside the icon glyph** (`x = center + 7`, `y = top - 1`) with a `1.5px` halo cutout matching the exact surface underneath so badges never strike through icon strokes.
+  - **Urgency Split**: Passive unread counts (`Rooms`, `Work`) and passive active-run dots use calm primary ink (`Brand`); blocking `Needs You` approvals/blocked terminals (`Live`) use warm vermilion (`Danger`).
+- **Foldable / Tablet Left Nav Rail**: `--town-sidebar` (`#F3F3EE` / `#191917`), `1px` right hairline, LingerX cobalt/cyan `IconBrandMark` tile at top, matching soft warm active item tiles (`Radius(9)`).
+
+### 5.5 Avatars & Group Room Mosaics
+
+- **Single Entity (`AvatarBadge`)**: **Rounded square (`Radius = size * 0.22`)** matching `.agent-avatar-tile { border-radius: 20% }`, deterministic Town Nature swatch, crisp white optical initials.
+- **Group Room Mosaic**: Soft warm backing square (`42×42`, `Radius(10)`) containing crisp non-overlapping rounded-square mini-tiles (`Radius(5)`):
+  - 2 members: Diagonal pair (`20×20` top-left + `20×20` bottom-right) with clean inset spacing so both initials remain 100% unobstructed.
+  - 3–4+ members: True `2×2` grid (`18×18` mini-tiles, `2px` gap; 4th slot displays `+N` when > 4 members).
+- **Presence / Working Dot**: `8.5px` dot at bottom-right with `2px` parent-colored cutout halo — moss green (`Success`) when working, ochre amber (`Warning`) when waiting on approval.
+
+### 5.6 Chat Timeline, Decision Cards & Composer
+
+- **Own Message**: Right-aligned warm ink bubble (`#1A1A16` light / `#E8E7E2` dark), `Radius(12, 12, 4, 12)`, padding `9, 13`.
+- **Agent / Peer Message**: Left-aligned `26×26` rounded-square avatar + `FontWeight(600)` author name + proportional timestamp; message body framed inside a soft warm stone bubble (`#F2F2EC` light / `#23231F` dark, `Radius(12)`, padding `9, 13`), indented cleanly beneath the text column.
+- **Decision Cards**: Standalone crisp card (`#FFFFFF` / `#1E1E1B`, `Radius(12)`, `1px` warm border, whisper lift shadow), pending status shown via amber-dot `.town-badge`, warm obsidian code/diff plate (`Radius(8)`), ink primary `Approve` + outlined vermilion `Deny`.
+- **Composer Island**: Crisp white/obsidian frame (`Radius(14)`, `1px` warm border, soft lift shadow), clean borderless multiline input, quiet `Radius(7)` tool chips on the left (`Photo`, `File`, `@Mention`, `/Skill`, `Voice`), solid warm ink `Send` button (`Height(32)`, `Radius(8)`) on the right.
+
+### 5.7 Live Voice Sheet (Town Atelier Voice)
+
+- **Acoustic Medallion**: Three whisper-fine warm concentric rings (`1px` hairline strokes) framing a sculpted primary-ink central orb (`56px` base diameter) that houses live vertical hairline waveform bars — echoing the Web composer's circular dark voice mark — with a subtle semantic outer ring (`Success` when agent speaks, `Danger` when muted, `Warning` when policy-blocked).
+- **Waveform Strip**: 19–21 fine `2px` vertical acoustic lines mirroring `apps/web/src/features/rooms/chat/voice-mode/voice-mode.module.css` (warm ink for user speech, botanical `Lake` `#3D7D63`/`#7FC9A9` for agent speech).
+- **Call Control Dock** (mirrors Web Voice Island `--app-voice-island` / `--app-voice-end`):
+  - `Mute` and `Speaker`: Calm soft neutral circular buttons (`56×56`, warm `#F0F0EA` / `#262622`, `1px` border). Active state uses restrained primary ink ring/fill — never loud blue.
+  - `End Call`: Solid crimson `#D42734` circle with crisp `#FFFFFF` hang-up icon — unmistakable telephony hierarchy.
+
+### 5.8 Terminals & Quick Keys
+
+- **Computer Selector**: `Height(32)` `Radius(8)` warm ink trigger with high-contrast online indicator dot (`#7BC45A` light mode on `#1A1A16`, `#3A6622` dark mode on `#E8E7E2`).
+- **Blocked Status**: Always uses `ToneWarning` (ochre amber dot), never `ToneBrand` or blue.
+- **Quick Approval Keys** (`Enter`, `Esc`, `↑`, `↓`, `y`, `n`, `Ctrl+C`): Tactile keycap styling (`Height(34)` `Radius(7)` with `1px` border inside `44×44` hit target); safe `Enter` elevated in primary ink, high-risk `Enter` styled neutrally and gated by confirmation sheet.
+
+---
+
+## 6. Layout, Spacing & Motion
+
+- **Base Grid**: `4` DIP spacing unit (`t.Spacing = 4` comfortable, `2` compact).
+- **Horizontal Page Margin**: `14–16` DIP on phones (`320–430` DIP); centered `ReadableMaxWidth` wrapper on foldables and tablets (`>= 600` DIP).
+- **Card Padding**: `14–16` DIP (`12` DIP compact); section vertical gap `10–12` DIP.
+- **Row Inset Dividers**: Start after the leading icon/avatar column (`66` DIP in Rooms, `60` DIP in Settings directory, `62` DIP in Documents).
+- **Motion Curves** (Web CSS): Standard state changes `150ms cubic-bezier(0.4, 0, 0.2, 1)`; entrances `ease-out`; layout grid transitions `200ms`; chat bubble pop damped spring (`0.45s`, ~8% overshoot); button press `scale(0.97–0.985)`. Respect `prefers-reduced-motion` / `c.Preferences().ReduceMotion` everywhere.
+
+---
+
+## 7. Anti-Patterns (Never Do)
+
+1. **No Royal Blue / AI Purple Chrome**: Never paint primary buttons, active tabs, underlines, unread pips, or navigation dock pills in `#1D4ED8`, neon cyan, or purple gradients.
+2. **No Cold Blue-Grey or Pitch Black Surfaces**: Never use `#F4F6F9`, Tailwind cold Slate/Gray, or pure `#000000`. Stay on Town's warm olive-ivory / warm obsidian axis.
+3. **No Pastel Rainbow Pill-Soup**: Never surround every status label with saturated colored capsules (`#EBF1FD`, `#FEECEC`, `#EAF7EE`). Use `.town-badge` (neutral fill + 6px dot).
+4. **No Oversized Floating Dock Sausages**: Never wrap bottom tabs in heavily shadowed `Radius(29)` capsules with giant solid oval active blobs or overlapping icon badges.
+5. **No Raw `44pt` Filled Compact Buttons**: Keep `44×44` DIP touch targets on the invisible outer container while rendering crisp `32–34` DIP visual toolbar buttons inside.
+6. **No Generic Overlapping Circle Avatars**: Use `20%–22%` rounded squares and clean non-overlapping `2×2` / diagonal mini-tile mosaics for group rooms.
+7. **No Colored Outer Glow Shadows**: Shadows remain faint, warm-neutral, and ground-hugging (`alpha <= 0.10` in Light).
+8. **No Monospace Dates or Shouting `700` Bold Everywhere**: Reserve monospace strictly for code, terminal output, IDs, and paths; cap ordinary UI headings at `FontWeight(600)`.
+9. **No Misaligned Stacked Segmented Controls**: Sibling inline controls (`Theme`, `Language`) must share identical widths and right/left edges.
+10. **No Hardcoded Color Literals Outside Theme**: In `mobile/`, every color belongs in `mobile/internal/theme` (enforced by `TestNoMagicColorsOutsideThemePackage`) or `TownTheme.kt` in native Android Compose.
+
+---
+
+## 8. Hybrid v2 ("Town Paper x Tactile Android") — Native Mobile Architecture
+
+Locked direction for the shared Go core (`mobile/corebridge`) + native Android Jetpack Compose rewrite (and future iOS SwiftUI client). Combines Desktop Town's flush warm-paper editorial restraint (**Town Paper**) with three high-leverage native mobile ergonomics (**Tactile Android**): swipe-to-act room rows with an ambient approval whisper bar, camera-first QR pairing with a rising sheet, and large editorial live voice captions over an Android 15 floating call dock.
+
+### 8.1 Flush Canvas & Zero Card-Soup Rules
+
+Split the Light root canvas into two explicit roles rather than boxing every list inside bordered white cards:
+
+- **`canvasFlush` (`#FDFDFC` Light / `#FFFFFF` Chat surface; `#161614` Dark)**: Primary full-bleed surface for **Rooms**, **Room Chat**, and **Live Voice**. Rows separate via `0.5dp` inset hairlines (`#ECECE6` Light / `#292925` Dark) aligned with the leading text edge (`66dp` inset in Rooms). Zero outer card borders around message streams or the Rooms list.
+- **`canvas` (`#F7F7F3` Light / `#161614` Dark)**: Reserved strictly for grouped **Settings**, modal sheets, and secondary inspection screens where white `#FFFFFF` (`#1E1E1B` Dark) containers communicate grouping.
+
+**Hybrid v2 Anti-Slop Ban List** (eliminates structural mismatches discovered against Desktop Town):
+
+1. No outer `GroupedCard` box wrapping the Rooms list or 4 stacked SaaS onboarding cards on Connect.
+2. No permanent `40dp` search field glued above the Rooms list; reveal search inline from the compact header icon.
+3. No duplicated Catch-Up label on both left and right ends of the summary strip.
+4. No single-letter colored square avatars for agents; always render the curated `.webp` animal portrait (falling back to deterministic `hash * 31` assignment).
+5. No repeated `44dp` metadata header row or always-visible bold `...` overflow button on every chat message; group consecutive same-author messages, use centered conversation time dividers, and trigger actions via long-press or swipe.
+6. No `0.75dp` stroke border on peer chat bubbles and no asymmetric `4dp` bottom-right tail on own bubbles; both use uniform `12dp` radius (peer bubbles are borderless warm stone).
+7. No always-expanded double `#1B1B18` JSON + diff slabs stacking inline inside chat approval cards; collapse command/diff details into an expandable row so `Skip` / `Approve` stay visible above the fold.
+8. No horizontal strip of 4-6 labeled composer tool chips (`Photo`, `File`, `@Mention`, `/Skill`, `Voice`, `Polish`) and no rectangular text `Send` button; replicate Desktop's icon-only circular controls.
+
+### 8.2 Bundled Visual Assets & Deterministic Agent Avatars
+
+Generated repeatably by `node mobile/scripts/sync-android-assets.mjs` into `mobile/android/app/src/main/res/`:
+
+- **24 Agent Avatars** (`apps/web/public/agent-avatars/*.webp` -> `res/drawable-nodpi/avatar_<figure>.webp`):
+  - All 24 files are `512x512` transparent `VP8X` WebP (`alpha=True`, non-animated), totaling **`404,820 B` (`395.33 KiB`)**. Native Android `minSdk = 26` decodes transparent WebP via `painterResource()` with zero extra libraries.
+  - Released under this repository's license (`NOTICE` item 2, designed by SimplexAI).
+  - Clip every portrait inside `RoundedCornerShape(percent = 20)` (`border-radius: 20%`), paint the parsed `#RRGGBB` tile background, and draw the WebP edge-to-edge (`ContentScale.Crop`). Idle avatars remain still; subtle motion presets play only when active, held, or cheering and obey system reduce-motion.
+  - **Canonical Gallery Order & Drawn Backgrounds** (matches `apps/web/src/features/rooms/members/agent-avatar.ts` and `apps/teamhub/internal/studio/projection.go` — order is hash-significant):
+    `0:panther:#3B6969`, `1:pelican:#3D618B`, `2:chameleon:#AC5E4F`, `3:dandelion:#5A7D7B`, `4:hermit_crab:#BA8C3E`, `5:polar_bear:#BA4734`, `6:giraffe:#4E6488`, `7:fox:#356B70`, `8:stingray:#35558A`, `9:kiwi:#415E4A`, `10:lavender:#576C88`, `11:moose:#3C5C44`, `12:axolotl:#4B6188`, `13:crane:#744C3B`, `14:narwhal:#317277`, `15:cotton_boll:#69898C`, `16:octopus:#7C4B56`, `17:pitcher_plant:#8B4543`, `18:zebra:#D2A356`, `19:whale:#216A7A`, `20:broccoli:#A6483D`, `21:meerkat:#4D747B`, `22:starfish:#3A629A`, `23:frog:#4A644E`.
+  - **Key Resolution & `Actor` Join**: Key formats are `figure:<name>:<RRGGBB>` and `image:<RRGGBB>`. Because `Actor` and `ActorRef` omit `avatar_key`, `mobile/corebridge` must join `actor.id` against loaded `TenantAgent` records (`avatar_key`, `avatar_image_url`) and fall back to unsigned 32-bit rolling hash `hash = (hash * 31 + leadingUtf16Unit) >>> 0` modulo `24` seeded with `actorId` (or trimmed display name, else `"agent"`). Human actors share the same `20%` rounded-square tile with uploaded photo or 1-2 uppercase initials over 5 muted status tints using the same `hash * 31` rule.
+- **Brand & Adaptive Launcher Assets**:
+  - `drawable-nodpi/linger_brand_mark.png` from `apps/assets/logo/linux/256x256/linger.png` (in-app tile replacing hand-drawn `IconBrandMark`).
+  - `mipmap-anydpi-v26/ic_launcher.xml` & `ic_launcher_round.xml` combining `@color/ic_launcher_background` (`#102A54`) + `drawable-nodpi/ic_launcher_foreground.png` (`mobile/resources/icon-foreground.png`, inset to the `66dp` safe circle), with full-bleed `mipmap-xxxhdpi/ic_launcher.png` (`mobile/resources/icon.png`) fallback.
+  - Deep Cobalt (`#163E7A -> #0B1F42`) + Glacier White (`#F5F8FF`) + Electric Cyan (`#38BDF8`) stays strictly confined to launcher/brand marks (ignore legacy upstream amber tokens in Web CSS).
+
+### 8.3 Iconography (`@hugeicons/core-free-icons`, Not `lucide-react`)
+
+Desktop Web uses **`@hugeicons/core-free-icons`** across 303 source files; `lucide-react` is restricted to 2 legacy runtime activity views by `apps/web/src/test/architecture-boundaries.test.ts`.
+
+- **Optical Stroke Rule** (`apps/web/src/components/ui/icon.tsx`): `strokeWidth = size >= 20 ? 1.5 : 2` on a `24x24` viewport with round caps and round joins.
+- **Android Packaging**: `mobile/scripts/sync-android-assets.mjs` exports curated icons directly from `apps/web/node_modules/@hugeicons/core-free-icons` into `res/drawable/ic_town_*.xml` (`24dp` viewport, `android:strokeColor="#FF000000"`, converting SVG `<circle>`/`<rect>`/`<line>` primitives to `pathData`). Compose renders them via `Icon(painterResource(R.drawable.ic_town_*), tint = ...)` so theme tinting works cleanly without hand-drawn coordinate paths.
+
+### 8.4 Typography & Android CJK Font Strategy
+
+- **Primary Stack**: **Geist Variable** (Latin + Latin-Ext `.ttf` subset, `SIL OFL 1.1`, already listed in `NOTICE` item 5; ~60-85 KiB compressed APK delta) paired with Android's built-in **OS `Noto Sans CJK`** fallback (`minSdk = 26` natively supports OpenType `FontVariation.Settings`).
+- **Calibrated Variable Weights**: Map Compose weights to Web's axis: `Normal = 400`, `Medium = 470`, `SemiBold = 580`, `Bold = 640`. Never synthesize fake bold. On mixed Latin + CJK runs, verify API 26-35 fallback selects true CJK `Regular`/`Medium` strokes and set `PlatformTextStyle(includeFontPadding = false)` on chat bubbles, chips, and badges.
+- **Locale & Offline Rules**: **Never** bundle `Noto Sans SC` (~4.9 MiB woff2 / ~10-18 MiB TTF) on Android — system `/system/fonts/` already ships locale-aware `NotoSansCJK` (`zh-Hans`, `zh-Hant`, `ja`, `ko`). **Never** rely on Google Play Services Downloadable Fonts (fails offline and on non-GMS devices).
+- **Display & Tabular Numerals**: Apply `fontFeatureSettings = "tnum"` on timestamps, unread counters, and telemetry metrics. Reserve `FontFamily.Monospace` strictly for code, diffs, terminal output, commands, and IDs. Optional Roboto Slab Variable (Latin subset, Apache 2.0) is restricted to rare editorial display headings.
+- **Font Conversion Command** (when refreshing `res/font/geist_variable.ttf` from upstream `woff2`):
+  ```bash
+  # Requires Python fonttools[woff] (or homebrew woff2)
+  python3 -c "from fontTools.ttLib import TTFont; f = TTFont('apps/web/node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2'); f.flavor = None; f.save('mobile/android/app/src/main/res/font/geist_variable.ttf')"
+  # Or merge latin + latin-ext from vercel/geist-font Geist[wght].ttf with pyftsubset:
+  # pyftsubset Geist[wght].ttf --unicodes="U+0000-00FF,U+0100-024F,U+2000-206F,U+2190-21FF" --layout-features="kern,liga,tnum" --output-file=mobile/android/app/src/main/res/font/geist_variable.ttf
+  ```
+  Until `res/font/geist_variable.ttf` is generated in an environment with `fontTools` or `woff2_decompress`, `TownTheme` cleanly defaults `sansFamily` to `FontFamily.SansSerif` (`Roboto` + `Noto Sans CJK`).
+
+### 8.5 Locked Screen Structural Contracts (Hybrid v2)
+
+| Screen               | Surface                        | Core Structural Contract                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Rooms**            | `canvasFlush`                  | Airy top header (`22-24sp` SemiBold + quiet online dot + inline search & compose icon buttons). 5 underline filter links (`All`, `Unread`, `Working`, `Direct`, `Groups`, `1.5-2dp` active ink underline). Quiet 1-line Catch-Up whisper row. Full-bleed flush rows with `0.5dp` text-edge inset hairlines, real `.webp` portraits (`20%` rounded square; non-overlapping `2x2` / diagonal mini-WebP clusters for group rooms). Native **`SwipeToDismissBox`** left-swipe reveal (`Pin`, `Mark read`). Subtle **floating ambient approval whisper strip** docked above the bottom bar whenever a decision awaits action (`Agent waiting · command >`). Classic flush **5-tab hairline bottom bar** (`Rooms`, `Live`, `Work`, `Library`, `More`) with quiet `3.6dp` active indicator dot (zero badge circles occluding icon strokes).                                                                                                                                                                                                                                                                                                      |
+| **Room Chat**        | `#FFFFFF` / `#161614`          | Flush header (`Back` + compact room avatar + title + member count + voice & overflow icons). Centered quiet conversation time dividers. 2-column message grid (`32-36dp` avatar track), consecutive same-author grouping, regular/medium (`400-470`) author labels, long-press/swipe message actions (no persistent `...`). **Borderless** warm stone peer bubbles (`#F4F4F0` / `#23231F`), warm ink own bubbles (`#1A1A16` / `#E8E7E2`) with `@mention` tint, uniform `12dp` radius, `8dp x 12dp` padding. Inline **approval row**: `CardPrompt` + single warm hairline `CardBox` with amber `6dp` status dot, 1-line summary, **collapsible command/diff preview** (`AnimatedVisibility`), and calm paired `Skip` / `Approve` actions above the fold. **Desktop-minimal floating composer** (`16dp` radius, `1dp` border): borderless multiline input, left `32dp` circular `+` button (opens photo/file/mention/skill sheet; typing `@`/`/` triggers inline pickers) + optional globe button, right mic + dark circular live-waveform button swapping to solid-ink `32dp` circular `ArrowUp` send button when draft/attachments exist. |
+| **Connect**          | Dark viewfinder + Sheet        | Upper half: calm dark **camera-first QR viewfinder** (`QRScannerPlugin.kt` CameraX + ZXing, no GMS dependency) with rounded corner brackets, single whisper prompt, and `linger_brand_mark.png` pill. Lower half: rising borderless **`ModalBottomSheet`** (`#FFFFFF` / `#1E1E1B`) showing single clean nearby host row (`Studio Mac`, `LAN · TLS 1.3`, one-tap `Pair`), quiet flush rows for `6-digit Pairing Code`, `Tailscale / Manual URL`, and `Direct Login`, plus compact aligned `Theme` and `Language` switches.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **Live Voice**       | `canvasFlush`                  | Centered large agent `.webp` portrait (`20%` rounded square) framed by 3 whisper-thin warm concentric acoustic rings (`1dp` hairlines) and fine botanical Lake-green hairline waveform (`#3D7D63` / `#7FC9A9`). Frameless **large editorial live captions** (dimmed prior user line + crisp 2-line active agent caption; zero card box). Compact **Android 15 floating call dock** at bottom (`Mute`, `Speaker`, `Captions` tactile round controls + wide `#D42734` horizontal-handset `End` pill).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| **Live & Terminals** | `canvasFlush` / Obsidian plate | Same flush Town Paper list grammar for pending approvals and running tasks (amber `6dp` dot for blocked/waiting). Dedicated warm obsidian terminal plate (`#1B1B18` Light / `#11110F` Dark, `#2E2E2A` border, `#ECEBE5` ink) with tactile keycaps (`Enter`, `Esc`, arrows, `y`, `n`, `Ctrl+C`) inside `44x44dp` outer hit targets.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+
+### 8.6 Jetpack Compose `TownTheme` Token Mapping
+
+Expose immutable semantic providers via `CompositionLocalProvider` (`LocalTownColors`, `LocalTownTypography`, `LocalTownShapes`, `LocalTownSpacing`) accessed through `TownTheme.{colors,typography,shapes,spacing}`:
+
+- **Disable Material You Dynamic Color**: Never call `dynamicLightColorScheme()` or `dynamicDarkColorScheme()` — wallpaper tinting introduces purple/pink/teal UI chrome that breaks Town's achromatic ink-on-paper philosophy.
+- **Wrap `MaterialTheme` Only as an Override Shield**: Map `primary` -> `ink` (`#1A1A16` / `#E8E7E2`), `onPrimary` -> `onPrimary` (`#FFFFFF` / `#161614`), `secondary` / `surfaceVariant` -> `surfaceMuted` (`#F0F0EA` / `#262622`), `background` -> `canvas`, `surface` -> `surface`, `outline` -> `border`, `outlineVariant` -> `divider`, `error` -> `danger`, and **`surfaceTint = Color.Transparent`** (kills M3 tonal elevation wash on `Surface`, `ModalBottomSheet`, and `Dialog`).
+- **Override M3 Shapes**: `extraSmall = 4.dp` (`badge`), `small = 6.dp` (`thumb`), `medium = 8.dp` (`control`), `large = 12.dp` (`card` / chat bubble), `extraLarge = 16.dp` (`composer` / sheet / dialog). Never inherit M3's `28.dp` dialogs or full-pill defaults.
+- **Quiet Ripples**: Provide `LocalRippleConfiguration` tinted with `colors.ink` at low alpha (`pressed = 0.06f`, `focused/dragged = 0.08f`, `hovered = 0.04f`).
+- **Web HSL vs Mobile AA Hex Split**: Keep `dot` roles aligned to raw `visual-theme.css` hues (`dangerDot = #C6370C / #F06542`, `infoDot = #0975CE / #47A7F5`, `successDot = #437128 / #75BE55`, `warningDot = #C77B00 / #FAB22E`) and pair them with AA-calibrated foreground text roles (`danger = #B8320A / #F47453`, `info = #0969B8 / #58B2FA`, `success = #3A6622 / #7BC45A`, `warning = #8F5400 / #FAB22E`, `inkMuted = #66655B / #A3A29A`). Include all 11 botanical swatches in `TownNaturePalette` (restoring `Butter = #857200`).
+- **Edge-to-Edge Window Theme**: Pair `ComponentActivity.enableEdgeToEdge()` with `Theme.LingerX` (`res/values/themes.xml` + `res/values-night/themes.xml`, inheriting `android:Theme.Material[.Light].NoActionBar`, transparent status/navigation bars, and `@color/town_canvas_flush` window background to prevent cold-start flashes).

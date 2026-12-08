@@ -1,0 +1,1695 @@
+package corebridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/deeplink"
+	"github.com/oldwinter/linger/mobile/internal/discovery"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
+	"github.com/oldwinter/linger/mobile/internal/state"
+	"github.com/oldwinter/linger/mobile/internal/updater"
+	"github.com/oldwinter/linger/mobile/internal/voice"
+)
+
+const defaultDispatchTimeout = 30 * time.Second
+
+// Runtime owns one isolated AppStore and host-adapter lifecycle inside the process.
+type Runtime struct {
+	cfg       StartConfig
+	host      HostBridge
+	cfgStore  *config.Store
+	store     *state.AppStore
+	pushProv  *hostPushProvider
+	media     *mediaCache
+	coalescer *notifyCoalescer
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
+	mu         sync.RWMutex
+	closed     bool
+	systemDark bool
+	osLocale   string
+	httpClient *http.Client
+	demo       *demoState
+	stopOnce   sync.Once
+}
+
+// Start boots the Linger shared Go core from JSON StartConfig and attaches host.
+func Start(cfgJSON []byte, host HostBridge) (*Runtime, error) {
+	return StartWithOptions(cfgJSON, host, StartOptions{})
+}
+
+// StartWithOptions boots the core with optional Go-side test/embedding hooks.
+func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runtime, error) {
+	var cfg StartConfig
+	if len(strings.TrimSpace(string(cfgJSON))) > 0 {
+		if err := json.Unmarshal(cfgJSON, &cfg); err != nil {
+			return nil, fmt.Errorf("corebridge: parse start config: %w", err)
+		}
+	}
+	dataDir := strings.TrimSpace(cfg.DataDir)
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
+	if cacheDir == "" && dataDir != "" {
+		cacheDir = filepath.Join(dataDir, "cache")
+	}
+	if dataDir != "" {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return nil, fmt.Errorf("corebridge: create data dir: %w", err)
+		}
+	}
+
+	var prefsBackend config.PreferencesBackend
+	if cfg.UseHostPrefs && host != nil {
+		prefsBackend = hostPrefsBackend{host: host}
+	} else if dataDir != "" {
+		prefsBackend = config.NewFilePreferencesBackend(filepath.Join(dataDir, "preferences.json"))
+	} else {
+		prefsBackend = config.NewMemoryPreferencesBackend()
+	}
+
+	var secretsBackend config.SecretsBackend
+	if host != nil {
+		secretsBackend = hostSecretsBackend{host: host}
+	} else {
+		secretsBackend = config.NewMemorySecretsBackend()
+	}
+
+	cfgStore := config.NewStore(prefsBackend, secretsBackend)
+
+	appVersion := strings.TrimSpace(cfg.AppVersion)
+	if appVersion != "" {
+		updater.SetRuntimeVersionFunc(func() string { return appVersion })
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	rt := &Runtime{
+		cfg:        cfg,
+		host:       host,
+		cfgStore:   cfgStore,
+		pushProv:   newHostPushProvider(host),
+		media:      newMediaCache(cacheDir),
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		systemDark: cfg.IsDark,
+		osLocale:   strings.TrimSpace(cfg.Locale),
+	}
+	if cfg.DemoMode {
+		rt.demo = newDemoState()
+	}
+
+	rt.coalescer = newNotifyCoalescer(opts.CoalesceWindow, func(rev uint64, dirty []string) {
+		rt.emitEvent(EventEnvelope{
+			Type:  "snapshot.changed",
+			Rev:   rev,
+			Dirty: dirty,
+		})
+	})
+
+	i18n.SetSystemLocaleFunc(func() string {
+		rt.mu.RLock()
+		loc := rt.osLocale
+		rt.mu.RUnlock()
+		return loc
+	})
+	initPrefs := cfgStore.Preferences()
+	i18n.SetPreference(initPrefs.Language)
+
+	updPlatform := hostUpdaterPlatform{
+		host:        host,
+		appVersion:  appVersion,
+		versionCode: cfg.VersionCode,
+		cacheDir:    cacheDir,
+	}
+	updMgr := updater.NewManager(updater.Options{
+		Platform: updPlatform,
+		CacheDir: cacheDir,
+		LoadPrefs: func() config.UpdatePreferences {
+			return cfgStore.Preferences().Updates
+		},
+		SavePrefs: func(u config.UpdatePreferences) error {
+			p := cfgStore.Preferences()
+			p.Updates = u
+			return cfgStore.SetPreferences(p)
+		},
+		OnChange: func(_ updater.Snapshot) {
+			rt.coalescer.MarkDirty("core", "settings")
+		},
+	})
+
+	var progressNotifier pushbridge.AndroidProgressNotifier
+	if host != nil && strings.EqualFold(strings.TrimSpace(cfg.Platform), "android") {
+		progressNotifier = hostAndroidProgressNotifier{host: host}
+	}
+
+	rt.store = state.NewAppStore(state.Options{
+		ConfigStore:             cfgStore,
+		DataDir:                 dataDir,
+		CacheOpener:             opts.CacheOpener,
+		Updater:                 updMgr,
+		PushProvider:            rt.pushProv,
+		AndroidProgressNotifier: progressNotifier,
+		OnNotify: func() {
+			rt.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
+		},
+		OnNavigate: func(tab int, path string) {
+			rt.emitEvent(EventEnvelope{
+				Type: "nav.replace",
+				Rev:  rt.coalescer.Rev(),
+				Data: map[string]any{
+					"tab":  tab,
+					"path": path,
+				},
+			})
+		},
+		OnHTTPClientReady: func(client *http.Client) {
+			rt.mu.Lock()
+			rt.httpClient = client
+			rt.mu.Unlock()
+		},
+		OnHapticsChanged: func(enabled bool) {
+			rt.emitEvent(EventEnvelope{
+				Type: "haptics.changed",
+				Rev:  rt.coalescer.Rev(),
+				Data: map[string]any{"enabled": enabled},
+			})
+		},
+	})
+
+	rt.store.SetOnThemeChanged(func(pref config.ThemePreference) {
+		rt.emitEvent(EventEnvelope{
+			Type: "theme.changed",
+			Rev:  rt.coalescer.Rev(),
+			Data: map[string]any{"theme": pref},
+		})
+	})
+	rt.store.SetOnLanguageChanged(func(pref config.LanguagePreference) {
+		resolved := i18n.ActiveLocale()
+		rt.emitEvent(EventEnvelope{
+			Type: "locale.changed",
+			Rev:  rt.coalescer.Rev(),
+			Data: map[string]any{
+				"preference": pref,
+				"locale":     resolved,
+			},
+		})
+	})
+
+	if cfg.StartDiscovery && !cfg.DemoMode {
+		rt.store.StartDiscovery(baseCtx)
+	}
+	if !cfg.DemoMode {
+		rt.store.StartPushBridge()
+		if cfg.AutoConnect {
+			if ah, ok := cfgStore.ActiveHost(); ok {
+				go func(hostID string) {
+					_ = rt.store.ConnectHost(baseCtx, hostID)
+				}(ah.ID)
+			}
+		}
+	}
+
+	return rt, nil
+}
+
+// Stop gracefully shuts down all goroutines, streams, timers, and storage handles.
+func (r *Runtime) Stop() error {
+	if r == nil {
+		return nil
+	}
+	r.stopOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		r.mu.Unlock()
+
+		r.baseCancel()
+		if r.coalescer != nil {
+			r.coalescer.Close()
+		}
+		if r.store != nil {
+			if upd := r.store.Updater(); upd != nil {
+				upd.Close()
+			}
+			r.store.StopDiscovery()
+			r.store.StopPushBridge()
+			r.store.Close()
+		}
+	})
+	return nil
+}
+
+// Store returns the underlying state.AppStore for Go-level integration tests.
+func (r *Runtime) Store() *state.AppStore {
+	if r == nil {
+		return nil
+	}
+	return r.store
+}
+
+func (r *Runtime) emitEvent(ev EventEnvelope) {
+	if r == nil || r.host == nil {
+		return
+	}
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return
+	}
+	if raw := marshalEvent(ev); len(raw) > 0 {
+		r.host.OnEvent(raw)
+	}
+}
+
+// Dispatch executes one JSON ActionRequest against the core runtime and always
+// returns a valid JSON ActionResponse envelope.
+func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
+	if r == nil {
+		return r.encodeActionErr("", "NOT_STARTED", "corebridge runtime is nil"), errors.New("corebridge: runtime is nil")
+	}
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return r.encodeActionErr("", "STOPPED", "corebridge runtime is stopped"), errors.New("corebridge: runtime is stopped")
+	}
+
+	var req ActionRequest
+	if err := json.Unmarshal(actionJSON, &req); err != nil {
+		return r.encodeActionErr("", "INVALID_JSON", err.Error()), err
+	}
+	req.Type = strings.TrimSpace(req.Type)
+	if req.Type == "" {
+		err := errors.New("corebridge: action type is required")
+		return r.encodeActionErr(req.ID, "INVALID_ACTION", err.Error()), err
+	}
+
+	ctx, cancel := context.WithTimeout(r.baseCtx, defaultDispatchTimeout)
+	defer cancel()
+
+	data, code, err := r.dispatchAction(ctx, req.Type, req.Payload)
+	if err != nil {
+		if code == "" {
+			code = classifyErrorCode(err)
+		}
+		return r.encodeActionErr(req.ID, code, err.Error()), err
+	}
+	rev := r.coalescer.Rev()
+	out, mErr := json.Marshal(ActionResponse{
+		V:    SchemaVersion,
+		ID:   req.ID,
+		OK:   true,
+		Rev:  rev,
+		Data: data,
+	})
+	if mErr != nil {
+		return r.encodeActionErr(req.ID, "MARSHAL_ERROR", mErr.Error()), mErr
+	}
+	return out, nil
+}
+
+func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload json.RawMessage) (any, string, error) {
+	switch actionType {
+	// --- Demo mode toggle / seeding ---
+	case "demo.enable":
+		r.mu.Lock()
+		if r.demo == nil {
+			r.demo = newDemoState()
+		}
+		r.mu.Unlock()
+		r.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
+		return map[string]any{"demo_mode": true}, "", nil
+
+	case "demo.disable":
+		r.mu.Lock()
+		r.demo = nil
+		r.mu.Unlock()
+		r.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
+		return map[string]any{"demo_mode": false}, "", nil
+
+	// --- Lifecycle ---
+	case "lifecycle.setOnline":
+		var p struct {
+			Online bool `json:"online"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.store.SetOnline(p.Online)
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"online": p.Online}, "", nil
+
+	case "lifecycle.setSuspended":
+		var p struct {
+			Suspended bool `json:"suspended"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.store.SetSuspended(p.Suspended)
+		if !p.Suspended {
+			if upd := r.store.Updater(); upd != nil {
+				go upd.OnAppResumed(r.baseCtx)
+			}
+		}
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"suspended": p.Suspended}, "", nil
+
+	case "lifecycle.setLocale":
+		var p struct {
+			Locale string `json:"locale"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.mu.Lock()
+		r.osLocale = strings.TrimSpace(p.Locale)
+		r.mu.Unlock()
+		changed, resolved := i18n.RefreshSystemLocale(p.Locale)
+		if changed {
+			r.coalescer.MarkDirty("core", "settings")
+		}
+		return map[string]any{"changed": changed, "locale": resolved}, "", nil
+
+	case "lifecycle.setSystemDark":
+		var p struct {
+			IsDark bool `json:"is_dark"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.mu.Lock()
+		r.systemDark = p.IsDark
+		r.mu.Unlock()
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"is_dark": p.IsDark}, "", nil
+
+	case "lifecycle.openUrl":
+		var p struct {
+			URL string `json:"url"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		link, err := deeplink.Parse(p.URL)
+		if err != nil {
+			return nil, "INVALID_DEEP_LINK", err
+		}
+		if link.Kind == deeplink.KindPair {
+			r.store.SetPendingPairURI(link.RawURI)
+		} else {
+			r.store.SetPendingDeepLink(link.RawURI)
+		}
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"kind": link.Kind, "raw_uri": link.RawURI}, "", nil
+
+	case "lifecycle.consumePendingPairUri":
+		uri := r.store.ConsumePendingPairURI()
+		return map[string]any{"uri": uri}, "", nil
+
+	case "lifecycle.consumePendingDeepLink":
+		uri := r.store.ConsumePendingDeepLink()
+		return map[string]any{"uri": uri}, "", nil
+
+	case "lifecycle.setBiometricLocked":
+		var p struct {
+			Locked bool `json:"locked"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.store.SetBiometricLocked(p.Locked)
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"locked": p.Locked}, "", nil
+
+	case "lifecycle.setActiveTab":
+		var p struct {
+			Tab int `json:"tab"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.store.SetActiveTab(p.Tab)
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"active_tab": p.Tab}, "", nil
+
+	case "lifecycle.clearError":
+		r.store.ClearTransientError()
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"cleared": true}, "", nil
+
+	// --- Discovery ---
+	case "discovery.start":
+		r.store.StartDiscovery(r.baseCtx)
+		return map[string]any{"started": true}, "", nil
+
+	case "discovery.stop":
+		r.store.StopDiscovery()
+		return map[string]any{"stopped": true}, "", nil
+
+	// --- Pairing & Auth ---
+	case "pair.withUri":
+		var p struct {
+			URI            string `json:"uri"`
+			AllowPlainHTTP bool   `json:"allow_plain_http"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.disableDemoIfActive()
+		if _, rErr := discovery.ParseRelayPairingURI(p.URI); rErr == nil {
+			host, err := r.store.PairWithRelayURI(ctx, p.URI)
+			if err != nil {
+				return nil, "", err
+			}
+			r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
+			return map[string]any{"host": host, "mode": "relay"}, "", nil
+		}
+		host, err := r.store.PairWithURI(ctx, p.URI, p.AllowPlainHTTP)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
+		return map[string]any{"host": host, "mode": "companion"}, "", nil
+
+	case "pair.withRelayUri":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.disableDemoIfActive()
+		host, err := r.store.PairWithRelayURI(ctx, p.URI)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
+		return map[string]any{"host": host}, "", nil
+
+	case "pair.probePin":
+		var p struct {
+			BaseURL        string `json:"base_url"`
+			AllowPlainHTTP bool   `json:"allow_plain_http"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		res, err := r.store.ProbePINHost(ctx, p.BaseURL, p.AllowPlainHTTP)
+		if err != nil {
+			return nil, "", err
+		}
+		return res, "", nil
+
+	case "pair.withPin":
+		var p struct {
+			BaseURL        string `json:"base_url"`
+			PIN            string `json:"pin"`
+			ConfirmedFP    string `json:"confirmed_fp"`
+			AllowPlainHTTP bool   `json:"allow_plain_http"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.disableDemoIfActive()
+		host, err := r.store.PairWithPIN(ctx, p.BaseURL, p.PIN, p.ConfirmedFP, p.AllowPlainHTTP)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
+		return map[string]any{"host": host}, "", nil
+
+	case "auth.loginDirect":
+		var p struct {
+			URL            string `json:"url"`
+			Email          string `json:"email"`
+			Password       string `json:"password"`
+			AllowPlainHTTP bool   `json:"allow_plain_http"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.disableDemoIfActive()
+		host, err := r.store.LoginDirect(ctx, p.URL, p.Email, p.Password, p.AllowPlainHTTP)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "settings")
+		return map[string]any{"host": host}, "", nil
+
+	// --- Host lifecycle ---
+	case "host.connect":
+		var p struct {
+			HostID string `json:"host_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if r.hasDemo() && p.HostID == demoHostID {
+			r.coalescer.MarkDirty("core", "hosts", "rooms")
+			return map[string]any{"connected": true, "demo": true}, "", nil
+		}
+		r.disableDemoIfActive()
+		if err := r.store.ConnectHost(ctx, p.HostID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
+		return map[string]any{"connected": true}, "", nil
+
+	case "host.reconnect":
+		if r.hasDemo() {
+			return map[string]any{"connected": true, "demo": true}, "", nil
+		}
+		if err := r.store.ReconnectActiveHost(ctx); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "rooms", "live")
+		return map[string]any{"connected": true}, "", nil
+
+	case "host.disconnect":
+		r.store.Disconnect()
+		r.coalescer.MarkDirty("core")
+		return map[string]any{"disconnected": true}, "", nil
+
+	case "host.refresh":
+		if r.hasDemo() {
+			return map[string]any{"refreshed": true, "demo": true}, "", nil
+		}
+		if err := r.store.RefreshActiveHost(ctx); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "settings")
+		return map[string]any{"refreshed": true}, "", nil
+
+	case "host.probe":
+		var p struct {
+			HostID string `json:"host_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		res := r.store.ProbeSavedHost(ctx, p.HostID)
+		r.coalescer.MarkDirty("diagnostics", "hosts")
+		return toHostProbeDTO(res), "", nil
+
+	case "host.probeAll":
+		results := r.store.ProbeAllSavedHosts(ctx)
+		out := make(map[string]HostProbeDTO, len(results))
+		for id, res := range results {
+			out[id] = toHostProbeDTO(res)
+		}
+		r.coalescer.MarkDirty("diagnostics", "hosts")
+		return out, "", nil
+
+	case "host.updateMeta":
+		var p struct {
+			HostID       string `json:"host_id"`
+			Name         string `json:"name"`
+			TailscaleURL string `json:"tailscale_url"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.UpdateSavedHostMeta(p.HostID, p.Name, p.TailscaleURL); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "settings")
+		return map[string]any{"updated": true}, "", nil
+
+	case "host.updateRelay":
+		var p struct {
+			HostID         string `json:"host_id"`
+			RelayURL       string `json:"relay_url"`
+			HostPublicKey  string `json:"host_public_key"`
+			PreferredRoute string `json:"preferred_route"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.UpdateSavedHostRelay(p.HostID, p.RelayURL, p.HostPublicKey, p.PreferredRoute); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "settings")
+		return map[string]any{"updated": true}, "", nil
+
+	case "host.setPreferredRoute":
+		var p struct {
+			HostID string `json:"host_id"`
+			Route  string `json:"route"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.SetHostPreferredRoute(ctx, p.HostID, p.Route); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "settings")
+		return map[string]any{"updated": true}, "", nil
+
+	case "host.rotateToken":
+		if err := r.store.RotateActiveToken(ctx); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"rotated": true}, "", nil
+
+	case "host.unpair":
+		var p struct {
+			HostID string `json:"host_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.UnpairHost(ctx, p.HostID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "settings")
+		return map[string]any{"unpaired": true}, "", nil
+
+	// --- Rooms & Chat ---
+	case "rooms.loadMessages":
+		var p struct {
+			RoomID string `json:"room_id"`
+			Older  bool   `json:"older"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if r.hasDemo() {
+			return map[string]any{"loaded": true, "room_id": p.RoomID, "demo": true}, "", nil
+		}
+		if err := r.store.LoadRoomMessages(ctx, p.RoomID, p.Older); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("room:" + p.RoomID)
+		return map[string]any{"loaded": true, "room_id": p.RoomID}, "", nil
+
+	case "rooms.sendMessage":
+		var p struct {
+			RoomID    string   `json:"room_id"`
+			Text      string   `json:"text"`
+			ReplyToID *string  `json:"reply_to_id,omitempty"`
+			UploadIDs []string `json:"upload_ids,omitempty"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if msg, ok, err := r.demoSendMessage(p.RoomID, p.Text); ok {
+			if err != nil {
+				return nil, "INVALID_PAYLOAD", err
+			}
+			r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
+			return map[string]any{"message": msg}, "", nil
+		}
+		msg, err := r.store.SendMessage(ctx, p.RoomID, p.Text, p.ReplyToID, p.UploadIDs)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
+		return map[string]any{"message": msg}, "", nil
+
+	case "rooms.setDraft":
+		var p struct {
+			RoomID string `json:"room_id"`
+			Text   string `json:"text"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.store.SetDraft(p.RoomID, p.Text)
+		if d := r.demoRef(); d != nil {
+			d.setDraft(p.RoomID, p.Text)
+		}
+		return map[string]any{"room_id": p.RoomID, "seq": r.store.DraftSeq(p.RoomID)}, "", nil
+
+	case "rooms.markRead":
+		var p struct {
+			RoomID string `json:"room_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if d := r.demoRef(); d != nil {
+			d.markRead(p.RoomID)
+			r.coalescer.MarkDirty("core", "rooms", "room:"+p.RoomID)
+			return map[string]any{"marked": true, "demo": true}, "", nil
+		}
+		if err := r.store.MarkRoomRead(ctx, p.RoomID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "rooms", "room:"+p.RoomID)
+		return map[string]any{"marked": true}, "", nil
+
+	case "rooms.markAllRead":
+		if d := r.demoRef(); d != nil {
+			d.markAllRead()
+			r.coalescer.MarkDirty("core", "rooms")
+			return map[string]any{"marked_all": true, "demo": true}, "", nil
+		}
+		if err := r.store.MarkAllRoomsRead(ctx); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "rooms")
+		return map[string]any{"marked_all": true}, "", nil
+
+	case "rooms.togglePin":
+		var p struct {
+			RoomID string `json:"room_id"`
+			Pinned bool   `json:"pinned"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if d := r.demoRef(); d != nil {
+			d.togglePin(p.RoomID, p.Pinned)
+			r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
+			return map[string]any{"pinned": p.Pinned, "demo": true}, "", nil
+		}
+		if err := r.store.ToggleRoomPin(ctx, p.RoomID, p.Pinned); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
+		return map[string]any{"pinned": p.Pinned}, "", nil
+
+	case "rooms.setParticipation":
+		var p struct {
+			RoomID string `json:"room_id"`
+			Status string `json:"status"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.SetRoomParticipation(ctx, p.RoomID, p.Status); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
+		return map[string]any{"updated": true}, "", nil
+
+	case "rooms.create":
+		var p struct {
+			Name        string   `json:"name"`
+			Description string   `json:"description"`
+			MemberIDs   []string `json:"member_ids"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		room, err := r.store.CreateRoom(ctx, p.Name, p.Description, p.MemberIDs)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("rooms")
+		return map[string]any{"room": room}, "", nil
+
+	case "rooms.openDirect":
+		var p struct {
+			PeerActorID string `json:"peer_actor_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		room, err := r.store.OpenDirectRoom(ctx, p.PeerActorID)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("rooms")
+		return map[string]any{"room": room}, "", nil
+
+	case "rooms.decideCard":
+		var p struct {
+			RoomID     string              `json:"room_id"`
+			DecisionID string              `json:"decision_id"`
+			Request    api.DecisionRequest `json:"request"`
+			Decision   string              `json:"decision,omitempty"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if p.Request.Decision == "" && p.Decision != "" {
+			p.Request.Decision = p.Decision
+		}
+		if d := r.demoRef(); d != nil {
+			msg, err := d.decideCard(p.RoomID, p.DecisionID, p.Request.Decision)
+			if err != nil {
+				return nil, "NOT_FOUND", err
+			}
+			r.coalescer.MarkDirty("core", "rooms", "live", "room:"+p.RoomID)
+			return map[string]any{"message": msg, "demo": true}, "", nil
+		}
+		msg, err := r.store.DecideCard(ctx, p.RoomID, p.DecisionID, p.Request)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "rooms", "live", "room:"+p.RoomID)
+		return map[string]any{"message": msg}, "", nil
+
+	// --- Inbox / Live / Runs ---
+	case "inbox.refresh":
+		if r.hasDemo() {
+			return map[string]any{"refreshed": true, "demo": true}, "", nil
+		}
+		if err := r.store.RefreshNeedsYouInbox(ctx); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "live")
+		return map[string]any{"refreshed": true}, "", nil
+
+	case "inbox.snooze":
+		var p struct {
+			ItemKind     string    `json:"item_kind"`
+			ItemID       string    `json:"item_id"`
+			SnoozedUntil time.Time `json:"snoozed_until"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.SnoozeNeedsYouItem(ctx, p.ItemKind, p.ItemID, p.SnoozedUntil); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "live")
+		return map[string]any{"snoozed": true}, "", nil
+
+	case "inbox.unsnooze":
+		var p struct {
+			ItemKind string `json:"item_kind"`
+			ItemID   string `json:"item_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.UnsnoozeNeedsYouItem(ctx, p.ItemKind, p.ItemID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "live")
+		return map[string]any{"unsnoozed": true}, "", nil
+
+	case "inbox.replyTerminal":
+		var p struct {
+			Item api.NeedsYouInboxHerdrTerminalItem `json:"item"`
+			Text string                             `json:"text"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if d := r.demoRef(); d != nil {
+			d.replyTerminal(p.Item.ID)
+			r.coalescer.MarkDirty("core", "live")
+			return map[string]any{"sent": true, "demo": true}, "", nil
+		}
+		if err := r.store.ReplyBlockedTerminal(ctx, p.Item, p.Text); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "live")
+		return map[string]any{"sent": true}, "", nil
+
+	case "runs.syncPresentation":
+		var p struct {
+			RoomID string `json:"room_id"`
+			RunID  string `json:"run_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.SyncRunPresentation(ctx, p.RoomID, p.RunID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("run:" + p.RunID)
+		return map[string]any{"synced": true}, "", nil
+
+	case "runs.cancel":
+		var p struct {
+			RoomID string `json:"room_id"`
+			RunID  string `json:"run_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.CancelRun(ctx, p.RoomID, p.RunID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("live", "room:"+p.RoomID)
+		return map[string]any{"canceled": true}, "", nil
+
+	case "runs.cancelTask":
+		var p struct {
+			RoomID string `json:"room_id"`
+			TaskID string `json:"task_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.CancelBackgroundTask(ctx, p.RoomID, p.TaskID); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("live", "room:"+p.RoomID)
+		return map[string]any{"canceled": true}, "", nil
+
+	// --- Local search & authenticated media ---
+	case "search.query":
+		var p struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		cs := r.store.Cache()
+		if cs == nil {
+			return map[string]any{"results": []cache.SearchResult{}}, "", nil
+		}
+		hits, err := cs.Search(ctx, p.Query, p.Limit)
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]any{"results": hits}, "", nil
+
+	case "media.fetch":
+		var p struct {
+			URL          string `json:"url"`
+			ForceRefresh bool   `json:"force_refresh"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		client := r.authenticatedHTTPClient()
+		snap := r.store.Snapshot()
+		res, err := r.media.fetch(ctx, client, snap.ActiveEndpoint, p.URL, p.ForceRefresh)
+		if err != nil {
+			return nil, "", err
+		}
+		return res, "", nil
+
+	// --- Voice signaling & policy (native livekit-android / livekit-client-swift handles media) ---
+	case "voice.prepareSession":
+		var p struct {
+			RoomID  string `json:"room_id"`
+			Purpose string `json:"purpose"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		purpose := voice.NormalizePurpose(p.Purpose)
+		if r.hasDemo() {
+			return VoicePreparedSessionDTO{
+				Allowed:        true,
+				SessionID:      "vs_demo_1",
+				RoomID:         p.RoomID,
+				Purpose:        purpose,
+				Endpoint:       "wss://demo.livekit.invalid",
+				Token:          "demo-preview-token",
+				Generation:     1,
+				ExpiresAt:      time.Now().UTC().Add(15 * time.Minute),
+				ReplyTrackName: api.VoiceLiveReplyTrackName,
+				DataTopic:      api.VoiceLiveDataTopic,
+				Demo:           true,
+			}, "", nil
+		}
+		client := r.store.Client()
+		snap := r.store.Snapshot()
+		if client == nil || snap.TenantID == "" {
+			return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before starting voice")
+		}
+		pol, err := client.GetVoiceMediaPolicyC2(ctx, snap.TenantID)
+		if err != nil {
+			return nil, "", err
+		}
+		decision := voice.EvaluatePolicy(&pol, purpose)
+		if !decision.Allowed {
+			return VoicePreparedSessionDTO{
+				Allowed:         false,
+				PolicyReason:    string(decision.Reason),
+				FallbackPurpose: decision.FallbackPurpose,
+				RoomID:          p.RoomID,
+				Purpose:         decision.Purpose,
+				ReplyTrackName:  api.VoiceLiveReplyTrackName,
+				DataTopic:       api.VoiceLiveDataTopic,
+			}, "", nil
+		}
+		sess, err := client.CreateVoiceSession(ctx, p.RoomID, decision.Purpose)
+		if err != nil {
+			return nil, "", err
+		}
+		cred, err := client.CreateVoiceSessionCredential(ctx, sess.ID)
+		if err != nil {
+			_ = func() error { _, cErr := client.CloseVoiceSession(context.Background(), sess.ID); return cErr }()
+			return nil, "", err
+		}
+		if err := voice.ValidateLiveKitEndpoint(cred.Endpoint, snap.ActiveEndpoint); err != nil {
+			_, _ = client.CloseVoiceSession(context.Background(), sess.ID)
+			return nil, "INVALID_LIVEKIT_ENDPOINT", err
+		}
+		return VoicePreparedSessionDTO{
+			Allowed:        true,
+			SessionID:      sess.ID,
+			RoomID:         p.RoomID,
+			Purpose:        decision.Purpose,
+			Endpoint:       cred.Endpoint,
+			Token:          cred.Credential,
+			Generation:     cred.Generation,
+			ExpiresAt:      cred.ExpiresAt,
+			ReplyTrackName: api.VoiceLiveReplyTrackName,
+			DataTopic:      api.VoiceLiveDataTopic,
+		}, "", nil
+
+	case "voice.refreshToken":
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		client := r.store.Client()
+		if client == nil {
+			return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+		}
+		cred, err := client.CreateVoiceSessionCredential(ctx, p.SessionID)
+		if err != nil {
+			return nil, "", err
+		}
+		return cred, "", nil
+
+	case "voice.endSession":
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if r.hasDemo() {
+			return map[string]any{"closed": true, "demo": true}, "", nil
+		}
+		client := r.store.Client()
+		if client == nil {
+			return map[string]any{"closed": true}, "", nil
+		}
+		sess, err := client.CloseVoiceSession(ctx, p.SessionID)
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]any{"closed": true, "session": sess}, "", nil
+
+	// --- Preferences & Cache ---
+	case "prefs.setTheme":
+		var p struct {
+			Theme string `json:"theme"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		pref := config.NormalizeThemePreference(p.Theme)
+		if err := r.store.SetThemePreference(pref); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"theme": pref}, "", nil
+
+	case "prefs.setLanguage":
+		var p struct {
+			Language string `json:"language"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		pref := config.NormalizeLanguagePreference(p.Language)
+		if err := r.store.SetLanguagePreference(pref); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"language": pref, "locale": i18n.ActiveLocale()}, "", nil
+
+	case "prefs.setHaptics":
+		var p struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.SetHapticsPreference(p.Enabled); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"enabled": p.Enabled}, "", nil
+
+	case "prefs.setBiometric":
+		var p struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.SetBiometricPreference(p.Enabled); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"enabled": p.Enabled}, "", nil
+
+	case "prefs.setComposerReturnSends":
+		var p struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.store.SetComposerReturnSends(p.Enabled)
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"enabled": p.Enabled}, "", nil
+
+	case "prefs.update":
+		var p config.AppPreferences
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		if err := r.store.UpdatePreferences(p); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings")
+		return map[string]any{"prefs": r.store.Snapshot().Prefs}, "", nil
+
+	case "cache.clear":
+		if err := r.store.ClearCache(ctx); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("core", "settings", "diagnostics")
+		return map[string]any{"cleared": true}, "", nil
+
+	// --- Push & Updater ---
+	case "push.register":
+		var p struct {
+			Firebase *pushbridge.FirebaseConfig `json:"firebase,omitempty"`
+		}
+		if len(payload) > 0 {
+			if err := decodePayload(payload, &p); err != nil {
+				return nil, "INVALID_PAYLOAD", err
+			}
+		}
+		if err := r.store.RegisterOSPush(ctx, p.Firebase); err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("settings")
+		return map[string]any{"status": r.store.Snapshot().PushStatus}, "", nil
+
+	case "push.tokenRefreshed":
+		var p struct {
+			Token string `json:"token"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		r.pushProv.emitToken(p.Token)
+		return map[string]any{"accepted": true}, "", nil
+
+	case "push.messageReceived":
+		r.pushProv.emitMessage(payload)
+		return map[string]any{"accepted": true}, "", nil
+
+	case "push.notificationOpened":
+		r.pushProv.emitOpened(payload)
+		return map[string]any{"accepted": true}, "", nil
+
+	case "push.syncGrant":
+		st, err := r.store.SyncPushGrant(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		r.coalescer.MarkDirty("settings")
+		return map[string]any{"status": st}, "", nil
+
+	case "updater.check":
+		upd := r.store.Updater()
+		if upd == nil {
+			return nil, "UNSUPPORTED", errors.ErrUnsupported
+		}
+		return upd.CheckNow(ctx), "", nil
+
+	case "updater.download":
+		upd := r.store.Updater()
+		if upd == nil {
+			return nil, "UNSUPPORTED", errors.ErrUnsupported
+		}
+		return upd.DownloadAndInstall(ctx), "", nil
+
+	case "updater.install":
+		upd := r.store.Updater()
+		if upd == nil {
+			return nil, "UNSUPPORTED", errors.ErrUnsupported
+		}
+		return upd.InstallDownloaded(ctx), "", nil
+
+	// --- Localization helper ---
+	case "i18n.format":
+		var p struct {
+			Key    string         `json:"key"`
+			Locale string         `json:"locale,omitempty"`
+			Args   map[string]any `json:"args,omitempty"`
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
+		var text string
+		if strings.TrimSpace(p.Locale) != "" {
+			text = i18n.Tp(p.Locale, p.Key, p.Args)
+		} else if len(p.Args) > 0 {
+			text = i18n.Tf(p.Key, p.Args)
+		} else {
+			text = i18n.T(p.Key)
+		}
+		return map[string]any{"text": text, "locale": i18n.ActiveLocale()}, "", nil
+
+	default:
+		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
+	}
+}
+
+// Snapshot reads one or more revision-stamped projections as a JSON SnapshotResponse.
+func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
+	if r == nil {
+		return r.encodeSnapshotErr("NOT_STARTED", "corebridge runtime is nil"), errors.New("corebridge: runtime is nil")
+	}
+	var req SnapshotRequest
+	if len(strings.TrimSpace(string(scopeJSON))) > 0 {
+		if err := json.Unmarshal(scopeJSON, &req); err != nil {
+			return r.encodeSnapshotErr("INVALID_JSON", err.Error()), err
+		}
+	}
+	rev := r.coalescer.Rev()
+	if req.SinceRev > 0 && req.SinceRev >= rev {
+		out, err := json.Marshal(SnapshotResponse{
+			V:         SchemaVersion,
+			OK:        true,
+			Rev:       rev,
+			Unchanged: true,
+		})
+		return out, err
+	}
+	scopes := req.Scopes
+	if len(scopes) == 0 {
+		scopes = []string{"core"}
+	}
+
+	r.mu.RLock()
+	sysDark := r.systemDark
+	demo := r.demo
+	r.mu.RUnlock()
+
+	snap := r.store.Snapshot()
+	data := make(map[string]any, len(scopes))
+
+	for _, rawScope := range scopes {
+		sc := strings.TrimSpace(rawScope)
+		switch {
+		case sc == "core":
+			data["core"] = r.buildCoreScope(snap, demo, sysDark)
+
+		case sc == "hosts":
+			if demo != nil {
+				data["hosts"] = demo.hosts()
+			} else {
+				data["hosts"] = nonNilSlice(snap.Hosts)
+			}
+
+		case sc == "discovered":
+			if demo != nil {
+				data["discovered"] = toDiscoveredHostDTOs(demo.discovered())
+			} else {
+				data["discovered"] = toDiscoveredHostDTOs(snap.Discovered)
+			}
+
+		case sc == "rooms":
+			data["rooms"] = r.buildRoomsScope(snap, demo)
+
+		case sc == "room" || strings.HasPrefix(sc, "room:"):
+			roomID := req.RoomID
+			if strings.HasPrefix(sc, "room:") {
+				roomID = strings.TrimPrefix(sc, "room:")
+			}
+			data[sc] = r.buildRoomDetailScope(snap, demo, roomID)
+
+		case sc == "run" || strings.HasPrefix(sc, "run:"):
+			runID := req.RunID
+			if strings.HasPrefix(sc, "run:") {
+				runID = strings.TrimPrefix(sc, "run:")
+			}
+			data[sc] = RunScopeDTO{
+				RunID:  runID,
+				Events: nonNilSlice(r.store.RunPresentationEvents(runID)),
+			}
+
+		case sc == "live":
+			data["live"] = r.buildLiveScope(snap, demo)
+
+		case sc == "work":
+			data["work"] = WorkScopeDTO{
+				WorkItems:   nonNilSlice(snap.WorkItems),
+				Routines:    nonNilSlice(snap.Routines),
+				PocketNotes: nonNilSlice(snap.PocketNotes),
+			}
+
+		case sc == "library":
+			agents := snap.Agents
+			actors := snap.Actors
+			if demo != nil {
+				agents = demo.agents()
+				actors = demo.actors()
+			}
+			data["library"] = LibraryScopeDTO{
+				Documents:         nonNilSlice(snap.Documents),
+				Actors:            nonNilSlice(actors),
+				Agents:            nonNilSlice(agents),
+				AgentAvailability: snap.AgentAvailability,
+				SkillManifests:    nonNilSlice(snap.SkillManifests),
+				ActorAvatars:      BuildActorAvatarMap(agents, actors, nil, nil),
+			}
+
+		case sc == "settings":
+			hosts := snap.Hosts
+			activeHost := snap.ActiveHost
+			if demo != nil {
+				hosts = demo.hosts()
+				h := hosts[0]
+				activeHost = &h
+			}
+			data["settings"] = SettingsScopeDTO{
+				Prefs:            snap.Prefs,
+				ActiveLocale:     i18n.ActiveLocale(),
+				Hosts:            nonNilSlice(hosts),
+				ActiveHost:       activeHost,
+				CompanionStatus:  snap.CompanionStatus,
+				CompanionHealth:  snap.CompanionHealth,
+				CompanionDevices: snap.CompanionDevices,
+				PushStatus:       snap.PushStatus,
+				EdgeStatus:       snap.EdgeStatus,
+				CacheStats:       snap.CacheStats,
+				Update:           snap.Update,
+				PendingHandoffs:  snap.PendingHandoffs,
+				PendingQuickAsks: snap.PendingQuickAsks,
+				LiveHandoff:      snap.LiveHandoff,
+			}
+
+		case sc == "diagnostics":
+			probes := make(map[string]HostProbeDTO, len(snap.HostProbes))
+			for id, pr := range snap.HostProbes {
+				probes[id] = toHostProbeDTO(pr)
+			}
+			data["diagnostics"] = DiagnosticsScopeDTO{
+				Text:          r.store.DiagnosticsText(),
+				StreamCursors: snap.StreamCursors,
+				HostProbes:    probes,
+				CacheStats:    snap.CacheStats,
+				Discovered:    toDiscoveredHostDTOs(snap.Discovered),
+			}
+		}
+	}
+
+	out, err := json.Marshal(SnapshotResponse{
+		V:    SchemaVersion,
+		OK:   true,
+		Rev:  rev,
+		Data: data,
+	})
+	if err != nil {
+		return r.encodeSnapshotErr("MARSHAL_ERROR", err.Error()), err
+	}
+	return out, nil
+}
+
+func (r *Runtime) buildCoreScope(snap state.Snapshot, demo *demoState, sysDark bool) CoreScopeDTO {
+	var lastHB *time.Time
+	if !snap.LastHeartbeat.IsZero() {
+		t := snap.LastHeartbeat
+		lastHB = &t
+	}
+	dto := CoreScopeDTO{
+		DemoMode:            demo != nil,
+		ActiveTab:           snap.ActiveTab,
+		ActiveHost:          snap.ActiveHost,
+		Prefs:               snap.Prefs,
+		ActiveLocale:        i18n.ActiveLocale(),
+		SystemDark:          sysDark,
+		Phase:               snap.Phase,
+		SSEState:            snap.SSEState,
+		Online:              snap.Online,
+		Suspended:           snap.Suspended,
+		BiometricLocked:     snap.BiometricLocked,
+		RTTMs:               snap.RTTMs,
+		ActiveVia:           snap.ActiveVia,
+		ActiveRouteTier:     snap.ActiveRouteTier,
+		ActiveEndpoint:      snap.ActiveEndpoint,
+		RelayEncrypted:      snap.RelayEncrypted,
+		RelayPendingCode:    snap.RelayPendingCode,
+		TenantID:            snap.TenantID,
+		Identity:            snap.Identity,
+		Tenants:             snap.Tenants,
+		NeedsYouAvailable:   snap.NeedsYouAvailable,
+		NeedsYouCounts:      snap.NeedsYouCounts,
+		PendingDecisionCnt:  len(snap.PendingDecisions),
+		BlockedTerminalCnt:  len(snap.BlockedTerminals),
+		OfflineViewingCache: snap.OfflineViewingCache,
+		StatusMessage:       snap.StatusMessage,
+		TransientError:      snap.TransientError,
+		PendingPairURI:      snap.PendingPairURI,
+		PendingDeepLink:     snap.PendingDeepLink,
+		LastHeartbeat:       lastHB,
+		ComposerReturnSends: snap.ComposerReturnSends,
+	}
+	if demo != nil {
+		demo.fillCore(&dto)
+		return dto
+	}
+	for _, rm := range snap.Rooms {
+		dto.UnreadRoomTotal += rm.UnreadMessageCount
+	}
+	return dto
+}
+
+func (r *Runtime) buildRoomsScope(snap state.Snapshot, demo *demoState) RoomsScopeDTO {
+	if demo != nil {
+		return demo.roomsScope(snap.RoomOrganization)
+	}
+	working := snap.WorkingRoomIDs
+	if working == nil {
+		working = map[string]bool{}
+	}
+	return RoomsScopeDTO{
+		Rooms:              nonNilSlice(snap.Rooms),
+		Organization:       snap.RoomOrganization,
+		WorkingRoomIDs:     working,
+		RunningTasksByRoom: snap.RunningTasksByRoom,
+		PendingDecisions:   toPendingDecisionDTOs(snap.PendingDecisions),
+		ActorAvatars:       BuildActorAvatarMap(snap.Agents, snap.Actors, snap.Rooms, nil),
+	}
+}
+
+func (r *Runtime) buildRoomDetailScope(snap state.Snapshot, demo *demoState, roomID string) RoomDetailScopeDTO {
+	if demo != nil {
+		return demo.roomDetailScope(roomID)
+	}
+	var roomCopy *api.RoomListItem
+	for i := range snap.Rooms {
+		if snap.Rooms[i].ID == roomID {
+			rm := snap.Rooms[i]
+			roomCopy = &rm
+			break
+		}
+	}
+	msgs, hasMore := r.store.RoomMessages(roomID)
+	var roomsForAvatars []api.RoomListItem
+	if roomCopy != nil {
+		roomsForAvatars = []api.RoomListItem{*roomCopy}
+	}
+	return RoomDetailScopeDTO{
+		RoomID:       roomID,
+		Room:         roomCopy,
+		Messages:     nonNilSlice(msgs),
+		HasMore:      hasMore,
+		Draft:        r.store.GetDraft(roomID),
+		RunStatuses:  r.store.RoomRunStatuses(roomID),
+		RunningTasks: r.store.RunningTasksForRoom(roomID),
+		ActorAvatars: BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
+	}
+}
+
+func (r *Runtime) buildLiveScope(snap state.Snapshot, demo *demoState) LiveScopeDTO {
+	if demo != nil {
+		return demo.liveScope()
+	}
+	return LiveScopeDTO{
+		ActiveRuns:        nonNilSlice(snap.ActiveRuns),
+		RunningTasks:      nonNilSlice(snap.RunningTasks),
+		PendingDecisions:  toPendingDecisionDTOs(snap.PendingDecisions),
+		SnoozedDecisions:  toPendingDecisionDTOs(snap.SnoozedDecisions),
+		BlockedTerminals:  nonNilSlice(snap.BlockedTerminals),
+		SnoozedTerminals:  nonNilSlice(snap.SnoozedTerminals),
+		WaitingWorkItems:  nonNilSlice(snap.WaitingWorkItems),
+		SnoozedWorkItems:  nonNilSlice(snap.SnoozedWorkItems),
+		Computers:         nonNilSlice(snap.Computers),
+		LocalModels:       snap.LocalModels,
+		ModelSource:       snap.ModelSource,
+		ActorAvatars:      BuildActorAvatarMap(snap.Agents, snap.Actors, snap.Rooms, nil),
+		NeedsYouAvailable: snap.NeedsYouAvailable,
+		NeedsYouCounts:    snap.NeedsYouCounts,
+	}
+}
+
+func (r *Runtime) authenticatedHTTPClient() *http.Client {
+	r.mu.RLock()
+	c := r.httpClient
+	r.mu.RUnlock()
+	if c != nil {
+		return c
+	}
+	if apiClient := r.store.Client(); apiClient != nil {
+		return apiClient.AuthenticatedHTTPClient()
+	}
+	return nil
+}
+
+func (r *Runtime) hasDemo() bool {
+	return r.demoRef() != nil
+}
+
+func (r *Runtime) demoRef() *demoState {
+	r.mu.RLock()
+	d := r.demo
+	r.mu.RUnlock()
+	return d
+}
+
+func (r *Runtime) disableDemoIfActive() {
+	r.mu.Lock()
+	r.demo = nil
+	r.mu.Unlock()
+}
+
+func (r *Runtime) demoSendMessage(roomID, text string) (api.Message, bool, error) {
+	d := r.demoRef()
+	if d == nil {
+		return api.Message{}, false, nil
+	}
+	msg, err := d.sendMessage(roomID, text)
+	return msg, true, err
+}
+
+func (r *Runtime) encodeActionErr(id, code, message string) []byte {
+	var rev uint64
+	if r != nil && r.coalescer != nil {
+		rev = r.coalescer.Rev()
+	}
+	raw, _ := json.Marshal(ActionResponse{
+		V:       SchemaVersion,
+		ID:      id,
+		OK:      false,
+		Rev:     rev,
+		Code:    code,
+		Message: message,
+	})
+	return raw
+}
+
+func (r *Runtime) encodeSnapshotErr(code, message string) []byte {
+	var rev uint64
+	if r != nil && r.coalescer != nil {
+		rev = r.coalescer.Rev()
+	}
+	raw, _ := json.Marshal(SnapshotResponse{
+		V:       SchemaVersion,
+		OK:      false,
+		Rev:     rev,
+		Code:    code,
+		Message: message,
+	})
+	return raw
+}
+
+func decodePayload(raw json.RawMessage, dst any) error {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func classifyErrorCode(err error) string {
+	switch {
+	case errors.Is(err, api.ErrUnauthorized):
+		return "UNAUTHORIZED"
+	case errors.Is(err, errors.ErrUnsupported):
+		return "UNSUPPORTED"
+	case errors.Is(err, context.Canceled):
+		return "CANCELED"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "TIMEOUT"
+	case errors.Is(err, config.ErrSecretNotFound):
+		return "NOT_FOUND"
+	default:
+		return "ACTION_FAILED"
+	}
+}
+
+func toPendingDecisionDTOs(items []state.PendingDecisionItem) []PendingDecisionDTO {
+	out := make([]PendingDecisionDTO, len(items))
+	for i, it := range items {
+		out[i] = PendingDecisionDTO{
+			RoomID:         it.RoomID,
+			RoomName:       it.RoomName,
+			RoomKind:       it.RoomKind,
+			ParentRoomID:   it.ParentRoomID,
+			AlterEgoTaskID: it.AlterEgoTaskID,
+			MessageID:      it.MessageID,
+			Card:           it.Card,
+			CreatedAt:      it.CreatedAt,
+			Snoozed:        it.Snoozed,
+			SnoozedUntil:   it.SnoozedUntil,
+		}
+	}
+	return out
+}
+
+func toHostProbeDTO(pr state.HostProbeResult) HostProbeDTO {
+	return HostProbeDTO{
+		HostID:    pr.HostID,
+		Reachable: pr.Reachable,
+		Via:       pr.Via,
+		RTTMs:     pr.RTTMs,
+		Error:     pr.Error,
+		CheckedAt: pr.CheckedAt,
+	}
+}
+
+func toDiscoveredHostDTOs(items []discovery.DiscoveredHost) []DiscoveredHostDTO {
+	out := make([]DiscoveredHostDTO, len(items))
+	for i, it := range items {
+		out[i] = DiscoveredHostDTO{
+			InstanceName:    it.InstanceName,
+			HostID:          it.HostID,
+			Name:            it.Name,
+			Host:            it.Host,
+			Port:            it.Port,
+			ProtocolVersion: it.ProtocolVersion,
+			TLS:             it.TLS,
+			TLSFingerprint:  it.TLSFingerprint,
+			PairingOpen:     it.PairingOpen,
+			BaseURL:         it.BaseURL(),
+			LastSeen:        it.LastSeen,
+		}
+	}
+	return out
+}
+
+func nonNilSlice[T any](in []T) []T {
+	if in == nil {
+		return []T{}
+	}
+	return in
+}

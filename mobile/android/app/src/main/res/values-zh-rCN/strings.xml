@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LingerX</string>
+
+    <!-- Bottom navigation tabs -->
+    <string name="tab_rooms">房间</string>
+    <string name="tab_live">实时</string>
+    <string name="tab_work">工作</string>
+    <string name="tab_library">资料</string>
+    <string name="tab_more">更多</string>
+
+    <!-- Common actions -->
+    <string name="common_cancel">取消</string>
+    <string name="common_create">创建</string>
+    <string name="common_save">保存</string>
+    <string name="common_done">完成</string>
+    <string name="common_undo">撤销</string>
+    <string name="common_copied">已复制</string>
+    <string name="common_refresh">刷新</string>
+    <string name="common_retry">重试</string>
+    <string name="common_clear">清除</string>
+    <string name="common_auto">自动</string>
+    <string name="common_close">关闭</string>
+    <string name="common_just_now">刚刚</string>
+
+    <!-- Language autonyms -->
+    <string name="lang_en">EN</string>
+    <string name="lang_zh">中文</string>
+
+    <!-- Rooms screen -->
+    <string name="rooms_title">房间</string>
+    <string name="rooms_search_a11y">搜索房间</string>
+    <string name="rooms_compose_a11y">新建房间</string>
+    <string name="rooms_filter_all">全部</string>
+    <string name="rooms_filter_unread">未读</string>
+    <string name="rooms_filter_working">运行中</string>
+    <string name="rooms_filter_direct">私聊</string>
+    <string name="rooms_filter_groups">群组</string>
+    <string name="rooms_catch_up_action">速览</string>
+    <string name="rooms_swipe_pin">置顶</string>
+    <string name="rooms_swipe_unpin">取消置顶</string>
+    <string name="rooms_swipe_read">已读</string>
+    <string name="rooms_swipe_unread">未读</string>
+    <string name="rooms_status_working">运行中…</string>
+    <string name="rooms_approval_waiting">%1$s 等待确认 · %2$s</string>
+    <string name="rooms_empty">暂无房间</string>
+    <string name="rooms_search_placeholder">搜索房间或消息</string>
+    <string name="rooms_search_empty">没有匹配的房间</string>
+    <string name="rooms_search_clear">清除搜索</string>
+    <string name="rooms_mark_all_read">全部已读</string>
+    <string name="rooms_marked_read_toast">已标为已读</string>
+    <string name="rooms_marked_unread_toast">已标为未读</string>
+    <string name="rooms_marked_all_read_toast">已全部标为已读</string>
+    <string name="rooms_pinned_toast">已置顶</string>
+    <string name="rooms_unpinned_toast">已取消置顶</string>
+    <string name="rooms_create_title">新建房间</string>
+    <string name="rooms_create_name_hint">房间名称</string>
+    <string name="rooms_create_topic_hint">主题或目标（可选）</string>
+    <string name="rooms_host_demo">演示工作区</string>
+    <string name="rooms_catch_up_title">%1$d 条未读</string>
+
+    <!-- Room Chat screen -->
+    <string name="chat_back_a11y">返回</string>
+    <string name="chat_members_count">%1$d 位成员</string>
+    <string name="chat_voice_a11y">开始实时语音</string>
+    <string name="chat_more_a11y">房间选项</string>
+    <string name="chat_composer_placeholder">给房间发消息…</string>
+    <string name="chat_attach_a11y">添加附件或引用</string>
+    <string name="chat_web_a11y">切换联网访问</string>
+    <string name="chat_mic_a11y">语音输入</string>
+    <string name="chat_send_a11y">发送消息</string>
+    <string name="chat_approval_pending">等待确认</string>
+    <string name="chat_approval_details">查看详情</string>
+    <string name="chat_approval_allow">允许</string>
+    <string name="chat_approval_skip">跳过</string>
+    <string name="chat_approval_approved">已允许</string>
+    <string name="chat_approval_skipped">已跳过</string>
+    <string name="chat_approval_approved_toast">已允许执行</string>
+    <string name="chat_approval_skipped_toast">已跳过此操作</string>
+    <string name="chat_web_on_toast">已开启联网访问</string>
+    <string name="chat_web_off_toast">已关闭联网访问</string>
+    <string name="chat_options_title">房间选项</string>
+    <string name="chat_options_members">成员</string>
+    <string name="chat_options_pin">置顶房间</string>
+    <string name="chat_options_unpin">取消置顶</string>
+    <string name="chat_options_voice">开始实时语音</string>
+    <string name="chat_options_mark_read">标为已读</string>
+    <string name="chat_attach_title">添加到消息</string>
+    <string name="chat_attach_mention">提及智能体</string>
+    <string name="chat_attach_skill">插入技能</string>
+    <string name="chat_attach_photo">照片</string>
+    <string name="chat_attach_file">文件</string>
+    <string name="chat_attach_coming_soon">即将支持</string>
+    <string name="chat_empty_room">发送消息或 @ 提及智能体即可开始对话。</string>
+    <string name="chat_copy_hint">复制消息</string>
+
+    <!-- Connect & Pairing screen -->
+    <string name="connect_title">连接你的桌面端</string>
+    <string name="connect_qr_hint">对准桌面端二维码</string>
+    <string name="connect_flash_a11y">切换闪光灯</string>
+    <string name="connect_nearby_heading">附近桌面端</string>
+    <string name="connect_lan_tls">局域网 · TLS 1.3</string>
+    <string name="connect_pair_action">一键配对</string>
+    <string name="connect_pair_code">6 位配对码</string>
+    <string name="connect_manual_url">Tailscale / 手动地址</string>
+    <string name="connect_direct_login">账号直接登录</string>
+    <string name="connect_theme_label">外观</string>
+    <string name="connect_theme_light">浅色</string>
+    <string name="connect_theme_dark">深色</string>
+    <string name="connect_language_label">语言</string>
+    <string name="connect_camera_tap_prompt">点击开启相机</string>
+    <string name="connect_camera_active_hint">对准桌面端二维码</string>
+    <string name="connect_demo_mode">体验演示模式</string>
+    <string name="connect_demo_badge">离线</string>
+    <string name="connect_pin_url_label">桌面端地址</string>
+    <string name="connect_pin_code_label">6 位配对码</string>
+    <string name="connect_manual_label">配对链接或主机地址</string>
+    <string name="connect_login_url_label">服务器地址</string>
+    <string name="connect_login_email_label">邮箱</string>
+    <string name="connect_login_password_label">密码</string>
+    <string name="connect_allow_http">允许明文 HTTP（仅限可信局域网或 Tailscale）</string>
+    <string name="connect_pairing_busy">正在连接…</string>
+    <string name="connect_paste_link">粘贴链接</string>
+
+    <!-- Live Voice screen -->
+    <string name="voice_status_listening">正在聆听…</string>
+    <string name="voice_status_speaking">正在回复…</string>
+    <string name="voice_status_muted">已静音</string>
+    <string name="voice_mute">静音</string>
+    <string name="voice_speaker">扬声器</string>
+    <string name="voice_captions">转文字</string>
+    <string name="voice_end">挂断</string>
+    <string name="voice_minimize_a11y">最小化语音通话</string>
+    <string name="voice_keyboard_a11y">切换到文字聊天</string>
+    <string name="voice_minimized_status">语音中 · %1$s</string>
+    <string name="voice_demo_user_caption">帮我看一下最新的发布检查结果。</string>
+    <string name="voice_demo_agent_caption">检查全部通过，你确认后就可以合并。</string>
+
+    <!-- Live & Terminals -->
+    <string name="live_title">实时</string>
+    <string name="terminals_title">终端</string>
+    <string name="status_online">在线</string>
+    <string name="status_offline">离线</string>
+    <string name="live_tab_all">全部</string>
+    <string name="live_tab_approvals">待确认</string>
+    <string name="live_tab_terminals">终端</string>
+    <string name="live_empty_title">全部处理完毕</string>
+    <string name="live_empty_body">所有智能体运行平稳</string>
+    <string name="live_terminal_waiting">等待输入</string>
+    <string name="live_terminal_sent_toast">已发送到终端</string>
+    <string name="live_terminal_risk_hint">命令需要确认</string>
+    <string name="live_jump_room">打开房间</string>
+
+    <!-- Work & Library -->
+    <string name="work_tab_tasks">事项</string>
+    <string name="work_tab_routines">定时</string>
+    <string name="work_tab_notes">随手记</string>
+    <string name="work_add_note_hint">记一条随手记…</string>
+    <string name="work_add_note_action">添加</string>
+    <string name="work_empty">这里还没有内容</string>
+    <string name="work_status_in_progress">进行中</string>
+    <string name="work_status_open">待处理</string>
+    <string name="work_status_done">已完成</string>
+    <string name="library_tab_agents">智能体</string>
+    <string name="library_tab_docs">文档</string>
+    <string name="library_agent_chat_hint">进入对话</string>
+    <string name="library_empty">资料库暂无内容</string>
+
+    <!-- More / Settings -->
+    <string name="more_section_connection">连接</string>
+    <string name="more_section_preferences">偏好设置</string>
+    <string name="more_section_about">关于</string>
+    <string name="more_host_demo_subtitle">离线演示数据</string>
+    <string name="more_host_connected_subtitle">已连接</string>
+    <string name="more_pair_action">配对</string>
+    <string name="more_disconnect_action">断开</string>
+    <string name="more_haptics_label">触感反馈</string>
+    <string name="more_engine_label">核心引擎</string>
+    <string name="more_version_label">版本</string>
+    <string name="more_refreshed_toast">已刷新</string>
+</resources>

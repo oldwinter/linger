@@ -1,0 +1,531 @@
+package dev.oldwinter.lingerx.ui.components
+
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetState
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
+
+/**
+ * Architectural Town bottom sheet wrapping Material 3 ModalBottomSheet with warm paper surface,
+ * 24dp top corners, crisp 34x3.5dp grabber handle, 42% black scrim, optional title header,
+ * and clean edge-to-edge navigation-bar + IME inset handling.
+ */
+@Composable
+fun TownModalSheet(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    subtitle: String? = null,
+    sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    trailingHeader: (@Composable () -> Unit)? = null,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = TownTheme.colors
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        containerColor = colors.surface,
+        contentColor = colors.ink,
+        tonalElevation = 0.dp,
+        scrimColor = Color.Black.copy(alpha = 0.42f),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, bottom = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 34.dp, height = 3.5.dp)
+                        .clip(CircleShape)
+                        .background(colors.inkSubtle.copy(alpha = 0.45f)),
+                )
+            }
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            if (!title.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = title,
+                            style = TownTheme.typography.subScreenTitle,
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                text = subtitle,
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (trailingHeader != null) {
+                        trailingHeader()
+                    }
+                }
+                TownHairline(color = colors.borderHairline)
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(contentPadding),
+                content = content,
+            )
+        }
+    }
+}
+
+/**
+ * Warm architectural input field (48dp min height, 10dp radius, muted surface,
+ * 1dp ink border on focus / 0.75dp hairline unfocused, optional password masking,
+ * keyboard configuration, and optional trailing clear button).
+ */
+@Composable
+fun TownTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    placeholder: String = "",
+    singleLine: Boolean = true,
+    maxLines: Int = if (singleLine) 1 else 4,
+    enabled: Boolean = true,
+    isError: Boolean = false,
+    isPassword: Boolean = false,
+    showClearButton: Boolean = true,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+    @DrawableRes leadingIconRes: Int? = null,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    var focused by remember { mutableStateOf(false) }
+
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            isError -> colors.danger
+            focused -> colors.ink
+            else -> colors.borderHairline
+        },
+        animationSpec = tween(durationMillis = 120),
+        label = "town_text_field_border",
+    )
+    val borderWidth = if (focused || isError) 1.dp else 0.75.dp
+    val fieldShape = RoundedCornerShape(10.dp)
+    val showClear = showClearButton && enabled && value.isNotEmpty()
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        if (!label.isNullOrBlank()) {
+            Text(
+                text = label,
+                style = TownTheme.typography.eyebrow,
+                color = if (isError) colors.danger else colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(fieldShape)
+                .background(colors.muted)
+                .border(borderWidth, borderColor, fieldShape)
+                .padding(
+                    start = 14.dp,
+                    end = if (showClear) 6.dp else 14.dp,
+                    top = 10.dp,
+                    bottom = 10.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (leadingIconRes != null) {
+                TownIcon(
+                    resId = leadingIconRes,
+                    contentDescription = null,
+                    size = 16.dp,
+                    tint = if (focused) colors.ink else colors.inkMuted,
+                )
+            }
+
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                enabled = enabled,
+                singleLine = singleLine,
+                maxLines = maxLines,
+                textStyle = TownTheme.typography.body.copy(
+                    color = if (enabled) colors.ink else colors.inkMuted,
+                ),
+                cursorBrush = SolidColor(colors.ink),
+                visualTransformation = if (isPassword) {
+                    PasswordVisualTransformation()
+                } else {
+                    VisualTransformation.None
+                },
+                keyboardOptions = keyboardOptions,
+                keyboardActions = keyboardActions,
+                modifier = Modifier
+                    .weight(1f)
+                    .onFocusChanged { focused = it.isFocused },
+                decorationBox = { innerTextField ->
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        if (value.isEmpty() && placeholder.isNotEmpty()) {
+                            Text(
+                                text = placeholder,
+                                style = TownTheme.typography.body,
+                                color = colors.inkSubtle,
+                                maxLines = if (singleLine) 1 else maxLines,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        innerTextField()
+                    }
+                },
+            )
+
+            if (showClear) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            onValueChange("")
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_close,
+                        contentDescription = stringResource(R.string.common_clear),
+                        size = 15.dp,
+                        tint = colors.inkMuted,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Primary ink action button (44dp height, 10dp radius, optional spinner, tactile confirm).
+ */
+@Composable
+fun TownPrimaryButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    @DrawableRes leadingIconRes: Int? = null,
+) {
+    val colors = TownTheme.colors
+    TownSheetButton(
+        label = label,
+        onClick = onClick,
+        containerColor = if (enabled || loading) colors.ink else colors.ink.copy(alpha = 0.42f),
+        contentColor = colors.onPrimary,
+        borderColor = Color.Transparent,
+        enabled = enabled,
+        loading = loading,
+        leadingIconRes = leadingIconRes,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Quiet secondary muted action button (44dp height, 10dp radius, hairline border, tactile confirm).
+ */
+@Composable
+fun TownSecondaryButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    @DrawableRes leadingIconRes: Int? = null,
+) {
+    val colors = TownTheme.colors
+    TownSheetButton(
+        label = label,
+        onClick = onClick,
+        containerColor = colors.muted,
+        contentColor = if (enabled || loading) colors.ink else colors.inkSubtle,
+        borderColor = colors.borderHairline,
+        enabled = enabled,
+        loading = loading,
+        leadingIconRes = leadingIconRes,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Restrained destructive action button (44dp height, 10dp radius, soft danger surface, tactile confirm).
+ */
+@Composable
+fun TownDestructiveButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    @DrawableRes leadingIconRes: Int? = null,
+) {
+    val colors = TownTheme.colors
+    TownSheetButton(
+        label = label,
+        onClick = onClick,
+        containerColor = colors.dangerSoft,
+        contentColor = if (enabled || loading) colors.danger else colors.danger.copy(alpha = 0.48f),
+        borderColor = colors.danger.copy(alpha = 0.20f),
+        enabled = enabled,
+        loading = loading,
+        leadingIconRes = leadingIconRes,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun TownSheetButton(
+    label: String,
+    onClick: () -> Unit,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color,
+    enabled: Boolean,
+    loading: Boolean,
+    @DrawableRes leadingIconRes: Int?,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = TownTheme.haptics
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = modifier
+            .height(TownTheme.spacing.touchTarget)
+            .clip(shape)
+            .background(containerColor)
+            .then(
+                if (borderColor != Color.Transparent) {
+                    Modifier.border(0.75.dp, borderColor, shape)
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(
+                enabled = enabled && !loading,
+                role = Role.Button,
+                onClick = {
+                    haptics?.confirm()
+                    onClick()
+                },
+            )
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 1.8.dp,
+                color = contentColor,
+            )
+        } else {
+            if (leadingIconRes != null) {
+                TownIcon(
+                    resId = leadingIconRes,
+                    contentDescription = null,
+                    size = 16.dp,
+                    tint = contentColor,
+                )
+            }
+            Text(
+                text = label,
+                style = TownTheme.typography.button.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                ),
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Flush 50dp bottom-sheet action row with a 30dp muted icon tile, rowTitle,
+ * optional subtitle, optional trailing hint text / chevron, and haptic tick.
+ */
+@Composable
+fun TownSheetActionRow(
+    @DrawableRes iconRes: Int,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    trailingText: String? = null,
+    showChevron: Boolean = true,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val iconTint = when {
+        !enabled -> colors.inkSubtle
+        destructive -> colors.danger
+        else -> colors.ink
+    }
+    val labelColor = when {
+        !enabled -> colors.inkSubtle
+        destructive -> colors.danger
+        else -> colors.ink
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClick = {
+                    haptics?.tick()
+                    onClick()
+                },
+            )
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (destructive) colors.dangerSoft else colors.muted),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = iconRes,
+                contentDescription = null,
+                size = 16.dp,
+                tint = iconTint,
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = label,
+                style = TownTheme.typography.rowTitle,
+                color = labelColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (!trailingText.isNullOrBlank()) {
+            Text(
+                text = trailingText,
+                style = TownTheme.typography.badge.tabular(),
+                color = colors.inkMuted,
+                maxLines = 1,
+            )
+        }
+
+        if (showChevron) {
+            TownIcon(
+                resId = R.drawable.ic_town_chevron_right,
+                contentDescription = null,
+                size = 15.dp,
+                tint = colors.inkSubtle,
+            )
+        }
+    }
+}

@@ -15,7 +15,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	mygoi18n "github.com/egoist/mygo/i18n"
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
 
@@ -99,10 +98,10 @@ func TestCatalogKeyAndPlaceholderParityAndICUParse(t *testing.T) {
 		if strings.TrimSpace(zhVal) == "" {
 			t.Errorf("empty zh-Hans translation for key %q", k)
 		}
-		if _, err := mygoi18n.ParseMessage(enVal); err != nil {
+		if err := parseCatalogMessageForTest(enVal); err != nil {
 			t.Errorf("EN key %q invalid ICU MessageFormat (%q): %v", k, enVal, err)
 		}
-		if _, err := mygoi18n.ParseMessage(zhVal); err != nil {
+		if err := parseCatalogMessageForTest(zhVal); err != nil {
 			t.Errorf("zh-Hans key %q invalid ICU MessageFormat (%q): %v", k, zhVal, err)
 		}
 
@@ -113,10 +112,7 @@ func TestCatalogKeyAndPlaceholderParityAndICUParse(t *testing.T) {
 		}
 
 		for _, lang := range []string{LocaleEN, LocaleZhHans} {
-			m, matched, ok := catalog.Message(lang, k)
-			if !ok || m == nil || matched != lang {
-				t.Errorf("catalog.Message(%q, %q) = (%v, %q, %v)", lang, k, m != nil, matched, ok)
-			}
+			assertCatalogHasMessage(t, lang, k)
 		}
 	}
 }

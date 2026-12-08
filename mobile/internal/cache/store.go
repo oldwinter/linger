@@ -1,5 +1,5 @@
-// Package cache implements per-host offline SQLite persistence, FTS5 instant
-// search, and an offline outbox queue using github.com/egoist/mygo/plugins/sqlite.
+// Package cache implements per-host offline persistence, FTS5 instant search,
+// and an offline outbox queue over a pluggable cache.DB driver.
 package cache
 
 import (
@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo/plugins/sqlite"
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
@@ -53,9 +52,9 @@ type CacheStats struct {
 	WikiNodes     int64
 }
 
-// Store wraps one per-host SQLite database.
+// Store wraps one per-host cache database.
 type Store struct {
-	db   *sqlite.DB
+	db   DB
 	path string
 
 	embedMu      sync.RWMutex
@@ -63,14 +62,21 @@ type Store struct {
 	embedFn      func(string) []float32
 }
 
-// Open opens (or creates) the SQLite cache database at path and applies migrations.
+// Open opens (or creates) the cache database at path using the default Opener
+// and applies schema migrations.
 func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenWith(ctx, path, nil)
+}
+
+// OpenWith opens (or creates) the cache database at path using opener (or the
+// default Opener when nil) and applies schema migrations.
+func OpenWith(ctx context.Context, path string, opener Opener) (*Store, error) {
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("cache: create dir: %w", err)
 		}
 	}
-	db, err := sqlite.Open(ctx, path, sqlite.OpenOptions{BusyTimeout: 5 * time.Second})
+	db, err := resolveOpener(opener)(ctx, path, 5*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("cache: open sqlite %q: %w", path, err)
 	}
@@ -94,7 +100,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	stmts := []sqlite.Statement{
+	stmts := []Statement{
 		{SQL: `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`},
 		{SQL: `CREATE TABLE IF NOT EXISTS rooms (
 			room_id TEXT PRIMARY KEY,
@@ -184,7 +190,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		)`},
 		{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	if err != nil {
 		return fmt.Errorf("cache: migrate: %w", err)
 	}
@@ -196,7 +202,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		maxVer, _ = rows.Values[0][0].(int64)
 	}
 	if maxVer < 2 {
-		v2 := []sqlite.Statement{
+		v2 := []Statement{
 			{SQL: `CREATE TABLE IF NOT EXISTS pocket_notes_v2 (
 				tenant_id TEXT NOT NULL,
 				note_date TEXT NOT NULL,
@@ -210,7 +216,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			{SQL: `ALTER TABLE pocket_notes_v2 RENAME TO pocket_notes`},
 			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
 		}
-		if _, v2Err := s.db.Transaction(ctx, v2); v2Err != nil {
+		if v2Err := s.db.Transaction(ctx, v2); v2Err != nil {
 			return fmt.Errorf("cache: migrate v2: %w", v2Err)
 		}
 	}
@@ -219,7 +225,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	// offline Personal Memory and Personal Wiki tables for hybrid RRF search
 	// and offline Mini Emergency Another Me grounding.
 	if maxVer < 3 {
-		v3 := []sqlite.Statement{
+		v3 := []Statement{
 			{SQL: `CREATE TABLE IF NOT EXISTS entity_embeddings (
 				entity_type TEXT NOT NULL,
 				entity_id TEXT NOT NULL,
@@ -257,7 +263,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			)`},
 			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
 		}
-		if _, v3Err := s.db.Transaction(ctx, v3); v3Err != nil {
+		if v3Err := s.db.Transaction(ctx, v3); v3Err != nil {
 			return fmt.Errorf("cache: migrate v3: %w", v3Err)
 		}
 	}
@@ -269,7 +275,7 @@ func (s *Store) UpsertRooms(ctx context.Context, rooms []api.RoomListItem) error
 	if len(rooms) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(rooms)*3)
+	stmts := make([]Statement, 0, len(rooms)*3)
 	for _, r := range rooms {
 		raw, err := json.Marshal(r)
 		if err != nil {
@@ -280,7 +286,7 @@ func (s *Store) UpsertRooms(ctx context.Context, rooms []api.RoomListItem) error
 			desc = *r.Description
 		}
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO rooms(room_id, tenant_id, name, kind, latest_room_seq, read_through_room_seq, unread_count, payload_json, updated_at)
 				      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 				      ON CONFLICT(room_id) DO UPDATE SET
@@ -289,14 +295,14 @@ func (s *Store) UpsertRooms(ctx context.Context, rooms []api.RoomListItem) error
 				        payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
 				Args: []any{r.ID, r.TenantID, r.Name, r.Kind, r.LatestRoomSeq, r.ReadThroughRoomSeq, r.UnreadMessageCount, string(raw), r.UpdatedAt.UTC().Format(time.RFC3339Nano)},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, Args: []any{r.ID}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`, Args: []any{r.ID, r.ID, r.Name, desc}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, Args: []any{r.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`, Args: []any{r.ID, r.ID, r.Name, desc}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("room", r.ID, r.ID, r.Name, desc); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -330,7 +336,7 @@ func (s *Store) UpsertMessages(ctx context.Context, msgs []api.Message) error {
 	if len(msgs) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(msgs)*3)
+	stmts := make([]Statement, 0, len(msgs)*3)
 	for _, m := range msgs {
 		raw, err := json.Marshal(m)
 		if err != nil {
@@ -341,7 +347,7 @@ func (s *Store) UpsertMessages(ctx context.Context, msgs []api.Message) error {
 			seq = *m.RoomSeq
 		}
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO messages(message_id, room_id, room_seq, author_name, raw_message, payload_json, created_at)
 				      VALUES (?, ?, ?, ?, ?, ?, ?)
 				      ON CONFLICT(message_id) DO UPDATE SET
@@ -349,14 +355,14 @@ func (s *Store) UpsertMessages(ctx context.Context, msgs []api.Message) error {
 				        raw_message=excluded.raw_message, payload_json=excluded.payload_json`,
 				Args: []any{m.ID, m.RoomID, seq, m.Author.DisplayName, m.RawMessage, string(raw), m.CreatedAt.UTC().Format(time.RFC3339Nano)},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, Args: []any{m.ID}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`, Args: []any{m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, Args: []any{m.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`, Args: []any{m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("message", m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -386,21 +392,21 @@ func (s *Store) UpsertActors(ctx context.Context, actors []api.Actor) error {
 	if len(actors) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(actors))
+	stmts := make([]Statement, 0, len(actors))
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, a := range actors {
 		raw, err := json.Marshal(a)
 		if err != nil {
 			return err
 		}
-		stmts = append(stmts, sqlite.Statement{
+		stmts = append(stmts, Statement{
 			SQL: `INSERT INTO actors(actor_id, tenant_id, display_name, kind, payload_json, updated_at)
 			      VALUES (?, ?, ?, ?, ?, ?)
 			      ON CONFLICT(actor_id) DO UPDATE SET display_name=excluded.display_name, kind=excluded.kind, payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
 			Args: []any{a.ID, a.TenantID, a.DisplayName, a.Kind, string(raw), now},
 		})
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -409,7 +415,7 @@ func (s *Store) UpsertWorkItems(ctx context.Context, items []api.WorkItem) error
 	if len(items) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(items)*3)
+	stmts := make([]Statement, 0, len(items)*3)
 	for _, wi := range items {
 		raw, err := json.Marshal(wi)
 		if err != nil {
@@ -420,7 +426,7 @@ func (s *Store) UpsertWorkItems(ctx context.Context, items []api.WorkItem) error
 			roomID = *wi.WorkRoomID
 		}
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO work_items(work_item_id, tenant_id, number, title, description, state, priority, payload_json, updated_at)
 				      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 				      ON CONFLICT(work_item_id) DO UPDATE SET
@@ -428,14 +434,14 @@ func (s *Store) UpsertWorkItems(ctx context.Context, items []api.WorkItem) error
 				        priority=excluded.priority, payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
 				Args: []any{wi.ID, wi.TenantID, wi.Number, wi.Title, wi.Description, wi.State, wi.Priority, string(raw), wi.UpdatedAt.UTC().Format(time.RFC3339Nano)},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='work_item' AND entity_id=?`, Args: []any{wi.ID}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('work_item', ?, ?, ?, ?)`, Args: []any{wi.ID, roomID, wi.Title, wi.Description}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='work_item' AND entity_id=?`, Args: []any{wi.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('work_item', ?, ?, ?, ?)`, Args: []any{wi.ID, roomID, wi.Title, wi.Description}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("work_item", wi.ID, roomID, wi.Title, wi.Description); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -469,7 +475,7 @@ func (s *Store) UpsertRoutines(ctx context.Context, routines []api.Routine) erro
 	if len(routines) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(routines)*3)
+	stmts := make([]Statement, 0, len(routines)*3)
 	for _, rt := range routines {
 		raw, err := json.Marshal(rt)
 		if err != nil {
@@ -480,7 +486,7 @@ func (s *Store) UpsertRoutines(ctx context.Context, routines []api.Routine) erro
 			enabledInt = 1
 		}
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO routines(routine_id, room_id, name, instruction, enabled, payload_json, updated_at)
 				      VALUES (?, ?, ?, ?, ?, ?, ?)
 				      ON CONFLICT(routine_id) DO UPDATE SET
@@ -488,14 +494,14 @@ func (s *Store) UpsertRoutines(ctx context.Context, routines []api.Routine) erro
 				        payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
 				Args: []any{rt.ID, rt.RoomID, rt.Name, rt.Instruction, enabledInt, string(raw), rt.UpdatedAt.UTC().Format(time.RFC3339Nano)},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='routine' AND entity_id=?`, Args: []any{rt.ID}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('routine', ?, ?, ?, ?)`, Args: []any{rt.ID, rt.RoomID, rt.Name, rt.Instruction}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='routine' AND entity_id=?`, Args: []any{rt.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('routine', ?, ?, ?, ?)`, Args: []any{rt.ID, rt.RoomID, rt.Name, rt.Instruction}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("routine", rt.ID, rt.RoomID, rt.Name, rt.Instruction); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -504,24 +510,24 @@ func (s *Store) UpsertPocketNotes(ctx context.Context, tenantID string, notes []
 	if len(notes) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(notes)*3)
+	stmts := make([]Statement, 0, len(notes)*3)
 	for _, n := range notes {
 		ftsID := tenantID + ":" + n.NoteDate
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO pocket_notes(tenant_id, note_date, body, updated_at)
 				      VALUES (?, ?, ?, ?)
 				      ON CONFLICT(tenant_id, note_date) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at`,
 				Args: []any{tenantID, n.NoteDate, n.Body, n.UpdatedAt.UTC().Format(time.RFC3339Nano)},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='pocket_note' AND (entity_id=? OR entity_id=?)`, Args: []any{ftsID, n.NoteDate}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('pocket_note', ?, '', ?, ?)`, Args: []any{ftsID, n.NoteDate, n.Body}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='pocket_note' AND (entity_id=? OR entity_id=?)`, Args: []any{ftsID, n.NoteDate}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('pocket_note', ?, '', ?, ?)`, Args: []any{ftsID, n.NoteDate, n.Body}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("pocket_note", ftsID, "", n.NoteDate, n.Body); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -547,27 +553,27 @@ func (s *Store) UpsertDocuments(ctx context.Context, docs []api.Document) error 
 	if len(docs) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(docs)*3)
+	stmts := make([]Statement, 0, len(docs)*3)
 	for _, d := range docs {
 		raw, err := json.Marshal(d)
 		if err != nil {
 			return err
 		}
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO documents(document_id, tenant_id, title, format, payload_json, updated_at)
 				      VALUES (?, ?, ?, ?, ?, ?)
 				      ON CONFLICT(document_id) DO UPDATE SET title=excluded.title, format=excluded.format, payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
 				Args: []any{d.ID, d.TenantID, d.Title, d.Format, string(raw), d.UpdatedAt.UTC().Format(time.RFC3339Nano)},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='document' AND entity_id=?`, Args: []any{d.ID}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('document', ?, '', ?, ?)`, Args: []any{d.ID, d.Title, d.Format}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='document' AND entity_id=?`, Args: []any{d.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('document', ?, '', ?, ?)`, Args: []any{d.ID, d.Title, d.Format}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("document", d.ID, "", d.Title, d.Format); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -602,7 +608,7 @@ func (s *Store) SaveLocalModelsSnapshot(ctx context.Context, computerID string, 
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Execute(ctx, `INSERT INTO local_models_snapshot(computer_id, payload_json, observed_at)
+	err = s.db.Execute(ctx, `INSERT INTO local_models_snapshot(computer_id, payload_json, observed_at)
 		VALUES (?, ?, ?)
 		ON CONFLICT(computer_id) DO UPDATE SET payload_json=excluded.payload_json, observed_at=excluded.observed_at`,
 		computerID, string(raw), time.Now().UTC().Format(time.RFC3339Nano))
@@ -685,7 +691,7 @@ func (s *Store) EnqueueOutbox(ctx context.Context, idempotencyKey, kind, targetI
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Execute(ctx, `
+	err = s.db.Execute(ctx, `
 		INSERT OR IGNORE INTO outbox_queue(idempotency_key, kind, target_id, payload_json, created_at)
 		VALUES (?, ?, ?, ?, ?)`,
 		idempotencyKey, kind, targetID, string(raw), time.Now().UTC().Format(time.RFC3339Nano))
@@ -756,13 +762,13 @@ func (s *Store) ListOutboxByKind(ctx context.Context, kind string) ([]OutboxItem
 
 // AckOutbox removes a successfully delivered outbox entry.
 func (s *Store) AckOutbox(ctx context.Context, id int64) error {
-	_, err := s.db.Execute(ctx, `DELETE FROM outbox_queue WHERE id = ?`, id)
+	err := s.db.Execute(ctx, `DELETE FROM outbox_queue WHERE id = ?`, id)
 	return err
 }
 
 // MarkOutboxAttempt increments attempt count and records last_error for retry diagnostics.
 func (s *Store) MarkOutboxAttempt(ctx context.Context, id int64, lastErr string) error {
-	_, err := s.db.Execute(ctx, `UPDATE outbox_queue SET attempts = attempts + 1, last_error = ? WHERE id = ?`, lastErr, id)
+	err := s.db.Execute(ctx, `UPDATE outbox_queue SET attempts = attempts + 1, last_error = ? WHERE id = ?`, lastErr, id)
 	return err
 }
 
@@ -880,7 +886,7 @@ func (s *Store) Clear(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	stmts := []sqlite.Statement{
+	stmts := []Statement{
 		{SQL: `DELETE FROM rooms`},
 		{SQL: `DELETE FROM messages`},
 		{SQL: `DELETE FROM actors`},
@@ -894,6 +900,6 @@ func (s *Store) Clear(ctx context.Context) error {
 		{SQL: `DELETE FROM memory_entries`},
 		{SQL: `DELETE FROM wiki_nodes`},
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }

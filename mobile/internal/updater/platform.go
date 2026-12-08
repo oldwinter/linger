@@ -3,8 +3,7 @@ package updater
 import (
 	"context"
 	"strings"
-
-	"github.com/egoist/mygo"
+	"sync"
 )
 
 // Platform abstracts OS-specific app metadata, Android unknown-sources permission,
@@ -17,15 +16,33 @@ type Platform interface {
 	OpenURL(rawURL string) error
 }
 
-// CurrentVersion returns the normalized running app version from mygo.App.Version
-// or the compile-time BuildVersion fallback.
+var (
+	runtimeVersionMu sync.RWMutex
+	runtimeVersionFn func() string
+)
+
+// SetRuntimeVersionFunc registers an optional runtime callback providing the host
+// app version string (used when native Platform.AppInfo is unavailable).
+func SetRuntimeVersionFunc(fn func() string) {
+	runtimeVersionMu.Lock()
+	runtimeVersionFn = fn
+	runtimeVersionMu.Unlock()
+}
+
+// CurrentVersion returns the normalized running app version from the registered
+// runtime provider or the compile-time BuildVersion fallback.
 func CurrentVersion() string {
 	return fallbackAppVersion()
 }
 
 func fallbackAppVersion() string {
-	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
-		return NormalizeVersion(v)
+	runtimeVersionMu.RLock()
+	fn := runtimeVersionFn
+	runtimeVersionMu.RUnlock()
+	if fn != nil {
+		if v := strings.TrimSpace(fn()); v != "" {
+			return NormalizeVersion(v)
+		}
 	}
 	return EffectiveBuildVersion()
 }

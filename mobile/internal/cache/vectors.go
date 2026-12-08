@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/plugins/sqlite"
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
@@ -61,27 +60,27 @@ func (s *Store) SetEmbedder(modelID string, fn func(string) []float32) {
 	s.embedMu.Unlock()
 }
 
-func (s *Store) buildEmbeddingStatement(entityType, entityID, roomID, title, body string) (sqlite.Statement, bool) {
+func (s *Store) buildEmbeddingStatement(entityType, entityID, roomID, title, body string) (Statement, bool) {
 	s.embedMu.RLock()
 	fn := s.embedFn
 	modelID := s.embedModelID
 	s.embedMu.RUnlock()
 	if fn == nil {
-		return sqlite.Statement{}, false
+		return Statement{}, false
 	}
 	combined := strings.TrimSpace(title + "\n" + body)
 	if combined == "" {
-		return sqlite.Statement{}, false
+		return Statement{}, false
 	}
 	vec := fn(combined)
 	if len(vec) == 0 {
-		return sqlite.Statement{}, false
+		return Statement{}, false
 	}
 	if modelID == "" {
 		modelID = "embed-multilingual-small:builtin"
 	}
 	blob, scale := quantizeVecInt8(vec)
-	return sqlite.Statement{
+	return Statement{
 		SQL: `INSERT INTO entity_embeddings(entity_type, entity_id, room_id, title, snippet, model_id, dim, quant, scale, vec_blob, updated_at)
 		      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		      ON CONFLICT(entity_type, entity_id) DO UPDATE SET
@@ -125,7 +124,7 @@ func (s *Store) UpsertEmbedding(ctx context.Context, rec EmbeddingRecord) error 
 	if modelID == "" {
 		modelID = "embed-multilingual-small:builtin"
 	}
-	_, err := s.db.Execute(ctx, `
+	err := s.db.Execute(ctx, `
 		INSERT INTO entity_embeddings(entity_type, entity_id, room_id, title, snippet, model_id, dim, quant, scale, vec_blob, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(entity_type, entity_id) DO UPDATE SET
@@ -164,7 +163,7 @@ func (s *Store) ReindexEmbeddings(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	stmts := make([]sqlite.Statement, 0, len(rows.Values))
+	stmts := make([]Statement, 0, len(rows.Values))
 	for _, row := range rows.Values {
 		et, _ := row[0].(string)
 		eid, _ := row[1].(string)
@@ -178,7 +177,7 @@ func (s *Store) ReindexEmbeddings(ctx context.Context) (int, error) {
 	if len(stmts) == 0 {
 		return 0, nil
 	}
-	if _, err := s.db.Transaction(ctx, stmts); err != nil {
+	if err := s.db.Transaction(ctx, stmts); err != nil {
 		return 0, err
 	}
 	return len(stmts), nil
@@ -364,7 +363,7 @@ func (s *Store) UpsertMemoryEntries(ctx context.Context, tenantID string, entrie
 	if s == nil || s.db == nil || len(entries) == 0 {
 		return nil
 	}
-	stmts := make([]sqlite.Statement, 0, len(entries)*4)
+	stmts := make([]Statement, 0, len(entries)*4)
 	for _, e := range entries {
 		raw, err := json.Marshal(e)
 		if err != nil {
@@ -383,7 +382,7 @@ func (s *Store) UpsertMemoryEntries(ctx context.Context, tenantID string, entrie
 			upd = time.Now().UTC()
 		}
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO memory_entries(entry_id, tenant_id, kind, title, summary, content, payload_json, updated_at)
 				      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 				      ON CONFLICT(entry_id) DO UPDATE SET
@@ -391,14 +390,14 @@ func (s *Store) UpsertMemoryEntries(ctx context.Context, tenantID string, entrie
 				        content=excluded.content, payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
 				Args: []any{e.ID, tenantID, e.Kind, e.Title, e.Summary, e.Content, string(raw), upd.UTC().Format(time.RFC3339Nano)},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='memory' AND entity_id=?`, Args: []any{e.ID}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('memory', ?, '', ?, ?)`, Args: []any{e.ID, e.Title, body}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='memory' AND entity_id=?`, Args: []any{e.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('memory', ?, '', ?, ?)`, Args: []any{e.ID, e.Title, body}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("memory", e.ID, "", e.Title, body); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -436,7 +435,7 @@ func (s *Store) UpsertWikiNodes(ctx context.Context, tenantID string, nodes []ap
 		return nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	stmts := make([]sqlite.Statement, 0, len(nodes)*4)
+	stmts := make([]Statement, 0, len(nodes)*4)
 	for _, n := range nodes {
 		raw, err := json.Marshal(n)
 		if err != nil {
@@ -454,7 +453,7 @@ func (s *Store) UpsertWikiNodes(ctx context.Context, tenantID string, nodes []ap
 		}
 		body := strings.Join(bodyParts, "\n")
 		stmts = append(stmts,
-			sqlite.Statement{
+			Statement{
 				SQL: `INSERT INTO wiki_nodes(node_id, tenant_id, title, category, description, body, payload_json, updated_at)
 				      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 				      ON CONFLICT(node_id) DO UPDATE SET
@@ -462,14 +461,14 @@ func (s *Store) UpsertWikiNodes(ctx context.Context, tenantID string, nodes []ap
 				        body=excluded.body, payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
 				Args: []any{n.ID, tenantID, n.Title, n.Category, n.Description, n.Body, string(raw), now},
 			},
-			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='wiki' AND entity_id=?`, Args: []any{n.ID}},
-			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('wiki', ?, '', ?, ?)`, Args: []any{n.ID, n.Title, body}},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='wiki' AND entity_id=?`, Args: []any{n.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('wiki', ?, '', ?, ?)`, Args: []any{n.ID, n.Title, body}},
 		)
 		if embStmt, ok := s.buildEmbeddingStatement("wiki", n.ID, "", n.Title, body); ok {
 			stmts = append(stmts, embStmt)
 		}
 	}
-	_, err := s.db.Transaction(ctx, stmts)
+	err := s.db.Transaction(ctx, stmts)
 	return err
 }
 

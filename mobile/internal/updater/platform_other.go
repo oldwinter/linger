@@ -1,4 +1,4 @@
-//go:build !android
+//go:build !android && !corebridge
 
 package updater
 
@@ -13,6 +13,10 @@ import (
 )
 
 type nonAndroidPlatform struct{}
+
+func init() {
+	SetRuntimeVersionFunc(func() string { return mygo.App.Version() })
+}
 
 // NewDefaultPlatform returns a read-only release-checking platform on iOS and
 // desktop preview builds, where users open the GitHub Release page instead of

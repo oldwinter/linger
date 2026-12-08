@@ -18,11 +18,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
-	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
@@ -140,6 +137,10 @@ type Options struct {
 	ConfigStore             *config.Store
 	DataDir                 string
 	OnNotify                func() // invokes Window.Update / redraw on state mutation
+	OnNavigate              func(tab int, path string)
+	OnHTTPClientReady       func(client *http.Client)
+	OnHapticsChanged        func(enabled bool)
+	CacheOpener             cache.Opener
 	ThemeOverride           *config.ThemePreference
 	LanguageOverride        *config.LanguagePreference
 	Updater                 *updater.Manager
@@ -156,11 +157,14 @@ type AppStore struct {
 	cfg               *config.Store
 	dataDir           string
 	onNotify          func()
+	onNavigate        func(tab int, path string)
+	onHTTPClientReady func(client *http.Client)
+	onHapticsChanged  func(enabled bool)
+	cacheOpener       cache.Opener
 	onThemeChanged    func(config.ThemePreference)
 	onLanguageChanged func(config.LanguagePreference)
 
-	// UI routers (one independent navigation stack per tab, read/mutated on UI thread).
-	Routers [5]*ui.Router
+	platformFields
 
 	mu                 sync.RWMutex
 	sessionTheme       *config.ThemePreference
@@ -310,7 +314,6 @@ func NewAppStore(opts Options) *AppStore {
 	if opts.LanguageOverride != nil || prefs.Language != config.LanguageSystem {
 		i18n.SetPreference(prefs.Language)
 	}
-	components.SetHapticsEnabled(prefs.HapticsEnabled())
 	orgDebounce := opts.RoomOrgSyncDebounce
 	if orgDebounce <= 0 {
 		orgDebounce = DefaultRoomOrgSyncDebounce
@@ -323,6 +326,10 @@ func NewAppStore(opts Options) *AppStore {
 		cfg:                   cfgStore,
 		dataDir:               opts.DataDir,
 		onNotify:              opts.OnNotify,
+		onNavigate:            opts.OnNavigate,
+		onHTTPClientReady:     opts.OnHTTPClientReady,
+		onHapticsChanged:      opts.OnHapticsChanged,
+		cacheOpener:           opts.CacheOpener,
 		sessionTheme:          sessTheme,
 		sessionLang:           sessLang,
 		orgSyncDebounce:       orgDebounce,
@@ -348,18 +355,14 @@ func NewAppStore(opts Options) *AppStore {
 			Exchanger:               opts.PushExchanger,
 			AndroidProgressNotifier: opts.AndroidProgressNotifier,
 		}),
-		Routers: [5]*ui.Router{
-			ui.NewRouter("/rooms"),
-			ui.NewRouter("/live"),
-			ui.NewRouter("/work"),
-			ui.NewRouter("/library"),
-			ui.NewRouter("/more"),
-		},
+		platformFields: newPlatformFields(),
 	}
+	s.notifyHapticsChanged(prefs.HapticsEnabled())
 	if _, ok := cfgStore.ActiveHost(); !ok {
 		// Guide first-time users directly to More / Connection Hub.
 		s.activeTab = TabMore
-		s.Routers[TabMore].Replace("/more/connect")
+		s.replacePlatformRouter(TabMore, "/more/connect")
+		s.emitNavigate(TabMore, "/more/connect")
 	}
 	if s.pushMgr != nil {
 		s.pushStatus = s.pushMgr.Status()
@@ -761,10 +764,9 @@ func (s *AppStore) SetPendingPairURI(uri string) {
 	s.mu.Lock()
 	s.pendingPairURI = strings.TrimSpace(uri)
 	s.activeTab = TabMore
-	s.uiPending = append(s.uiPending, func() {
-		s.Routers[TabMore].Replace("/more/connect")
-	})
+	s.queuePlatformRouterLocked(TabMore, "/more/connect")
 	s.mu.Unlock()
+	s.emitNavigate(TabMore, "/more/connect")
 	s.notify()
 }
 
@@ -838,7 +840,7 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	if s.edgeModel != nil {
 		s.edgeModel.Configure(prefs.EdgeAI)
 	}
-	components.SetHapticsEnabled(prefs.HapticsEnabled())
+	s.notifyHapticsChanged(prefs.HapticsEnabled())
 	s.notify()
 	return nil
 }
@@ -1412,7 +1414,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.activeEndpoint = client.ActiveEndpoint()
 	s.relayEncrypted = client.IsRelayEncrypted()
 	s.mu.Unlock()
-	netimage.SetClient(client.AuthenticatedHTTPClient())
+	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
 	if err := s.RefreshActiveHost(connCtx); err != nil {
 		if isSuperseded() {
@@ -2082,18 +2084,41 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 	return changed
 }
 
+func (s *AppStore) emitNavigate(tab int, path string) {
+	if s.onNavigate != nil {
+		s.onNavigate(tab, path)
+	}
+}
+
+func (s *AppStore) notifyHTTPClientReady(client *http.Client) {
+	if s.onHTTPClientReady != nil {
+		s.onHTTPClientReady(client)
+		return
+	}
+	defaultHTTPClientReady(client)
+}
+
+func (s *AppStore) notifyHapticsChanged(enabled bool) {
+	if s.onHapticsChanged != nil {
+		s.onHapticsChanged(enabled)
+		return
+	}
+	defaultHapticsChanged(enabled)
+}
+
 func (s *AppStore) openHostCache(ctx context.Context, hostID string) (*cache.Store, error) {
 	s.mu.RLock()
 	dataDir := s.dataDir
+	opener := s.cacheOpener
 	s.mu.RUnlock()
 	var cs *cache.Store
 	var err error
 	if dataDir == "" {
-		cs, err = cache.Open(ctx, ":memory:")
+		cs, err = cache.OpenWith(ctx, ":memory:", opener)
 	} else {
 		safeName := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(hostID)
 		dbPath := filepath.Join(dataDir, "cache", safeName+".sqlite")
-		cs, err = cache.Open(ctx, dbPath)
+		cs, err = cache.OpenWith(ctx, dbPath, opener)
 	}
 	if err != nil {
 		return nil, err

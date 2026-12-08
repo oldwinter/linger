@@ -1,0 +1,26 @@
+# Preserve JNI entrypoints and callback methods invoked from lingercore_jni.c.
+-keepclasseswithmembers class dev.oldwinter.lingerx.core.CoreBridge {
+    native <methods>;
+}
+
+-keep class dev.oldwinter.lingerx.core.HostBridge {
+    public void onEvent(byte[]);
+    public byte[] callHost(byte[]);
+}
+
+# Preserve kotlinx.serialization generated serializers for corebridge DTOs.
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class dev.oldwinter.lingerx.core.**$$serializer { *; }
+-keepclassmembers class dev.oldwinter.lingerx.core.** {
+    *** Companion;
+}
+-keepclasseswithmembers class dev.oldwinter.lingerx.core.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}

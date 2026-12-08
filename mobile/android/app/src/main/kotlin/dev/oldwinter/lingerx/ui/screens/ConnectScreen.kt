@@ -1,0 +1,1219 @@
+package dev.oldwinter.lingerx.ui.screens
+
+import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview as CameraXPreview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.DiscoveredHostDto
+import dev.oldwinter.lingerx.core.LingerAppViewModel
+import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
+import dev.oldwinter.lingerx.ui.components.TownTextField
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+
+private enum class ConnectSheetMode {
+    NONE,
+    PIN,
+    MANUAL_URL,
+    DIRECT_LOGIN,
+}
+
+/**
+ * Locked Hybrid v2 Connect screen (Arm B + Arm A):
+ * Upper half is a calm dark camera-first QR viewfinder (optional CameraX binding with
+ * graceful permission fallback, no GMS dependency); lower half is a rising borderless
+ * sheet cleanly overlapping the viewfinder bottom edge with zero bottom gap, surfacing
+ * the discovered nearby host, flush 0.5dp alternative rows, and aligned Appearance /
+ * Language switches.
+ */
+@Composable
+fun ConnectScreen(
+    discovered: List<DiscoveredHostDto>,
+    themePref: String,
+    languagePref: String,
+    isDark: Boolean,
+    busy: Boolean,
+    errorMessage: String?,
+    cameraPermissionGranted: Boolean = false,
+    onPairHost: (DiscoveredHostDto) -> Unit,
+    onPairWithPin: (baseUrl: String, pin: String, allowPlainHttp: Boolean) -> Unit,
+    onPairWithUri: (uri: String, allowPlainHttp: Boolean) -> Unit,
+    onDirectLogin: (url: String, email: String, password: String, allowPlainHttp: Boolean) -> Unit,
+    onSelectTheme: (String) -> Unit,
+    onSelectLanguage: (String) -> Unit,
+    onEnterDemo: () -> Unit,
+    onRequestCameraPermission: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val context = LocalContext.current
+    var flashOn by remember { mutableStateOf(false) }
+    var activeSheet by remember { mutableStateOf(ConnectSheetMode.NONE) }
+    var selectedPinHost by remember { mutableStateOf(discovered.firstOrNull()) }
+
+    val primaryHost = discovered.firstOrNull()
+    val isCameraGranted = remember(context, cameraPermissionGranted) {
+        cameraPermissionGranted ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.viewfinderBot),
+    ) {
+        // Upper 52%: Calm dark camera-first QR viewfinder
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.52f)
+                .align(Alignment.TopCenter)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(colors.viewfinderTop, colors.viewfinderMid, colors.viewfinderBot),
+                    ),
+                ),
+        ) {
+            OptionalCameraPreview(
+                flashEnabled = flashOn,
+                cameraGranted = isCameraGranted,
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding(),
+            ) {
+                // Top overlay chrome: brand pill + flash & paste-link utility buttons
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.11f))
+                            .padding(start = 5.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Image(
+                            painter = painterResource(R.drawable.linger_brand_mark),
+                            contentDescription = stringResource(R.string.app_name),
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(7.dp)),
+                        )
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = TownTheme.typography.button,
+                            color = colors.viewfinderInk,
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        ViewfinderCircleButton(
+                            iconRes = R.drawable.ic_town_flash,
+                            contentDescription = stringResource(R.string.connect_flash_a11y),
+                            active = flashOn,
+                            onClick = { flashOn = !flashOn },
+                        )
+                        ViewfinderCircleButton(
+                            iconRes = R.drawable.ic_town_image,
+                            contentDescription = stringResource(R.string.connect_paste_link),
+                            active = false,
+                            onClick = { activeSheet = ConnectSheetMode.MANUAL_URL },
+                        )
+                    }
+                }
+
+                // Centered calm rounded viewfinder brackets + camera permission / active prompt
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(bottom = 36.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(24.dp))
+                            .then(
+                                if (!isCameraGranted) {
+                                    Modifier.clickable(role = Role.Button) {
+                                        haptics?.tick()
+                                        onRequestCameraPermission()
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        QrViewfinderReticle(
+                            bracketColor = colors.viewfinderInk.copy(alpha = 0.90f),
+                            showPlaceholderBadge = !isCameraGranted,
+                            modifier = Modifier.size(182.dp),
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 32.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isCameraGranted) {
+                                        Color.Black.copy(alpha = 0.34f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.14f)
+                                    },
+                                )
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (isCameraGranted) {
+                                        R.string.connect_camera_active_hint
+                                    } else {
+                                        R.string.connect_camera_tap_prompt
+                                    },
+                                ),
+                                style = TownTheme.typography.meta.copy(
+                                    fontWeight = if (isCameraGranted) FontWeight.Normal else FontWeight.Medium,
+                                ),
+                                color = colors.viewfinderInk.copy(alpha = 0.92f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Lower 54%: Rising borderless sheet overlapping the viewfinder by ~6% with zero bottom gap
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.54f)
+                .align(Alignment.BottomCenter)
+                .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                .background(colors.surface)
+                .navigationBarsPadding(),
+        ) {
+            val minContentHeight = maxHeight
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .heightIn(min = minContentHeight)
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Subtle grabber handle
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .width(34.dp)
+                            .height(3.5.dp)
+                            .clip(CircleShape)
+                            .background(colors.ink.copy(alpha = 0.16f)),
+                    )
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // Section eyebrow + online status dot
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.connect_nearby_heading),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        if (primaryHost != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.successDot),
+                                )
+                                Text(
+                                    text = stringResource(R.string.status_online),
+                                    style = TownTheme.typography.badge,
+                                    color = colors.successText,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    // Single clean nearby desktop row
+                    if (primaryHost != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.muted)
+                                .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surface),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TownIcon(
+                                    resId = R.drawable.ic_town_cpu,
+                                    contentDescription = null,
+                                    size = 20.dp,
+                                    tint = colors.ink,
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = primaryHost.name.ifBlank { primaryHost.host },
+                                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = stringResource(R.string.connect_lan_tls),
+                                    style = TownTheme.typography.meta,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            // 44dp accessible touch target around the crisp Pair pill
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = TownTheme.spacing.touchTarget)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !busy, role = Role.Button) {
+                                        haptics?.confirm()
+                                        selectedPinHost = primaryHost
+                                        if (
+                                            primaryHost.hostId == "host_studio_mac" &&
+                                            primaryHost.tlsFingerprint?.startsWith("DEMO-") == true
+                                        ) {
+                                            onPairHost(primaryHost)
+                                        } else {
+                                            activeSheet = ConnectSheetMode.PIN
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .clip(CircleShape)
+                                        .background(if (busy) colors.ink.copy(alpha = 0.80f) else colors.ink)
+                                        .padding(horizontal = 15.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (busy) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = colors.onPrimary,
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.connect_pairing_busy),
+                                            style = TownTheme.typography.button,
+                                            color = colors.onPrimary,
+                                            maxLines = 1,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = stringResource(R.string.connect_pair_action),
+                                            style = TownTheme.typography.button,
+                                            color = colors.onPrimary,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = stringResource(R.string.connect_title),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkMuted,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    }
+
+                    if (!errorMessage.isNullOrBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = errorMessage,
+                            style = TownTheme.typography.badge,
+                            color = colors.danger,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Quiet flush 0.5dp alternative rows (Arm A restraint)
+                    ConnectActionRow(
+                        iconRes = R.drawable.ic_town_lock,
+                        label = stringResource(R.string.connect_pair_code),
+                        trailingHint = "PIN",
+                        onClick = {
+                            selectedPinHost = primaryHost
+                            activeSheet = ConnectSheetMode.PIN
+                        },
+                    )
+                    TownHairline(startInset = 44.dp)
+                    ConnectActionRow(
+                        iconRes = R.drawable.ic_town_globe,
+                        label = stringResource(R.string.connect_manual_url),
+                        trailingHint = "ts.net",
+                        onClick = { activeSheet = ConnectSheetMode.MANUAL_URL },
+                    )
+                    TownHairline(startInset = 44.dp)
+                    ConnectActionRow(
+                        iconRes = R.drawable.ic_town_shield,
+                        label = stringResource(R.string.connect_direct_login),
+                        trailingHint = null,
+                        onClick = { activeSheet = ConnectSheetMode.DIRECT_LOGIN },
+                    )
+                    TownHairline(startInset = 44.dp)
+                    ConnectActionRow(
+                        iconRes = R.drawable.ic_town_sparkles,
+                        label = stringResource(R.string.connect_demo_mode),
+                        trailingHint = stringResource(R.string.connect_demo_badge),
+                        onClick = onEnterDemo,
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+                }
+
+                // Compact aligned inline Appearance & Language switches
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.connect_theme_label),
+                            style = TownTheme.typography.badge,
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        TownSegmentedPill(
+                            options = listOf(
+                                "light" to stringResource(R.string.connect_theme_light),
+                                "dark" to stringResource(R.string.connect_theme_dark),
+                            ),
+                            selectedKey = when (themePref) {
+                                "light" -> "light"
+                                "dark" -> "dark"
+                                else -> if (isDark) "dark" else "light"
+                            },
+                            onSelect = onSelectTheme,
+                            width = 104.dp,
+                        )
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.connect_language_label),
+                            style = TownTheme.typography.badge,
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        TownSegmentedPill(
+                            options = listOf(
+                                "en" to stringResource(R.string.lang_en),
+                                "zh-Hans" to stringResource(R.string.lang_zh),
+                            ),
+                            selectedKey = if (languagePref.startsWith("zh")) "zh-Hans" else "en",
+                            onSelect = onSelectLanguage,
+                            width = 92.dp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    when (activeSheet) {
+        ConnectSheetMode.NONE -> Unit
+
+        ConnectSheetMode.PIN -> {
+            PinPairSheet(
+                defaultUrl = selectedPinHost?.baseUrl.orEmpty().ifBlank { "https://192.168.1.42:48210" },
+                busy = busy,
+                errorMessage = errorMessage,
+                onDismiss = {
+                    if (!busy) activeSheet = ConnectSheetMode.NONE
+                },
+                onConfirm = { url, pin, allowHttp ->
+                    onPairWithPin(url, pin, allowHttp)
+                },
+            )
+        }
+
+        ConnectSheetMode.MANUAL_URL -> {
+            ManualUriSheet(
+                busy = busy,
+                errorMessage = errorMessage,
+                onDismiss = {
+                    if (!busy) activeSheet = ConnectSheetMode.NONE
+                },
+                onConfirm = { uri, allowHttp ->
+                    onPairWithUri(uri, allowHttp)
+                },
+            )
+        }
+
+        ConnectSheetMode.DIRECT_LOGIN -> {
+            DirectLoginSheet(
+                busy = busy,
+                errorMessage = errorMessage,
+                onDismiss = {
+                    if (!busy) activeSheet = ConnectSheetMode.NONE
+                },
+                onConfirm = { url, email, pass, allowHttp ->
+                    onDirectLogin(url, email, pass, allowHttp)
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ViewfinderCircleButton(
+    iconRes: Int,
+    contentDescription: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val haptics = TownTheme.haptics
+    Box(
+        modifier = Modifier
+            .size(TownTheme.spacing.touchTarget)
+            .clip(CircleShape)
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(if (active) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.12f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = iconRes,
+                contentDescription = contentDescription,
+                size = 17.dp,
+                tint = Color(0xFFF9F9F4),
+            )
+        }
+    }
+}
+
+@Composable
+private fun QrViewfinderReticle(
+    bracketColor: Color,
+    showPlaceholderBadge: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "qr_sweep")
+    val sweepFraction by transition.animateFloat(
+        initialValue = 0.20f,
+        targetValue = 0.80f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2800, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "sweep_y",
+    )
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val inset = 8.dp.toPx()
+            val arm = 26.dp.toPx()
+            val r = 14.dp.toPx()
+            val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+            if (showPlaceholderBadge) {
+                // Subtle inner glass fill only when camera feed is not active
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.045f),
+                    topLeft = Offset.Zero,
+                    size = Size(w, h),
+                    cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
+                )
+            }
+
+            // Four rounded corner brackets
+            fun drawCorner(pathBlock: Path.() -> Unit) {
+                val p = Path().apply(pathBlock)
+                drawPath(p, color = bracketColor, style = stroke)
+            }
+            drawCorner {
+                moveTo(inset, inset + arm)
+                lineTo(inset, inset + r)
+                quadraticTo(inset, inset, inset + r, inset)
+                lineTo(inset + arm, inset)
+            }
+            drawCorner {
+                moveTo(w - inset - arm, inset)
+                lineTo(w - inset - r, inset)
+                quadraticTo(w - inset, inset, w - inset, inset + r)
+                lineTo(w - inset, inset + arm)
+            }
+            drawCorner {
+                moveTo(inset, h - inset - arm)
+                lineTo(inset, h - inset - r)
+                quadraticTo(inset, h - inset, inset + r, h - inset)
+                lineTo(inset + arm, h - inset)
+            }
+            drawCorner {
+                moveTo(w - inset - arm, h - inset)
+                lineTo(w - inset - r, h - inset)
+                quadraticTo(w - inset, h - inset, w - inset, h - inset - r)
+                lineTo(w - inset, h - inset - arm)
+            }
+
+            // Quiet horizontal scan line
+            val y = h * sweepFraction
+            drawLine(
+                brush = Brush.horizontalGradient(
+                    listOf(Color.Transparent, bracketColor.copy(alpha = 0.55f), Color.Transparent),
+                    startX = inset + 10.dp.toPx(),
+                    endX = w - inset - 10.dp.toPx(),
+                ),
+                start = Offset(inset + 10.dp.toPx(), y),
+                end = Offset(w - inset - 10.dp.toPx(), y),
+                strokeWidth = 1.8.dp.toPx(),
+                cap = StrokeCap.Round,
+            )
+        }
+
+        if (showPlaceholderBadge) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(Color.White.copy(alpha = 0.06f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_qr,
+                    contentDescription = null,
+                    size = 19.dp,
+                    tint = Color.White.copy(alpha = 0.38f),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Optional CameraX PreviewView that activates only when CAMERA permission is granted
+ * and degrades silently to the calm dark studio canvas on emulators / previews.
+ */
+@Composable
+private fun OptionalCameraPreview(
+    flashEnabled: Boolean,
+    cameraGranted: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (!cameraGranted) return
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var activeCamera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
+
+    DisposableEffect(flashEnabled, activeCamera) {
+        runCatching { activeCamera?.cameraControl?.enableTorch(flashEnabled) }
+        onDispose { }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { cameraProvider?.unbindAll() }
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            PreviewView(ctx).apply {
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+                val future = ProcessCameraProvider.getInstance(ctx)
+                future.addListener(
+                    {
+                        runCatching {
+                            val provider = future.get()
+                            cameraProvider = provider
+                            val preview = CameraXPreview.Builder().build().also {
+                                it.surfaceProvider = surfaceProvider
+                            }
+                            provider.unbindAll()
+                            activeCamera = provider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                            )
+                        }
+                    },
+                    ContextCompat.getMainExecutor(ctx),
+                )
+            }
+        },
+    )
+}
+
+@Composable
+private fun ConnectActionRow(
+    iconRes: Int,
+    label: String,
+    trailingHint: String?,
+    onClick: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            }
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.muted),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = iconRes,
+                contentDescription = null,
+                size = 16.dp,
+                tint = colors.inkSecondary,
+            )
+        }
+        Text(
+            text = label,
+            style = TownTheme.typography.rowTitle.copy(fontSize = 14.sp),
+            color = colors.ink,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (!trailingHint.isNullOrBlank()) {
+            Text(
+                text = trailingHint,
+                style = TownTheme.typography.code.copy(fontSize = 11.sp),
+                color = colors.inkSubtle,
+                maxLines = 1,
+            )
+        }
+        TownIcon(
+            resId = R.drawable.ic_town_chevron_right,
+            contentDescription = null,
+            size = 16.dp,
+            tint = colors.inkSubtle,
+        )
+    }
+}
+
+@Composable
+private fun AllowHttpToggleRow(
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, role = Role.Checkbox) {
+                haptics?.tick()
+                onCheckedChange(!checked)
+            }
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (checked) colors.ink else colors.muted)
+                .border(
+                    width = 1.dp,
+                    color = if (checked) colors.ink else colors.borderHairline,
+                    shape = RoundedCornerShape(6.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                TownIcon(
+                    resId = R.drawable.ic_town_check,
+                    contentDescription = null,
+                    size = 13.dp,
+                    tint = colors.onPrimary,
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.connect_allow_http),
+            style = TownTheme.typography.meta,
+            color = colors.inkSecondary,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun PinPairSheet(
+    defaultUrl: String,
+    busy: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (url: String, pin: String, allowPlainHttp: Boolean) -> Unit,
+) {
+    val colors = TownTheme.colors
+    var url by remember { mutableStateOf(defaultUrl) }
+    var pin by remember { mutableStateOf("") }
+    var allowHttp by remember { mutableStateOf(false) }
+    val canSubmit = url.isNotBlank() && pin.length == 6 && !busy
+
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.connect_pair_code),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TownTextField(
+                value = url,
+                onValueChange = { url = it },
+                label = stringResource(R.string.connect_pin_url_label),
+                placeholder = "https://192.168.1.42:48210",
+                enabled = !busy,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Next,
+                ),
+            )
+            TownTextField(
+                value = pin,
+                onValueChange = { pin = it.filter { ch -> ch.isDigit() }.take(6) },
+                label = stringResource(R.string.connect_pin_code_label),
+                placeholder = "000000",
+                enabled = !busy,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (canSubmit) onConfirm(url, pin, allowHttp)
+                    },
+                ),
+            )
+            AllowHttpToggleRow(
+                checked = allowHttp,
+                enabled = !busy,
+                onCheckedChange = { allowHttp = it },
+            )
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage,
+                    style = TownTheme.typography.badge,
+                    color = colors.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownSecondaryButton(
+                    label = stringResource(R.string.common_cancel),
+                    onClick = onDismiss,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                )
+                TownPrimaryButton(
+                    label = stringResource(R.string.connect_pair_action),
+                    onClick = { onConfirm(url, pin, allowHttp) },
+                    enabled = canSubmit,
+                    loading = busy,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManualUriSheet(
+    busy: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (uri: String, allowPlainHttp: Boolean) -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val context = LocalContext.current
+    var uri by remember { mutableStateOf("") }
+    var allowHttp by remember { mutableStateOf(false) }
+    val canSubmit = uri.isNotBlank() && !busy
+
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.connect_manual_url),
+        trailingHeader = {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 34.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.muted)
+                    .clickable(enabled = !busy, role = Role.Button) {
+                        haptics?.tick()
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clip = clipboard?.primaryClip
+                            ?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)
+                            ?.coerceToText(context)
+                            ?.toString()
+                            ?.trim()
+                        if (!clip.isNullOrBlank()) {
+                            uri = clip
+                        }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(R.string.connect_paste_link),
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                    color = colors.ink,
+                    maxLines = 1,
+                )
+            }
+        },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TownTextField(
+                value = uri,
+                onValueChange = { uri = it },
+                label = stringResource(R.string.connect_manual_label),
+                placeholder = "linger://pair?...",
+                enabled = !busy,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (canSubmit) onConfirm(uri, allowHttp)
+                    },
+                ),
+            )
+            AllowHttpToggleRow(
+                checked = allowHttp,
+                enabled = !busy,
+                onCheckedChange = { allowHttp = it },
+            )
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage,
+                    style = TownTheme.typography.badge,
+                    color = colors.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownSecondaryButton(
+                    label = stringResource(R.string.common_cancel),
+                    onClick = onDismiss,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                )
+                TownPrimaryButton(
+                    label = stringResource(R.string.connect_pair_action),
+                    onClick = { onConfirm(uri, allowHttp) },
+                    enabled = canSubmit,
+                    loading = busy,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectLoginSheet(
+    busy: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (url: String, email: String, password: String, allowPlainHttp: Boolean) -> Unit,
+) {
+    val colors = TownTheme.colors
+    var url by remember { mutableStateOf("https://") }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var allowHttp by remember { mutableStateOf(false) }
+    val canSubmit = url.isNotBlank() && email.isNotBlank() && password.isNotBlank() && !busy
+
+    TownModalSheet(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.connect_direct_login),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TownTextField(
+                value = url,
+                onValueChange = { url = it },
+                label = stringResource(R.string.connect_login_url_label),
+                placeholder = "https://teamhub.example.com",
+                enabled = !busy,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Next,
+                ),
+            )
+            TownTextField(
+                value = email,
+                onValueChange = { email = it },
+                label = stringResource(R.string.connect_login_email_label),
+                placeholder = "alex@example.com",
+                enabled = !busy,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Email,
+                    imeAction = ImeAction.Next,
+                ),
+            )
+            TownTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = stringResource(R.string.connect_login_password_label),
+                isPassword = true,
+                enabled = !busy,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (canSubmit) onConfirm(url, email, password, allowHttp)
+                    },
+                ),
+            )
+            AllowHttpToggleRow(
+                checked = allowHttp,
+                enabled = !busy,
+                onCheckedChange = { allowHttp = it },
+            )
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage,
+                    style = TownTheme.typography.badge,
+                    color = colors.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownSecondaryButton(
+                    label = stringResource(R.string.common_cancel),
+                    onClick = onDismiss,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                )
+                TownPrimaryButton(
+                    label = stringResource(R.string.connect_pair_action),
+                    onClick = { onConfirm(url, email, password, allowHttp) },
+                    enabled = canSubmit,
+                    loading = busy,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Preview(showBackground = true, widthDp = 390, heightDp = 844)
+@Composable
+private fun ConnectScreenPreview() {
+    val seed = LingerAppViewModel.seedPreviewState(osDark = false)
+    TownTheme(darkTheme = false) {
+        ConnectScreen(
+            discovered = seed.discovered,
+            themePref = "light",
+            languagePref = "en",
+            isDark = false,
+            busy = false,
+            errorMessage = null,
+            onPairHost = {},
+            onPairWithPin = { _, _, _ -> },
+            onPairWithUri = { _, _ -> },
+            onDirectLogin = { _, _, _, _ -> },
+            onSelectTheme = {},
+            onSelectLanguage = {},
+            onEnterDemo = {},
+        )
+    }
+}

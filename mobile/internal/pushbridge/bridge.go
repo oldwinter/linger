@@ -418,7 +418,7 @@ type Options struct {
 func NewManager(opts Options) *Manager {
 	prov := opts.Provider
 	if prov == nil {
-		prov = MyGoProvider{}
+		prov = defaultProvider()
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
