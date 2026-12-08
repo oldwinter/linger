@@ -174,23 +174,33 @@ export function useSearchGroups({
     queryKey: ["teamhub", tenantId, "document-search", backendQuery],
   });
 
+  const roomItems = useMemo(
+    () => (Array.isArray(rooms.data?.items) ? rooms.data.items : []),
+    [rooms.data?.items],
+  );
+  const agentItems = useMemo(
+    () => (Array.isArray(agents.data?.items) ? agents.data.items : []),
+    [agents.data?.items],
+  );
   const roomNames = useMemo(
     () =>
       new Map(
-        (rooms.data?.items ?? []).map((room) => [room.id, room.name] as const),
+        roomItems
+          .filter((room) => Boolean(room?.id))
+          .map((room) => [room.id, room.name ?? ""] as const),
       ),
-    [rooms.data?.items],
+    [roomItems],
   );
   const directRoomIdByPeer = useMemo(
     () =>
       new Map(
-        (rooms.data?.items ?? []).flatMap((room) =>
-          room.kind === "direct" && room.direct_peer
+        roomItems.flatMap((room) =>
+          room?.kind === "direct" && room.direct_peer?.id
             ? [[room.direct_peer.id, room.id] as const]
             : [],
         ),
       ),
-    [rooms.data?.items],
+    [roomItems],
   );
   const targetContext = useMemo<TargetContext>(
     () => ({ directRoomIdByPeer, roomNames, tenantId }),
@@ -205,17 +215,19 @@ export function useSearchGroups({
     // description, each group by name. An Agent's row opens the conversation
     // with it, so Direct Rooms are not listed twice.
     const people = [
-      ...(agents.data?.items ?? [])
-        .filter((agent) =>
-          matches([
-            agent.actor.display_name,
-            agent.actor.handle,
-            agent.description,
-          ]),
+      ...agentItems
+        .filter(
+          (agent) =>
+            Boolean(agent?.actor?.id) &&
+            matches([
+              agent.actor.display_name,
+              agent.actor.handle,
+              agent.description,
+            ]),
         )
         .map((agent) => ({
-          name: agent.actor.display_name,
-          rank: matchRank(debouncedQuery, agent.actor.display_name),
+          name: agent.actor.display_name ?? "",
+          rank: matchRank(debouncedQuery, agent.actor.display_name ?? ""),
           result: {
             agent,
             id: agent.actor.id,
@@ -228,9 +240,10 @@ export function useSearchGroups({
           left.rank - right.rank || left.name.localeCompare(right.name),
       )
       .map((entry) => entry.result);
-    const roomHits = (rooms.data?.items ?? [])
+    const roomHits = roomItems
       .filter(
         (room) =>
+          Boolean(room?.id) &&
           // Direct Rooms are reached through their Agent's Members row.
           room.kind !== "direct" &&
           // A thread is reachable only through its parent Room and root Message.
@@ -239,18 +252,28 @@ export function useSearchGroups({
               room.root_message_id !== undefined)) &&
           matches([room.name, room.description]),
       )
-      .sort(byName((room) => room.name))
+      .sort(byName((room) => room.name ?? ""))
       .map((room): SearchResult => ({ id: room.id, kind: "room", room }));
-    const documents = (documentSearch.data?.items ?? []).map(
-      (document): SearchResult => ({
-        document,
-        id: document.id,
-        kind: "document",
-      }),
-    );
-    const messages = (messageSearch.data?.items ?? []).map(
-      (hit): SearchResult => ({ hit, id: hit.message.id, kind: "message" }),
-    );
+    const documentItems = Array.isArray(documentSearch.data?.items)
+      ? documentSearch.data.items
+      : [];
+    const documents = documentItems
+      .filter((document) => Boolean(document?.id))
+      .map(
+        (document): SearchResult => ({
+          document,
+          id: document.id,
+          kind: "document",
+        }),
+      );
+    const messageItems = Array.isArray(messageSearch.data?.items)
+      ? messageSearch.data.items
+      : [];
+    const messages = messageItems
+      .filter((hit) => Boolean(hit?.message?.id))
+      .map(
+        (hit): SearchResult => ({ hit, id: hit.message.id, kind: "message" }),
+      );
     const placeEntries = buildSearchPlaces(tenantId, cachedMeetings, t)
       .filter((place) =>
         matches([place.title, place.detail, ...(place.keywords ?? [])]),
@@ -283,12 +306,12 @@ export function useSearchGroups({
       .map((entry) => entry.result);
     const byTab: Record<GroupTab, ResultGroup> = {
       docs: {
-        hasMore: documentSearch.data?.page.has_more === true,
+        hasMore: documentSearch.data?.page?.has_more === true,
         items: documents,
         tab: "docs",
       },
       messages: {
-        hasMore: messageSearch.data?.page.has_more === true,
+        hasMore: messageSearch.data?.page?.has_more === true,
         items: messages,
         tab: "messages",
       },
@@ -298,12 +321,12 @@ export function useSearchGroups({
     };
     return GROUP_ORDER.map((groupTab) => byTab[groupTab]);
   }, [
-    agents.data?.items,
+    agentItems,
     cachedMeetings,
     debouncedQuery,
     documentSearch.data,
     messageSearch.data,
-    rooms.data?.items,
+    roomItems,
     t,
     tenantId,
   ]);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { canvasText, readCanvas } from "./canvas-document";
+import { mailCanvasAppName } from "./canvas-targets";
 
 const code = (text: string, id = "block_canvas") => ({
   id,
@@ -81,6 +82,25 @@ describe("readCanvas", () => {
       status: "editing",
     });
     expect(canvas?.link).toBeUndefined();
+  });
+
+  it("ignores Object.prototype keys like constructor and toString when resolving canvas targets", () => {
+    for (const protoKey of [
+      "constructor",
+      "tostring",
+      "valueof",
+      "hasownproperty",
+    ]) {
+      const canvas = readCanvas([code(`canvas: ${protoKey}\nsubject: hello`)]);
+      expect(canvas).toBeDefined();
+      expect(canvas?.target).toEqual({
+        id: protoKey,
+        label: protoKey,
+        fields: [],
+      });
+      expect(canvasText(canvas!)).toBe(`canvas: ${protoKey}\nsubject: hello`);
+      expect(mailCanvasAppName(protoKey)).toBe("Gmail");
+    }
   });
 });
 

@@ -159,7 +159,7 @@ export function UnifiedDocumentTimelineDialog({
               <TimelineList
                 empty={t(m.noPageHistory)}
                 error={history.error}
-                items={history.data?.items ?? []}
+                items={historyItems}
                 onSelect={(id) => {
                   setSelectedHistoryId(id);
                   setConfirmRestoreOpen(false);
