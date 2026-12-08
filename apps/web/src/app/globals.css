@@ -1724,6 +1724,7 @@ a[href][aria-disabled="true"],
         var(--chat-list-toggle-inset-x, 10px)
     );
     z-index: 45;
+    pointer-events: auto;
     -webkit-app-region: no-drag;
     app-region: no-drag;
     transition:
@@ -1732,6 +1733,8 @@ a[href][aria-disabled="true"],
       color var(--app-micro-duration) var(--app-emphasized-curve),
       box-shadow var(--app-micro-duration) var(--app-emphasized-curve);
   }
+  .app-shell:has(.app-navigation[data-expanded="true"])
+    .chat-list-persistent-toggle,
   .app-navigation[data-expanded="true"] .chat-list-persistent-toggle {
     --effective-rail-width: 220px;
   }

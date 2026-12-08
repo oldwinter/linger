@@ -1149,6 +1149,7 @@ function RoomHeader({
           aria-hidden="true"
           className="room-header-list-toggle-slot hidden size-8 shrink-0"
           data-chat-list-toggle-slot=""
+          data-desktop-no-drag=""
         />
       </div>
       <div className="flex min-w-0 items-center gap-2">

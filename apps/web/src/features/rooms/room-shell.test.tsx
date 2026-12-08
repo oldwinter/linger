@@ -47,6 +47,7 @@ import {
 } from "./room-queries";
 import { browserRoomMessageOutbox } from "./chat/room-message-outbox";
 import { RoomShell } from "./room-shell";
+import { RoomSurface } from "./room-surface";
 import {
   closePocketNote,
   openPocketNote,
@@ -1361,6 +1362,140 @@ describe("Room shell Tenant transition", () => {
       expect(await screen.findByRole("link", { name: "all" })).toBeVisible();
     },
   );
+
+  it("mounts the desktop chat-list toggle after every top drag region in DOM order across expanded and collapsed states", async () => {
+    const desktop = window as { lingerDesktop?: unknown };
+    const storageKey = "linger:desktop-list-collapsed:chats:tenant-northstar";
+    desktop.lingerDesktop = {};
+    markDesktopShell();
+    document.documentElement.setAttribute("data-desktop-chrome", "inset");
+    localStorage.setItem(storageKey, "1");
+
+    const assertToggleFollowsAllDragRegions = (toggle: HTMLElement) => {
+      const dragSelectors = [
+        ".app-primary-navigation-drag-cap",
+        ".room-secondary-navigation-header",
+        ".app-room-surface > .room-header",
+        ".desktop-frame-bar",
+      ];
+      const dragRegions = dragSelectors.flatMap((selector) =>
+        Array.from(document.querySelectorAll<HTMLElement>(selector)),
+      );
+      expect(dragRegions.length).toBeGreaterThan(0);
+      for (const region of dragRegions) {
+        expect(
+          region.compareDocumentPosition(toggle) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+          `Expected chat-list toggle to follow ${region.className} in DOM order`,
+        ).toBeTruthy();
+      }
+    };
+
+    try {
+      const fixture = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(
+        [
+          {
+            children: [
+              {
+                children: [
+                  {
+                    element: <p>Room chat body</p>,
+                    path: "chat",
+                  },
+                ],
+                element: <RoomSurface />,
+                path: "rooms/:roomId",
+              },
+              {
+                element: <p>Rooms index</p>,
+                path: "rooms",
+              },
+            ],
+            element: <RoomShell />,
+            path: "/t/:tenantId",
+          },
+        ],
+        { initialEntries: ["/t/tenant-northstar/rooms/room-all/chat"] },
+      );
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={fixture}>
+            <Suspense fallback={<p>Loading workspace</p>}>
+              <RouterProvider router={router} />
+            </Suspense>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("Room chat body")).toBeVisible();
+
+      const shell = document.querySelector<HTMLElement>(".app-shell");
+      const overlayHost = document.querySelector<HTMLElement>(
+        ".app-shell > .app-shell-top-controls",
+      );
+      const toggle = screen.getByTestId("chat-list-toggle");
+      expect(shell).not.toBeNull();
+      expect(overlayHost).not.toBeNull();
+      expect(overlayHost).toContainElement(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(
+        screen.queryByRole("navigation", { name: "Room navigation" }),
+      ).toBeNull();
+
+      // Collapsed state on a Room route: room header and its slot exist, and
+      // the toggle follows every drag region in DOM order.
+      const roomHeaderSlot = document.querySelector(
+        ".app-room-surface > .room-header [data-chat-list-toggle-slot]",
+      );
+      expect(roomHeaderSlot).not.toBeNull();
+      expect(roomHeaderSlot).toHaveAttribute("data-desktop-no-drag");
+      assertToggleFollowsAllDragRegions(toggle);
+
+      // Expand from collapsed state via the persistent button.
+      toggle.focus();
+      fireEvent.click(toggle);
+      expect(
+        await screen.findByRole("navigation", { name: "Room navigation" }),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(
+          document.querySelector(".secondary-navigation-viewport"),
+        ).toHaveAttribute("data-open", "true"),
+      );
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(document.activeElement).toBe(toggle);
+      expect(overlayHost).toContainElement(toggle);
+
+      // Expanded state: both secondary-nav header slot and room header slot
+      // carry data-desktop-no-drag and precede the toggle in DOM order.
+      const secondaryHeaderSlot = document.querySelector(
+        ".room-secondary-navigation-header [data-chat-list-toggle-slot]",
+      );
+      expect(secondaryHeaderSlot).not.toBeNull();
+      expect(secondaryHeaderSlot).toHaveAttribute("data-desktop-no-drag");
+      assertToggleFollowsAllDragRegions(toggle);
+
+      // Collapse again and navigate to /rooms (where .desktop-frame-bar is active).
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await act(async () => {
+        await router.navigate("/t/tenant-northstar/rooms");
+      });
+      expect(await screen.findByText("Rooms index")).toBeVisible();
+      expect(document.querySelector(".desktop-frame-bar")).not.toBeNull();
+      assertToggleFollowsAllDragRegions(screen.getByTestId("chat-list-toggle"));
+    } finally {
+      localStorage.removeItem(storageKey);
+      document.documentElement.removeAttribute("data-desktop-shell");
+      document.documentElement.removeAttribute("data-desktop-chrome");
+      delete desktop.lingerDesktop;
+    }
+  });
 });
 
 function VoiceTargetProbe() {
