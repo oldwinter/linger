@@ -909,6 +909,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read live local multimodal engine and unified-memory arbiter status from an owned Local Computer.
+     * @description Only the Computer owner may read live multimodal status. When the Computer is offline or does not expose local_media_status, returns available=false so the UI falls back to static budget derivation without erroring.
+     */
+    get: operations["getLocalComputerMultimodalStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models": {
     parameters: {
       query?: never;
@@ -1207,6 +1230,86 @@ export interface paths {
     put?: never;
     /** Verify a BYOK upstream endpoint from an owned Local Computer without saving credentials. */
     post: operations["testLocalComputerModelSource"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** Probe loopback Magpie status, dynamic runtime capability matrix, and explicit install disclosures on a Local Computer. */
+    get: operations["getLocalComputerLocalGateway"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/models": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** List validated chat models offered by the Local Computer's loopback Magpie gateway (without ?kind=all). */
+    get: operations["listLocalComputerLocalGatewayModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/takeover": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Enable or update isolated child_env Magpie gateway takeover for eligible Tier 1 runtimes on a Local Computer. */
+    post: operations["takeoverLocalComputerLocalGateway"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Disable Magpie gateway takeover, remove extgw-magpie from managed Pi profile, restore prior defaults, and recycle parked residents. */
+    post: operations["restoreLocalComputerLocalGateway"];
     delete?: never;
     options?: never;
     head?: never;
@@ -1604,6 +1707,63 @@ export interface paths {
      * @description Stops the Task as its Meta's task stop does: the current turn ends and its approval cards expire, but its session and playground stay, so the Meta can resume it later. The Room's Meta is told who canceled it; a task a Live call started is canceled as Live's own cancel does instead. Canceling a Task that is not running for this Room changes nothing.
      */
     post: operations["cancelRoomBackgroundTask"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List unclaimed queued Human Messages waiting for an Agent in this Room or Thread */
+    get: operations["listRoomQueuedMessages"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/steer": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Promote an unclaimed queued Human Message to steer into the active running Run
+     * @description Moves an unclaimed queued Human Message from its queued Run into steering on each target Agent that currently has an active running Run, without creating a duplicate Room Message. When no target Agent has a running Run or the Message was already claimed, nothing is duplicated and the resulting status is reported.
+     */
+    post: operations["steerRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Cancel an unclaimed queued Human Message before an Agent claims it
+     * @description Withdraws an unclaimed queued Human Message from every queued Run waiting on it and records a Room Agent message cancellation so it is never re-queued. Other queued Messages and already-running Runs stay untouched.
+     */
+    post: operations["cancelRoomQueuedMessage"];
     delete?: never;
     options?: never;
     head?: never;
@@ -2748,6 +2908,28 @@ export interface paths {
     get: operations["getPersonalWikiPreview"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/garden-export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Scan and sanitize Personal Wiki pages for public Knowledge Garden export.
+     * @description Runs the authoritative TeamHub secret scanner and private-reference sanitizer over the authenticated Human's selected Personal Wiki pages. Hard-blocks with HTTP 422 when any credential or high-entropy secret is detected, or returns sanitized Markdown with itemized redactions for visual preview and user confirmation.
+     */
+    post: operations["exportPersonalWikiGarden"];
     delete?: never;
     options?: never;
     head?: never;
@@ -8136,6 +8318,10 @@ export interface components {
       channel?: string;
       current_version?: string;
       current_origin?: components["schemas"]["LocalModelsKitOrigin"];
+      /** @description Installed inference and voice runtime engine versions included in the Computer's active localmodels kit (for example llama.cpp, polystrata, whisper.cpp, speech.cpp). Sent only when service_features declares local_models_kit_current_engines. */
+      current_engines?: {
+        [key: string]: string;
+      };
       available_version?: string;
       available_engines?: {
         [key: string]: string;
@@ -8219,6 +8405,51 @@ export interface components {
     };
     LocalModelsKitErrorResponse: {
       error: components["schemas"]["LocalModelsKitError"];
+    };
+    /** @description Live local mflux image generation engine status. */
+    LocalMultimodalImageStatus: {
+      installed: boolean;
+      running: boolean;
+      attached: boolean;
+      active_model?: string;
+      idle_ttl_seconds?: number;
+      preset_availability?: {
+        [key: string]: boolean;
+      };
+    };
+    /** @description Live local Wan2.1 exclusive video generation engine status. */
+    LocalMultimodalVideoStatus: {
+      installed: boolean;
+      running: boolean;
+      attached: boolean;
+      active_model?: string;
+    };
+    /** @description Live unified-memory MemoryArbiter status reported by an online Local Computer. */
+    LocalMultimodalArbiterStatus: {
+      /** Format: int64 */
+      safe_budget_bytes: number;
+      /** Format: int64 */
+      host_total_memory_bytes: number;
+      /** Format: int64 */
+      pinned_bytes: number;
+      /** Format: int64 */
+      loaded_llm_bytes: number;
+      /** Format: int64 */
+      active_multimodal_bytes: number;
+      yielded_to_modality?: string;
+      yielded_models?: string[];
+      active_leases: number;
+      exclusive_active: boolean;
+      queued_waiters: number;
+    };
+    /** @description Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer. */
+    LocalMultimodalStatusView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      available: boolean;
+      image?: components["schemas"]["LocalMultimodalImageStatus"];
+      video?: components["schemas"]["LocalMultimodalVideoStatus"];
+      arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
     };
     LocalModelGpu: {
       index: number;
@@ -8345,7 +8576,7 @@ export interface components {
     };
     LocalModelAvailability: {
       downloadable: boolean;
-      /** @description Present only when downloadable is false. */
+      /** @description Why the model cannot be downloaded, or why a downloadable model cannot currently fit in memory (MEMORY_INSUFFICIENT). */
       reason?: components["schemas"]["LocalModelAvailabilityReason"];
     };
     /**
@@ -8593,6 +8824,38 @@ export interface components {
       /** Format: int64 */
       context_delta_tokens: number;
     };
+    /**
+     * @description Live in-place inference engine upgrade overlay managed by the Local Computer Daemon while the model row keeps its underlying serving state.
+     * @enum {string}
+     */
+    LocalModelEngineUpgradeState:
+      | "staging"
+      | "waiting_for_idle"
+      | "restarting"
+      | "rolled_back"
+      | "failed";
+    /** @description Per-model inference engine drift and in-place upgrade state reported after a decoupled localmodels kit update. Sent only when service_features declares local_models_engine_upgrade. */
+    LocalModelEngineUpdate: {
+      available: boolean;
+      upgradeable: boolean;
+      installed_version?: string;
+      target_version?: string;
+      installed_label?: string;
+      target_label?: string;
+      /** @description Structured machine-readable blocker code such as cuda_driver_update_required, unsupported_platform, glibc_too_old, missing_host_library, insufficient_disk, model_retired, or weights_changed. */
+      blocked_reason?: string;
+      /** Format: int64 */
+      download_bytes?: number;
+      /** Format: int64 */
+      disk_delta_bytes?: number;
+      reuses_weights?: boolean;
+      requires_restart?: boolean;
+      release_notes?: string;
+      upgrade_state?: components["schemas"]["LocalModelEngineUpgradeState"];
+      progress?: components["schemas"]["LocalModelDownloadProgress"];
+      error?: components["schemas"]["LocalModelError"];
+      deferred?: boolean;
+    };
     /** @description One validated chat model of the catalog on this platform and its state on this Computer. Sizes are bytes; readers format them. */
     LocalModel: {
       id: components["schemas"]["LocalModelId"];
@@ -8701,6 +8964,8 @@ export interface components {
       quality_score?: number;
       /** @description Estimated single-stream decode speed on this host; absent when unknown. */
       estimated_tokens_per_second?: number;
+      /** @description Optional per-model inference engine drift and in-place upgrade status reported by decoupled localmodels kits. Sent only when service_features declares local_models_engine_upgrade. */
+      engine_update?: components["schemas"]["LocalModelEngineUpdate"];
     };
     /** @description An Agent whose runtime model is this model on this Computer. */
     LocalModelUser: {
@@ -8759,6 +9024,9 @@ export interface components {
       | "LOCAL_MODEL_GPU_UNSUPPORTED"
       | "LOCAL_MODEL_DRIVER_UPDATE_REQUIRED"
       | "LOCAL_MODEL_RUNTIME_DEPENDENCY_MISSING"
+      | "ENGINE_UPGRADE_UNSUPPORTED"
+      | "MODEL_BUSY"
+      | "AGENT_HAS_ACTIVE_RUNS"
       | "LOCAL_MODEL_ACTION_FAILED"
       | "LOCAL_MODEL_ACTION_UNCONFIRMED"
       | "LOCAL_MODELS_SERVICE_UNAVAILABLE";
@@ -8775,20 +9043,36 @@ export interface components {
     LocalModelsErrorResponse: {
       error: components["schemas"]["LocalModelsError"];
     };
-    /** @description A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load. */
+    /** @description A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load; defer_until_idle and force_terminate only with upgrade_engine. */
     LocalModelActionRequest: {
       /** @enum {string} */
-      action: "download" | "cancel" | "load" | "unload" | "remove";
+      action:
+        | "download"
+        | "cancel"
+        | "load"
+        | "unload"
+        | "remove"
+        | "upgrade_engine";
       /** @description Loaded models in the same pool to unload before the load starts. */
       unload_first?: components["schemas"]["LocalModelId"][];
       /** @description Only with load. Override the memory safety guard when the Computer allows forced loading. */
       force?: boolean;
+      /** @description Only with upgrade_engine. Queue the engine upgrade to start as soon as active Agent replies finish on this model. */
+      defer_until_idle?: boolean;
+      /** @description Only with upgrade_engine. Stop active Agent Runs using this model and upgrade the inference engine immediately. */
+      force_terminate?: boolean;
     };
     LocalModelActionAccepted: {
       computer_id: components["schemas"]["Id"];
       model_id: components["schemas"]["LocalModelId"];
       /** @enum {string} */
-      action: "download" | "cancel" | "load" | "unload" | "remove";
+      action:
+        | "download"
+        | "cancel"
+        | "load"
+        | "unload"
+        | "remove"
+        | "upgrade_engine";
     };
     LocalSpeechViewUnavailableReason: {
       /** @enum {string} */
@@ -9421,6 +9705,166 @@ export interface components {
       context_window: number;
     };
     /**
+     * @description Isolated external local gateway provider identifier (never bare "magpie").
+     * @enum {string}
+     */
+    LocalGatewayProvider: "extgw-magpie";
+    /**
+     * @description Origin of the loopback TCP port used for Magpie probing.
+     * @enum {string}
+     */
+    LocalGatewayPortSource: "default" | "settings" | "override";
+    /**
+     * @description Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+     * @enum {string}
+     */
+    LocalGatewayFallbackPolicy: "fail_fast" | "local_omlx" | "direct";
+    /** @description Pre-takeover model source and Pi defaults captured for one-click restore. */
+    LocalGatewaySnapshot: {
+      model_source_mode?: string;
+      runtime?: string;
+      runtime_model?: string;
+      pi_default_provider?: string;
+      pi_default_model?: string;
+      pi_default_thinking_level?: string;
+      /** Format: date-time */
+      captured_at?: string;
+    };
+    /**
+     * @description Structured loopback health probe verdict for Magpie. Timeouts are kept distinct and never mapped to authentication_required.
+     * @enum {string}
+     */
+    LocalGatewayProbeCode:
+      | "ready"
+      | "not_installed"
+      | "stopped"
+      | "port_mismatch"
+      | "timeout";
+    /** @description Outcome of one strict loopback GET /api/hello check on 127.0.0.1. */
+    LocalGatewayProbe: {
+      ready: boolean;
+      code: components["schemas"]["LocalGatewayProbeCode"];
+      port: number;
+      port_source: components["schemas"]["LocalGatewayPortSource"];
+      version?: string;
+      message?: string;
+      cached?: boolean;
+      attempt: number;
+      duration_ms: number;
+      timeout_ms: number;
+      /** Format: date-time */
+      observed_at: string;
+      /** Format: date-time */
+      next_retry_at?: string;
+    };
+    /**
+     * @description Runtime harness integration tier.
+     * @enum {string}
+     */
+    LocalGatewayRuntimeTier: "tier1" | "tier2";
+    /**
+     * @description Current per-runtime local gateway takeover status.
+     * @enum {string}
+     */
+    LocalGatewayRuntimeStatus:
+      | "taken_over"
+      | "available"
+      | "paused_unsupported_protocol"
+      | "direct_only";
+    /** @description Dynamic per-runtime eligibility entry returned by the Local Computer so clients never hardcode a static 6+2 runtime split. */
+    LocalGatewayRuntimeCapability: {
+      runtime: components["schemas"]["ModelSourceRuntime"];
+      tier: components["schemas"]["LocalGatewayRuntimeTier"];
+      protocol: string;
+      takeover_eligible: boolean;
+      taken_over: boolean;
+      status: components["schemas"]["LocalGatewayRuntimeStatus"];
+      reason_code?: string;
+      reason?: string;
+    };
+    /** @description Mandatory pre-install privacy, Keychain, or auto-update disclosure that the local Sponsor must acknowledge before installing Magpie. */
+    LocalGatewayInstallDisclosure: {
+      /** @enum {string} */
+      id: "posthog_telemetry" | "macos_keychain_discovery" | "auto_update";
+      title: string;
+      summary: string;
+    };
+    /** @description Hardcoded, shell-pipe-free Magpie installation metadata gated behind explicit local Sponsor confirmation. */
+    LocalGatewayInstallSpec: {
+      sponsor_confirmation_required: boolean;
+      homebrew_cask: string;
+      homebrew_command: string[];
+      /** Format: uri */
+      releases_url: string;
+      shell_pipe_allowed: boolean;
+      disclosures: components["schemas"]["LocalGatewayInstallDisclosure"][];
+    };
+    /** @description Live status of the orthogonal local Magpie gateway overlay. */
+    LocalGatewayStatus: {
+      provider: components["schemas"]["LocalGatewayProvider"];
+      enabled: boolean;
+      port: number;
+      port_source: components["schemas"]["LocalGatewayPortSource"];
+      taken_over_runtimes: components["schemas"]["ModelSourceRuntime"][];
+      fallback_policy: components["schemas"]["LocalGatewayFallbackPolicy"];
+      airlock_active: boolean;
+      proxy_running: boolean;
+      active_leases: number;
+      model_count: number;
+      has_pre_takeover_snapshot: boolean;
+      /** Format: date-time */
+      updated_at?: string;
+      recycled_residents?: number;
+      pi_synced_models?: number;
+      restored_snapshot?: components["schemas"]["LocalGatewaySnapshot"];
+      probe: components["schemas"]["LocalGatewayProbe"];
+      capabilities: components["schemas"]["LocalGatewayRuntimeCapability"][];
+      install: components["schemas"]["LocalGatewayInstallSpec"];
+    };
+    /** @description Settings view of one Local Computer's orthogonal Magpie gateway overlay. */
+    LocalGatewayView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      /** @description True when the connected Local Computer supports local_gateway_v1 actions. */
+      supported?: boolean;
+      status?: components["schemas"]["LocalGatewayStatus"];
+    };
+    /** @description Validated chat model entry returned by Magpie GET /v1/models (without ?kind=all). */
+    LocalGatewayModel: {
+      id: string;
+      display_name?: string;
+      owned_by?: string;
+      reasoning: boolean;
+      reasoning_levels?: string[];
+      context_window?: number;
+      max_output_tokens?: number;
+      modalities?: string[];
+      is_local_hint?: boolean;
+      local_backend?: string;
+    };
+    /** @description Chat-only model catalog retrieved from the Local Computer's Magpie gateway (capped at 1000). */
+    LocalGatewayModelList: {
+      computer_id: components["schemas"]["Id"];
+      provider: components["schemas"]["LocalGatewayProvider"];
+      port: number;
+      port_source: components["schemas"]["LocalGatewayPortSource"];
+      version?: string;
+      models: components["schemas"]["LocalGatewayModel"][];
+      total: number;
+    };
+    /** @description Request to enable or update isolated child_env Magpie takeover for eligible Tier 1 runtimes. Never executes package installation or writes to ~/.config/magpie/settings.json. */
+    LocalGatewayTakeoverRequest: {
+      /** @description Eligible Tier 1 runtime IDs to route through the local gateway proxy. When omitted, defaults to every runtime currently marked takeover_eligible. */
+      runtimes?: components["schemas"]["ModelSourceRuntime"][];
+      /** @description Optional explicit loopback port override in [1, 65535]. */
+      port?: number;
+      fallback_policy?: components["schemas"]["LocalGatewayFallbackPolicy"];
+      /** @description Optional Magpie catalog model ID preferred when set_pi_default is true. */
+      default_model_id?: string;
+      set_pi_default?: boolean;
+    };
+    /**
      * @description Host memory architecture class. uma is verified unified memory (e.g. Apple Silicon); discrete has dedicated GPU VRAM separate from host RAM; host is standard system RAM without verified UMA or discrete VRAM telemetry.
      * @enum {string}
      */
@@ -9967,6 +10411,11 @@ export interface components {
      * @enum {string}
      */
     MessageKind: "conversation" | "agent_runtime" | "room_notice";
+    /**
+     * @description How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+     * @enum {string}
+     */
+    MessageDeliveryMode: "queue" | "steer";
     ReferenceSegment: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -10489,6 +10938,7 @@ export interface components {
       room_seq?: number;
       author: components["schemas"]["ActorRef"];
       message_kind: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       /** @description Exact display text reconstructed by concatenating segment content in array order. */
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
@@ -10824,6 +11274,35 @@ export interface components {
        */
       status: "canceled" | "not_running";
     };
+    RoomQueuedMessage: {
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      raw_message: string;
+      author: components["schemas"]["ActorRef"];
+      /** @description Agents whose queued Local Run currently holds this unclaimed Message. */
+      target_agents: components["schemas"]["ActorRef"][];
+      /** @description Queued Local Run IDs holding this unclaimed Message. */
+      run_ids: string[];
+      /** @description True when at least one queued target Agent has an active running Run that can accept a steer. */
+      can_steer: boolean;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    RoomQueuedMessageList: {
+      /** @description Unclaimed queued Human conversation Messages waiting for an Agent in this Room or Thread, oldest first. */
+      items: components["schemas"]["RoomQueuedMessage"][];
+    };
+    RoomQueuedMessageSteerResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "steered" | "not_running" | "already_claimed" | "not_queued";
+      steered_count: number;
+    };
+    RoomQueuedMessageCancelResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "canceled" | "already_claimed" | "not_queued";
+      canceled_count: number;
+    };
     WorkItemPage: {
       items: components["schemas"]["WorkItem"][];
       page: components["schemas"]["PageMeta"];
@@ -11084,6 +11563,7 @@ export interface components {
     MessageCreateRequest: {
       /** @description Human Message creation only accepts conversation. TeamHub uses conversation when omitted. */
       message_kind?: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
       /** @description Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order. */
@@ -12061,6 +12541,93 @@ export interface components {
       | "runtime_incompatible"
       | "runtime_auth_required"
       | "runtime_unavailable";
+    /**
+     * @description Lifecycle status of the latest Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshStatus: "staging" | "settled" | "conflicted" | "failed";
+    /**
+     * @description Terminal settlement outcome of a finished Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshOutcomeKind: "applied" | "conflicted" | "failed";
+    /**
+     * @description Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+     * @enum {string}
+     */
+    PersonalWikiDispatchFailureReason:
+      | "object_unavailable"
+      | "object_mismatch"
+      | "candidate_unavailable"
+      | "candidate_invalid"
+      | "settlement_unavailable"
+      | "computer_offline"
+      | "runtime_incompatible"
+      | "runtime_auth_required"
+      | "runtime_unavailable";
+    PersonalWikiDiagnosticsLatestRefresh: {
+      id: components["schemas"]["Id"];
+      status: components["schemas"]["PersonalWikiRefreshStatus"];
+      outcome?: components["schemas"]["PersonalWikiRefreshOutcomeKind"];
+      error_code?: components["schemas"]["PersonalWikiDispatchFailureReason"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      sources_deferred: boolean;
+      followup_requested: boolean;
+      capture_id?: string;
+    };
+    PersonalWikiDeferredSourceSample: {
+      source_id: string;
+      /** @enum {string} */
+      source_kind: "document" | "session";
+      title: string;
+      /** @enum {string} */
+      status: "pending" | "unsettled";
+      tries: number;
+    };
+    /**
+     * @description Why a bound Wiki source document is currently excluded from refresh admission.
+     * @enum {string}
+     */
+    PersonalWikiSourceRejectionReason:
+      | "unsupported_type"
+      | "too_large"
+      | "unreadable"
+      | "scanned"
+      | "no_text"
+      | "import_pending"
+      | "text_pending";
+    PersonalWikiExcludedSourceSample: {
+      document_id: components["schemas"]["Id"];
+      title: string;
+      source: string;
+      reason: components["schemas"]["PersonalWikiSourceRejectionReason"];
+      decided_at?: components["schemas"]["Timestamp"];
+    };
+    PersonalWikiSourceDiagnostics: {
+      usable_count: number;
+      published_count: number;
+      pending_count: number;
+      deferred_count: number;
+      excluded_count: number;
+      deferred_samples: components["schemas"]["PersonalWikiDeferredSourceSample"][];
+      excluded_samples: components["schemas"]["PersonalWikiExcludedSourceSample"][];
+    };
+    PersonalWikiCollectionCounts: {
+      projects: number;
+      topics: number;
+      contacts: number;
+      clients: number;
+      sessions: number;
+      total: number;
+    };
+    PersonalWikiDiagnostics: {
+      last_succeeded_at?: components["schemas"]["Timestamp"];
+      last_failed_at?: components["schemas"]["Timestamp"];
+      latest_refresh?: components["schemas"]["PersonalWikiDiagnosticsLatestRefresh"];
+      sources: components["schemas"]["PersonalWikiSourceDiagnostics"];
+      collections: components["schemas"]["PersonalWikiCollectionCounts"];
+    };
     PersonalWiki: {
       /** @description Absent until a write (binding or uploading a source, a refresh request from Memory) creates the Wiki root. */
       id?: components["schemas"]["Id"];
@@ -12084,6 +12651,8 @@ export interface components {
       current_revision_id?: components["schemas"]["Id"];
       created_at?: components["schemas"]["Timestamp"];
       updated_at?: components["schemas"]["Timestamp"];
+      /** @description Structured refresh diagnostics including latest failure code, source pipeline counts, samples, and collection counts. */
+      diagnostics?: components["schemas"]["PersonalWikiDiagnostics"];
     };
     PersonalWikiRefreshRequest: {
       /**
@@ -12091,6 +12660,10 @@ export interface components {
        * @description The business date the refresh is for. It scopes the request's idempotency, not the sources; omit it for the current date.
        */
       date?: string;
+      /** @description Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources. */
+      page_keys?: string[];
+      /** @description Optional source Document IDs to refresh incrementally without admitting unrelated sources. */
+      document_ids?: components["schemas"]["Id"][];
     };
     /**
      * @description accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
@@ -12103,6 +12676,69 @@ export interface components {
       | "no_sources";
     PersonalWikiRefresh: {
       outcome: components["schemas"]["PersonalWikiRefreshOutcome"];
+      /** @description Present when a refresh was accepted or is already in progress. */
+      refresh_id?: components["schemas"]["Id"];
+    };
+    /**
+     * @description Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+     * @enum {string}
+     */
+    WikiSyncLinkFormat: "markdown" | "obsidian";
+    WikiGardenExportRequest: {
+      /** @description Optional Wiki page Document ID to sanitize and export. */
+      document_id?: components["schemas"]["Id"];
+      /** @description Optional Wiki page key (for example topics/architecture.md) to sanitize and export. */
+      page_key?: string;
+      /** @description Optional Wiki collection filter when exporting multiple pages. */
+      collection?: string;
+      /** @default markdown */
+      link_format: components["schemas"]["WikiSyncLinkFormat"];
+      /** @default true */
+      include_frontmatter: boolean;
+      /** @default true */
+      anonymize_contacts: boolean;
+    };
+    WikiGardenRedaction: {
+      kind: string;
+      count: number;
+      description: string;
+    };
+    WikiGardenExportPage: {
+      document_id: components["schemas"]["Id"];
+      page_key: string;
+      slug: string;
+      title: string;
+      collection: string;
+      updated_at: components["schemas"]["Timestamp"];
+      original_markdown: string;
+      sanitized_markdown: string;
+      redactions: components["schemas"]["WikiGardenRedaction"][];
+    };
+    WikiGardenExportResponse: {
+      /** @description Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true. */
+      blocked: boolean;
+      pages: components["schemas"]["WikiGardenExportPage"][];
+    };
+    /**
+     * @description Severity classification for a detected secret pattern or high-entropy credential.
+     * @enum {string}
+     */
+    AgentPackageSecretFindingSeverity: "high" | "critical";
+    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
+    AgentPackageSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
+      masked_location: string;
+    };
+    WikiGardenBlockedResponse: {
+      /** @description Always true when secret scanning blocks public Knowledge Garden export. */
+      blocked: boolean;
+      code: string;
+      message: string;
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
     };
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
@@ -14765,20 +15401,6 @@ export interface components {
       tagline?: string;
       /** @description Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials. */
       demo_prompts?: string[];
-    };
-    /**
-     * @description Severity classification for a detected secret pattern or high-entropy credential.
-     * @enum {string}
-     */
-    AgentPackageSecretFindingSeverity: "high" | "critical";
-    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
-    AgentPackageSecretFinding: {
-      file: string;
-      line: number;
-      column: number;
-      rule: string;
-      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
-      masked_location: string;
     };
     AgentPackageStrippedItem: {
       kind: string;
@@ -17549,6 +18171,33 @@ export interface operations {
       504: components["responses"]["LocalModelsKitRefused"];
     };
   };
+  getLocalComputerMultimodalStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live multimodal runtime and MemoryArbiter status (or available=false fallback). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMultimodalStatusView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getLocalComputerModels: {
     parameters: {
       query?: never;
@@ -18158,6 +18807,132 @@ export interface operations {
       502: components["responses"]["ModelSourceRefused"];
       503: components["responses"]["ModelSourceRefused"];
       504: components["responses"]["ModelSourceRefused"];
+    };
+  };
+  getLocalComputerLocalGateway: {
+    parameters: {
+      query?: {
+        /** @description Bypass the negative backoff cache for an explicit owner-initiated refresh. */
+        force?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current orthogonal local gateway view for the Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listLocalComputerLocalGatewayModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Chat-only model catalog from Magpie (capped at 1000 models). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayModelList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  takeoverLocalComputerLocalGateway: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LocalGatewayTakeoverRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated orthogonal local gateway view after takeover and resident recycling. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  restoreLocalComputerLocalGateway: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Restored orthogonal local gateway view with previous providers preserved. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getLocalComputerSystemTelemetry: {
@@ -18855,6 +19630,82 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listRoomQueuedMessages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Unclaimed queued Human conversation Messages for a Room member, oldest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  steerRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Promotion outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageSteerResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  cancelRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancellation outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageCancelResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   listRoomWorkItems: {
@@ -20669,6 +21520,45 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  exportPersonalWikiGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WikiGardenExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified sanitized Knowledge Garden export preview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenExportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      /** @description Export hard-blocked because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenBlockedResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalKnowledgeGraphVisualization: {

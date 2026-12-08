@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
 import { expect, it } from "vitest";
@@ -181,6 +181,55 @@ it("renders a scrollable container with Back to meetings and Retry when meetings
   );
   expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
   expect(screen.getByRole("main")).toHaveClass("overflow-y-auto");
+});
+
+it("submits with Cmd/Ctrl+Enter unless IME composition is active", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const posts: unknown[] = [];
+  serveMeeting(runtime);
+  runtime.server.on(
+    "GET",
+    "/v0/voice-captures/{captureSessionId}/questions",
+    () => ({ items: [] }),
+  );
+  runtime.server.on(
+    "POST",
+    "/v0/voice-captures/{captureSessionId}/questions",
+    ({ body }) => {
+      posts.push(body);
+      return {
+        answer: "On Friday.",
+        answered: true,
+        created_at: "2026-09-23T07:10:00Z",
+        cutoff_offset_ms: 12000,
+        id: "question-shortcut",
+        kind: "answer",
+        question: (body as { question: string }).question,
+        sources: [],
+      };
+    },
+  );
+  renderPage(runtime);
+
+  const textarea = await screen.findByLabelText("What do you want to know?");
+  fireEvent.change(textarea, { target: { value: "When is launch?" } });
+
+  // IME composing Enter must NOT submit.
+  fireEvent.keyDown(textarea, {
+    key: "Enter",
+    keyCode: 229,
+    metaKey: true,
+  });
+  expect(posts).toHaveLength(0);
+
+  // Regular Cmd+Enter submits.
+  fireEvent.keyDown(textarea, {
+    key: "Enter",
+    metaKey: true,
+  });
+  await waitFor(() => {
+    expect(posts).toEqual([{ question: "When is launch?" }]);
+  });
 });
 
 function serveMeeting(runtime: ReturnType<typeof createTestTeamHubRuntime>) {

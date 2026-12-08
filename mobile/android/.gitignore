@@ -1,0 +1,12 @@
+.gradle/
+.idea/
+local.properties
+build/
+app/build/
+app/.cxx/
+app/src/main/jniLibs/
+app/src/main/cpp/include/liblingercore.h
+*.apk
+*.aab
+*.keystore
+*.jks

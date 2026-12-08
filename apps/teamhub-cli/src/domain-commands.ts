@@ -31,10 +31,13 @@ import { mcpCommandDefinitions } from "./mcp-commands.js";
 import { lookAroundCommandDefinitions } from "./look-around-commands.js";
 import { agentPackageCommandDefinitions } from "./agent-package-commands.js";
 import { computerAccountsCommandDefinitions } from "./computer-accounts-commands.js";
+import { wikiSyncCommandDefinitions } from "./wiki-sync-commands.js";
+import { capabilitiesCommandDefinitions } from "./capabilities-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
 export const commandDefinitions: readonly CommandDefinition[] = [
+  ...capabilitiesCommandDefinitions,
   ...messageCommandDefinitions,
   ...documentCommandDefinitions,
   ...documentImageCommandDefinitions,
@@ -56,6 +59,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...lookAroundCommandDefinitions,
   ...agentPackageCommandDefinitions,
   ...computerAccountsCommandDefinitions,
+  ...wikiSyncCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

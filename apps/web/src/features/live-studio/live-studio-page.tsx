@@ -50,20 +50,29 @@ export function LiveStudioPage() {
 
   const snapshot = snapshotQuery.data;
   const timelapse = timelapseQuery.data;
+  const snapshotAgents = useMemo(
+    () => (Array.isArray(snapshot?.agents) ? snapshot.agents : []),
+    [snapshot?.agents],
+  );
+  const snapshotHandoffEdges = Array.isArray(snapshot?.handoff_edges)
+    ? snapshot.handoff_edges
+    : [];
 
   const selectedAgent = useMemo(() => {
     if (!selectedActorId || !snapshot) return null;
     return (
-      snapshot.agents.find((agent) => agent.actor_id === selectedActorId) ??
-      null
+      snapshotAgents.find((agent) => agent.actor_id === selectedActorId) ?? null
     );
-  }, [selectedActorId, snapshot]);
+  }, [selectedActorId, snapshot, snapshotAgents]);
 
+  const timelapseEvents = Array.isArray(timelapse?.events)
+    ? timelapse.events
+    : [];
   const showMorningBanner = Boolean(
-    !bannerDismissed && timelapse && timelapse.events.length > 0,
+    !bannerDismissed && timelapseEvents.length > 0,
   );
   const morningDuration = splitActiveDuration(
-    timelapse?.summary.active_duration_sec ?? 0,
+    timelapse?.summary?.active_duration_sec ?? 0,
   );
 
   return (
@@ -219,7 +228,7 @@ export function LiveStudioPage() {
               {t(m.retryLoad)}
             </Button>
           </section>
-        ) : snapshot && snapshot.agents.length === 0 ? (
+        ) : snapshot && snapshotAgents.length === 0 ? (
           <section
             className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-app-surface p-6"
             data-testid="live-studio-empty-agents"
@@ -244,8 +253,8 @@ export function LiveStudioPage() {
             }`}
           >
             <StudioMicroOffice
-              agents={snapshot.agents}
-              handoffEdges={snapshot.handoff_edges}
+              agents={snapshotAgents}
+              handoffEdges={snapshotHandoffEdges}
               lighting={snapshot.studio_lighting}
               onSelectAgent={(agent) => {
                 setSelectedActorId((current) =>

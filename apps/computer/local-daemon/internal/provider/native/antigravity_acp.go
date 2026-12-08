@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
@@ -21,6 +24,12 @@ const (
 	// acpAuthRequired is the error code ACP reserves for a request that needs
 	// the client to authenticate first.
 	acpAuthRequired = -32000
+	// acpResourceNotFound is the JSON-RPC / ACP server error code used when a
+	// requested session or resource does not exist.
+	acpResourceNotFound = -32002
+	// acpInvalidParams is the JSON-RPC invalid-params error code Antigravity
+	// returns when a requested model or thinking level is unknown or rejected.
+	acpInvalidParams = -32602
 )
 
 var errACPClosed = errors.New("Antigravity ACP stream closed")
@@ -265,6 +274,273 @@ func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, o
 func acpNeedsAuth(err error) bool {
 	var rpc *acpError
 	return errors.As(err, &rpc) && rpc.Code == acpAuthRequired
+}
+
+// acpNonRecoverableSessionHints identify real authentication, permission, or
+// startup failures returned inside a JSON-RPC error so they are never
+// misclassified as a stale or missing session.
+var acpNonRecoverableSessionHints = []string{
+	"operation not permitted",
+	"permission denied",
+	"access denied",
+	"unauthorized",
+	"unauthenticated",
+	"forbidden",
+	"sign in",
+	"sign-in",
+	"login required",
+	"authentication required",
+	"language server failed to start",
+}
+
+// acpSessionNotFoundHints identify JSON-RPC error messages reporting that a
+// persisted ACP session is missing, expired, or unreadable (for example after
+// a daemon or runtime restart).
+var acpSessionNotFoundHints = []string{
+	"session not found",
+	"failed to read session",
+	"failed to load session",
+	"failed to resume session",
+	"session could not be loaded",
+	"session could not be resumed",
+	"no such session",
+	"unknown session",
+	"invalid session",
+	"session does not exist",
+	"session expired",
+	"no stored session",
+	"could not find session",
+}
+
+// acpIsSessionNotFound reports whether err is an ACP RPC refusal indicating
+// that a previously retained session is stale, missing, or unreadable on disk.
+// Real authentication, permission, startup, transport, and structured API
+// errors always return false so callers never swallow them into a new session.
+func acpIsSessionNotFound(err error) bool {
+	if err == nil || acpNeedsAuth(err) {
+		return false
+	}
+	var rpc *acpError
+	if !errors.As(err, &rpc) {
+		return false
+	}
+	if code, _ := acpErrorFailure(err); code != "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(rpc.Message))
+	for _, hint := range acpNonRecoverableSessionHints {
+		if strings.Contains(lower, hint) {
+			return false
+		}
+	}
+	if rpc.Code == acpResourceNotFound {
+		return true
+	}
+	for _, hint := range acpSessionNotFoundHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+// acpPublicErrorMessage returns a user-facing message that omits raw JSON-RPC
+// protocol error codes (such as "Antigravity ACP error -32603" or "-32602")
+// while keeping clear guidance when an error cannot be recovered automatically.
+func acpPublicErrorMessage(fallback string, err error) string {
+	var rpc *acpError
+	if errors.As(err, &rpc) {
+		lower := strings.ToLower(rpc.Message)
+		switch {
+		case strings.Contains(lower, "operation not permitted"),
+			strings.Contains(lower, "permission denied"),
+			strings.Contains(lower, "access denied"):
+			return "Antigravity could not access its local runtime files"
+		case strings.Contains(lower, "language server failed to start"):
+			return "Antigravity language server failed to start"
+		case rpc.Code == acpInvalidParams && (strings.Contains(lower, "unknown model") ||
+			strings.Contains(lower, "invalid model")):
+			return "The selected Antigravity model is not available for this account. Choose an available model in Agent settings or use Antigravity default."
+		default:
+			return fallback
+		}
+	}
+	return fallback
+}
+
+// acpOptionFailureDiagnostics classifies a failed session/set_config_option
+// RPC. Real auth and structured upstream API errors take precedence over
+// invalid-params (-32602), which Antigravity uses for unknown models or
+// unsupported thinking levels.
+func acpOptionFailureDiagnostics(err error) (string, RuntimeFailureDiagnostics) {
+	if code, diag := acpErrorFailure(err); code != "" {
+		return code, diag
+	}
+	var rpc *acpError
+	if errors.As(err, &rpc) && rpc.Code == acpInvalidParams {
+		return "model_not_offered", RuntimeFailureDiagnostics{}
+	}
+	return "", RuntimeFailureDiagnostics{}
+}
+
+const (
+	maxAntigravityModelIDRunes       = 160
+	maxAntigravityPublicOfferedNames = 6
+)
+
+// ValidAntigravityModelID performs syntactic pre-flight validation on a
+// requested Antigravity model ID. Empty and "antigravity-default" select the
+// account default. All dynamic models and custom aliases remain permitted as
+// long as they are single-token non-control strings without a leading flag
+// dash.
+func ValidAntigravityModelID(model string) bool {
+	if model == "" || model == antigravityDefaultModel {
+		return true
+	}
+	if utf8.RuneCountInString(model) > maxAntigravityModelIDRunes {
+		return false
+	}
+	if strings.HasPrefix(model, "-") {
+		return false
+	}
+	for _, r := range model {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatAntigravityModelNotOffered builds a user-facing failure detail for a
+// rejected or unavailable Antigravity model without leaking raw JSON-RPC codes.
+func FormatAntigravityModelNotOffered(requested string, offered []string) string {
+	cleanRequested := sanitizeAntigravityOptionLabel(requested)
+	prefix := "The selected Antigravity model is not available for this account."
+	if cleanRequested != "" {
+		prefix = fmt.Sprintf("Antigravity model %q is not available for this account.", cleanRequested)
+	}
+	if list := formatAntigravityOfferedList(offered); list != "" {
+		return prefix + " Available models: " + list + " (or use Antigravity default)."
+	}
+	return prefix + " Choose an available model in Agent settings or use Antigravity default."
+}
+
+func formatAntigravityThinkingLevelNotOffered(requested string, offered []string) string {
+	cleanRequested := sanitizeAntigravityOptionLabel(requested)
+	prefix := "The selected Antigravity thinking level is not available for this model."
+	if cleanRequested != "" {
+		prefix = fmt.Sprintf("Antigravity thinking level %q is not available for this model.", cleanRequested)
+	}
+	if list := formatAntigravityOfferedList(offered); list != "" {
+		return prefix + " Available levels: " + list + "."
+	}
+	return prefix + " Choose a supported reasoning effort in Agent settings."
+}
+
+func sanitizeAntigravityOptionLabel(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	var out strings.Builder
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || r < 0x20 || r == 0x7f {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			out.WriteByte(' ')
+			continue
+		}
+		out.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(out.String())
+	runes := []rune(cleaned)
+	if len(runes) > 80 {
+		return string(runes[:77]) + "..."
+	}
+	return cleaned
+}
+
+func formatAntigravityOfferedList(items []string) string {
+	var unique []string
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || slices.Contains(unique, trimmed) {
+			continue
+		}
+		unique = append(unique, trimmed)
+	}
+	if len(unique) == 0 {
+		return ""
+	}
+	if len(unique) > maxAntigravityPublicOfferedNames {
+		return strings.Join(unique[:maxAntigravityPublicOfferedNames], ", ") + ", ..."
+	}
+	return strings.Join(unique, ", ")
+}
+
+func antigravityConfigOptionValues(options []acpConfigOption, id string) []string {
+	var opt *acpConfigOption
+	for i := range options {
+		if options[i].Category == id {
+			opt = &options[i]
+			break
+		}
+	}
+	if opt == nil {
+		for i := range options {
+			if options[i].ID == id {
+				opt = &options[i]
+				break
+			}
+		}
+	}
+	if opt == nil || len(opt.Options) == 0 {
+		return nil
+	}
+	values := make([]string, 0, len(opt.Options)+1)
+	for _, entry := range opt.Options {
+		val := strings.TrimSpace(entry.Value)
+		if val != "" && !slices.Contains(values, val) {
+			values = append(values, val)
+		}
+	}
+	if cur := strings.TrimSpace(opt.CurrentValue); cur != "" && !slices.Contains(values, cur) {
+		values = append(values, cur)
+	}
+	return values
+}
+
+// antigravitySessionOfferedOptions extracts the live offered model families,
+// available family-effort model IDs, and thinking levels advertised by an ACP
+// session response. Empty lists mean the server did not enumerate options.
+func antigravitySessionOfferedOptions(session acpSession) (models, pairs, efforts []string) {
+	models = antigravityConfigOptionValues(session.ConfigOptions, "model")
+	efforts = antigravityConfigOptionValues(session.ConfigOptions, "thought_level")
+	if session.Models != nil && len(session.Models.AvailableModels) > 0 {
+		pairs = make([]string, 0, len(session.Models.AvailableModels)+1)
+		for _, m := range session.Models.AvailableModels {
+			id := strings.TrimSpace(m.ModelID)
+			if id != "" && !slices.Contains(pairs, id) {
+				pairs = append(pairs, id)
+			}
+		}
+		if cur := strings.TrimSpace(session.Models.CurrentModelID); cur != "" && !slices.Contains(pairs, cur) {
+			pairs = append(pairs, cur)
+		}
+	}
+	return models, pairs, efforts
+}
+
+// antigravitySessionOffersModel reports whether model is permitted against the
+// live ACP session's advertised model list. When the server did not enumerate
+// model configOptions (len(offered) == 0), any syntactically valid model or
+// alias is allowed through to session/set_config_option.
+func antigravitySessionOffersModel(offered, pairs []string, model string) bool {
+	if len(offered) == 0 {
+		return true
+	}
+	return slices.Contains(offered, model) || slices.Contains(pairs, model)
 }
 
 func antigravityHasAPIKey(env map[string]string) bool {

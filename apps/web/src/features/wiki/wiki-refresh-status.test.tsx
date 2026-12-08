@@ -1,10 +1,17 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
-import type { WikiRefreshFailureReason } from "./wiki-refresh";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import type {
+  WikiRefreshDiagnostics,
+  WikiRefreshFailureReason,
+} from "./wiki-refresh";
 import { clearAllWikiRefreshDismissals } from "./wiki-refresh-dismissal";
 import {
   WikiRefreshBanner,
+  WikiRefreshDiagnosticsBar,
   WikiRefreshFailureNotice,
 } from "./wiki-refresh-status";
 
@@ -294,5 +301,187 @@ describe("WikiRefreshFailureNotice", () => {
     expect(
       screen.getByRole("button", { name: /sign in to your local Runtime/ }),
     ).toBeVisible();
+  });
+});
+
+describe("WikiRefreshDiagnosticsBar", () => {
+  function renderBar(
+    props: Partial<Parameters<typeof WikiRefreshDiagnosticsBar>[0]> = {},
+    onRefresh?: (body: unknown) => {
+      outcome: "accepted" | "already_latest" | "in_progress" | "no_sources";
+    },
+  ) {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/refresh",
+      ({ body }) => onRefresh?.(body) ?? { outcome: "accepted" as const },
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    return render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <WikiRefreshDiagnosticsBar
+              failed={false}
+              refreshing={false}
+              tenantId="tenant-northstar"
+              {...props}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+  }
+
+  const failedDiagnostics: WikiRefreshDiagnostics = {
+    last_succeeded_at: "2026-12-04T19:47:06Z",
+    last_failed_at: "2026-12-05T17:58:54Z",
+    latest_refresh: {
+      id: "refresh_1206",
+      status: "failed",
+      outcome: "failed",
+      error_code: "candidate_unavailable",
+      created_at: "2026-12-05T16:00:00Z",
+      updated_at: "2026-12-05T17:58:54Z",
+      sources_deferred: false,
+      followup_requested: false,
+    },
+    sources: {
+      usable_count: 353,
+      published_count: 165,
+      pending_count: 190,
+      deferred_count: 1,
+      excluded_count: 2,
+      deferred_samples: [
+        {
+          source_id: "doc_arch",
+          source_kind: "document",
+          title: "Architecture.md",
+          status: "unsettled",
+          tries: 2,
+        },
+        {
+          source_id: "sess_1",
+          source_kind: "session",
+          title: "Core Room 2026-12-05",
+          status: "pending",
+          tries: 0,
+        },
+      ],
+      excluded_samples: [
+        {
+          document_id: "doc_patch",
+          title: "fix.patch",
+          source: "my_pages",
+          reason: "unsupported_type",
+        },
+        {
+          document_id: "doc_scan",
+          title: "scan.pdf",
+          source: "gmail",
+          reason: "scanned",
+        },
+      ],
+    },
+    collections: {
+      projects: 5,
+      topics: 0,
+      contacts: 0,
+      clients: 0,
+      sessions: 0,
+      total: 5,
+    },
+  };
+
+  it("renders nothing when diagnostics are absent and refresh has not failed", () => {
+    const { container } = renderBar();
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("surfaces candidate_unavailable failure, drawer details, and targeted document refresh", async () => {
+    const bodies: unknown[] = [];
+    renderBar(
+      {
+        diagnostics: failedDiagnostics,
+        failed: true,
+        failureReason: undefined,
+      },
+      (body) => {
+        bodies.push(body);
+        return { outcome: "accepted" };
+      },
+    );
+
+    expect(
+      screen.getByText(
+        "Wiki refresh failed during page generation. Retry to process pending sources.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("165 synced")).toBeVisible();
+    expect(screen.getByText("190 pending")).toBeVisible();
+    expect(screen.getByText("1 deferred")).toBeVisible();
+    expect(screen.getByText("2 skipped")).toBeVisible();
+
+    const toggle = screen.getByRole("button", { name: "Details" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    expect(screen.getByText("candidate_unavailable")).toBeVisible();
+    expect(screen.getByText("Projects: 5")).toBeVisible();
+    expect(screen.getByText("Topics: 0")).toBeVisible();
+    expect(screen.getByText("Architecture.md")).toBeVisible();
+    expect(screen.getByText("Deferred (attempt 2)")).toBeVisible();
+    expect(screen.getByText("Core Room 2026-12-05")).toBeVisible();
+    expect(screen.getByText("fix.patch")).toBeVisible();
+    expect(screen.getByText("Unsupported file type")).toBeVisible();
+    expect(screen.getByText("scan.pdf")).toBeVisible();
+    expect(screen.getByText("Scanned PDF without text layer")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh source Architecture.md" }),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Wiki refresh started.",
+    );
+    expect(bodies).toEqual([{ document_ids: ["doc_arch"] }]);
+  });
+
+  it("retries full refresh on Retry click and links Computer Settings for runtime errors", async () => {
+    const bodies: unknown[] = [];
+    renderBar(
+      {
+        diagnostics: {
+          ...failedDiagnostics,
+          latest_refresh: {
+            ...failedDiagnostics.latest_refresh!,
+            error_code: "runtime_auth_required",
+          },
+        },
+        failed: true,
+        failureReason: "runtime_auth_required",
+      },
+      (body) => {
+        bodies.push(body);
+        return { outcome: "in_progress" };
+      },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(
+      screen.getByRole("link", { name: "Open Settings › Computers" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/computers");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry refresh" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "A Wiki refresh is already running.",
+    );
+    expect(bodies).toEqual([undefined]);
   });
 });

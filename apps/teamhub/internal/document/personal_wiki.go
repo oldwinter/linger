@@ -29,6 +29,7 @@ type PersonalWiki struct {
 	CurrentRevisionID string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+	Diagnostics       *WikiRefreshDiagnostics
 }
 
 // GetPersonalWiki reads the Human's Wiki without writing. A Human whose Wiki
@@ -54,8 +55,13 @@ func (s *Service) GetPersonalWiki(ctx context.Context, accountID, tenantID strin
 	if err != nil {
 		return PersonalWiki{}, err
 	}
+	diagnostics, err := LoadWikiRefreshDiagnostics(ctx, tx, tenantID, wiki.OwnerActorID)
+	if err != nil {
+		return PersonalWiki{}, err
+	}
 	wiki.PreviewRevision = state.PreviewRevision
 	wiki.State, wiki.FailureReason, wiki.LatestRefreshID = state.State, state.FailureReason, state.LatestRefreshID
+	wiki.Diagnostics = &diagnostics
 	return wiki, nil
 }
 

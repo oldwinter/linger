@@ -656,6 +656,10 @@ export class RunnerConnections {
               "local_speech_forward_compat",
               "windows_git_bash",
               "local_models_kit_update",
+              "local_models_kit_current_engines",
+              "local_models_engine_upgrade",
+              "byok_concurrency",
+              "local_gateway_v1",
             ],
           }
         : {}),
@@ -1369,14 +1373,24 @@ export class RunnerConnections {
         requirement.runtimeType,
       );
     }
+    const runtimeModels = this.owners
+      .preparation()
+      .runtimeModelsForComputer(requirement.computerId);
     const model = findRuntimeModel(
-      this.owners
-        .preparation()
-        .runtimeModelsForComputer(requirement.computerId),
+      runtimeModels,
       requirement.runtimeType,
       modelId,
     );
     if (!model) {
+      const offeredModels = runtimeModels[requirement.runtimeType] ?? [];
+      logAgentEvent("warn", "runner.model_not_offered", {
+        runner_id: requirement.computerId,
+        runtime_type: requirement.runtimeType,
+        requested_model: modelId,
+        requested_thinking: reasoningEffort ?? "",
+        offered_models: offeredModels.length,
+        reason: offeredModels.length === 0 ? "catalog_empty" : "model_missing",
+      });
       throw new LocalComputerModelError(requirement.runtimeType);
     }
     const resolvedEffort = resolveSupportedReasoningEffort(

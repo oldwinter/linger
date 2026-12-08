@@ -3,6 +3,7 @@ export interface QuitEvent {
 }
 
 export type QuitShutdownStage =
+  | "detach_daemon"
   | "stop_tasks"
   | "prepare_shutdown"
   | "stop_local_models"
@@ -136,6 +137,10 @@ export interface QuitGuardOptions {
   // Stops future V2 transitions and waits boundedly for an active apply,
   // recovery, or rollback to settle before host teardown.
   readonly prepareShutdown?: (budgetMs: number) => Promise<void>;
+  // Detaches the live socket-managed Computer Daemon before `stopHost` during
+  // an update restart so running sessions survive shell updates uninterrupted.
+  // Only invoked when stopReason === "update" and not stopping tasks.
+  readonly detachDaemonForUpdate?: (budgetMs: number) => Promise<void>;
   // Unloads local models through the live Go Computer Daemon before `stopHost`
   // terminates the Daemon. Only invoked when stopReason === "quit".
   readonly stopLocalModels?: (budgetMs: number) => Promise<void>;
@@ -224,6 +229,11 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
     const timeoutMs = options.shutdownTimeoutMs ?? defaultTotalMs;
     const boundedTotal = timeoutMs > 0 && Number.isFinite(timeoutMs);
 
+    const hasDetachDaemon = Boolean(
+      stopReason === "update" &&
+      !shouldStopTasks &&
+      options.detachDaemonForUpdate,
+    );
     const hasStopTasks = Boolean(
       shouldStopTasks && options.stopTasksBeforeQuit,
     );
@@ -231,7 +241,11 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
     const hasStopLocalModels = Boolean(
       stopReason === "quit" && options.stopLocalModels,
     );
-    const hasPreHost = hasStopTasks || hasPrepareShutdown || hasStopLocalModels;
+    const hasPreHost =
+      hasDetachDaemon ||
+      hasStopTasks ||
+      hasPrepareShutdown ||
+      hasStopLocalModels;
     const hasLocalServices = Boolean(
       stopReason === "quit" && options.stopLocalServices,
     );
@@ -369,6 +383,16 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
           : effectiveBudgets.preHostMs;
         const preHostStageTimeout = boundedTotal ? preHostBudget : undefined;
         const preHostTasks: Promise<void>[] = [];
+        if (hasDetachDaemon && options.detachDaemonForUpdate) {
+          const detachDaemon = options.detachDaemonForUpdate;
+          preHostTasks.push(
+            runStageWithBudget(
+              "detach_daemon",
+              () => detachDaemon(preHostBudget),
+              preHostStageTimeout,
+            ),
+          );
+        }
         // Kick off stopTasksBeforeQuit synchronously first so busy quit arms
         // the live Daemon's shutdown reason before stopLocalModels starts,
         // while keeping the Daemon alive so stopLocalModels reuses it.

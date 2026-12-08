@@ -367,6 +367,14 @@ export function NewFolderDialog({
             maxLength={255}
             onChange={(event) => setName(event.target.value)}
             onFocus={(event) => event.currentTarget.select()}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                }
+                event.stopPropagation();
+              }
+            }}
             value={name}
           />
         </label>
@@ -431,6 +439,9 @@ export function RenameFolderDialog({
             onFocus={(event) => event.currentTarget.select()}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                }
                 event.stopPropagation();
               }
             }}

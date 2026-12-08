@@ -4,10 +4,21 @@ export GOTOOLCHAIN
 BIN_DIR := .bin
 APP_PKG := ./cmd/linger-mobile
 
-.PHONY: tidy vet test golden update-golden build build-e2e build-release build-android-arm64 build-android-amd64 test-android-e2e preview check clean
+.PHONY: tidy fmt fmt-check vet test golden update-golden build build-e2e build-release build-android-arm64 build-android-amd64 test-android-e2e check-hybrid-v2 preview check clean
 
 tidy:
 	go mod tidy
+
+fmt:
+	gofmt -w cmd internal corebridge
+
+fmt-check:
+	@unformatted="$$(gofmt -l cmd internal corebridge)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "The following Mobile Go files are not gofmt-formatted:"; \
+		printf '%s\n' "$$unformatted"; \
+		exit 1; \
+	fi
 
 # Align vet and non-race builds on CGO_ENABLED=0 -trimpath so they share one
 # GOCACHE entry set across commands and worktrees instead of recompiling all
@@ -54,10 +65,13 @@ test-android-e2e:
 		$(if $(ARTIFACTS_DIR),--artifacts-dir "$(ARTIFACTS_DIR)") \
 		$(ARGS)
 
+check-hybrid-v2:
+	./scripts/check-hybrid-v2.sh
+
 preview:
 	go run $(APP_PKG) $(ARGS)
 
-check: vet test build-e2e build-release
+check: fmt-check vet test build-e2e build-release
 
 clean:
 	rm -rf $(BIN_DIR) .artifacts

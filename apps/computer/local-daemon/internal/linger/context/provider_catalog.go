@@ -31,6 +31,24 @@ func (c *ProviderCatalog) Replace(values map[string]ProviderInstallation) {
 	c.mu.Unlock()
 }
 
+// Update atomically mutates one ProviderInstallation entry in place when present.
+func (c *ProviderCatalog) Update(runtimeType string, mutate func(*ProviderInstallation)) bool {
+	if c == nil || mutate == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	value, ok := c.values[runtimeType]
+	if !ok {
+		return false
+	}
+	value.Environment = cloneEnvironment(value.Environment)
+	value.Models = cloneRuntimeModels(value.Models)
+	mutate(&value)
+	c.values[runtimeType] = value
+	return true
+}
+
 func (c *ProviderCatalog) Lookup(_ context.Context, runtimeType string) (ProviderInstallation, bool, error) {
 	c.mu.RLock()
 	value, ok := c.values[runtimeType]

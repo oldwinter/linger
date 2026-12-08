@@ -5,7 +5,6 @@ import {
   Notification01Icon,
   NotificationOff01Icon,
   PinIcon,
-  Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useState } from "react";
 
@@ -17,7 +16,8 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { StatusPill } from "@/components/ui/status-pill";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type {
@@ -27,6 +27,21 @@ import type {
 } from "./types";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
 import { formatTimeMs } from "./wav-utils";
+
+const EPOCH_MS_THRESHOLD = 1_000_000_000_000;
+
+function formatCoachCardTime(ms: number, locale: string): string {
+  if (!Number.isFinite(ms) || ms < 0) return formatTimeMs(0);
+  if (ms >= EPOCH_MS_THRESHOLD) {
+    return new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(new Date(ms));
+  }
+  return formatTimeMs(ms);
+}
 
 type CoachFilter = "all" | CoachCardCategory;
 
@@ -46,7 +61,7 @@ function categoryMeta(
   category: CoachCardCategory,
 ): {
   readonly label: string;
-  readonly tone: "info" | "success" | "warning";
+  readonly tone: "info" | "neutral" | "success" | "warning";
   readonly icon: IconSvgElement;
 } {
   switch (category) {
@@ -68,6 +83,15 @@ function categoryMeta(
         tone: "warning",
         icon: Alert02Icon,
       };
+    default: {
+      const rawValue: unknown = category;
+      const raw = typeof rawValue === "string" ? rawValue.trim() : "";
+      return {
+        label: raw || t(m.categoryOther),
+        tone: "neutral",
+        icon: BookOpen01Icon,
+      };
+    }
   }
 }
 
@@ -94,13 +118,14 @@ export function MeetingCoachSidebar({
     { id: "commitment_or_risk", label: t(m.filterRisks) },
   ];
 
-  const visibleCards = state.cards.filter((card) => {
+  const cards = Array.isArray(state.cards) ? state.cards : [];
+  const visibleCards = cards.filter((card) => {
     if (filter !== "all" && card.category !== filter) return false;
     if (pinnedOnly && !card.pinned) return false;
     return true;
   });
 
-  const pinnedCount = state.cards.filter((card) => card.pinned).length;
+  const pinnedCount = cards.filter((card) => card.pinned).length;
 
   return (
     <aside
@@ -108,22 +133,6 @@ export function MeetingCoachSidebar({
       className="flex flex-col gap-3.5 rounded-xl border border-app-border bg-app-surface p-4 shadow-sm"
       data-voice-companion-section="meeting-coach-sidebar"
     >
-      {/* Strict local privacy shield */}
-      <div
-        className="flex items-start gap-2.5 rounded-lg border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2.5 text-(--app-status-success-text)"
-        data-testid="local-only-privacy-badge"
-      >
-        <Icon className="mt-0.5 shrink-0" icon={Shield01Icon} size={16} />
-        <div className="min-w-0">
-          <p className="text-xs font-semibold">{t(m.localPrivacyBadge)}</p>
-          <p className="mt-0.5 text-xs opacity-90">
-            {t(m.coachPrivacyDescription, {
-              host: state.privacy.asrEndpointHost,
-            })}
-          </p>
-        </div>
-      </div>
-
       {/* Header + Quiet / Active toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
@@ -219,7 +228,8 @@ function CoachCardRow({
     pinned: boolean,
   ) => Promise<void> | void;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const meta = categoryMeta(t, card.category);
 
   return (
@@ -239,7 +249,7 @@ function CoachCardRow({
             {card.speaker}
           </span>
           <span className="text-xs tabular-nums text-app-muted">
-            {formatTimeMs(card.createdAtMs)}
+            {formatCoachCardTime(card.createdAtMs, locale)}
           </span>
         </div>
 

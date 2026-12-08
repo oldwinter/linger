@@ -83,7 +83,9 @@ export function AgentConnectors({
   const visible = establishedExternalConnections(
     connections.data?.connections ?? [],
   );
-  const connected = (apps.data?.apps ?? []).flatMap((app) => {
+  const connected = (
+    Array.isArray(apps.data?.apps) ? apps.data.apps : []
+  ).flatMap((app) => {
     if (!app.capabilities.includes("agent_tools")) return [];
     const accounts = visible.filter(
       (connection) => connection.provider === app.key,

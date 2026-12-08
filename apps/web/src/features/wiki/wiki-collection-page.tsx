@@ -4,10 +4,12 @@ import {
   Cancel01Icon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import { Navigate, useParams } from "react-router";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import {
@@ -48,12 +50,12 @@ export function WikiCollectionPage() {
   const { collection, tenantId = "" } = useParams();
   const t = useT();
   if (!collection) return <WikiHomePage />;
-  // Profile is the Wiki home's default tab.
+  // Open the Profile tab explicitly even when the Wiki already has published pages.
   if (collection === "profile")
     return (
       <Navigate
         replace
-        to={`/t/${encodeURIComponent(tenantId)}/library/wiki`}
+        to={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=profile`}
       />
     );
   if (collection === "writing") return <WikiWritingWalk />;
@@ -74,9 +76,12 @@ export function WikiCollectionPage() {
       {isWikiCollection(collection) ? (
         <WikiCollectionContent collection={collection} />
       ) : (
-        <p role="alert" className="p-4">
-          {t(m.collectionUnavailable)}
-        </p>
+        <div className="workspace-content mx-auto w-full px-4 py-6 md:px-8">
+          <WikiBack />
+          <p role="alert" className="mt-2 text-sm text-app-danger">
+            {t(m.collectionUnavailable)}
+          </p>
+        </div>
       )}
     </main>
   );
@@ -214,9 +219,17 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
           {t(m.loadingDocuments)}
         </p>
       ) : collections.error ? (
-        <p role="alert" className="text-sm text-app-danger">
-          {t(m.documentsUnavailable)}
-        </p>
+        <div className="flex flex-col items-start gap-3" role="alert">
+          <p className="text-sm text-app-danger">{t(m.documentsUnavailable)}</p>
+          <Button
+            onClick={() => collections.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : pages.length ? (
         // One full-width row per page: the name and its description on the
         // left, the date on the right.

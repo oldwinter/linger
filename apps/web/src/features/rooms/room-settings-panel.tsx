@@ -1,5 +1,5 @@
 import { RoomHistoryShareDialog } from "./sharing/room-history-share-dialog";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   Archive02Icon,
   ArchiveRestoreIcon,
@@ -7,6 +7,8 @@ import {
   Delete02Icon,
   Link01Icon,
   Logout01Icon,
+  PencilEdit02Icon,
+  UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import {
   inlineNameButtonClassName,
@@ -14,24 +16,23 @@ import {
 } from "@/components/ui/inline-name";
 import { Icon } from "@/components/ui/icon";
 import { Suspense, useEffect, useRef, useState } from "react";
+import { Link, useInRouterContext } from "react-router";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 import { roomDialogMessages } from "./room-dialogs.messages";
+import { useRoomRename } from "./room-nav-actions";
 import { roomSettingsMessages as m } from "./room-settings.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { routinesMessages } from "./task-sidebar/routines.messages";
 import {
-  requireRoomScope,
-  roomQueryKey,
   roomQueryOptions,
   roomMembersQueryOptions,
   teamHubIdentityQueryOptions,
-  tenantRoomsQueryKey,
 } from "./room-queries";
 import {
   PanelFooterAction,
@@ -42,6 +43,7 @@ import { RoomMembersSection } from "./members/room-members-section";
 import { RoomDeleteDialog } from "./room-delete-dialog";
 import { useRoomParticipation, RoomRejoinBanner } from "./room-participation";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
+import { whoManagesPath } from "./who-manages";
 import type {
   TeamHubActorRef,
   TeamHubRoom,
@@ -122,6 +124,7 @@ function RoomSettingsContent({
   const leave = useRoomParticipation(room);
   const archive = useRoomArchive(room.tenant_id);
   const t = useT();
+  const insideRouter = useInRouterContext();
   const groupRoom = room.kind === "room";
   const canManageLifecycle = owner && isArchivableRoom(room);
   const isArchived = Boolean(room.archived_at);
@@ -129,9 +132,12 @@ function RoomSettingsContent({
     room.kind === "direct" && room.direct_peer
       ? room.direct_peer.display_name
       : room.name;
+  const hasFooterActions =
+    groupRoom &&
+    (room.participation !== "left" || Boolean(onOpenRoutines) || insideRouter);
   return (
     <div
-      className="agent-settings-column workspace-scrollbar flex h-full min-h-0 flex-col gap-8 overflow-y-auto bg-sidebar/50 pb-4 [scrollbar-gutter:stable_both-edges]"
+      className={`agent-settings-column workspace-scrollbar flex h-full min-h-0 flex-col gap-8 overflow-y-auto bg-sidebar/50 [scrollbar-gutter:stable_both-edges] ${hasFooterActions ? "" : "pb-4"}`}
       data-testid="panel-room-settings"
     >
       <RoomHeader
@@ -219,32 +225,10 @@ function RoomSettingsContent({
           </div>
         </section>
       ) : null}
-      {groupRoom && (room.participation !== "left" || onOpenRoutines) ? (
-        <PanelFooterActions label={t(m.roomActions)}>
-          {onOpenRoutines ? (
-            <PanelFooterAction onClick={onOpenRoutines}>
-              <Icon icon={Clock01Icon} size={14} />
-              {t(routinesMessages.routines)}
-            </PanelFooterAction>
-          ) : null}
-          {room.participation === "left" ? null : (
-            <PanelFooterAction
-              data-voice-risk="never"
-              onClick={() => {
-                leave.reset();
-                setLeaving(true);
-              }}
-            >
-              <Icon icon={Logout01Icon} size={14} />
-              {t(m.leaveRoom)}
-            </PanelFooterAction>
-          )}
-        </PanelFooterActions>
-      ) : null}
       {canManageLifecycle ? (
         <section
           aria-label={t(m.dangerZone)}
-          className="mx-auto mt-auto w-full max-w-[780px] px-5 pt-2"
+          className={`mx-auto w-full max-w-[780px] px-5 pt-2 ${hasFooterActions ? "" : "mt-auto"}`}
           data-testid="room-danger-zone"
         >
           <div className="flex flex-col gap-2 border-t border-border/60 pt-4">
@@ -266,6 +250,37 @@ function RoomSettingsContent({
             </div>
           </div>
         </section>
+      ) : null}
+      {hasFooterActions ? (
+        <PanelFooterActions label={t(m.roomActions)}>
+          {insideRouter ? (
+            <Link
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-normal text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.055] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              to={whoManagesPath(room.tenant_id, room.id)}
+            >
+              <Icon icon={UserGroupIcon} size={14} />
+              {t(roomSurfaceMessages.whoCanManage)}
+            </Link>
+          ) : null}
+          {onOpenRoutines ? (
+            <PanelFooterAction onClick={onOpenRoutines}>
+              <Icon icon={Clock01Icon} size={14} />
+              {t(routinesMessages.routines)}
+            </PanelFooterAction>
+          ) : null}
+          {room.participation === "left" ? null : (
+            <PanelFooterAction
+              data-voice-risk="never"
+              onClick={() => {
+                leave.reset();
+                setLeaving(true);
+              }}
+            >
+              <Icon icon={Logout01Icon} size={14} />
+              {t(m.leaveRoom)}
+            </PanelFooterAction>
+          )}
+        </PanelFooterActions>
       ) : null}
       {sharing ? (
         <RoomHistoryShareDialog
@@ -337,33 +352,14 @@ function RoomHeader({
   room: TeamHubRoom;
 }) {
   const t = useT();
-  const { client } = useTeamHubRuntime();
-  const queryClient = useQueryClient();
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(room.name);
   const nameInput = useRef<HTMLInputElement>(null);
+  const composingRef = useRef(false);
   useEffect(() => {
     if (renaming) nameInput.current?.select();
   }, [renaming]);
-  const rename = useMutation({
-    mutationFn: (name: string) =>
-      teamHubData(
-        client.api.PATCH("/v0/rooms/{roomId}", {
-          params: { path: { roomId: room.id } },
-          body: { name },
-        }),
-      ).then((updated) => requireRoomScope(updated, room.tenant_id, room.id)),
-    onSuccess: async (updated) => {
-      queryClient.setQueryData(roomQueryKey(room.tenant_id, room.id), {
-        ...updated,
-        participation: room.participation,
-      });
-      setRenaming(false);
-      await queryClient.invalidateQueries({
-        queryKey: tenantRoomsQueryKey(room.tenant_id),
-      });
-    },
-  });
+  const rename = useRoomRename(room.tenant_id);
   function save() {
     const name = draft.trim();
     if (!name || name === room.name) {
@@ -371,7 +367,12 @@ function RoomHeader({
       setRenaming(false);
       return;
     }
-    if (!rename.isPending) rename.mutate(name);
+    if (!rename.isPending) {
+      rename.mutate(
+        { name, roomId: room.id },
+        { onSuccess: () => setRenaming(false) },
+      );
+    }
   }
   const renameError = rename.error
     ? rename.error instanceof TeamHubError
@@ -405,8 +406,14 @@ function RoomHeader({
           maxLength={120}
           onBlur={save}
           onChange={(event) => setDraft(event.target.value)}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (composingRef.current || isImeComposition(event)) return;
             if (event.key === "Enter") event.currentTarget.blur();
             if (event.key === "Escape") {
               rename.reset();
@@ -429,7 +436,12 @@ function RoomHeader({
             }}
             type="button"
           >
-            {room.name}
+            <span className="min-w-0 truncate">{room.name}</span>
+            <Icon
+              className="inline-name-pencil shrink-0"
+              icon={PencilEdit02Icon}
+              size={13}
+            />
           </button>
         </h2>
       ) : (

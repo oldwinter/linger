@@ -12,6 +12,8 @@ const ALLOWED_CSS_FILES = [
   "app/visual-theme.css",
   "components/knowledge-document.css",
   "components/read-only-blocknote-document.css",
+  // Upstream lazy-loaded Desktop updater sheet (only imported inside Desktop builds).
+  "features/desktop-update/desktop-update.css",
   "features/memory/meeting-page.css",
   "features/memory/wiki-knowledge-graph.css",
   "features/rooms/agent-creation-progress.module.css",

@@ -419,6 +419,10 @@ func TestMailCanvasAndAttachmentUploadNotifyAndReleaseMailBusy(t *testing.T) {
 	if err := tt.Click(i18n.T("mail.send")); err != nil {
 		t.Fatalf("click Send: %v (texts=%v)", err, tt.Texts())
 	}
+	settleInspector(tt)
+	if err := tt.Click(i18n.T("mail.confirm_send")); err != nil {
+		t.Fatalf("click Confirm Send: %v (texts=%v)", err, tt.Texts())
+	}
 	sendDeadline := time.After(3 * time.Second)
 	for {
 		ctl.mu.Lock()

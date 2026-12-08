@@ -1,8 +1,12 @@
-import { useId, useMemo, useState } from "react";
+import { ArrowLeft01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useParams } from "react-router";
 
+import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import "@/features/wiki/wiki-home-page.css";
 
@@ -20,21 +24,58 @@ import { SlowFlashbackBanner } from "./slow-flashback-banner";
 import { TicketStubCard } from "./ticket-stub-card";
 import { UndercurrentCard } from "./undercurrent-card";
 
-function currentMonthKey(): string {
+const SELECTABLE_MONTH_COUNT = 36;
+
+function recentSelectableMonthKeys(): string[] {
   const now = new Date();
-  const y = now.getUTCFullYear();
-  const mo = String(now.getUTCMonth() + 1).padStart(2, "0");
-  return `${y}-${mo}`;
+  const baseYear = now.getUTCFullYear();
+  const baseMonth = now.getUTCMonth();
+  return Array.from({ length: SELECTABLE_MONTH_COUNT }, (_, offset) => {
+    const date = new Date(Date.UTC(baseYear, baseMonth - offset, 1));
+    const y = date.getUTCFullYear();
+    const mo = String(date.getUTCMonth() + 1).padStart(2, "0");
+    return `${y}-${mo}`;
+  });
 }
 
-function minSelectableMonthKey(): string {
-  const now = new Date();
-  const past = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 35, 1),
-  );
-  const y = past.getUTCFullYear();
-  const mo = String(past.getUTCMonth() + 1).padStart(2, "0");
-  return `${y}-${mo}`;
+function formatMonthLabel(monthKey: string, locale: string): string {
+  const match = /^(\d{4})-(\d{2})$/u.exec(monthKey);
+  if (!match) return monthKey;
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, 1));
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      month: "short",
+      timeZone: "UTC",
+      year: "numeric",
+    }).format(date);
+  } catch {
+    return monthKey;
+  }
+}
+
+function mutedExperimentStorageKey(tenantId: string): string {
+  return `lingerx:life-alchemy:muted-undercurrent:${tenantId}`;
+}
+
+function readMutedExperimentId(tenantId: string): string | null {
+  try {
+    return window.localStorage.getItem(mutedExperimentStorageKey(tenantId));
+  } catch {
+    return null;
+  }
+}
+
+function writeMutedExperimentId(tenantId: string, experimentId: string | null) {
+  try {
+    const key = mutedExperimentStorageKey(tenantId);
+    if (experimentId) {
+      window.localStorage.setItem(key, experimentId);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota or restricted-mode errors.
+  }
 }
 
 /**
@@ -44,18 +85,43 @@ function minSelectableMonthKey(): string {
  * - Silent 14-day undercurrent observation (zero streaks, zero red dots)
  */
 export function LifeAlchemyPage() {
-  const { t } = useTranslation();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const monthInputId = useId();
 
-  const maxMonth = useMemo(() => currentMonthKey(), []);
-  const minMonth = useMemo(() => minSelectableMonthKey(), []);
+  const selectableMonths = useMemo(() => recentSelectableMonthKeys(), []);
+  const maxMonth = selectableMonths[0]!;
   const [selectedMonth, setSelectedMonth] = useState(maxMonth);
+  const [savingTicketId, setSavingTicketId] = useState<string | null>(null);
+  const [mutedExperiment, setMutedExperiment] = useState<{
+    experimentId: string | null;
+    tenantId: string;
+  }>(() => ({
+    experimentId: readMutedExperimentId(tenantId),
+    tenantId,
+  }));
+  const mutedExperimentId =
+    mutedExperiment.tenantId === tenantId
+      ? mutedExperiment.experimentId
+      : readMutedExperimentId(tenantId);
 
   // Strong editorial redaction stays strictly ON by default. Turning it off
   // requires an explicit inline two-step confirmation (never window.confirm).
   const [redact, setRedact] = useState(true);
   const [confirmingUnredact, setConfirmingUnredact] = useState(false);
+
+  useEffect(() => {
+    if (!confirmingUnredact) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setConfirmingUnredact(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [confirmingUnredact]);
   const [notice, setNotice] = useState<{
     text: string;
     isError: boolean;
@@ -102,12 +168,19 @@ export function LifeAlchemyPage() {
     flippedNote: string;
     stampKind: LifeTicketStampKind;
   }) {
-    await updateTicket.mutateAsync({
-      flippedNote: input.flippedNote,
-      redact,
-      stampKind: input.stampKind,
-      ticketId: input.ticketId,
-    });
+    setSavingTicketId(input.ticketId);
+    try {
+      await updateTicket.mutateAsync({
+        flippedNote: input.flippedNote,
+        redact,
+        stampKind: input.stampKind,
+        ticketId: input.ticketId,
+      });
+    } finally {
+      setSavingTicketId((current) =>
+        current === input.ticketId ? null : current,
+      );
+    }
   }
 
   async function handleFlashbackAction(action: "skip" | "save_note") {
@@ -138,17 +211,24 @@ export function LifeAlchemyPage() {
     setNotice(null);
     try {
       await undercurrentAction.mutateAsync({ action, experimentId });
+      const nextMutedId = action === "mute" ? experimentId : null;
+      writeMutedExperimentId(tenantId, nextMutedId);
+      setMutedExperiment({ experimentId: nextMutedId, tenantId });
     } catch {
       showNotice(t(m.undercurrentActionFailed), true);
     }
   }
 
   const data = overview.data;
+  const selectedMonthIndex = selectableMonths.indexOf(selectedMonth);
+  const canStepOlder =
+    selectedMonthIndex >= 0 && selectedMonthIndex < selectableMonths.length - 1;
+  const canStepNewer = selectedMonthIndex > 0;
 
   return (
     <LibrarySubpageShell
       backLabel={t(m.backToWiki)}
-      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki`}
+      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=wiki`}
       subtitle={t(m.pageSubtitle)}
       title={t(m.pageTitle)}
     >
@@ -158,16 +238,46 @@ export function LifeAlchemyPage() {
             <label className="sr-only" htmlFor={monthInputId}>
               {t(m.monthInputLabel)}
             </label>
-            <input
-              aria-label={t(m.monthInputLabel)}
-              className="life-alchemy-month-input tabular-nums"
-              id={monthInputId}
-              max={maxMonth}
-              min={minMonth}
-              onChange={(event) => setSelectedMonth(event.target.value)}
-              type="month"
-              value={selectedMonth}
-            />
+            <div className="inline-flex items-center gap-1">
+              <button
+                aria-label={t(m.previousMonth)}
+                className="life-alchemy-btn life-alchemy-btn--ghost px-2"
+                disabled={!canStepOlder || generateTicket.isPending}
+                onClick={() => {
+                  const older = selectableMonths[selectedMonthIndex + 1];
+                  if (older) setSelectedMonth(older);
+                }}
+                type="button"
+              >
+                <Icon icon={ArrowLeft01Icon} size={14} />
+              </button>
+              <Select
+                aria-label={t(m.monthInputLabel)}
+                className="h-9 min-w-36 text-xs tabular-nums"
+                disabled={generateTicket.isPending}
+                id={monthInputId}
+                onValueChange={setSelectedMonth}
+                value={selectedMonth}
+              >
+                {selectableMonths.map((month) => (
+                  <SelectItem key={month} value={month}>
+                    {formatMonthLabel(month, locale)}
+                  </SelectItem>
+                ))}
+              </Select>
+              <button
+                aria-label={t(m.nextMonth)}
+                className="life-alchemy-btn life-alchemy-btn--ghost px-2"
+                disabled={!canStepNewer || generateTicket.isPending}
+                onClick={() => {
+                  const newer = selectableMonths[selectedMonthIndex - 1];
+                  if (newer) setSelectedMonth(newer);
+                }}
+                type="button"
+              >
+                <Icon icon={ArrowRight01Icon} size={14} />
+              </button>
+            </div>
             <button
               className="life-alchemy-btn life-alchemy-btn--primary"
               disabled={generateTicket.isPending}
@@ -289,32 +399,45 @@ export function LifeAlchemyPage() {
                 <span className="life-alchemy-meta-note tabular-nums">
                   {data.sample_preview
                     ? t(m.wallSummarySample)
-                    : t(m.wallSummary, { count: data.tickets.length })}
+                    : t(m.wallSummary, {
+                        count: Array.isArray(data.tickets)
+                          ? data.tickets.length
+                          : 0,
+                      })}
                 </span>
               </div>
 
               <div
-                className={`life-alchemy-wall-grid ${data.tickets.length === 1 ? "is-single" : ""}`}
+                className={`life-alchemy-wall-grid ${(Array.isArray(data.tickets) ? data.tickets.length : 0) === 1 ? "is-single" : ""}`}
               >
-                {data.tickets.map((ticket) => (
-                  <TicketStubCard
-                    isSaving={updateTicket.isPending}
-                    key={`${ticket.id}-${ticket.updated_at}-${ticket.redacted ? "r" : "u"}`}
-                    onSaveAnnotation={handleSaveTicketAnnotation}
-                    onStatusNotice={showNotice}
-                    ticket={ticket}
-                  />
-                ))}
+                {(Array.isArray(data.tickets) ? data.tickets : []).map(
+                  (ticket) => (
+                    <TicketStubCard
+                      isSaving={savingTicketId === ticket.id}
+                      key={ticket.id}
+                      onSaveAnnotation={handleSaveTicketAnnotation}
+                      onStatusNotice={showNotice}
+                      ticket={ticket}
+                    />
+                  ),
+                )}
               </div>
             </section>
 
-            <UndercurrentCard
-              isPending={undercurrentAction.isPending}
-              onAction={(experimentId, action) =>
-                void handleUndercurrentAction(experimentId, action)
-              }
-              summary={data.undercurrent}
-            />
+            {data.undercurrent ? (
+              <UndercurrentCard
+                isPending={undercurrentAction.isPending}
+                onAction={(experimentId, action) =>
+                  void handleUndercurrentAction(experimentId, action)
+                }
+                restoreExperimentId={
+                  data.undercurrent.experiment?.id ??
+                  mutedExperimentId ??
+                  undefined
+                }
+                summary={data.undercurrent}
+              />
+            ) : null}
           </>
         ) : null}
       </div>

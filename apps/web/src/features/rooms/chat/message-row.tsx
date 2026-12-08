@@ -7,8 +7,6 @@ import {
   Copy01Icon,
   GitForkIcon,
   Link01Icon,
-  Loading03Icon,
-  MailReply01Icon,
   Message01Icon,
   MoreHorizontalIcon,
   NoteEditIcon,
@@ -19,7 +17,6 @@ import {
   TextQuoteIcon,
   Tick02Icon,
   Undo03Icon,
-  VolumeHighIcon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -98,7 +95,23 @@ import { sideChatMessages } from "../side-chat/side-chat.messages";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
+import { useVolatileAirlockMessage } from "@/features/local-jury/volatile-airlock-store";
 import { MessageMarkdown } from "./message-markdown";
+
+const MessageAirlockDualViewBadge = lazy(async () => ({
+  default: (await import("@/features/local-jury/composer-privacy-shield"))
+    .MessageAirlockDualViewBadge,
+}));
+
+function OwnMessageAirlockSlot({ messageId }: { readonly messageId: string }) {
+  const record = useVolatileAirlockMessage(messageId);
+  if (!record) return null;
+  return (
+    <Suspense fallback={null}>
+      <MessageAirlockDualViewBadge messageId={messageId} />
+    </Suspense>
+  );
+}
 import { MessageReactionBar } from "./message-reactions/message-reaction-bar";
 import { MessageReactionPicker } from "./message-reactions/message-reaction-picker";
 import {
@@ -119,11 +132,6 @@ import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
 import { RoomNoticeRow } from "./room-notice-row";
 import { ThreadReplyPreview } from "./thread-reply-preview";
 import { OWN_ENTRANCE_MS, ownSendStartedAt } from "./recent-own-sends";
-import { ReadAloudWaveBars } from "./read-aloud-mini-bar";
-import {
-  isSpeakableAgentMessage,
-  type RoomReadAloudPhase,
-} from "./use-room-read-aloud";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 
 const SENDING_NOTICE_DELAY_MS = 1000;
@@ -195,10 +203,6 @@ interface MessageRowProps {
   ) => Promise<void>;
   onTogglePin?: (message: TeamHubMessage, pinned: boolean) => Promise<void>;
   isPinned?: boolean;
-  onToggleReadAloud?: (message: TeamHubMessage) => void;
-  readAloudDisabled?: boolean;
-  readAloudPhase?: RoomReadAloudPhase;
-  readingAloud?: boolean;
   actorKinds?: Readonly<Record<string, "human" | "agent">>;
   presentation?: TeamHubMessagePresentation;
   tenantId: string;
@@ -386,10 +390,6 @@ function ConversationMessageRow({
   onToggleReaction,
   onTogglePin,
   isPinned = false,
-  onToggleReadAloud,
-  readAloudDisabled,
-  readAloudPhase,
-  readingAloud = false,
   actorKinds = EMPTY_ACTOR_KINDS,
   presentation,
   tenantId,
@@ -497,17 +497,6 @@ function ConversationMessageRow({
         );
       }
     : undefined;
-  const hasSpeakableReadAloudText = useMemo(
-    () => isSpeakableAgentMessage(message),
-    [message],
-  );
-  const showReadAloudAction =
-    Boolean(onToggleReadAloud) && (readingAloud || hasSpeakableReadAloudText);
-  const effectiveReadAloudPhase: RoomReadAloudPhase | undefined = readingAloud
-    ? (readAloudPhase ?? "playing")
-    : undefined;
-  const effectiveReadAloudDisabled =
-    !readingAloud && Boolean(readAloudDisabled);
   const messageActions = (
     <ConversationMessageActions
       authorName={authorName}
@@ -517,11 +506,6 @@ function ConversationMessageRow({
       message={message}
       onTogglePin={togglePin}
       onToggleReaction={toggleReaction}
-      onToggleReadAloud={onToggleReadAloud}
-      readAloudDisabled={effectiveReadAloudDisabled}
-      readAloudPhase={effectiveReadAloudPhase}
-      readingAloud={readingAloud}
-      showReadAloudAction={showReadAloudAction}
       onOpenThread={onOpenThread}
       onCreateIssueMessage={onCreateIssueMessage}
       onForkToSideChat={onForkToSideChat}
@@ -777,13 +761,11 @@ function ConversationMessageRow({
       data-author-kind={message.author.kind}
       data-current-actor={isOwn}
       data-group-start={showAuthor}
-      data-has-read-aloud={showReadAloudAction ? "true" : undefined}
+      data-has-reply={onReply ? "true" : undefined}
       data-focused-message={focused || undefined}
       data-message-author={authorName}
       data-message-id={message.id}
       data-message-kind={message.message_kind}
-      data-reading-aloud={readingAloud ? "true" : undefined}
-      data-reading-aloud-phase={effectiveReadAloudPhase}
       data-selected-context={selectedAsContext}
     >
       <div className="room-message-avatar">
@@ -950,11 +932,31 @@ function ConversationMessageRow({
           </div>
           {bubbled ? null : messageActions}
         </div>
+        {isOwn && message.author.kind === "human" ? (
+          <OwnMessageAirlockSlot messageId={message.id} />
+        ) : null}
         {onOpenThread && message.thread && message.thread.reply_count > 0 ? (
           <ThreadReplyPreview
             message={message}
             onOpen={() => onOpenThread(message)}
           />
+        ) : null}
+        {message.message_kind === "conversation" &&
+        message.author.kind === "human" &&
+        message.delivery_mode === "steer" ? (
+          <div
+            className={cn(
+              "mt-0.5 flex items-center text-[10px] font-medium leading-3.5 text-app-subtle",
+              isOwn && "justify-end",
+            )}
+          >
+            <span
+              className="inline-flex items-center rounded-full border border-border bg-app-surface-soft px-1.5 py-px"
+              data-testid="message-steered-badge"
+            >
+              {t(chatMessages.steeredMessageBadge)}
+            </span>
+          </div>
         ) : null}
 
         {reactionsOnBubble ? null : reactionBar}
@@ -1018,11 +1020,6 @@ function ConversationMessageActions({
   onToggleReaction,
   onTogglePin,
   tenantId,
-  onToggleReadAloud,
-  readAloudDisabled = false,
-  readAloudPhase,
-  readingAloud = false,
-  showReadAloudAction = false,
 }: Pick<
   MessageRowProps,
   | "message"
@@ -1033,10 +1030,6 @@ function ConversationMessageActions({
   | "onForwardMessage"
   | "onReply"
   | "onReplyWithQuote"
-  | "onToggleReadAloud"
-  | "readAloudDisabled"
-  | "readAloudPhase"
-  | "readingAloud"
   | "tenantId"
 > & {
   /** The name the row shows for the author, quoted with the Message text. */
@@ -1045,7 +1038,6 @@ function ConversationMessageActions({
   isPinned: boolean;
   onToggleReaction?: (reactionId: TeamHubMessageReactionId) => void;
   onTogglePin?: () => void;
-  showReadAloudAction: boolean;
 }) {
   const t = useT();
   const [copyFeedback, setCopyFeedback] = useState<{
@@ -1268,47 +1260,7 @@ function ConversationMessageActions({
           onClick={() => onReply(message)}
           tooltip={t(chatMessages.replyToMessage)}
         >
-          <Icon icon={MailReply01Icon} size={16} />
-        </MessageActionButton>
-      ) : null}
-      {showReadAloudAction && onToggleReadAloud ? (
-        <MessageActionButton
-          aria-label={
-            readAloudDisabled
-              ? t(chatMessages.readAloudUnavailableDuringVoice)
-              : readingAloud
-                ? t(chatMessages.stopReadingAloud)
-                : t(chatMessages.readAloudMessage)
-          }
-          aria-pressed={readingAloud}
-          buttonClassName={
-            readingAloud ? "message-read-aloud-active" : undefined
-          }
-          disabled={readAloudDisabled}
-          onClick={() => onToggleReadAloud(message)}
-          tooltip={
-            readAloudDisabled
-              ? t(chatMessages.readAloudUnavailableDuringVoice)
-              : readingAloud
-                ? readAloudPhase === "synthesizing"
-                  ? t(chatMessages.synthesizingSpeech)
-                  : t(chatMessages.stopReadingAloud)
-                : t(chatMessages.readAloudMessage)
-          }
-        >
-          {readingAloud ? (
-            readAloudPhase === "synthesizing" ? (
-              <Icon
-                className="animate-spin motion-reduce:animate-none"
-                icon={Loading03Icon}
-                size={16}
-              />
-            ) : (
-              <ReadAloudWaveBars animated={readAloudPhase !== "paused"} />
-            )
-          ) : (
-            <Icon icon={VolumeHighIcon} size={16} />
-          )}
+          <Icon icon={Undo03Icon} size={16} />
         </MessageActionButton>
       ) : null}
       <MessageActionButton
@@ -1334,7 +1286,7 @@ function ConversationMessageActions({
         <ActionMenu
           buttonClassName="message-inline-action-button flex items-center justify-center rounded-lg p-0.5 text-muted-foreground hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-app-focus"
           iconClassName="flex size-3.5 shrink-0 items-center justify-center"
-          itemClassName="flex min-h-8 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left font-(family-name:--app-room-font) text-sm text-foreground outline-none hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+          itemClassName="flex min-h-8 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left font-(family-name:--app-room-font) text-sm text-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
           items={overflowItems}
           label={t(chatMessages.moreMessageActions)}
           menuClassName="fixed z-[100] w-48 rounded-md bg-popover p-1 font-(family-name:--app-room-font) text-sm shadow-md"
@@ -1378,17 +1330,13 @@ function ConversationMessageActions({
 function MessageActionButton({
   "aria-label": ariaLabel,
   "aria-pressed": ariaPressed,
-  buttonClassName,
   children,
-  disabled = false,
   onClick,
   tooltip,
 }: {
   "aria-label": string;
   "aria-pressed"?: boolean;
-  buttonClassName?: string;
   children: React.ReactNode;
-  disabled?: boolean;
   onClick: () => void;
   tooltip: string;
 }) {
@@ -1397,11 +1345,7 @@ function MessageActionButton({
       <Button
         aria-label={ariaLabel}
         aria-pressed={ariaPressed}
-        className={cn(
-          "message-inline-action-button !border-0 rounded-lg p-0.5 text-muted-foreground shadow-none hover:text-accent-foreground [&_svg]:!size-4 [&_svg]:shrink-0",
-          buttonClassName,
-        )}
-        disabled={disabled}
+        className="message-inline-action-button !border-0 rounded-lg p-0.5 text-muted-foreground shadow-none hover:text-accent-foreground [&_svg]:!size-4 [&_svg]:shrink-0"
         onClick={onClick}
         size="compactIcon"
         tone="ghost"

@@ -23,7 +23,9 @@ function distanceLabel(
       return t(m.distanceTwoWeeks);
     case "earlier":
     default:
-      return t(m.distanceEarlier, { days: flashback.days_ago });
+      return Number.isFinite(flashback.days_ago) && flashback.days_ago > 0
+        ? t(m.distanceEarlier, { days: flashback.days_ago })
+        : t(m.distanceEarlierFallback);
   }
 }
 

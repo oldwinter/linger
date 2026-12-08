@@ -16,6 +16,7 @@ export interface LingerQuickNoteApi {
   submit(text: string): Promise<QuickNoteResult>;
   cancel(): void;
   cancelAutoClose(): void;
+  setAutoClosePaused(paused: boolean): void;
   onLanguageChanged(
     callback: (payload: QuickNoteLocalePayload) => void,
   ): () => void;
@@ -25,5 +26,6 @@ export const QUICK_NOTE_IPC = {
   submit: "quick-note.submit",
   cancel: "quick-note.cancel",
   cancelAutoClose: "quick-note.cancel-auto-close",
+  setAutoClosePaused: "quick-note.set-auto-close-paused",
   languageChanged: "quick-note.language-changed",
 } as const;

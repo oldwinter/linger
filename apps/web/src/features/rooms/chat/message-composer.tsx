@@ -1,4 +1,7 @@
-import type { TeamHubVoiceLiveTurnMarker } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubMessageDeliveryMode,
+  TeamHubVoiceLiveTurnMarker,
+} from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import {
   formatLocale,
@@ -47,6 +50,7 @@ import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { cn } from "@/lib/cn";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import {
   findTeamHubMessageTokenMatches,
@@ -92,6 +96,7 @@ import {
 import { formatMentionToken } from "./message-mentions";
 import {
   formatSkillToken,
+  type ComposerSlashCommand,
   type MessageDocumentOption,
   type MessageSkillOption,
 } from "./message-composer-references";
@@ -136,6 +141,7 @@ function composerDateFormatter(locale: string) {
 }
 
 export interface MessageComposition {
+  deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   contextMessages?: TeamHubMessage[];
   messageIdempotencyKey?: string;
@@ -199,6 +205,8 @@ export interface MessageComposerProps {
   isVoiceDraftCurrent?: (expectedText: string) => boolean;
   ariaLabel?: string;
   agentOptionsReady?: boolean;
+  /** Shows the Queue (default) / Steer delivery-mode toggle while an Agent runs. */
+  agentWorking?: boolean;
   attachmentEnabled?: boolean;
   autoFocus?: boolean;
   disabled?: boolean;
@@ -266,7 +274,14 @@ export interface MessageComposerProps {
   };
   /** Direct Agent chats render model and thinking-effort controls here. */
   modelSwitch?: ReactNode;
-  /** Extra icon entries rendered before the send controls, outside Voice Mode. */
+  /** Optional room-level `/` slash commands displayed in their own layered section. */
+  slashCommands?: readonly ComposerSlashCommand[];
+  /** Accessible header label for the room-level slash command section. */
+  slashSectionLabel?: string;
+  /** Compact inline strip rendered directly above the composer box (e.g. Airlock draft view). */
+  composerHeaderAddon?: ReactNode;
+  /** Extra lightweight toolbar control placed next to the attach/model controls. */
+  toolbarAddon?: ReactNode;
 }
 
 export const MessageComposer = forwardRef<
@@ -291,9 +306,12 @@ const MessageComposerContent = forwardRef<
   return (
     <MessageComposerView
       agentPeek={props.agentPeek}
+      composerHeaderAddon={props.composerHeaderAddon}
       controller={useMessageComposer(props, ref)}
       hasAgentMembers={props.hasAgentMembers}
       modelSwitch={props.modelSwitch}
+      slashSectionLabel={props.slashSectionLabel}
+      toolbarAddon={props.toolbarAddon}
     />
   );
 });
@@ -301,6 +319,7 @@ const MessageComposerContent = forwardRef<
 function useMessageComposer(
   {
     agentOptionsReady,
+    agentWorking = false,
     ariaLabel,
     attachmentDraftKey,
     attachmentEnabled = false,
@@ -331,6 +350,7 @@ function useMessageComposer(
     resolveDocumentLink,
     selectedContextMessages = [],
     skillOptions = [],
+    slashCommands,
     submitLabel,
     voiceModeTarget,
     isVoiceDraftCurrent,
@@ -372,6 +392,7 @@ function useMessageComposer(
     mentionOptions,
     onDocumentQueryChange,
     skillOptions,
+    slashCommands,
   });
   const insertion = useComposerReferenceInsertion({
     draft,
@@ -388,11 +409,28 @@ function useMessageComposer(
     resolveDocumentLink,
   });
   const history = useComposerHistory({ draft, scope: historyScope });
+  const [deliveryMode, setDeliveryMode] =
+    useState<TeamHubMessageDeliveryMode>("queue");
+  useEffect(() => {
+    if (!agentWorking && deliveryMode !== "queue") {
+      setDeliveryMode("queue");
+    }
+  }, [agentWorking, deliveryMode]);
+  const activeDeliveryMode: TeamHubMessageDeliveryMode | undefined =
+    agentWorking && !submitLabel && !voice.voiceMode.entered
+      ? deliveryMode
+      : undefined;
   const sending = useComposerSend({
     attachments,
+    deliveryMode: activeDeliveryMode,
     disabled,
     draft,
     history,
+    onDidSend: (sentMode) => {
+      if (sentMode === "steer") {
+        setDeliveryMode("queue");
+      }
+    },
     onSend,
     onStageAttachment,
     picker,
@@ -409,11 +447,19 @@ function useMessageComposer(
           }
         }
       : undefined;
+  function selectSlashCommand(command: ComposerSlashCommand) {
+    const query = picker.slashCommandQuery;
+    const remainder = query ? draft.body.slice(query.end).trim() : "";
+    draft.updateBody("");
+    picker.closePicker();
+    command.onSelect(remainder);
+  }
   const { handleKeyDown } = useComposerKeyDown({
     clearReplyContext,
     draft,
     history,
     insertion,
+    onSelectSlashCommand: selectSlashCommand,
     picker,
     quoteReply,
     sending,
@@ -456,6 +502,7 @@ function useMessageComposer(
     autoFocus,
     body,
     closePicker: picker.closePicker,
+    deliveryMode: activeDeliveryMode,
     disabled,
     documentOptions: draft.documentOptions,
     documentReferences: currentReferences.documentReferences,
@@ -471,6 +518,7 @@ function useMessageComposer(
     isComposing: draft.isComposing,
     lengthStatusId: draft.lengthStatusId,
     matchingSkills: picker.matchingSkills,
+    matchingSlashCommands: picker.matchingSlashCommands,
     mentionListId: picker.mentionListId,
     mentionQuery: picker.mentionQuery,
     mentionTab: picker.mentionTab,
@@ -487,6 +535,7 @@ function useMessageComposer(
     selectedContextMessages,
     selectedFiles: attachments.selectedFiles,
     send: sending.send,
+    setDeliveryMode,
     setMentionSelection: picker.setMentionSelection,
     setMentionTab: picker.setMentionTab,
     submitLabel,
@@ -494,9 +543,12 @@ function useMessageComposer(
       draft.setDocumentContexts(next);
       updateBody(body, next);
     },
+    selectSlashCommand,
     skillQuery: picker.skillQuery,
     skillOptions,
     skillReferences: currentReferences.skillReferences,
+    slashCommandQuery: picker.slashCommandQuery,
+    slashCommands,
     stagedQuoteReply: quoteReply.stagedQuoteReply,
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
@@ -512,14 +564,20 @@ type MessageComposerController = ReturnType<typeof useMessageComposer>;
 
 function MessageComposerView({
   agentPeek,
+  composerHeaderAddon,
   hasAgentMembers,
   modelSwitch,
+  slashSectionLabel,
+  toolbarAddon,
   controller,
 }: {
   agentPeek?: MessageComposerProps["agentPeek"];
+  composerHeaderAddon?: ReactNode;
   controller: MessageComposerController;
   hasAgentMembers?: boolean;
   modelSwitch?: ReactNode;
+  slashSectionLabel?: string;
+  toolbarAddon?: ReactNode;
 }) {
   const {
     attachmentEnabled,
@@ -581,7 +639,11 @@ function MessageComposerView({
         suppressed={agentPeek?.suppressed}
         visible={peek.visible}
       />
-      <ComposerPickerMenus controller={controller} />
+      <ComposerPickerMenus
+        controller={controller}
+        slashSectionLabel={slashSectionLabel}
+      />
+      {!voiceMode.entered ? composerHeaderAddon : null}
 
       <div
         className="message-composer-box"
@@ -626,7 +688,15 @@ function MessageComposerView({
         ) : null}
         <ComposerEditor controller={controller} peek={peek} />
         {showsNoAgentMentionHint({
-          body,
+          body:
+            controller.slashCommands &&
+            controller.slashCommands.some((cmd) => {
+              const trimmed = body.trimStart().toLocaleLowerCase();
+              const token = cmd.command.toLocaleLowerCase();
+              return trimmed === token || trimmed.startsWith(`${token} `);
+            })
+              ? ""
+              : body,
           documentContextCount: documentContexts.length,
           fileCount: selectedFiles.length,
           hasAgentMembers,
@@ -648,6 +718,7 @@ function MessageComposerView({
         <ComposerSendControls
           controller={controller}
           modelSwitch={modelSwitch}
+          toolbarAddon={toolbarAddon}
         />
       </div>
     </div>
@@ -663,17 +734,22 @@ function ComposerPickerMenus({
     insertAtPickerItem,
     insertSkill,
     matchingSkills,
+    matchingSlashCommands,
     mentionListId,
     mentionQuery,
     mentionTab,
     onLoadMoreDocuments,
+    selectSlashCommand,
     setMentionSelection,
     setMentionTab,
     skillOptions,
     skillQuery,
+    slashCommandQuery,
   },
+  slashSectionLabel,
 }: {
   controller: MessageComposerController;
+  slashSectionLabel?: string;
 }) {
   return (
     <>
@@ -702,6 +778,16 @@ function ComposerPickerMenus({
           options={skillOptions}
           onSelect={insertSkill}
           onSelectionChange={setMentionSelection}
+        />
+      ) : null}
+      {slashCommandQuery && matchingSlashCommands.length > 0 ? (
+        <SlashCommandMenu
+          activeIndex={activeMentionIndex}
+          items={matchingSlashCommands}
+          listId={mentionListId}
+          onSelect={selectSlashCommand}
+          onSelectionChange={setMentionSelection}
+          sectionLabel={slashSectionLabel}
         />
       ) : null}
     </>
@@ -734,6 +820,7 @@ function ComposerEditor({
     skillOptions,
     skillQuery,
     skillReferences,
+    slashCommandQuery,
     submitting,
     textareaRef,
     updateBody,
@@ -772,7 +859,11 @@ function ComposerEditor({
             : undefined
         }
         aria-autocomplete="list"
-        aria-controls={mentionQuery || skillQuery ? mentionListId : undefined}
+        aria-controls={
+          mentionQuery || skillQuery || slashCommandQuery
+            ? mentionListId
+            : undefined
+        }
         data-chat-composer={chatComposer ? "" : undefined}
         className="message-composer-input relative z-[1] block w-full resize-none bg-transparent outline-none"
         maxLength={TEAMHUB_MESSAGE_MAX_LENGTH}
@@ -848,6 +939,7 @@ function ComposerSendControls({
   controller: {
     attachmentEnabled,
     body,
+    deliveryMode,
     disabled,
     documentContexts,
     draftHasMentions,
@@ -857,6 +949,7 @@ function ComposerSendControls({
     resolvingDocumentLinks,
     selectedFiles,
     send,
+    setDeliveryMode,
     submitLabel,
     submitting,
     voiceHasMaterials,
@@ -867,9 +960,11 @@ function ComposerSendControls({
     voiceSessionActiveHere,
   },
   modelSwitch,
+  toolbarAddon,
 }: {
   controller: MessageComposerController;
   modelSwitch?: ReactNode;
+  toolbarAddon?: ReactNode;
 }) {
   const voicePolicy = useVoiceMediaPolicy(
     voiceModeTarget?.tenantId ?? "",
@@ -890,8 +985,10 @@ function ComposerSendControls({
   return (
     <ComposerToolbar
       attachmentEnabled={attachmentEnabled}
+      deliveryMode={deliveryMode}
       disabled={disabled || submitting || voiceMode.entered}
       fileInputRef={fileInputRef}
+      onDeliveryModeChange={setDeliveryMode}
       onFilesChange={handleFiles}
       onCancel={onCancel}
       onSend={() => void send()}
@@ -915,6 +1012,7 @@ function ComposerSendControls({
         ) : undefined
       }
       modelSwitch={modelSwitch}
+      toolbarAddon={toolbarAddon}
       voiceModeEntered={voiceMode.entered}
       keepSendWithVoice={voiceHasMaterials && !voiceMode.entered}
       sendDisabled={
@@ -1434,11 +1532,14 @@ function MessageLengthStatus({
 
 function ComposerToolbar({
   attachmentEnabled,
+  deliveryMode,
   disabled,
   fileInputRef,
   onCancel,
+  onDeliveryModeChange,
   onFilesChange,
   modelSwitch,
+  toolbarAddon,
   onSend,
   sendDisabled,
   submitLabel,
@@ -1447,11 +1548,14 @@ function ComposerToolbar({
   keepSendWithVoice,
 }: {
   attachmentEnabled: boolean;
+  deliveryMode?: TeamHubMessageDeliveryMode;
   disabled: boolean;
   fileInputRef: RefObject<HTMLInputElement | null>;
   onCancel?: () => void;
+  onDeliveryModeChange?: (mode: TeamHubMessageDeliveryMode) => void;
   onFilesChange: (event: ChangeEvent<HTMLInputElement>) => void;
   modelSwitch?: ReactNode;
+  toolbarAddon?: ReactNode;
   onSend: () => void;
   sendDisabled: boolean;
   submitLabel?: string;
@@ -1461,7 +1565,8 @@ function ComposerToolbar({
 }) {
   const t = useT();
   const showAttach = attachmentEnabled && !voiceModeEntered;
-  const showTools = !submitLabel && !voiceModeEntered && Boolean(modelSwitch);
+  const showTools =
+    !submitLabel && !voiceModeEntered && Boolean(modelSwitch || toolbarAddon);
   const hasLeftTools = showAttach || showTools;
   return (
     <div className="message-composer-toolbar mt-1.5 flex min-h-7 items-center justify-between gap-3">
@@ -1494,6 +1599,7 @@ function ComposerToolbar({
             </>
           ) : null}
           {showTools ? modelSwitch : null}
+          {showTools ? toolbarAddon : null}
         </div>
       ) : null}
       <div
@@ -1518,6 +1624,48 @@ function ComposerToolbar({
           </>
         ) : (
           <>
+            {deliveryMode !== undefined && onDeliveryModeChange ? (
+              <div
+                aria-label={t(composerMessages.deliveryModeLabel)}
+                className="inline-flex h-7 items-center rounded-full border border-border bg-app-surface-soft p-0.5 text-[11px] font-medium"
+                data-delivery-mode={deliveryMode}
+                data-testid="composer-delivery-mode-toggle"
+                role="group"
+              >
+                <button
+                  aria-pressed={deliveryMode === "queue"}
+                  className={cn(
+                    "inline-flex h-6 items-center rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+                    deliveryMode === "queue"
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-app-muted hover:text-foreground",
+                  )}
+                  data-voice-risk="never"
+                  disabled={disabled}
+                  onClick={() => onDeliveryModeChange("queue")}
+                  title={t(composerMessages.deliveryModeQueueHint)}
+                  type="button"
+                >
+                  {t(composerMessages.deliveryModeQueue)}
+                </button>
+                <button
+                  aria-pressed={deliveryMode === "steer"}
+                  className={cn(
+                    "inline-flex h-6 items-center rounded-full px-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+                    deliveryMode === "steer"
+                      ? "bg-primary text-primary-foreground shadow-xs"
+                      : "text-app-muted hover:text-foreground",
+                  )}
+                  data-voice-risk="never"
+                  disabled={disabled}
+                  onClick={() => onDeliveryModeChange("steer")}
+                  title={t(composerMessages.deliveryModeSteerHint)}
+                  type="button"
+                >
+                  {t(composerMessages.deliveryModeSteer)}
+                </button>
+              </div>
+            ) : null}
             {voiceModeControls}
             {!voiceModeControls || keepSendWithVoice ? (
               <Button
@@ -1527,6 +1675,13 @@ function ComposerToolbar({
                 disabled={sendDisabled}
                 onClick={onSend}
                 size="compactIcon"
+                title={
+                  deliveryMode === "steer"
+                    ? t(composerMessages.deliveryModeSteerHint)
+                    : deliveryMode === "queue"
+                      ? t(composerMessages.deliveryModeQueueHint)
+                      : undefined
+                }
                 tone="primary"
               >
                 <Icon icon={ArrowUp02Icon} size={16} />
@@ -2210,6 +2365,80 @@ function SkillMenu({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Layered floating menu for room-level `/` slash commands (separate from `@Agent /skill`). */
+function SlashCommandMenu({
+  activeIndex,
+  items,
+  listId,
+  onSelect,
+  onSelectionChange,
+  sectionLabel,
+}: {
+  activeIndex: number;
+  items: readonly ComposerSlashCommand[];
+  listId: string;
+  onSelect: (command: ComposerSlashCommand) => void;
+  onSelectionChange: (index: number) => void;
+  sectionLabel?: string;
+}) {
+  const t = useT();
+  const heading = sectionLabel ?? t(composerMessages.roomActions);
+  const selected = items[activeIndex];
+  return (
+    <div
+      className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+      data-composer-slash-menu="true"
+    >
+      <div className="border-b border-border/60 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-app-muted">
+        {heading}
+      </div>
+      <div
+        aria-label={heading}
+        className="max-h-56 overflow-y-auto p-1.5"
+        id={listId}
+        role="listbox"
+      >
+        {items.map((command, index) => (
+          <button
+            aria-selected={index === activeIndex}
+            className={`flex min-h-11 w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+            id={`${listId}-${index}`}
+            key={command.id}
+            onClick={() => onSelect(command)}
+            onMouseDown={(event) => event.preventDefault()}
+            onMouseEnter={() => onSelectionChange(index)}
+            role="option"
+            tabIndex={-1}
+            type="button"
+          >
+            <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-ink">
+              <Icon icon={MagicWand01Icon} size={14} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-2">
+                <span className="font-mono text-xs font-semibold text-app-ink">
+                  {command.command}
+                </span>
+                <span className="truncate text-xs font-medium text-app-muted">
+                  {command.title}
+                </span>
+              </span>
+              <span className="mt-0.5 block text-[11px] leading-4 text-app-subtle">
+                {command.description}
+              </span>
+            </span>
+          </button>
+        ))}
+      </div>
+      {selected?.hint ? (
+        <div className="border-t border-border/60 bg-app-surface-soft px-3 py-1.5 text-[11px] text-app-muted">
+          {selected.hint}
+        </div>
+      ) : null}
     </div>
   );
 }

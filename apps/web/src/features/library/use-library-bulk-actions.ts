@@ -165,7 +165,7 @@ export function useLibraryBulkActions({
 
   async function trash() {
     await run(async (document) => {
-      if (!document.capabilities.delete) {
+      if (!document.capabilities?.delete) {
         throw new Error(`${document.title} cannot be deleted`);
       }
       await teamHubDone(
@@ -203,7 +203,9 @@ export function useLibraryBulkActions({
     beginMove,
     beginTrash,
     canMove: selected.some((document) => placements.has(document.id)),
-    canTrash: selected.some((document) => document.capabilities.delete),
+    canTrash: selected.some((document) =>
+      Boolean(document.capabilities?.delete),
+    ),
     cancel: () => setTargets(null),
     clear,
     copyLinks,

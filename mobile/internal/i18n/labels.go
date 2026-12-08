@@ -2,6 +2,8 @@ package i18n
 
 import (
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
@@ -517,7 +519,7 @@ func LocalModelActionLabel(action string) string {
 // ("permission", "question", "auth") into compact pill labels.
 func TerminalBlockKindLabel(kind string) string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "permission":
+	case "permission", "approval":
 		return T("terminals.block_kind.permission")
 	case "question":
 		return T("terminals.block_kind.question")
@@ -860,4 +862,48 @@ func VoiceErrorLabel(code string) string {
 	default:
 		return T("err.unexpected")
 	}
+}
+
+// PrivacyTaskKindLabel translates Privacy Airlock / Hybrid Router workload kinds
+// (such as "background_memory" or "meeting_notes") into localized display names,
+// falling back to rune-safe title-casing for unknown custom workload identifiers.
+func PrivacyTaskKindLabel(kind string) string {
+	trimmed := strings.TrimSpace(kind)
+	if trimmed == "" {
+		return ""
+	}
+	if !utf8.ValidString(trimmed) {
+		trimmed = strings.ToValidUTF8(trimmed, "\uFFFD")
+	}
+	norm := strings.ToLower(strings.ReplaceAll(trimmed, "-", "_"))
+	switch norm {
+	case "background_memory":
+		return T("privacy.task_kind.background_memory")
+	case "wiki_refresh":
+		return T("privacy.task_kind.wiki_refresh")
+	case "proactive_shadow":
+		return T("privacy.task_kind.proactive_shadow")
+	case "meeting_notes":
+		return T("privacy.task_kind.meeting_notes")
+	case "title_generation":
+		return T("privacy.task_kind.title_generation")
+	case "tool_review":
+		return T("privacy.task_kind.tool_review")
+	case "interactive_chat":
+		return T("privacy.task_kind.interactive_chat")
+	case "deep_coding":
+		return T("privacy.task_kind.deep_coding")
+	case "task_delegation":
+		return T("privacy.task_kind.task_delegation")
+	}
+	rawParts := strings.Split(strings.ReplaceAll(trimmed, "-", "_"), "_")
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		if p == "" {
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(p)
+		parts = append(parts, string(unicode.ToUpper(r))+p[size:])
+	}
+	return strings.Join(parts, " ")
 }

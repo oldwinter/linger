@@ -9,7 +9,9 @@ import {
 import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Field } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -82,6 +84,17 @@ function isPrivacyPolicyMode(value: string): value is PrivacyPolicyMode {
   );
 }
 
+function isPolicyDowngrade(
+  current: PrivacyPolicyMode,
+  next: PrivacyPolicyMode,
+): next is "permissive" | "off" {
+  if (current === next) return false;
+  if (next === "off") return true;
+  return (
+    next === "permissive" && (current === "standard" || current === "strict")
+  );
+}
+
 function isEntityCategory(value: string): value is EntityCategory {
   return (ENTITY_CATEGORIES as readonly string[]).includes(value);
 }
@@ -115,6 +128,7 @@ export interface PrivacyAirlockControlsProps {
   readonly isUpdatingGlossary?: boolean;
   readonly isPurging?: boolean;
   readonly isSubmittingDecision?: boolean;
+  readonly decisionNotice?: string | null;
   readonly compact?: boolean;
 }
 
@@ -124,6 +138,7 @@ export interface PrivacyAirlockControlsProps {
  */
 export function PrivacyAirlockControls({
   compact = false,
+  decisionNotice = null,
   glossary,
   isPurging = false,
   isSubmittingDecision = false,
@@ -141,10 +156,32 @@ export function PrivacyAirlockControls({
   const [newTerm, setNewTerm] = useState("");
   const [newCategory, setNewCategory] = useState<EntityCategory>("COMPANY");
   const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
+  const [pendingDowngradeMode, setPendingDowngradeMode] = useState<
+    "permissive" | "off" | null
+  >(null);
+  const [lastRemovedGlossaryEntry, setLastRemovedGlossaryEntry] =
+    useState<GlossaryEntry | null>(null);
 
   const activeCategories = ENTITY_CATEGORIES.filter(
     (category) => (sessionAudit.entity_counts[category] ?? 0) > 0,
   );
+
+  function handleSelectPolicyMode(value: string) {
+    if (!isPrivacyPolicyMode(value)) return;
+    if (value === policy.mode) return;
+    if (isPolicyDowngrade(policy.mode, value)) {
+      setPendingDowngradeMode(value);
+      return;
+    }
+    onPolicyModeChange(value);
+  }
+
+  function handleConfirmPolicyDowngrade() {
+    if (!pendingDowngradeMode) return;
+    const targetMode = pendingDowngradeMode;
+    setPendingDowngradeMode(null);
+    onPolicyModeChange(targetMode);
+  }
 
   function handleAddGlossaryTerm() {
     const trimmed = newTerm.trim();
@@ -156,6 +193,11 @@ export function PrivacyAirlockControls({
       setNewTerm("");
       return;
     }
+    if (
+      lastRemovedGlossaryEntry?.term.toLowerCase() === trimmed.toLowerCase()
+    ) {
+      setLastRemovedGlossaryEntry(null);
+    }
     onUpdateGlossary([
       ...glossary,
       { term: trimmed, category: newCategory, whole_word: true },
@@ -163,8 +205,20 @@ export function PrivacyAirlockControls({
     setNewTerm("");
   }
 
-  function handleRemoveGlossaryTerm(term: string) {
-    onUpdateGlossary(glossary.filter((entry) => entry.term !== term));
+  function handleRemoveGlossaryTerm(entry: GlossaryEntry) {
+    setLastRemovedGlossaryEntry(entry);
+    onUpdateGlossary(glossary.filter((current) => current.term !== entry.term));
+  }
+
+  function handleUndoRemoveGlossaryTerm() {
+    if (!lastRemovedGlossaryEntry) return;
+    const restored = lastRemovedGlossaryEntry;
+    setLastRemovedGlossaryEntry(null);
+    const alreadyPresent = glossary.some(
+      (entry) => entry.term.toLowerCase() === restored.term.toLowerCase(),
+    );
+    if (alreadyPresent) return;
+    onUpdateGlossary([...glossary, restored]);
   }
 
   return (
@@ -177,6 +231,10 @@ export function PrivacyAirlockControls({
         />
         <span>{t(m.shieldVolatileNotice)}</span>
       </div>
+
+      {decisionNotice ? (
+        <FormFeedback tone="info">{decisionNotice}</FormFeedback>
+      ) : null}
 
       {pendingDecisions.length > 0 ? (
         <section
@@ -217,6 +275,14 @@ export function PrivacyAirlockControls({
                   </StatusPill>
                 ))}
               </div>
+              {decision.reason.trim() ? (
+                <p
+                  className="break-words text-xs text-app-muted"
+                  data-privacy-decision-reason="true"
+                >
+                  {decision.reason}
+                </p>
+              ) : null}
               {onSubmitDecision ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
@@ -350,24 +416,42 @@ export function PrivacyAirlockControls({
         <Select
           aria-label={t(m.shieldPolicyModeAria)}
           disabled={isUpdatingPolicy}
-          onValueChange={(value) => {
-            if (isPrivacyPolicyMode(value)) {
-              onPolicyModeChange(value);
-            }
-          }}
+          onValueChange={handleSelectPolicyMode}
           value={policy.mode}
         >
-          <SelectItem data-voice-risk="confirm" value="standard">
-            {t(m.policyModeStandard)}
-          </SelectItem>
-          <SelectItem data-voice-risk="confirm" value="strict">
-            {t(m.policyModeStrict)}
-          </SelectItem>
-          <SelectItem value="permissive">
+          <SelectItem value="standard">{t(m.policyModeStandard)}</SelectItem>
+          <SelectItem value="strict">{t(m.policyModeStrict)}</SelectItem>
+          <SelectItem data-voice-risk="confirm" value="permissive">
             {t(m.policyModePermissive)}
           </SelectItem>
-          <SelectItem value="off">{t(m.policyModeOff)}</SelectItem>
+          <SelectItem data-voice-risk="never" value="off">
+            {t(m.policyModeOff)}
+          </SelectItem>
         </Select>
+        {pendingDowngradeMode ? (
+          <ConfirmDialog
+            confirmLabel={t(
+              pendingDowngradeMode === "off"
+                ? m.policyDowngradeOffAction
+                : m.policyDowngradePermissiveAction,
+            )}
+            confirmTone="danger"
+            description={t(
+              pendingDowngradeMode === "off"
+                ? m.policyDowngradeOffDescription
+                : m.policyDowngradePermissiveDescription,
+            )}
+            onCancel={() => setPendingDowngradeMode(null)}
+            onConfirm={handleConfirmPolicyDowngrade}
+            pending={isUpdatingPolicy}
+            title={t(
+              pendingDowngradeMode === "off"
+                ? m.policyDowngradeOffTitle
+                : m.policyDowngradePermissiveTitle,
+            )}
+            voiceRisk={pendingDowngradeMode === "off" ? "never" : "confirm"}
+          />
+        ) : null}
       </div>
 
       <div className="flex flex-col gap-2">
@@ -433,7 +517,7 @@ export function PrivacyAirlockControls({
           >
             {glossary.map((entry) => (
               <li
-                className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs text-app-ink"
+                className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-muted py-0.5 pl-2.5 pr-1 text-xs text-app-ink"
                 key={`${entry.category}:${entry.term}`}
               >
                 <span className="truncate font-medium">{entry.term}</span>
@@ -442,10 +526,10 @@ export function PrivacyAirlockControls({
                 </span>
                 <button
                   aria-label={t(m.glossaryRemoveAria, { term: entry.term })}
-                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-voice-risk="never"
                   disabled={isUpdatingGlossary}
-                  onClick={() => handleRemoveGlossaryTerm(entry.term)}
+                  onClick={() => handleRemoveGlossaryTerm(entry)}
                   type="button"
                 >
                   <Icon icon={Cancel01Icon} size={12} />
@@ -454,6 +538,27 @@ export function PrivacyAirlockControls({
             ))}
           </ul>
         )}
+        {lastRemovedGlossaryEntry ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs text-app-ink"
+            data-privacy-glossary-undo="true"
+            role="status"
+          >
+            <span>
+              {t(m.glossaryRemovedNotice, {
+                term: lastRemovedGlossaryEntry.term,
+              })}
+            </span>
+            <Button
+              disabled={isUpdatingGlossary}
+              onClick={handleUndoRemoveGlossaryTerm}
+              size="compact"
+              tone="ghost"
+            >
+              {t(m.glossaryUndoRemove)}
+            </Button>
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -552,9 +657,11 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
         />
         <span>{t(m.shieldBadgeLabel)}</span>
         <span className="font-mono tabular-nums">
-          {totalMasked > 0
-            ? t(m.shieldActiveCount, { count: totalMasked })
-            : t(m.shieldClean)}
+          {hasPendingBlock
+            ? t(m.shieldPendingCount, { count: props.pendingDecisions.length })
+            : totalMasked > 0
+              ? t(m.shieldActiveCount, { count: totalMasked })
+              : t(m.shieldClean)}
         </span>
       </button>
 

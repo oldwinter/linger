@@ -1,0 +1,641 @@
+package dev.oldwinter.lingerx
+
+import android.Manifest
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color as AndroidColor
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.unit.dp
+import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.LingerAppViewModel
+import dev.oldwinter.lingerx.core.LingerUiState
+import dev.oldwinter.lingerx.core.RoomDetailScopeDto
+import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
+import dev.oldwinter.lingerx.ui.components.TownBottomBar
+import dev.oldwinter.lingerx.ui.components.TownToastBar
+import dev.oldwinter.lingerx.ui.screens.ConnectScreen
+import dev.oldwinter.lingerx.ui.screens.LibraryScreen
+import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
+import dev.oldwinter.lingerx.ui.screens.MoreScreen
+import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
+import dev.oldwinter.lingerx.ui.screens.RoomsScreen
+import dev.oldwinter.lingerx.ui.screens.VoiceScreen
+import dev.oldwinter.lingerx.ui.screens.WorkScreen
+import dev.oldwinter.lingerx.ui.theme.TownTheme
+import java.util.Locale
+
+private sealed interface TopLevelDestination {
+    data object Connect : TopLevelDestination
+    data object Main : TopLevelDestination
+    data class RoomChat(val roomId: String) : TopLevelDestination
+    data class Voice(val roomId: String, val roomName: String, val agentId: String) : TopLevelDestination
+}
+
+private data class ActiveToastPayload(
+    val message: String,
+    val isError: Boolean,
+    val actionLabel: String?,
+    val onAction: (() -> Unit)?,
+    val onDismiss: () -> Unit,
+)
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: LingerAppViewModel by viewModels()
+    private var cameraGranted by mutableStateOf(false)
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        cameraGranted = granted
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        intent?.dataString?.let { viewModel.handleDeepLink(it) }
+
+        setContent {
+            val osDark = isSystemInDarkTheme()
+            val state by viewModel.uiState.collectAsState()
+            val voiceState by viewModel.voiceController.state.collectAsState()
+            val isDark = state.resolveDarkTheme(osDark)
+            val isConnectCamera = state.route is AppRoute.Connect
+
+            LaunchedEffect(osDark) {
+                viewModel.ensureStarted(osIsDark = osDark, startInDemo = true)
+            }
+
+            // Keep edge-to-edge transparent system bars synced with Town light/dark
+            // and force light status-bar glyphs above the dark Connect QR viewfinder.
+            LaunchedEffect(isDark, isConnectCamera) {
+                val statusStyle = if (isDark || isConnectCamera) {
+                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
+                val navStyle = if (isDark) {
+                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = statusStyle, navigationBarStyle = navStyle)
+            }
+
+            val interceptBack = state.route !is AppRoute.Main ||
+                (state.route as? AppRoute.Main)?.tab != RootTab.ROOMS
+            BackHandler(enabled = interceptBack) {
+                viewModel.navigateBack()
+            }
+
+            LocalizedContextProvider(languagePref = state.core.prefs.language) {
+                TownTheme(
+                    darkTheme = isDark,
+                    hapticsEnabled = !state.core.prefs.hapticsDisabled,
+                ) {
+                    val colors = TownTheme.colors
+                    val showMinimizedVoice = state.minimizedVoice != null && state.route !is AppRoute.Voice
+                    var lastMinimizedVoice by remember { mutableStateOf(state.minimizedVoice) }
+                    if (state.minimizedVoice != null) {
+                        lastMinimizedVoice = state.minimizedVoice
+                    }
+
+                    val activeToast = rememberActiveToast(state = state, viewModel = viewModel)
+                    var lastToast by remember { mutableStateOf(activeToast) }
+                    if (activeToast != null) {
+                        lastToast = activeToast
+                    }
+
+                    val toastBottomPadding by animateDpAsState(
+                        targetValue = when (state.route) {
+                            is AppRoute.Main -> 70.dp
+                            is AppRoute.RoomChat -> 106.dp
+                            is AppRoute.Connect, is AppRoute.Voice -> 20.dp
+                        },
+                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                        label = "toast_bottom_padding",
+                    )
+
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            AnimatedVisibility(
+                                visible = showMinimizedVoice,
+                                enter = expandVertically(
+                                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                    expandFrom = Alignment.Top,
+                                ) + fadeIn(tween(160)),
+                                exit = shrinkVertically(
+                                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                    shrinkTowards = Alignment.Top,
+                                ) + fadeOut(tween(140)),
+                            ) {
+                                val minVoice = lastMinimizedVoice
+                                if (minVoice != null) {
+                                    val barBackdrop = when (val route = state.route) {
+                                        is AppRoute.Connect -> colors.viewfinderTop
+                                        is AppRoute.RoomChat -> colors.canvasChat
+                                        is AppRoute.Main -> if (route.tab == RootTab.MORE) {
+                                            colors.canvas
+                                        } else {
+                                            colors.canvasFlush
+                                        }
+                                        is AppRoute.Voice -> colors.canvasFlush
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(barBackdrop)
+                                            .statusBarsPadding()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    ) {
+                                        MinimizedVoiceBar(
+                                            title = minVoice.agentName,
+                                            elapsedSeconds = voiceState.elapsedSeconds,
+                                            onResume = { viewModel.resumeVoice() },
+                                            onEndCall = { viewModel.endVoice() },
+                                            agentAvatar = state.roomsScope.actorAvatars[minVoice.agentId]
+                                                ?: state.libraryScope.actorAvatars[minVoice.agentId],
+                                            agentFallbackSeed = minVoice.agentId.ifBlank { minVoice.agentName },
+                                            muted = voiceState.muted,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (showMinimizedVoice) {
+                                            Modifier.consumeWindowInsets(WindowInsets.statusBars)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            ) {
+                                LingerRootRouter(
+                                    state = state,
+                                    viewModel = viewModel,
+                                    isDark = isDark,
+                                    cameraGranted = cameraGranted,
+                                    onRequestCameraPermission = {
+                                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Unified Town Toast / Undo / Error overlay
+                        AnimatedVisibility(
+                            visible = activeToast != null,
+                            enter = slideInVertically(
+                                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                initialOffsetY = { it / 2 },
+                            ) + fadeIn(tween(160)),
+                            exit = slideOutVertically(
+                                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                                targetOffsetY = { it / 2 },
+                            ) + fadeOut(tween(130)),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .imePadding()
+                                .padding(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    bottom = toastBottomPadding,
+                                ),
+                        ) {
+                            val payload = lastToast
+                            if (payload != null) {
+                                TownToastBar(
+                                    message = payload.message,
+                                    isError = payload.isError,
+                                    actionLabel = payload.actionLabel,
+                                    onAction = payload.onAction,
+                                    onDismiss = payload.onDismiss,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let { viewModel.handleDeepLink(it) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.setSuspended(false)
+    }
+
+    override fun onStop() {
+        viewModel.setSuspended(true)
+        super.onStop()
+    }
+}
+
+/**
+ * Provides an updated Configuration / Resources / Context for instant in-app locale
+ * switching across both LocalContext and Compose 1.9's LocalResources without recreating
+ * the host Activity.
+ */
+@Composable
+private fun LocalizedContextProvider(
+    languagePref: String,
+    content: @Composable () -> Unit,
+) {
+    val baseContext = LocalContext.current
+    val baseConfig = LocalConfiguration.current
+    val localizedContext = remember(languagePref, baseContext, baseConfig) {
+        val systemLocale = baseConfig.locales.takeIf { !it.isEmpty }?.get(0) ?: Locale.getDefault()
+        val targetLocale = when (languagePref) {
+            "zh-Hans" -> Locale.SIMPLIFIED_CHINESE
+            "en" -> Locale.ENGLISH
+            else -> systemLocale
+        }
+        val updatedConfig = Configuration(baseConfig).apply {
+            setLocale(targetLocale)
+            setLayoutDirection(targetLocale)
+        }
+        baseContext.createConfigurationContext(updatedConfig)
+    }
+
+    CompositionLocalProvider(
+        LocalContext provides localizedContext,
+        LocalConfiguration provides localizedContext.resources.configuration,
+        LocalResources provides localizedContext.resources,
+        content = content,
+    )
+}
+
+@Composable
+private fun rememberActiveToast(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+): ActiveToastPayload? {
+    val toast = state.toast
+    if (toast != null) {
+        return ActiveToastPayload(
+            message = toast.message,
+            isError = toast.isError,
+            actionLabel = toast.actionLabel,
+            onAction = toast.onAction?.let { action ->
+                {
+                    action()
+                    viewModel.dismissToast()
+                }
+            },
+            onDismiss = { viewModel.dismissToast() },
+        )
+    }
+    val banner = state.bannerError
+    if (!banner.isNullOrBlank() && state.route !is AppRoute.Connect) {
+        return ActiveToastPayload(
+            message = banner,
+            isError = true,
+            actionLabel = null,
+            onAction = null,
+            onDismiss = { viewModel.clearBannerError() },
+        )
+    }
+    return null
+}
+
+private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) {
+    is AppRoute.Connect -> TopLevelDestination.Connect
+    is AppRoute.Main -> TopLevelDestination.Main
+    is AppRoute.RoomChat -> TopLevelDestination.RoomChat(roomId = roomId)
+    is AppRoute.Voice -> TopLevelDestination.Voice(
+        roomId = roomId,
+        roomName = roomName,
+        agentId = agentId,
+    )
+}
+
+private fun TopLevelDestination.layerZIndex(): Float = when (this) {
+    is TopLevelDestination.Main -> 0f
+    is TopLevelDestination.RoomChat -> 1f
+    is TopLevelDestination.Voice -> 2f
+    is TopLevelDestination.Connect -> 2f
+}
+
+@Composable
+private fun LingerRootRouter(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+    isDark: Boolean,
+    cameraGranted: Boolean,
+    onRequestCameraPermission: () -> Unit,
+) {
+    var lastMainTab by remember { mutableStateOf(RootTab.ROOMS) }
+    val currentMainTab = (state.route as? AppRoute.Main)?.tab
+    if (currentMainTab != null) {
+        lastMainTab = currentMainTab
+    }
+    val activeMainTab = currentMainTab ?: lastMainTab
+    val destination = state.route.toTopLevelDestination()
+
+    AnimatedContent(
+        targetState = destination,
+        transitionSpec = {
+            val from = initialState
+            val to = targetState
+            val z = to.layerZIndex()
+            when {
+                // Vertical modal presentation for Voice & Connect
+                to is TopLevelDestination.Voice || to is TopLevelDestination.Connect -> {
+                    ContentTransform(
+                        targetContentEnter = slideInVertically(
+                            animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
+                            initialOffsetY = { (it * 0.22f).toInt() },
+                        ) + fadeIn(tween(190)),
+                        initialContentExit = fadeOut(tween(160)),
+                        targetContentZIndex = z,
+                    )
+                }
+
+                from is TopLevelDestination.Voice || from is TopLevelDestination.Connect -> {
+                    ContentTransform(
+                        targetContentEnter = fadeIn(tween(190)),
+                        initialContentExit = slideOutVertically(
+                            animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing),
+                            targetOffsetY = { (it * 0.22f).toInt() },
+                        ) + fadeOut(tween(170)),
+                        targetContentZIndex = z,
+                    )
+                }
+
+                // Horizontal push / pop between Main and RoomChat
+                from is TopLevelDestination.Main && to is TopLevelDestination.RoomChat -> {
+                    ContentTransform(
+                        targetContentEnter = slideInHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            initialOffsetX = { (it * 0.28f).toInt() },
+                        ) + fadeIn(tween(170)),
+                        initialContentExit = slideOutHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            targetOffsetX = { -(it * 0.14f).toInt() },
+                        ) + fadeOut(tween(170)),
+                        targetContentZIndex = z,
+                    )
+                }
+
+                from is TopLevelDestination.RoomChat && to is TopLevelDestination.Main -> {
+                    ContentTransform(
+                        targetContentEnter = slideInHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            initialOffsetX = { -(it * 0.14f).toInt() },
+                        ) + fadeIn(tween(170)),
+                        initialContentExit = slideOutHorizontally(
+                            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing),
+                            targetOffsetX = { (it * 0.28f).toInt() },
+                        ) + fadeOut(tween(170)),
+                        targetContentZIndex = z,
+                    )
+                }
+
+                else -> {
+                    ContentTransform(
+                        targetContentEnter = fadeIn(tween(180)),
+                        initialContentExit = fadeOut(tween(140)),
+                        targetContentZIndex = z,
+                    )
+                }
+            }
+        },
+        contentKey = { dest ->
+            when (dest) {
+                is TopLevelDestination.Connect -> "connect"
+                is TopLevelDestination.Main -> "main"
+                is TopLevelDestination.RoomChat -> "room:${dest.roomId}"
+                is TopLevelDestination.Voice -> "voice:${dest.roomId}"
+            }
+        },
+        label = "root_route_transition",
+    ) { dest ->
+        when (dest) {
+            is TopLevelDestination.Connect -> {
+                ConnectScreen(
+                    discovered = state.discovered,
+                    themePref = state.core.prefs.theme,
+                    languagePref = state.core.prefs.language,
+                    isDark = isDark,
+                    busy = state.busy,
+                    errorMessage = state.bannerError,
+                    cameraPermissionGranted = cameraGranted,
+                    onPairHost = { viewModel.enableDemoAndEnter() },
+                    onPairWithPin = { url, pin, allowHttp ->
+                        viewModel.pairWithPin(url, pin, allowPlainHttp = allowHttp)
+                    },
+                    onPairWithUri = { uri, allowHttp ->
+                        viewModel.pairWithUri(uri, allowHttp)
+                    },
+                    onDirectLogin = { url, email, pass, allowHttp ->
+                        viewModel.loginDirect(url, email, pass, allowHttp)
+                    },
+                    onSelectTheme = { viewModel.setThemePreference(it) },
+                    onSelectLanguage = { viewModel.setLanguagePreference(it) },
+                    onEnterDemo = { viewModel.enableDemoAndEnter() },
+                    onRequestCameraPermission = onRequestCameraPermission,
+                    onDecodeQrFrame = { width, height, luma ->
+                        viewModel.decodeQrFrame(width, height, luma)
+                    },
+                )
+            }
+
+            is TopLevelDestination.RoomChat -> {
+                val detail = state.activeRoomDetail?.takeIf { it.roomId == dest.roomId }
+                    ?: RoomDetailScopeDto(
+                        roomId = dest.roomId,
+                        room = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId },
+                        actorAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars,
+                    )
+                RoomChatScreen(
+                    detail = detail,
+                    onBack = { viewModel.navigateBack() },
+                    onStartVoice = { viewModel.openVoice(dest.roomId) },
+                    onDraftChange = { viewModel.setDraft(dest.roomId, it) },
+                    onSendMessage = { viewModel.sendMessage(dest.roomId, it) },
+                    onDecideCard = { decisionId, decision, version ->
+                        viewModel.decideCard(dest.roomId, decisionId, decision, version)
+                    },
+                    onTogglePin = { pinned -> viewModel.toggleRoomPin(dest.roomId, pinned) },
+                    onMarkRead = { viewModel.markRoomRead(dest.roomId) },
+                    onShowToast = { msg, actionLabel, onAction ->
+                        viewModel.showToast(
+                            message = msg,
+                            actionLabel = actionLabel,
+                            onAction = onAction,
+                        )
+                    },
+                )
+            }
+
+            is TopLevelDestination.Voice -> {
+                val room = state.roomsScope.rooms.firstOrNull { it.id == dest.roomId }
+                val agentDisplay = room?.directPeer?.takeIf { it.id == dest.agentId || dest.agentId.isBlank() }?.displayName
+                    ?: room?.memberPreview?.firstOrNull { it.id == dest.agentId }?.displayName
+                    ?: state.libraryScope.agents.firstOrNull { it.actor.id == dest.agentId }?.actor?.displayName
+                    ?: room?.directPeer?.displayName
+                    ?: "Scout"
+                VoiceScreen(
+                    roomName = dest.roomName,
+                    agentId = dest.agentId,
+                    agentName = agentDisplay,
+                    agentAvatar = state.roomsScope.actorAvatars[dest.agentId]
+                        ?: state.libraryScope.actorAvatars[dest.agentId],
+                    preparedSession = state.activeVoiceSession,
+                    mediaController = viewModel.voiceController,
+                    onMinimize = { viewModel.minimizeVoice() },
+                    onSwitchToKeyboard = { viewModel.openRoom(dest.roomId) },
+                    onEndCall = { viewModel.endVoice() },
+                )
+            }
+
+            is TopLevelDestination.Main -> {
+                val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Crossfade(
+                        targetState = activeMainTab,
+                        animationSpec = tween(durationMillis = 150),
+                        label = "main_tab_crossfade",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) { tab ->
+                        when (tab) {
+                            RootTab.ROOMS -> RoomsScreen(
+                                hostName = state.core.activeHost?.name.orEmpty(),
+                                online = state.core.online,
+                                isDemo = state.core.demoMode,
+                                isRefreshing = state.isRefreshing,
+                                scope = state.roomsScope,
+                                onRefresh = { viewModel.refreshAll() },
+                                onOpenRoom = { viewModel.openRoom(it) },
+                                onTogglePin = { id, pinned -> viewModel.toggleRoomPin(id, pinned) },
+                                onToggleUnread = { viewModel.toggleRoomUnread(it) },
+                                onRestoreUnread = { id, prev -> viewModel.restoreRoomUnread(id, prev) },
+                                onMarkAllRead = { viewModel.markAllRoomsRead() },
+                                onRestoreAllUnread = { prevMap -> viewModel.restoreAllRoomsUnread(prevMap) },
+                                onCreateRoom = { name, desc -> viewModel.createRoom(name, desc) },
+                                onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
+                                onOpenHostConnect = { viewModel.openConnect() },
+                                onShowToast = { msg, actionLabel, onAction ->
+                                    viewModel.showToast(
+                                        message = msg,
+                                        actionLabel = actionLabel,
+                                        onAction = onAction,
+                                    )
+                                },
+                            )
+
+                            RootTab.LIVE -> LiveApprovalsScreen(
+                                scope = state.liveScope,
+                                isRefreshing = state.isRefreshing,
+                                onOpenRoom = { viewModel.openRoom(it) },
+                                onDecideCard = { roomId, decId, decision, version ->
+                                    viewModel.decideCard(roomId, decId, decision, version)
+                                },
+                                onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
+                                onRefresh = { viewModel.refreshAll() },
+                                onShowToast = { viewModel.showToast(it) },
+                            )
+
+                            RootTab.WORK -> WorkScreen(
+                                items = state.workItems,
+                                actorAvatars = mergedAvatars,
+                                onToggleDone = { viewModel.toggleWorkItemDone(it) },
+                                onAddNote = { viewModel.addPocketNote(it) },
+                                onOpenRoom = { viewModel.openRoom(it) },
+                                onShowToast = { viewModel.showToast(it) },
+                            )
+
+                            RootTab.LIBRARY -> LibraryScreen(
+                                scope = state.libraryScope,
+                                docs = state.libraryDocs,
+                                onOpenAgentChat = { agentId, agentName ->
+                                    viewModel.openDirectRoomWithAgent(agentId, agentName)
+                                },
+                            )
+
+                            RootTab.MORE -> MoreScreen(
+                                core = state.core,
+                                nativeCoreActive = state.nativeCoreActive,
+                                onSelectTheme = { viewModel.setThemePreference(it) },
+                                onSelectLanguage = { viewModel.setLanguagePreference(it) },
+                                onToggleHaptics = { viewModel.setHapticsEnabled(it) },
+                                onRefresh = { viewModel.refreshAll() },
+                                onOpenConnect = { viewModel.openConnect() },
+                                onDisconnect = { viewModel.disconnectHost() },
+                                onShowToast = { viewModel.showToast(it) },
+                            )
+                        }
+                    }
+
+                    TownBottomBar(
+                        activeTab = activeMainTab,
+                        unreadRooms = state.core.unreadRoomTotal,
+                        needsYouCount = state.core.pendingDecisionCount + state.core.blockedTerminalCount,
+                        onSelect = { viewModel.selectTab(it) },
+                    )
+                }
+            }
+        }
+    }
+}

@@ -554,6 +554,22 @@ describe("RoomSurface command availability", () => {
         "/t/tenant-northstar/rooms/room-all/chat",
       );
       expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+      if (label === "Add a document") {
+        expect(
+          await screen.findByRole("link", { name: "Add a document" }),
+        ).toHaveAttribute(
+          "href",
+          "/t/tenant-northstar/rooms/room-all/add-document",
+        );
+      }
+      if (label === "Who can manage") {
+        expect(
+          await screen.findByRole("link", { name: "Who can manage" }),
+        ).toHaveAttribute(
+          "href",
+          "/t/tenant-northstar/rooms/room-all/who-manages",
+        );
+      }
     },
   );
 

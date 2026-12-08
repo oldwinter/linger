@@ -39,6 +39,22 @@ const assets = outputs.map((file) => ({
   size_bytes: file.contents.length,
   sha256: createHash("sha256").update(file.contents).digest("hex"),
 }));
+const capabilitiesIndexAsset = assets.find((asset) =>
+  /^teamhub-chunks\/capabilities-index-[A-Za-z0-9_-]+\.js$/u.test(asset.path),
+);
+if (!capabilitiesIndexAsset) {
+  throw new Error(
+    "Expected lazy split chunk teamhub-chunks/capabilities-index-*.js in CLI build output.",
+  );
+}
+const entryContents = new TextDecoder().decode(
+  outputs.find((file) => file.path === "teamhub.js").contents,
+);
+if (/\p{Script=Han}/u.test(entryContents)) {
+  throw new Error(
+    "Main teamhub.js entry must not inline Chinese synonym strings; keep them in lazy teamhub-chunks/capabilities-index-*.js.",
+  );
+}
 const manifest = {
   schema_version: 1,
   entrypoint: "teamhub.js",

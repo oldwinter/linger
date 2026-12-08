@@ -343,7 +343,6 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 	overlay := ReadOverlay(stateDir)
 	gwState, _ := ReadExternalGatewayState(stateDir)
 	piTakenOverByGateway := ExternalGatewayTakesOverRuntime(gwState, "pi")
-	userHome := localworkspace.EnvLookup(base, "HOME")
 	if overlay == nil {
 		for key, value := range result {
 			if strings.EqualFold(key, "PI_CODING_AGENT_DIR") && isManagedProfilePath(stateDir, value, "byok-home") {
@@ -352,7 +351,7 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 		}
 		if piTakenOverByGateway && managedPiProfileHasActiveProviders(stateDir, nil) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
-		} else if managedPiProfileHasActiveProviders(stateDir, nil) && !managedPiMissingUserProviders(stateDir, userHome) {
+		} else if managedPiProfileHasActiveProviders(stateDir, nil) && !managedPiMissingPersonalProfile(base, stateDir) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result
@@ -367,12 +366,11 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 			return result
 		}
-		// In subscription + pi mode, leave the user's personal ~/.pi/agent
-		// visible so their Pi subscription auth works; explicit local or BYOK
-		// Operations inject managed pi-home per Operation instead. Likewise,
-		// avoid shadowing personal ~/.pi/agent providers when they have not yet
-		// been merged read-only into pi-home (Issue #497).
-		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) && !managedPiMissingUserProviders(stateDir, userHome) {
+		// Leave the user's personal ~/.pi/agent visible in subscription + pi
+		// mode and whenever personal Pi models or auth.json are not covered by
+		// pi-home (Issue #497). Explicit local or BYOK Operations inject
+		// managed pi-home per Operation instead.
+		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) && !managedPiMissingPersonalProfile(base, stateDir) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result
@@ -1062,7 +1060,7 @@ func (m *ModelSource) withSettingsSyncWriteLocked(fn func() (wire.ModelSourceSta
 	m.settingsSyncMu.Lock()
 	defer func() {
 		if m.settingsSyncMissed.Swap(false) && m.library != nil {
-			_, _, _ = SyncLocalPiProfile(m.stateDir, m.library.Specs(), "")
+			_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "")
 		}
 		m.settingsSyncMu.Unlock()
 	}()
@@ -1238,7 +1236,7 @@ func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
 			_, _, _ = m.runToolOnce(ctx, Action{Name: ActionUnload, Model: row.ID})
 		}
 	}
-	_, _, _ = SyncLocalPiProfile(m.stateDir, nil, "")
+	_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), nil, "")
 }
 
 func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName string, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
@@ -1262,7 +1260,7 @@ func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName s
 	if m.library != nil {
 		remainingSpecs = m.library.Specs()
 	}
-	_, _, _ = syncLocalPiProfileWithMode(m.stateDir, remainingSpecs, "", false)
+	_, _, _ = syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false)
 	if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
 		Schema:       modelSourceSchema,
 		Mode:         "subscription",
@@ -1431,7 +1429,7 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 			_, _, _ = SyncByokProviderOnly(m.stateDir, *creds, piBaseURL, piAPI)
 		}
 	}
-	piDir, activePiModel, err := syncLocalPiProfileWithMode(m.stateDir, specs, preferredPiModel, false)
+	piDir, activePiModel, err := syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), specs, preferredPiModel, false)
 	if err != nil {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:      CodeToolFailed,

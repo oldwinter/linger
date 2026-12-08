@@ -295,9 +295,6 @@ function FragmentHostActions({
             : t(chatMessages.copyFailed)}
         </span>
       ) : null}
-      {pinContext ? (
-        <FragmentPinControl html={html} pinContext={pinContext} title={title} />
-      ) : null}
       {pinContext && inRouter ? (
         <RouterAwareFragmentMenu
           copyState={copyState}
@@ -335,6 +332,9 @@ function FragmentHostActions({
           trigger={<Icon icon={MoreHorizontalIcon} size={16} />}
         />
       )}
+      {pinContext ? (
+        <FragmentPinControl html={html} pinContext={pinContext} title={title} />
+      ) : null}
     </div>
   );
 }

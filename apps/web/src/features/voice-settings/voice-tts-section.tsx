@@ -104,7 +104,8 @@ function requestedTtsSnapshot(
   view: TeamHubLocalTtsView | undefined,
   modelId: string | undefined,
 ): RequestedTtsSnapshot {
-  const model = view?.models.find((item) => item.id === modelId);
+  const models = Array.isArray(view?.models) ? view.models : [];
+  const model = models.find((item) => item.id === modelId);
   return {
     modelError: model?.error?.message,
     modelState: model?.state,
@@ -222,9 +223,11 @@ function useLocalTtsLibrary({
       if (unreportedTtsAction(acceptedAction, query.state.data)) {
         return ACTIVE_DOWNLOAD_POLL_MS;
       }
-      const models = query.state.data?.models;
+      const models = Array.isArray(query.state.data?.models)
+        ? query.state.data.models
+        : [];
       if (
-        models?.some(
+        models.some(
           (model) => model.state === "downloading" || model.state === "loading",
         )
       ) {
@@ -254,7 +257,7 @@ function useLocalTtsLibrary({
 
   const models = useMemo(
     () =>
-      [...(view?.models ?? [])].sort(
+      [...(Array.isArray(view?.models) ? view.models : [])].sort(
         (left, right) =>
           Number(right.id === "moss-tts-nano-100m") -
           Number(left.id === "moss-tts-nano-100m"),
@@ -262,7 +265,11 @@ function useLocalTtsLibrary({
     [view?.models],
   );
   const selectedModel = useMemo(
-    () => resolveSelectedTtsModel(view?.models ?? [], settings.tts_model_id),
+    () =>
+      resolveSelectedTtsModel(
+        Array.isArray(view?.models) ? view.models : [],
+        settings.tts_model_id,
+      ),
     [view?.models, settings.tts_model_id],
   );
 
@@ -816,7 +823,7 @@ export function VoiceTtsSection({
 
   const installedTtsModels = useMemo(
     () =>
-      library.view?.available
+      library.view?.available && Array.isArray(library.models)
         ? library.models.filter(
             (model) => model.state === "idle" || model.state === "loaded",
           )
@@ -830,7 +837,7 @@ export function VoiceTtsSection({
   const ttsScopeLabel = !ttsActive
     ? t(m.scopeOff)
     : liveActive
-      ? t(m.scopeReadAloudOnly)
+      ? t(m.scopeStandardOnly)
       : t(m.scopeVoiceModeActive);
 
   const activeTtsSelectValue =

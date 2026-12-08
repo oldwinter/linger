@@ -235,6 +235,10 @@ export function AmbientSentinelPanel({
 
   return (
     <div className="space-y-5" data-ambient-sentinel-panel>
+      <div data-sentinel-preview-notice="true">
+        <FormFeedback tone="info">{t(m.sentinelPreviewNotice)}</FormFeedback>
+      </div>
+
       {mutationError ? (
         <FormFeedback tone="danger">{mutationError}</FormFeedback>
       ) : null}

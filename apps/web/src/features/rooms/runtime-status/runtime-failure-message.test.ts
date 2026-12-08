@@ -120,6 +120,48 @@ describe("Runtime failure messages", () => {
     );
   });
 
+  it("splits model_not_offered between missing model and unsupported thinking effort", async () => {
+    const modelMissing = {
+      code: "model_not_offered" as const,
+      runtime_type: "pi" as const,
+      detail: "Local Computer model is unavailable",
+    };
+    const effortUnsupported = {
+      code: "model_not_offered" as const,
+      runtime_type: "pi" as const,
+      detail: 'Selected reasoning effort "xhigh" is not supported',
+    };
+    const thinkingUnsupported = {
+      code: "model_not_offered" as const,
+      runtime_type: "pi" as const,
+      detail: "Unsupported thinking level for selected model",
+    };
+
+    expect(runtimeFailureMessage(translate, modelMissing)).toBe(
+      translate(m.failureModelNotOffered),
+    );
+    expect(runtimeFailureMessage(translate, effortUnsupported)).toBe(
+      translate(m.failureReasoningEffortNotOffered),
+    );
+    expect(runtimeFailureMessage(translate, thinkingUnsupported)).toBe(
+      translate(m.failureReasoningEffortNotOffered),
+    );
+    expect(runtimeFailureLineReason(translate, effortUnsupported)).toBe(
+      translate(m.failureReasoningEffortNotOffered),
+    );
+    expect(runtimeFailureMessage(translate, modelMissing)).not.toBe(
+      runtimeFailureMessage(translate, effortUnsupported),
+    );
+
+    await setLanguage("zh-CN");
+    expect(runtimeFailureMessage(translate, modelMissing)).toBe(
+      zhCN.runtimeStatus.failureModelNotOffered,
+    );
+    expect(runtimeFailureMessage(translate, effortUnsupported)).toBe(
+      zhCN.runtimeStatus.failureReasoningEffortNotOffered,
+    );
+  });
+
   it("does not render raw version data and falls back for unknown causes", () => {
     expect(
       runtimeFailureMessage(translate, {

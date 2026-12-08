@@ -142,7 +142,6 @@ export class AgentRunnerLifecycle {
    */
   async noteAgentPlacement(agentId: string, computerId: string): Promise<void> {
     await this.runAgentMutation(agentId, async () => {
-      this.#deleteRawPlacement(agentId, undefined);
       await this.#leaveOtherComputers(agentId, computerId);
     });
   }
@@ -476,12 +475,14 @@ export class AgentRunnerLifecycle {
   createReconciliation(
     options: Omit<
       ConstructorParameters<typeof AgentRunnerConnectionReconciliation>[0],
-      "desiredState"
+      "desiredState" | "isAssignedPlacement"
     >,
   ): AgentRunnerConnectionReconciliation {
     return new AgentRunnerConnectionReconciliation({
       ...options,
       desiredState: this.#agentRunners,
+      isAssignedPlacement: (computerId, tenantId, agentId) =>
+        this.hasAssignedPlacement(computerId, tenantId, agentId),
     });
   }
 
@@ -492,6 +493,19 @@ export class AgentRunnerLifecycle {
   /** Whether the Computer should hold a ready Runner for the Agent. */
   places(computerId: string, tenantId: string, agentId: string): boolean {
     return this.#agentRunners.places(computerId, tenantId, agentId);
+  }
+
+  /**
+   * Whether TeamHub currently assigns the Agent to the Computer, including
+   * placements whose runtime/model catalog is still pending registration.
+   */
+  hasAssignedPlacement(
+    computerId: string,
+    tenantId: string,
+    agentId: string,
+  ): boolean {
+    const placement = this.#rawPlacements.get(computerId)?.get(agentId);
+    return placement?.tenantId === tenantId;
   }
 
   desiredAssertOperation(

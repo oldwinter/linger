@@ -111,3 +111,64 @@ func (a *App) redeliverRoomRunUnconfirmedInputs(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, result)
 }
+
+// listRoomQueuedMessages lists unclaimed queued Human conversation Messages in
+// the Room or Thread, oldest first, for the composer queue bar.
+func (a *App) listRoomQueuedMessages(c *gin.Context) {
+	items, err := a.collaboration.RoomQueuedMessages(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"))
+	if a.notFoundOrError(c, "load Room queued Messages", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, httpapi.RoomQueuedMessageList{Items: items})
+}
+
+// steerRoomQueuedMessage promotes an unclaimed queued Human conversation
+// Message into steering on active running Agent Runs for the Room or Thread.
+func (a *App) steerRoomQueuedMessage(c *gin.Context) {
+	roomID := c.Param("roomId")
+	messageID := c.Param("messageId")
+	authority, err := a.collaboration.RoomQueuedMessageAuthority(c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID, messageID)
+	if a.notFoundOrError(c, "authorize Room queued Message steer", err) {
+		return
+	}
+	if !authority.Allowed {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the message author or a room owner can steer a queued message")
+		return
+	}
+	outcome, err := a.agentRuntimeState.PromoteQueuedRoomMessageToSteer(c.Request.Context(), authority.TenantID, authority.RoomID, authority.MessageID)
+	if err != nil {
+		a.internalError(c, "promote queued Room Message to steer", err)
+		return
+	}
+	c.JSON(http.StatusOK, httpapi.RoomQueuedMessageSteerResult{
+		MessageId:    messageID,
+		Status:       httpapi.RoomQueuedMessageSteerResultStatus(outcome.Status),
+		SteeredCount: outcome.SteeredCount,
+	})
+}
+
+// cancelRoomQueuedMessage withdraws an unclaimed queued Human conversation
+// Message before an Agent claims it.
+func (a *App) cancelRoomQueuedMessage(c *gin.Context) {
+	roomID := c.Param("roomId")
+	messageID := c.Param("messageId")
+	authority, err := a.collaboration.RoomQueuedMessageAuthority(c.Request.Context(), currentPrincipal(c).Session.AccountID, roomID, messageID)
+	if a.notFoundOrError(c, "authorize Room queued Message cancel", err) {
+		return
+	}
+	if !authority.Allowed {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the message author or a room owner can cancel a queued message")
+		return
+	}
+	outcome, err := a.agentRuntimeState.CancelQueuedRoomMessage(c.Request.Context(), authority.TenantID, authority.RoomID, authority.MessageID)
+	if err != nil {
+		a.internalError(c, "cancel queued Room Message", err)
+		return
+	}
+	c.JSON(http.StatusOK, httpapi.RoomQueuedMessageCancelResult{
+		MessageId:     messageID,
+		Status:        httpapi.RoomQueuedMessageCancelResultStatus(outcome.Status),
+		CanceledCount: outcome.CanceledCount,
+	})
+}

@@ -1,8 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Archive02Icon, Delete02Icon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { useEffect, useRef } from "react";
-import { useNavigate } from "react-router";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -21,32 +21,79 @@ import { roomQueryKey, tenantRoomsQueryKey } from "./room-queries";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 
 export function RoomDeleteDialog({
+  closeAfterNavigation = false,
+  fallbackRoomId,
+  navigateOnDelete = true,
   onClose,
   room,
   tenantId,
 }: {
+  /**
+   * True when hosted outside the Room route (such as the persistent sidebar):
+   * clears the Room cache and closes only after React commits a route away
+   * from `room.id`, avoiding a mid-transition 404 in `RoomSurfaceContent`.
+   */
+  closeAfterNavigation?: boolean;
+  /** Destination Room (such as Another Me) when leaving the deleted active Room. */
+  fallbackRoomId?: string;
+  /** False when deleting an inactive Room from the sidebar so the open chat stays put. */
+  navigateOnDelete?: boolean;
   onClose: () => void;
-  room: TeamHubRoom;
+  room: Pick<
+    TeamHubRoom,
+    "archived_at" | "direct_peer_active" | "id" | "kind" | "name"
+  >;
   tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
   const t = useT();
   const navigate = useNavigate();
+  const location = useLocation();
+  const params = useParams<{ roomId?: string }>();
   const queryClient = useQueryClient();
   const mountedRef = useRef(false);
   const deletionConfirmedRef = useRef(false);
+  const cacheClearedRef = useRef(false);
+  const [awaitingRouteExit, setAwaitingRouteExit] = useState(false);
+
+  function removeDeletedRoomQuery() {
+    if (cacheClearedRef.current) return;
+    cacheClearedRef.current = true;
+    queryClient.removeQueries({
+      queryKey: roomQueryKey(tenantId, room.id),
+    });
+  }
+
+  const finishAfterRouteExit = useEffectEvent(() => {
+    removeDeletedRoomQuery();
+    onClose();
+  });
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (deletionConfirmedRef.current) {
+      if (deletionConfirmedRef.current && !cacheClearedRef.current) {
+        cacheClearedRef.current = true;
         queryClient.removeQueries({
           queryKey: roomQueryKey(tenantId, room.id),
         });
       }
     };
   }, [queryClient, room.id, tenantId]);
+
+  const roomBasePath = `/t/${tenantId}/rooms/${room.id}`;
+  const onDeletedRoomRoute =
+    params.roomId === room.id ||
+    location.pathname === roomBasePath ||
+    location.pathname.startsWith(`${roomBasePath}/`);
+
+  useEffect(() => {
+    if (!closeAfterNavigation || !awaitingRouteExit || onDeletedRoomRoute) {
+      return;
+    }
+    finishAfterRouteExit();
+  }, [awaitingRouteExit, closeAfterNavigation, onDeletedRoomRoute]);
   const deleteRoom = useMutation({
     mutationFn: () =>
       teamHubDone(
@@ -58,9 +105,7 @@ export function RoomDeleteDialog({
       deletionConfirmedRef.current = true;
       // A confirmation can arrive after the user has already left this Room.
       if (!mountedRef.current) {
-        queryClient.removeQueries({
-          queryKey: roomQueryKey(tenantId, room.id),
-        });
+        removeDeletedRoomQuery();
       }
       queryClient.setQueryData<TeamHubRoomPage>(
         tenantRoomsQueryKey(tenantId),
@@ -74,9 +119,22 @@ export function RoomDeleteDialog({
               }
             : current,
       );
+      if (!navigateOnDelete) {
+        removeDeletedRoomQuery();
+        onClose();
+        return;
+      }
+      if (closeAfterNavigation) {
+        setAwaitingRouteExit(true);
+      }
       // The navigation promise can resolve before React commits the new route.
-      // The unmount cleanup above owns cache removal while this view is mounted.
-      await navigate(`/t/${tenantId}/rooms`, { replace: true });
+      // Route-owned callers clear cache on unmount; sidebar-hosted callers wait
+      // for the effect above to observe the committed route exit first.
+      const destination =
+        fallbackRoomId && fallbackRoomId !== room.id
+          ? `/t/${tenantId}/rooms/${fallbackRoomId}/chat`
+          : `/t/${tenantId}/rooms`;
+      await navigate(destination, { replace: true });
     },
   });
   const archiveRoom = useRoomArchive(tenantId);
@@ -94,8 +152,12 @@ export function RoomDeleteDialog({
       ? m.deleteDirectRoomDescription
       : m.deleteRoomDescription;
 
+  const deleteBusy = deleteRoom.isPending || awaitingRouteExit;
+  const closingLocked = busy || awaitingRouteExit;
+
   return (
     <ModalDialog
+      className="porcelain-confirm-dialog"
       description={
         <RichMessage
           message={descriptionMessage}
@@ -108,7 +170,7 @@ export function RoomDeleteDialog({
         />
       }
       onClose={() => {
-        if (!busy) {
+        if (!closingLocked) {
           onClose();
         }
       }}
@@ -116,13 +178,13 @@ export function RoomDeleteDialog({
       title={t(m.deleteRoom)}
       footer={
         <>
-          <Button disabled={busy} onClick={onClose}>
+          <Button disabled={closingLocked} onClick={onClose}>
             {t(commonMessages.cancel)}
           </Button>
           {canArchiveInstead ? (
             <Button
               data-voice-risk="never"
-              disabled={busy}
+              disabled={closingLocked}
               loading={archiveRoom.isPending}
               onClick={() =>
                 archiveRoom.mutate(
@@ -138,8 +200,8 @@ export function RoomDeleteDialog({
           ) : null}
           <Button
             data-voice-risk="never"
-            disabled={busy}
-            loading={deleteRoom.isPending}
+            disabled={closingLocked}
+            loading={deleteBusy}
             onClick={() => deleteRoom.mutate()}
             tone="danger"
           >

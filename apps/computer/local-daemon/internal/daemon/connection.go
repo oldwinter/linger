@@ -145,9 +145,11 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	}
 	runtimes, runtimeDiagnostics, runtimeObservations, snapshotRev := d.runtimeInventoryWithRevision()
 	// runner.hello is sent before runner.welcome reveals service_features, so
-	// non-legacy reasoning efforts are filtered here and published right after
-	// welcome when the service advertises dynamic_reasoning_efforts.
+	// non-legacy reasoning efforts and explicit model concurrency are stripped
+	// here and published right after welcome when the service advertises
+	// dynamic_reasoning_efforts or byok_concurrency.
 	helloDiagnostics, _ := filterLegacyReasoningEffortsJSON(runtimeDiagnostics)
+	helloDiagnostics, _ = stripRuntimeModelConcurrencyJSON(helloDiagnostics)
 	registrations := d.enabledRegistrationObservations(mergeRegistrationObservations(runtimeObservations, registrationObservations(knownRegistrations)))
 	helloRev = d.advanceDiagnosticsRevisionAbove(registrations, snapshotRev)
 	hello = transport.Hello{
@@ -486,7 +488,9 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	}
 	d.setGatewayState("connected")
 	d.byokEndpoint.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokEndpoint))
+	d.byokConcurrency.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokConcurrency))
 	d.directPiModelSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDirectPiModelSource))
+	d.localGatewayV1.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalGatewayV1))
 	d.localModelsDiagnostics.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsDiagnostics))
 	d.localModelsEngine.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsEngine))
 	d.localModelsConcurrencyProbe.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsConcurrencyProbe))
@@ -497,6 +501,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localModelsBestForTier.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsBestForTier))
 	d.localModelsDownloadSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsDownloadSource))
 	d.localModelsForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsForwardCompat))
+	d.localModelsEngineUpgrade.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsEngineUpgrade))
 	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
@@ -523,6 +528,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.browserPairing.Store(slices.Contains(command.ServiceFeatures, serviceFeatureBrowserPairing))
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
+	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
 	localVoiceAsr := slices.Contains(command.ServiceFeatures, serviceFeatureLocalVoiceAsr)
 	localVoiceTts := slices.Contains(command.ServiceFeatures, serviceFeatureLocalVoiceTts)
 	if err := d.activateStreamAndReplay(ctx, stream, command.ReconcileOperationIDs, localModels, helloRev); err != nil {
@@ -641,6 +647,9 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	if !d.dynamicReasoningEfforts.Load() {
 		payload, _ = filterLegacyReasoningEffortsJSON(payload)
 	}
+	if !d.byokConcurrency.Load() {
+		payload, _ = stripRuntimeModelConcurrencyJSON(payload)
+	}
 	if err := d.diagnosticsStream.Send(ctx, protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
@@ -755,6 +764,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.herdrCoreStream.Store(false)
 		d.herdrCoreStatusKind.Store(false)
 		d.windowsGitBashFeature.Store(false)
+		d.byokConcurrency.Store(false)
 		d.antigravityHistory.Store(false)
 		d.antigravityUsageProvider.Store(false)
 		d.piUsageProvider.Store(false)
@@ -762,6 +772,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.sessionCompactUsage.Store(false)
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
+		d.localGatewayV1.Store(false)
 		cleared = true
 	}
 	if d.localModelsStream == stream {
@@ -776,6 +787,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localModelsBestForTier.Store(false)
 		d.localModelsDownloadSource.Store(false)
 		d.localModelsForwardCompat.Store(false)
+		d.localModelsEngineUpgrade.Store(false)
 		d.localModelUnavailable.Store(false)
 	}
 	if d.localModelsKitStream == stream {
@@ -938,8 +950,8 @@ func (d *Daemon) setLocalTtsStream(stream transport.Stream, enabled bool) {
 // activateStreamAndReplay makes stream the live connection; localModels says
 // whether its Agent Service accepts runner.local_models. It publishes the
 // latest runtime diagnostics when inventory advanced after runner.hello, when
-// the Agent Service advertises dynamic_reasoning_efforts and runner.hello
-// filtered out non-legacy efforts, or when a Windows Computer reports
+// the Agent Service advertises dynamic_reasoning_efforts / byok_concurrency
+// and runner.hello stripped those fields, or when a Windows Computer reports
 // negotiated windows_git_bash availability.
 func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.Stream, operationIDs []string, localModels bool, helloRev uint64) error {
 	d.connectionMu.Lock()
@@ -956,15 +968,18 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	}
 	allowDynamicEfforts := d.dynamicReasoningEfforts.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
+	allowByokConcurrency := d.byokConcurrency.Load()
 	// Lock order is strictly connectionMu -> inventoryMu; never invert.
 	d.inventoryMu.Lock()
 	latestRev := d.diagnosticsRevision
 	latestDiag := append(json.RawMessage(nil), d.runtimeDiagnostics...)
 	_, filtered := filterLegacyReasoningEffortsJSON(d.runtimeDiagnostics)
+	_, strippedConcurrency := stripRuntimeModelConcurrencyJSON(d.runtimeDiagnostics)
 	needPublish := len(latestDiag) > 0 &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			(allowDynamicEfforts && filtered) ||
-			reportWindowsGitBash != nil)
+			reportWindowsGitBash != nil ||
+			(allowByokConcurrency && strippedConcurrency))
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
@@ -973,6 +988,9 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if needPublish {
 		if !allowDynamicEfforts {
 			latestDiag, _ = filterLegacyReasoningEffortsJSON(latestDiag)
+		}
+		if !allowByokConcurrency {
+			latestDiag, _ = stripRuntimeModelConcurrencyJSON(latestDiag)
 		}
 		if err := stream.Send(ctx, protocol.Event{
 			Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
@@ -1033,6 +1051,25 @@ func filterLegacyReasoningEffortsJSON(raw json.RawMessage) (json.RawMessage, boo
 		return raw, false
 	}
 	encoded, err := json.Marshal(filtered)
+	if err != nil {
+		return raw, false
+	}
+	return encoded, true
+}
+
+func stripRuntimeModelConcurrencyJSON(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return raw, false
+	}
+	var diagnostics []provider.RuntimeDiagnostic
+	if json.Unmarshal(raw, &diagnostics) != nil {
+		return raw, false
+	}
+	stripped, changed := provider.StripRuntimeModelConcurrency(diagnostics)
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(stripped)
 	if err != nil {
 		return raw, false
 	}

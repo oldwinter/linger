@@ -367,11 +367,17 @@ export function speechModelDetailsMeta(
 }
 
 /** Formats canonical license identifiers into human-readable display names. */
-export function formatLicenseDisplayName(license: string): string {
-  if (license === "FunASR-MODEL-LICENSE-1.1") {
+export function formatLicenseDisplayName(
+  license: string | null | undefined,
+): string {
+  const normalized = typeof license === "string" ? license.trim() : "";
+  if (!normalized) {
+    return "—";
+  }
+  if (normalized === "FunASR-MODEL-LICENSE-1.1") {
     return "FunASR MODEL_LICENSE v1.1";
   }
-  return license;
+  return normalized;
 }
 
 const PERMISSIVE_SPEECH_LICENSES = new Set(["MIT", "APACHE-2.0"]);
@@ -380,9 +386,12 @@ const PERMISSIVE_SPEECH_LICENSES = new Set(["MIT", "APACHE-2.0"]);
 export function requiresLicenseDisclosure(
   model: TeamHubLocalSpeechModel,
 ): boolean {
+  const normalizedLicense =
+    typeof model.license === "string" ? model.license.trim().toUpperCase() : "";
   return (
     Boolean(model.commercial_notice) ||
-    !PERMISSIVE_SPEECH_LICENSES.has(model.license.toUpperCase())
+    !normalizedLicense ||
+    !PERMISSIVE_SPEECH_LICENSES.has(normalizedLicense)
   );
 }
 

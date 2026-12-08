@@ -107,6 +107,9 @@ const desktopConfig = z.object({
     .enum(["stable", "beta", "canary"])
     .default("stable")
     .catch("stable"),
+  // Automatically apply verified updates once running tasks and voice sessions
+  // stay idle past the quiet debounce window.
+  autoInstallUpdatesWhenIdle: z.boolean().default(true).catch(true),
   // Stable anonymous identifier used for deterministic rollout bucketing (0..99).
   installId: z.string().min(1).max(128).optional().catch(undefined),
   // Last app version whose What's New release notes were acknowledged by the user.
@@ -114,6 +117,18 @@ const desktopConfig = z.object({
     .string()
     .min(1)
     .max(64)
+    .optional()
+    .catch(undefined),
+  // Last completed desktop or V2 backend update install, used to enforce a
+  // post-install cooldown/coalescing window and log post-restart recovery.
+  lastUpdateInstall: z
+    .object({
+      version: z.string().min(1).max(64),
+      installedAt: z.string().min(1),
+      forced: z.boolean().optional(),
+      interruptedRuns: z.number().int().nonnegative().optional(),
+      recoveredAt: z.string().min(1).optional(),
+    })
     .optional()
     .catch(undefined),
   // Where Send Diagnostics uploads to (docs/diagnostics-upload.md); set by
@@ -179,6 +194,17 @@ export function allowLoopbackUpdateFeed(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return env.LINGER_ALLOW_LOOPBACK_TEST_FEED === "1";
+}
+
+/**
+ * Whether downloaded updates should automatically install once running tasks
+ * and voice sessions remain idle past the quiet debounce window. Defaults to
+ * true when omitted on legacy or partial test config snapshots.
+ */
+export function isAutoInstallUpdatesWhenIdle(
+  config: Partial<Pick<DesktopConfig, "autoInstallUpdatesWhenIdle">>,
+): boolean {
+  return config.autoInstallUpdatesWhenIdle !== false;
 }
 
 export function hasSessionBusAddress(

@@ -103,7 +103,10 @@ const fixture = async (
     ...stubModule("Updater"),
     state: () => updateState,
     install: vi.fn(async () => {}),
+    cancelDownload: vi.fn(async () => {}),
+    openDownloadPage: vi.fn(async () => {}),
     check: vi.fn(async () => {}),
+    onAutoInstallPreferenceChanged: vi.fn(),
   };
   let bundleState: BundleUpdaterState = { kind: "idle" };
   let bundleLastCheckSucceeded = false;
@@ -120,6 +123,7 @@ const fixture = async (
     applyStaged: vi.fn(async () => {}),
     rollbackNotice: () => undefined,
     dismissRollbackNotice: vi.fn(),
+    onAutoInstallPreferenceChanged: vi.fn(),
   };
   const diagnostics = {
     ...stubModule("Diagnostics"),
@@ -775,6 +779,7 @@ describe("DesktopIpcModule settings", () => {
       serverUrl: SERVER,
       displayName: "Desk",
       preventSleep: false,
+      autoInstallUpdatesWhenIdle: true,
     });
 
     expect(
@@ -783,12 +788,14 @@ describe("DesktopIpcModule settings", () => {
       serverUrl: SERVER,
       displayName: "Desk",
       preventSleep: true,
+      autoInstallUpdatesWhenIdle: true,
     });
     expect(f.power.setAlwaysOn).toHaveBeenCalledWith(true);
     expect(f.send).toHaveBeenCalledWith(IPC.settingsEvent, {
       serverUrl: SERVER,
       displayName: "Desk",
       preventSleep: true,
+      autoInstallUpdatesWhenIdle: true,
     });
 
     // Changes triggered from the tray push updated settings back to the page.
@@ -797,7 +804,42 @@ describe("DesktopIpcModule settings", () => {
       serverUrl: SERVER,
       displayName: "Desk",
       preventSleep: false,
+      autoInstallUpdatesWhenIdle: true,
     });
+    await f.host.stop("quit");
+  });
+
+  it("persists autoInstallUpdatesWhenIdle and notifies updater and orchestrator", async () => {
+    const f = await fixture({}, { withV2Updaters: true });
+    expect(
+      await f.invoke(IPC.settingsSet, SERVER, {
+        autoInstallUpdatesWhenIdle: false,
+      }),
+    ).toEqual({
+      serverUrl: SERVER,
+      displayName: "Desk",
+      preventSleep: false,
+      autoInstallUpdatesWhenIdle: false,
+    });
+    expect(f.host.ctx.config.get().autoInstallUpdatesWhenIdle).toBe(false);
+    expect(f.updater.onAutoInstallPreferenceChanged).toHaveBeenCalledWith(
+      false,
+    );
+    expect(f.orchestrator.onAutoInstallPreferenceChanged).toHaveBeenCalledWith(
+      false,
+    );
+    expect(f.send).toHaveBeenLastCalledWith(IPC.settingsEvent, {
+      serverUrl: SERVER,
+      displayName: "Desk",
+      preventSleep: false,
+      autoInstallUpdatesWhenIdle: false,
+    });
+
+    expect(() =>
+      f.invoke(IPC.settingsSet, SERVER, {
+        autoInstallUpdatesWhenIdle: "yes",
+      }),
+    ).toThrow();
     await f.host.stop("quit");
   });
 
@@ -1280,6 +1322,8 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       IPC.updateInstall,
       IPC.updateInstallNow,
       IPC.updateCancelWait,
+      IPC.updateCancelDownload,
+      IPC.updateOpenDownloadPage,
       IPC.localAccountSignIn,
       IPC.driverUpdateStartInstall,
       IPC.languageSet,
@@ -1309,6 +1353,13 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     // Oversized password sync payloads are silently ignored rather than forwarded.
     await f.invoke(IPC.localAccountSyncPassword, SERVER, "x".repeat(4097));
     expect(f.local.syncAccountPassword).not.toHaveBeenCalled();
+
+    // Main-frame calls to cancel download & open release page route cleanly.
+    f.setUpdate({ kind: "downloading", version: "0.3.6" });
+    await f.invoke(IPC.updateCancelDownload);
+    expect(f.updater.cancelDownload).toHaveBeenCalledOnce();
+    await f.invoke(IPC.updateOpenDownloadPage);
+    expect(f.updater.openDownloadPage).toHaveBeenCalledWith("0.3.6");
 
     await f.host.stop("quit");
   });

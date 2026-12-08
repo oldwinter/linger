@@ -137,6 +137,7 @@ export function createTeamHubClient(
         throw new CliError(
           "connection_failed",
           connectionFailedMessage(config.url, error),
+          { retryable: true, dispatched: false },
         );
       }
       if (timing) {
@@ -198,6 +199,34 @@ export function createTeamHubClient(
           }
         }
         if (envelope && normalizedCode) {
+          const objectDetails = record(envelope.details)
+            ? envelope.details
+            : undefined;
+          const arrayDetailIssues =
+            envelope.issues === undefined && Array.isArray(envelope.details)
+              ? normalizeArrayDetailIssues(envelope.details)
+              : undefined;
+          const explicitRetryable =
+            typeof objectDetails?.retryable === "boolean"
+              ? objectDetails.retryable
+              : typeof envelope.retryable === "boolean"
+                ? envelope.retryable
+                : undefined;
+          const explicitDispatched =
+            typeof objectDetails?.dispatched === "boolean"
+              ? objectDetails.dispatched
+              : typeof envelope.dispatched === "boolean"
+                ? envelope.dispatched
+                : undefined;
+          const retryable =
+            explicitRetryable ??
+            isRetryableRemoteError(normalizedCode, response.status);
+          const dispatched =
+            explicitDispatched ??
+            (normalizedCode === "tool_execution_failed" ||
+              (operationId !== null &&
+                response.status >= 500 &&
+                normalizedCode !== "service_upgrading"));
           throw new CliError(
             // Some routes send UPPER_SNAKE. A code this build does not know
             // still passes through; it gets the generic template and an exit
@@ -208,11 +237,13 @@ export function createTeamHubClient(
               : "TeamHub rejected the request.",
             {
               ...envelope,
-              ...(record(envelope.details) ? envelope.details : {}),
-              http_status: response.status,
-              ...(normalizedCode === "service_upgrading"
-                ? { retryable: true }
+              ...(objectDetails ?? {}),
+              ...(arrayDetailIssues?.length
+                ? { issues: arrayDetailIssues }
                 : {}),
+              http_status: response.status,
+              retryable,
+              dispatched,
               ...(retryAfterSeconds !== undefined
                 ? { retry_after_seconds: retryAfterSeconds }
                 : {}),
@@ -264,6 +295,8 @@ export function createTeamHubClient(
           `TeamHub request failed (HTTP ${response.status}).`,
           {
             http_status: response.status,
+            retryable: RETRYABLE_HTTP_STATUSES.has(response.status),
+            dispatched: Boolean(operationId && response.status >= 500),
             ...(retryAfterSeconds !== undefined
               ? { retry_after_seconds: retryAfterSeconds }
               : {}),
@@ -322,16 +355,61 @@ const statusCodes: Partial<Record<number, ErrorCode>> = {
   404: "not_found",
   408: "dependency_unavailable",
   409: "conflict",
+  410: "not_found",
   413: "payload_too_large",
+  422: "invalid_input",
   429: "provider_rate_limited",
   500: "internal_error",
 };
+
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
+
+const RETRYABLE_REMOTE_CODES = new Set([
+  "service_upgrading",
+  "provider_rate_limited",
+  "provider_unavailable",
+  "dependency_unavailable",
+  "latest_not_ready",
+  "agent_configuration_updating",
+  "unavailable",
+]);
+
+function isRetryableRemoteError(code: string, status: number): boolean {
+  return (
+    RETRYABLE_REMOTE_CODES.has(code) || RETRYABLE_HTTP_STATUSES.has(status)
+  );
+}
+
+function normalizeArrayDetailIssues(
+  details: readonly unknown[],
+): Record<string, string>[] {
+  const issues: Record<string, string>[] = [];
+  for (const item of details.slice(0, 25)) {
+    if (!record(item)) continue;
+    const pathValue =
+      typeof item.path === "string"
+        ? item.path
+        : typeof item.field === "string"
+          ? item.field
+          : undefined;
+    const codeValue = typeof item.code === "string" ? item.code : undefined;
+    const messageValue =
+      typeof item.message === "string" ? item.message : undefined;
+    if (!pathValue && !codeValue && !messageValue) continue;
+    issues.push({
+      ...(pathValue ? { path: pathValue } : {}),
+      ...(codeValue ? { code: codeValue } : {}),
+      ...(messageValue ? { message: messageValue } : {}),
+    });
+  }
+  return issues;
+}
 
 function unknownWriteOutcome(operationId: string): CliError {
   return new CliError(
     "outcome_unknown",
     "The operation outcome is unknown. Run the same command again with --operation-id set to this Operation ID: TeamHub returns the original result instead of submitting it twice.",
-    { operation_id: operationId },
+    { operation_id: operationId, retryable: true, dispatched: true },
   );
 }
 

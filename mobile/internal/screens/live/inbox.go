@@ -184,7 +184,9 @@ func (ctl *Controller) viewBlockedTerminalCard(c *ui.Context, snap state.Snapsho
 	}
 	badgeLabel := i18n.StatusLabel("blocked")
 	if term.BlockKind != nil && strings.TrimSpace(*term.BlockKind) != "" {
-		badgeLabel = strings.TrimSpace(*term.BlockKind)
+		if kindLbl := i18n.TerminalBlockKindLabel(*term.BlockKind); kindLbl != "" {
+			badgeLabel = kindLbl
+		}
 	}
 
 	card := ui.Column(c.Key("ny_term_"+term.ID)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
@@ -218,7 +220,6 @@ func (ctl *Controller) viewBlockedTerminalCard(c *ui.Context, snap state.Snapsho
 			sendBtn := components.PrimaryTouchButton(c, i18n.T("live.inbox.terminal_reply_btn"), busy || !term.ComputerOnline || strings.TrimSpace(*draft) == "")
 			if sendBtn.Clicked() {
 				replyText := strings.TrimSpace(*draft)
-				*draft = ""
 				ctl.replyBlockedTerminalAsync(term, replyText)
 			}
 		})
@@ -560,16 +561,25 @@ func (ctl *Controller) resumeWorkItemAsync(workItemID string, version int64) {
 
 func (ctl *Controller) replyBlockedTerminalAsync(term api.NeedsYouInboxHerdrTerminalItem, text string) {
 	key := "term:" + term.ID
-	if ctl.isInboxBusy(key) || strings.TrimSpace(text) == "" {
+	trimmed := strings.TrimSpace(text)
+	if ctl.isInboxBusy(key) || trimmed == "" {
 		return
 	}
 	ctl.setInboxBusy(key, true)
 	ctl.store.Notify()
 	go func() {
-		err := ctl.store.ReplyBlockedTerminal(context.Background(), term, text)
+		err := ctl.store.ReplyBlockedTerminal(context.Background(), term, trimmed)
 		ctl.setInboxBusy(key, false)
 		if err == nil {
+			ctl.store.EnqueueUI(func() {
+				buf := ctl.terminalReplyDraft(term.ID)
+				if strings.TrimSpace(*buf) == trimmed {
+					*buf = ""
+				}
+			})
 			ctl.setNotice(i18n.T("live.inbox.toast_terminal_replied"))
+		} else {
+			components.HapticWarning()
 		}
 		ctl.store.Notify()
 	}()

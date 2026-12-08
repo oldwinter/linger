@@ -129,7 +129,6 @@ func TestSanitizeAndValidateLocalTtsSnapshot(t *testing.T) {
 }
 
 func TestRecordAgentRuntimeLocalTtsAcceptsValidSnapshot(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	var recorded agentruntimestate.RecordLocalTtsInput
 	application := &App{
 		agentRuntimeState: &agentruntimestate.Service{},
@@ -159,7 +158,6 @@ func TestRecordAgentRuntimeLocalTtsAcceptsValidSnapshot(t *testing.T) {
 }
 
 func TestRequireLocalTtsRespectsLocalSpeechFlag(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{voiceLocalSpeech: false}
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "request") })

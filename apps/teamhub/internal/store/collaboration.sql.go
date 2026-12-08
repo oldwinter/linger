@@ -58,14 +58,14 @@ func (q *Queries) CountRoomOwners(ctx context.Context, roomID string) (int64, er
 }
 
 const createMessage = `-- name: CreateMessage :one
-INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, local_run_id, notice, card_title, card_kind, created_at,
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, delivery_mode, local_run_id, notice, card_title, card_kind, created_at,
                      reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, clock_timestamp(),
-        $13, coalesce($14::text[],'{}'),
-        coalesce($15::jsonb,'[]'::jsonb), $16, $17,
-        $18::boolean, $19::boolean)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce(nullif($10::text,''),'queue'), $9, $11::jsonb, $12, $13, clock_timestamp(),
+        $14, coalesce($15::text[],'{}'),
+        coalesce($16::jsonb,'[]'::jsonb), $17, $18,
+        $19::boolean, $20::boolean)
 RETURNING id, tenant_id, room_id, author_actor_id, body, segments,
-          card_context_message_id, message_kind, created_at, local_run_id, card_title
+          card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title
 `
 
 type CreateMessageParams struct {
@@ -78,6 +78,7 @@ type CreateMessageParams struct {
 	CardContextMessageID    pgtype.Text `json:"card_context_message_id"`
 	MessageKind             string      `json:"message_kind"`
 	LocalRunID              pgtype.Text `json:"local_run_id"`
+	DeliveryMode            string      `json:"delivery_mode"`
 	Notice                  []byte      `json:"notice"`
 	CardTitle               pgtype.Text `json:"card_title"`
 	CardKind                pgtype.Text `json:"card_kind"`
@@ -99,6 +100,7 @@ type CreateMessageRow struct {
 	Segments             []byte             `json:"segments"`
 	CardContextMessageID pgtype.Text        `json:"card_context_message_id"`
 	MessageKind          string             `json:"message_kind"`
+	DeliveryMode         string             `json:"delivery_mode"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	LocalRunID           pgtype.Text        `json:"local_run_id"`
 	CardTitle            pgtype.Text        `json:"card_title"`
@@ -117,6 +119,7 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (C
 		arg.CardContextMessageID,
 		arg.MessageKind,
 		arg.LocalRunID,
+		arg.DeliveryMode,
 		arg.Notice,
 		arg.CardTitle,
 		arg.CardKind,
@@ -138,6 +141,7 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (C
 		&i.Segments,
 		&i.CardContextMessageID,
 		&i.MessageKind,
+		&i.DeliveryMode,
 		&i.CreatedAt,
 		&i.LocalRunID,
 		&i.CardTitle,
@@ -356,7 +360,7 @@ func (q *Queries) GetEffectiveRoomArchivedAt(ctx context.Context, roomID string)
 
 const getMessageForAccount = `-- name: GetMessageForAccount :one
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
-       m.card_context_message_id, m.message_kind, m.notice, m.card_title, m.card_kind,
+       m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
        m.reply_to_message_id,
        (card.message_id IS NOT NULL)::boolean AS has_card,
@@ -402,6 +406,7 @@ type GetMessageForAccountRow struct {
 	Segments             []byte             `json:"segments"`
 	CardContextMessageID pgtype.Text        `json:"card_context_message_id"`
 	MessageKind          string             `json:"message_kind"`
+	DeliveryMode         string             `json:"delivery_mode"`
 	Notice               []byte             `json:"notice"`
 	CardTitle            pgtype.Text        `json:"card_title"`
 	CardKind             pgtype.Text        `json:"card_kind"`
@@ -428,6 +433,7 @@ func (q *Queries) GetMessageForAccount(ctx context.Context, arg GetMessageForAcc
 		&i.Segments,
 		&i.CardContextMessageID,
 		&i.MessageKind,
+		&i.DeliveryMode,
 		&i.Notice,
 		&i.CardTitle,
 		&i.CardKind,
@@ -759,7 +765,7 @@ WITH message_page AS (
   LIMIT $4::int
 )
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
-       m.card_context_message_id, m.message_kind, m.notice, m.card_title, m.card_kind,
+       m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
        m.reply_to_message_id,
        (card.message_id IS NOT NULL)::boolean AS has_card,
@@ -790,6 +796,7 @@ type ListMessagesForRoomAccountRow struct {
 	Segments             []byte             `json:"segments"`
 	CardContextMessageID pgtype.Text        `json:"card_context_message_id"`
 	MessageKind          string             `json:"message_kind"`
+	DeliveryMode         string             `json:"delivery_mode"`
 	Notice               []byte             `json:"notice"`
 	CardTitle            pgtype.Text        `json:"card_title"`
 	CardKind             pgtype.Text        `json:"card_kind"`
@@ -827,6 +834,7 @@ func (q *Queries) ListMessagesForRoomAccount(ctx context.Context, arg ListMessag
 			&i.Segments,
 			&i.CardContextMessageID,
 			&i.MessageKind,
+			&i.DeliveryMode,
 			&i.Notice,
 			&i.CardTitle,
 			&i.CardKind,

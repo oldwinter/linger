@@ -155,6 +155,10 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   readingMessages: "Reading messages",
   workingWithImages: "Working with images",
   recoveringTask: "Recovering the task",
+  retryingModelConnection: "Model connection failed, retrying…",
+  retryingModelRateLimited: "Model rate limit hit, retrying…",
+  retryingModelServiceError: "Model service error, retrying…",
+  retryingModelRequest: "Retrying model request…",
   reviewingResults: "Reviewing the results",
   workingThroughSteps: {
     one: "Working through {count} step",
@@ -180,7 +184,9 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   failureRateLimited: "Hit the model's rate limit or quota.",
   failureModelUnavailable: "Its account can't use the selected model.",
   failureModelNotOffered:
-    "Its computer doesn't offer the selected model or effort.",
+    "Its computer doesn't offer the selected model. Switch models or check Settings › Models.",
+  failureReasoningEffortNotOffered:
+    "The selected model doesn't support the selected effort. Choose another effort in Agent settings.",
   failureLocalModelUnavailable:
     "Couldn't load its local model. Check Settings › Models.",
   failureModelGatewayUnavailable:

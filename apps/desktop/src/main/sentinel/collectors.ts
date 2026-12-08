@@ -215,18 +215,23 @@ export class ClipboardWatcher implements SignalCollector {
     this.stop();
     this.#emit = emit;
     // Seed initial clipboard digest so pre-existing clipboard contents do not fire on opt-in.
+    // Skip concealed/transient password-manager pasteboard items without reading text.
     try {
-      const initial = this.#reader.readText().trim();
-      if (initial) {
-        this.#lastDigest = sha256Hex(initial);
+      if (!this.#reader.hasConcealedFormat?.()) {
+        const initial = this.#reader.readText().trim();
+        if (initial) {
+          this.#lastDigest = sha256Hex(initial);
+        }
       }
     } catch {
       // Ignore read errors during initial seed.
     }
-    this.#pollTimer = setInterval(() => {
-      this.pollOnce();
-    }, this.#pollIntervalMs);
-    this.#pollTimer.unref?.();
+    if (this.#pollIntervalMs > 0) {
+      this.#pollTimer = setInterval(() => {
+        this.pollOnce();
+      }, this.#pollIntervalMs);
+      this.#pollTimer.unref?.();
+    }
   }
 
   stop(): void {

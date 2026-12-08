@@ -79,6 +79,7 @@
     "decisionConflict": "该事项已被处理。",
     "decisionFailed": "未能提交决定，请重试。",
     "decline": "拒绝",
+    "declinedComment": "已从桌面灵动岛拒绝",
     "declinedDone": "已拒绝",
     "dropFailed": "未能发送文件，请重试。",
     "dropNoFiles": "请拖入本地文件。",
@@ -257,8 +258,11 @@
     "updatingTitle": "正在更新 LingerX",
     "updatingVerifying": "正在启动本地服务并检查健康状态…"
   },
+  "pinnedCards": {
+    "openInRoom": "在 Room 中打开"
+  },
   "quickNote": {
-    "cancel": "取消",
+    "cancel": "暂存关闭",
     "clearDraft": "清空",
     "conflictRetryFailed": "今天的随手记在保存期间发生了变化，请重试。",
     "draftRestored": "已恢复草稿",
@@ -278,7 +282,7 @@
     "shortcutHintMac": "⌘↵ 保存 · Esc 关闭",
     "shortcutHintOther": "Ctrl+Enter 保存 · Esc 关闭",
     "tooLong": "这条随手记太长了。",
-    "tooLongForToday": "这条随手记对今天的页面来说太长了。"
+    "tooLongForToday": "今日随手记字数已达上限，请精简后再保存。"
   },
   "setup": {
     "account": "账号",
@@ -514,6 +518,9 @@
     "reasonGpuMemoryOf": "其他程序正在占用 GPU {gpu} 的显存{counts}，请关闭使用 GPU 的应用。",
     "reasonGpuOwnership": "无法判断哪些应用正在使用 GPU，请关闭使用 GPU 的应用。",
     "reasonGpuSharing": "其他应用正在使用 GPU。",
+    "reasonGpuUnsupported": "未检测到托管本地模型支持的显卡（需要 NVIDIA 显卡或 Apple Silicon Mac）。可以改用 BYOK（支持连接已有本地服务）或订阅。",
+    "reasonGpuUnsupportedAmd": "托管本地模型暂不支持 AMD 显卡（需要 NVIDIA 显卡或 Apple Silicon Mac）。可以改用 BYOK（支持连接已有本地服务）或订阅。",
+    "reasonGpuUnsupportedIntel": "托管本地模型暂不支持 Intel 显卡（需要 NVIDIA 显卡或 Apple Silicon Mac）。可以改用 BYOK（支持连接已有本地服务）或订阅。",
     "reasonHarnessUnavailable": "本地模型所需的 Pi Runtime 当前未就绪。请检查网络连接或权限。",
     "reasonHeld": "可用内存不足，请关闭其他应用。",
     "reasonHeldGeneric": "当前在这台电脑上暂时无法启动。",
@@ -649,6 +656,7 @@
   },
   "tray": {
     "actionCenter": "实时中心…",
+    "autoWaiting": "等待任务空闲后自动更新（{version}）",
     "available": "LingerX {version} 已发布。点击打开下载页面。",
     "availableTitle": "有可用更新",
     "cancelUpdateWait": "取消等待",
@@ -672,6 +680,7 @@
     "restartToUpdate": "重启以更新（{version}）",
     "saveDiagnostics": "保存诊断信息…",
     "sendDiagnostics": "发送诊断信息…",
+    "serviceAutoWaiting": "等待任务空闲后自动更新服务",
     "serviceDownloading": "正在下载服务更新…",
     "serviceInstalling": "正在更新服务…",
     "serviceWaiting": "任务完成后更新服务",

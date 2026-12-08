@@ -65,7 +65,7 @@ afterEach(() => {
 });
 
 describe("MeetingCoachSidebar", () => {
-  it("displays the local-only shield, filters hint cards, pins to notes, and toggles quiet mode", () => {
+  it("omits a duplicate local-only badge, filters hint cards, pins to notes, and toggles quiet mode", () => {
     const onTogglePinCard = vi.fn();
     const onToggleQuietMode = vi.fn();
 
@@ -77,9 +77,9 @@ describe("MeetingCoachSidebar", () => {
       />,
     );
 
-    const badge = screen.getByTestId("local-only-privacy-badge");
-    expect(badge.textContent).toContain("100% Local Audio — Zero Cloud Upload");
-    expect(badge.textContent).toContain("127.0.0.1:8765");
+    // Local-audio badge lives once in the page header, never duplicated in the sidebar.
+    expect(screen.queryByTestId("local-only-privacy-badge")).toBeNull();
+    expect(screen.queryByText(/127\.0\.0\.1/)).toBeNull();
 
     // All three cards visible initially.
     expect(screen.getByText("NRR")).toBeInTheDocument();
@@ -127,5 +127,61 @@ describe("MeetingCoachSidebar", () => {
       "Quiet mode is on",
     );
     expect(screen.getByRole("button", { name: "Quiet" })).toBeInTheDocument();
+  });
+
+  it("falls back safely when a coach card has an unknown or empty category enum", () => {
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={vi.fn()}
+        onToggleQuietMode={vi.fn()}
+        state={{
+          ...sampleCoachState,
+          cards: [
+            {
+              ...sampleCoachState.cards[0]!,
+              id: "card-unknown-enum",
+              category: "action_item" as never,
+              title: "Unknown category card",
+            },
+            {
+              ...sampleCoachState.cards[0]!,
+              id: "card-empty-enum",
+              category: "" as never,
+              title: "Empty category card",
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Unknown category card")).toBeVisible();
+    expect(screen.getByText("action_item")).toBeVisible();
+    expect(screen.getByText("Empty category card")).toBeVisible();
+    expect(screen.getByText("Hint")).toBeVisible();
+  });
+
+  it("formats Unix epoch createdAtMs as wall-clock time while preserving relative mm:ss offsets", () => {
+    const epochMs = Date.UTC(2026, 11, 8, 10, 30, 5);
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={vi.fn()}
+        onToggleQuietMode={vi.fn()}
+        state={{
+          ...sampleCoachState,
+          cards: [
+            sampleCoachState.cards[0]!,
+            {
+              ...sampleCoachState.cards[1]!,
+              id: "card-epoch",
+              createdAtMs: epochMs,
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText("0:12")).toBeVisible();
+    expect(screen.queryByText(/299\d+:\d{2}/)).toBeNull();
+    expect(screen.getByText(/^\d{2}:\d{2}:05$/)).toBeVisible();
   });
 });

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -500,5 +501,35 @@ func TestManagerDirectOnlyRejectsExpoWithClearLocalizedHint(t *testing.T) {
 		if got := PresentStatusHint(st); got != want {
 			t.Errorf("locale %s: PresentStatusHint(expo 503) = %q, want %q", lang, got, want)
 		}
+	}
+}
+
+func TestParsePushServiceErrorUTF8SafeTruncation(t *testing.T) {
+	cjkErr := strings.Repeat("\u63a8\u9001\u670d\u52a1\u9519\u8bef\u54cd\u5e94\U0001f6a8", 30) // >240 bytes
+	apiErr := parsePushServiceError(http.StatusBadGateway, []byte(cjkErr))
+	if apiErr == nil {
+		t.Fatal("expected non-nil APIError")
+	}
+	if !utf8.ValidString(apiErr.Message) {
+		t.Fatalf("parsePushServiceError produced invalid UTF-8: %x", []byte(apiErr.Message))
+	}
+	if len(apiErr.Message) == 0 || len(apiErr.Message) > 240 {
+		t.Fatalf("len(apiErr.Message) = %d, want 1..240", len(apiErr.Message))
+	}
+	if !strings.HasPrefix(cjkErr, apiErr.Message) {
+		t.Fatalf("truncated error message %q is not a clean rune prefix", apiErr.Message)
+	}
+
+	// Raw invalid UTF-8 bytes from a broken proxy must also yield valid UTF-8.
+	badRaw := append([]byte(strings.Repeat("\u63a8\u9001", 60)), 0xff, 0xfe, 0xe5, 0xb7)
+	sanitizedErr := parsePushServiceError(http.StatusInternalServerError, badRaw)
+	if !utf8.ValidString(sanitizedErr.Message) || len(sanitizedErr.Message) > 240 {
+		t.Fatalf("expected sanitized valid UTF-8 <= 240 bytes, got len=%d valid=%v", len(sanitizedErr.Message), utf8.ValidString(sanitizedErr.Message))
+	}
+
+	// MaskToken must remain rune-safe even on non-ASCII inputs.
+	redacted := MaskToken("\u4ee4\u724c\u6d4b\u8bd5\u6837\u672c\u5b57\u7b26\u4e32\u5b8c\u6574\u7248")
+	if !utf8.ValidString(redacted) {
+		t.Fatalf("MaskToken produced invalid UTF-8: %x", []byte(redacted))
 	}
 }

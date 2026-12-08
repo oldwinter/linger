@@ -56,8 +56,6 @@ func TestRegisterMobileRespectsEnabledFlag(t *testing.T) {
 }
 
 func TestRequireMobileEnabledMiddlewareAndRoutes(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	disabled := &App{mobileEnabled: false}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {

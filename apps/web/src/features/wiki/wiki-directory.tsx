@@ -160,9 +160,10 @@ export function WikiDirectory({
   const clientQuery = useQueryClient();
   const allWikiPages =
     documents.data?.pages
-      .flatMap((page) => page.items)
+      .flatMap((page) => (Array.isArray(page?.items) ? page.items : []))
       .filter(
         (page) =>
+          Array.isArray(page?.from) &&
           page.from.some((source) => source.binding_kind === "wiki_page") &&
           !/\/index\.md$/i.test(wikiPagePath(page)),
       ) ?? [];

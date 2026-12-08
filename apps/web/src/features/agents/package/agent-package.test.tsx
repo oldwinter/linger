@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -11,6 +17,7 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { createTeamHubTestSeed } from "@/test/teamhub-seed";
 
 import { AgentPackagePanel } from "./agent-package-panel";
+import { AgentPackageTrialModal } from "./agent-package-trial-modal";
 import { agentPackageMessages } from "./agent-package.messages";
 
 const defaultHuman = createTeamHubTestSeed().identity.actors[0]!;
@@ -616,21 +623,26 @@ describe("AgentPackagePanel", () => {
       "2 concurrent trials",
     );
     const input = screen.getByLabelText<HTMLTextAreaElement>("Trial message");
+    expect(input).toHaveClass("text-sm");
     expect(input.value).toBe("Audit our Friday deploy plan");
     expect(
       screen.getByTestId("agent-package-trial-turn-counter"),
     ).toHaveTextContent("0 / 3 turns used");
 
-    // Retry turn 1 -> succeeds
+    // Retry turn 1 -> succeeds and hides starter chips for subsequent turns
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Sandbox reply #1")).toBeVisible();
+    expect(screen.queryByTestId("agent-package-trial-starter-0")).toBeNull();
+    expect(screen.queryByTestId("agent-package-trial-starter-1")).toBeNull();
 
-    // Turn 2 via starter chip
-    fireEvent.click(screen.getByTestId("agent-package-trial-starter-1"));
+    // Turn 2 via textarea input
+    fireEvent.change(input, { target: { value: "Check rollback readiness" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Sandbox reply #2")).toBeVisible();
 
-    // Turn 3 via starter chip -> locks at 3/3
-    fireEvent.click(screen.getByTestId("agent-package-trial-starter-2"));
+    // Turn 3 via textarea input -> locks at 3/3
+    fireEvent.change(input, { target: { value: "Summarize top risk" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Sandbox reply #3")).toBeVisible();
     expect(
       screen.getByTestId("agent-package-trial-turn-counter"),
@@ -645,6 +657,138 @@ describe("AgentPackagePanel", () => {
     });
     expect(onImported).toHaveBeenCalledOnce();
     expect(screen.queryByTestId("agent-package-trial-modal")).toBeNull();
+
+    queryClient.clear();
+  });
+
+  it("shows default starter chips for v1.0 archives, rejects oversized files before encoding, and shows an optimistic user bubble while trial reply is in-flight", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const v10Manifest = {
+      schema_version: "1.0",
+      package_kind: "linger-agent",
+      name: "Classic Concierge",
+      description: "Legacy package without tagline or demo prompts.",
+      has_memory: false,
+      memory_files: [],
+      skills: [],
+      schedules_count: 0,
+      mcp_servers_count: 0,
+    };
+
+    let releaseReply!: () => void;
+    const replyGate = new Promise<void>((resolve) => {
+      releaseReply = resolve;
+    });
+
+    runtime.server
+      .on("POST", "/v0/tenants/{tenantId}/agents/import-package", () => ({
+        dry_run: true,
+        blocked: false,
+        manifest: v10Manifest,
+        plan: {
+          comes: [{ kind: "agent", name: "Classic Concierge", detail: "" }],
+          stripped: [],
+          warnings: [],
+          required_connectors: [],
+        },
+        findings: [],
+      }))
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/package-preview-chat",
+        async () => {
+          await replyGate;
+          return {
+            manifest_summary: v10Manifest,
+            reply: "Classic concierge ready.",
+            turn_index: 1,
+            remaining_turns: 2,
+            max_turns: 3,
+            sandbox_guarantees: [
+              "zero_persistence",
+              "zero_tools",
+              "zero_personal_data",
+            ],
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentPackagePanel
+            mode="import"
+            onBack={vi.fn()}
+            onImported={vi.fn()}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const file = new File(
+      [new Uint8Array([80, 75, 3, 4, 9, 9])],
+      "classic.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByLabelText("Choose .linger-agent.zip file"), {
+      target: { files: [file] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Validate & Preview" }));
+
+    const card = await screen.findByTestId("agent-package-blind-box-card");
+    expect(card).toHaveTextContent("Introduce how you work in two sentences.");
+
+    // Clicking a default starter chip opens the trial modal and immediately shows the optimistic user bubble
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Introduce how you work in two sentences.",
+      }),
+    );
+    expect(
+      await screen.findByTestId("agent-package-trial-pending-user"),
+    ).toHaveTextContent("Introduce how you work in two sentences.");
+    expect(screen.queryByTestId("agent-package-trial-starter-0")).toBeNull();
+    const trialModal = screen.getByTestId("agent-package-trial-modal");
+    const busyStatus = within(trialModal).getByRole("status");
+    expect(busyStatus).toHaveTextContent("Thinking…");
+    expect(busyStatus.querySelector(".town-spinner")).not.toBeNull();
+
+    releaseReply();
+    expect(await screen.findByText("Classic concierge ready.")).toBeVisible();
+    expect(screen.queryByTestId("agent-package-trial-pending-user")).toBeNull();
+
+    // Oversized file.size (>18 MB decoded ceiling) is rejected before calling file.arrayBuffer()
+    unmount();
+    const oversizedFile = new File(
+      [new Uint8Array([1, 2])],
+      "huge.linger-agent.zip",
+      {
+        type: "application/zip",
+      },
+    );
+    Object.defineProperty(oversizedFile, "size", { value: 20 * 1024 * 1024 });
+    const arrayBufferSpy = vi.spyOn(oversizedFile, "arrayBuffer");
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <AgentPackageTrialModal
+          canImport={false}
+          file={oversizedFile}
+          initialManifest={v10Manifest}
+          initialPrompt="Check archive size"
+          onClose={vi.fn()}
+          onConfirmImport={vi.fn()}
+          tenantId="tenant-northstar"
+        />
+      </TeamHubRuntimeProvider>,
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("exceeds the maximum size");
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
 
     queryClient.clear();
   });

@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -37,9 +39,17 @@ export function UpNextPage() {
           {t(m.checkingClock)}
         </p>
       ) : meetings.isError ? (
-        <p className="text-sm text-destructive" role="alert">
-          {t(m.clockLoadFailed)}
-        </p>
+        <div className="flex flex-col items-start gap-3" role="alert">
+          <p className="text-sm text-destructive">{t(m.clockLoadFailed)}</p>
+          <Button
+            onClick={() => void meetings.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : (
         <div className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-5 shadow-xs">
           {picture.clock ? (

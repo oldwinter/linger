@@ -669,12 +669,52 @@ describe("Browser preferences", () => {
     ).toBeEnabled();
   });
 
+  it("scrolls Settings sections in block flow instead of a flex column that shrinks child pages", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    await screen.findByRole("heading", { level: 1, name: "Account" });
+    const viewport = document.querySelector(".workspace-content-viewport");
+    expect(viewport).toHaveClass(
+      "min-h-0",
+      "min-w-0",
+      "flex-1",
+      "overflow-y-auto",
+    );
+    expect(viewport).not.toHaveClass("flex");
+    expect(viewport).not.toHaveClass("flex-col");
+  });
+
   function seedBrowserPreferences() {
     for (const key of PREFERENCE_KEYS) {
       window.localStorage.setItem(key, "{}");
     }
     window.localStorage.setItem("unrelated", "keep");
   }
+
+  it("does not render a Save diagnostics button in Settings even in the desktop shell", async () => {
+    const save = vi.fn(async () => {});
+    Object.assign(window, {
+      lingerDesktop: { diagnostics: { save } },
+    });
+    try {
+      const runtime = await testRuntime();
+      renderSettings(runtime);
+
+      const settingsNav = await screen.findByRole("complementary", {
+        name: "Settings navigation",
+      });
+      expect(
+        within(settingsNav).getByRole("link", { name: "Language" }),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: /save diagnostics/i }),
+      ).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });
 
 describe("Voice API keys", () => {
@@ -724,6 +764,49 @@ describe("Voice API keys", () => {
     expect(
       screen.getByRole("button", { name: "Replace Soniox key" }),
     ).toBeVisible();
+  });
+
+  it("saves a Soniox key in Account settings without overwriting local-only speech_provider when voice_media_supported stays false", async () => {
+    const runtime = await testRuntime();
+    let saved = false;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/voice-media-policy", () => ({
+        active_speech_provider: "none" as const,
+        live_supported: false,
+        local_speech_available: false,
+        local_speech_enabled: true,
+        local_speech_ready: false,
+        soniox_key: saved
+          ? { source: "stored" as const, can_save: true }
+          : { source: "none" as const, can_save: true },
+        voice_available: true,
+        voice_media_supported: false,
+        xai_key: { source: "none" as const, can_save: true },
+      }))
+      .on("PUT", "/v0/voice-provider-keys/{provider}", ({ params }) => {
+        expect(params.provider).toBe("soniox");
+        saved = true;
+        return { source: "stored", can_save: true };
+      });
+    renderSettings(runtime);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Add Soniox key" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Soniox key" });
+    fireEvent.change(within(dialog).getByLabelText("Soniox API key"), {
+      target: { value: "soniox-key" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save key" }));
+
+    expect(await screen.findByText("Soniox key saved")).toBeVisible();
+    expect(screen.queryByRole("dialog", { name: "Soniox key" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Replace Soniox key" }),
+    ).toBeVisible();
+    expect(
+      runtime.server.requestsTo("PUT", "/v0/tenants/{tenantId}/voice-settings"),
+    ).toHaveLength(0);
   });
 
   it("hides the voice rows where the deployment cannot run voice", async () => {
@@ -821,7 +904,10 @@ describe("Voice API keys", () => {
     const labGroup = within(expandedNav).getByRole("group", {
       name: "Local AI Lab",
     });
-    expect(within(labGroup).getAllByRole("link")).toHaveLength(4);
+    expect(within(labGroup).getAllByRole("link")).toHaveLength(3);
+    expect(
+      within(labGroup).queryByRole("link", { name: "Silicon Arena & Mesh" }),
+    ).toBeNull();
     expect(
       within(labGroup).queryByRole("link", { name: "Offline Voice" }),
     ).toBeNull();

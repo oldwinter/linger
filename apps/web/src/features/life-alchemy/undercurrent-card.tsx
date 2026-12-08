@@ -15,10 +15,12 @@ export function UndercurrentCard({
   summary,
   isPending,
   onAction,
+  restoreExperimentId,
 }: {
   summary: LifeUndercurrentSummary;
   isPending: boolean;
   onAction: (experimentId: string, action: LifeUndercurrentActionKind) => void;
+  restoreExperimentId?: string;
 }) {
   const { t } = useTranslation();
   const required = Math.max(14, summary.required_days);
@@ -28,13 +30,28 @@ export function UndercurrentCard({
   );
 
   if (summary.status === "muted") {
+    const restoreId = summary.experiment?.id ?? restoreExperimentId;
     return (
       <section
         aria-label={t(m.undercurrentRegionLabel)}
         className="life-alchemy-undercurrent life-alchemy-undercurrent--quiet"
         data-testid="life-alchemy-undercurrent"
       >
-        <p className="life-alchemy-meta-note">{t(m.undercurrentMutedBody)}</p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="life-alchemy-meta-note min-w-0 flex-1">
+            {t(m.undercurrentMutedBody)}
+          </p>
+          {restoreId ? (
+            <button
+              className="life-alchemy-btn life-alchemy-btn--ghost shrink-0"
+              disabled={isPending}
+              onClick={() => onAction(restoreId, "try")}
+              type="button"
+            >
+              {t(m.undercurrentUnmute)}
+            </button>
+          ) : null}
+        </div>
       </section>
     );
   }
@@ -87,7 +104,8 @@ export function UndercurrentCard({
   const exp = summary.experiment;
   const isTrying = exp.status === "trying";
   const endsDate = exp.ends_at ? exp.ends_at.slice(0, 10) : "";
-  const weekdayMsg = weekdayMessage(exp.signal.peak_label);
+  const signal = exp.signal;
+  const weekdayMsg = weekdayMessage(signal?.peak_label);
   const localizedWeekday = weekdayMsg ? t(weekdayMsg) : "";
   const isWeeklyPeak =
     exp.pattern_key === "weekly_rhythm_peak" && Boolean(localizedWeekday);
@@ -105,15 +123,25 @@ export function UndercurrentCard({
     : isNotesClosure
       ? t(m.undercurrentNotesHypothesis)
       : exp.hypothesis;
+  const notesMatch = isNotesClosure
+    ? /^(\d+) Pocket Notes alongside (\d+) finished items\b/u.exec(
+        exp.evidence_summary,
+      )
+    : null;
   const expEvidence =
-    isWeeklyPeak && typeof exp.signal.ratio === "number"
+    isWeeklyPeak && typeof signal?.ratio === "number"
       ? t(m.undercurrentWeeklyEvidence, {
           days: exp.evidence_days,
-          percent: Math.round(exp.signal.ratio * 100),
+          percent: Math.round(signal.ratio * 100),
           weekday: localizedWeekday,
         })
-      : exp.evidence_summary ||
-        t(m.undercurrentEvidenceLabel, { days: exp.evidence_days });
+      : notesMatch
+        ? t(m.undercurrentNotesEvidence, {
+            finished: Number(notesMatch[2]),
+            notes: Number(notesMatch[1]),
+          })
+        : exp.evidence_summary ||
+          t(m.undercurrentEvidenceLabel, { days: exp.evidence_days });
 
   return (
     <section

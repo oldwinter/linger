@@ -682,4 +682,58 @@ describe("offline.html", () => {
       },
     ]);
   });
+
+  it("never runs the 15s auto-reconnect countdown in localUnreachable mode and keeps the main CTA row to 1 primary + 1 secondary", () => {
+    vi.useFakeTimers();
+    const { navigations } = openOfflinePage(
+      "?server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
+      "en",
+    );
+
+    // Main CTA row contains strictly 1 primary (#retry) + 1 secondary (#local-logs).
+    const visibleMainCtas = [
+      ...document.querySelectorAll<HTMLButtonElement>("#cta-row button"),
+    ]
+      .filter((btn) => !btn.hidden)
+      .map((btn) => btn.id);
+    expect(visibleMainCtas).toEqual(["retry", "local-logs"]);
+
+    // Switch server (#edit) is demoted outside the main CTA bar as a quiet secondary link.
+    const editBtn = document.getElementById("edit") as HTMLButtonElement;
+    expect(editBtn.closest("#cta-row")).toBeNull();
+    expect(editBtn.closest("#secondary-actions")).not.toBeNull();
+    expect(editBtn.className).toBe("mini-btn");
+
+    // No countdown runs while idle or after restarting the local service.
+    expect(document.getElementById("countdown")!.textContent).toBe("");
+    vi.advanceTimersByTime(60_000);
+    expect(navigations).toEqual([]);
+
+    document.getElementById("retry")!.click();
+    expect(navigations).toEqual(["app://offline/restart"]);
+    expect(document.getElementById("secondary-actions")!.hidden).toBe(true);
+
+    vi.advanceTimersByTime(60_000);
+    expect(navigations).toEqual(["app://offline/restart"]);
+  });
+
+  it("clears the 15s reconnect countdown on manual retry for remote unreachable servers", () => {
+    vi.useFakeTimers();
+    const { navigations } = openOfflinePage(
+      "?server=https%3A%2F%2Fteam.example.com&error=ERR_CONNECTION_REFUSED",
+      "en",
+    );
+
+    expect(document.getElementById("countdown")!.textContent).toContain("14");
+    document.getElementById("retry")!.click();
+    expect(navigations).toEqual([
+      "app://offline/connect?server=https%3A%2F%2Fteam.example.com",
+    ]);
+    expect(document.getElementById("countdown")!.textContent).toBe("");
+
+    vi.advanceTimersByTime(30_000);
+    expect(navigations).toEqual([
+      "app://offline/connect?server=https%3A%2F%2Fteam.example.com",
+    ]);
+  });
 });

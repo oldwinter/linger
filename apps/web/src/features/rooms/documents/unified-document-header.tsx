@@ -275,9 +275,11 @@ function UnifiedDocumentHeader({
   const t = useT();
   const rename = useDocumentRename(tenantId);
   const [wikiTimelineOpen, setWikiTimelineOpen] = useState(false);
-  const wikiPageKey = document?.from.find(
-    (source) => source.binding_kind === "wiki_page" && source.page_key,
-  )?.page_key;
+  const wikiPageKey = Array.isArray(document?.from)
+    ? document.from.find(
+        (source) => source.binding_kind === "wiki_page" && source.page_key,
+      )?.page_key
+    : undefined;
   const actionsMenu =
     document && !isWikiPage ? (
       <DocumentActionsMenu
@@ -290,9 +292,9 @@ function UnifiedDocumentHeader({
             }
             rename.beginRename(document);
           },
-          canDelete: document.capabilities.delete,
-          canDuplicate: document.capabilities.duplicate,
-          canExport: document.capabilities.export,
+          canDelete: Boolean(document.capabilities?.delete),
+          canDuplicate: Boolean(document.capabilities?.duplicate),
+          canExport: Boolean(document.capabilities?.export),
           canUseVersion: true,
           onCopyLink,
           onDelete,
@@ -303,7 +305,7 @@ function UnifiedDocumentHeader({
       />
     ) : null;
   const shareAction =
-    document && !isWikiPage && document.capabilities.read ? (
+    document && !isWikiPage && Boolean(document.capabilities?.read) ? (
       <RoomDocumentShareAction document={document} tenantId={tenantId} />
     ) : null;
   const markMomentLink =
@@ -439,6 +441,8 @@ function UnifiedDocumentHeader({
           exportPending={exportPending}
           onExport={onExport}
           onOpenEvolutionTimeline={() => setWikiTimelineOpen(true)}
+          tenantId={tenantId}
+          title={documentLogicalTitle(document)}
         />
       ) : null}
       {shareAction}
@@ -472,6 +476,7 @@ function UnifiedDocumentHeader({
           items={treeItems}
           sharedDocument={sharedDocument}
           sharedItems={sharedTreeItems}
+          tenantId={tenantId}
         />
       </div>
     ) : null;
@@ -524,12 +529,14 @@ function UnifiedDocumentBreadcrumb({
   items,
   sharedDocument,
   sharedItems,
+  tenantId,
 }: {
   alwaysVisible?: boolean;
   document: TeamHubDocument;
   items: TeamHubDocumentPlacementNode[];
   sharedDocument: boolean;
   sharedItems: TeamHubDocumentPlacementNode[];
+  tenantId: string;
 }) {
   const t = useT();
   const personalPlacement = items.find(
@@ -540,6 +547,10 @@ function UnifiedDocumentBreadcrumb({
   );
   const placement = personalPlacement ?? sharedPlacement;
   const placementItems = personalPlacement ? items : sharedItems;
+  const isSharedPath =
+    !personalPlacement && (Boolean(sharedPlacement) || sharedDocument);
+  const libraryBase = `/t/${encodeURIComponent(tenantId)}/library`;
+  const rootTo = isSharedPath ? `${libraryBase}?tab=shared` : libraryBase;
   const folders = new Map(
     placementItems
       .filter(
@@ -552,12 +563,18 @@ function UnifiedDocumentBreadcrumb({
       )
       .map((folder) => [folder.id, folder]),
   );
-  const ancestors: Array<{ id: string; name: string }> = [];
+  const ancestors: Array<{ id: string; name: string; to: string }> = [];
   let parentId = placement?.parent_id;
   while (parentId !== undefined) {
     const folder = folders.get(parentId);
     if (folder === undefined) break;
-    ancestors.unshift(folder);
+    ancestors.unshift({
+      id: folder.id,
+      name: folder.name,
+      to: isSharedPath
+        ? `${libraryBase}?tab=shared&folder=${encodeURIComponent(folder.id)}`
+        : `${libraryBase}?folder=${encodeURIComponent(folder.id)}`,
+    });
     parentId = folder.parent_id;
   }
   const context = Array.isArray(document.from) ? document.from[0] : undefined;
@@ -578,6 +595,7 @@ function UnifiedDocumentBreadcrumb({
               ? contextLabel
               : t(libraryMessages.ownedByMe)
       }
+      rootTo={rootTo}
     />
   );
 }
@@ -593,24 +611,29 @@ function documentContextLabel(
       : t(m.contextDocuments);
 }
 
-function DocumentBreadcrumb<T extends { id: string; name: string }>({
+function DocumentBreadcrumb<
+  T extends { id: string; name: string; to: string },
+>({
   alwaysVisible = false,
   ancestors,
   currentName,
   rootLabel,
+  rootTo,
 }: {
   alwaysVisible?: boolean;
   ancestors: T[];
   currentName: string;
   rootLabel: string;
+  rootTo: string;
 }) {
   const t = useT();
   const visible = ancestors.length > 2 ? ancestors.slice(-2) : ancestors;
-  const items = [
-    { key: "root", label: rootLabel },
+  const items: Array<{ key: string; label: string; to?: string }> = [
+    { key: "root", label: rootLabel, to: rootTo },
     ...visible.map((folder) => ({
       key: folder.id,
       label: folder.name,
+      to: folder.to,
     })),
     { key: "current", label: currentName },
   ];
@@ -627,16 +650,23 @@ function DocumentBreadcrumb<T extends { id: string; name: string }>({
       {items.map((item, index) => (
         <span className="flex min-w-0 items-center gap-1" key={item.key}>
           {index > 0 ? <span aria-hidden="true">›</span> : null}
-          <span
-            className={
-              index === items.length - 1
-                ? "truncate font-semibold text-app-ink"
-                : "max-w-32 truncate"
-            }
-            title={item.label}
-          >
-            {item.label}
-          </span>
+          {item.to ? (
+            <Link
+              className="max-w-32 truncate rounded-sm underline-offset-2 transition-colors hover:text-app-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              title={item.label}
+              to={item.to}
+            >
+              {item.label}
+            </Link>
+          ) : (
+            <span
+              aria-current="page"
+              className="truncate font-semibold text-app-ink"
+              title={item.label}
+            >
+              {item.label}
+            </span>
+          )}
         </span>
       ))}
     </nav>

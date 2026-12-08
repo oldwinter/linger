@@ -332,6 +332,11 @@ async function generateLocalImage(
     throw new CliError(
       "invalid_input",
       `Unsupported local image model ${model}; run teamhub image-gen --provider local --price.`,
+      {
+        retryable: false,
+        dispatched: false,
+        next_command: "teamhub image-gen --provider local --price",
+      },
     );
   }
   const parameters = record(input.parameters ?? {}, "parameters");
@@ -340,6 +345,11 @@ async function generateLocalImage(
       throw new CliError(
         "invalid_input",
         `Local image model ${model} has no parameter ${key}; run teamhub image-gen --provider local --price --model ${model}.`,
+        {
+          retryable: false,
+          dispatched: false,
+          next_command: `teamhub image-gen --provider local --price --model ${model}`,
+        },
       );
     }
   }
@@ -456,6 +466,11 @@ async function generateLocalVideo(
     throw new CliError(
       "invalid_input",
       `Unsupported local video model ${model}; run teamhub video-gen --provider local --price.`,
+      {
+        retryable: false,
+        dispatched: false,
+        next_command: "teamhub video-gen --provider local --price",
+      },
     );
   }
   const parameters = record(input.parameters ?? {}, "parameters");
@@ -464,6 +479,11 @@ async function generateLocalVideo(
       throw new CliError(
         "invalid_input",
         `Local video model ${model} has no parameter ${key}; run teamhub video-gen --provider local --price --model ${model}.`,
+        {
+          retryable: false,
+          dispatched: false,
+          next_command: `teamhub video-gen --provider local --price --model ${model}`,
+        },
       );
     }
   }

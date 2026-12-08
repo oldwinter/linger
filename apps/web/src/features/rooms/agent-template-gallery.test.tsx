@@ -298,7 +298,7 @@ describe("QuickCreateLocalAgentDialog with templates", () => {
               models: [
                 {
                   id: "gpt-5",
-                  display_name: "GPT-5",
+                  label: "GPT-5",
                   allowed_reasoning_effort: ["medium"],
                 },
               ],
@@ -398,7 +398,7 @@ describe("QuickCreateLocalAgentDialog with templates", () => {
               models: [
                 {
                   id: "gpt-5",
-                  display_name: "GPT-5",
+                  label: "GPT-5",
                   allowed_reasoning_effort: ["medium"],
                 },
               ],
@@ -478,7 +478,7 @@ describe("QuickCreateLocalAgentDialog with templates", () => {
               models: [
                 {
                   id: "gpt-5",
-                  display_name: "GPT-5",
+                  label: "GPT-5",
                   allowed_reasoning_effort: ["medium"],
                 },
               ],

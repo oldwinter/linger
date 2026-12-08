@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { translate } from "@/i18n/language";
 import {
   APP_LOCALE,
   dateTimeFormat,
@@ -28,13 +29,32 @@ describe("date-format", () => {
     expect(dateTimeFormat().resolvedOptions().locale).toBe("en-US");
   });
 
-  it("says when something changed: relative within a week, then a date", () => {
+  it("says when something changed: relative within a week (past or future), then a date", () => {
     const now = new Date(2026, 10, 7, 12).getTime();
     expect(formatUpdatedAt(now - 30_000, now)).toBe("just now");
+    expect(formatUpdatedAt(now + 30_000, now)).toBe("just now");
     expect(formatUpdatedAt(now - 2 * 3_600_000, now)).toBe("2 hours ago");
+    expect(formatUpdatedAt(now + 2 * 3_600_000, now)).toBe("in 2 hours");
     expect(formatUpdatedAt(now - 86_400_000, now)).toBe("yesterday");
+    expect(formatUpdatedAt(now + 86_400_000, now)).toBe("tomorrow");
     expect(formatUpdatedAt(new Date(2026, 9, 21, 9), now)).toBe("Oct 21");
+    expect(formatUpdatedAt(new Date(2026, 10, 21, 9), now)).toBe("Nov 21");
     expect(formatUpdatedAt(new Date(2025, 9, 21, 9), now)).toBe("Oct 21, 2025");
+    expect(formatUpdatedAt(new Date(2027, 10, 21, 9), now)).toBe(
+      "Nov 21, 2027",
+    );
     expect(formatUpdatedAt("not a date", now)).toBe("—");
+
+    const zhTranslation = {
+      catalog: undefined,
+      language: "zh-CN" as const,
+      t: translate,
+    };
+    expect(formatUpdatedAt(now - 2 * 3_600_000, now, zhTranslation)).toBe(
+      "2\u5c0f\u65f6\u524d",
+    );
+    expect(formatUpdatedAt(now + 7 * 3_600_000, now, zhTranslation)).toBe(
+      "7\u5c0f\u65f6\u540e",
+    );
   });
 });

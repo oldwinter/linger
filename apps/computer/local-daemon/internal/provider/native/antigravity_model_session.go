@@ -383,6 +383,12 @@ func startAntigravityModelSession(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if runtime.Model != "" && runtime.Model != antigravityDefaultModel && !ValidAntigravityModelID(runtime.Model) {
+		return nil, &AntigravityModelFailureError{
+			FailureCode: "model_not_offered",
+			Message:     FormatAntigravityModelNotOffered(runtime.Model, nil),
+		}
+	}
 	program, err := antigravityResolveProgram(runtime.Executable)
 	if err != nil {
 		return nil, err
@@ -580,6 +586,9 @@ func (s *antigravityModelSession) failureError(ctx context.Context, resultErr st
 		return context.Cause(ctx)
 	}
 	code, message, diag := antigravityPrintErrorFailure(resultErr, s.proc.stderr.text(), s.proc.stderr.sawAuthPrompt())
+	if code == "model_not_offered" {
+		message = FormatAntigravityModelNotOffered(s.model, nil)
+	}
 	if message == "" {
 		if ioErr != nil {
 			message = "Antigravity session failed: " + ioErr.Error()

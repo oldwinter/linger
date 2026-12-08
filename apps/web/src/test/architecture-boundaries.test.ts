@@ -13,6 +13,8 @@ const srcRoot = fileURLToPath(new URL("../", import.meta.url));
 const LEGACY_FEATURE_CSS_FILES = new Set([
   "components/knowledge-document.css",
   "components/read-only-blocknote-document.css",
+  // Upstream lazy-loaded Desktop updater sheet (only imported inside Desktop builds).
+  "features/desktop-update/desktop-update.css",
   "features/memory/meeting-page.css",
   "features/memory/wiki-knowledge-graph.css",
   "features/rooms/agent-creation-progress.module.css",

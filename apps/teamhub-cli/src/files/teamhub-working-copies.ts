@@ -71,6 +71,106 @@ export interface TeamHubFileBackend {
 
 type PublicationResult = TeamHubFileBase & { unchanged: boolean };
 
+async function installDownloadedContent(input: {
+  readonly filePath: string;
+  readonly downloaded: TeamHubFileBase & { content: Uint8Array };
+  readonly format?: "markdown" | "html" | "blocks";
+  readonly raw: boolean;
+  readonly currentSha256: string | null;
+  readonly files: TeamHubWorkspaceFiles;
+}): Promise<TeamHubFileBase> {
+  verifyContent(input.downloaded.content, input.downloaded.sha256);
+  if (!isBase(input.downloaded)) throw stateError();
+  let content = input.downloaded.content;
+  if (
+    !input.raw &&
+    (input.format === undefined || input.format === "markdown") &&
+    /\.(md|markdown)$/iu.test(input.downloaded.name)
+  ) {
+    const extracted = imageOperation(() =>
+      extractDocumentImages({
+        filePath: input.filePath,
+        content,
+        sha256: input.downloaded.sha256,
+        sizeBytes: content.length,
+      }),
+    );
+    await mapConcurrent([...extracted.files], async ([relative, image]) => {
+      const imagePath = path.posix.join(
+        path.posix.dirname(input.filePath),
+        relative,
+      );
+      const existing = await input.files.inspect(imagePath);
+      if (existing && existing.sha256 !== sha(image))
+        throw new TeamHubFileError(
+          "file_exists",
+          "Downloaded image path has local changes; preserve or move it before retrying",
+        );
+      if (!existing) {
+        try {
+          await input.files.install(imagePath, image, null);
+        } catch (error) {
+          // Two files may share an extracted image. Accept only identical
+          // bytes installed by the other operation, never overwrite edits.
+          if (
+            !(error instanceof TeamHubFileError) ||
+            error.code !== "file_changed" ||
+            (await input.files.inspect(imagePath))?.sha256 !== sha(image)
+          )
+            throw error;
+        }
+      }
+    });
+    content = extracted.content;
+  }
+  const base = {
+    ...baseOnly(input.downloaded),
+    format: input.format ?? "markdown",
+    sha256: sha(content),
+  };
+  await input.files.install(input.filePath, content, input.currentSha256);
+  const installed = await input.files.inspect(input.filePath);
+  if (!installed || installed.sha256 !== base.sha256) {
+    throw new TeamHubFileError(
+      "file_changed",
+      "Downloaded file changed before its base could be recorded",
+    );
+  }
+  return base;
+}
+
+/**
+ * Stateless read-only Document export. Downloads, verifies SHA-256, extracts
+ * embedded images when applicable, and installs atomically without reading or
+ * writing `.teamhub` working-copy state.
+ */
+export async function exportReadOnlyDocument(input: {
+  readonly name: string;
+  readonly targetPath: string;
+  readonly format?: "markdown" | "html" | "blocks";
+  readonly raw?: boolean;
+  readonly files: TeamHubWorkspaceFiles;
+  readonly backend: TeamHubFileBackend;
+}): Promise<TeamHubFileBase> {
+  const filePath = input.files.normalize(input.targetPath);
+  const current = await input.files.inspect(filePath);
+  if (current) {
+    throw new TeamHubFileError(
+      "file_exists",
+      "Local file has changes; preserve or move it before retrying",
+    );
+  }
+  const downloaded = await input.backend.download(input.name, input.format);
+  return installDownloadedContent({
+    filePath,
+    downloaded,
+    format: input.format,
+    raw: input.raw === true,
+    currentSha256: null,
+    files: input.files,
+  });
+}
+
 // One signed record per working-copy path holds the base it was downloaded
 // from. It records file identity, never access rights: TeamHub rechecks
 // authorization and CAS when it commits a replacement, and a lost response
@@ -103,6 +203,9 @@ export class TeamHubWorkingCopies {
     targetPath: string,
     format?: "markdown" | "html" | "blocks",
     raw = false,
+    options?: {
+      readonly ignoreReceiptWriteError?: (error: unknown) => boolean;
+    },
   ): Promise<TeamHubFileBase> {
     const filePath = this.#files.normalize(targetPath);
     const current = await this.#files.inspect(filePath);
@@ -114,64 +217,21 @@ export class TeamHubWorkingCopies {
       );
     }
     const downloaded = await this.#backend.download(name, format);
-    verifyContent(downloaded.content, downloaded.sha256);
-    if (!isBase(downloaded)) throw stateError();
-    let content = downloaded.content;
-    if (
-      !raw &&
-      (format === undefined || format === "markdown") &&
-      /\.(md|markdown)$/iu.test(downloaded.name)
-    ) {
-      const extracted = imageOperation(() =>
-        extractDocumentImages({
-          filePath,
-          content,
-          sha256: downloaded.sha256,
-          sizeBytes: content.length,
-        }),
-      );
-      await mapConcurrent([...extracted.files], async ([relative, image]) => {
-        const imagePath = path.posix.join(
-          path.posix.dirname(filePath),
-          relative,
-        );
-        const existing = await this.#files.inspect(imagePath);
-        if (existing && existing.sha256 !== sha(image))
-          throw new TeamHubFileError(
-            "file_exists",
-            "Downloaded image path has local changes; preserve or move it before retrying",
-          );
-        if (!existing) {
-          try {
-            await this.#files.install(imagePath, image, null);
-          } catch (error) {
-            // Two files may share an extracted image. Accept only identical
-            // bytes installed by the other operation, never overwrite edits.
-            if (
-              !(error instanceof TeamHubFileError) ||
-              error.code !== "file_changed" ||
-              (await this.#files.inspect(imagePath))?.sha256 !== sha(image)
-            )
-              throw error;
-          }
-        }
-      });
-      content = extracted.content;
+    const base = await installDownloadedContent({
+      filePath,
+      downloaded,
+      format,
+      raw,
+      currentSha256: current?.sha256 ?? null,
+      files: this.#files,
+    });
+    try {
+      await this.#writeBase(filePath, base);
+    } catch (error) {
+      if (!options?.ignoreReceiptWriteError?.(error)) {
+        throw error;
+      }
     }
-    const base = {
-      ...baseOnly(downloaded),
-      format: format ?? "markdown",
-      sha256: sha(content),
-    };
-    await this.#files.install(filePath, content, current?.sha256 ?? null);
-    const installed = await this.#files.inspect(filePath);
-    if (!installed || installed.sha256 !== base.sha256) {
-      throw new TeamHubFileError(
-        "file_changed",
-        "Downloaded file changed before its base could be recorded",
-      );
-    }
-    await this.#writeBase(filePath, base);
     return base;
   }
 

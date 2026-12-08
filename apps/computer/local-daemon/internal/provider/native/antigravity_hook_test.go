@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
@@ -484,5 +488,353 @@ func TestAntigravityHooksDocumentIncludesPreToolUseOnAllPlatformsAndWildcardForS
 	// Sealed hooks.json must reject direct writes (both Unix 0400 and Windows read-only DACL).
 	if writeErr := os.WriteFile(hooksPath, []byte(`{}`), 0o600); writeErr == nil {
 		t.Fatalf("expected sealed hooks.json %q to reject writes", hooksPath)
+	}
+}
+
+func TestAntigravityHookEndpointMatchesChildConversationsAndSuppressesDuplicateUnmatched(t *testing.T) {
+	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	root := t.TempDir()
+	storeRoot := filepath.Join(root, "runtime-home", "gemini", "antigravity-cli")
+	if err := os.MkdirAll(storeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	workspaceA := filepath.Join(root, "ws-a")
+	workspaceB := filepath.Join(root, "ws-b")
+	for _, dir := range []string{workspaceA, workspaceB} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var parentEvents, childEvents []string
+	var evMu sync.Mutex
+	unregParent := ep.RegisterWithScope(
+		"Parent-Sess-1",
+		func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
+			evMu.Lock()
+			parentEvents = append(parentEvents, req.HookEventName+":"+req.ConversationID)
+			evMu.Unlock()
+			if req.HookEventName == "PreToolUse" {
+				return AntigravityHookResponse{Decision: "allow"}
+			}
+			if req.HookEventName == "PreInvocation" {
+				return AntigravityHookResponse{InjectSteps: []AntigravityInjectStep{{UserMessage: "parent-steer"}}}
+			}
+			return AntigravityHookResponse{Decision: "continue", Reason: "parent-stop-hook"}
+		},
+		antigravityHookScope{
+			isolatedStoreRoot: storeRoot,
+			workspaceDir:      workspaceA,
+			childHandler: func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
+				evMu.Lock()
+				childEvents = append(childEvents, req.HookEventName+":"+req.ConversationID)
+				evMu.Unlock()
+				if req.HookEventName == "PreToolUse" {
+					if req.ToolCall != nil && req.ToolCall.Args["CommandLine"] == "blocked" {
+						return AntigravityHookResponse{Decision: "deny", Reason: "policy blocked"}
+					}
+					return AntigravityHookResponse{Decision: "allow"}
+				}
+				return AntigravityHookResponse{}
+			},
+		},
+	)
+	defer unregParent()
+
+	runHook := func(payload map[string]any, isPreToolUse bool) AntigravityHookResponse {
+		t.Helper()
+		raw, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		target := ep.URL()
+		if isPreToolUse {
+			target += "?event=PreToolUse"
+		}
+		var out, errBuf bytes.Buffer
+		if code := AntigravityRunHook(bytes.NewReader(raw), &out, &errBuf, target); code != 0 {
+			t.Fatalf("AntigravityRunHook code=%d out=%q", code, out.String())
+		}
+		var resp AntigravityHookResponse
+		if unmarshalErr := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); unmarshalErr != nil {
+			t.Fatalf("invalid JSON response %q: %v", out.String(), unmarshalErr)
+		}
+		return resp
+	}
+
+	// 1. Direct parent match normalizes UUID casing and delivers steer/StopHook.
+	resp := runHook(map[string]any{"hookEventName": "PreInvocation", "conversationId": "parent-sess-1"}, false)
+	if len(resp.InjectSteps) != 1 || resp.InjectSteps[0].UserMessage != "parent-steer" {
+		t.Fatalf("parent PreInvocation resp=%+v", resp)
+	}
+
+	// 2. Child conversation matched via isolated storeRoot (even before transcript file exists on disk).
+	childTranscript := filepath.Join(storeRoot, "brain", "child-store-1", ".system_generated", "logs", "transcript.jsonl")
+	resp = runHook(map[string]any{
+		"hookEventName":  "PreInvocation",
+		"conversationId": "child-store-1",
+		"transcriptPath": childTranscript,
+	}, false)
+	if len(resp.InjectSteps) != 0 {
+		t.Fatalf("child PreInvocation must not receive parent steers: %+v", resp)
+	}
+	// Cached child binding routes subsequent PreToolUse (enforcing policy) and Stop without consuming parent StopHook.
+	resp = runHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "child-store-1",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "go test ./..."}},
+	}, true)
+	if resp.Decision != "allow" {
+		t.Fatalf("child allowed PreToolUse resp=%+v, want allow", resp)
+	}
+	resp = runHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "child-store-1",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "blocked"}},
+	}, true)
+	if resp.Decision != "deny" {
+		t.Fatalf("child denied PreToolUse resp=%+v, want deny", resp)
+	}
+	resp = runHook(map[string]any{"hookEventName": "Stop", "conversationId": "child-store-1"}, false)
+	if resp.Decision != "" {
+		t.Fatalf("child Stop must not invoke parent StopHook: %+v", resp)
+	}
+
+	// 3. Child conversation matched via explicit parentConversationId (including grandchild chaining).
+	resp = runHook(map[string]any{
+		"hookEventName":        "PreToolUse",
+		"conversationId":       "child-by-parent",
+		"parentConversationId": "parent-sess-1",
+		"toolCall":             map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "echo ok"}},
+	}, true)
+	if resp.Decision != "allow" {
+		t.Fatalf("parentConversationId child resp=%+v, want allow", resp)
+	}
+	resp = runHook(map[string]any{
+		"hookEventName":        "PreToolUse",
+		"conversationId":       "grandchild-by-parent",
+		"parentConversationId": "child-by-parent",
+		"toolCall":             map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "echo ok"}},
+	}, true)
+	if resp.Decision != "allow" {
+		t.Fatalf("grandchild resp=%+v, want allow", resp)
+	}
+
+	// 4. Child conversation matched via unique workspace directory (ignoring shared hook dir).
+	resp = runHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "child-by-ws",
+		"workspacePaths": []string{ep.Dir(), workspaceA},
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "pwd"}},
+	}, true)
+	if resp.Decision != "allow" {
+		t.Fatalf("unique workspace child resp=%+v, want allow", resp)
+	}
+
+	// 5. Ambiguous workspace (two active turns sharing workspaceA) must fail closed on PreToolUse.
+	unregOther := ep.RegisterWithScope("other-sess", func(_ context.Context, _ AntigravityHookRequest) AntigravityHookResponse {
+		return AntigravityHookResponse{Decision: "allow"}
+	}, antigravityHookScope{workspaceDir: workspaceA})
+	resp = runHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "ambiguous-child",
+		"cwd":            workspaceA,
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "ls"}},
+	}, true)
+	if resp.Decision != "deny" {
+		t.Fatalf("ambiguous workspace PreToolUse must fail closed, got %+v", resp)
+	}
+	unregOther()
+
+	// 6. Unregistering parent detaches cached child bindings (fail-closed) and logs late hooks at Debug (no WARN).
+	unregParent()
+	resp = runHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "child-store-1",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "ls"}},
+	}, true)
+	if resp.Decision != "deny" {
+		t.Fatalf("detached child PreToolUse must fail closed, got %+v", resp)
+	}
+	_ = runHook(map[string]any{"hookEventName": "Stop", "conversationId": "child-store-1"}, false)
+
+	// 7. Repeated unmatched hooks for the same unknown conversation warn once (no log flood).
+	for range 5 {
+		_ = runHook(map[string]any{"hookEventName": "PreInvocation", "conversationId": "stray-conv-99"}, false)
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "antigravity.hook.matched") {
+		t.Fatalf("expected antigravity.hook.matched INFO log:\n%s", logs)
+	}
+	if strings.Contains(logs, "conversation_id=child-store-1") && strings.Contains(logs, "antigravity.hook.unmatched") {
+		for _, line := range strings.Split(logs, "\n") {
+			if strings.Contains(line, "antigravity.hook.unmatched") && strings.Contains(line, "child-store-1") {
+				t.Fatalf("late hook after unregister logged WARN: %s", line)
+			}
+		}
+	}
+	if got := strings.Count(logs, "conversation_id=stray-conv-99"); got != 1 {
+		t.Fatalf("stray-conv-99 WARN count=%d, want 1 (deduplicated):\n%s", got, logs)
+	}
+	evMu.Lock()
+	defer evMu.Unlock()
+	if len(parentEvents) != 1 || len(childEvents) != 7 {
+		t.Fatalf("parentEvents=%v childEvents=%v", parentEvents, childEvents)
+	}
+}
+
+type lockedTestWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedTestWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func TestAntigravityTurnChildHookPolicyIsolation(t *testing.T) {
+	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+
+	runtimeHome := t.TempDir()
+	workspaceDir := t.TempDir()
+	storeRoot := localworkspace.AntigravityAppDataDir(runtimeHome)
+	if err := os.MkdirAll(storeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	stopHookCalls := 0
+	turn := &antigravityTurn{
+		runCtx: t.Context(),
+		proc:   &acpProcess{sessionID: "parent-turn-1"},
+		spec: RunSpec{
+			Dir:           workspaceDir,
+			RuntimeHome:   runtimeHome,
+			ShellTextHook: "/bin/daemon",
+			StopHook: func(context.Context, StopHookRequest) StopHookDecision {
+				stopHookCalls++
+				return StopHookDecision{Action: "block", Reason: "keep going"}
+			},
+		},
+		phase: "running",
+		tools: map[string]BackgroundTool{},
+		steers: []*antigravitySteer{{
+			text: "steer parent only",
+			done: make(chan error, 1),
+		}},
+	}
+	unreg := ep.RegisterWithScope("parent-turn-1", turn.onHook, antigravityHookScope{
+		isolatedStoreRoot: storeRoot,
+		workspaceDir:      workspaceDir,
+		childHandler:      turn.onChildHook,
+	})
+	defer unreg()
+
+	postHook := func(payload map[string]any, isPreToolUse bool) AntigravityHookResponse {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		target := ep.URL()
+		if isPreToolUse {
+			target += "?event=PreToolUse"
+		}
+		var out, errBuf bytes.Buffer
+		if code := AntigravityRunHook(bytes.NewReader(raw), &out, &errBuf, target); code != 0 {
+			t.Fatalf("AntigravityRunHook exit=%d out=%q", code, out.String())
+		}
+		var resp AntigravityHookResponse
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("unmarshal %q: %v", out.String(), err)
+		}
+		return resp
+	}
+
+	childTranscript := filepath.Join(storeRoot, "brain", "subagent-1", ".system_generated", "logs", "transcript.jsonl")
+	// Child PreInvocation must not drain parent's queued steer.
+	if resp := postHook(map[string]any{
+		"hookEventName":  "PreInvocation",
+		"conversationId": "subagent-1",
+		"transcriptPath": childTranscript,
+	}, false); len(resp.InjectSteps) != 0 {
+		t.Fatalf("child PreInvocation stole parent steer: %+v", resp)
+	}
+	if len(turn.steers) != 1 {
+		t.Fatalf("parent steers len=%d, want 1", len(turn.steers))
+	}
+	// Child PreToolUse allows benign commands and enforces ShellTextHook on POSIX.
+	if resp := postHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "subagent-1",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "go version"}},
+	}, true); resp.Decision != "allow" {
+		t.Fatalf("child safe run_command=%+v, want allow", resp)
+	}
+	if runtime.GOOS != "windows" {
+		if resp := postHook(map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": "subagent-1",
+			"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": `teamhub message send --content "$180"`}},
+		}, true); resp.Decision != "deny" {
+			t.Fatalf("child shell-rewritten run_command=%+v, want deny", resp)
+		}
+	}
+	// Read-only sweep mode denies mutating commands from child conversations too.
+	turn.spec.PermissionReviewer = &permission.Reviewer{
+		Mode: permission.PolicyModeReadOnlySweep,
+		Environment: permission.Environment{
+			Workspace:  workspaceDir,
+			PolicyMode: permission.PolicyModeReadOnlySweep,
+		},
+	}
+	if resp := postHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "subagent-1",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "rm -rf /tmp/should-block"}},
+	}, true); resp.Decision != "deny" {
+		t.Fatalf("child read_only_sweep mutating command=%+v, want deny", resp)
+	}
+	turn.spec.PermissionReviewer = nil
+	// Child Stop must not trigger parent's StopHook.
+	fullyIdle := true
+	if resp := postHook(map[string]any{
+		"hookEventName":  "Stop",
+		"conversationId": "subagent-1",
+		"fullyIdle":      fullyIdle,
+	}, false); resp.Decision != "" || stopHookCalls != 0 {
+		t.Fatalf("child Stop triggered parent StopHook: resp=%+v calls=%d", resp, stopHookCalls)
+	}
+	// Parent PreInvocation still receives its own steer.
+	if resp := postHook(map[string]any{
+		"hookEventName":  "PreInvocation",
+		"conversationId": "parent-turn-1",
+	}, false); len(resp.InjectSteps) != 1 || resp.InjectSteps[0].UserMessage != "steer parent only" {
+		t.Fatalf("parent PreInvocation did not receive steer: %+v", resp)
+	}
+	// Compaction turn denies child PreToolUse too.
+	turn.compaction = true
+	if resp := postHook(map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": "subagent-1",
+		"toolCall":       map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "go version"}},
+	}, true); resp.Decision != "deny" {
+		t.Fatalf("compaction child PreToolUse=%+v, want deny", resp)
 	}
 }

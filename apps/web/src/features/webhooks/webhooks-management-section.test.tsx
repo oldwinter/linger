@@ -13,6 +13,8 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -465,5 +467,162 @@ describe("WebhooksManagementSection", () => {
     });
 
     expect(setTimeoutSpy).not.toHaveBeenCalled();
+  });
+
+  it("handles null filters, unknown delivery statuses, localized zh-CN timestamps, narrow header stacking, and accessible chip remove targets", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const runtime = createTestTeamHubRuntime();
+      const recentTimestamp = new Date(
+        Date.now() - 2 * 3_600_000 - 30_000,
+      ).toISOString();
+      const nullFiltersEndpoint = makeEndpoint({
+        filters: null as never,
+        id: "wh_null_filters",
+        name: "Null Filters Hook",
+        tenant_id: runtime.seed.tenant.id,
+        updated_at: recentTimestamp,
+      });
+      const ruleEndpoint = makeEndpoint({
+        filters: {
+          where: [{ op: "eq", path: "action", value: "opened" }],
+        },
+        id: "wh_with_rules",
+        name: "Filtered Hook",
+        tenant_id: runtime.seed.tenant.id,
+        updated_at: recentTimestamp,
+      });
+      runtime.server
+        .on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+          items: [nullFiltersEndpoint, ruleEndpoint],
+        }))
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/webhooks/{hookId}/deliveries",
+          () => ({
+            items: [
+              makeDelivery({
+                id: "whd_unknown_enum",
+                received_at: recentTimestamp,
+                status: "dead_lettered" as never,
+                webhook_id: nullFiltersEndpoint.id,
+              }),
+              makeDelivery({
+                id: "whd_empty_enum",
+                received_at: recentTimestamp,
+                status: "" as never,
+                webhook_id: nullFiltersEndpoint.id,
+              }),
+            ],
+          }),
+        );
+
+      renderWebhooks(runtime);
+
+      const nullCard = await screen.findByTestId(
+        `webhook-card-${nullFiltersEndpoint.id}`,
+      );
+      expect(nullCard).toBeVisible();
+      expect(within(nullCard).getByText(/2\u5c0f\u65f6\u524d/u)).toBeVisible();
+      expect(within(nullCard).queryByText(/hours ago/i)).toBeNull();
+
+      // Header stacks vertically on narrow viewports (<640px).
+      const heading = screen.getByRole("heading", {
+        name: zhCN.webhooks.sectionTitle,
+      });
+      expect(heading.parentElement?.parentElement?.className).toContain(
+        "flex-col",
+      );
+      expect(heading.parentElement?.parentElement?.className).toContain(
+        "sm:flex-row",
+      );
+
+      // Filter chip remove button has expanded touch target classes.
+      const removeRuleButton = screen.getByRole("button", {
+        name: zhCN.webhooks.removeRule.replace("{path}", "action"),
+      });
+      expect(removeRuleButton.className).toContain("size-9");
+      expect(removeRuleButton.className).toContain("sm:size-7");
+
+      // Expand deliveries panel and verify unknown status fallback + zh-CN timestamp.
+      fireEvent.click(
+        screen.getByTestId(
+          `webhook-deliveries-toggle-${nullFiltersEndpoint.id}`,
+        ),
+      );
+      const deliveriesPanel = await screen.findByTestId(
+        `webhook-deliveries-${nullFiltersEndpoint.id}`,
+      );
+      expect(
+        await within(deliveriesPanel).findByText("dead_lettered"),
+      ).toBeVisible();
+      expect(
+        within(deliveriesPanel).getByText(zhCN.webhooks.deliveryStatusUnknown),
+      ).toBeVisible();
+      expect(
+        within(deliveriesPanel).getAllByText(/2\u5c0f\u65f6\u524d/u).length,
+      ).toBeGreaterThanOrEqual(1);
+      expect(within(deliveriesPanel).queryByText(/hours ago/i)).toBeNull();
+    } finally {
+      resetLanguageForTest();
+    }
+  });
+
+  it("confirms inline filter chip removal with a last-rule warning and enlarged hit target", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let endpoint = makeEndpoint({ tenant_id: runtime.seed.tenant.id });
+    const patchCalls = vi.fn();
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [endpoint],
+    }));
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      ({ body }) => {
+        patchCalls(body);
+        const patch = body as { filters?: WebhookEndpoint["filters"] };
+        endpoint = {
+          ...endpoint,
+          ...(patch.filters ? { filters: patch.filters } : {}),
+        };
+        return endpoint;
+      },
+    );
+
+    renderWebhooks(runtime);
+    expect(await screen.findByText("GitHub PR reviews")).toBeVisible();
+
+    const removeChipBtn = screen.getByRole("button", {
+      name: "Remove rule action",
+    });
+    expect(removeChipBtn).toHaveClass("size-9", "sm:size-7");
+
+    // Clicking the chip x button opens a ConfirmDialog warning that removing
+    // the last filter reverts the webhook to accepting all signed events.
+    fireEvent.click(removeChipBtn);
+    expect(patchCalls).not.toHaveBeenCalled();
+
+    const dialog = screen.getByRole("dialog", { name: "Remove filter rule?" });
+    expect(dialog).toHaveTextContent(/last filter rule/i);
+    expect(dialog).toHaveTextContent(/accepting all signed events/i);
+
+    // Canceling leaves the rule intact.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(patchCalls).not.toHaveBeenCalled();
+    expect(screen.getByText(/action = opened/)).toBeVisible();
+
+    // Confirming removes the rule.
+    fireEvent.click(removeChipBtn);
+    const secondDialog = screen.getByRole("dialog", {
+      name: "Remove filter rule?",
+    });
+    fireEvent.click(
+      within(secondDialog).getByRole("button", { name: "Remove rule" }),
+    );
+
+    await waitFor(() => expect(patchCalls).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/action = opened/)).toBeNull();
+    expect(screen.getByText("All signed events accepted")).toBeVisible();
   });
 });

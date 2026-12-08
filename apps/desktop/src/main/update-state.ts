@@ -114,22 +114,36 @@ export async function installDesktopUpdate({
   orchestrator,
   bundleUpdater,
   force = false,
+  userInitiated,
 }: {
   readonly updater: {
     state(): UpdateState;
-    install(options?: { readonly force?: boolean }): Promise<void>;
+    install(options?: {
+      readonly force?: boolean;
+      readonly userInitiated?: boolean;
+    }): Promise<void>;
     openDownloadPage(minShellVersion: string): Promise<void>;
   };
   readonly orchestrator?: {
     state(): OrchestratorState;
-    applyStaged(options?: { readonly force?: boolean }): Promise<boolean>;
+    applyStaged(options?: {
+      readonly force?: boolean;
+      readonly userInitiated?: boolean;
+    }): Promise<boolean>;
   };
   readonly bundleUpdater?: {
     state(): BundleUpdaterState;
   };
   readonly force?: boolean;
+  readonly userInitiated?: boolean;
 }): Promise<void> {
-  const opts = force ? { force: true } : undefined;
+  const opts =
+    force || userInitiated !== undefined
+      ? {
+          ...(force ? { force: true } : {}),
+          ...(userInitiated !== undefined ? { userInitiated } : {}),
+        }
+      : undefined;
   const shellKind = updater.state().kind;
   const shellOwnsInstall =
     shellKind === "available" ||
@@ -176,6 +190,47 @@ export function cancelWaitingDesktopUpdate({
   if (orchestrator?.state().kind === "waiting") {
     orchestrator.cancelWait?.();
   }
+}
+
+/** Cancels an active shell update check or download and removes its partial file. */
+export async function cancelDownloadingDesktopUpdate({
+  updater,
+}: {
+  readonly updater: {
+    state(): UpdateState;
+    cancelDownload?(): Promise<void>;
+  };
+}): Promise<void> {
+  const kind = updater.state().kind;
+  if (kind === "downloading" || kind === "checking") {
+    await updater.cancelDownload?.();
+  }
+}
+
+/** Opens the validated update release page in the system browser. */
+export async function openDesktopUpdateDownloadPage({
+  updater,
+  bundleUpdater,
+}: {
+  readonly updater: {
+    state(): UpdateState;
+    openDownloadPage?(version?: string): Promise<void>;
+  };
+  readonly bundleUpdater?: {
+    state(): BundleUpdaterState;
+  };
+}): Promise<void> {
+  const shellState = updater.state();
+  if ("version" in shellState) {
+    await updater.openDownloadPage?.(shellState.version);
+    return;
+  }
+  const bundleState = bundleUpdater?.state();
+  if (bundleState?.kind === "shell-required") {
+    await updater.openDownloadPage?.(bundleState.minShellVersion);
+    return;
+  }
+  await updater.openDownloadPage?.();
 }
 
 /** Projects a merged `DesktopUpdateState` to the tray menu's view model. */

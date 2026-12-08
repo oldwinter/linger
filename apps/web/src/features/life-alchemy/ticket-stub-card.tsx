@@ -32,6 +32,8 @@ export function sourceKindMessage(kind: LifeTicketSourceKind) {
       return m.sourceWorkItem;
     case "tracking_item":
       return m.sourceTrackingItem;
+    default:
+      return m.sourcePocketNote;
   }
 }
 
@@ -49,6 +51,8 @@ function stampKindMessage(kind: LifeTicketStampKind) {
       return m.stampArchive;
     case "spark":
       return m.stampSpark;
+    default:
+      return m.stampPaper;
   }
 }
 
@@ -85,28 +89,39 @@ function localizeTicketSubtitle(
   if (ticket.is_sample) {
     return t(m.subtitleSample);
   }
-  const s = ticket.stats_json;
-  const finished = s.tasks_resolved + s.tracking_done;
+  const s = ticket.stats_json ?? {
+    active_days: 0,
+    daily_reports: 0,
+    meetings: 0,
+    pocket_notes: 0,
+    tasks_resolved: 0,
+    tracking_done: 0,
+    weekly_reports: 0,
+  };
+  const subtitle = typeof ticket.subtitle === "string" ? ticket.subtitle : "";
+  const finished = (s.tasks_resolved ?? 0) + (s.tracking_done ?? 0);
   const total =
-    s.pocket_notes + s.meetings + finished + s.daily_reports + s.weekly_reports;
-  if (ticket.subtitle.startsWith("Quiet month on record.")) {
+    (s.pocket_notes ?? 0) +
+    (s.meetings ?? 0) +
+    finished +
+    (s.daily_reports ?? 0) +
+    (s.weekly_reports ?? 0);
+  if (subtitle.startsWith("Quiet month on record.")) {
     return t(m.subtitleBlank);
   }
-  if (
-    /^\d+ finished items across \d+ recorded days\.$/u.test(ticket.subtitle)
-  ) {
-    return t(m.subtitleSteadyClosure, { days: s.active_days, finished });
+  if (/^\d+ finished items across \d+ recorded days\.$/u.test(subtitle)) {
+    return t(m.subtitleSteadyClosure, { days: s.active_days ?? 0, finished });
   }
-  if (/^\d+ meetings paired with \d+ Pocket Notes\.$/u.test(ticket.subtitle)) {
+  if (/^\d+ meetings paired with \d+ Pocket Notes\.$/u.test(subtitle)) {
     return t(m.subtitleSharedRooms, {
-      meetings: s.meetings,
-      notes: s.pocket_notes,
+      meetings: s.meetings ?? 0,
+      notes: s.pocket_notes ?? 0,
     });
   }
-  if (/^\d+ Pocket Notes gathered over \d+ days\.$/u.test(ticket.subtitle)) {
+  if (/^\d+ Pocket Notes gathered over \d+ days\.$/u.test(subtitle)) {
     return t(m.subtitleMarginNotes, {
-      days: s.active_days,
-      notes: s.pocket_notes,
+      days: s.active_days ?? 0,
+      notes: s.pocket_notes ?? 0,
     });
   }
   if (
@@ -115,6 +130,32 @@ function localizeTicketSubtitle(
     return t(m.subtitleDefault, { days: s.active_days, total });
   }
   return ticket.subtitle;
+}
+
+function localizeSampleHighlightText(
+  isSample: boolean,
+  id: string,
+  text: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  if (!isSample) return text;
+  if (id === "hl_sample_01") return t(m.sampleHighlight1);
+  if (id === "hl_sample_02") return t(m.sampleHighlight2);
+  if (id === "hl_sample_03") return t(m.sampleHighlight3);
+  return text;
+}
+
+function localizeSampleFlippedNote(
+  ticket: LifeTicket,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  if (
+    ticket.is_sample &&
+    ticket.flipped_note.startsWith("Example back-of-stub reflection.")
+  ) {
+    return t(m.sampleFlippedNote);
+  }
+  return ticket.flipped_note;
 }
 
 export function TicketStubCard({
@@ -135,30 +176,49 @@ export function TicketStubCard({
   const { t } = useTranslation();
   const noteInputId = useId();
   const [flipped, setFlipped] = useState(false);
-  const [draftNote, setDraftNote] = useState(ticket.flipped_note);
-  const [draftStamp, setDraftStamp] = useState<LifeTicketStampKind>(
-    ticket.stamp_kind,
+  const [draftNoteOverride, setDraftNoteOverride] = useState<string | null>(
+    null,
   );
+  const [draftStampOverride, setDraftStampOverride] =
+    useState<LifeTicketStampKind | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [exporting, setExporting] = useState(false);
 
-  const monthCode = ticket.month_key.replace("-", ".");
+  const stats = ticket.stats_json ?? {
+    active_days: 0,
+    daily_reports: 0,
+    meetings: 0,
+    pocket_notes: 0,
+    tasks_resolved: 0,
+    tracking_done: 0,
+    weekly_reports: 0,
+  };
+  const highlights = Array.isArray(ticket.highlights) ? ticket.highlights : [];
+  const baseFlippedNote =
+    typeof ticket.flipped_note === "string" ? ticket.flipped_note : "";
+  const draftNote = draftNoteOverride ?? baseFlippedNote;
+  const draftStamp = draftStampOverride ?? ticket.stamp_kind;
+  const isDirty =
+    !ticket.is_sample &&
+    (draftNote !== baseFlippedNote || draftStamp !== ticket.stamp_kind);
+
+  const monthCode = (ticket.month_key ?? "").replace("-", ".");
   const finishedTotal =
-    ticket.stats_json.tasks_resolved + ticket.stats_json.tracking_done;
-  const recapsTotal =
-    ticket.stats_json.daily_reports + ticket.stats_json.weekly_reports;
-  const generatedDay = ticket.generated_at.slice(0, 10);
+    (stats.tasks_resolved ?? 0) + (stats.tracking_done ?? 0);
+  const recapsTotal = (stats.daily_reports ?? 0) + (stats.weekly_reports ?? 0);
+  const generatedDay = (ticket.generated_at ?? "").slice(0, 10);
   const displayTitle = localizeTicketTitle(ticket, t);
   const displaySubtitle = localizeTicketSubtitle(ticket, t);
+  const displayFlippedNote = localizeSampleFlippedNote(ticket, t);
+  const displayHighlights = highlights.map((item) => ({
+    ...item,
+    text: localizeSampleHighlightText(ticket.is_sample, item.id, item.text, t),
+  }));
 
   function handleToggleFlip() {
     setSaveError(null);
     setSaveSuccess(false);
-    if (!flipped) {
-      setDraftNote(ticket.flipped_note);
-      setDraftStamp(ticket.stamp_kind);
-    }
     setFlipped((prev) => !prev);
   }
 
@@ -172,6 +232,8 @@ export function TicketStubCard({
         stampKind: draftStamp,
         ticketId: ticket.id,
       });
+      setDraftNoteOverride(null);
+      setDraftStampOverride(null);
       setSaveSuccess(true);
     } catch (error) {
       setSaveError(
@@ -192,6 +254,8 @@ export function TicketStubCard({
       const blob = await renderTicketStubPngBlob(
         {
           ...ticket,
+          flipped_note: displayFlippedNote,
+          highlights: displayHighlights,
           subtitle: displaySubtitle,
           title: displayTitle,
         },
@@ -287,15 +351,15 @@ export function TicketStubCard({
           <dl className="life-alchemy-stats-grid tabular-nums">
             <div>
               <dt>{t(m.statActiveDays)}</dt>
-              <dd>{ticket.stats_json.active_days}</dd>
+              <dd>{stats.active_days ?? 0}</dd>
             </div>
             <div>
               <dt>{t(m.statPocketNotes)}</dt>
-              <dd>{ticket.stats_json.pocket_notes}</dd>
+              <dd>{stats.pocket_notes ?? 0}</dd>
             </div>
             <div>
               <dt>{t(m.statMeetings)}</dt>
-              <dd>{ticket.stats_json.meetings}</dd>
+              <dd>{stats.meetings ?? 0}</dd>
             </div>
             <div>
               <dt>{t(m.statFinished)}</dt>
@@ -314,14 +378,20 @@ export function TicketStubCard({
                 </span>
               ) : null}
             </div>
-            {ticket.highlights.length === 0 ? (
+            {highlights.length === 0 ? (
               <p className="life-alchemy-empty-lines mt-2">
                 {t(m.emptyHighlights)}
               </p>
             ) : (
               <ul className="mt-2.5 space-y-2.5">
-                {ticket.highlights.slice(0, 6).map((item) => (
-                  <li className="life-alchemy-highlight-row" key={item.id}>
+                {displayHighlights.slice(0, 6).map((item, index) => (
+                  <li
+                    className="life-alchemy-highlight-row"
+                    key={
+                      item.id ||
+                      `${item.source_kind}-${item.source_date}-${String(index)}`
+                    }
+                  >
                     <div className="life-alchemy-highlight-meta tabular-nums">
                       <time dateTime={item.source_date}>
                         {item.source_date}
@@ -336,12 +406,12 @@ export function TicketStubCard({
             )}
           </div>
 
-          {ticket.flipped_note ? (
+          {displayFlippedNote ? (
             <blockquote className="life-alchemy-note-preview">
               <span className="life-alchemy-section-kicker">
                 {t(m.reflectionLabel)}
               </span>
-              <p className="mt-1">{ticket.flipped_note}</p>
+              <p className="mt-1">{displayFlippedNote}</p>
             </blockquote>
           ) : null}
         </div>
@@ -376,7 +446,13 @@ export function TicketStubCard({
                     className={`life-alchemy-stamp-option ${selected ? "is-selected" : ""}`}
                     disabled={ticket.is_sample}
                     key={kind}
-                    onClick={() => setDraftStamp(kind)}
+                    onClick={() => {
+                      setDraftStampOverride(
+                        kind === ticket.stamp_kind ? null : kind,
+                      );
+                      setSaveSuccess(false);
+                      setSaveError(null);
+                    }}
                     type="button"
                   >
                     <StampEmblem kind={kind} size={26} />
@@ -408,7 +484,10 @@ export function TicketStubCard({
               id={noteInputId}
               maxLength={MAX_REFLECTION_LENGTH}
               onChange={(event) => {
-                setDraftNote(event.target.value);
+                const nextValue = event.target.value;
+                setDraftNoteOverride(
+                  nextValue === ticket.flipped_note ? null : nextValue,
+                );
                 setSaveSuccess(false);
                 setSaveError(null);
               }}
@@ -465,9 +544,22 @@ export function TicketStubCard({
             aria-pressed={flipped}
             className="life-alchemy-btn life-alchemy-btn--ghost"
             onClick={handleToggleFlip}
+            title={!flipped && isDirty ? t(m.unsavedDraftIndicator) : undefined}
             type="button"
           >
-            {flipped ? t(m.flipToFront) : t(m.flipToBack)}
+            <span>{flipped ? t(m.flipToFront) : t(m.flipToBack)}</span>
+            {!flipped && isDirty ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="life-alchemy-unsaved-dot"
+                  data-testid="ticket-unsaved-dot"
+                />
+                <span className="sr-only">
+                  {` (${t(m.unsavedDraftIndicator)})`}
+                </span>
+              </>
+            ) : null}
           </button>
         </div>
       </footer>

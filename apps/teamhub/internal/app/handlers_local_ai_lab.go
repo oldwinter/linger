@@ -19,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 const (
@@ -168,6 +169,190 @@ func (a *App) setLocalComputerComputeMeshGameMode(c *gin.Context) {
 	})
 }
 
+func (a *App) getLocalComputerMultimodalStatus(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	view := httpapi.LocalMultimodalStatusView{
+		ComputerId: computer.ComputerID,
+		Online:     online,
+		Available:  false,
+	}
+	if online {
+		if raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "local_media_status", nil); err == nil {
+			view = projectLocalMultimodalStatusView(computer.ComputerID, true, raw)
+		}
+	}
+
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func projectLocalMultimodalStatusView(
+	computerID string,
+	online bool,
+	raw map[string]any,
+) httpapi.LocalMultimodalStatusView {
+	view := httpapi.LocalMultimodalStatusView{
+		ComputerId: computerID,
+		Online:     online,
+		Available:  localAiBool(raw, "available"),
+	}
+	if !view.Available {
+		return view
+	}
+
+	img := &httpapi.LocalMultimodalImageStatus{
+		Installed:   localAiBool(raw, "installed"),
+		Running:     localAiBool(raw, "running"),
+		Attached:    localAiBool(raw, "attached"),
+		ActiveModel: localAiOptString(raw, "active_model", 128),
+	}
+	if ttl, ok := localAiOptNonNegInt(raw, "idle_ttl_seconds"); ok {
+		img.IdleTtlSeconds = &ttl
+	}
+	if presets := localAiBoolMap(raw, "preset_availability"); len(presets) > 0 {
+		img.PresetAvailability = &presets
+	}
+	view.Image = img
+
+	if rawVideo, ok := raw["video"].(map[string]any); ok {
+		view.Video = &httpapi.LocalMultimodalVideoStatus{
+			Installed:   localAiBool(rawVideo, "installed"),
+			Running:     localAiBool(rawVideo, "running"),
+			Attached:    localAiBool(rawVideo, "attached"),
+			ActiveModel: localAiOptString(rawVideo, "active_model", 128),
+		}
+	}
+
+	if rawArbiter, ok := raw["arbiter"].(map[string]any); ok {
+		arb := &httpapi.LocalMultimodalArbiterStatus{
+			SafeBudgetBytes:       localAiNonNegInt64(rawArbiter, "safe_budget_bytes"),
+			HostTotalMemoryBytes:  localAiNonNegInt64(rawArbiter, "host_total_memory_bytes"),
+			PinnedBytes:           localAiNonNegInt64(rawArbiter, "pinned_bytes"),
+			LoadedLlmBytes:        localAiNonNegInt64(rawArbiter, "loaded_llm_bytes"),
+			ActiveMultimodalBytes: localAiNonNegInt64(rawArbiter, "active_multimodal_bytes"),
+			YieldedToModality:     localAiOptString(rawArbiter, "yielded_to_modality", 64),
+			YieldedModels:         localAiOptStringSlice(rawArbiter, "yielded_models", 64, 256),
+			ActiveLeases:          localAiNonNegInt(rawArbiter, "active_leases"),
+			ExclusiveActive:       localAiBool(rawArbiter, "exclusive_active"),
+			QueuedWaiters:         localAiNonNegInt(rawArbiter, "queued_waiters"),
+		}
+		view.Arbiter = arb
+	}
+
+	return view
+}
+
+func localAiBool(m map[string]any, key string) bool {
+	v, _ := m[key].(bool)
+	return v
+}
+
+func localAiNonNegInt64(m map[string]any, key string) int64 {
+	switch v := m[key].(type) {
+	case float64:
+		if v <= 0 {
+			return 0
+		}
+		return int64(v)
+	case int64:
+		if v <= 0 {
+			return 0
+		}
+		return v
+	case int:
+		if v <= 0 {
+			return 0
+		}
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func localAiNonNegInt(m map[string]any, key string) int {
+	return int(localAiNonNegInt64(m, key))
+}
+
+func localAiOptNonNegInt(m map[string]any, key string) (int, bool) {
+	if _, exists := m[key]; !exists || m[key] == nil {
+		return 0, false
+	}
+	return localAiNonNegInt(m, key), true
+}
+
+func localAiOptString(m map[string]any, key string, maxLen int) *string {
+	s, ok := m[key].(string)
+	if !ok {
+		return nil
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	if maxLen > 0 && len(s) > maxLen {
+		s = s[:maxLen]
+	}
+	return &s
+}
+
+func localAiOptStringSlice(m map[string]any, key string, maxItems, maxLen int) *[]string {
+	raw, ok := m[key].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(raw), maxItems))
+	for _, entry := range raw {
+		if len(out) >= maxItems {
+			break
+		}
+		s, ok := entry.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if maxLen > 0 && len(s) > maxLen {
+			s = s[:maxLen]
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return &out
+}
+
+func localAiBoolMap(m map[string]any, key string) map[string]bool {
+	raw, ok := m[key].(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(raw))
+	for k, v := range raw {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" {
+			continue
+		}
+		if b, ok := v.(bool); ok {
+			out[trimmed] = b
+		}
+	}
+	return out
+}
+
 func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
@@ -213,6 +398,9 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 			}
 			if models, exists := routerSnap["pricing_models"]; exists {
 				overview["pricing_models"] = models
+			}
+			if avail, exists := routerSnap["runtime_availability"]; exists {
+				overview["runtime_availability"] = avail
 			}
 		}
 	}

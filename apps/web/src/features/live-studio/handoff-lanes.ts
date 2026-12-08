@@ -237,7 +237,28 @@ export function cycleHandoffLaneMode(
 }
 
 /**
- * Computes a dual-layer 2.5D aerial Bézier curve PLUS its projected flat floor
+ * Computes deterministic fallback coordinates for an Agent card inside an
+ * N-column responsive grid when DOM bounds are unavailable (e.g. SSR or jsdom).
+ */
+export function computeGridFallbackPoint(
+  index: number,
+  total: number,
+  cols: number,
+  stageWidth: number,
+  stageHeight: number,
+): HandoffPoint {
+  const effectiveCols = Math.max(1, Math.min(cols, Math.max(1, total)));
+  const rows = Math.max(1, Math.ceil(Math.max(1, total) / effectiveCols));
+  const col = index % effectiveCols;
+  const row = Math.floor(index / effectiveCols);
+  return {
+    x: ((col + 0.5) / effectiveCols) * stageWidth,
+    y: ((row + 0.44) / rows) * stageHeight,
+  };
+}
+
+/**
+ * Computes a dual-layer aerial Bézier curve PLUS its projected flat floor
  * shadow arc. Uses the directed perpendicular normal from `from -> to` so
  * reciprocal edges (`A -> B` and `B -> A`) split symmetrically to opposite
  * sides of the chord with zero visual overlap.
@@ -247,20 +268,26 @@ export function computeHandoffLaneGeometry(
   to: HandoffPoint,
   options: {
     readonly aerialLift?: number;
+    readonly anchorOffsetY?: number;
     readonly floorDropY?: number;
     readonly lateralOffset?: number;
+    readonly maxControlY?: number;
+    readonly minControlY?: number;
     readonly parallelIndex?: number;
   } = {},
 ): HandoffLaneGeometry {
   const {
     aerialLift = 72,
+    anchorOffsetY = 26,
     floorDropY = 66,
     lateralOffset = 34,
+    maxControlY,
+    minControlY,
     parallelIndex = 0,
   } = options;
 
-  const startY = from.y - 26;
-  const endY = to.y - 26;
+  const startY = from.y - anchorOffsetY;
+  const endY = to.y - anchorOffsetY;
   const dx = to.x - from.x;
   const dy = endY - startY;
   const len = Math.max(1, Math.hypot(dx, dy));
@@ -274,10 +301,17 @@ export function computeHandoffLaneGeometry(
   const midY = (startY + endY) * 0.5;
 
   // Lift smoothly into the aerial plane while preserving asymmetric split.
-  const lift = Math.min(aerialLift, Math.max(38, len * 0.22));
+  const lift = Math.min(aerialLift, Math.max(20, len * 0.22));
+  let controlY = midY + ny * splitMag - lift;
+  if (minControlY !== undefined) {
+    controlY = Math.max(minControlY, controlY);
+  }
+  if (maxControlY !== undefined) {
+    controlY = Math.min(maxControlY, controlY);
+  }
   const control: HandoffPoint = {
     x: midX + nx * splitMag,
-    y: midY + ny * splitMag - lift,
+    y: controlY,
   };
 
   const start: HandoffPoint = { x: from.x, y: startY };

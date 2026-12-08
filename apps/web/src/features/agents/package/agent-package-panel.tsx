@@ -101,11 +101,17 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
   const { client } = useTeamHubRuntime();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
-  const currentActorId = identityQuery.data?.actors.find(
+  const actors = Array.isArray(identityQuery.data?.actors)
+    ? identityQuery.data.actors
+    : [];
+  const currentActorId = actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;
-  const exportableAgents = (agentsQuery.data?.items ?? []).filter(
-    (agent) => !currentActorId || agent.created_by.id === currentActorId,
+  const agentItems = Array.isArray(agentsQuery.data?.items)
+    ? agentsQuery.data.items
+    : [];
+  const exportableAgents = agentItems.filter(
+    (agent) => !currentActorId || agent.created_by?.id === currentActorId,
   );
 
   const [selectedAgentId, setSelectedAgentId] = useState("");
@@ -593,31 +599,33 @@ function AgentPackageImportSection({
                 {t(m.trySandboxAction)}
               </Button>
             </div>
-            {preview.manifest.demo_prompts &&
-            preview.manifest.demo_prompts.length > 0 ? (
-              <div className="space-y-1">
-                <p className="text-[10px] font-medium text-muted-foreground">
-                  {t(m.blindBoxStarterHeading)}
-                </p>
-                <div className="flex flex-wrap gap-1">
-                  {preview.manifest.demo_prompts
-                    .slice(0, MAX_AGENT_PACKAGE_DEMO_PROMPTS)
-                    .map((prompt, idx) => (
-                      <button
-                        className="max-w-full rounded-full border border-border bg-muted/35 px-2.5 py-0.5 text-left text-[11px] text-foreground transition-colors hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]"
-                        key={`${prompt}-${idx}`}
-                        onClick={() => {
-                          setTrialInitialPrompt(prompt);
-                          setTrialOpen(true);
-                        }}
-                        type="button"
-                      >
-                        {prompt}
-                      </button>
-                    ))}
-                </div>
+            <div className="space-y-1">
+              <p className="text-[10px] font-medium text-muted-foreground">
+                {t(m.blindBoxStarterHeading)}
+              </p>
+              <div className="flex flex-wrap gap-1">
+                {(preview.manifest.demo_prompts &&
+                preview.manifest.demo_prompts.length > 0
+                  ? preview.manifest.demo_prompts.slice(
+                      0,
+                      MAX_AGENT_PACKAGE_DEMO_PROMPTS,
+                    )
+                  : [t(m.trialDefaultPrompt1), t(m.trialDefaultPrompt2)]
+                ).map((prompt, idx) => (
+                  <button
+                    className="max-w-full rounded-full border border-border bg-muted/35 px-2.5 py-0.5 text-left text-[11px] text-foreground transition-colors hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]"
+                    key={`${prompt}-${idx}`}
+                    onClick={() => {
+                      setTrialInitialPrompt(prompt);
+                      setTrialOpen(true);
+                    }}
+                    type="button"
+                  >
+                    {prompt}
+                  </button>
+                ))}
               </div>
-            ) : null}
+            </div>
           </div>
 
           {preview.plan.comes.length > 0 ? (

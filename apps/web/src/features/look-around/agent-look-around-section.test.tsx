@@ -1,6 +1,7 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -25,14 +26,16 @@ function renderSection(runtime = createTestTeamHubRuntime()) {
   return {
     runtime,
     ...render(
-      <QueryClientProvider client={queryClient}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <AgentLookAroundSection
-            agentId="actor-agent-codex"
-            tenantId="tenant-northstar"
-          />
-        </TeamHubRuntimeProvider>
-      </QueryClientProvider>,
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentLookAroundSection
+              agentId="actor-agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
     ),
   };
 }
@@ -471,9 +474,10 @@ describe("AgentLookAroundSection", () => {
     expect(patchSpy).not.toHaveBeenCalled();
 
     // Also validate custom interval when custom_hours preset is selected.
-    fireEvent.change(screen.getByLabelText("Cadence"), {
-      target: { value: "custom_hours" },
-    });
+    fireEvent.click(screen.getByRole("combobox", { name: "Cadence" }));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Custom interval" }),
+    );
     const interval = screen.getByLabelText("Interval (hours)");
     fireEvent.change(interval, { target: { value: "999" } });
     fireEvent.change(maxDuration, { target: { value: "300" } });
@@ -550,6 +554,96 @@ describe("AgentLookAroundSection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismissed" }));
     await waitFor(() =>
       expect(dismissSpy).toHaveBeenCalledWith("suggestion-undo"),
+    );
+  });
+
+  it("links promoted suggestions to their Work Item without leaking raw IDs and flushes pending dismiss on unmount", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const dismissSpy = vi.fn();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        ({ query }) => {
+          const status = query.get("status") ?? "open";
+          const all: Array<components["schemas"]["AgentLookAroundSuggestion"]> =
+            [
+              {
+                id: "suggestion-open",
+                agent_actor_id: "actor-agent-codex",
+                title: "Pending dismiss check",
+                summary: "Should flush when panel unmounts",
+                rationale: "",
+                category: "ci_failure",
+                priority: "high",
+                dedupe_key: "ci:unmount",
+                status: "open",
+                created_at: "2026-12-06T08:00:00Z",
+                updated_at: "2026-12-06T08:00:00Z",
+              },
+              {
+                id: "suggestion-promoted",
+                agent_actor_id: "actor-agent-codex",
+                title: "Already promoted item",
+                summary: "Loaded after page reload",
+                rationale: "",
+                category: "pr_review",
+                priority: "medium",
+                dedupe_key: "pr:promoted",
+                status: "promoted",
+                promoted_work_item_id: "wi_019abc1234567890",
+                created_at: "2026-12-06T07:00:00Z",
+                updated_at: "2026-12-06T07:00:00Z",
+              },
+            ];
+          return {
+            items:
+              status === "all"
+                ? all
+                : all.filter((entry) => entry.status === status),
+            active_count: 1,
+            max_active_suggestions: 5,
+            featured_suggestions_limit: 3,
+          };
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss",
+        ({ params }) => {
+          dismissSpy(params.suggestionId);
+          return {
+            id: params.suggestionId!,
+            status: "dismissed" as const,
+          };
+        },
+      );
+
+    const view = renderSection(runtime);
+    expect(await screen.findByText("Pending dismiss check")).toBeVisible();
+    // Priority and category badges use readable text-xs instead of text-[10px].
+    expect(screen.getByText("High").className).toContain("text-xs");
+    expect(screen.getByText("CI failure").className).toContain("text-xs");
+
+    fireEvent.click(screen.getByRole("button", { name: "Promoted" }));
+    const promotedLink = await screen.findByRole("link", {
+      name: "View Work Item",
+    });
+    expect(promotedLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/dashboard/wi_019abc1234567890",
+    );
+    expect(screen.queryByText(/wi_019abc1234567890/)).toBeNull();
+
+    // Switch back to Open, click Dismiss, then unmount before undo countdown expires.
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    expect(await screen.findByText("Pending dismiss check")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(dismissSpy).not.toHaveBeenCalled();
+
+    view.unmount();
+    await waitFor(() =>
+      expect(dismissSpy).toHaveBeenCalledWith("suggestion-open"),
     );
   });
 });

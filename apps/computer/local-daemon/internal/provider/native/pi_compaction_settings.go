@@ -90,6 +90,8 @@ func IsLocalPiCompactionModel(modelID string) bool {
 	if inner, ok := strings.CutPrefix(lower, "extgw-magpie/"); ok {
 		return strings.HasPrefix(inner, "omlx/") ||
 			strings.HasPrefix(inner, "o-mlx/") ||
+			strings.HasPrefix(inner, "omlx-server/") ||
+			strings.HasPrefix(inner, "omlx-serve/") ||
 			strings.HasPrefix(inner, "mlx/") ||
 			strings.HasPrefix(inner, "mlx-lm/") ||
 			strings.HasPrefix(inner, "mlx-serve/") ||

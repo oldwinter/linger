@@ -41,15 +41,16 @@ const (
 
 // NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, Workspaces, Briefing, and Settings.
 type NavigationHooks struct {
-	OnOpenConnect     func()
-	OnOpenRoom        func(roomID string)
-	OnWatchRun        func(roomID, runID string)
-	OnOpenSettingsKey func(kind, key string)
-	OnOpenTerminals   func(computerID string)
-	OnOpenWorkspaces  func(preferredCwd string)
-	OnOpenBriefing    func()
-	OnAuthenticate    func(ctx context.Context, reason string) error
-	ShowToast         func(msg string)
+	OnOpenConnect             func()
+	OnOpenRoom                func(roomID string)
+	OnWatchRun                func(roomID, runID string)
+	OnOpenSettingsKey         func(kind, key string)
+	OnOpenTerminals           func(computerID string)
+	OnOpenWorkspaces          func(preferredCwd string)
+	OnOpenBriefing            func()
+	OnAuthenticate            func(ctx context.Context, reason string) error
+	ShowToast                 func(msg string)
+	ShellHandlesOfflineBanner bool
 }
 
 // Controller manages Tab 2 Live Ops state, sheets, busy locks, and sub-segments.
@@ -87,6 +88,7 @@ type Controller struct {
 	newAgentDesc    string
 	newAgentInstr   string
 	newAgentModel   string
+	pkgTrial        packageTrialState
 
 	// Confirmation ActionSheets for destructive/disruptive Live Ops actions
 	stopRunConfirmOpen    bool
@@ -255,6 +257,9 @@ func (ctl *Controller) Close() {
 	ctl.mu.Lock()
 	ctl.closed = true
 	cancel := ctl.bgCancel
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -330,6 +335,9 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.timelapseLastTick = time.Time{}
 	ctl.timelapseUnredacted = false
 	ctl.timelapseAspect = "16:9"
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if triageCancel != nil {
 		triageCancel()
@@ -346,6 +354,7 @@ func (ctl *Controller) ResetForHostChange() {
 		ctl.studioSheetOpen = false
 		ctl.timelapseSheetOpen = false
 		ctl.timelapseUnredactConfirmOpen = false
+		ctl.pkgTrial.open = false
 	})
 }
 
@@ -420,6 +429,9 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.timelapseLastTick = time.Time{}
 	ctl.timelapseUnredacted = false
 	ctl.timelapseAspect = "16:9"
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -539,9 +551,9 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ui.Column(c).Fill().Children(func() {
 		layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
 			ui.Column(c).FillWidth().Padding(8, 12, 6, 12).Gap(8).Children(func() {
-				if snap.OfflineViewingCache {
+				if snap.OfflineViewingCache && !ctl.nav.ShellHandlesOfflineBanner {
 					components.StatusBanner(c, components.ToneWarning, i18n.T("live.offline_banner"), "", nil)
-				} else if snap.TransientError != "" {
+				} else if !snap.OfflineViewingCache && snap.TransientError != "" {
 					components.StatusBanner(c, components.ToneDanger, snap.TransientError, i18n.T("common.dismiss"), func() {
 						ctl.store.ClearTransientError()
 					})
@@ -620,6 +632,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.viewApprovalFocusSheet(c, snap)
 	ctl.viewStudioFullScreenSheet(c, snap)
 	ctl.viewStudioTimelapseSheet(c, snap)
+	ctl.viewPackageTrialSheet(c, snap)
 }
 
 func (ctl *Controller) viewBriefingEntryCard(c *ui.Context) {

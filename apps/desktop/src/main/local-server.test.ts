@@ -345,8 +345,9 @@ if (args.includes("--prefetch-bifrost")) {
   process.stderr.write("Checked this computer in 1.5s.\n");
   const portBlocked = fs.existsSync(path.join(target, "port-in-use"));
   const oldDriver = !portBlocked && fs.existsSync(path.join(target, "old-driver"));
-  const lowMemory = eligible && !portBlocked && !oldDriver && fs.existsSync(path.join(target, "low-memory"));
-  const upgradeReady = eligible && !portBlocked && !oldDriver && !lowMemory && fs.existsSync(path.join(target, "upgrade-ready"));
+  const amdGpu = !portBlocked && !oldDriver && fs.existsSync(path.join(target, "amd-gpu"));
+  const lowMemory = eligible && !portBlocked && !oldDriver && !amdGpu && fs.existsSync(path.join(target, "low-memory"));
+  const upgradeReady = eligible && !portBlocked && !oldDriver && !amdGpu && !lowMemory && fs.existsSync(path.join(target, "upgrade-ready"));
   const reasons = portBlocked
     ? [{ code: "gateway-port-in-use", message: "Gateway port 8080 is held by another process." }]
     : oldDriver
@@ -366,16 +367,29 @@ if (args.includes("--prefetch-bifrost")) {
           driverVersion: "[N/A]",
         },
       ]
+    : amdGpu
+    ? [
+        {
+          code: "gpu-unsupported",
+          message: "No supported GPU found on AMD Radeon RX 7800 XT.",
+          gpuVendor: "amd",
+        },
+        {
+          code: "gpu-unsupported",
+          message: "Malformed vendor prose.",
+          gpuVendor: "invalid-vendor-prose",
+        },
+      ]
     : eligible
     ? lowMemory
       ? [{ code: "free-memory-required", message: "Close other programs before installing.", freeBytes: 2899102924, requiredBytes: 13689304433 }]
       : []
     : [{ code: "facts-unavailable", message: "nvidia-smi was not found" }];
   // With the plan priced on capacity or temporarily blocked, the installer recommends a runtime.
-  const recommendation = eligible && !lowMemory && !oldDriver && !portBlocked ? "local-models" : "codex";
+  const recommendation = eligible && !lowMemory && !oldDriver && !portBlocked && !amdGpu ? "local-models" : "codex";
   const local = {
-    eligible: eligible && !lowMemory && !oldDriver && !portBlocked,
-    state: portBlocked || oldDriver || lowMemory ? "blocked-now" : eligible ? "ready" : "unavailable",
+    eligible: eligible && !lowMemory && !oldDriver && !portBlocked && !amdGpu,
+    state: portBlocked || oldDriver || lowMemory ? "blocked-now" : eligible && !amdGpu ? "ready" : "unavailable",
     ...(lowMemory ? { basis: "capacity", memory: { ramAvailableBytes: 2899102924, ramRequiredBytes: 13689304433 } } : {}),
     ...(upgradeReady
       ? {
@@ -400,7 +414,7 @@ if (args.includes("--prefetch-bifrost")) {
         }
       : {}),
   };
-  const finalEstimate = oldDriver || portBlocked
+  const finalEstimate = oldDriver || portBlocked || amdGpu
     ? { model: "", downloadBytes: null, diskBytes: null, memoryBytes: null }
     : upgradeReady
       ? { model: "spark-x2.6-4b", downloadBytes: 2791728742, diskBytes: 3328599654, memoryBytes: 5261334938 }
@@ -3104,6 +3118,29 @@ describe("LocalServerModule", () => {
       }),
     );
     info.mockRestore();
+  });
+
+  it("forwards validated gpuVendor on gpu-unsupported without leaking tool prose", async () => {
+    const f = fixture({ checkout: "/src" }, {}, (home) => {
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, "amd-gpu"), "");
+    });
+    await f.host.start();
+    f.module.inspect();
+    await waitForInstaller(() =>
+      expect(f.module.status().localModels).toMatchObject({
+        state: "checked",
+        eligible: false,
+        reasons: [
+          { code: "gpu-unsupported", gpuVendor: "amd" },
+          { code: "gpu-unsupported" },
+        ],
+        recommendation: "codex",
+      }),
+    );
+    const serialized = JSON.stringify(f.module.status());
+    expect(serialized).not.toContain("invalid-vendor-prose");
+    expect(serialized).not.toContain("AMD Radeon RX 7800 XT");
   });
 
   it("holds a local model that needs free memory until a check finds it", async () => {
@@ -8073,6 +8110,338 @@ describe("LocalServerModule after a restart", () => {
       await f.host.stop("quit");
     } finally {
       info.mockRestore();
+    }
+  });
+
+  it("stages a missing localmodelsTool in the background after Ready without blocking and emits computer.runtime", async () => {
+    const info = vi.spyOn(silentLog, "info");
+    try {
+      const root = tempDirectory();
+      const tool = buildLocalmodelsArchive(root);
+      const toolSource = {
+        url: "https://cdn.example/localmodels-bg.tgz",
+        sha256: tool.sha256,
+        bytes: tool.bytes.length,
+        sourceCommit: "a".repeat(40),
+        manifestSha256: tool.manifestSha256,
+      };
+      let releaseDownload!: () => void;
+      const downloadStarted = new Promise<void>((resolve) => {
+        const ready = resolve;
+        releaseDownload = ready;
+      });
+      let downloadGateResolve!: () => void;
+      const downloadGate = new Promise<void>((resolve) => {
+        downloadGateResolve = resolve;
+      });
+      let fetchCalls = 0;
+      const fetcher = (async (input: string | URL | Request) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === toolSource.url) {
+          fetchCalls += 1;
+          releaseDownload();
+          await downloadGate;
+          return new Response(tool.bytes, {
+            headers: { "content-length": String(tool.bytes.length) },
+          });
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch;
+
+      const f = fixture(
+        { platform: process.platform, arch: process.arch, fetch: fetcher },
+        {
+          ...enrolled,
+          runtimeEnvironment: {
+            LINGER_PI_PATH: "/home/runtime/bundled-pi/bin/pi",
+          },
+        },
+        (home) => {
+          writeFileSync(
+            path.join(path.dirname(home), "installer", "distribution.json"),
+            JSON.stringify({
+              platform: process.platform,
+              arch: process.arch,
+              nativeSources: [
+                { target: `${process.platform}-${process.arch}` },
+              ],
+              localmodelsTool: toolSource,
+            }),
+          );
+          mkdirSync(path.join(home, "desktop"), { recursive: true });
+          writeFileSync(
+            path.join(home, "region.json"),
+            JSON.stringify({
+              schema: 1,
+              region: "global",
+              resolved_at: new Date().toISOString(),
+              method: "probe",
+            }),
+          );
+          writeFileSync(
+            path.join(home, "desktop", "local-server.json"),
+            JSON.stringify({
+              home,
+              repo: "/source",
+              origin: "http://localhost:3000",
+            }),
+          );
+        },
+      );
+      const runtimeEvents: number[] = [];
+      const offRuntime = f.bus.on("computer.runtime", () => {
+        runtimeEvents.push(Date.now());
+      });
+      try {
+        await f.host.start();
+        await waitForInstaller(() =>
+          expect(f.module.status().phase).toBe("ready"),
+        );
+        await downloadStarted;
+        // Ready already landed while the kit download is still held open.
+        expect(f.module.status().phase).toBe("ready");
+        expect(fetchCalls).toBe(1);
+        expect(f.config().runtimeEnvironment?.LINGER_LOCALMODELS_PYTHON).toBe(
+          undefined,
+        );
+
+        downloadGateResolve();
+        await waitForInstaller(() =>
+          expect(
+            f.config().runtimeEnvironment?.LINGER_LOCALMODELS_MODULE_DIR,
+          ).toBe(
+            path.join(
+              f.home,
+              "tools",
+              "localmodels",
+              toolSource.sha256,
+              "modules",
+            ),
+          ),
+        );
+        expect(
+          f.config().runtimeEnvironment?.LINGER_LOCALMODELS_PYTHON,
+        ).toBeTruthy();
+        expect(f.config().runtimeEnvironment?.LINGER_LOCALMODELS_STATE).toBe(
+          path.join(f.home, "runtime", "localmodels", "state"),
+        );
+        expect(f.config().runtimeEnvironment?.LINGER_LOCALMODELS_BASE_DIR).toBe(
+          path.join(f.home, "runtime", "localmodels", "models"),
+        );
+        expect(f.config().runtimeEnvironment?.LINGER_PI_PATH).toBe(
+          "/home/runtime/bundled-pi/bin/pi",
+        );
+        expect(runtimeEvents.length).toBeGreaterThanOrEqual(1);
+        expect(info).toHaveBeenCalledWith(
+          "local_server.background_tool_ready",
+          expect.objectContaining({
+            sha256: toolSource.sha256.slice(0, 12),
+            origin: "bundled",
+          }),
+        );
+      } finally {
+        offRuntime();
+        downloadGateResolve();
+        await f.host.stop("quit");
+      }
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("keeps phase ready and logs a warning when background localmodelsTool staging fails offline", async () => {
+    const warn = vi.spyOn(silentLog, "warn");
+    try {
+      const toolSource = {
+        url: "https://cdn.example/localmodels-offline.tgz",
+        sha256: "b".repeat(64),
+        bytes: 128,
+        sourceCommit: "a".repeat(40),
+        manifestSha256: "c".repeat(64),
+      };
+      const fetcher = (async (input: string | URL | Request) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === toolSource.url) {
+          return new Response("not found", { status: 404 });
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch;
+
+      const f = fixture(
+        { platform: process.platform, arch: process.arch, fetch: fetcher },
+        enrolled,
+        (home) => {
+          writeFileSync(
+            path.join(path.dirname(home), "installer", "distribution.json"),
+            JSON.stringify({
+              platform: process.platform,
+              arch: process.arch,
+              nativeSources: [
+                { target: `${process.platform}-${process.arch}` },
+              ],
+              localmodelsTool: toolSource,
+            }),
+          );
+          mkdirSync(path.join(home, "desktop"), { recursive: true });
+          writeFileSync(
+            path.join(home, "region.json"),
+            JSON.stringify({
+              schema: 1,
+              region: "global",
+              resolved_at: new Date().toISOString(),
+              method: "probe",
+            }),
+          );
+          writeFileSync(
+            path.join(home, "desktop", "local-server.json"),
+            JSON.stringify({
+              home,
+              repo: "/source",
+              origin: "http://localhost:3000",
+            }),
+          );
+        },
+      );
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      await waitForInstaller(() =>
+        expect(warn).toHaveBeenCalledWith(
+          "local_server.background_tool_failed",
+          expect.objectContaining({ error: expect.any(String) }),
+        ),
+      );
+      expect(f.module.status().phase).toBe("ready");
+      await f.host.stop("quit");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("cancels in-flight background localmodelsTool staging on stopLocalModelsOnQuit and server.changed", async () => {
+    const toolSource = {
+      url: "https://cdn.example/localmodels-cancel.tgz",
+      sha256: "d".repeat(64),
+      bytes: 128,
+      sourceCommit: "a".repeat(40),
+      manifestSha256: "e".repeat(64),
+    };
+    const observedSignals: AbortSignal[] = [];
+    const makeFixture = () => {
+      let notifyStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        notifyStarted = resolve;
+      });
+      const fetcher = (async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === toolSource.url) {
+          const signal = init?.signal;
+          if (signal) observedSignals.push(signal);
+          notifyStarted();
+          await new Promise<never>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(signal.reason ?? new Error("aborted"));
+              return;
+            }
+            signal?.addEventListener(
+              "abort",
+              () => reject(signal.reason ?? new Error("aborted")),
+              { once: true },
+            );
+          });
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch;
+      const f = fixture(
+        {
+          platform: process.platform,
+          arch: process.arch,
+          fetch: fetcher,
+          stopLocalModels: vi.fn(async () => ({
+            stopped: [],
+            failed: [],
+            skipped: true,
+          })) as never,
+        },
+        enrolled,
+        (home) => {
+          writeFileSync(
+            path.join(path.dirname(home), "installer", "distribution.json"),
+            JSON.stringify({
+              platform: process.platform,
+              arch: process.arch,
+              nativeSources: [
+                { target: `${process.platform}-${process.arch}` },
+              ],
+              localmodelsTool: toolSource,
+            }),
+          );
+          mkdirSync(path.join(home, "desktop"), { recursive: true });
+          writeFileSync(
+            path.join(home, "region.json"),
+            JSON.stringify({
+              schema: 1,
+              region: "global",
+              resolved_at: new Date().toISOString(),
+              method: "probe",
+            }),
+          );
+          writeFileSync(
+            path.join(home, "desktop", "local-server.json"),
+            JSON.stringify({
+              home,
+              repo: "/source",
+              origin: "http://localhost:3000",
+            }),
+          );
+        },
+      );
+      return { f, started };
+    };
+
+    // 1) stopLocalModelsOnQuit aborts staging before host.stop("quit") runs.
+    const quitCase = makeFixture();
+    const quitRuntimeEvents: number[] = [];
+    const offQuit = quitCase.f.bus.on("computer.runtime", () => {
+      quitRuntimeEvents.push(Date.now());
+    });
+    try {
+      await quitCase.f.host.start();
+      await waitForInstaller(() =>
+        expect(quitCase.f.module.status().phase).toBe("ready"),
+      );
+      await quitCase.started;
+      expect(observedSignals[0]?.aborted).toBe(false);
+      await quitCase.f.module.stopLocalModelsOnQuit();
+      expect(observedSignals[0]?.aborted).toBe(true);
+      expect(
+        quitCase.f.config().runtimeEnvironment?.LINGER_LOCALMODELS_PYTHON,
+      ).toBe(undefined);
+      expect(quitRuntimeEvents).toHaveLength(0);
+    } finally {
+      offQuit();
+      await quitCase.f.host.stop("quit");
+    }
+
+    // 2) Switching to a remote server (server.changed) aborts staging.
+    const switchCase = makeFixture();
+    try {
+      await switchCase.f.host.start();
+      await waitForInstaller(() =>
+        expect(switchCase.f.module.status().phase).toBe("ready"),
+      );
+      await switchCase.started;
+      expect(observedSignals[1]?.aborted).toBe(false);
+      switchCase.f.bus.emit("server.changed", "https://remote.example");
+      await waitForInstaller(() =>
+        expect(observedSignals[1]?.aborted).toBe(true),
+      );
+    } finally {
+      await switchCase.f.host.stop("quit");
     }
   });
 
@@ -13414,6 +13783,142 @@ describe("LocalServerModule setup sources", () => {
         }),
       );
     } finally {
+      await f.host.stop("quit");
+    }
+  });
+
+  it("preserves the failing installer stage and error codes in status and local_server.install_failed", async () => {
+    const api = installerApi(
+      [],
+      {
+        state: "failed",
+        stage: "runtime",
+        errorCode: "INSTALL_FAILED",
+        message: "Command produced no output for 240 s",
+      },
+      Response.json({ recommendation: "codex" }),
+      [
+        {
+          state: "running",
+          stage: "account",
+          message: "Preparing local account and workspace…",
+        },
+      ],
+    );
+    const f = fixture(withCheckout, {}, checkout, api);
+    const warn = vi.spyOn(silentLog, "warn");
+    await f.host.start();
+    try {
+      await expect(f.module.begin({ runtime: "codex" })).rejects.toThrow(
+        "Command produced no output for 240 s",
+      );
+      // Even though parallel account progress moved step to "workspace", the
+      // terminal failure records the failing installer stage ("runtime") and
+      // maps step back to that stage's step ("services").
+      expect(f.module.status()).toMatchObject({
+        phase: "failed",
+        step: "services",
+        installerStage: "runtime",
+        errorCode: "INSTALL_FAILED",
+        message: "Command produced no output for 240 s",
+      });
+      expect(warn).toHaveBeenCalledWith("local_server.install_failed", {
+        step: "services",
+        stage: "runtime",
+        error_code: "INSTALL_FAILED",
+        error: "Command produced no output for 240 s",
+      });
+    } finally {
+      warn.mockRestore();
+      await f.host.stop("quit");
+    }
+  });
+
+  it("clears installerStage once the installer job succeeds before desktop connect fails", async () => {
+    const api = installerApi(
+      [],
+      DONE,
+      Response.json({ recommendation: "codex" }),
+      {
+        state: "running",
+        stage: "runtime",
+        message: "Preparing AI runtime…",
+      },
+    );
+    const f = fixture(withCheckout, {}, checkout, api);
+    f.enroll.mockRejectedValueOnce(new Error("enrollment refused"));
+    const warn = vi.spyOn(silentLog, "warn");
+    await f.host.start();
+    try {
+      await expect(f.module.begin({ runtime: "codex" })).rejects.toThrow(
+        "enrollment refused",
+      );
+      expect(f.module.status()).toMatchObject({
+        phase: "failed",
+        step: "connect",
+        message: "enrollment refused",
+      });
+      expect(f.module.status().installerStage).toBeUndefined();
+      expect(f.module.status().errorCode).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith("local_server.install_failed", {
+        step: "connect",
+        error: "enrollment refused",
+      });
+    } finally {
+      warn.mockRestore();
+      await f.host.stop("quit");
+    }
+  });
+
+  it("clears installerStage before awaitSignIn so sign-in failures do not inherit a stale stage", async () => {
+    const api = installerApi(
+      [],
+      {
+        ...DONE,
+        stage: "runtime",
+        stages: [{ id: "runtime", state: "waiting_user" }],
+      },
+      Response.json({ recommendation: "codex" }),
+      {
+        state: "running",
+        stage: "runtime",
+        message: "Preparing AI runtime…",
+      },
+    );
+    api.runtime.setupChoice = "codex";
+    const baseHandle = api.handle;
+    const failingSignInApi: typeof api = {
+      ...api,
+      handle: async (url, init) => {
+        if (url.pathname === "/api/runtime-login" && init?.method === "GET") {
+          return Response.json(
+            { message: "Runtime login status failed" },
+            { status: 500 },
+          );
+        }
+        return baseHandle(url, init);
+      },
+    };
+    const f = fixture(withCheckout, {}, checkout, failingSignInApi);
+    const warn = vi.spyOn(silentLog, "warn");
+    await f.host.start();
+    try {
+      await expect(f.module.begin({ runtime: "codex" })).rejects.toThrow(
+        "Runtime login status failed",
+      );
+      expect(f.module.status()).toMatchObject({
+        phase: "failed",
+        step: "services",
+        message: "Runtime login status failed",
+      });
+      expect(f.module.status().installerStage).toBeUndefined();
+      expect(f.module.status().errorCode).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith("local_server.install_failed", {
+        step: "services",
+        error: "Runtime login status failed",
+      });
+    } finally {
+      warn.mockRestore();
       await f.host.stop("quit");
     }
   });

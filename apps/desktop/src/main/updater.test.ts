@@ -22,7 +22,8 @@ import { describe, expect, it, vi } from "vitest";
 import { ZipFile } from "yazl";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
-import type { DesktopConfig } from "./config.js";
+import { ConfigStore, type DesktopConfig } from "./config.js";
+import { EventBus, ModuleHost } from "./modules.js";
 import { createProxiedFetch } from "./system-proxy.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
 import { updateFetch } from "./update-fetch.js";
@@ -162,6 +163,7 @@ const setup = async (
     fetch: feed.fetch,
     publicKey: feed.publicKey,
     checkDelayMs: 60 * 60_000,
+    idleDebounceMs: 0,
     // The test archive holds the new version marker, not a real tarball.
     extract: async (archive, directory) => {
       const app = path.join(directory, "LingerX.app");
@@ -170,7 +172,10 @@ const setup = async (
     verifyMacAppSignature: async () => {},
     ...options,
   });
-  const host = testHost([stubModule("Config"), runtime, updater], config);
+  const host = testHost([stubModule("Config"), runtime, updater], {
+    autoInstallUpdatesWhenIdle: false,
+    ...config,
+  });
   await host.start();
   const setRunning = (n: number) => {
     running = n;
@@ -365,19 +370,34 @@ describe("UpdaterModule", () => {
     );
     const { port } = server.address() as AddressInfo;
     // The feed stays https; only the host is swapped for the local server.
-    vi.mocked(updateFetch).mockImplementation((url) =>
-      realUpdateFetch(new URL(url.pathname, `http://127.0.0.1:${port}`)),
+    vi.mocked(updateFetch).mockImplementation((url, options) =>
+      realUpdateFetch(
+        new URL(url.pathname, `http://127.0.0.1:${port}`),
+        options,
+      ),
     );
     vi.stubGlobal("fetch", () => {
       throw new Error("The updater must not use the global fetch");
     });
     try {
-      const { updater, downloads } = await setup(feed, { fetch: undefined });
+      const { updater, downloads } = await setup(feed, {
+        fetch: undefined,
+        downloadRetryCount: 0,
+      });
       await updater.check();
       expect(updater.state().kind).toBe("failed");
-      expect(readdirSync(downloads)).toEqual([]);
+      // Transient mid-body drop retains the deterministic .part file for resume.
+      const entries = readdirSync(downloads);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatch(/\.tar\.gz\.[0-9a-f]{12}\.part$/);
+      expect(
+        statSync(path.join(downloads, entries[0]!)).size,
+      ).toBeLessThanOrEqual(4);
       await updater.check();
       expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(
+        readdirSync(downloads).filter((name) => name.endsWith(".part")),
+      ).toEqual([]);
       expect(vi.mocked(updateFetch)).toHaveBeenCalledTimes(6);
     } finally {
       vi.unstubAllGlobals();
@@ -439,7 +459,14 @@ describe("UpdaterModule", () => {
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toEqual({
         event: "update.check_failed",
-        fields: { error: "TypeError: fetch failed", retry_ms: 5 * 60_000 },
+        fields: {
+          error: "TypeError: fetch failed",
+          error_category: "network",
+          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          host: "github.com",
+          consecutive_failures: 1,
+          retry_ms: 5 * 60_000,
+        },
       });
 
       // 2nd failure at +5m -> next retry in 10m; identical error is deduplicated.
@@ -465,6 +492,10 @@ describe("UpdaterModule", () => {
         event: "update.check_failed",
         fields: {
           error: "Error: timed out",
+          error_category: "timeout",
+          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          host: "github.com",
+          consecutive_failures: 4,
           retry_ms: 40 * 60_000,
           suppressed_failures: 2,
         },
@@ -491,7 +522,14 @@ describe("UpdaterModule", () => {
       expect(warnings).toHaveLength(3);
       expect(warnings[2]).toEqual({
         event: "update.check_failed",
-        fields: { error: "TypeError: fetch failed", retry_ms: 5 * 60_000 },
+        fields: {
+          error: "TypeError: fetch failed",
+          error_category: "network",
+          url: "https://github.com/oldwinter/linger/releases/latest/download/manifest.json",
+          host: "github.com",
+          consecutive_failures: 1,
+          retry_ms: 5 * 60_000,
+        },
       });
 
       warnSpy.mockRestore();
@@ -674,9 +712,13 @@ describe("UpdaterModule", () => {
       },
       prepareUpdate: async (stagedPath, signal) => {
         expect(signal.aborted).toBe(false);
-        expect(updater.state()).toEqual({
+        expect(updater.state()).toMatchObject({
           kind: "downloading",
           version: "0.17.0",
+          progress: {
+            bytesDownloaded: 15,
+            bytesTotal: 15,
+          },
         });
         expect(announced).toEqual([]);
         prepared.push(stagedPath);
@@ -736,9 +778,13 @@ describe("UpdaterModule", () => {
     releasePrepare();
     await checking;
     expect(announced).toEqual([]);
-    expect(updater.state()).toEqual({
+    expect(updater.state()).toMatchObject({
       kind: "downloading",
       version: "0.17.0",
+      progress: {
+        bytesDownloaded: 15,
+        bytesTotal: 15,
+      },
     });
   });
 
@@ -1506,7 +1552,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
       },
       prepareUpdate: async (stagedPath, signal) => {
         expect(signal.aborted).toBe(false);
-        expect(updater.state()).toEqual({
+        expect(updater.state()).toMatchObject({
           kind: "downloading",
           version: "0.17.0",
         });
@@ -2161,7 +2207,9 @@ describe("UpdaterModule deferred startup cleanup", () => {
       verifyMacAppSignature: async () => {},
       ...options,
     });
-    const host = testHost([stubModule("Config"), runtime, updater]);
+    const host = testHost([stubModule("Config"), runtime, updater], {
+      autoInstallUpdatesWhenIdle: false,
+    });
     return {
       host,
       updater,
@@ -2557,6 +2605,80 @@ describe("UpdaterModule deferred startup cleanup", () => {
     expect(readdirSync(downloads)).toEqual(["LingerX-0.16.0-stale.tar.gz"]);
   });
 
+  it("keeps available steady during periodic background polls without transient checking or concurrent checks", async () => {
+    vi.useFakeTimers();
+    try {
+      const feed = release("0.17.0");
+      let manifestCalls = 0;
+      let releaseSecondPoll: (() => void) | undefined;
+      const gatedFetch = (async (url: URL) => {
+        if (url.pathname.endsWith("/manifest.json")) {
+          manifestCalls += 1;
+          if (manifestCalls === 2) {
+            await new Promise<void>((resolve) => {
+              releaseSecondPoll = resolve;
+            });
+          }
+        }
+        return feed.fetch(url);
+      }) as unknown as typeof globalThis.fetch;
+
+      const root = tempDirectory();
+      const updater = new UpdaterModule({
+        version: "0.16.7",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "download" },
+        downloadDirectory: path.join(root, "updates"),
+        logDirectory: path.join(tempDirectory(), "logs"),
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+        fetch: gatedFetch,
+        publicKey: feed.publicKey,
+        checkDelayMs: 1_000,
+        retryDelayMs: 5_000,
+        checkIntervalMs: 10_000,
+      });
+      const host = testHost([
+        stubModule("Config"),
+        stubModule("ComputerDaemon"),
+        updater,
+      ]);
+      const transitions: string[] = [];
+      host.ctx.bus.on("update.changed", (state) => transitions.push(state));
+      await host.start();
+
+      // First poll transitions idle -> checking -> available.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(updater.state().kind).toBe("available");
+      expect(transitions).toEqual(["checking", "available"]);
+
+      // Second (periodic) poll keeps state on `available` and coalesces overlapping check().
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(manifestCalls).toBe(2);
+      expect(updater.state().kind).toBe("available");
+      expect(transitions).toEqual(["checking", "available"]);
+      const overlapped = updater.check();
+      expect(manifestCalls).toBe(2);
+      releaseSecondPoll!();
+      await overlapped;
+      expect(transitions).toEqual(["checking", "available"]);
+
+      // Manual check after completion still surfaces checking feedback.
+      await updater.check();
+      expect(transitions).toEqual([
+        "checking",
+        "available",
+        "checking",
+        "available",
+      ]);
+      await updater.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("exits check() without downloading if stop() races in-flight cleanup", async () => {
     const { rm: realRm } =
       await vi.importActual<typeof import("node:fs/promises")>(
@@ -2670,9 +2792,13 @@ describe("UpdaterModule deferred startup cleanup", () => {
 
       const checking = readyRun.updater.check();
       await waitForIo(() => inPrepare);
-      expect(readyRun.updater.state()).toEqual({
+      expect(readyRun.updater.state()).toMatchObject({
         kind: "downloading",
         version: "0.17.0",
+        progress: {
+          bytesDownloaded: 15,
+          bytesTotal: 15,
+        },
       });
       expect(readdirSync(readyRun.applications)).toEqual(["LingerX.app"]);
       expect(readdirSync(readyRun.downloads)).toEqual([
@@ -2812,6 +2938,410 @@ describe("UpdaterModule deferred startup cleanup", () => {
   });
 });
 
+describe("UpdaterModule ready-state re-check", () => {
+  const createMutableFeed = (defaultTarget = "darwin-arm64") => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const files: Record<string, Buffer> = {};
+    const requested: string[] = [];
+    let failMode: "none" | "network" | "no-manifest" | "bad-checksum" = "none";
+    const publish = (
+      version: string,
+      options: {
+        body?: Buffer;
+        file?: string;
+        target?: string;
+        packages?: Record<string, { file: string; body: Buffer }>;
+      } = {},
+    ) => {
+      const target = options.target ?? defaultTarget;
+      const entries = options.packages ?? {
+        [target]: {
+          file:
+            options.file ??
+            (target.startsWith("win32")
+              ? `Linger-${version}-windows-x64-setup.exe`
+              : `Linger-${version}-macos-arm64.app.tar.gz`),
+          body: options.body ?? Buffer.from(`payload-${version}`),
+        },
+      };
+      const manifestPackages: Record<
+        string,
+        { file: string; sha256: string; size: number }
+      > = {};
+      for (const [key, pkg] of Object.entries(entries)) {
+        manifestPackages[key] = {
+          file: pkg.file,
+          sha256: createHash("sha256").update(pkg.body).digest("hex"),
+          size: pkg.body.length,
+        };
+        files[`${RELEASES}/download/v${version}/${pkg.file}`] = pkg.body;
+      }
+      const manifest = Buffer.from(
+        JSON.stringify({ schema: 2, version, packages: manifestPackages }),
+      );
+      files[`${RELEASES}/latest/download/manifest.json`] = manifest;
+      files[`${RELEASES}/latest/download/manifest.json.sig`] = Buffer.from(
+        sign(null, manifest, privateKey).toString("base64"),
+      );
+    };
+    const fetch = (async (url: URL) => {
+      const href = url.toString();
+      requested.push(href);
+      if (failMode === "network") {
+        throw new Error("network unreachable");
+      }
+      if (
+        failMode === "no-manifest" &&
+        (href.endsWith("/manifest.json") || href.endsWith("/manifest.json.sig"))
+      ) {
+        return new Response("missing", { status: 404 });
+      }
+      const content = files[href];
+      if (!content) return new Response("missing", { status: 404 });
+      if (failMode === "bad-checksum" && href.includes("/download/v")) {
+        return new Response(new Uint8Array(Buffer.from("corrupted")));
+      }
+      return new Response(new Uint8Array(content));
+    }) as unknown as typeof globalThis.fetch;
+    return {
+      fetch,
+      files,
+      publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      publish,
+      requested,
+      setFailMode: (next: typeof failMode) => {
+        failMode = next;
+      },
+    };
+  };
+
+  it("re-checks from ready, skips re-download on same version, upgrades directly to a newer version, and removes the old stage", async () => {
+    const feed = createMutableFeed();
+    feed.publish("0.2.0");
+    const prepared: string[] = [];
+    const { updater, bundle, downloads, host, announced, restarts } =
+      await setup(feed, {
+        version: "0.1.14",
+        prepareUpdate: async (stagedPath) => {
+          prepared.push(path.basename(path.dirname(stagedPath)));
+        },
+      });
+    const emitted: string[] = [];
+    host.ctx.bus.on("update.changed", (kind) => emitted.push(kind));
+
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.0"]);
+    expect(announced).toEqual([{ kind: "ready", version: "0.2.0" }]);
+    expect(prepared).toEqual([".LingerX-update-0.2.0"]);
+
+    // Same version re-check reads manifest only, emits no state flicker, and skips download.
+    emitted.length = 0;
+    const beforeSame = feed.requested.length;
+    await updater.check();
+    expect(feed.requested.slice(beforeSame)).toEqual([
+      `${RELEASES}/latest/download/manifest.json`,
+      `${RELEASES}/latest/download/manifest.json.sig`,
+    ]);
+    expect(emitted).toEqual([]);
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+    expect(announced).toEqual([{ kind: "ready", version: "0.2.0" }]);
+
+    // Newer version 0.2.2 replaces 0.2.0 silently without dropping ready, then removes 0.2.0.
+    feed.publish("0.2.2");
+    await updater.check();
+    expect(emitted).toEqual(["ready"]);
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.2" });
+    expect(announced).toEqual([
+      { kind: "ready", version: "0.2.0" },
+      { kind: "ready", version: "0.2.2" },
+    ]);
+    expect(prepared).toEqual([
+      ".LingerX-update-0.2.0",
+      ".LingerX-update-0.2.2",
+    ]);
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.2"]);
+
+    await updater.install();
+    expect(restarts()).toBe(1);
+    expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+      "payload-0.2.2",
+    );
+    await host.stop("quit");
+  });
+
+  it("keeps the staged ready update intact on offline errors, bad checksums, 404 manifests, or older versions", async () => {
+    const feed = createMutableFeed();
+    feed.publish("0.2.0");
+    const { updater, downloads, host } = await setup(feed, {
+      version: "0.1.14",
+    });
+
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+
+    feed.setFailMode("network");
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.0"]);
+
+    feed.setFailMode("no-manifest");
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.0"]);
+
+    // Older/rolled-back feed leaves the verified 0.2.0 stage untouched.
+    feed.setFailMode("none");
+    feed.publish("0.1.19");
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.0"]);
+
+    // Bad checksum on newer 0.2.2 keeps 0.2.0 ready and removes the corrupt download.
+    feed.publish("0.2.2");
+    feed.setFailMode("bad-checksum");
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.0"]);
+
+    // Subsequent clean check promotes straight to 0.2.2.
+    feed.setFailMode("none");
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.2" });
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.2"]);
+    await host.stop("quit");
+  });
+
+  it("re-downloads when the staged bundle is deleted externally and coalesces concurrent ready re-checks", async () => {
+    const feed = createMutableFeed();
+    feed.publish("0.2.0");
+    let releaseManifest: (() => void) | undefined;
+    let holdManifest = false;
+    const controlledFetch = (async (url: URL) => {
+      if (holdManifest && url.pathname.endsWith("/manifest.json")) {
+        await new Promise<void>((resolve) => {
+          releaseManifest = resolve;
+        });
+      }
+      return feed.fetch(url);
+    }) as unknown as typeof globalThis.fetch;
+
+    const { updater, downloads, host } = await setup(feed, {
+      version: "0.1.14",
+      fetch: controlledFetch,
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+
+    // Coalesce concurrent re-checks while state stays ready.
+    holdManifest = true;
+    const before = feed.requested.length;
+    const first = updater.check();
+    const second = updater.check();
+    expect(second).toBe(first);
+    await waitFor(() => releaseManifest !== undefined);
+    holdManifest = false;
+    releaseManifest!();
+    await Promise.all([first, second]);
+    expect(
+      feed.requested.slice(before).filter((u) => u.endsWith("/manifest.json"))
+        .length,
+    ).toBe(1);
+
+    // Deleting the staged folder externally drops out of ready immediately and re-stages it.
+    const recoveryStates: string[] = [];
+    const offRecovery = host.ctx.bus.on("update.changed", (kind) =>
+      recoveryStates.push(kind),
+    );
+    rmSync(path.join(downloads, ".LingerX-update-0.2.0"), {
+      recursive: true,
+      force: true,
+    });
+    await updater.check();
+    offRecovery();
+    expect(
+      recoveryStates.filter((kind, i) => kind !== recoveryStates[i - 1]),
+    ).toEqual(["checking", "downloading", "ready"]);
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+    expect(readdirSync(downloads)).toEqual([".LingerX-update-0.2.0"]);
+    await host.stop("quit");
+  });
+
+  it("lets install() apply the prior ready version if clicked mid-prepareUpdate of a newer version and discards the superseded stage", async () => {
+    const feed = createMutableFeed();
+    feed.publish("0.2.0");
+    let releaseSecondPrepare!: () => void;
+    let secondPrepareSignal: AbortSignal | undefined;
+    let prepareCount = 0;
+    const { updater, bundle, downloads, host, announced, restarts } =
+      await setup(feed, {
+        version: "0.1.14",
+        prepareUpdate: async (_stagedPath, signal) => {
+          prepareCount += 1;
+          if (prepareCount === 2) {
+            secondPrepareSignal = signal;
+            await new Promise<void>((resolve) => {
+              releaseSecondPrepare = resolve;
+            });
+          }
+        },
+      });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+
+    feed.publish("0.2.2");
+    const upgradeCheck = updater.check();
+    await waitFor(() => secondPrepareSignal !== undefined);
+
+    // User clicks Restart to Update while 0.2.2 is still preparing.
+    await updater.install();
+    expect(secondPrepareSignal!.aborted).toBe(true);
+    expect(restarts()).toBe(1);
+    expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+      "payload-0.2.0",
+    );
+
+    releaseSecondPrepare();
+    await upgradeCheck;
+    expect(updater.state()).toEqual({ kind: "installing", version: "0.2.0" });
+    expect(announced).toEqual([{ kind: "ready", version: "0.2.0" }]);
+    expect(existsSync(path.join(downloads, ".LingerX-update-0.2.2"))).toBe(
+      false,
+    );
+    await host.stop("quit");
+  });
+
+  it("replaces and cleans up older Windows archive and colliding setup.exe stages", async () => {
+    // 1. windows-archive mode beside installDir.
+    const archFeed = createMutableFeed("win32-x64-archive");
+    archFeed.publish("0.2.0", { file: "Linger-0.2.0-windows-x64.zip" });
+    const winRoot = tempDirectory();
+    const installDir = path.join(winRoot, "Linger");
+    mkdirSync(installDir, { recursive: true });
+    const winDownloads = path.join(winRoot, "updates");
+    const archRun = await setup(archFeed, {
+      version: "0.1.14",
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup", installDir },
+      downloadDirectory: winDownloads,
+      extract: async (archive, directory) => {
+        const compDir = path.join(directory, "resources", "computer");
+        mkdirSync(compDir, { recursive: true });
+        writeFileSync(
+          path.join(directory, "LingerX.exe"),
+          readFileSync(archive),
+        );
+        writeFileSync(
+          path.join(compDir, "linger-computer-daemon.exe"),
+          "helper",
+        );
+      },
+    });
+    await archRun.updater.check();
+    expect(archRun.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.2.0",
+    });
+    expect(existsSync(path.join(winRoot, ".LingerX-update-0.2.0"))).toBe(true);
+
+    archFeed.publish("0.2.2", { file: "Linger-0.2.2-windows-x64.zip" });
+    await archRun.updater.check();
+    expect(archRun.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.2.2",
+    });
+    expect(existsSync(path.join(winRoot, ".LingerX-update-0.2.0"))).toBe(false);
+    expect(existsSync(path.join(winRoot, ".LingerX-update-0.2.2"))).toBe(true);
+    await archRun.host.stop("quit");
+
+    // 2. windows-setup fallback with unversioned colliding filename.
+    const setupFeed = createMutableFeed("win32-x64");
+    setupFeed.publish("0.2.0", { file: "Linger-setup.exe" });
+    const spawned: string[] = [];
+    const spawnMock: SpawnSetup = (file) => {
+      spawned.push(file);
+      const child = new EventEmitter() as EventEmitter & { unref: () => void };
+      child.unref = () => undefined;
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    };
+    const setupRun = await setup(setupFeed, {
+      version: "0.1.14",
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup" },
+      spawn: spawnMock,
+    });
+    await setupRun.updater.check();
+    expect(readdirSync(setupRun.downloads)).toEqual(["Linger-setup.exe"]);
+
+    setupFeed.publish("0.2.2", { file: "Linger-setup.exe" });
+    await setupRun.updater.check();
+    expect(setupRun.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.2.2",
+    });
+    expect(readdirSync(setupRun.downloads)).toEqual(["0.2.2-Linger-setup.exe"]);
+    await setupRun.updater.install();
+    expect(spawned).toEqual([
+      path.join(setupRun.downloads, "0.2.2-Linger-setup.exe"),
+    ]);
+    await setupRun.host.stop("quit");
+  });
+
+  it("advances staged version automatically on the periodic check timer and retries on backoff after ready-state errors", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const feed = createMutableFeed();
+      feed.publish("0.2.0");
+      const { updater, host } = await setup(feed, {
+        version: "0.1.14",
+        checkDelayMs: 1000,
+        checkIntervalMs: 60_000,
+        retryDelayMs: 5_000,
+      });
+
+      const waitRealIo = async (predicate: () => boolean): Promise<void> => {
+        for (let i = 0; i < 100; i++) {
+          if (predicate()) return;
+          await new Promise<void>((resolve) => realSetTimeout(resolve, 10));
+        }
+        throw new Error("Timed out waiting for async update I/O");
+      };
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await waitRealIo(
+        () =>
+          updater.state().kind === "ready" &&
+          (updater.state() as { version?: string }).version === "0.2.0",
+      );
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+
+      // Next periodic check hits a transient network error -> keeps 0.2.0 ready and schedules 5s retry.
+      const beforeFail = feed.requested.length;
+      feed.publish("0.2.2");
+      feed.setFailMode("network");
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitRealIo(() => feed.requested.length > beforeFail);
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.2.0" });
+
+      // Recovers after retryDelayMs (5s), well before the 60s normal interval.
+      feed.setFailMode("none");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await waitRealIo(
+        () =>
+          updater.state().kind === "ready" &&
+          (updater.state() as { version?: string }).version === "0.2.2",
+      );
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.2.2" });
+      await host.stop("quit");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("updateInstallFor", () => {
   it("swaps the macOS bundle, runs the Windows setup and links elsewhere", () => {
     const none = () => false;
@@ -2945,11 +3475,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 0,
     });
-    const secondHost = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      second,
-    ]);
+    const secondHost = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        second,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await secondHost.start();
     try {
       // Startup cleanup sweeps legacy .Linger-update-* while preserving verified .LingerX-update-0.17.0 in downloadDirectory.
@@ -2995,11 +3528,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 0,
     });
-    const thirdHost = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      third,
-    ]);
+    const thirdHost = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        third,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await thirdHost.start();
     try {
       await third.check();
@@ -3152,11 +3688,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         checkDelayMs: 60 * 60_000,
         cleanupDelayMs: 60 * 60_000,
       });
-      const host1 = testHost([
-        stubModule("Config"),
-        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-        run1,
-      ]);
+      const host1 = testHost(
+        [
+          stubModule("Config"),
+          { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+          run1,
+        ],
+        { autoInstallUpdatesWhenIdle: false },
+      );
       await host1.start();
       try {
         await run1.check();
@@ -3199,11 +3738,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         checkDelayMs: 60 * 60_000,
         cleanupDelayMs: 60 * 60_000,
       });
-      const host2 = testHost([
-        stubModule("Config"),
-        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-        run2,
-      ]);
+      const host2 = testHost(
+        [
+          stubModule("Config"),
+          { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+          run2,
+        ],
+        { autoInstallUpdatesWhenIdle: false },
+      );
       await host2.start();
       try {
         await run2.check();
@@ -3251,11 +3793,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         checkDelayMs: 60 * 60_000,
         cleanupDelayMs: 60 * 60_000,
       });
-      const host3 = testHost([
-        stubModule("Config"),
-        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-        run3,
-      ]);
+      const host3 = testHost(
+        [
+          stubModule("Config"),
+          { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+          run3,
+        ],
+        { autoInstallUpdatesWhenIdle: false },
+      );
       await host3.start();
       try {
         await run3.check();
@@ -3307,11 +3852,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host1 = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      run1,
-    ]);
+    const host1 = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run1,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host1.start();
     try {
       await run1.check();
@@ -3353,11 +3901,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host2 = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      run2,
-    ]);
+    const host2 = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run2,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host2.start();
     try {
       await run2.check();
@@ -3432,11 +3983,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      run,
-    ]);
+    const host = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host.start();
     try {
       await run.check();
@@ -4010,11 +4564,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 60 * 60_000,
     });
-    const host = testHost([
-      stubModule("Config"),
-      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
-      updater,
-    ]);
+    const host = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        updater,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
     await host.start();
     await updater.check();
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.5" });
@@ -4070,6 +4627,797 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     });
     await expect(updater.openDownloadPage("0.18.0")).rejects.toThrow(
       "The update feed must use https",
+    );
+    await host.stop("quit");
+  });
+
+  const signedPayloadRelease = (version: string, payload: Buffer) => {
+    const file = `LingerX-${version}-macos-arm64.app.tar.gz`;
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const manifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version,
+        packages: {
+          "darwin-arm64": {
+            file,
+            sha256,
+            size: payload.length,
+          },
+        },
+      }),
+    );
+    const files: Record<string, Buffer> = {
+      [`${RELEASES}/latest/download/manifest.json`]: manifest,
+      [`${RELEASES}/latest/download/manifest.json.sig`]: Buffer.from(
+        sign(null, manifest, privateKey).toString("base64"),
+      ),
+      [`${RELEASES}/download/v${version}/${file}`]: payload,
+    };
+    const requested: string[] = [];
+    const fetch = (async (url: URL) => {
+      requested.push(url.toString());
+      const content = files[url.toString()];
+      return content
+        ? new Response(new Uint8Array(content))
+        : new Response("missing", { status: 404 });
+    }) as unknown as typeof globalThis.fetch;
+    return {
+      fetch,
+      files,
+      requested,
+      publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      partName: `${file}.${sha256.slice(0, 12)}.part`,
+    };
+  };
+
+  it("emits throttled downloading progress with smoothed bytesPerSecond and final 100%", async () => {
+    const payload = Buffer.alloc(4096, 0x61);
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const progressEvents: Array<{
+      bytesDownloaded: number;
+      bytesTotal: number;
+      bytesPerSecond?: number;
+    }> = [];
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const { updater, host } = await setup(feed, {
+        progressThrottleMs: 250,
+        fetch: async (url) => {
+          if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              // 3 quick bursts within 250ms should be throttled.
+              controller.enqueue(payload.subarray(0, 512));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              now += 50;
+              controller.enqueue(payload.subarray(512, 1024));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              now += 50;
+              controller.enqueue(payload.subarray(1024, 1536));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              // Cross 250ms throttle window -> emits intermediate update with speed.
+              now += 200;
+              controller.enqueue(payload.subarray(1536, 2560));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              // Next window -> another update.
+              now += 300;
+              controller.enqueue(payload.subarray(2560, 4096));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        },
+      });
+      host.ctx.bus.on("update.changed", () => {
+        const s = updater.state();
+        if (s.kind === "downloading" && s.progress) {
+          progressEvents.push(s.progress);
+        }
+      });
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(progressEvents[0]).toEqual({
+        bytesDownloaded: 0,
+        bytesTotal: payload.length,
+      });
+      expect(progressEvents.at(-1)?.bytesDownloaded).toBe(payload.length);
+      expect(progressEvents.at(-1)?.bytesTotal).toBe(payload.length);
+      // 5 chunks collapsed into fewer intermediate emissions due to 250ms throttle.
+      expect(progressEvents.length).toBeGreaterThanOrEqual(3);
+      expect(progressEvents.length).toBeLessThan(7);
+      expect(
+        progressEvents.some(
+          (event) =>
+            event.bytesPerSecond !== undefined && event.bytesPerSecond > 0,
+        ),
+      ).toBe(true);
+      await host.stop("quit");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("resumes partial downloads via HTTP 206, falls back on 200/416/bad Content-Range, and promotes complete .part files", async () => {
+    const payload = Buffer.from(
+      "LingerX resumable archive payload with plenty of verified bytes!",
+    );
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const partName = feed.partName;
+
+    // 1. 206 resume from pre-existing deterministic .part while sweeping stale legacy .part.
+    const seenRanges: (string | null)[] = [];
+    const r206 = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        const range = new Headers(init?.headers).get("range");
+        seenRanges.push(range);
+        expect(range).toBe("bytes=20-");
+        return new Response(payload.subarray(20), {
+          status: 206,
+          headers: {
+            "content-range": `bytes 20-${payload.length - 1}/${payload.length}`,
+            "content-length": String(payload.length - 20),
+          },
+        });
+      },
+    });
+    mkdirSync(r206.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(r206.downloads, partName),
+      payload.subarray(0, 20),
+      {
+        mode: 0o600,
+      },
+    );
+    writeFileSync(
+      path.join(
+        r206.downloads,
+        "LingerX-0.16.0-macos-arm64.app.tar.gz.deadbeef1234.part",
+      ),
+      "stale",
+      { mode: 0o600 },
+    );
+    await r206.updater.check();
+    expect(r206.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(seenRanges).toEqual(["bytes=20-"]);
+    expect(
+      readdirSync(r206.downloads).filter((name) => name.endsWith(".part")),
+    ).toEqual([]);
+    await r206.host.stop("quit");
+
+    // 2. 416 Range Not Satisfiable cleans .part and restarts from byte 0 automatically.
+    const ranges416: (string | null)[] = [];
+    const r416 = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        const range = new Headers(init?.headers).get("range");
+        ranges416.push(range);
+        if (range) return new Response(null, { status: 416 });
+        return feed.fetch(url);
+      },
+    });
+    mkdirSync(r416.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(r416.downloads, partName),
+      payload.subarray(0, 12),
+      {
+        mode: 0o600,
+      },
+    );
+    await r416.updater.check();
+    expect(r416.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(ranges416).toEqual(["bytes=12-", null]);
+    await r416.host.stop("quit");
+
+    // 3. Invalid Content-Range rejects append, deletes .part, and restarts from byte 0.
+    const rangesBad: (string | null)[] = [];
+    const rBad = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        const range = new Headers(init?.headers).get("range");
+        rangesBad.push(range);
+        if (range) {
+          return new Response(payload.subarray(10), {
+            status: 206,
+            headers: {
+              "content-range": `bytes 9-${payload.length - 1}/${payload.length}`,
+            },
+          });
+        }
+        return feed.fetch(url);
+      },
+    });
+    mkdirSync(rBad.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(rBad.downloads, partName),
+      payload.subarray(0, 10),
+      {
+        mode: 0o600,
+      },
+    );
+    await rBad.updater.check();
+    expect(rBad.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(rangesBad).toEqual(["bytes=10-", null]);
+    await rBad.host.stop("quit");
+
+    // 4. Already-complete valid .part promotes immediately without hitting network.
+    let packageFetches = 0;
+    const rComplete = await setup(feed, {
+      fetch: async (url) => {
+        if (url.pathname.endsWith(".tar.gz")) packageFetches += 1;
+        return feed.fetch(url);
+      },
+    });
+    mkdirSync(rComplete.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(rComplete.downloads, partName), payload, {
+      mode: 0o600,
+    });
+    await rComplete.updater.check();
+    expect(rComplete.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.17.0",
+    });
+    expect(packageFetches).toBe(0);
+    await rComplete.host.stop("quit");
+  });
+
+  it("auto-retries stalled streams via idle timeout and resumes from retained .part", async () => {
+    const payload = Buffer.from("Resumed after stream stall timeout cleanly!");
+    const feed = signedPayloadRelease("0.17.0", payload);
+    let pkgCalls = 0;
+    const seenRanges: (string | null)[] = [];
+    const { updater, host } = await setup(feed, {
+      downloadIdleTimeoutMs: 60,
+      downloadRetryCount: 2,
+      downloadRetryDelayMs: 5,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        pkgCalls += 1;
+        const range = new Headers(init?.headers).get("range");
+        seenRanges.push(range);
+        if (pkgCalls === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(payload.subarray(0, 15));
+              // Intentionally stall until idle watchdog aborts.
+              init?.signal?.addEventListener("abort", () => {
+                controller.error(init.signal?.reason ?? new Error("aborted"));
+              });
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        }
+        const offset = range === "bytes=15-" ? 15 : 0;
+        return new Response(payload.subarray(offset), {
+          status: offset > 0 ? 206 : 200,
+          headers:
+            offset > 0
+              ? {
+                  "content-range": `bytes ${offset}-${payload.length - 1}/${payload.length}`,
+                  "content-length": String(payload.length - offset),
+                }
+              : { "content-length": String(payload.length) },
+        });
+      },
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(pkgCalls).toBe(2);
+    expect(seenRanges).toEqual([null, "bytes=15-"]);
+    await host.stop("quit");
+  });
+
+  it("rejects symlink .part files without touching their target", async () => {
+    if (process.platform === "win32") return;
+    const payload = Buffer.from("symlink safety test payload");
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const partName = feed.partName;
+    const victimDir = tempDirectory();
+    const victimFile = path.join(victimDir, "secret.txt");
+    writeFileSync(victimFile, "original-secret");
+
+    const { updater, downloads, host } = await setup(feed, {
+      downloadRetryCount: 2,
+      downloadRetryDelayMs: 1,
+    });
+    mkdirSync(downloads, { recursive: true, mode: 0o700 });
+    symlinkSync(victimFile, path.join(downloads, partName));
+
+    await updater.check();
+    expect(updater.state()).toEqual({
+      kind: "failed",
+      error: "Update partial file is not a regular file",
+    });
+    expect(readFileSync(victimFile, "utf8")).toBe("original-secret");
+    expect(existsSync(path.join(downloads, partName))).toBe(false);
+    await host.stop("quit");
+  });
+
+  it("aborts in-flight options.fetch via cancelDownload(), deletes .part, stays idempotent, allows re-check, and resolves openDownloadPage()", async () => {
+    const payload = Buffer.from("cancelable download package content");
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const opened: string[] = [];
+    let firstAborted = false;
+    let chunkDelivered!: () => void;
+    const gotChunk = new Promise<void>((resolve) => {
+      chunkDelivered = resolve;
+    });
+    let attempt = 0;
+
+    const { updater, downloads, host } = await setup(feed, {
+      openExternal: async (url) => {
+        opened.push(url);
+      },
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        attempt += 1;
+        if (attempt === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(payload.subarray(0, 10));
+              chunkDelivered();
+              init?.signal?.addEventListener("abort", () => {
+                firstAborted = true;
+                controller.error(init.signal?.reason ?? new Error("aborted"));
+              });
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        }
+        return feed.fetch(url);
+      },
+    });
+
+    // Before discovering any version, openDownloadPage() falls back to <feed>/latest.
+    await updater.openDownloadPage();
+    expect(opened.at(-1)).toBe(
+      "https://github.com/oldwinter/linger/releases/latest",
+    );
+
+    const pending = updater.check();
+    await gotChunk;
+    // While downloading, openDownloadPage() opens the active version's release tag.
+    await updater.openDownloadPage();
+    expect(opened.at(-1)).toBe(
+      "https://github.com/oldwinter/linger/releases/tag/v0.17.0",
+    );
+
+    await updater.cancelDownload();
+    await pending;
+    expect(firstAborted).toBe(true);
+    expect(updater.state()).toEqual({ kind: "idle" });
+    expect(readdirSync(downloads)).toEqual([]);
+
+    // Repeated cancelDownload() is a safe no-op.
+    await expect(updater.cancelDownload()).resolves.toBeUndefined();
+    expect(updater.state()).toEqual({ kind: "idle" });
+
+    // Last known version is remembered after cancel/failure.
+    await updater.openDownloadPage();
+    expect(opened.at(-1)).toBe(
+      "https://github.com/oldwinter/linger/releases/tag/v0.17.0",
+    );
+
+    // Subsequent check() uses a fresh AbortController and succeeds cleanly.
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    await host.stop("quit");
+  });
+
+  it("auto-installs verified updates after running tasks finish and the quiet debounce window elapses", async () => {
+    const feed = release("0.18.0");
+    const { updater, host, setRunning, restarts, announced } = await setup(
+      feed,
+      { idleDebounceMs: 40 },
+      { autoInstallUpdatesWhenIdle: true },
+    );
+    try {
+      setRunning(2);
+      await updater.check();
+      expect(announced).toEqual([{ kind: "ready", version: "0.18.0" }]);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+      expect(restarts()).toBe(0);
+
+      // Tasks drop to 0 -> quiet debounce starts, must not install immediately.
+      setRunning(0);
+      expect(restarts()).toBe(0);
+
+      // A new task begins inside the debounce window -> cancels timer and stays waiting.
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      setRunning(1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(restarts()).toBe(0);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      // Once running stays 0 past the debounce window, update installs automatically.
+      setRunning(0);
+      await waitFor(() => restarts() === 1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("waits for active voice sessions before auto-installing when idle", async () => {
+    const feed = release("0.18.0");
+    let voiceIdle = false;
+    const { updater, host, restarts } = await setup(
+      feed,
+      {
+        idleDebounceMs: 15,
+        isVoiceIdle: () => voiceIdle,
+      },
+      { autoInstallUpdatesWhenIdle: true },
+    );
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(restarts()).toBe(0);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      voiceIdle = true;
+      await waitFor(() => restarts() === 1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("stays in ready when autoInstallUpdatesWhenIdle is disabled and supports live toggle, cancelWait, and force install", async () => {
+    const feed = release("0.18.0");
+    const stopTasksBeforeUpdate = vi.fn(async () => {});
+    const { updater, host, setRunning, restarts } = await setup(
+      feed,
+      {
+        idleDebounceMs: 25,
+        stopTasksBeforeUpdate,
+      },
+      { autoInstallUpdatesWhenIdle: false },
+    );
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      expect(restarts()).toBe(0);
+
+      // Enabling preference while busy queues auto-waiting without interrupting.
+      setRunning(1);
+      host.ctx.config.update({ autoInstallUpdatesWhenIdle: true });
+      updater.onAutoInstallPreferenceChanged(true);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      // Cancel wait returns to ready and prevents automatic restart when idle.
+      updater.cancelWait();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      setRunning(0);
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      expect(restarts()).toBe(0);
+
+      // Re-enabling preference arms waiting again; force-install runs immediately.
+      setRunning(1);
+      updater.onAutoInstallPreferenceChanged(true);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+      await updater.install({ force: true });
+      expect(stopTasksBeforeUpdate).toHaveBeenCalledOnce();
+      expect(restarts()).toBe(1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("persists lastUpdateInstall, enforces cooldown against consecutive forced kills, coalesces startup checks, allows explicit user override, and logs full lifecycle", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = Date.parse("2026-12-07T18:16:00.000Z");
+      vi.setSystemTime(nowMs);
+      const feed36 = release("0.3.6");
+      const feed37 = release("0.3.7");
+      const applications = tempDirectory();
+      const bundle = path.join(applications, "LingerX.app");
+      mkdirSync(path.join(bundle, "Contents", "MacOS"), { recursive: true });
+      writeFileSync(path.join(bundle, "Contents", "Info.plist"), "0.3.5");
+      writeFileSync(path.join(bundle, "Contents", "MacOS", "LingerX"), "bin");
+      const downloads = tempDirectory();
+      const logs = tempDirectory();
+      const configPath = path.join(tempDirectory(), "config.json");
+
+      const firstInfoEvents: Array<{
+        event: string;
+        fields?: Record<string, unknown>;
+      }> = [];
+      let restarts = 0;
+      const stopTasks1 = vi.fn(async () => ({
+        roomsChecked: 4,
+        runsCancelRequested: 6,
+      }));
+      let runningCount = 6;
+      const makeRuntimeStub = (bus: EventBus) => ({
+        name: "ComputerDaemon",
+        dependsOn: [],
+        start: async () => {},
+        stop: async () => {},
+        running: () => runningCount,
+        setRunning: (n: number) => {
+          runningCount = n;
+          bus.emit("runtime.activity", n);
+        },
+      });
+
+      const firstConfig = new ConfigStore(configPath, {
+        autoInstallUpdatesWhenIdle: false,
+      });
+      const firstBus = new EventBus();
+      const firstRuntime = makeRuntimeStub(firstBus);
+      const firstUpdater = new UpdaterModule({
+        version: "0.3.5",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: bundle },
+        downloadDirectory: downloads,
+        logDirectory: logs,
+        restart: async () => {
+          restarts += 1;
+        },
+        quit: async () => {},
+        stopTasksBeforeUpdate: stopTasks1,
+        openExternal: async () => {},
+        fetch: feed36.fetch,
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        verifyMacAppSignature: async () => {},
+        publicKey: feed36.publicKey,
+        checkDelayMs: 60_000,
+        cleanupDelayMs: 60_000,
+        updateCooldownMs: 10 * 60_000,
+        now: () => nowMs,
+      });
+      const firstHost = new ModuleHost(
+        [stubModule("Config"), firstRuntime, firstUpdater],
+        {
+          config: firstConfig,
+          log: {
+            info: (event: string, fields?: Record<string, unknown>) =>
+              firstInfoEvents.push({ event, fields }),
+            warn: () => {},
+            error: () => {},
+          },
+          bus: firstBus,
+        },
+      );
+      await firstHost.start();
+      await firstUpdater.check();
+      await firstUpdater.install({ force: true, userInitiated: true });
+      expect(stopTasks1).toHaveBeenCalledOnce();
+      expect(restarts).toBe(1);
+      expect(firstConfig.get().lastUpdateInstall).toMatchObject({
+        version: "0.3.6",
+        forced: true,
+        interruptedRuns: 6,
+      });
+      expect(firstInfoEvents.map((e) => e.event)).toEqual(
+        expect.arrayContaining([
+          "update.check_started",
+          "update.download_started",
+          "update.download_completed",
+          "update.ready",
+          "update.installing",
+          "update.stopping_tasks_for_force_install",
+        ]),
+      );
+      await firstHost.stop("update");
+
+      // Simulate restart into 0.3.6 just 10 seconds later while 0.3.7 is already published.
+      nowMs += 10_000;
+      vi.setSystemTime(nowMs);
+      const secondInfoEvents: Array<{
+        event: string;
+        fields?: Record<string, unknown>;
+      }> = [];
+      let secondRestarts = 0;
+      const stopTasks2 = vi.fn(async () => ({
+        roomsChecked: 2,
+        runsCancelRequested: 3,
+      }));
+      const secondConfig = new ConfigStore(configPath);
+      const secondBus = new EventBus();
+      runningCount = 5;
+      const secondRuntime = makeRuntimeStub(secondBus);
+      let automaticFetches = 0;
+      const secondUpdater = new UpdaterModule({
+        version: "0.3.6",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: bundle },
+        downloadDirectory: downloads,
+        logDirectory: logs,
+        restart: async () => {
+          secondRestarts += 1;
+        },
+        quit: async () => {},
+        stopTasksBeforeUpdate: stopTasks2,
+        openExternal: async () => {},
+        fetch: async (url, init) => {
+          automaticFetches += 1;
+          return feed37.fetch(url, init);
+        },
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        verifyMacAppSignature: async () => {},
+        publicKey: feed37.publicKey,
+        checkDelayMs: 60_000,
+        cleanupDelayMs: 60 * 60_000,
+        updateCooldownMs: 10 * 60_000,
+        now: () => nowMs,
+      });
+      const secondHost = new ModuleHost(
+        [stubModule("Config"), secondRuntime, secondUpdater],
+        {
+          config: secondConfig,
+          log: {
+            info: (event: string, fields?: Record<string, unknown>) =>
+              secondInfoEvents.push({ event, fields }),
+            warn: () => {},
+            error: () => {},
+          },
+          bus: secondBus,
+        },
+      );
+      await secondHost.start();
+
+      // Startup records post-restart recovery and defers automatic check across cooldown.
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.post_restart_completed",
+          fields: expect.objectContaining({
+            version: "0.3.6",
+            installed_version: "0.3.6",
+            forced: true,
+            interrupted_runs: 6,
+          }),
+        }),
+      );
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.check_deferred_cooldown",
+        }),
+      );
+      expect(secondConfig.get().lastUpdateInstall?.recoveredAt).toBeTruthy();
+
+      // 2 minutes after restart, automatic check has NOT run yet (coalesced across 10m cooldown).
+      nowMs += 120_000;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(automaticFetches).toBe(0);
+
+      // Even if a manual check stages 0.3.7 during cooldown, a non-user-initiated
+      // force install is deferred instead of killing running tasks.
+      await secondUpdater.check();
+      expect(secondUpdater.state()).toEqual({
+        kind: "ready",
+        version: "0.3.7",
+      });
+      await secondUpdater.install({ force: true });
+      expect(secondUpdater.state()).toEqual({
+        kind: "waiting",
+        version: "0.3.7",
+      });
+      expect(stopTasks2).not.toHaveBeenCalled();
+      expect(secondRestarts).toBe(0);
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.install_deferred_cooldown",
+          fields: expect.objectContaining({
+            version: "0.3.7",
+            last_version: "0.3.6",
+            forced: true,
+          }),
+        }),
+      );
+
+      // Explicit user-initiated "Stop Tasks & Update Now" can still bypass cooldown.
+      await secondUpdater.install({ force: true, userInitiated: true });
+      expect(stopTasks2).toHaveBeenCalledOnce();
+      expect(secondRestarts).toBe(1);
+      expect(secondInfoEvents).toContainEqual(
+        expect.objectContaining({
+          event: "update.cooldown_bypassed_by_user",
+          fields: expect.objectContaining({
+            version: "0.3.7",
+            last_version: "0.3.6",
+          }),
+        }),
+      );
+      await secondHost.stop("quit");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("escalates persistent update.check_failed errors after threshold and logs recovery", async () => {
+    const feed = release("0.16.7");
+    let fail = true;
+    const errors: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const infos: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const updater = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "download" },
+      downloadDirectory: path.join(tempDirectory(), "updates"),
+      logDirectory: path.join(tempDirectory(), "logs"),
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      fetch: async (url: URL) => {
+        if (fail) {
+          return new Response("forbidden", { status: 403 });
+        }
+        return feed.fetch(url);
+      },
+      publicKey: feed.publicKey,
+      checkDelayMs: 60 * 60_000,
+      failureEscalationThreshold: 3,
+    });
+    const host = testHost([
+      stubModule("Config"),
+      stubModule("ComputerDaemon"),
+      updater,
+    ]);
+    vi.spyOn(host.ctx.log, "error").mockImplementation((event, fields) => {
+      errors.push({ event, fields });
+    });
+    vi.spyOn(host.ctx.log, "info").mockImplementation((event, fields) => {
+      infos.push({ event, fields });
+    });
+    await host.start();
+
+    await updater.check();
+    await updater.check();
+    expect(errors).toHaveLength(0);
+    await updater.check();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toEqual({
+      event: "update.check_escalated",
+      fields: expect.objectContaining({
+        error_category: "http_403",
+        http_status: 403,
+        host: "github.com",
+        consecutive_failures: 3,
+        threshold: 3,
+      }),
+    });
+
+    fail = false;
+    await updater.check();
+    expect(infos).toContainEqual(
+      expect.objectContaining({
+        event: "update.check_recovered",
+        fields: expect.objectContaining({ previous_failures: 3 }),
+      }),
     );
     await host.stop("quit");
   });

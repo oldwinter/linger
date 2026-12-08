@@ -16,7 +16,6 @@ import (
 )
 
 func TestWriteFenceMiddlewareRejectsNonProbesAndAllowsExemptRoutes(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	fenceFile := filepath.Join(t.TempDir(), "upgrade-write-fence")
 
 	a := &App{

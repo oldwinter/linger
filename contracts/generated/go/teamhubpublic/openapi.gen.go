@@ -1882,16 +1882,16 @@ func (e DocumentContentRoleV2) Valid() bool {
 
 // Defines values for DocumentCreateRequestRepresentationFormat.
 const (
-	Html     DocumentCreateRequestRepresentationFormat = "html"
-	Markdown DocumentCreateRequestRepresentationFormat = "markdown"
+	DocumentCreateRequestRepresentationFormatHtml     DocumentCreateRequestRepresentationFormat = "html"
+	DocumentCreateRequestRepresentationFormatMarkdown DocumentCreateRequestRepresentationFormat = "markdown"
 )
 
 // Valid indicates whether the value is a known member of the DocumentCreateRequestRepresentationFormat enum.
 func (e DocumentCreateRequestRepresentationFormat) Valid() bool {
 	switch e {
-	case Html:
+	case DocumentCreateRequestRepresentationFormatHtml:
 		return true
-	case Markdown:
+	case DocumentCreateRequestRepresentationFormatMarkdown:
 		return true
 	default:
 		return false
@@ -3155,13 +3155,161 @@ func (e LocalComputerWorkspaceGrantMode) Valid() bool {
 	}
 }
 
+// Defines values for LocalGatewayFallbackPolicy.
+const (
+	LocalGatewayFallbackPolicyDirect    LocalGatewayFallbackPolicy = "direct"
+	LocalGatewayFallbackPolicyFailFast  LocalGatewayFallbackPolicy = "fail_fast"
+	LocalGatewayFallbackPolicyLocalOmlx LocalGatewayFallbackPolicy = "local_omlx"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayFallbackPolicy enum.
+func (e LocalGatewayFallbackPolicy) Valid() bool {
+	switch e {
+	case LocalGatewayFallbackPolicyDirect:
+		return true
+	case LocalGatewayFallbackPolicyFailFast:
+		return true
+	case LocalGatewayFallbackPolicyLocalOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayInstallDisclosureId.
+const (
+	LocalGatewayInstallDisclosureIdAutoUpdate             LocalGatewayInstallDisclosureId = "auto_update"
+	LocalGatewayInstallDisclosureIdMacosKeychainDiscovery LocalGatewayInstallDisclosureId = "macos_keychain_discovery"
+	LocalGatewayInstallDisclosureIdPosthogTelemetry       LocalGatewayInstallDisclosureId = "posthog_telemetry"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayInstallDisclosureId enum.
+func (e LocalGatewayInstallDisclosureId) Valid() bool {
+	switch e {
+	case LocalGatewayInstallDisclosureIdAutoUpdate:
+		return true
+	case LocalGatewayInstallDisclosureIdMacosKeychainDiscovery:
+		return true
+	case LocalGatewayInstallDisclosureIdPosthogTelemetry:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayPortSource.
+const (
+	LocalGatewayPortSourceDefault  LocalGatewayPortSource = "default"
+	LocalGatewayPortSourceOverride LocalGatewayPortSource = "override"
+	LocalGatewayPortSourceSettings LocalGatewayPortSource = "settings"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayPortSource enum.
+func (e LocalGatewayPortSource) Valid() bool {
+	switch e {
+	case LocalGatewayPortSourceDefault:
+		return true
+	case LocalGatewayPortSourceOverride:
+		return true
+	case LocalGatewayPortSourceSettings:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayProbeCode.
+const (
+	LocalGatewayProbeCodeNotInstalled LocalGatewayProbeCode = "not_installed"
+	LocalGatewayProbeCodePortMismatch LocalGatewayProbeCode = "port_mismatch"
+	LocalGatewayProbeCodeReady        LocalGatewayProbeCode = "ready"
+	LocalGatewayProbeCodeStopped      LocalGatewayProbeCode = "stopped"
+	LocalGatewayProbeCodeTimeout      LocalGatewayProbeCode = "timeout"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayProbeCode enum.
+func (e LocalGatewayProbeCode) Valid() bool {
+	switch e {
+	case LocalGatewayProbeCodeNotInstalled:
+		return true
+	case LocalGatewayProbeCodePortMismatch:
+		return true
+	case LocalGatewayProbeCodeReady:
+		return true
+	case LocalGatewayProbeCodeStopped:
+		return true
+	case LocalGatewayProbeCodeTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayProvider.
+const (
+	LocalGatewayProviderExtgwMagpie LocalGatewayProvider = "extgw-magpie"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayProvider enum.
+func (e LocalGatewayProvider) Valid() bool {
+	switch e {
+	case LocalGatewayProviderExtgwMagpie:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayRuntimeStatus.
+const (
+	LocalGatewayRuntimeStatusAvailable                 LocalGatewayRuntimeStatus = "available"
+	LocalGatewayRuntimeStatusDirectOnly                LocalGatewayRuntimeStatus = "direct_only"
+	LocalGatewayRuntimeStatusPausedUnsupportedProtocol LocalGatewayRuntimeStatus = "paused_unsupported_protocol"
+	LocalGatewayRuntimeStatusTakenOver                 LocalGatewayRuntimeStatus = "taken_over"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayRuntimeStatus enum.
+func (e LocalGatewayRuntimeStatus) Valid() bool {
+	switch e {
+	case LocalGatewayRuntimeStatusAvailable:
+		return true
+	case LocalGatewayRuntimeStatusDirectOnly:
+		return true
+	case LocalGatewayRuntimeStatusPausedUnsupportedProtocol:
+		return true
+	case LocalGatewayRuntimeStatusTakenOver:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayRuntimeTier.
+const (
+	LocalGatewayRuntimeTierTier1 LocalGatewayRuntimeTier = "tier1"
+	LocalGatewayRuntimeTierTier2 LocalGatewayRuntimeTier = "tier2"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayRuntimeTier enum.
+func (e LocalGatewayRuntimeTier) Valid() bool {
+	switch e {
+	case LocalGatewayRuntimeTierTier1:
+		return true
+	case LocalGatewayRuntimeTierTier2:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelActionAcceptedAction.
 const (
-	LocalModelActionAcceptedCancel   LocalModelActionAcceptedAction = "cancel"
-	LocalModelActionAcceptedDownload LocalModelActionAcceptedAction = "download"
-	LocalModelActionAcceptedLoad     LocalModelActionAcceptedAction = "load"
-	LocalModelActionAcceptedRemove   LocalModelActionAcceptedAction = "remove"
-	LocalModelActionAcceptedUnload   LocalModelActionAcceptedAction = "unload"
+	LocalModelActionAcceptedCancel        LocalModelActionAcceptedAction = "cancel"
+	LocalModelActionAcceptedDownload      LocalModelActionAcceptedAction = "download"
+	LocalModelActionAcceptedLoad          LocalModelActionAcceptedAction = "load"
+	LocalModelActionAcceptedRemove        LocalModelActionAcceptedAction = "remove"
+	LocalModelActionAcceptedUnload        LocalModelActionAcceptedAction = "unload"
+	LocalModelActionAcceptedUpgradeEngine LocalModelActionAcceptedAction = "upgrade_engine"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelActionAcceptedAction enum.
@@ -3177,6 +3325,8 @@ func (e LocalModelActionAcceptedAction) Valid() bool {
 		return true
 	case LocalModelActionAcceptedUnload:
 		return true
+	case LocalModelActionAcceptedUpgradeEngine:
+		return true
 	default:
 		return false
 	}
@@ -3184,11 +3334,12 @@ func (e LocalModelActionAcceptedAction) Valid() bool {
 
 // Defines values for LocalModelActionRequestAction.
 const (
-	LocalModelActionRequestCancel   LocalModelActionRequestAction = "cancel"
-	LocalModelActionRequestDownload LocalModelActionRequestAction = "download"
-	LocalModelActionRequestLoad     LocalModelActionRequestAction = "load"
-	LocalModelActionRequestRemove   LocalModelActionRequestAction = "remove"
-	LocalModelActionRequestUnload   LocalModelActionRequestAction = "unload"
+	LocalModelActionRequestCancel        LocalModelActionRequestAction = "cancel"
+	LocalModelActionRequestDownload      LocalModelActionRequestAction = "download"
+	LocalModelActionRequestLoad          LocalModelActionRequestAction = "load"
+	LocalModelActionRequestRemove        LocalModelActionRequestAction = "remove"
+	LocalModelActionRequestUnload        LocalModelActionRequestAction = "unload"
+	LocalModelActionRequestUpgradeEngine LocalModelActionRequestAction = "upgrade_engine"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelActionRequestAction enum.
@@ -3203,6 +3354,8 @@ func (e LocalModelActionRequestAction) Valid() bool {
 	case LocalModelActionRequestRemove:
 		return true
 	case LocalModelActionRequestUnload:
+		return true
+	case LocalModelActionRequestUpgradeEngine:
 		return true
 	default:
 		return false
@@ -3425,6 +3578,33 @@ func (e LocalModelEngineDisplayName) Valid() bool {
 	case LocalModelEngineDisplayNamePolyStrata:
 		return true
 	case LocalModelEngineDisplayNameStrata:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalModelEngineUpgradeState.
+const (
+	LocalModelEngineUpgradeStateFailed         LocalModelEngineUpgradeState = "failed"
+	LocalModelEngineUpgradeStateRestarting     LocalModelEngineUpgradeState = "restarting"
+	LocalModelEngineUpgradeStateRolledBack     LocalModelEngineUpgradeState = "rolled_back"
+	LocalModelEngineUpgradeStateStaging        LocalModelEngineUpgradeState = "staging"
+	LocalModelEngineUpgradeStateWaitingForIdle LocalModelEngineUpgradeState = "waiting_for_idle"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelEngineUpgradeState enum.
+func (e LocalModelEngineUpgradeState) Valid() bool {
+	switch e {
+	case LocalModelEngineUpgradeStateFailed:
+		return true
+	case LocalModelEngineUpgradeStateRestarting:
+		return true
+	case LocalModelEngineUpgradeStateRolledBack:
+		return true
+	case LocalModelEngineUpgradeStateStaging:
+		return true
+	case LocalModelEngineUpgradeStateWaitingForIdle:
 		return true
 	default:
 		return false
@@ -3949,6 +4129,8 @@ func (e LocalModelsDebugInfoSource) Valid() bool {
 
 // Defines values for LocalModelsErrorCode.
 const (
+	LocalModelsErrorCodeAGENTHASACTIVERUNS                 LocalModelsErrorCode = "AGENT_HAS_ACTIVE_RUNS"
+	LocalModelsErrorCodeENGINEUPGRADEUNSUPPORTED           LocalModelsErrorCode = "ENGINE_UPGRADE_UNSUPPORTED"
 	LocalModelsErrorCodeLOCALCOMPUTEROFFLINE               LocalModelsErrorCode = "LOCAL_COMPUTER_OFFLINE"
 	LocalModelsErrorCodeLOCALMODELACTIONFAILED             LocalModelsErrorCode = "LOCAL_MODEL_ACTION_FAILED"
 	LocalModelsErrorCodeLOCALMODELACTIONFORBIDDEN          LocalModelsErrorCode = "LOCAL_MODEL_ACTION_FORBIDDEN"
@@ -3965,11 +4147,16 @@ const (
 	LocalModelsErrorCodeLOCALMODELSSERVICEUNAVAILABLE      LocalModelsErrorCode = "LOCAL_MODELS_SERVICE_UNAVAILABLE"
 	LocalModelsErrorCodeLOCALMODELSUNAVAILABLE             LocalModelsErrorCode = "LOCAL_MODELS_UNAVAILABLE"
 	LocalModelsErrorCodeLOCALMODELUNKNOWN                  LocalModelsErrorCode = "LOCAL_MODEL_UNKNOWN"
+	LocalModelsErrorCodeMODELBUSY                          LocalModelsErrorCode = "MODEL_BUSY"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelsErrorCode enum.
 func (e LocalModelsErrorCode) Valid() bool {
 	switch e {
+	case LocalModelsErrorCodeAGENTHASACTIVERUNS:
+		return true
+	case LocalModelsErrorCodeENGINEUPGRADEUNSUPPORTED:
+		return true
 	case LocalModelsErrorCodeLOCALCOMPUTEROFFLINE:
 		return true
 	case LocalModelsErrorCodeLOCALMODELACTIONFAILED:
@@ -4001,6 +4188,8 @@ func (e LocalModelsErrorCode) Valid() bool {
 	case LocalModelsErrorCodeLOCALMODELSUNAVAILABLE:
 		return true
 	case LocalModelsErrorCodeLOCALMODELUNKNOWN:
+		return true
+	case LocalModelsErrorCodeMODELBUSY:
 		return true
 	default:
 		return false
@@ -5192,6 +5381,24 @@ func (e MessageActivityRedactedFieldReason) Valid() bool {
 	}
 }
 
+// Defines values for MessageDeliveryMode.
+const (
+	MessageDeliveryModeQueue MessageDeliveryMode = "queue"
+	MessageDeliveryModeSteer MessageDeliveryMode = "steer"
+)
+
+// Valid indicates whether the value is a known member of the MessageDeliveryMode enum.
+func (e MessageDeliveryMode) Valid() bool {
+	switch e {
+	case MessageDeliveryModeQueue:
+		return true
+	case MessageDeliveryModeSteer:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MessageForwardTargetKind.
 const (
 	MessageForwardTargetKindAgent MessageForwardTargetKind = "agent"
@@ -5567,6 +5774,81 @@ func (e PersonalProfileTimelineEntryKind) Valid() bool {
 	}
 }
 
+// Defines values for PersonalWikiDeferredSourceSampleSourceKind.
+const (
+	PersonalWikiDeferredSourceSampleSourceKindDocument PersonalWikiDeferredSourceSampleSourceKind = "document"
+	PersonalWikiDeferredSourceSampleSourceKindSession  PersonalWikiDeferredSourceSampleSourceKind = "session"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDeferredSourceSampleSourceKind enum.
+func (e PersonalWikiDeferredSourceSampleSourceKind) Valid() bool {
+	switch e {
+	case PersonalWikiDeferredSourceSampleSourceKindDocument:
+		return true
+	case PersonalWikiDeferredSourceSampleSourceKindSession:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiDeferredSourceSampleStatus.
+const (
+	PersonalWikiDeferredSourceSampleStatusPending   PersonalWikiDeferredSourceSampleStatus = "pending"
+	PersonalWikiDeferredSourceSampleStatusUnsettled PersonalWikiDeferredSourceSampleStatus = "unsettled"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDeferredSourceSampleStatus enum.
+func (e PersonalWikiDeferredSourceSampleStatus) Valid() bool {
+	switch e {
+	case PersonalWikiDeferredSourceSampleStatusPending:
+		return true
+	case PersonalWikiDeferredSourceSampleStatusUnsettled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiDispatchFailureReason.
+const (
+	PersonalWikiDispatchFailureReasonCandidateInvalid      PersonalWikiDispatchFailureReason = "candidate_invalid"
+	PersonalWikiDispatchFailureReasonCandidateUnavailable  PersonalWikiDispatchFailureReason = "candidate_unavailable"
+	PersonalWikiDispatchFailureReasonComputerOffline       PersonalWikiDispatchFailureReason = "computer_offline"
+	PersonalWikiDispatchFailureReasonObjectMismatch        PersonalWikiDispatchFailureReason = "object_mismatch"
+	PersonalWikiDispatchFailureReasonObjectUnavailable     PersonalWikiDispatchFailureReason = "object_unavailable"
+	PersonalWikiDispatchFailureReasonRuntimeAuthRequired   PersonalWikiDispatchFailureReason = "runtime_auth_required"
+	PersonalWikiDispatchFailureReasonRuntimeIncompatible   PersonalWikiDispatchFailureReason = "runtime_incompatible"
+	PersonalWikiDispatchFailureReasonRuntimeUnavailable    PersonalWikiDispatchFailureReason = "runtime_unavailable"
+	PersonalWikiDispatchFailureReasonSettlementUnavailable PersonalWikiDispatchFailureReason = "settlement_unavailable"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDispatchFailureReason enum.
+func (e PersonalWikiDispatchFailureReason) Valid() bool {
+	switch e {
+	case PersonalWikiDispatchFailureReasonCandidateInvalid:
+		return true
+	case PersonalWikiDispatchFailureReasonCandidateUnavailable:
+		return true
+	case PersonalWikiDispatchFailureReasonComputerOffline:
+		return true
+	case PersonalWikiDispatchFailureReasonObjectMismatch:
+		return true
+	case PersonalWikiDispatchFailureReasonObjectUnavailable:
+		return true
+	case PersonalWikiDispatchFailureReasonRuntimeAuthRequired:
+		return true
+	case PersonalWikiDispatchFailureReasonRuntimeIncompatible:
+		return true
+	case PersonalWikiDispatchFailureReasonRuntimeUnavailable:
+		return true
+	case PersonalWikiDispatchFailureReasonSettlementUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalWikiFailureReason.
 const (
 	PersonalWikiFailureReasonComputerOffline     PersonalWikiFailureReason = "computer_offline"
@@ -5609,6 +5891,51 @@ func (e PersonalWikiRefreshOutcome) Valid() bool {
 	case PersonalWikiRefreshOutcomeInProgress:
 		return true
 	case PersonalWikiRefreshOutcomeNoSources:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiRefreshOutcomeKind.
+const (
+	PersonalWikiRefreshOutcomeKindApplied    PersonalWikiRefreshOutcomeKind = "applied"
+	PersonalWikiRefreshOutcomeKindConflicted PersonalWikiRefreshOutcomeKind = "conflicted"
+	PersonalWikiRefreshOutcomeKindFailed     PersonalWikiRefreshOutcomeKind = "failed"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRefreshOutcomeKind enum.
+func (e PersonalWikiRefreshOutcomeKind) Valid() bool {
+	switch e {
+	case PersonalWikiRefreshOutcomeKindApplied:
+		return true
+	case PersonalWikiRefreshOutcomeKindConflicted:
+		return true
+	case PersonalWikiRefreshOutcomeKindFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiRefreshStatus.
+const (
+	PersonalWikiRefreshStatusConflicted PersonalWikiRefreshStatus = "conflicted"
+	PersonalWikiRefreshStatusFailed     PersonalWikiRefreshStatus = "failed"
+	PersonalWikiRefreshStatusSettled    PersonalWikiRefreshStatus = "settled"
+	PersonalWikiRefreshStatusStaging    PersonalWikiRefreshStatus = "staging"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRefreshStatus enum.
+func (e PersonalWikiRefreshStatus) Valid() bool {
+	switch e {
+	case PersonalWikiRefreshStatusConflicted:
+		return true
+	case PersonalWikiRefreshStatusFailed:
+		return true
+	case PersonalWikiRefreshStatusSettled:
+		return true
+	case PersonalWikiRefreshStatusStaging:
 		return true
 	default:
 		return false
@@ -5687,6 +6014,39 @@ func (e PersonalWikiSearchMode) Valid() bool {
 	case PersonalWikiSearchModeHybrid:
 		return true
 	case PersonalWikiSearchModeLexical:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiSourceRejectionReason.
+const (
+	ImportPending   PersonalWikiSourceRejectionReason = "import_pending"
+	NoText          PersonalWikiSourceRejectionReason = "no_text"
+	Scanned         PersonalWikiSourceRejectionReason = "scanned"
+	TextPending     PersonalWikiSourceRejectionReason = "text_pending"
+	TooLarge        PersonalWikiSourceRejectionReason = "too_large"
+	Unreadable      PersonalWikiSourceRejectionReason = "unreadable"
+	UnsupportedType PersonalWikiSourceRejectionReason = "unsupported_type"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiSourceRejectionReason enum.
+func (e PersonalWikiSourceRejectionReason) Valid() bool {
+	switch e {
+	case ImportPending:
+		return true
+	case NoText:
+		return true
+	case Scanned:
+		return true
+	case TextPending:
+		return true
+	case TooLarge:
+		return true
+	case Unreadable:
+		return true
+	case UnsupportedType:
 		return true
 	default:
 		return false
@@ -6230,6 +6590,51 @@ func (e RoomParticipationStatus) Valid() bool {
 	case Joined:
 		return true
 	case Left:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomQueuedMessageCancelResultStatus.
+const (
+	RoomQueuedMessageCancelStatusAlreadyClaimed RoomQueuedMessageCancelResultStatus = "already_claimed"
+	RoomQueuedMessageCancelStatusCanceled       RoomQueuedMessageCancelResultStatus = "canceled"
+	RoomQueuedMessageCancelStatusNotQueued      RoomQueuedMessageCancelResultStatus = "not_queued"
+)
+
+// Valid indicates whether the value is a known member of the RoomQueuedMessageCancelResultStatus enum.
+func (e RoomQueuedMessageCancelResultStatus) Valid() bool {
+	switch e {
+	case RoomQueuedMessageCancelStatusAlreadyClaimed:
+		return true
+	case RoomQueuedMessageCancelStatusCanceled:
+		return true
+	case RoomQueuedMessageCancelStatusNotQueued:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomQueuedMessageSteerResultStatus.
+const (
+	RoomQueuedMessageSteerStatusAlreadyClaimed RoomQueuedMessageSteerResultStatus = "already_claimed"
+	RoomQueuedMessageSteerStatusNotQueued      RoomQueuedMessageSteerResultStatus = "not_queued"
+	RoomQueuedMessageSteerStatusNotRunning     RoomQueuedMessageSteerResultStatus = "not_running"
+	RoomQueuedMessageSteerStatusSteered        RoomQueuedMessageSteerResultStatus = "steered"
+)
+
+// Valid indicates whether the value is a known member of the RoomQueuedMessageSteerResultStatus enum.
+func (e RoomQueuedMessageSteerResultStatus) Valid() bool {
+	switch e {
+	case RoomQueuedMessageSteerStatusAlreadyClaimed:
+		return true
+	case RoomQueuedMessageSteerStatusNotQueued:
+		return true
+	case RoomQueuedMessageSteerStatusNotRunning:
+		return true
+	case RoomQueuedMessageSteerStatusSteered:
 		return true
 	default:
 		return false
@@ -7447,19 +7852,19 @@ func (e UnifiedDocumentStatus) Valid() bool {
 
 // Defines values for UrlPreviewFramingFraming.
 const (
-	UrlPreviewFramingFramingAllowed UrlPreviewFramingFraming = "allowed"
-	UrlPreviewFramingFramingRefused UrlPreviewFramingFraming = "refused"
-	UrlPreviewFramingFramingUnknown UrlPreviewFramingFraming = "unknown"
+	Allowed UrlPreviewFramingFraming = "allowed"
+	Refused UrlPreviewFramingFraming = "refused"
+	Unknown UrlPreviewFramingFraming = "unknown"
 )
 
 // Valid indicates whether the value is a known member of the UrlPreviewFramingFraming enum.
 func (e UrlPreviewFramingFraming) Valid() bool {
 	switch e {
-	case UrlPreviewFramingFramingAllowed:
+	case Allowed:
 		return true
-	case UrlPreviewFramingFramingRefused:
+	case Refused:
 		return true
-	case UrlPreviewFramingFramingUnknown:
+	case Unknown:
 		return true
 	default:
 		return false
@@ -8342,6 +8747,24 @@ func (e WikiPageDisplayState) Valid() bool {
 	}
 }
 
+// Defines values for WikiSyncLinkFormat.
+const (
+	WikiSyncLinkFormatMarkdown WikiSyncLinkFormat = "markdown"
+	WikiSyncLinkFormatObsidian WikiSyncLinkFormat = "obsidian"
+)
+
+// Valid indicates whether the value is a known member of the WikiSyncLinkFormat enum.
+func (e WikiSyncLinkFormat) Valid() bool {
+	switch e {
+	case WikiSyncLinkFormatMarkdown:
+		return true
+	case WikiSyncLinkFormatObsidian:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WorkItemActivityKind.
 const (
 	WorkItemActivityKindAccessGrantAdded          WorkItemActivityKind = "access_grant_added"
@@ -8470,22 +8893,22 @@ func (e WorkItemPriority) Valid() bool {
 
 // Defines values for WorkItemResolution.
 const (
-	WorkItemResolutionCompleted  WorkItemResolution = "completed"
-	WorkItemResolutionDuplicate  WorkItemResolution = "duplicate"
-	WorkItemResolutionFailed     WorkItemResolution = "failed"
-	WorkItemResolutionNotPlanned WorkItemResolution = "not_planned"
+	Completed  WorkItemResolution = "completed"
+	Duplicate  WorkItemResolution = "duplicate"
+	Failed     WorkItemResolution = "failed"
+	NotPlanned WorkItemResolution = "not_planned"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemResolution enum.
 func (e WorkItemResolution) Valid() bool {
 	switch e {
-	case WorkItemResolutionCompleted:
+	case Completed:
 		return true
-	case WorkItemResolutionDuplicate:
+	case Duplicate:
 		return true
-	case WorkItemResolutionFailed:
+	case Failed:
 		return true
-	case WorkItemResolutionNotPlanned:
+	case NotPlanned:
 		return true
 	default:
 		return false
@@ -12943,6 +13366,187 @@ type LocalComputerWorkspaceGrant struct {
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
 
+// LocalGatewayFallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+type LocalGatewayFallbackPolicy string
+
+// LocalGatewayInstallDisclosure Mandatory pre-install privacy, Keychain, or auto-update disclosure that the local Sponsor must acknowledge before installing Magpie.
+type LocalGatewayInstallDisclosure struct {
+	Id      LocalGatewayInstallDisclosureId `json:"id"`
+	Summary string                          `json:"summary"`
+	Title   string                          `json:"title"`
+}
+
+// LocalGatewayInstallDisclosureId defines model for LocalGatewayInstallDisclosure.Id.
+type LocalGatewayInstallDisclosureId string
+
+// LocalGatewayInstallSpec Hardcoded, shell-pipe-free Magpie installation metadata gated behind explicit local Sponsor confirmation.
+type LocalGatewayInstallSpec struct {
+	Disclosures                 []LocalGatewayInstallDisclosure `json:"disclosures"`
+	HomebrewCask                string                          `json:"homebrew_cask"`
+	HomebrewCommand             []string                        `json:"homebrew_command"`
+	ReleasesUrl                 string                          `json:"releases_url"`
+	ShellPipeAllowed            bool                            `json:"shell_pipe_allowed"`
+	SponsorConfirmationRequired bool                            `json:"sponsor_confirmation_required"`
+}
+
+// LocalGatewayModel Validated chat model entry returned by Magpie GET /v1/models (without ?kind=all).
+type LocalGatewayModel struct {
+	ContextWindow   *int      `json:"context_window,omitempty"`
+	DisplayName     *string   `json:"display_name,omitempty"`
+	Id              string    `json:"id"`
+	IsLocalHint     *bool     `json:"is_local_hint,omitempty"`
+	LocalBackend    *string   `json:"local_backend,omitempty"`
+	MaxOutputTokens *int      `json:"max_output_tokens,omitempty"`
+	Modalities      *[]string `json:"modalities,omitempty"`
+	OwnedBy         *string   `json:"owned_by,omitempty"`
+	Reasoning       bool      `json:"reasoning"`
+	ReasoningLevels *[]string `json:"reasoning_levels,omitempty"`
+}
+
+// LocalGatewayModelList Chat-only model catalog retrieved from the Local Computer's Magpie gateway (capped at 1000).
+type LocalGatewayModelList struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id                  `json:"computer_id"`
+	Models     []LocalGatewayModel `json:"models"`
+	Port       int                 `json:"port"`
+
+	// PortSource Origin of the loopback TCP port used for Magpie probing.
+	PortSource LocalGatewayPortSource `json:"port_source"`
+
+	// Provider Isolated external local gateway provider identifier (never bare "magpie").
+	Provider LocalGatewayProvider `json:"provider"`
+	Total    int                  `json:"total"`
+	Version  *string              `json:"version,omitempty"`
+}
+
+// LocalGatewayPortSource Origin of the loopback TCP port used for Magpie probing.
+type LocalGatewayPortSource string
+
+// LocalGatewayProbe Outcome of one strict loopback GET /api/hello check on 127.0.0.1.
+type LocalGatewayProbe struct {
+	Attempt int   `json:"attempt"`
+	Cached  *bool `json:"cached,omitempty"`
+
+	// Code Structured loopback health probe verdict for Magpie. Timeouts are kept distinct and never mapped to authentication_required.
+	Code        LocalGatewayProbeCode `json:"code"`
+	DurationMs  int                   `json:"duration_ms"`
+	Message     *string               `json:"message,omitempty"`
+	NextRetryAt *time.Time            `json:"next_retry_at,omitempty"`
+	ObservedAt  time.Time             `json:"observed_at"`
+	Port        int                   `json:"port"`
+
+	// PortSource Origin of the loopback TCP port used for Magpie probing.
+	PortSource LocalGatewayPortSource `json:"port_source"`
+	Ready      bool                   `json:"ready"`
+	TimeoutMs  int                    `json:"timeout_ms"`
+	Version    *string                `json:"version,omitempty"`
+}
+
+// LocalGatewayProbeCode Structured loopback health probe verdict for Magpie. Timeouts are kept distinct and never mapped to authentication_required.
+type LocalGatewayProbeCode string
+
+// LocalGatewayProvider Isolated external local gateway provider identifier (never bare "magpie").
+type LocalGatewayProvider string
+
+// LocalGatewayRuntimeCapability Dynamic per-runtime eligibility entry returned by the Local Computer so clients never hardcode a static 6+2 runtime split.
+type LocalGatewayRuntimeCapability struct {
+	Protocol   string  `json:"protocol"`
+	Reason     *string `json:"reason,omitempty"`
+	ReasonCode *string `json:"reason_code,omitempty"`
+
+	// Runtime Agent runtime harness driving turns on the Computer.
+	Runtime ModelSourceRuntime `json:"runtime"`
+
+	// Status Current per-runtime local gateway takeover status.
+	Status           LocalGatewayRuntimeStatus `json:"status"`
+	TakenOver        bool                      `json:"taken_over"`
+	TakeoverEligible bool                      `json:"takeover_eligible"`
+
+	// Tier Runtime harness integration tier.
+	Tier LocalGatewayRuntimeTier `json:"tier"`
+}
+
+// LocalGatewayRuntimeStatus Current per-runtime local gateway takeover status.
+type LocalGatewayRuntimeStatus string
+
+// LocalGatewayRuntimeTier Runtime harness integration tier.
+type LocalGatewayRuntimeTier string
+
+// LocalGatewaySnapshot Pre-takeover model source and Pi defaults captured for one-click restore.
+type LocalGatewaySnapshot struct {
+	CapturedAt             *time.Time `json:"captured_at,omitempty"`
+	ModelSourceMode        *string    `json:"model_source_mode,omitempty"`
+	PiDefaultModel         *string    `json:"pi_default_model,omitempty"`
+	PiDefaultProvider      *string    `json:"pi_default_provider,omitempty"`
+	PiDefaultThinkingLevel *string    `json:"pi_default_thinking_level,omitempty"`
+	Runtime                *string    `json:"runtime,omitempty"`
+	RuntimeModel           *string    `json:"runtime_model,omitempty"`
+}
+
+// LocalGatewayStatus Live status of the orthogonal local Magpie gateway overlay.
+type LocalGatewayStatus struct {
+	ActiveLeases  int                             `json:"active_leases"`
+	AirlockActive bool                            `json:"airlock_active"`
+	Capabilities  []LocalGatewayRuntimeCapability `json:"capabilities"`
+	Enabled       bool                            `json:"enabled"`
+
+	// FallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+	FallbackPolicy         LocalGatewayFallbackPolicy `json:"fallback_policy"`
+	HasPreTakeoverSnapshot bool                       `json:"has_pre_takeover_snapshot"`
+
+	// Install Hardcoded, shell-pipe-free Magpie installation metadata gated behind explicit local Sponsor confirmation.
+	Install        LocalGatewayInstallSpec `json:"install"`
+	ModelCount     int                     `json:"model_count"`
+	PiSyncedModels *int                    `json:"pi_synced_models,omitempty"`
+	Port           int                     `json:"port"`
+
+	// PortSource Origin of the loopback TCP port used for Magpie probing.
+	PortSource LocalGatewayPortSource `json:"port_source"`
+
+	// Probe Outcome of one strict loopback GET /api/hello check on 127.0.0.1.
+	Probe LocalGatewayProbe `json:"probe"`
+
+	// Provider Isolated external local gateway provider identifier (never bare "magpie").
+	Provider          LocalGatewayProvider `json:"provider"`
+	ProxyRunning      bool                 `json:"proxy_running"`
+	RecycledResidents *int                 `json:"recycled_residents,omitempty"`
+
+	// RestoredSnapshot Pre-takeover model source and Pi defaults captured for one-click restore.
+	RestoredSnapshot  *LocalGatewaySnapshot `json:"restored_snapshot,omitempty"`
+	TakenOverRuntimes []ModelSourceRuntime  `json:"taken_over_runtimes"`
+	UpdatedAt         *time.Time            `json:"updated_at,omitempty"`
+}
+
+// LocalGatewayTakeoverRequest Request to enable or update isolated child_env Magpie takeover for eligible Tier 1 runtimes. Never executes package installation or writes to ~/.config/magpie/settings.json.
+type LocalGatewayTakeoverRequest struct {
+	// DefaultModelId Optional Magpie catalog model ID preferred when set_pi_default is true.
+	DefaultModelId *string `json:"default_model_id,omitempty"`
+
+	// FallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+	FallbackPolicy *LocalGatewayFallbackPolicy `json:"fallback_policy,omitempty"`
+
+	// Port Optional explicit loopback port override in [1, 65535].
+	Port *int `json:"port,omitempty"`
+
+	// Runtimes Eligible Tier 1 runtime IDs to route through the local gateway proxy. When omitted, defaults to every runtime currently marked takeover_eligible.
+	Runtimes     *[]ModelSourceRuntime `json:"runtimes,omitempty"`
+	SetPiDefault *bool                 `json:"set_pi_default,omitempty"`
+}
+
+// LocalGatewayView Settings view of one Local Computer's orthogonal Magpie gateway overlay.
+type LocalGatewayView struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id   `json:"computer_id"`
+	Online     bool `json:"online"`
+
+	// Status Live status of the orthogonal local Magpie gateway overlay.
+	Status *LocalGatewayStatus `json:"status,omitempty"`
+
+	// Supported True when the connected Local Computer supports local_gateway_v1 actions.
+	Supported     *bool `json:"supported,omitempty"`
+	ViewerIsOwner bool  `json:"viewer_is_owner"`
+}
+
 // LocalIdentityChallenge defines model for LocalIdentityChallenge.
 type LocalIdentityChallenge struct {
 	// Nonce 32 fresh random bytes in unpadded base64url.
@@ -13009,8 +13613,11 @@ type LocalModel struct {
 	EngineDisplayName *LocalModelEngineDisplayName `json:"engine_display_name,omitempty"`
 
 	// EngineLabel Display-only engine version and backend for this model, such as PolyStrata 0.2.19-poly.1 · CUDA.
-	EngineLabel *string          `json:"engine_label,omitempty"`
-	Error       *LocalModelError `json:"error,omitempty"`
+	EngineLabel *string `json:"engine_label,omitempty"`
+
+	// EngineUpdate Per-model inference engine drift and in-place upgrade state reported after a decoupled localmodels kit update. Sent only when service_features declares local_models_engine_upgrade.
+	EngineUpdate *LocalModelEngineUpdate `json:"engine_update,omitempty"`
+	Error        *LocalModelError        `json:"error,omitempty"`
 
 	// EstimatedTokensPerSecond Estimated single-stream decode speed on this host; absent when unknown.
 	EstimatedTokensPerSecond *float32 `json:"estimated_tokens_per_second,omitempty"`
@@ -13121,12 +13728,18 @@ type LocalModelActionAccepted struct {
 // LocalModelActionAcceptedAction defines model for LocalModelActionAccepted.Action.
 type LocalModelActionAcceptedAction string
 
-// LocalModelActionRequest A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load.
+// LocalModelActionRequest A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load; defer_until_idle and force_terminate only with upgrade_engine.
 type LocalModelActionRequest struct {
 	Action LocalModelActionRequestAction `json:"action"`
 
+	// DeferUntilIdle Only with upgrade_engine. Queue the engine upgrade to start as soon as active Agent replies finish on this model.
+	DeferUntilIdle *bool `json:"defer_until_idle,omitempty"`
+
 	// Force Only with load. Override the memory safety guard when the Computer allows forced loading.
 	Force *bool `json:"force,omitempty"`
+
+	// ForceTerminate Only with upgrade_engine. Stop active Agent Runs using this model and upgrade the inference engine immediately.
+	ForceTerminate *bool `json:"force_terminate,omitempty"`
 
 	// UnloadFirst Loaded models in the same pool to unload before the load starts.
 	UnloadFirst *[]LocalModelId `json:"unload_first,omitempty"`
@@ -13222,6 +13835,33 @@ type LocalModelEngine string
 
 // LocalModelEngineDisplayName Display name of the inference engine serving this model row.
 type LocalModelEngineDisplayName string
+
+// LocalModelEngineUpdate Per-model inference engine drift and in-place upgrade state reported after a decoupled localmodels kit update. Sent only when service_features declares local_models_engine_upgrade.
+type LocalModelEngineUpdate struct {
+	Available bool `json:"available"`
+
+	// BlockedReason Structured machine-readable blocker code such as cuda_driver_update_required, unsupported_platform, glibc_too_old, missing_host_library, insufficient_disk, model_retired, or weights_changed.
+	BlockedReason    *string                     `json:"blocked_reason,omitempty"`
+	Deferred         *bool                       `json:"deferred,omitempty"`
+	DiskDeltaBytes   *int64                      `json:"disk_delta_bytes,omitempty"`
+	DownloadBytes    *int64                      `json:"download_bytes,omitempty"`
+	Error            *LocalModelError            `json:"error,omitempty"`
+	InstalledLabel   *string                     `json:"installed_label,omitempty"`
+	InstalledVersion *string                     `json:"installed_version,omitempty"`
+	Progress         *LocalModelDownloadProgress `json:"progress,omitempty"`
+	ReleaseNotes     *string                     `json:"release_notes,omitempty"`
+	RequiresRestart  *bool                       `json:"requires_restart,omitempty"`
+	ReusesWeights    *bool                       `json:"reuses_weights,omitempty"`
+	TargetLabel      *string                     `json:"target_label,omitempty"`
+	TargetVersion    *string                     `json:"target_version,omitempty"`
+
+	// UpgradeState Live in-place inference engine upgrade overlay managed by the Local Computer Daemon while the model row keeps its underlying serving state.
+	UpgradeState *LocalModelEngineUpgradeState `json:"upgrade_state,omitempty"`
+	Upgradeable  bool                          `json:"upgradeable"`
+}
+
+// LocalModelEngineUpgradeState Live in-place inference engine upgrade overlay managed by the Local Computer Daemon while the model row keeps its underlying serving state.
+type LocalModelEngineUpgradeState string
 
 // LocalModelError defines model for LocalModelError.
 type LocalModelError struct {
@@ -13560,6 +14200,9 @@ type LocalModelsKitUpdateStatus struct {
 	// CheckedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CheckedAt *Timestamp `json:"checked_at,omitempty"`
 
+	// CurrentEngines Installed inference and voice runtime engine versions included in the Computer's active localmodels kit (for example llama.cpp, polystrata, whisper.cpp, speech.cpp). Sent only when service_features declares local_models_kit_current_engines.
+	CurrentEngines *map[string]string `json:"current_engines,omitempty"`
+
 	// CurrentOrigin Where the Computer's active localmodels kit comes from: active (signed override), bundled (shipped with Linger), or dev (developer override).
 	CurrentOrigin      *LocalModelsKitOrigin `json:"current_origin,omitempty"`
 	CurrentVersion     *string               `json:"current_version,omitempty"`
@@ -13635,6 +14278,55 @@ type LocalModelsViewUnavailableReason struct {
 
 // LocalModelsViewUnavailableReasonCode NOT_REPORTED: the Computer never sent a snapshot. Otherwise the reason from its last snapshot.
 type LocalModelsViewUnavailableReasonCode string
+
+// LocalMultimodalArbiterStatus Live unified-memory MemoryArbiter status reported by an online Local Computer.
+type LocalMultimodalArbiterStatus struct {
+	ActiveLeases          int       `json:"active_leases"`
+	ActiveMultimodalBytes int64     `json:"active_multimodal_bytes"`
+	ExclusiveActive       bool      `json:"exclusive_active"`
+	HostTotalMemoryBytes  int64     `json:"host_total_memory_bytes"`
+	LoadedLlmBytes        int64     `json:"loaded_llm_bytes"`
+	PinnedBytes           int64     `json:"pinned_bytes"`
+	QueuedWaiters         int       `json:"queued_waiters"`
+	SafeBudgetBytes       int64     `json:"safe_budget_bytes"`
+	YieldedModels         *[]string `json:"yielded_models,omitempty"`
+	YieldedToModality     *string   `json:"yielded_to_modality,omitempty"`
+}
+
+// LocalMultimodalImageStatus Live local mflux image generation engine status.
+type LocalMultimodalImageStatus struct {
+	ActiveModel        *string          `json:"active_model,omitempty"`
+	Attached           bool             `json:"attached"`
+	IdleTtlSeconds     *int             `json:"idle_ttl_seconds,omitempty"`
+	Installed          bool             `json:"installed"`
+	PresetAvailability *map[string]bool `json:"preset_availability,omitempty"`
+	Running            bool             `json:"running"`
+}
+
+// LocalMultimodalStatusView Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
+type LocalMultimodalStatusView struct {
+	// Arbiter Live unified-memory MemoryArbiter status reported by an online Local Computer.
+	Arbiter   *LocalMultimodalArbiterStatus `json:"arbiter,omitempty"`
+	Available bool                          `json:"available"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// Image Live local mflux image generation engine status.
+	Image  *LocalMultimodalImageStatus `json:"image,omitempty"`
+	Online bool                        `json:"online"`
+
+	// Video Live local Wan2.1 exclusive video generation engine status.
+	Video *LocalMultimodalVideoStatus `json:"video,omitempty"`
+}
+
+// LocalMultimodalVideoStatus Live local Wan2.1 exclusive video generation engine status.
+type LocalMultimodalVideoStatus struct {
+	ActiveModel *string `json:"active_model,omitempty"`
+	Attached    bool    `json:"attached"`
+	Installed   bool    `json:"installed"`
+	Running     bool    `json:"running"`
+}
 
 // LocalRuntimeDiagnosticErrorCode defines model for LocalRuntimeDiagnosticErrorCode.
 type LocalRuntimeDiagnosticErrorCode string
@@ -14239,6 +14931,9 @@ type Message struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
 
+	// DeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+	DeliveryMode *MessageDeliveryMode `json:"delivery_mode,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
 
@@ -14414,6 +15109,9 @@ type MessageCreateRequest struct {
 	// ContextMessageIds Ordered committed Messages from this Room selected as context. They do not create a Thread and do not select an Agent target.
 	ContextMessageIds *[]Id `json:"context_message_ids,omitempty"`
 
+	// DeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+	DeliveryMode *MessageDeliveryMode `json:"delivery_mode,omitempty"`
+
 	// MessageKind Human Message creation only accepts conversation. TeamHub uses conversation when omitted.
 	MessageKind *MessageKind     `json:"message_kind,omitempty"`
 	RawMessage  string           `json:"raw_message"`
@@ -14422,6 +15120,9 @@ type MessageCreateRequest struct {
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
 }
+
+// MessageDeliveryMode How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+type MessageDeliveryMode string
 
 // MessageForwardRequest defines model for MessageForwardRequest.
 type MessageForwardRequest struct {
@@ -15102,7 +15803,8 @@ type PersonalWiki struct {
 	CreatedAt *Timestamp `json:"created_at,omitempty"`
 
 	// CurrentRevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	CurrentRevisionId *Id `json:"current_revision_id,omitempty"`
+	CurrentRevisionId *Id                      `json:"current_revision_id,omitempty"`
+	Diagnostics       *PersonalWikiDiagnostics `json:"diagnostics,omitempty"`
 
 	// FailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
 	FailureReason *PersonalWikiFailureReason `json:"failure_reason,omitempty"`
@@ -15132,6 +15834,86 @@ type PersonalWiki struct {
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
 }
 
+// PersonalWikiCollectionCounts defines model for PersonalWikiCollectionCounts.
+type PersonalWikiCollectionCounts struct {
+	Clients  int `json:"clients"`
+	Contacts int `json:"contacts"`
+	Projects int `json:"projects"`
+	Sessions int `json:"sessions"`
+	Topics   int `json:"topics"`
+	Total    int `json:"total"`
+}
+
+// PersonalWikiDeferredSourceSample defines model for PersonalWikiDeferredSourceSample.
+type PersonalWikiDeferredSourceSample struct {
+	SourceId   string                                     `json:"source_id"`
+	SourceKind PersonalWikiDeferredSourceSampleSourceKind `json:"source_kind"`
+	Status     PersonalWikiDeferredSourceSampleStatus     `json:"status"`
+	Title      string                                     `json:"title"`
+	Tries      int                                        `json:"tries"`
+}
+
+// PersonalWikiDeferredSourceSampleSourceKind defines model for PersonalWikiDeferredSourceSample.SourceKind.
+type PersonalWikiDeferredSourceSampleSourceKind string
+
+// PersonalWikiDeferredSourceSampleStatus defines model for PersonalWikiDeferredSourceSample.Status.
+type PersonalWikiDeferredSourceSampleStatus string
+
+// PersonalWikiDiagnostics defines model for PersonalWikiDiagnostics.
+type PersonalWikiDiagnostics struct {
+	Collections PersonalWikiCollectionCounts `json:"collections"`
+
+	// LastFailedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastFailedAt *Timestamp `json:"last_failed_at,omitempty"`
+
+	// LastSucceededAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSucceededAt *Timestamp                            `json:"last_succeeded_at,omitempty"`
+	LatestRefresh   *PersonalWikiDiagnosticsLatestRefresh `json:"latest_refresh,omitempty"`
+	Sources         PersonalWikiSourceDiagnostics         `json:"sources"`
+}
+
+// PersonalWikiDiagnosticsLatestRefresh defines model for PersonalWikiDiagnosticsLatestRefresh.
+type PersonalWikiDiagnosticsLatestRefresh struct {
+	CaptureId *string `json:"capture_id,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// ErrorCode Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+	ErrorCode         *PersonalWikiDispatchFailureReason `json:"error_code,omitempty"`
+	FollowupRequested bool                               `json:"followup_requested"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Outcome Terminal settlement outcome of a finished Wiki refresh row.
+	Outcome         *PersonalWikiRefreshOutcomeKind `json:"outcome,omitempty"`
+	SourcesDeferred bool                            `json:"sources_deferred"`
+
+	// Status Lifecycle status of the latest Wiki refresh row.
+	Status PersonalWikiRefreshStatus `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// PersonalWikiDispatchFailureReason Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+type PersonalWikiDispatchFailureReason string
+
+// PersonalWikiExcludedSourceSample defines model for PersonalWikiExcludedSourceSample.
+type PersonalWikiExcludedSourceSample struct {
+	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DecidedAt *Timestamp `json:"decided_at,omitempty"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// Reason Why a bound Wiki source document is currently excluded from refresh admission.
+	Reason PersonalWikiSourceRejectionReason `json:"reason"`
+	Source string                            `json:"source"`
+	Title  string                            `json:"title"`
+}
+
 // PersonalWikiFailureReason Actionable cause of the latest failed refresh when known: computer_offline, runtime_incompatible, runtime_auth_required, or runtime_unavailable.
 type PersonalWikiFailureReason string
 
@@ -15139,16 +15921,31 @@ type PersonalWikiFailureReason string
 type PersonalWikiRefresh struct {
 	// Outcome accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
 	Outcome PersonalWikiRefreshOutcome `json:"outcome"`
+
+	// RefreshId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RefreshId *Id `json:"refresh_id,omitempty"`
 }
 
 // PersonalWikiRefreshOutcome accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
 type PersonalWikiRefreshOutcome string
 
+// PersonalWikiRefreshOutcomeKind Terminal settlement outcome of a finished Wiki refresh row.
+type PersonalWikiRefreshOutcomeKind string
+
 // PersonalWikiRefreshRequest defines model for PersonalWikiRefreshRequest.
 type PersonalWikiRefreshRequest struct {
 	// Date The business date the refresh is for. It scopes the request's idempotency, not the sources; omit it for the current date.
 	Date *openapi_types.Date `json:"date,omitempty"`
+
+	// DocumentIds Optional source Document IDs to refresh incrementally without admitting unrelated sources.
+	DocumentIds *[]Id `json:"document_ids,omitempty"`
+
+	// PageKeys Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources.
+	PageKeys *[]string `json:"page_keys,omitempty"`
 }
+
+// PersonalWikiRefreshStatus Lifecycle status of the latest Wiki refresh row.
+type PersonalWikiRefreshStatus string
 
 // PersonalWikiRelatedMatchMode defines model for PersonalWikiRelatedMatchMode.
 type PersonalWikiRelatedMatchMode string
@@ -15209,6 +16006,20 @@ type PersonalWikiSearchResponse struct {
 	Mode     PersonalWikiSearchMode `json:"mode"`
 	Reranked bool                   `json:"reranked"`
 }
+
+// PersonalWikiSourceDiagnostics defines model for PersonalWikiSourceDiagnostics.
+type PersonalWikiSourceDiagnostics struct {
+	DeferredCount   int                                `json:"deferred_count"`
+	DeferredSamples []PersonalWikiDeferredSourceSample `json:"deferred_samples"`
+	ExcludedCount   int                                `json:"excluded_count"`
+	ExcludedSamples []PersonalWikiExcludedSourceSample `json:"excluded_samples"`
+	PendingCount    int                                `json:"pending_count"`
+	PublishedCount  int                                `json:"published_count"`
+	UsableCount     int                                `json:"usable_count"`
+}
+
+// PersonalWikiSourceRejectionReason Why a bound Wiki source document is currently excluded from refresh admission.
+type PersonalWikiSourceRejectionReason string
 
 // PersonalWikiState refreshing while a refresh runs or its follow-up is queued; failed when the latest refresh failed or conflicted.
 type PersonalWikiState string
@@ -15986,6 +16797,59 @@ type RoomPinState struct {
 type RoomPinUpdateRequest struct {
 	Pinned bool `json:"pinned"`
 }
+
+// RoomQueuedMessage defines model for RoomQueuedMessage.
+type RoomQueuedMessage struct {
+	Author ActorRef `json:"author"`
+
+	// CanSteer True when at least one queued target Agent has an active running Run that can accept a steer.
+	CanSteer bool `json:"can_steer"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId  Id     `json:"message_id"`
+	RawMessage string `json:"raw_message"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// RunIds Queued Local Run IDs holding this unclaimed Message.
+	RunIds []string `json:"run_ids"`
+
+	// TargetAgents Agents whose queued Local Run currently holds this unclaimed Message.
+	TargetAgents []ActorRef `json:"target_agents"`
+}
+
+// RoomQueuedMessageCancelResult defines model for RoomQueuedMessageCancelResult.
+type RoomQueuedMessageCancelResult struct {
+	CanceledCount int `json:"canceled_count"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id                                  `json:"message_id"`
+	Status    RoomQueuedMessageCancelResultStatus `json:"status"`
+}
+
+// RoomQueuedMessageCancelResultStatus defines model for RoomQueuedMessageCancelResult.Status.
+type RoomQueuedMessageCancelResultStatus string
+
+// RoomQueuedMessageList defines model for RoomQueuedMessageList.
+type RoomQueuedMessageList struct {
+	// Items Unclaimed queued Human conversation Messages waiting for an Agent in this Room or Thread, oldest first.
+	Items []RoomQueuedMessage `json:"items"`
+}
+
+// RoomQueuedMessageSteerResult defines model for RoomQueuedMessageSteerResult.
+type RoomQueuedMessageSteerResult struct {
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId    Id                                 `json:"message_id"`
+	Status       RoomQueuedMessageSteerResultStatus `json:"status"`
+	SteeredCount int                                `json:"steered_count"`
+}
+
+// RoomQueuedMessageSteerResultStatus defines model for RoomQueuedMessageSteerResult.Status.
+type RoomQueuedMessageSteerResultStatus string
 
 // RoomReadState defines model for RoomReadState.
 type RoomReadState struct {
@@ -18487,6 +19351,64 @@ type WebhookWhereRule struct {
 	Values *[]interface{} `json:"values,omitempty"`
 }
 
+// WikiGardenBlockedResponse defines model for WikiGardenBlockedResponse.
+type WikiGardenBlockedResponse struct {
+	// Blocked Always true when secret scanning blocks public Knowledge Garden export.
+	Blocked  bool                        `json:"blocked"`
+	Code     string                      `json:"code"`
+	Findings []AgentPackageSecretFinding `json:"findings"`
+	Message  string                      `json:"message"`
+}
+
+// WikiGardenExportPage defines model for WikiGardenExportPage.
+type WikiGardenExportPage struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId        Id                    `json:"document_id"`
+	OriginalMarkdown  string                `json:"original_markdown"`
+	PageKey           string                `json:"page_key"`
+	Redactions        []WikiGardenRedaction `json:"redactions"`
+	SanitizedMarkdown string                `json:"sanitized_markdown"`
+	Slug              string                `json:"slug"`
+	Title             string                `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiGardenExportRequest defines model for WikiGardenExportRequest.
+type WikiGardenExportRequest struct {
+	AnonymizeContacts *bool `json:"anonymize_contacts,omitempty"`
+
+	// Collection Optional Wiki collection filter when exporting multiple pages.
+	Collection *string `json:"collection,omitempty"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId         *Id   `json:"document_id,omitempty"`
+	IncludeFrontmatter *bool `json:"include_frontmatter,omitempty"`
+
+	// LinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+	LinkFormat *WikiSyncLinkFormat `json:"link_format,omitempty"`
+
+	// PageKey Optional Wiki page key (for example topics/architecture.md) to sanitize and export.
+	PageKey *string `json:"page_key,omitempty"`
+}
+
+// WikiGardenExportResponse defines model for WikiGardenExportResponse.
+type WikiGardenExportResponse struct {
+	// Blocked Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true.
+	Blocked bool                   `json:"blocked"`
+	Pages   []WikiGardenExportPage `json:"pages"`
+}
+
+// WikiGardenRedaction defines model for WikiGardenRedaction.
+type WikiGardenRedaction struct {
+	Count       int    `json:"count"`
+	Description string `json:"description"`
+	Kind        string `json:"kind"`
+}
+
 // WikiPageAnnotation defines model for WikiPageAnnotation.
 type WikiPageAnnotation struct {
 	Content string `json:"content"`
@@ -18549,6 +19471,9 @@ type WikiPageDisplayStateUpdate struct {
 type WikiPageDisplayStatesResponse struct {
 	States []WikiPageDisplayStateEntry `json:"states"`
 }
+
+// WikiSyncLinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+type WikiSyncLinkFormat string
 
 // WorkItem defines model for WorkItem.
 type WorkItem struct {
@@ -19451,6 +20376,12 @@ type GetLifeAlchemyOverviewParams struct {
 	Day    *string `form:"day,omitempty" json:"day,omitempty"`
 }
 
+// GetLocalComputerLocalGatewayParams defines parameters for GetLocalComputerLocalGateway.
+type GetLocalComputerLocalGatewayParams struct {
+	// Force Bypass the negative backoff cache for an explicit owner-initiated refresh.
+	Force *bool `form:"force,omitempty" json:"force,omitempty"`
+}
+
 // ListLocalComputerSubscriptionAccountsParams defines parameters for ListLocalComputerSubscriptionAccounts.
 type ListLocalComputerSubscriptionAccountsParams struct {
 	Runtime *SubscriptionAccountRuntime `form:"runtime,omitempty" json:"runtime,omitempty"`
@@ -20078,6 +21009,9 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
 
+// TakeoverLocalComputerLocalGatewayJSONRequestBody defines body for TakeoverLocalComputerLocalGateway for application/json ContentType.
+type TakeoverLocalComputerLocalGatewayJSONRequestBody = LocalGatewayTakeoverRequest
+
 // SetLocalComputerDownloadSourceJSONRequestBody defines body for SetLocalComputerDownloadSource for application/json ContentType.
 type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceRequest
 
@@ -20179,6 +21113,9 @@ type PutPersonalWikiDisplayStatesJSONRequestBody = PutWikiPageDisplayStatesReque
 
 // UploadPersonalWikiDocumentMultipartRequestBody defines body for UploadPersonalWikiDocument for multipart/form-data ContentType.
 type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest
+
+// ExportPersonalWikiGardenJSONRequestBody defines body for ExportPersonalWikiGarden for application/json ContentType.
+type ExportPersonalWikiGardenJSONRequestBody = WikiGardenExportRequest
 
 // RefreshPersonalWikiJSONRequestBody defines body for RefreshPersonalWiki for application/json ContentType.
 type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest

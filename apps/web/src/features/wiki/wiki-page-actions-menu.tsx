@@ -2,7 +2,9 @@ import {
   Clock01Icon,
   Copy01Icon,
   Download04Icon,
+  Shield01Icon,
 } from "@hugeicons/core-free-icons";
+import { lazy, Suspense, useState } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
@@ -16,24 +18,35 @@ import { WikiCopyFeedback } from "./wiki-copy-feedback";
 import { wikiLivingMessages as livingM } from "./wiki-living.messages";
 import { wikiMessages as m } from "./wiki.messages";
 
+const LazyWikiGardenExportDialog = lazy(() =>
+  import("./wiki-garden-export-dialog").then((mod) => ({
+    default: mod.WikiGardenExportDialog,
+  })),
+);
+
 /**
- * The Wiki page's copy, download, and version-history actions, gathered behind
- * one header control so the action row keeps its size beside Living Actions,
- * Copy link, and Send to Room.
+ * The Wiki page's copy, download, Knowledge Garden sanitized export, and
+ * version-history actions, gathered behind one header control so the action
+ * row keeps its size beside Living Actions, Copy link, and Send to Room.
  */
 export function WikiPageActionsMenu({
   documentId,
   exportPending,
   onExport,
   onOpenEvolutionTimeline,
+  tenantId,
+  title,
 }: {
   documentId: string;
   exportPending: boolean;
   onExport: () => void;
   onOpenEvolutionTimeline?: () => void;
+  tenantId?: string;
+  title?: string;
 }) {
   const t = useT();
   const copy = useWikiCopyMarkdown(documentId);
+  const [gardenOpen, setGardenOpen] = useState(false);
   const items: ActionMenuItem[] = [
     ...(onOpenEvolutionTimeline
       ? [
@@ -41,6 +54,15 @@ export function WikiPageActionsMenu({
             icon: <Icon icon={Clock01Icon} size={14} />,
             label: t(livingM.evolutionTimeline),
             onSelect: onOpenEvolutionTimeline,
+          },
+        ]
+      : []),
+    ...(tenantId
+      ? [
+          {
+            icon: <Icon icon={Shield01Icon} size={14} />,
+            label: t(livingM.gardenExportAction),
+            onSelect: () => setGardenOpen(true),
           },
         ]
       : []),
@@ -70,6 +92,16 @@ export function WikiPageActionsMenu({
         label={t(m.moreWikiPageActions)}
         placement="bottom-end"
       />
+      {gardenOpen && tenantId ? (
+        <Suspense fallback={null}>
+          <LazyWikiGardenExportDialog
+            documentId={documentId}
+            onClose={() => setGardenOpen(false)}
+            tenantId={tenantId}
+            title={title || documentId}
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 }

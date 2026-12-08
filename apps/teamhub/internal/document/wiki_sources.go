@@ -48,6 +48,10 @@ func waitForWikiSourceImports(ctx context.Context, prepare func(awaitImports boo
 // is exported here. A text of any status ends the wait: a failed or textless
 // version stays excluded until a newer one replaces it.
 func (s *Service) bindWikiSources(ctx context.Context, input RequestWikiRefreshInput, awaitImports bool) (bool, error) {
+	var targetDocFilter []string
+	if len(input.TargetDocumentIDs) > 0 && len(input.TargetPageKeys) == 0 {
+		targetDocFilter = input.TargetDocumentIDs
+	}
 	rows, err := s.pool.Query(ctx, `SELECT document.id,
         coalesce(document.native_import_status,''),
 		CASE WHEN document.format='blocknote'
@@ -65,6 +69,7 @@ func (s *Service) bindWikiSources(ctx context.Context, input RequestWikiRefreshI
 		JOIN actors owner ON owner.id=wiki.owner_actor_id AND owner.tenant_id=wiki.tenant_id
 		JOIN documents document ON document.tenant_id=wiki.tenant_id AND document.status='active'
 		WHERE wiki.tenant_id=$1 AND owner.account_id=$2 AND wiki.deleted_at IS NULL
+		 AND ($3::text[] IS NULL OR document.id=ANY($3::text[]))
 		 AND (EXISTS(SELECT 1 FROM document_placements placement
 			WHERE placement.document_id=document.id AND placement.tenant_id=document.tenant_id
 			  AND placement.scope_kind='personal' AND placement.owner_human_actor_id=owner.id
@@ -77,7 +82,7 @@ func (s *Service) bindWikiSources(ctx context.Context, input RequestWikiRefreshI
 			  AND excluded.wiki_id=wiki.id AND excluded.binding_kind='wiki_source' AND excluded.status<>'active')
 		 AND NOT EXISTS(SELECT 1 FROM document_context_bindings page
 			WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id AND page.binding_kind='wiki_page')
-		ORDER BY document.id`, input.TenantID, input.AccountID)
+		ORDER BY document.id`, input.TenantID, input.AccountID, targetDocFilter)
 	if err != nil {
 		return false, err
 	}

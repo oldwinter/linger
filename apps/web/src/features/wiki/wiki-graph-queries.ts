@@ -32,7 +32,9 @@ export function useWikiGraphNodes(tenantId: string, enabled = true) {
   return useMemo(
     () =>
       new Map<string, WikiGraphNode>(
-        graph?.nodes.map((node) => [node.id, node]),
+        Array.isArray(graph?.nodes)
+          ? graph.nodes.map((node) => [node.id, node])
+          : [],
       ),
     [graph],
   );

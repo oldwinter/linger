@@ -145,7 +145,7 @@ export function WikiMarkdownDiffView({
           <div className="inline-flex rounded-lg border border-border bg-app-surface p-0.5">
             <button
               aria-pressed={mode === "inline"}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`inline-flex min-h-9 items-center rounded-md px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 ${
                 mode === "inline"
                   ? "bg-secondary text-secondary-foreground"
                   : "text-muted-foreground hover:text-foreground"
@@ -157,7 +157,7 @@ export function WikiMarkdownDiffView({
             </button>
             <button
               aria-pressed={mode === "split"}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`inline-flex min-h-9 items-center rounded-md px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 ${
                 mode === "split"
                   ? "bg-secondary text-secondary-foreground"
                   : "text-muted-foreground hover:text-foreground"

@@ -88,26 +88,27 @@ export function getTimelapseEventDisplayText(
  * and strictly never format `$0.00` for `local_savings_usd`.
  */
 export function buildTimelapseMetricItems(
-  summary: LiveStudioTimelapseSummary,
+  summary: Partial<LiveStudioTimelapseSummary> | null | undefined,
   formatters: TimelapseMetricFormatters,
 ): TimelapseMetricItem[] {
   const items: TimelapseMetricItem[] = [];
-  if (summary.completed_work_items > 0) {
+  if (!summary) return items;
+  if ((summary.completed_work_items ?? 0) > 0) {
     items.push({
       id: "completed_work_items",
-      text: formatters.completedItems(summary.completed_work_items),
+      text: formatters.completedItems(summary.completed_work_items!),
     });
   }
-  if (summary.merged_prs > 0) {
+  if ((summary.merged_prs ?? 0) > 0) {
     items.push({
       id: "merged_prs",
-      text: formatters.mergedPrs(summary.merged_prs),
+      text: formatters.mergedPrs(summary.merged_prs!),
     });
   }
-  if (summary.look_around_sweeps > 0) {
+  if ((summary.look_around_sweeps ?? 0) > 0) {
     items.push({
       id: "look_around_sweeps",
-      text: formatters.lookAroundSweeps(summary.look_around_sweeps),
+      text: formatters.lookAroundSweeps(summary.look_around_sweeps!),
     });
   }
   if (
@@ -120,10 +121,10 @@ export function buildTimelapseMetricItems(
       text: formatters.localSavings(summary.local_savings_usd.toFixed(2)),
     });
   }
-  if (summary.quota_waits > 0) {
+  if ((summary.quota_waits ?? 0) > 0) {
     items.push({
       id: "quota_waits",
-      text: formatters.quotaWaits(summary.quota_waits),
+      text: formatters.quotaWaits(summary.quota_waits!),
     });
   }
   return items;
@@ -706,9 +707,11 @@ export function collectDeskAnchors(
 }
 
 function formatSimulatedClock(progress: number): string {
-  // 23:00 -> 06:30 = 450 minutes across progress [0, 1]
-  const totalMinutes =
-    (23 * 60 + Math.round(clamp01(progress) * 450)) % (24 * 60);
+  // Lock Act 1 opening at 23:00 (p <= 0.10) and Act 3 dawn finale at 06:30 (p >= 0.90).
+  const clamped = clamp01(progress);
+  const clockT =
+    clamped <= 0.1 ? 0 : clamped >= 0.9 ? 1 : (clamped - 0.1) / 0.8;
+  const totalMinutes = (23 * 60 + Math.round(clockT * 450)) % (24 * 60);
   const hh = String(Math.floor(totalMinutes / 60)).padStart(2, "0");
   const mm = String(totalMinutes % 60).padStart(2, "0");
   return `${hh}:${mm}`;
@@ -974,32 +977,35 @@ function drawPanoramicWindows(
 
   const starAlpha = clamp01(1 - (p - 0.35) / 0.4);
 
-  for (const win of windows) {
+  for (let winIdx = 0; winIdx < windows.length; winIdx += 1) {
+    const win = windows[winIdx]!;
     drawRoundedRect(ctx, win.x, winY, win.w, winH, Math.round(6 * scale));
     ctx.fillStyle = skyGrad;
     ctx.fill();
 
-    // Twinkling stars & crescent moon during night/pre-dawn
+    // Twinkling stars & single crescent moon (only in the first window for compact-loft)
     if (starAlpha > 0.04) {
       ctx.save();
-      ctx.globalAlpha = starAlpha * 0.9;
-      ctx.fillStyle = CINEMA_PALETTE.textPrimary;
-      const moonX = win.x + win.w * 0.18;
-      const moonY = winY + winH * 0.32;
-      const moonR = Math.max(4, 7 * scale);
-      ctx.beginPath();
-      ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = skyTop;
-      ctx.beginPath();
-      ctx.arc(
-        moonX + moonR * 0.42,
-        moonY - moonR * 0.22,
-        moonR * 0.88,
-        0,
-        Math.PI * 2,
-      );
-      ctx.fill();
+      if (winIdx === 0) {
+        ctx.globalAlpha = starAlpha * 0.9;
+        ctx.fillStyle = CINEMA_PALETTE.textPrimary;
+        const moonX = win.x + win.w * 0.18;
+        const moonY = winY + winH * 0.32;
+        const moonR = Math.max(4, 7 * scale);
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = skyTop;
+        ctx.beginPath();
+        ctx.arc(
+          moonX + moonR * 0.42,
+          moonY - moonR * 0.22,
+          moonR * 0.88,
+          0,
+          Math.PI * 2,
+        );
+        ctx.fill();
+      }
 
       const starSeeds = [0.34, 0.47, 0.61, 0.74, 0.86];
       starSeeds.forEach((sx, idx) => {
@@ -1485,9 +1491,9 @@ export function renderTimelapseFrame(
   const scale = Math.min(width, height) / 540;
   const pad = Math.round(20 * scale);
 
+  const events = Array.isArray(data?.events) ? data.events : [];
   const anchors =
-    options.anchors ??
-    collectDeskAnchors(data.events, width, height, aspectRatio);
+    options.anchors ?? collectDeskAnchors(events, width, height, aspectRatio);
   const layoutVariant: StudioLayoutVariant =
     anchors.length <= 3 ? "compact-loft" : "open-studio";
 
@@ -1523,7 +1529,6 @@ export function renderTimelapseFrame(
   drawPanoramicWindows(ctx, width, height, p, palette, layoutVariant);
 
   // Reconstruct concurrent multi-desk persistent state tracks across all events
-  const events = data.events;
   const act2Span = 0.52; // 0.20 -> 0.72
   const activeEventIndex =
     events.length === 0

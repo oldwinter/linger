@@ -127,16 +127,12 @@ func bodyPart(msg Message) ([]byte, textproto.MIMEHeader, error) {
 }
 
 func writeAttachment(writer *multipart.Writer, attachment Attachment) error {
-	contentType := attachment.ContentType
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
 	disposition := "attachment"
 	if attachment.Inline {
 		disposition = "inline"
 	}
 	header := textproto.MIMEHeader{
-		"Content-Type":              {mime.FormatMediaType(contentType, map[string]string{"name": attachment.Name})},
+		"Content-Type":              {formatAttachmentContentType(attachment.ContentType, attachment.Name)},
 		"Content-Disposition":       {mime.FormatMediaType(disposition, map[string]string{"filename": attachment.Name})},
 		"Content-Transfer-Encoding": {"base64"},
 	}
@@ -156,6 +152,31 @@ func writeAttachment(writer *multipart.Writer, attachment Attachment) error {
 	}
 	_, err = io.WriteString(part, encoded+"\r\n")
 	return err
+}
+
+// formatAttachmentContentType ensures an attachment part carries a valid leaf
+// media type: mime.ParseMediaType also accepts subtype-less Content-Disposition
+// tokens, and multipart/* parts cannot be base64-encoded leaf attachments.
+func formatAttachmentContentType(raw, name string) string {
+	mediaType, params, err := mime.ParseMediaType(raw)
+	if err != nil || !strings.Contains(mediaType, "/") || strings.HasPrefix(mediaType, "multipart/") {
+		mediaType = "application/octet-stream"
+		params = map[string]string{}
+	}
+	if name != "" {
+		params["name"] = name
+	} else {
+		delete(params, "name")
+	}
+	if formatted := mime.FormatMediaType(mediaType, params); formatted != "" {
+		return formatted
+	}
+	if name != "" {
+		if formatted := mime.FormatMediaType("application/octet-stream", map[string]string{"name": name}); formatted != "" {
+			return formatted
+		}
+	}
+	return "application/octet-stream"
 }
 
 // ParseMessage reads the parts TeamHub builds back from a message: addresses,
@@ -208,13 +229,17 @@ func readPart(msg *Message, header textproto.MIMEHeader, body io.Reader, depth i
 	if err != nil {
 		return err
 	}
-	disposition, dispositionParams, _ := mime.ParseMediaType(header.Get("Content-Disposition"))
+	rawDisposition := strings.TrimSpace(header.Get("Content-Disposition"))
+	disposition, dispositionParams, dispositionErr := mime.ParseMediaType(rawDisposition)
+	// Require a valid parse so malformed inline parameters (for example an
+	// unquoted filename with spaces) stay attachments rather than body text.
+	inlineDisposition := disposition == "inline" && dispositionErr == nil
 	name := dispositionParams["filename"]
 	if name == "" {
 		name = params["name"]
 	}
 	contentID := strings.Trim(header.Get("Content-ID"), "<> ")
-	if disposition == "" && name == "" && contentID == "" && (mediaType == "text/plain" || mediaType == "text/html") {
+	if (rawDisposition == "" || inlineDisposition) && name == "" && contentID == "" && (mediaType == "text/plain" || mediaType == "text/html") {
 		// Mail carries CRLF line breaks; TeamHub's bodies use LF.
 		text := strings.ReplaceAll(string(content), "\r\n", "\n")
 		if mediaType == "text/html" && msg.HTML == "" {
@@ -225,7 +250,7 @@ func readPart(msg *Message, header textproto.MIMEHeader, body io.Reader, depth i
 		return nil
 	}
 	msg.Attachments = append(msg.Attachments, Attachment{
-		Name: name, ContentType: mediaType, ContentID: contentID, Inline: disposition == "inline", Data: content,
+		Name: name, ContentType: mediaType, ContentID: contentID, Inline: inlineDisposition, Data: content,
 	})
 	return nil
 }

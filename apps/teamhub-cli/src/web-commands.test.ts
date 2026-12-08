@@ -134,6 +134,8 @@ describe("teamhub web search", () => {
       command: "web search",
       details: {
         http_status: 409,
+        retryable: false,
+        dispatched: false,
         request_id: "request_one",
         room_id: "room_one",
         message_id: "message_card",

@@ -119,6 +119,7 @@ export interface SentinelSnapshot {
 }
 
 export type CaptureReason = "window_switch" | "visual_delta" | "manual";
+export type ScreenRecallIndexingMode = "native_ocr" | "local_vlm";
 
 export interface PrivacyExclusionConfig {
   readonly blockedApps: readonly string[];
@@ -132,6 +133,7 @@ export interface ScreenRecallConfig {
   readonly visualDeltaThreshold: number;
   readonly rawFrameRetentionHours: number;
   readonly maxRecords: number;
+  readonly indexingMode?: ScreenRecallIndexingMode;
   readonly localVlmUrl: string;
   readonly localVlmModelId: string;
   readonly localOcrUrl: string | null;
@@ -141,6 +143,7 @@ export interface ScreenRecallConfig {
 
 export interface ScreenRecallConfigPatch {
   readonly enabled?: boolean;
+  readonly indexingMode?: ScreenRecallIndexingMode;
   readonly rawFrameRetentionHours?: number;
   readonly visualDeltaThreshold?: number;
   readonly exclusions?: Partial<PrivacyExclusionConfig>;

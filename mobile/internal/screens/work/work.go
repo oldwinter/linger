@@ -77,15 +77,18 @@ type Screen struct {
 	pocketState           PocketSaveState
 	pocketLastErr         string
 	pocketServerTxt       string
-	pocketServerUpdatedAt *string // nil: unknown, "": empty day on server, RFC3339Nano: stored updated_at
-	pocketDirtyFlag       bool    // mutex-protected mirror of unsynced local edits / pending conflict
+	pocketServerUpdatedAt *string     // nil: unknown, "": empty day on server, RFC3339Nano: stored updated_at
+	pocketDirtyFlag       bool        // mutex-protected mirror of unsynced local edits / pending conflict
+	pocketDebounceTimer   *time.Timer // coalesces rapid keystrokes before persisting
+	pocketDebouncePending bool
+	pocketDebounceText    string
 
 	// UI-thread-only state (never mutated directly from background goroutines).
 	segment int
 	scroll  [3]ui.ScrollState
 
 	// Issues state & sheets.
-	issueFilter        int // 0: Mine, 1: Open, 2: In Progress, 3: Waiting, 4: Resolved, 5: Archived
+	issueFilter        int // 0: Active, 1: Mine, 2: Open, 3: In Progress, 4: Waiting, 5: Resolved, 6: Archived
 	createSheetOpen    bool
 	createBusy         bool
 	createError        string
@@ -151,15 +154,18 @@ type Screen struct {
 	routineDeleteItem    *api.Routine
 
 	// Pocket Notes UI state.
-	pocketDraft         string
-	pocketDirty         bool
-	pocketExpandedDate  string
-	pocketDeleteSheet   bool
-	pocketDeleteDate    string
-	pocketActionErr     string
-	pocketSendBusy      bool
-	pocketStructureBusy bool
-	pocketStructured    *edgemodel.StructuredPocketNote
+	pocketDraft               string
+	pocketDirty               bool
+	pocketExpandedDate        string
+	pocketDeleteSheet         bool
+	pocketDeleteDate          string
+	pocketConflictPreviewOpen bool
+	pocketConflictConfirmOpen bool
+	pocketConflictConfirmKind string // "reload" or "keep_mine"
+	pocketActionErr           string
+	pocketSendBusy            bool
+	pocketStructureBusy       bool
+	pocketStructured          *edgemodel.StructuredPocketNote
 }
 
 // New constructs a Work screen controller and starts its serialized Pocket Note worker.
@@ -188,6 +194,11 @@ func (s *Screen) Close() {
 		return
 	}
 	s.closed = true
+	if s.pocketDebounceTimer != nil {
+		s.pocketDebounceTimer.Stop()
+		s.pocketDebounceTimer = nil
+	}
+	s.pocketDebouncePending = false
 	cancel := s.workerCancel
 	s.mu.Unlock()
 	if cancel != nil {
@@ -199,6 +210,9 @@ func (s *Screen) Close() {
 func (s *Screen) SelectSegment(idx int) {
 	if idx < SegmentIssues || idx > SegmentPocket {
 		return
+	}
+	if idx != SegmentPocket {
+		s.flushPocketDebounce()
 	}
 	s.enqueueUI(func() {
 		s.segment = idx
@@ -429,6 +443,7 @@ func (s *Screen) Refresh(ctx context.Context) {
 			pastCache := make([]api.PocketNote, 0, len(np.Items))
 			for _, it := range np.Items {
 				if it.Date == today && today != "" {
+					s.pocketServerTxt = it.Text
 					continue
 				}
 				merged = append(merged, it)
@@ -535,10 +550,13 @@ func (s *Screen) View(c *ui.Context) {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					segWrap := ui.Column(c).Grow(1).Basis(0)
 					segWrap.Children(func() {
-						components.SegmentedControl(c, &s.segment,
+						prevSeg := s.segment
+						if components.SegmentedControl(c, &s.segment,
 							i18n.T("work.tab.issues"),
 							i18n.T("work.tab.routines"),
-							i18n.T("work.tab.pocket"))
+							i18n.T("work.tab.pocket")) && prevSeg == SegmentPocket && s.segment != SegmentPocket {
+							s.flushPocketDebounce()
+						}
 					})
 					refreshLabel := i18n.T("common.sync")
 					if loading {
@@ -578,6 +596,7 @@ func (s *Screen) View(c *ui.Context) {
 	s.viewAssigneeSheet(c)
 	s.viewRoutineFormSheet(c)
 	s.viewRoutineDeleteActionSheet(c)
+	s.viewPocketConflictConfirmSheet(c)
 	s.viewPocketDeleteActionSheet(c)
 }
 

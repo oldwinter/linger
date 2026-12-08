@@ -48,6 +48,89 @@ export function isSensitiveLifeAlchemyError(error: unknown): boolean {
   return error instanceof TeamHubError && error.status === 422;
 }
 
+const EMPTY_TICKET_STATS: LifeTicket["stats_json"] = {
+  active_days: 0,
+  daily_reports: 0,
+  meetings: 0,
+  pocket_notes: 0,
+  tasks_resolved: 0,
+  tracking_done: 0,
+  weekly_reports: 0,
+};
+
+function finiteNum(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+export function normalizeLifeTicket(raw: LifeTicket): LifeTicket {
+  const s = raw.stats_json as
+    | Partial<LifeTicket["stats_json"]>
+    | null
+    | undefined;
+  return {
+    ...raw,
+    flipped_note: typeof raw.flipped_note === "string" ? raw.flipped_note : "",
+    generated_at: typeof raw.generated_at === "string" ? raw.generated_at : "",
+    highlights: Array.isArray(raw.highlights) ? raw.highlights : [],
+    month_key: typeof raw.month_key === "string" ? raw.month_key : "",
+    redaction_count: finiteNum(raw.redaction_count),
+    serial_no: typeof raw.serial_no === "string" ? raw.serial_no : "",
+    stats_json: {
+      ...EMPTY_TICKET_STATS,
+      active_days: finiteNum(s?.active_days),
+      daily_reports: finiteNum(s?.daily_reports),
+      meetings: finiteNum(s?.meetings),
+      pocket_notes: finiteNum(s?.pocket_notes),
+      tasks_resolved: finiteNum(s?.tasks_resolved),
+      tracking_done: finiteNum(s?.tracking_done),
+      weekly_reports: finiteNum(s?.weekly_reports),
+    },
+    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : "",
+    title: typeof raw.title === "string" ? raw.title : "",
+  };
+}
+
+export function normalizeLifeAlchemyOverview(
+  raw: LifeAlchemyOverview | null | undefined,
+): LifeAlchemyOverview {
+  const tickets = Array.isArray(raw?.tickets)
+    ? raw.tickets
+        .filter((item): item is LifeTicket => Boolean(item))
+        .map(normalizeLifeTicket)
+    : [];
+  const rawUnder = raw?.undercurrent;
+  const rawExp = rawUnder?.experiment ?? undefined;
+  const normalizedExp: LifeUndercurrentExperiment | undefined = rawExp
+    ? {
+        ...rawExp,
+        evidence_days: finiteNum(rawExp.evidence_days),
+        evidence_summary:
+          typeof rawExp.evidence_summary === "string"
+            ? rawExp.evidence_summary
+            : "",
+        hypothesis:
+          typeof rawExp.hypothesis === "string" ? rawExp.hypothesis : "",
+        signal: rawExp.signal ?? {},
+        title: typeof rawExp.title === "string" ? rawExp.title : "",
+      }
+    : undefined;
+  const undercurrent: LifeUndercurrentSummary = {
+    ...(rawUnder ?? ({} as LifeUndercurrentSummary)),
+    evidence_days: finiteNum(rawUnder?.evidence_days),
+    experiment: normalizedExp,
+    required_days: finiteNum(rawUnder?.required_days, 14),
+    status: rawUnder?.status ?? "collecting",
+  };
+  return {
+    ...(raw ?? ({} as LifeAlchemyOverview)),
+    redacted: raw?.redacted ?? true,
+    sample_preview: Boolean(raw?.sample_preview),
+    slow_flashback: raw?.slow_flashback ?? undefined,
+    tickets,
+    undercurrent,
+  };
+}
+
 /**
  * Fetches `GET /v0/tenants/{tenantId}/life-alchemy/overview` with `redact=true`
  * enforced by default so screenshot-safe masking is always active first.
@@ -67,7 +150,7 @@ export function useLifeAlchemyOverview(
       if (!runtime) {
         throw new Error("TeamHub runtime is unavailable.");
       }
-      return await teamHubData(
+      const raw = await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/life-alchemy/overview", {
           params: {
             path: { tenantId },
@@ -76,6 +159,7 @@ export function useLifeAlchemyOverview(
           signal,
         }),
       );
+      return normalizeLifeAlchemyOverview(raw);
     },
     queryKey: lifeAlchemyOverviewQueryKey(tenantId, redact, months),
     refetchOnWindowFocus: false,

@@ -315,6 +315,19 @@ describe("Worktree Diff Step-In workbench", () => {
       target: { value: "Please extract this string constant." },
     });
 
+    // IME composing Cmd/Ctrl+Enter must not submit review annotations prematurely.
+    fireEvent.keyDown(input, {
+      isComposing: true,
+      key: "Enter",
+      metaKey: true,
+    });
+    fireEvent.keyDown(input, {
+      ctrlKey: true,
+      key: "Enter",
+      keyCode: 229,
+    });
+    expect(sendPrompt).not.toHaveBeenCalled();
+
     // Send review annotation directly back to the live herdr-core terminal.
     fireEvent.click(screen.getByTestId("diff-annotation-send-terminal"));
     await waitFor(() => expect(sendPrompt).toHaveBeenCalledTimes(1));

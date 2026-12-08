@@ -187,7 +187,12 @@ func TestCodexAuthenticationFailureDiagnostics(t *testing.T) {
 			if elapsed < scenario.minimum || elapsed > scenario.minimum+5*time.Second {
 				t.Fatalf("probe duration = %v, want %v plus cleanup budget", elapsed, scenario.minimum)
 			}
-			want := runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: scenario.message}
+			want := runtimeProbeOutcome{
+				Status:   "error",
+				Code:     "RUNTIME_DIAGNOSTIC_FAILED",
+				Message:  scenario.message,
+				timedOut: scenario.message == timeoutMessage,
+			}
 			if outcome != want {
 				t.Fatalf("authentication diagnostic = %+v, want %+v", outcome, want)
 			}

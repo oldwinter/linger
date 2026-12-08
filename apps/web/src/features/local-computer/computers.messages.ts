@@ -61,6 +61,12 @@ export const computersMessages = defineMessages("computers", {
   allowedForAgent: "{agent} · {bundleId}",
   revoke: "Revoke",
   revoking: "Revoking…",
+  revokeAppGrantConfirmTitle: "Revoke access for “{app}”?",
+  revokeAppGrantConfirmDescription:
+    "Revoking “{app}” stops {agent} from opening or controlling it on this computer without asking again.",
+  revokeAppGrantConfirmDescriptionGeneric:
+    "Revoking “{app}” stops Agents from opening or controlling it on this computer without asking again.",
+  revokeAppGrantConfirmAction: "Revoke access",
   revokeAppGrantError: "Could not revoke app access. Try again.",
   foldersCount: {
     one: "{count} folder",

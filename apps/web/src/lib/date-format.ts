@@ -58,8 +58,8 @@ const relativeUnits = [
 const RELATIVE_WINDOW_MS = 7 * 86_400_000;
 
 /**
- * When something last changed, the one way lists and cards say it: "2 hours
- * ago" within a week, then "Nov 7", with the year only when it is not this one.
+ * Relative timestamp for lists and cards: "2 hours ago" or "in 2 hours" within
+ * a week, then "Nov 7", with the year only when it is not this one.
  * A translated surface passes its `translation`; without it the text is
  * English.
  */
@@ -71,12 +71,14 @@ export function formatUpdatedAt(
   const time = new Date(value).getTime();
   if (!Number.isFinite(time)) return "—";
   const locale = translation ? formatLocale(translation.language) : APP_LOCALE;
-  const elapsed = Math.max(0, now - time);
-  if (elapsed < 60_000)
+  const diff = time - now;
+  const distance = Math.abs(diff);
+  if (distance < 60_000)
     return translation ? translation.t(commonMessages.justNow) : "just now";
-  if (elapsed < RELATIVE_WINDOW_MS) {
-    const [unit, size] = relativeUnits.find(([, size]) => elapsed >= size)!;
-    return relativeFormatter(locale).format(-Math.floor(elapsed / size), unit);
+  if (distance < RELATIVE_WINDOW_MS) {
+    const [unit, size] = relativeUnits.find(([, size]) => distance >= size)!;
+    const count = Math.floor(distance / size);
+    return relativeFormatter(locale).format(diff < 0 ? -count : count, unit);
   }
   const sameYear = new Date(time).getFullYear() === new Date(now).getFullYear();
   return dateTimeFormat(

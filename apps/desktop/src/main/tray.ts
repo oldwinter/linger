@@ -174,7 +174,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       if (this.#computerUseApps().length > 0) this.#refresh();
     };
     nativeTheme.on("updated", onThemeUpdated);
-    const onBundleUpdateChanged = (): void => {
+    const onUpdateChanged = (): void => {
       const update = this.#mergedUpdateState();
       if (trayUpdateSignature(update) === this.#lastUpdateSignature) return;
       this.#refresh(update);
@@ -183,8 +183,8 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("status.changed", () => this.#refresh()),
       ctx.bus.on("computer_use.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
-      ctx.bus.on("update.changed", () => this.#refresh()),
-      ctx.bus.on("bundle.update_changed", onBundleUpdateChanged),
+      ctx.bus.on("update.changed", onUpdateChanged),
+      ctx.bus.on("bundle.update_changed", onUpdateChanged),
       ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
       () => {
@@ -487,7 +487,12 @@ export class TrayModule implements Module, DesktopTrayHost {
         );
         const bundleUpdater =
           this.#optional<BundleUpdaterModule>("BundleUpdater");
-        void installDesktopUpdate({ updater, orchestrator, bundleUpdater });
+        void installDesktopUpdate({
+          updater,
+          orchestrator,
+          bundleUpdater,
+          userInitiated: true,
+        });
         break;
       }
       case "install-update-now": {
@@ -502,6 +507,7 @@ export class TrayModule implements Module, DesktopTrayHost {
           orchestrator,
           bundleUpdater,
           force: true,
+          userInitiated: true,
         });
         break;
       }

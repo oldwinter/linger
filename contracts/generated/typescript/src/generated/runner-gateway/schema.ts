@@ -367,6 +367,10 @@ export const runnerGatewayEnvelopeSchema = {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     },
     ReasoningEffort: {
@@ -512,6 +516,13 @@ export const runnerGatewayEnvelopeSchema = {
           description:
             "True for the model the Runtime runs when none is selected.",
           type: "boolean",
+        },
+        concurrency: {
+          description:
+            "Explicitly configured or statically probed maximum concurrent model requests (for example from BYOK settings or private llama.cpp /props); sent only after the Agent Service declares byok_concurrency.",
+          type: "integer",
+          minimum: 1,
+          maximum: 32,
         },
       },
     },
@@ -2021,6 +2032,13 @@ export const runnerGatewayEnvelopeSchema = {
           minimum: 1,
           maximum: 2147483647,
         },
+        concurrency: {
+          description:
+            "Explicit maximum concurrent model requests; omitted uses automatic concurrency.",
+          type: "integer",
+          minimum: 1,
+          maximum: 32,
+        },
         reuse_saved_key: {
           type: "boolean",
         },
@@ -2028,7 +2046,7 @@ export const runnerGatewayEnvelopeSchema = {
     },
     ByokSummary: {
       description:
-        "path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there.",
+        "path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there. concurrency is sent only to an Agent Service that declares byok_concurrency.",
       type: "object",
       additionalProperties: false,
       required: ["configured", "key_saved"],
@@ -2057,6 +2075,13 @@ export const runnerGatewayEnvelopeSchema = {
           type: "integer",
           minimum: 1,
           maximum: 2147483647,
+        },
+        concurrency: {
+          description:
+            "Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.",
+          type: "integer",
+          minimum: 1,
+          maximum: 32,
         },
         key_saved: {
           type: "boolean",
@@ -3119,6 +3144,10 @@ export const runnerGatewayEnvelopeSchema = {
         "update_glossary",
         "purge_vault",
         "submit_decision",
+        "local_gateway_status",
+        "local_gateway_models",
+        "local_gateway_takeover",
+        "local_gateway_restore",
       ],
     },
     CapabilityLocalAiControl: {
@@ -4011,6 +4040,8 @@ export const runnerGatewayEnvelopeSchema = {
         "UNKNOWN_ERROR",
         "TOOL_NOT_INSTALLED",
         "TOOL_FAILED",
+        "ENGINE_UPGRADE_UNSUPPORTED",
+        "MODEL_BUSY",
       ],
     },
     LocalModelGpu: {
@@ -4293,7 +4324,8 @@ export const runnerGatewayEnvelopeSchema = {
           type: "boolean",
         },
         reason: {
-          description: "Present only when downloadable is false.",
+          description:
+            "Why the model cannot be downloaded, or why a downloadable model cannot currently fit in memory (MEMORY_INSUFFICIENT).",
           $ref: "#/$defs/LocalModelAvailabilityReason",
         },
       },
@@ -4967,6 +4999,96 @@ export const runnerGatewayEnvelopeSchema = {
           type: "number",
           minimum: 0,
         },
+        engine_update: {
+          description:
+            "Per-model inference engine drift and in-place upgrade state. Sent only when runner.welcome service_features names local_models_engine_upgrade.",
+          $ref: "#/$defs/LocalModelEngineUpdate",
+        },
+      },
+    },
+    LocalModelEngineUpgradeState: {
+      description:
+        "Live in-place inference engine upgrade overlay managed by the Daemon while model.state preserves the model's underlying serving state.",
+      enum: [
+        "staging",
+        "waiting_for_idle",
+        "restarting",
+        "rolled_back",
+        "failed",
+      ],
+    },
+    LocalModelEngineUpdate: {
+      description:
+        "Per-model inference engine drift and live upgrade state reported after a localmodels kit update. Sent only when runner.welcome service_features names local_models_engine_upgrade.",
+      type: "object",
+      additionalProperties: false,
+      required: ["available", "upgradeable"],
+      properties: {
+        available: {
+          type: "boolean",
+        },
+        upgradeable: {
+          type: "boolean",
+        },
+        installed_version: {
+          type: "string",
+          minLength: 1,
+          maxLength: 120,
+        },
+        target_version: {
+          type: "string",
+          minLength: 1,
+          maxLength: 120,
+        },
+        installed_label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 160,
+        },
+        target_label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 160,
+        },
+        blocked_reason: {
+          description:
+            "Structured blocker code such as cuda_driver_update_required, unsupported_platform, glibc_too_old, missing_host_library, insufficient_disk, model_retired, or weights_changed.",
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z0-9][a-z0-9._-]{0,63}$",
+        },
+        download_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        disk_delta_bytes: {
+          type: "integer",
+          minimum: -9007199254740991,
+          maximum: 9007199254740991,
+        },
+        reuses_weights: {
+          type: "boolean",
+        },
+        requires_restart: {
+          type: "boolean",
+        },
+        release_notes: {
+          type: "string",
+          minLength: 1,
+          maxLength: 500,
+        },
+        upgrade_state: {
+          $ref: "#/$defs/LocalModelEngineUpgradeState",
+        },
+        progress: {
+          $ref: "#/$defs/LocalModelDownloadProgress",
+        },
+        error: {
+          $ref: "#/$defs/LocalModelError",
+        },
+        deferred: {
+          type: "boolean",
+        },
       },
     },
     LocalModelsUnavailableReason: {
@@ -5033,7 +5155,7 @@ export const runnerGatewayEnvelopeSchema = {
     },
     CapabilityLocalModelsExecute: {
       description:
-        "Ask the Computer to act on its model library. The Computer answers at once with accepted or refused and supervises the localmodels job itself; progress and the outcome arrive as runner.local_models snapshots. refresh rereads the library and needs no model_id; every other action names one. unload_first is only for load.",
+        "Ask the Computer to act on its model library. The Computer answers at once with accepted or refused and supervises the localmodels job itself; progress and the outcome arrive as runner.local_models snapshots. refresh rereads the library and needs no model_id; every other action names one. unload_first and force are only for load; upgrade_engine, defer_until_idle, and force_terminate are sent only to Computer 0.76.0 and later.",
       type: "object",
       unevaluatedProperties: false,
       allOf: [
@@ -5058,6 +5180,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "unload",
                 "remove",
                 "refresh",
+                "upgrade_engine",
               ],
             },
             model_id: {
@@ -5076,6 +5199,16 @@ export const runnerGatewayEnvelopeSchema = {
                 "Only for load. Override the memory safety guard when the Computer allows forced loading.",
               type: "boolean",
             },
+            defer_until_idle: {
+              description:
+                "Only for upgrade_engine. Defer the engine swap until active inference leases release on a loaded model.",
+              type: "boolean",
+            },
+            force_terminate: {
+              description:
+                "Only for upgrade_engine. Start the engine swap immediately after TeamHub stops active Agent Runs.",
+              type: "boolean",
+            },
           },
           if: {
             properties: {
@@ -5089,6 +5222,8 @@ export const runnerGatewayEnvelopeSchema = {
               model_id: false,
               unload_first: false,
               force: false,
+              defer_until_idle: false,
+              force_terminate: false,
             },
           },
           else: {
@@ -5112,6 +5247,21 @@ export const runnerGatewayEnvelopeSchema = {
             properties: {
               unload_first: false,
               force: false,
+            },
+          },
+        },
+        {
+          if: {
+            properties: {
+              action: {
+                const: "upgrade_engine",
+              },
+            },
+          },
+          else: {
+            properties: {
+              defer_until_idle: false,
+              force_terminate: false,
             },
           },
         },
@@ -5144,6 +5294,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "unload",
                 "remove",
                 "refresh",
+                "upgrade_engine",
               ],
             },
             model_id: {
@@ -5222,6 +5373,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "unload",
                 "remove",
                 "refresh",
+                "upgrade_engine",
               ],
             },
             model_id: {
@@ -5340,6 +5492,21 @@ export const runnerGatewayEnvelopeSchema = {
         },
         current_origin: {
           $ref: "#/$defs/LocalModelsKitOrigin",
+        },
+        current_engines: {
+          description:
+            "Installed inference and voice runtime engine versions in the active localmodels kit. Sent only when runner.welcome service_features names local_models_kit_current_engines.",
+          type: "object",
+          maxProperties: 32,
+          propertyNames: {
+            minLength: 1,
+            maxLength: 64,
+          },
+          additionalProperties: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+          },
         },
         available_version: {
           type: "string",
@@ -9307,7 +9474,7 @@ export const runnerGatewayEnvelopeSchema = {
         },
         outcome: {
           description:
-            "context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes; otherwise the Daemon downgrades them to failed and runtime_unavailable.",
+            "context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes (otherwise downgraded to failed and runtime_unavailable); rate_limited is sent only after a runner.welcome whose service_features names byok_concurrency (otherwise downgraded to failed).",
           enum: [
             "completed",
             "timed_out",
@@ -9319,6 +9486,7 @@ export const runnerGatewayEnvelopeSchema = {
             "runtime_incompatible",
             "context_too_long",
             "unsupported",
+            "rate_limited",
             "failed",
           ],
         },

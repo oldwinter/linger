@@ -1516,7 +1516,7 @@ ${renderExcerpts(
         for (let attempt = 1; attempt <= CONSOLIDATION_ATTEMPTS; attempt += 1) {
           const result = await this.#consolidateType(type, attempt);
           total += result.merged;
-          if (!result.failed || this.#expired()) break;
+          if (!result.failed || result.repeats || this.#expired()) break;
         }
         return total;
       }),
@@ -1534,7 +1534,7 @@ ${renderExcerpts(
   async #consolidateType(
     type: EntityTypeId,
     attempt: number,
-  ): Promise<{ merged: number; failed: boolean }> {
+  ): Promise<{ merged: number; failed: boolean; repeats: boolean }> {
     const fresh = this.#freshEntities(type);
     const listing = fresh
       .map(
@@ -1551,6 +1551,7 @@ ${renderExcerpts(
     const step = `consolidate:${type}:${attempt}`;
     const startedAt = Date.now();
     let failed = false;
+    let repeats = false;
     try {
       const result = await this.#chain!(step, (model) =>
         runAgentTask({
@@ -1577,6 +1578,8 @@ ${renderExcerpts(
     } catch (error) {
       if (this.signal.aborted) throw error;
       failed = true;
+      // The same listing would stall or overflow the same way a second time.
+      repeats = skippable(error);
       writeWikiLog(
         "wiki_consolidate_skipped",
         {
@@ -1601,7 +1604,7 @@ ${renderExcerpts(
       merged_count: merged.size,
       failed,
     });
-    return { merged: merged.size, failed };
+    return { merged: merged.size, failed, repeats };
   }
 
   /** Merges listed new entities into one of them or into an existing page. */
@@ -2166,11 +2169,13 @@ function tooLarge(error: unknown): error is ModelCallError {
   return error instanceof ModelCallError && error.kind === "invalid_request";
 }
 
-/** A step that timed out or passed its output cap past its kind's attempts. */
+/** A step that timed out, passed its output cap, or exhausted structured-output validation past its attempts. */
 function stalled(error: unknown): boolean {
   return (
     error instanceof ModelCallError &&
-    (error.kind === "timed_out" || error.kind === "output_limited")
+    (error.kind === "timed_out" ||
+      error.kind === "output_limited" ||
+      error.kind === "invalid_output")
   );
 }
 

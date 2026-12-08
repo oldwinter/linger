@@ -1221,6 +1221,33 @@ paths:
           $ref: '../components/local-models-kit.yaml#/components/responses/LocalModelsKitRefused'
         '504':
           $ref: '../components/local-models-kit.yaml#/components/responses/LocalModelsKitRefused'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: getLocalComputerMultimodalStatus
+      summary: Read live local multimodal engine and unified-memory arbiter status from an owned Local Computer.
+      description: >-
+        Only the Computer owner may read live multimodal status. When the Computer is offline
+        or does not expose local_media_status, returns available=false so the UI falls back
+        to static budget derivation without erroring.
+      responses:
+        '200':
+          description: Live multimodal runtime and MemoryArbiter status (or available=false fallback).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalMultimodalStatusView'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -1661,6 +1688,132 @@ paths:
           $ref: '../components/model-source.yaml#/components/responses/ModelSourceRefused'
         '504':
           $ref: '../components/model-source.yaml#/components/responses/ModelSourceRefused'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: getLocalComputerLocalGateway
+      summary: Probe loopback Magpie status, dynamic runtime capability matrix, and explicit install disclosures on a Local Computer.
+      parameters:
+        - name: force
+          in: query
+          description: Bypass the negative backoff cache for an explicit owner-initiated refresh.
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Current orthogonal local gateway view for the Local Computer.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-gateway.yaml#/components/schemas/LocalGatewayView'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/models:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: listLocalComputerLocalGatewayModels
+      summary: List validated chat models offered by the Local Computer's loopback Magpie gateway (without ?kind=all).
+      responses:
+        '200':
+          description: Chat-only model catalog from Magpie (capped at 1000 models).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-gateway.yaml#/components/schemas/LocalGatewayModelList'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/takeover:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: takeoverLocalComputerLocalGateway
+      summary: Enable or update isolated child_env Magpie gateway takeover for eligible Tier 1 runtimes on a Local Computer.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-gateway.yaml#/components/schemas/LocalGatewayTakeoverRequest'
+      responses:
+        '200':
+          description: Updated orthogonal local gateway view after takeover and resident recycling.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-gateway.yaml#/components/schemas/LocalGatewayView'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/restore:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: restoreLocalComputerLocalGateway
+      summary: Disable Magpie gateway takeover, remove extgw-magpie from managed Pi profile, restore prior defaults, and recycle parked residents.
+      responses:
+        '200':
+          description: Restored orthogonal local gateway view with previous providers preserved.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-gateway.yaml#/components/schemas/LocalGatewayView'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -2172,6 +2325,12 @@ paths:
     $ref: '../paths/room-run-control.yaml#/backgroundTasks'
   /v0/rooms/{roomId}/background-tasks/{taskId}/cancel:
     $ref: '../paths/room-run-control.yaml#/cancelBackgroundTask'
+  /v0/rooms/{roomId}/queued-messages:
+    $ref: '../paths/room-run-control.yaml#/queuedMessages'
+  /v0/rooms/{roomId}/queued-messages/{messageId}/steer:
+    $ref: '../paths/room-run-control.yaml#/steerQueuedMessage'
+  /v0/rooms/{roomId}/queued-messages/{messageId}/cancel:
+    $ref: '../paths/room-run-control.yaml#/cancelQueuedMessage'
   /v0/rooms/{roomId}/work-items:
     parameters:
       - $ref: '#/components/parameters/RoomId'
@@ -3251,6 +3410,8 @@ paths:
                   type: string
         '401':
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+  /v0/tenants/{tenantId}/personal-wiki/garden-export:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/exportGarden'
   /v0/tenants/{tenantId}/personal-wiki/graph:
     parameters:
       - $ref: '#/components/parameters/TenantId'

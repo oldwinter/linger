@@ -33,9 +33,9 @@ export function ComputerCanDoPage() {
   const permissions = useQuery(
     computerPermissionsQueryOptions(client, tenantId, computerId, true),
   );
-  const computer = computers.data?.items.find(
-    (item) => item.computer_id === computerId,
-  );
+  const computer = (
+    Array.isArray(computers.data?.items) ? computers.data.items : []
+  ).find((item) => item.computer_id === computerId);
   const act = useMutation({
     mutationFn: (action: ComputerPermissionAction) =>
       actOnComputerPermission(client, tenantId, computerId, action),
@@ -67,13 +67,17 @@ export function ComputerCanDoPage() {
         <p className="text-sm text-destructive" role="alert">
           {t(computersMessages.permissionsReadError)}
         </p>
-      ) : permissions.data.subjects.length === 0 ? (
+      ) : !Array.isArray(permissions.data?.subjects) ||
+        permissions.data.subjects.length === 0 ? (
         <p className="text-sm text-muted-foreground" role="status">
           {t(computersMessages.noMacPermissions)}
         </p>
       ) : (
         permissions.data.subjects.map((subject) => {
           const subjectLabel = computerSubjectName(subject.subject, t);
+          const subjectPermissions = Array.isArray(subject.permissions)
+            ? subject.permissions
+            : [];
           return (
             <section
               aria-label={subjectLabel}
@@ -82,7 +86,7 @@ export function ComputerCanDoPage() {
             >
               <h2 className="text-sm text-foreground">{subjectLabel}</h2>
               <ul className="flex flex-col gap-2">
-                {subject.permissions.map((entry) => {
+                {subjectPermissions.map((entry) => {
                   const step = nextComputerPermissionStep(
                     subject.subject,
                     entry,

@@ -10,7 +10,9 @@ import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { useT } from "@/i18n/use-translation";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import {
   carryRoomTitle,
@@ -26,7 +28,8 @@ import { formatMeetingWhen, meetingWhen } from "./meetings-calendar";
 /** Posts one meeting decision into a room. The meeting itself stays as it is. */
 export function CarryDecisionPage() {
   const { client } = useTeamHubRuntime();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const entryId = useSearchParams()[0].get("entry");
   const meetings = useMeetings(tenantId);
@@ -46,9 +49,13 @@ export function CarryDecisionPage() {
   const decisions = meetingDecisions(entry?.content ?? "");
   const destinations = roomsThatCanReceive(rooms.data?.items ?? []);
   const when = entry ? meetingWhen(entry.path) : undefined;
-  const meetingLabel = when
-    ? t(m.meetingHeading, { when: formatMeetingWhen(when.date, when.time) })
-    : (entry?.title ?? t(m.thisMeetingFallback));
+  const meetingLabel =
+    entry?.meeting?.title?.trim() ||
+    (when
+      ? t(m.meetingHeading, {
+          when: formatMeetingWhen(when.date, when.time, t, locale),
+        })
+      : (entry?.title ?? t(m.thisMeetingFallback)));
   const [decisionId, setDecisionId] = useState<string>();
   const [roomId, setRoomId] = useState<string>();
   const [pending, setPending] = useState(false);
@@ -65,7 +72,11 @@ export function CarryDecisionPage() {
     meetings.isPending ||
     rooms.isPending ||
     (listed !== undefined && selected.isPending && !entry?.content);
-  const missing = !loading && (!entryId || !entry);
+  const loadError =
+    meetings.isError ||
+    rooms.isError ||
+    (listed !== undefined && selected.isError);
+  const missing = !loading && !loadError && (!entryId || !entry);
 
   async function send() {
     if (!decision || !room || pending) return;
@@ -108,6 +119,24 @@ export function CarryDecisionPage() {
         <p className="text-sm text-muted-foreground" role="status">
           {t(m.loadingMeeting)}
         </p>
+      ) : loadError ? (
+        <div className="flex flex-col items-start gap-3" role="alert">
+          <p className="text-sm text-destructive">{t(m.meetingLoadFailed)}</p>
+          <Button
+            onClick={() => {
+              if (meetings.isError) void meetings.refetch();
+              if (rooms.isError) void rooms.refetch();
+              if (listed !== undefined && selected.isError) {
+                void selected.refetch();
+              }
+            }}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : missing ? (
         <p className="text-sm text-muted-foreground" role="status">
           {t(m.meetingCouldNotOpen)}

@@ -496,4 +496,85 @@ describe("vision-indexer", () => {
       ),
     ).rejects.toThrow(/stopped/i);
   });
+
+  it("defaults to zero-GPU native_ocr mode with auto model ID, skipping VLM HTTP calls and producing redacted OCR metadata", async () => {
+    expect(DEFAULT_SCREEN_RECALL_CONFIG.indexingMode).toBe("native_ocr");
+    expect(DEFAULT_SCREEN_RECALL_CONFIG.localVlmModelId).toBe("auto");
+
+    const fetchCalls: string[] = [];
+    const indexer = new LocalVisionIndexer({
+      fetchFn: async (input) => {
+        fetchCalls.push(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        throw new Error("VLM should not be called in native_ocr mode");
+      },
+      nativeOcr: {
+        id: "apple-vision",
+        supported: true,
+        recognize: async () =>
+          "Architecture Review Q4\nVisit https://docs.example.com/spec?token=secret_123",
+      },
+    });
+
+    const result = await indexer.indexFrame(sampleFrame(), {
+      indexingMode: "native_ocr",
+      localVlmUrl: DEFAULT_SCREEN_RECALL_CONFIG.localVlmUrl,
+      localVlmModelId: DEFAULT_SCREEN_RECALL_CONFIG.localVlmModelId,
+      localOcrUrl: null,
+      inferenceTimeoutMs: 5_000,
+    });
+
+    expect(fetchCalls).toEqual([]);
+    expect(result.app_name).toBe("Figma");
+    expect(result.summary).toContain("Architecture Review Q4");
+    expect(result.extracted_text).toContain("Architecture Review Q4");
+    expect(result.urls).toEqual(["https://docs.example.com/spec"]);
+    expect(result.visual_tags).toEqual(
+      expect.arrayContaining(["figma", "design", "ocr"]),
+    );
+
+    // Opt-in local_vlm mode resolves "auto" via loopback /v1/models and falls back to native OCR when VLM fails.
+    const vlmUrls: string[] = [];
+    const fallbackIndexer = new LocalVisionIndexer({
+      fetchFn: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        vlmUrls.push(url);
+        if (url.endsWith("/v1/models")) {
+          return new Response(
+            JSON.stringify({ data: [{ id: "mlx-community/Qwen3.5-9B-4bit" }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("busy", { status: 503 });
+      },
+      nativeOcr: {
+        id: "apple-vision",
+        supported: true,
+        recognize: async () => "Visible fallback OCR line",
+      },
+    });
+
+    const degraded = await fallbackIndexer.indexFrame(sampleFrame(), {
+      indexingMode: "local_vlm",
+      localVlmUrl: "http://127.0.0.1:8000/v1/chat/completions",
+      localVlmModelId: "auto",
+      localOcrUrl: null,
+      inferenceTimeoutMs: 5_000,
+    });
+    expect(vlmUrls).toEqual([
+      "http://127.0.0.1:8000/v1/models",
+      "http://127.0.0.1:8000/v1/chat/completions",
+    ]);
+    expect(degraded.extracted_text).toContain("Visible fallback OCR line");
+  });
 });

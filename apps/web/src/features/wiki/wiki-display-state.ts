@@ -62,8 +62,10 @@ export function isWikiCollection(value: string): value is WikiCollection {
 }
 export function wikiPagePath(document: TeamHubDocument) {
   return (
-    document.from.find((source) => source.binding_kind === "wiki_page")
-      ?.page_key ?? document.title
+    (Array.isArray(document?.from)
+      ? document.from.find((source) => source.binding_kind === "wiki_page")
+          ?.page_key
+      : undefined) ?? document.title
   );
 }
 export function wikiPageKey(path: string) {
@@ -148,7 +150,7 @@ function removeLegacyLocalDecisions(storageKey: string) {
 function decisionsFromResponse(
   data: TeamHubWikiPageDisplayStatesResponse | undefined,
 ): WikiDisplayDecisions {
-  if (!data?.states.length) return {};
+  if (!Array.isArray(data?.states) || !data.states.length) return {};
   return Object.fromEntries(
     data.states.map((entry) => [wikiPageKey(entry.page_key), entry.state]),
   );
@@ -162,7 +164,7 @@ function applyOptimisticUpdates(
   }>,
 ): TeamHubWikiPageDisplayStatesResponse {
   const byKey = new Map(
-    (current?.states ?? []).map((entry) => [
+    (Array.isArray(current?.states) ? current.states : []).map((entry) => [
       wikiPageKey(entry.page_key),
       entry,
     ]),
@@ -338,19 +340,23 @@ export function filterWikiGraph(
   decisions: WikiDisplayDecisions,
 ): WikiGraphData {
   const visible = (id: string) => !isWikiPageHidden(decisions, id);
-  const nodes = graph.nodes
-    .filter((node) => visible(node.id))
+  const rawNodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const rawEdges = Array.isArray(graph?.edges) ? graph.edges : [];
+  const nodes = rawNodes
+    .filter((node) => node && visible(node.id))
     .map((node) => ({
       ...node,
-      links: node.links.filter(visible),
-      backlinks: node.backlinks.filter(visible),
+      links: Array.isArray(node.links) ? node.links.filter(visible) : [],
+      backlinks: Array.isArray(node.backlinks)
+        ? node.backlinks.filter(visible)
+        : [],
     }));
   const ids = new Set(nodes.map((node) => node.id));
   return {
     ...graph,
     nodes,
-    edges: graph.edges.filter(
-      (edge) => ids.has(edge.source) && ids.has(edge.target),
+    edges: rawEdges.filter(
+      (edge) => edge && ids.has(edge.source) && ids.has(edge.target),
     ),
   };
 }

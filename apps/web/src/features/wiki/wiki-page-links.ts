@@ -17,9 +17,11 @@ export function wikiPageHrefs(
 ): ReadonlyMap<string, string> {
   const hrefs = new Map<string, string>();
   for (const document of documents) {
-    const pageKey = document.from.find(
-      (source) => source.binding_kind === "wiki_page" && source.page_key,
-    )?.page_key;
+    const pageKey = Array.isArray(document?.from)
+      ? document.from.find(
+          (source) => source.binding_kind === "wiki_page" && source.page_key,
+        )?.page_key
+      : undefined;
     if (pageKey)
       hrefs.set(
         wikiPageKey(pageKey),

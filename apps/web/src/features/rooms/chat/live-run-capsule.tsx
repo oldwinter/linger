@@ -100,24 +100,25 @@ export function LiveRunDetailsPanel({
     setSteerSentFor(null);
     const agent = run.agent;
     const mentionPrefix = `@${agent.display_name}`;
+    const requiresMention = roomKind === "room" || roomKind === "thread";
     const needsMention =
-      roomKind === "room" &&
+      requiresMention &&
       !trimmed.toLowerCase().includes(mentionPrefix.toLowerCase());
     const body = needsMention ? `${mentionPrefix} ${trimmed}` : trimmed;
-    const mentions =
-      roomKind === "room"
-        ? [
-            {
-              display_name: agent.display_name,
-              id: agent.id,
-              kind: "agent" as const,
-              tenant_id: tenantId,
-            },
-          ]
-        : [];
+    const mentions = requiresMention
+      ? [
+          {
+            display_name: agent.display_name,
+            id: agent.id,
+            kind: "agent" as const,
+            tenant_id: tenantId,
+          },
+        ]
+      : [];
     try {
       await onSendSteer({
         body,
+        deliveryMode: "steer",
         files: [],
         mentions,
       });

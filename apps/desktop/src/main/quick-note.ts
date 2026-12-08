@@ -29,7 +29,7 @@ export const QUICK_NOTE_URL = "app://quick-note/";
 const PARTITION = "linger-quick-note";
 const REQUEST_TIMEOUT_MS = 30_000;
 // Long enough to read the confirmation before the window goes away.
-const CLOSE_DELAY_MS = 900;
+export const AUTO_CLOSE_MS = 1_600;
 const MAXIMUM_NOTE_LENGTH = 20_000;
 const MAX_CONFLICT_RETRIES = 3;
 
@@ -52,6 +52,8 @@ export class QuickNoteModule implements Module {
   #window: BrowserWindow | undefined;
   #stopping = false;
   #closeTimer: NodeJS.Timeout | undefined;
+  #autoClosePending = false;
+  #autoClosePaused = false;
   #submitQueue: Promise<unknown> = Promise.resolve();
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -73,7 +75,18 @@ export class QuickNoteModule implements Module {
     };
     const cancelAutoClose = (event: IpcMainEvent): void => {
       if (!fromCapture(event)) return;
+      this.#autoClosePending = false;
+      this.#autoClosePaused = false;
       this.#clearCloseTimer();
+    };
+    const setAutoClosePaused = (event: IpcMainEvent, paused: unknown): void => {
+      if (!fromCapture(event) || typeof paused !== "boolean") return;
+      this.#autoClosePaused = paused;
+      if (paused) {
+        this.#clearCloseTimer();
+      } else if (this.#autoClosePending) {
+        this.#armCloseTimer();
+      }
     };
     ipcMain.handle(
       QUICK_NOTE_IPC.submit,
@@ -84,11 +97,17 @@ export class QuickNoteModule implements Module {
     );
     ipcMain.on(QUICK_NOTE_IPC.cancel, cancel);
     ipcMain.on(QUICK_NOTE_IPC.cancelAutoClose, cancelAutoClose);
+    ipcMain.on(QUICK_NOTE_IPC.setAutoClosePaused, setAutoClosePaused);
     this.#unsubscribe.push(
       () => ipcMain.removeHandler(QUICK_NOTE_IPC.submit),
       () => ipcMain.removeListener(QUICK_NOTE_IPC.cancel, cancel),
       () =>
         ipcMain.removeListener(QUICK_NOTE_IPC.cancelAutoClose, cancelAutoClose),
+      () =>
+        ipcMain.removeListener(
+          QUICK_NOTE_IPC.setAutoClosePaused,
+          setAutoClosePaused,
+        ),
       () => pages.protocol.unhandle("app"),
       onShellThemeChange((colors) => {
         if (this.#window && !this.#window.isDestroyed())
@@ -110,14 +129,14 @@ export class QuickNoteModule implements Module {
   async stop(): Promise<void> {
     this.#stopping = true;
     for (const off of this.#unsubscribe.splice(0)) off();
-    this.#clearCloseTimer();
+    this.#resetAutoClose();
     this.#window?.destroy();
     this.#window = undefined;
   }
 
   show(): void {
     if (!this.#ctx || this.#stopping) return;
-    this.#clearCloseTimer();
+    this.#resetAutoClose();
     if (this.#window && !this.#window.isDestroyed()) {
       this.#window.show();
       this.#window.focus();
@@ -153,7 +172,7 @@ export class QuickNoteModule implements Module {
     });
     window.on("closed", () => {
       if (this.#window === window) this.#window = undefined;
-      this.#clearCloseTimer();
+      this.#resetAutoClose();
     });
     this.#window = window;
     void window.loadURL(QUICK_NOTE_URL).catch(() => undefined);
@@ -274,12 +293,36 @@ export class QuickNoteModule implements Module {
   #closeSoon(): void {
     this.#clearCloseTimer();
     if (this.#stopping || !this.#window || this.#window.isDestroyed()) return;
+    this.#autoClosePending = true;
+    if (this.#autoClosePaused) return;
+    this.#armCloseTimer();
+  }
+
+  #armCloseTimer(): void {
+    this.#clearCloseTimer();
+    if (
+      this.#stopping ||
+      !this.#autoClosePending ||
+      this.#autoClosePaused ||
+      !this.#window ||
+      this.#window.isDestroyed()
+    ) {
+      return;
+    }
     this.#closeTimer = setTimeout(() => {
       this.#closeTimer = undefined;
+      this.#autoClosePending = false;
+      this.#autoClosePaused = false;
       if (this.#stopping) return;
       this.#window?.close();
-    }, CLOSE_DELAY_MS);
+    }, AUTO_CLOSE_MS);
     this.#closeTimer.unref?.();
+  }
+
+  #resetAutoClose(): void {
+    this.#autoClosePending = false;
+    this.#autoClosePaused = false;
+    this.#clearCloseTimer();
   }
 
   #clearCloseTimer(): void {
@@ -288,7 +331,7 @@ export class QuickNoteModule implements Module {
   }
 
   #close(): void {
-    this.#clearCloseTimer();
+    this.#resetAutoClose();
     this.#window?.close();
   }
 

@@ -152,8 +152,10 @@ export function useMailCanvasSend(
     canEdit &&
     saved &&
     account !== undefined &&
-    Boolean(mail.data?.subject.trim()) &&
-    Boolean(mail.data?.to.trim()) &&
+    Boolean(
+      typeof mail.data?.subject === "string" && mail.data.subject.trim(),
+    ) &&
+    Boolean(typeof mail.data?.to === "string" && mail.data.to.trim()) &&
     (status === "draft" || status === "failed" || status === "unknown");
   const note = busy
     ? (progressText(status ?? "queued", app, t) ?? t(canvasMessages.preparing))

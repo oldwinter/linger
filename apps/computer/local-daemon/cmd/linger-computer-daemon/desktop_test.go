@@ -389,3 +389,27 @@ func TestDesktopChannelFailsPendingRequestsAtEOF(t *testing.T) {
 	}
 	<-desktop.done
 }
+
+func TestParseDaemonArgs(t *testing.T) {
+	got, err := parseDaemonArgs([]string{"--config", "/tmp/c.json"})
+	if err != nil || got.configPath != "/tmp/c.json" || got.desktopSocket != "" {
+		t.Fatalf("config only = %+v, err=%v", got, err)
+	}
+	got, err = parseDaemonArgs([]string{"--config", "/tmp/c.json", "--desktop-socket", "/tmp/bridge.sock"})
+	if err != nil || got.configPath != "/tmp/c.json" || got.desktopSocket != "/tmp/bridge.sock" {
+		t.Fatalf("config + socket = %+v, err=%v", got, err)
+	}
+	got, err = parseDaemonArgs([]string{"--desktop-socket", "/tmp/bridge.sock", "--config", "/tmp/c.json"})
+	if err != nil || got.configPath != "/tmp/c.json" || got.desktopSocket != "/tmp/bridge.sock" {
+		t.Fatalf("reversed order = %+v, err=%v", got, err)
+	}
+	if _, err := parseDaemonArgs([]string{"--desktop-socket", "/tmp/bridge.sock"}); err == nil {
+		t.Fatal("expected error when --config is omitted")
+	}
+	if _, err := parseDaemonArgs([]string{"--config", "/tmp/c.json", "--desktop-socket", ""}); err == nil {
+		t.Fatal("expected error for empty --desktop-socket")
+	}
+	if _, err := parseDaemonArgs([]string{"--config", "/tmp/c.json", "--unknown"}); err == nil {
+		t.Fatal("expected error for unknown flag")
+	}
+}

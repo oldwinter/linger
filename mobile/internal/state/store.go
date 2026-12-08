@@ -18,11 +18,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
-	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
@@ -55,66 +52,66 @@ const (
 
 // Snapshot is an immutable read-only copy of AppStore state consumed by views.
 type Snapshot struct {
-	ActiveTab           int
-	Hosts               []config.HostProfile
-	ActiveHost          *config.HostProfile
-	Prefs               config.AppPreferences
-	Phase               ConnectionPhase
-	SSEState            realtime.StreamState
-	Online              bool
-	Suspended           bool
-	BiometricLocked     bool
-	RTTMs               int
-	ActiveVia           string
-	ActiveRouteTier     string
-	ActiveEndpoint      string
-	RelayEncrypted      bool
-	RelayPendingCode    string
-	PushStatus          pushbridge.Status
-	NeedsYouAvailable   bool
-	NeedsYouCounts      api.NeedsYouInboxCounts
-	BlockedTerminals    []api.NeedsYouInboxHerdrTerminalItem
-	WaitingWorkItems    []api.NeedsYouInboxWorkItemEntry
-	SnoozedDecisions    []PendingDecisionItem
-	SnoozedWorkItems    []api.NeedsYouInboxWorkItemEntry
-	SnoozedTerminals    []api.NeedsYouInboxHerdrTerminalItem
-	LastHeartbeat       time.Time
-	StatusMessage       string
-	TransientError      string
-	Discovered          []discovery.DiscoveredHost
-	CompanionStatus     *api.CompanionStatus
-	Identity            *api.CurrentIdentity
-	Tenants             []api.Tenant
-	TenantID            string
-	Rooms               []api.RoomListItem
-	RoomOrganization    config.RoomSidebarOrganization
-	ActiveRuns          []api.RoomRunStatus
-	RunningTasks        []api.TenantRunningTask
-	RunningTasksByRoom  map[string][]api.TenantRunningTask
-	WorkItems           []api.WorkItem
-	Routines            []api.Routine
-	PocketNotes         []api.PocketNote
-	Documents           []api.Document
-	Computers           []api.LocalComputer
-	LocalModels         *api.LocalModelsView
-	CacheStats          cache.CacheStats
-	StreamCursors       map[string]int64
-	PendingPairURI      string
-	PendingDeepLink     string
-	LiveHandoff         *pushbridge.LiveHandoffState
-	PendingQuickAsks    int
-	ComposerReturnSends bool
-	OfflineViewingCache bool
-	Actors              []api.Actor
-	Agents              []api.TenantAgent
-	AgentAvailability   map[string]api.TenantAgentAvailabilitySnapshot
-	SkillManifests      []api.SkillManifest
-	ModelSource         *api.ModelSourceView
-	PendingDecisions    []PendingDecisionItem
-	WorkingRoomIDs      map[string]bool
-	HostProbes          map[string]HostProbeResult
-	CompanionHealth     *api.CompanionHealth
-	CompanionDevices    []api.CompanionDevice
+	ActiveTab                  int
+	Hosts                      []config.HostProfile
+	ActiveHost                 *config.HostProfile
+	Prefs                      config.AppPreferences
+	Phase                      ConnectionPhase
+	SSEState                   realtime.StreamState
+	Online                     bool
+	Suspended                  bool
+	BiometricLocked            bool
+	RTTMs                      int
+	ActiveVia                  string
+	ActiveRouteTier            string
+	ActiveEndpoint             string
+	RelayEncrypted             bool
+	RelayPendingCode           string
+	PushStatus                 pushbridge.Status
+	NeedsYouAvailable          bool
+	NeedsYouCounts             api.NeedsYouInboxCounts
+	BlockedTerminals           []api.NeedsYouInboxHerdrTerminalItem
+	WaitingWorkItems           []api.NeedsYouInboxWorkItemEntry
+	SnoozedDecisions           []PendingDecisionItem
+	SnoozedWorkItems           []api.NeedsYouInboxWorkItemEntry
+	SnoozedTerminals           []api.NeedsYouInboxHerdrTerminalItem
+	LastHeartbeat              time.Time
+	StatusMessage              string
+	TransientError             string
+	Discovered                 []discovery.DiscoveredHost
+	CompanionStatus            *api.CompanionStatus
+	Identity                   *api.CurrentIdentity
+	Tenants                    []api.Tenant
+	TenantID                   string
+	Rooms                      []api.RoomListItem
+	RoomOrganization           config.RoomSidebarOrganization
+	ActiveRuns                 []api.RoomRunStatus
+	RunningTasks               []api.TenantRunningTask
+	RunningTasksByRoom         map[string][]api.TenantRunningTask
+	WorkItems                  []api.WorkItem
+	Routines                   []api.Routine
+	PocketNotes                []api.PocketNote
+	Documents                  []api.Document
+	Computers                  []api.LocalComputer
+	LocalModels                *api.LocalModelsView
+	CacheStats                 cache.CacheStats
+	StreamCursors              map[string]int64
+	PendingPairURI             string
+	PendingDeepLink            string
+	LiveHandoff                *pushbridge.LiveHandoffState
+	PendingQuickAsks           int
+	ComposerReturnSends        bool
+	OfflineViewingCache        bool
+	Actors                     []api.Actor
+	Agents                     []api.TenantAgent
+	AgentAvailability          map[string]api.TenantAgentAvailabilitySnapshot
+	SkillManifests             []api.SkillManifest
+	ModelSource                *api.ModelSourceView
+	PendingDecisions           []PendingDecisionItem
+	WorkingRoomIDs             map[string]bool
+	HostProbes                 map[string]HostProbeResult
+	CompanionHealth            *api.CompanionHealth
+	CompanionDevices           []api.CompanionDevice
 	EdgeStatus                 edgemodel.EngineStatus
 	PendingHandoffs            int
 	Update                     updater.Snapshot
@@ -126,6 +123,13 @@ type Snapshot struct {
 	StudioTimelapseErr         string
 	StudioTimelapseUnavailable bool
 	StudioTimelapseLoading     bool
+	PinnedWidgets              []api.PinnedWidget
+	PinnedWidgetsMax           int
+	PinnedWidgetsMaxDesktop    int
+	PinnedWidgetsDesktopCount  int
+	PinnedWidgetsLoading       bool
+	PinnedWidgetsErr           string
+	PinnedWidgetsSyncedAt      time.Time
 }
 
 // Options configures AppStore construction.
@@ -133,6 +137,10 @@ type Options struct {
 	ConfigStore             *config.Store
 	DataDir                 string
 	OnNotify                func() // invokes Window.Update / redraw on state mutation
+	OnNavigate              func(tab int, path string)
+	OnHTTPClientReady       func(client *http.Client)
+	OnHapticsChanged        func(enabled bool)
+	CacheOpener             cache.Opener
 	ThemeOverride           *config.ThemePreference
 	LanguageOverride        *config.LanguagePreference
 	Updater                 *updater.Manager
@@ -149,11 +157,14 @@ type AppStore struct {
 	cfg               *config.Store
 	dataDir           string
 	onNotify          func()
+	onNavigate        func(tab int, path string)
+	onHTTPClientReady func(client *http.Client)
+	onHapticsChanged  func(enabled bool)
+	cacheOpener       cache.Opener
 	onThemeChanged    func(config.ThemePreference)
 	onLanguageChanged func(config.LanguagePreference)
 
-	// UI routers (one independent navigation stack per tab, read/mutated on UI thread).
-	Routers [5]*ui.Router
+	platformFields
 
 	mu                 sync.RWMutex
 	sessionTheme       *config.ThemePreference
@@ -271,6 +282,14 @@ type AppStore struct {
 	studioTimelapseErr         string
 	studioTimelapseUnavailable bool
 	studioTimelapseLoading     bool
+
+	pinnedWidgets             []api.PinnedWidget
+	pinnedWidgetsMax          int
+	pinnedWidgetsMaxDesktop   int
+	pinnedWidgetsDesktopCount int
+	pinnedWidgetsLoading      bool
+	pinnedWidgetsErr          string
+	pinnedWidgetsSyncedAt     time.Time
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -295,7 +314,6 @@ func NewAppStore(opts Options) *AppStore {
 	if opts.LanguageOverride != nil || prefs.Language != config.LanguageSystem {
 		i18n.SetPreference(prefs.Language)
 	}
-	components.SetHapticsEnabled(prefs.HapticsEnabled())
 	orgDebounce := opts.RoomOrgSyncDebounce
 	if orgDebounce <= 0 {
 		orgDebounce = DefaultRoomOrgSyncDebounce
@@ -308,24 +326,28 @@ func NewAppStore(opts Options) *AppStore {
 		cfg:                   cfgStore,
 		dataDir:               opts.DataDir,
 		onNotify:              opts.OnNotify,
+		onNavigate:            opts.OnNavigate,
+		onHTTPClientReady:     opts.OnHTTPClientReady,
+		onHapticsChanged:      opts.OnHapticsChanged,
+		cacheOpener:           opts.CacheOpener,
 		sessionTheme:          sessTheme,
 		sessionLang:           sessLang,
 		orgSyncDebounce:       orgDebounce,
 		studioRefreshDebounce: studioDebounce,
-		phase:             PhaseDisconnected,
-		sseState:          realtime.StateDisconnected,
-		online:            true,
-		biometricLocked:   prefs.BiometricLock,
-		agentAvailability: map[string]api.TenantAgentAvailabilitySnapshot{},
-		roomMessages:      map[string][]api.Message{},
-		roomHasMore:       map[string]bool{},
-		roomNextCursor:    map[string]string{},
-		roomDrafts:        map[string]string{},
-		roomDraftSeq:      map[string]uint64{},
-		runPresEvents:     map[string][]api.RuntimePresentationEvent{},
-		workingRoomIDs:    map[string]bool{},
-		hostProbes:        map[string]HostProbeResult{},
-		edgeModel:         edgemodel.New(prefs.EdgeAI),
+		phase:                 PhaseDisconnected,
+		sseState:              realtime.StateDisconnected,
+		online:                true,
+		biometricLocked:       prefs.BiometricLock,
+		agentAvailability:     map[string]api.TenantAgentAvailabilitySnapshot{},
+		roomMessages:          map[string][]api.Message{},
+		roomHasMore:           map[string]bool{},
+		roomNextCursor:        map[string]string{},
+		roomDrafts:            map[string]string{},
+		roomDraftSeq:          map[string]uint64{},
+		runPresEvents:         map[string][]api.RuntimePresentationEvent{},
+		workingRoomIDs:        map[string]bool{},
+		hostProbes:            map[string]HostProbeResult{},
+		edgeModel:             edgemodel.New(prefs.EdgeAI),
 		pushMgr: pushbridge.NewManager(pushbridge.Options{
 			ConfigStore:             cfgStore,
 			Provider:                opts.PushProvider,
@@ -333,18 +355,14 @@ func NewAppStore(opts Options) *AppStore {
 			Exchanger:               opts.PushExchanger,
 			AndroidProgressNotifier: opts.AndroidProgressNotifier,
 		}),
-		Routers: [5]*ui.Router{
-			ui.NewRouter("/rooms"),
-			ui.NewRouter("/live"),
-			ui.NewRouter("/work"),
-			ui.NewRouter("/library"),
-			ui.NewRouter("/more"),
-		},
+		platformFields: newPlatformFields(),
 	}
+	s.notifyHapticsChanged(prefs.HapticsEnabled())
 	if _, ok := cfgStore.ActiveHost(); !ok {
 		// Guide first-time users directly to More / Connection Hub.
 		s.activeTab = TabMore
-		s.Routers[TabMore].Replace("/more/connect")
+		s.replacePlatformRouter(TabMore, "/more/connect")
+		s.emitNavigate(TabMore, "/more/connect")
 	}
 	if s.pushMgr != nil {
 		s.pushStatus = s.pushMgr.Status()
@@ -537,66 +555,66 @@ func (s *AppStore) Snapshot() Snapshot {
 	}
 
 	return Snapshot{
-		ActiveTab:           s.activeTab,
-		Hosts:               hosts,
-		ActiveHost:          activeHost,
-		Prefs:               prefs,
-		Phase:               s.phase,
-		SSEState:            s.sseState,
-		Online:              s.online,
-		Suspended:           s.suspended,
-		BiometricLocked:     s.biometricLocked,
-		RTTMs:               s.rttMs,
-		ActiveVia:           s.activeVia,
-		ActiveRouteTier:     s.activeRouteTier,
-		ActiveEndpoint:      s.activeEndpoint,
-		RelayEncrypted:      s.relayEncrypted,
-		RelayPendingCode:    s.relayPendingCode,
-		PushStatus:          s.pushStatus,
-		NeedsYouAvailable:   s.needsYouAvailable,
-		NeedsYouCounts:      s.needsYouCounts,
-		BlockedTerminals:    append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.blockedTerminals...),
-		WaitingWorkItems:    append([]api.NeedsYouInboxWorkItemEntry(nil), s.waitingWorkItems...),
-		SnoozedDecisions:    append([]PendingDecisionItem(nil), s.snoozedDecisions...),
-		SnoozedWorkItems:    append([]api.NeedsYouInboxWorkItemEntry(nil), s.snoozedWorkItems...),
-		SnoozedTerminals:    append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.snoozedTerminals...),
-		LastHeartbeat:       s.lastHB,
-		StatusMessage:       s.statusMessage,
-		TransientError:      s.transientError,
-		Discovered:          append([]discovery.DiscoveredHost(nil), s.discovered...),
-		CompanionStatus:     compCopy,
-		Identity:            idCopy,
-		Tenants:             append([]api.Tenant(nil), s.tenants...),
-		TenantID:            s.tenantID,
-		Rooms:               append([]api.RoomListItem(nil), s.rooms...),
-		RoomOrganization:    s.loadRoomOrganizationLocked(),
-		ActiveRuns:          append([]api.RoomRunStatus(nil), s.activeRuns...),
-		RunningTasks:        runningTasksCopy,
-		RunningTasksByRoom:  runningTasksByRoomCopy,
-		WorkItems:           append([]api.WorkItem(nil), s.workItems...),
-		Routines:            append([]api.Routine(nil), s.routines...),
-		PocketNotes:         append([]api.PocketNote(nil), s.pocketNotes...),
-		Documents:           append([]api.Document(nil), s.documents...),
-		Computers:           append([]api.LocalComputer(nil), s.computers...),
-		LocalModels:         lmCopy,
-		CacheStats:          s.cacheStats,
-		StreamCursors:       cursors,
-		PendingPairURI:      s.pendingPairURI,
-		PendingDeepLink:     s.pendingDeepLink,
-		LiveHandoff:         liveHandoffCopy,
-		PendingQuickAsks:    s.pendingQuickAsks + len(s.memQuickAsks),
-		ComposerReturnSends: prefs.ComposerReturnSends,
-		OfflineViewingCache: s.offlineViewingCache,
-		Actors:              append([]api.Actor(nil), s.actors...),
-		Agents:              append([]api.TenantAgent(nil), s.agents...),
-		AgentAvailability:   availCopy,
-		SkillManifests:      append([]api.SkillManifest(nil), s.skillManifests...),
-		ModelSource:         msCopy,
-		PendingDecisions:    append([]PendingDecisionItem(nil), s.pendingDecisions...),
-		WorkingRoomIDs:      workingCopy,
-		HostProbes:          probesCopy,
-		CompanionHealth:     healthCopy,
-		CompanionDevices:    append([]api.CompanionDevice(nil), s.companionDevices...),
+		ActiveTab:                  s.activeTab,
+		Hosts:                      hosts,
+		ActiveHost:                 activeHost,
+		Prefs:                      prefs,
+		Phase:                      s.phase,
+		SSEState:                   s.sseState,
+		Online:                     s.online,
+		Suspended:                  s.suspended,
+		BiometricLocked:            s.biometricLocked,
+		RTTMs:                      s.rttMs,
+		ActiveVia:                  s.activeVia,
+		ActiveRouteTier:            s.activeRouteTier,
+		ActiveEndpoint:             s.activeEndpoint,
+		RelayEncrypted:             s.relayEncrypted,
+		RelayPendingCode:           s.relayPendingCode,
+		PushStatus:                 s.pushStatus,
+		NeedsYouAvailable:          s.needsYouAvailable,
+		NeedsYouCounts:             s.needsYouCounts,
+		BlockedTerminals:           append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.blockedTerminals...),
+		WaitingWorkItems:           append([]api.NeedsYouInboxWorkItemEntry(nil), s.waitingWorkItems...),
+		SnoozedDecisions:           append([]PendingDecisionItem(nil), s.snoozedDecisions...),
+		SnoozedWorkItems:           append([]api.NeedsYouInboxWorkItemEntry(nil), s.snoozedWorkItems...),
+		SnoozedTerminals:           append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.snoozedTerminals...),
+		LastHeartbeat:              s.lastHB,
+		StatusMessage:              s.statusMessage,
+		TransientError:             s.transientError,
+		Discovered:                 append([]discovery.DiscoveredHost(nil), s.discovered...),
+		CompanionStatus:            compCopy,
+		Identity:                   idCopy,
+		Tenants:                    append([]api.Tenant(nil), s.tenants...),
+		TenantID:                   s.tenantID,
+		Rooms:                      append([]api.RoomListItem(nil), s.rooms...),
+		RoomOrganization:           s.loadRoomOrganizationLocked(),
+		ActiveRuns:                 append([]api.RoomRunStatus(nil), s.activeRuns...),
+		RunningTasks:               runningTasksCopy,
+		RunningTasksByRoom:         runningTasksByRoomCopy,
+		WorkItems:                  append([]api.WorkItem(nil), s.workItems...),
+		Routines:                   append([]api.Routine(nil), s.routines...),
+		PocketNotes:                append([]api.PocketNote(nil), s.pocketNotes...),
+		Documents:                  append([]api.Document(nil), s.documents...),
+		Computers:                  append([]api.LocalComputer(nil), s.computers...),
+		LocalModels:                lmCopy,
+		CacheStats:                 s.cacheStats,
+		StreamCursors:              cursors,
+		PendingPairURI:             s.pendingPairURI,
+		PendingDeepLink:            s.pendingDeepLink,
+		LiveHandoff:                liveHandoffCopy,
+		PendingQuickAsks:           s.pendingQuickAsks + len(s.memQuickAsks),
+		ComposerReturnSends:        prefs.ComposerReturnSends,
+		OfflineViewingCache:        s.offlineViewingCache,
+		Actors:                     append([]api.Actor(nil), s.actors...),
+		Agents:                     append([]api.TenantAgent(nil), s.agents...),
+		AgentAvailability:          availCopy,
+		SkillManifests:             append([]api.SkillManifest(nil), s.skillManifests...),
+		ModelSource:                msCopy,
+		PendingDecisions:           append([]PendingDecisionItem(nil), s.pendingDecisions...),
+		WorkingRoomIDs:             workingCopy,
+		HostProbes:                 probesCopy,
+		CompanionHealth:            healthCopy,
+		CompanionDevices:           append([]api.CompanionDevice(nil), s.companionDevices...),
 		EdgeStatus:                 s.edgeModel.Status(),
 		PendingHandoffs:            s.pendingHandoffs + len(s.memHandoffs),
 		Update:                     updateSnap,
@@ -608,6 +626,13 @@ func (s *AppStore) Snapshot() Snapshot {
 		StudioTimelapseErr:         s.studioTimelapseErr,
 		StudioTimelapseUnavailable: s.studioTimelapseUnavailable,
 		StudioTimelapseLoading:     s.studioTimelapseLoading,
+		PinnedWidgets:              clonePinnedWidgets(s.pinnedWidgets),
+		PinnedWidgetsMax:           max(s.pinnedWidgetsMax, api.DefaultMaxPinnedWidgets),
+		PinnedWidgetsMaxDesktop:    max(s.pinnedWidgetsMaxDesktop, api.DefaultMaxDesktopPinnedWidgets),
+		PinnedWidgetsDesktopCount:  s.pinnedWidgetsDesktopCount,
+		PinnedWidgetsLoading:       s.pinnedWidgetsLoading,
+		PinnedWidgetsErr:           s.pinnedWidgetsErr,
+		PinnedWidgetsSyncedAt:      s.pinnedWidgetsSyncedAt,
 	}
 }
 
@@ -739,10 +764,9 @@ func (s *AppStore) SetPendingPairURI(uri string) {
 	s.mu.Lock()
 	s.pendingPairURI = strings.TrimSpace(uri)
 	s.activeTab = TabMore
-	s.uiPending = append(s.uiPending, func() {
-		s.Routers[TabMore].Replace("/more/connect")
-	})
+	s.queuePlatformRouterLocked(TabMore, "/more/connect")
 	s.mu.Unlock()
+	s.emitNavigate(TabMore, "/more/connect")
 	s.notify()
 }
 
@@ -816,7 +840,7 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	if s.edgeModel != nil {
 		s.edgeModel.Configure(prefs.EdgeAI)
 	}
-	components.SetHapticsEnabled(prefs.HapticsEnabled())
+	s.notifyHapticsChanged(prefs.HapticsEnabled())
 	s.notify()
 	return nil
 }
@@ -1248,6 +1272,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetStudioStateLocked()
+	s.resetPinnedWidgetsLocked()
 	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
@@ -1389,7 +1414,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.activeEndpoint = client.ActiveEndpoint()
 	s.relayEncrypted = client.IsRelayEncrypted()
 	s.mu.Unlock()
-	netimage.SetClient(client.AuthenticatedHTTPClient())
+	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
 	if err := s.RefreshActiveHost(connCtx); err != nil {
 		if isSuperseded() {
@@ -1477,6 +1502,7 @@ func (s *AppStore) Disconnect() {
 	s.connGen++
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetStudioStateLocked()
+	s.resetPinnedWidgetsLocked()
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
@@ -1581,6 +1607,8 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	var snoozedDecisions []PendingDecisionItem
 	var studioSnap *api.LiveStudioSnapshotResponse
 	var studioSyncedAt time.Time
+	var pinnedList *api.PinnedWidgetListResponse
+	var pinnedSyncedAt time.Time
 
 	if tenantID != "" {
 		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
@@ -1641,6 +1669,11 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 			studioSnap = cloneStudioSnapshot(&stSnap)
 			studioSyncedAt = time.Now().UTC()
 		}
+		if pwList, pwErr := client.ListPinnedWidgets(ctx, tenantID); pwErr == nil {
+			cp := pwList
+			pinnedList = &cp
+			pinnedSyncedAt = time.Now().UTC()
+		}
 	}
 	if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
 		docs = dp.Items
@@ -1697,6 +1730,9 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		s.studioSnapshot = studioSnap
 		s.studioErr = ""
 		s.studioLastSyncedAt = studioSyncedAt
+	}
+	if pinnedList != nil {
+		s.applyPinnedWidgetListLocked(*pinnedList, pinnedSyncedAt)
 	}
 	s.workItems = append([]api.WorkItem(nil), workItems...)
 	s.routines = append([]api.Routine(nil), routines...)
@@ -2048,18 +2084,41 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 	return changed
 }
 
+func (s *AppStore) emitNavigate(tab int, path string) {
+	if s.onNavigate != nil {
+		s.onNavigate(tab, path)
+	}
+}
+
+func (s *AppStore) notifyHTTPClientReady(client *http.Client) {
+	if s.onHTTPClientReady != nil {
+		s.onHTTPClientReady(client)
+		return
+	}
+	defaultHTTPClientReady(client)
+}
+
+func (s *AppStore) notifyHapticsChanged(enabled bool) {
+	if s.onHapticsChanged != nil {
+		s.onHapticsChanged(enabled)
+		return
+	}
+	defaultHapticsChanged(enabled)
+}
+
 func (s *AppStore) openHostCache(ctx context.Context, hostID string) (*cache.Store, error) {
 	s.mu.RLock()
 	dataDir := s.dataDir
+	opener := s.cacheOpener
 	s.mu.RUnlock()
 	var cs *cache.Store
 	var err error
 	if dataDir == "" {
-		cs, err = cache.Open(ctx, ":memory:")
+		cs, err = cache.OpenWith(ctx, ":memory:", opener)
 	} else {
 		safeName := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(hostID)
 		dbPath := filepath.Join(dataDir, "cache", safeName+".sqlite")
-		cs, err = cache.Open(ctx, dbPath)
+		cs, err = cache.OpenWith(ctx, dbPath, opener)
 	}
 	if err != nil {
 		return nil, err

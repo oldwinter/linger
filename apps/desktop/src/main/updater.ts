@@ -1,17 +1,18 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, type Hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   constants as fsConstants,
   createReadStream,
-  createWriteStream,
   type Stats,
+  type WriteStream,
 } from "node:fs";
 import {
   access,
   chmod,
   copyFile,
   cp,
+  type FileHandle,
   lstat,
   mkdir,
   open,
@@ -29,11 +30,22 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
-import { allowLoopbackUpdateFeed, configuredUpdateFeedUrl } from "./config.js";
+import {
+  allowLoopbackUpdateFeed,
+  configuredUpdateFeedUrl,
+  isAutoInstallUpdatesWhenIdle,
+} from "./config.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
-import { updateFetch } from "./update-fetch.js";
+import {
+  DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD,
+  UpdateFetchError,
+  classifyUpdateCheckError,
+  formatEscalatedCheckDiagnostic,
+  sanitizeDiagnosticUrl,
+} from "./update-diagnostics.js";
+import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 import {
   DEFAULT_FEED_URL,
   ManifestError,
@@ -50,10 +62,20 @@ import {
   type UpdatePackage,
 } from "./update-manifest.js";
 
+export interface UpdateDownloadProgress {
+  readonly bytesDownloaded: number;
+  readonly bytesTotal: number;
+  readonly bytesPerSecond?: number;
+}
+
 export type UpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
-  | { readonly kind: "downloading"; readonly version: string }
+  | {
+      readonly kind: "downloading";
+      readonly version: string;
+      readonly progress?: UpdateDownloadProgress;
+    }
   | { readonly kind: "ready"; readonly version: string }
   // Restart was chosen while tasks ran; it happens once they finish.
   | { readonly kind: "waiting"; readonly version: string }
@@ -83,6 +105,17 @@ export type UpdateInstall =
   // Linux and the portable Windows folder: the person downloads the release.
   | { readonly kind: "download" };
 
+export interface StopTasksBeforeUpdateResult {
+  readonly roomsChecked?: number;
+  readonly runsCancelRequested?: number;
+}
+
+export interface InstallUpdateOptions {
+  readonly force?: boolean;
+  /** True when explicitly triggered by the user clicking an update action. */
+  readonly userInitiated?: boolean;
+}
+
 export interface UpdaterOptions {
   readonly version: string;
   readonly platform: string;
@@ -104,7 +137,13 @@ export interface UpdaterOptions {
   readonly quit: () => Promise<void>;
   // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
   // Now") install so active runs do not block applying a staged update.
-  readonly stopTasksBeforeUpdate?: () => Promise<void>;
+  readonly stopTasksBeforeUpdate?: () => Promise<StopTasksBeforeUpdateResult | void>;
+  // Reports whether voice mode / recording is currently idle before an
+  // automatic or deferred install restarts the app.
+  readonly isVoiceIdle?: () => boolean | Promise<boolean>;
+  // Quiet window after running tasks drop to 0 before an automatic or
+  // deferred update restarts the app, preventing restarts between rapid turns.
+  readonly idleDebounceMs?: number;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -115,7 +154,7 @@ export interface UpdaterOptions {
     signal: AbortSignal,
   ) => Promise<void>;
   // Defaults to updateFetch, not the global fetch.
-  readonly fetch?: (url: URL) => Promise<Response>;
+  readonly fetch?: (url: URL, init?: RequestInit) => Promise<Response>;
   // Unpacks the archive into `directory`: on macOS the staging folder holding
   // the app bundle, on Windows the staged app folder itself.
   readonly extract?: (archive: string, directory: string) => Promise<void>;
@@ -136,6 +175,15 @@ export interface UpdaterOptions {
   readonly retryDelayMs?: number;
   readonly cleanupDelayMs?: number;
   readonly spawnRetryDelayMs?: number;
+  readonly downloadIdleTimeoutMs?: number;
+  readonly downloadRetryCount?: number;
+  readonly downloadRetryDelayMs?: number;
+  readonly progressThrottleMs?: number;
+  // Minimum cooldown window between consecutive automatic/forced update
+  // installs so rapid releases coalesce instead of repeatedly killing tasks.
+  readonly updateCooldownMs?: number;
+  readonly failureEscalationThreshold?: number;
+  readonly now?: () => number;
 }
 
 export interface SetupProcess {
@@ -184,8 +232,19 @@ const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
 // A dropped connection should not cost a whole check interval.
 const RETRY_DELAY_MS = 5 * 60_000;
+export const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
+const DOWNLOAD_RETRY_COUNT = 2;
+const DOWNLOAD_RETRY_DELAY_MS = 1_500;
+const PROGRESS_THROTTLE_MS = 250;
+const SPEED_MIN_SAMPLE_MS = 100;
+const SPEED_EMA_ALPHA = 0.3;
+const RESUMABLE_PART_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\.[0-9a-f]{12}\.part$/;
+const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const CLEANUP_DELAY_MS = 60_000;
 const POST_BUSY_CLEANUP_DELAY_MS = 5_000;
+export const DEFAULT_IDLE_INSTALL_DEBOUNCE_MS = 10_000;
+const VOICE_RECHECK_MIN_MS = 10;
 const STAGED_PREFIX = ".LingerX-update-";
 const OLD_PREFIX = ".LingerX-old-";
 const LEGACY_STAGED_PREFIX = ".Linger-update-";
@@ -206,6 +265,211 @@ const FORBIDDEN_MANIFEST_KEYS = new Set([
 ]);
 
 export class UpdateError extends Error {}
+
+class DownloadCanceledError extends Error {
+  constructor() {
+    super("Update download canceled");
+  }
+}
+
+class DownloadTimeoutError extends Error {}
+
+class DownloadIntegrityError extends UpdateError {}
+
+class DownloadHttpStatusError extends UpdateError {
+  readonly retryable: boolean;
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.retryable = retryable;
+  }
+}
+
+class RestartFromZeroError extends Error {
+  constructor(reason: string) {
+    super(reason);
+  }
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function isRetryableDownloadError(error: unknown): boolean {
+  if (
+    error instanceof DownloadCanceledError ||
+    error instanceof DownloadIntegrityError ||
+    error instanceof RestartFromZeroError
+  ) {
+    return false;
+  }
+  if (error instanceof DownloadHttpStatusError) return error.retryable;
+  if (error instanceof DownloadTimeoutError) return true;
+  if (error instanceof UpdateError || error instanceof ManifestError) {
+    return false;
+  }
+  return true;
+}
+
+function abortReasonToError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+}
+
+function resumablePartPath(file: string, pkg: UpdatePackage): string {
+  return `${file}.${pkg.sha256.slice(0, 12)}.part`;
+}
+
+function parseContentRange(
+  header: string | null,
+):
+  | { readonly start: number; readonly end: number; readonly total: number }
+  | undefined {
+  if (!header) return undefined;
+  const match = CONTENT_RANGE_RE.exec(header.trim());
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = Number(match[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start < 0 ||
+    end < start ||
+    total <= end
+  ) {
+    return undefined;
+  }
+  return { start, end, total };
+}
+
+function writeExclusiveNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return (
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow
+  );
+}
+
+function writeAppendNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow;
+}
+
+async function seedHashFromRegularFileNoFollow(
+  filePath: string,
+  expectedSize: number,
+  expectedUid: number | undefined,
+  signal?: AbortSignal,
+): Promise<Hash | undefined> {
+  const handle = await open(filePath, readOnlyNoFollowFlags());
+  try {
+    const fdInfo = await handle.stat();
+    if (!fdInfo.isFile() || fdInfo.size !== expectedSize) return undefined;
+    if (process.platform !== "win32") {
+      if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
+        return undefined;
+      }
+      if ((fdInfo.mode & 0o077) !== 0) {
+        return undefined;
+      }
+    }
+    const hash = createHash("sha256");
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > expectedSize) return undefined;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return total === expectedSize ? hash : undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function delayWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw abortReasonToError(signal);
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(abortReasonToError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function raceWithSignalAndTimeout<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  timeoutLabel: string,
+  onTimeout: () => void,
+  onAbandonedResolve?: (value: T) => void,
+): Promise<T> {
+  if (signal?.aborted) {
+    void promise.then(
+      (value) => onAbandonedResolve?.(value),
+      () => undefined,
+    );
+    throw abortReasonToError(signal);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = signal
+      ? () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(abortReasonToError(signal));
+        }
+      : undefined;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onTimeout();
+      reject(new DownloadTimeoutError(`${timeoutLabel} timed out`));
+    }, timeoutMs);
+    timer.unref?.();
+    if (signal && onAbort) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    promise.then(
+      (value) => {
+        if (settled) {
+          onAbandonedResolve?.(value);
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
 
 export type VerifyMacAppSignature = (
   stagedApp: string,
@@ -1202,18 +1466,27 @@ export class UpdaterModule implements Module {
   #cleanupRunning = false;
   #checking: Promise<void> | undefined;
   #checkAbort: AbortController | undefined;
+  #activeCheckAbort: AbortController | undefined;
+  #activePartFile: string | undefined;
+  #checkRunId = 0;
+  #lastKnownVersion: string | undefined;
   #prepareAbort: AbortController | undefined;
   #generation = 0;
   #stopped = false;
   #consecutiveCheckFailures = 0;
   #lastCheckFailure: string | undefined;
+  #escalatedCheckFailure: string | undefined;
   #suppressedCheckFailures = 0;
   #allowPreserveStaged = true;
   #preservedStaged = false;
   readonly #activePaths = new Set<string>();
   readonly #announced = new Set<string>();
+  readonly #autoInstallDismissedVersions = new Set<string>();
   readonly #unsubscribe: (() => void)[] = [];
   #waitOff: (() => void) | undefined;
+  #idleDebounceTimer: NodeJS.Timeout | undefined;
+  #waitingSource: "auto" | "manual" | undefined;
+  #cooldownTimer: NodeJS.Timeout | undefined;
 
   constructor(options: UpdaterOptions) {
     this.#options = options;
@@ -1225,6 +1498,10 @@ export class UpdaterModule implements Module {
     if (this.#state.kind === "checking" || this.#state.kind === "downloading") {
       this.#state = { kind: "idle" };
     }
+    this.#activeCheckAbort?.abort();
+    this.#activeCheckAbort = undefined;
+    this.#activePartFile = undefined;
+    this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = new AbortController();
     const generation = ++this.#generation;
@@ -1232,10 +1509,14 @@ export class UpdaterModule implements Module {
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
     this.#allowPreserveStaged = true;
     this.#preservedStaged = false;
+    this.#clearWaitState();
     if (!this.#cleanupRunning) this.#cleanupOnce = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
+    this.#recordPostRestartRecovery(ctx);
     if (!this.#options.install) return;
     const fallbackDelay = Math.max(
       0,
@@ -1260,10 +1541,10 @@ export class UpdaterModule implements Module {
       if (this.#generation !== generation) return;
       this.#timer = setTimeout(() => {
         if (this.#generation !== generation) return;
-        void this.check().finally(() => {
+        void this.#runCheck(true).finally(() => {
           if (this.#generation !== generation) return;
           schedule(
-            this.#state.kind === "failed"
+            this.#state.kind === "failed" || this.#consecutiveCheckFailures > 0
               ? this.#nextRetryDelayMs()
               : (this.#options.checkIntervalMs ?? CHECK_INTERVAL_MS),
           );
@@ -1271,7 +1552,19 @@ export class UpdaterModule implements Module {
       }, delay);
       this.#timer.unref?.();
     };
-    schedule(this.#options.checkDelayMs ?? CHECK_DELAY_MS);
+    const baseDelay = this.#options.checkDelayMs ?? CHECK_DELAY_MS;
+    const remainingCooldown = this.#remainingCooldownMs();
+    const initialDelay = Math.max(baseDelay, remainingCooldown);
+    if (remainingCooldown > baseDelay) {
+      const last = ctx.config.get().lastUpdateInstall;
+      ctx.log.info("update.check_deferred_cooldown", {
+        ...(last ? { last_version: last.version } : {}),
+        remaining_ms: remainingCooldown,
+        delay_ms: initialDelay,
+        cooldown_ms: this.#cooldownMs(),
+      });
+    }
+    schedule(initialDelay);
   }
 
   async stop(): Promise<void> {
@@ -1281,16 +1574,41 @@ export class UpdaterModule implements Module {
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
+    this.#activeCheckAbort?.abort();
+    this.#activeCheckAbort = undefined;
+    this.#activePartFile = undefined;
+    this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = undefined;
     this.#prepareAbort?.abort();
     this.#prepareAbort = undefined;
     this.#checking = undefined;
-    this.#clearWaitListener();
+    this.#clearWaitState();
     for (const off of this.#unsubscribe.splice(0)) off();
   }
 
+  #isAutoInstallEnabled(): boolean {
+    if (!this.#ctx) return true;
+    return isAutoInstallUpdatesWhenIdle(this.#ctx.config.get());
+  }
+
+  #idleDebounceMs(): number {
+    const raw = this.#options.idleDebounceMs;
+    return raw !== undefined && Number.isFinite(raw)
+      ? Math.max(0, raw)
+      : DEFAULT_IDLE_INSTALL_DEBOUNCE_MS;
+  }
+
+  #clearIdleDebounceTimer(): void {
+    clearTimeout(this.#idleDebounceTimer);
+    this.#idleDebounceTimer = undefined;
+  }
+
   #clearWaitListener(): void {
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
     const off = this.#waitOff;
     if (!off) return;
     this.#waitOff = undefined;
@@ -1299,12 +1617,179 @@ export class UpdaterModule implements Module {
     if (index >= 0) this.#unsubscribe.splice(index, 1);
   }
 
+  #clearWaitState(): void {
+    this.#clearWaitListener();
+    this.#clearIdleDebounceTimer();
+    this.#waitingSource = undefined;
+  }
+
+  #scheduleIdleInstall(version: string, delayOverrideMs?: number): void {
+    this.#clearIdleDebounceTimer();
+    if (this.#stopped || !this.#ctx) return;
+    const generation = this.#generation;
+    const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
+    this.#idleDebounceTimer = setTimeout(() => {
+      this.#idleDebounceTimer = undefined;
+      void this.#tryFinishIdleWait(generation, version);
+    }, delayMs);
+    this.#idleDebounceTimer.unref?.();
+  }
+
+  async #tryFinishIdleWait(generation: number, version: string): Promise<void> {
+    if (
+      this.#stopped ||
+      !this.#ctx ||
+      this.#generation !== generation ||
+      this.#state.kind !== "waiting" ||
+      this.#state.version !== version
+    ) {
+      return;
+    }
+    if (this.#waitingSource === "auto" && !this.#isAutoInstallEnabled()) {
+      this.#clearWaitState();
+      this.#setState({ kind: "ready", version });
+      return;
+    }
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    if (runtime.running() > 0) return;
+    if (this.#options.isVoiceIdle) {
+      const voiceIdle = await Promise.resolve(this.#options.isVoiceIdle())
+        .then(Boolean)
+        .catch(() => false);
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (this.#waitingSource === "auto" && !this.#isAutoInstallEnabled()) {
+        this.#clearWaitState();
+        this.#setState({ kind: "ready", version });
+        return;
+      }
+      if (runtime.running() > 0) return;
+      if (!voiceIdle) {
+        this.#scheduleIdleInstall(
+          version,
+          Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+        );
+        return;
+      }
+    }
+    if (this.#waitingSource === "auto") {
+      const remainingCooldownMs = this.#remainingCooldownMs();
+      if (remainingCooldownMs > 0) {
+        const last = this.#ctx.config.get().lastUpdateInstall;
+        this.#ctx.log.info("update.install_deferred_cooldown", {
+          version,
+          ...(last ? { last_version: last.version } : {}),
+          remaining_ms: remainingCooldownMs,
+          cooldown_ms: this.#cooldownMs(),
+          running: runtime.running(),
+          forced: false,
+        });
+        this.#scheduleIdleInstall(version, remainingCooldownMs);
+        return;
+      }
+    }
+    await this.#executeInstall(version, false);
+  }
+
+  #enterWaiting(version: string, source: "auto" | "manual"): void {
+    if (this.#stopped || !this.#ctx) return;
+    this.#prepareAbort?.abort();
+    this.#clearWaitListener();
+    this.#clearIdleDebounceTimer();
+    this.#waitingSource = source;
+    if (this.#state.kind !== "waiting" || this.#state.version !== version) {
+      this.#setState({ kind: "waiting", version });
+    }
+    const off = this.#ctx.bus.on("runtime.activity", (running) => {
+      if (
+        this.#stopped ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (running > 0) {
+        this.#clearIdleDebounceTimer();
+        return;
+      }
+      this.#scheduleIdleInstall(version);
+    });
+    this.#waitOff = off;
+    this.#unsubscribe.push(off);
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    if (runtime.running() === 0) {
+      this.#scheduleIdleInstall(version);
+    }
+  }
+
   // Cancels a deferred "waiting for tasks" update and returns to "ready" so
   // the user can choose to update later or force-install immediately.
   cancelWait(): void {
     if (this.#stopped || this.#state.kind !== "waiting") return;
-    this.#clearWaitListener();
-    this.#setState({ kind: "ready", version: this.#state.version });
+    const version = this.#state.version;
+    this.#autoInstallDismissedVersions.add(version);
+    this.#clearWaitState();
+    this.#setState({ kind: "ready", version });
+  }
+
+  // Reacts live when the user toggles `autoInstallUpdatesWhenIdle` in Settings.
+  onAutoInstallPreferenceChanged(enabled: boolean): void {
+    if (this.#stopped || !this.#ctx) return;
+    if (enabled) {
+      this.#autoInstallDismissedVersions.clear();
+      if (this.#state.kind === "ready") {
+        const version = this.#state.version;
+        const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+        this.#ctx.log.info("update.auto_install_waiting", {
+          version,
+          running: runtime.running(),
+          debounce_ms: this.#idleDebounceMs(),
+        });
+        this.#enterWaiting(version, "auto");
+      }
+      return;
+    }
+    if (this.#state.kind === "waiting" && this.#waitingSource === "auto") {
+      const version = this.#state.version;
+      this.#clearWaitState();
+      this.#setState({ kind: "ready", version });
+    }
+  }
+
+  // Cancels an active update check or download, deletes its partial download
+  // file, and returns to "idle". Idempotent when no check/download is active.
+  async cancelDownload(): Promise<void> {
+    if (this.#stopped) return;
+    if (this.#state.kind !== "downloading" && this.#state.kind !== "checking") {
+      return;
+    }
+    const canceledRunId = ++this.#checkRunId;
+    const partFile = this.#activePartFile;
+    const activeAbort = this.#activeCheckAbort;
+    const pending = this.#checking;
+    this.#activePartFile = undefined;
+    this.#activeCheckAbort = undefined;
+    this.#checking = undefined;
+    activeAbort?.abort(new DownloadCanceledError());
+    this.#prepareAbort?.abort();
+    this.#setState({ kind: "idle" });
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
+    if (
+      partFile &&
+      this.#checkRunId === canceledRunId &&
+      this.#activePartFile !== partFile
+    ) {
+      await rm(partFile, this.#rmOptions()).catch(() => undefined);
+    }
   }
 
   state(): UpdateState {
@@ -1312,33 +1797,48 @@ export class UpdaterModule implements Module {
   }
 
   // Fetches and verifies the manifest, then downloads a newer package. Only
-  // one check runs at a time; a downloaded update is not checked again.
+  // one check runs at a time. When an update is already staged (`ready`), a
+  // background re-check still inspects the feed so users who delay restarting
+  // jump straight to the newest release without losing the staged build.
   check(): Promise<void> {
+    return this.#runCheck(false);
+  }
+
+  #runCheck(background: boolean): Promise<void> {
     if (!this.#options.install || this.#stopped) return Promise.resolve();
+    if (this.#checking) return this.#checking;
     const state = this.#state;
     const settled =
       state.kind === "idle" ||
       state.kind === "failed" ||
-      state.kind === "available";
-    if (!settled) return this.#checking ?? Promise.resolve();
-    const pending = this.#check().finally(() => {
+      state.kind === "available" ||
+      state.kind === "ready";
+    if (!settled) return Promise.resolve();
+    const pending = this.#check(background).finally(() => {
       if (this.#checking === pending) this.#checking = undefined;
     });
     this.#checking = pending;
     return pending;
   }
 
-  // Opens the Shell download page for `minShellVersion` when the V2
-  // BundleUpdater reports a newer Shell is required and the Shell updater
-  // does not yet have an actionable installer available/staged.
-  async openDownloadPage(minShellVersion: string): Promise<void> {
-    if (!isValidVersion(minShellVersion)) {
+  // Opens the Shell download page for `minShellVersion` (or the active / last
+  // known update version, falling back to `<feed>/latest`) after validating the
+  // version and feed URL.
+  async openDownloadPage(minShellVersion?: string): Promise<void> {
+    if (minShellVersion !== undefined && !isValidVersion(minShellVersion)) {
       throw new UpdateError("Invalid minimum shell version");
     }
+    const resolvedVersion =
+      minShellVersion ?? this.#currentDownloadPageVersion();
     const feed =
       configuredUpdateFeedUrl(this.#ctx?.config.get() ?? {}) ??
       DEFAULT_FEED_URL;
-    const pageUrl = new URL(releasePageUrl(feed, minShellVersion));
+    const feedBase = feed.endsWith("/") ? feed : `${feed}/`;
+    const targetUrl =
+      resolvedVersion && isValidVersion(resolvedVersion)
+        ? releasePageUrl(feed, resolvedVersion)
+        : new URL("latest", feedBase).toString();
+    const pageUrl = new URL(targetUrl);
     if (
       !isAllowedUpdateFeedUrl(pageUrl, {
         allowLoopback: allowLoopbackUpdateFeed(),
@@ -1349,10 +1849,17 @@ export class UpdaterModule implements Module {
     await this.#options.openExternal(pageUrl.toString());
   }
 
-  // "Restart to Update" or "Download". With tasks running, the restart
+  #currentDownloadPageVersion(): string | undefined {
+    const state = this.#state;
+    if ("version" in state) return state.version;
+    return this.#lastKnownVersion;
+  }
+
+  // "Restart to Update" or "Download". With tasks or voice active, the restart
   // waits for them unless `options.force` is set, in which case running tasks
-  // are stopped first and the update installs immediately.
-  async install(options?: { readonly force?: boolean }): Promise<void> {
+  // are stopped first and the update installs immediately (subject to the
+  // post-install cooldown window unless explicitly triggered by the user).
+  async install(options?: InstallUpdateOptions): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
     const state = this.#state;
     if (state.kind === "available") {
@@ -1361,46 +1868,120 @@ export class UpdaterModule implements Module {
     }
     if (state.kind !== "ready" && state.kind !== "waiting") return;
     const force = options?.force === true;
+    const version = state.version;
+    this.#autoInstallDismissedVersions.delete(version);
+    const userInitiated = options?.userInitiated === true;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (runtime.running() > 0 && !force) {
-      if (state.kind === "waiting") return;
-      this.#setState({ kind: "waiting", version: state.version });
-      const off = this.#ctx.bus.on("runtime.activity", (running) => {
-        if (running !== 0) return;
-        this.#clearWaitListener();
-        void this.install();
-      });
-      this.#waitOff = off;
-      this.#unsubscribe.push(off);
-      return;
+    const remainingCooldownMs = this.#remainingCooldownMs();
+    if (remainingCooldownMs > 0) {
+      const last = this.#ctx.config.get().lastUpdateInstall;
+      if (force && userInitiated) {
+        this.#ctx.log.info("update.cooldown_bypassed_by_user", {
+          version,
+          ...(last ? { last_version: last.version } : {}),
+          remaining_ms: remainingCooldownMs,
+          running: runtime.running(),
+        });
+      } else if (force || !userInitiated) {
+        this.#ctx.log.info("update.install_deferred_cooldown", {
+          version,
+          ...(last ? { last_version: last.version } : {}),
+          remaining_ms: remainingCooldownMs,
+          cooldown_ms: this.#cooldownMs(),
+          running: runtime.running(),
+          forced: force,
+        });
+        this.#deferUntilCooldown(version, remainingCooldownMs);
+        return;
+      }
     }
-    this.#clearWaitListener();
-    this.#setState({ kind: "installing", version: state.version });
+    if (!force) {
+      const voiceBusy = this.#options.isVoiceIdle
+        ? !(await Promise.resolve(this.#options.isVoiceIdle())
+            .then(Boolean)
+            .catch(() => false))
+        : false;
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        (this.#state.kind !== "ready" && this.#state.kind !== "waiting")
+      ) {
+        return;
+      }
+      if (runtime.running() > 0 || voiceBusy) {
+        if (this.#state.kind === "waiting") {
+          this.#waitingSource = "manual";
+          if (
+            runtime.running() === 0 &&
+            voiceBusy &&
+            !this.#idleDebounceTimer
+          ) {
+            this.#scheduleIdleInstall(
+              version,
+              Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+            );
+          }
+          return;
+        }
+        this.#enterWaiting(version, "manual");
+        if (runtime.running() === 0 && voiceBusy && !this.#idleDebounceTimer) {
+          this.#scheduleIdleInstall(
+            version,
+            Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+          );
+        }
+        return;
+      }
+    }
+    await this.#executeInstall(version, force);
+  }
+
+  async #executeInstall(version: string, force: boolean): Promise<void> {
+    if (this.#stopped || !this.#ctx) return;
+    if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    this.#prepareAbort?.abort();
+    this.#clearWaitState();
+    this.#setState({ kind: "installing", version });
     this.#ctx.log.info("update.installing", {
-      version: state.version,
+      version,
+      reason: "update_install",
       ...(force ? { forced: true } : {}),
     });
+    let interruptedRuns = 0;
     if (force && runtime.running() > 0 && this.#options.stopTasksBeforeUpdate) {
+      const runningCount = runtime.running();
       this.#ctx.log.info("update.stopping_tasks_for_force_install", {
-        version: state.version,
-        running: runtime.running(),
+        version,
+        running: runningCount,
+        reason: "update_install",
       });
-      await this.#options.stopTasksBeforeUpdate().catch((error) => {
-        this.#ctx?.log.warn("update.stop_tasks_before_update_failed", {
-          error: String(error),
+      const stopResult = await this.#options
+        .stopTasksBeforeUpdate()
+        .catch((error) => {
+          this.#ctx?.log.warn("update.stop_tasks_before_update_failed", {
+            error: String(error),
+          });
+          return undefined;
         });
-      });
+      interruptedRuns = Math.max(
+        runningCount,
+        stopResult?.runsCancelRequested ?? 0,
+      );
       if (this.#stopped) return;
     }
     try {
       if (this.#staged?.mode === "windows-archive") {
         await this.#runWindowsArchiveApply();
+        this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.quit();
       } else if (this.#options.install?.kind === "windows-setup") {
         await this.#runSetup();
+        this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.quit();
       } else {
         await this.#swap();
+        this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.restart();
       }
     } catch (error) {
@@ -1408,28 +1989,67 @@ export class UpdaterModule implements Module {
     }
   }
 
-  async #check(): Promise<void> {
+  async #check(background: boolean): Promise<void> {
     const generation = this.#generation;
-    const signal = this.#checkAbort?.signal;
+    const runId = ++this.#checkRunId;
+    const parentSignal = this.#checkAbort?.signal;
+    if (parentSignal?.aborted) return;
+    const runAbort = new AbortController();
+    this.#activeCheckAbort = runAbort;
+    const forwardParentAbort = (): void => {
+      runAbort.abort(parentSignal?.reason);
+    };
+    parentSignal?.addEventListener("abort", forwardParentAbort, { once: true });
+    const signal = runAbort.signal;
+    const isCurrent = (): boolean =>
+      this.#generation === generation &&
+      this.#checkRunId === runId &&
+      !signal.aborted;
     const ctx = this.#ctx!;
     const install = this.#options.install!;
     const feed = ctx.config.get().updateFeedUrl ?? DEFAULT_FEED_URL;
-    this.#setState({ kind: "checking" });
+    const sanitizedFeed = sanitizeDiagnosticUrl(feed);
+    ctx.log.info("update.check_started", {
+      feed: sanitizedFeed?.url ?? feed,
+      ...(sanitizedFeed?.host ? { host: sanitizedFeed.host } : {}),
+      current_version: this.#options.version,
+    });
+    let priorStaged = this.#state.kind === "ready" ? this.#staged : undefined;
+    const installTookOver = (): boolean =>
+      priorStaged !== undefined &&
+      (this.#state.kind !== "ready" || this.#staged !== priorStaged);
+    const keepPriorReady = (): boolean =>
+      priorStaged !== undefined &&
+      this.#state.kind === "ready" &&
+      this.#staged === priorStaged;
+    // Periodic polls keep an available shell update steady instead of
+    // flickering through transient `checking` while refreshing the manifest.
+    if (!priorStaged && !(background && this.#state.kind === "available")) {
+      this.#setState({ kind: "checking" });
+    }
+    let manifestTargetUrl: URL | undefined;
     try {
       const feedUrl = new URL(feed);
       if (!isAllowedUpdateFeedUrl(feedUrl))
         throw new UpdateError("The update feed must use https");
       const urls = feedUrls(feed);
+      manifestTargetUrl = urls.manifest;
       const [bytes, signature] = await Promise.all([
         this.#get(urls.manifest, MAX_MANIFEST_BYTES, signal),
         this.#get(urls.signature, MAX_SIGNATURE_BYTES, signal),
       ]);
-      if (this.#generation !== generation || signal?.aborted) return;
+      if (!isCurrent() || installTookOver()) return;
       // The newest release was published without a manifest: nothing to
-      // offer until one is.
+      // offer until one is. Keep an already verified staged update intact so a
+      // transient upload gap does not discard a ready restart.
       if (!bytes || !signature) {
         this.#clearCheckFailures();
         ctx.log.info("update.no_manifest", { feed });
+        if (keepPriorReady() && (await this.#stagedExists(priorStaged!))) {
+          return;
+        }
+        if (!isCurrent() || installTookOver()) return;
+        this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
       }
@@ -1452,10 +2072,26 @@ export class UpdaterModule implements Module {
             )
           : undefined;
       const selectedPkg = archivePkg ?? pkg;
+      if (priorStaged) {
+        const stillPresent = await this.#stagedExists(priorStaged);
+        if (!isCurrent() || installTookOver()) return;
+        if (!stillPresent) {
+          this.#staged = undefined;
+          priorStaged = undefined;
+          this.#setState({ kind: "checking" });
+        } else if (
+          !selectedPkg ||
+          compareVersions(manifest.version, priorStaged.version) <= 0
+        ) {
+          this.#clearCheckFailures();
+          return;
+        }
+      }
       if (
         compareVersions(manifest.version, this.#options.version) <= 0 ||
         !selectedPkg
       ) {
+        this.#lastKnownVersion = undefined;
         this.#allowPreserveStaged = false;
         this.#clearCheckFailures();
         this.#setState({ kind: "idle" });
@@ -1466,26 +2102,37 @@ export class UpdaterModule implements Module {
         return;
       }
       const version = manifest.version;
+      this.#lastKnownVersion = version;
       if (install.kind === "download") {
         this.#clearCheckFailures();
+        const url = releasePageUrl(feed, version);
+        if (
+          this.#state.kind === "available" &&
+          this.#state.version === version &&
+          this.#state.url === url
+        ) {
+          return;
+        }
         ctx.log.info("update.available", { version });
         this.#announce({
           kind: "available",
           version,
-          url: releasePageUrl(feed, version),
+          url,
         });
         return;
       }
-      if (this.#generation !== generation) return;
+      if (!isCurrent() || installTookOver()) return;
       if (install.kind === "app-bundle") {
         await access(path.dirname(install.appBundle), fsConstants.W_OK);
-        if (this.#generation !== generation) return;
+        if (!isCurrent() || installTookOver()) return;
       }
       const checkActiveUntrackers: (() => void)[] = [];
       const trackCheckPath = (target: string): void => {
         checkActiveUntrackers.push(this.#trackActivePath(target));
       };
       let staged: StagedUpdate | undefined;
+      let replaced: StagedUpdate | undefined;
+      let committed = false;
       try {
         if (install.kind === "app-bundle") {
           const reusedPath = await this.#findReusableStagedAppBundle(
@@ -1493,11 +2140,11 @@ export class UpdaterModule implements Module {
             version,
             selectedPkg,
           );
-          if (this.#generation !== generation) return;
+          if (!isCurrent() || installTookOver()) return;
           if (reusedPath) {
             trackCheckPath(path.dirname(reusedPath));
             await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-            if (this.#generation !== generation) return;
+            if (!isCurrent() || installTookOver()) return;
             ctx.log.info("update.reused_staged", { version });
             staged = {
               mode: "app-bundle",
@@ -1508,21 +2155,58 @@ export class UpdaterModule implements Module {
           }
         }
         if (!staged) {
-          this.#setState({ kind: "downloading", version });
-          await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-          if (this.#generation !== generation) return;
-          const file = path.join(
+          let file = path.join(
             this.#options.downloadDirectory,
             selectedPkg.file,
           );
+          if (
+            priorStaged &&
+            this.#normalizeCleanupPath(file) ===
+              this.#normalizeCleanupPath(priorStaged.path)
+          ) {
+            file = path.join(
+              this.#options.downloadDirectory,
+              `${version}-${selectedPkg.file}`,
+            );
+          }
+          const partFile = resumablePartPath(file, selectedPkg);
+          // Track the deterministic .part before cleanup so a resumable partial
+          // download for this exact checksum survives while stale releases'
+          // partial files are swept.
           trackCheckPath(file);
+          trackCheckPath(partFile);
+          const pkgDownloadUrl = packageUrl(feed, version, selectedPkg.file);
+          const sanitizedPkgUrl = sanitizeDiagnosticUrl(pkgDownloadUrl);
+          const downloadStartedAt = this.#now();
+          ctx.log.info("update.download_started", {
+            version,
+            ...(sanitizedPkgUrl
+              ? { url: sanitizedPkgUrl.url, host: sanitizedPkgUrl.host }
+              : {}),
+            bytes_total: selectedPkg.size,
+          });
+          if (!priorStaged) {
+            this.#setState({ kind: "downloading", version });
+          }
+          await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+          if (!isCurrent() || installTookOver()) return;
           await this.#download(
-            packageUrl(feed, version, selectedPkg.file),
+            pkgDownloadUrl,
             file,
+            partFile,
             selectedPkg,
+            version,
+            generation,
+            runId,
             signal,
+            !priorStaged,
           );
-          if (this.#generation !== generation || signal?.aborted) {
+          ctx.log.info("update.download_completed", {
+            version,
+            bytes_total: selectedPkg.size,
+            duration_ms: Math.max(0, this.#now() - downloadStartedAt),
+          });
+          if (!isCurrent() || installTookOver()) {
             await rm(file, this.#rmOptions()).catch(() => undefined);
             return;
           }
@@ -1578,44 +2262,71 @@ export class UpdaterModule implements Module {
             };
           }
         }
-        if (this.#generation !== generation) return;
+        if (!isCurrent() || installTookOver()) return;
+        if (
+          (staged.mode === "app-bundle" || staged.mode === "windows-archive") &&
+          this.#options.prepareUpdate
+        ) {
+          this.#prepareAbort?.abort();
+          const prepareAbort = new AbortController();
+          this.#prepareAbort = prepareAbort;
+          try {
+            await this.#options.prepareUpdate(staged.path, prepareAbort.signal);
+          } catch (error) {
+            if (!prepareAbort.signal.aborted)
+              ctx.log.warn("update.prepare_failed", {
+                version,
+                error: String(error),
+              });
+          } finally {
+            if (this.#prepareAbort === prepareAbort)
+              this.#prepareAbort = undefined;
+          }
+          if (!isCurrent() || prepareAbort.signal.aborted || installTookOver())
+            return;
+        }
+        replaced = priorStaged;
         this.#staged = staged;
+        committed = true;
       } finally {
+        if (staged && !committed) {
+          await this.#removeStaged(staged, this.#staged);
+        }
         for (const untrack of checkActiveUntrackers) untrack();
       }
-      if (
-        (staged.mode === "app-bundle" || staged.mode === "windows-archive") &&
-        this.#options.prepareUpdate &&
-        this.#staged
-      ) {
-        this.#prepareAbort?.abort();
-        const prepareAbort = new AbortController();
-        this.#prepareAbort = prepareAbort;
-        try {
-          await this.#options.prepareUpdate(
-            this.#staged.path,
-            prepareAbort.signal,
-          );
-        } catch (error) {
-          if (!prepareAbort.signal.aborted)
-            ctx.log.warn("update.prepare_failed", {
-              version,
-              error: String(error),
-            });
-        } finally {
-          if (this.#prepareAbort === prepareAbort)
-            this.#prepareAbort = undefined;
-        }
-        if (this.#generation !== generation || prepareAbort.signal.aborted)
-          return;
-      }
       this.#clearCheckFailures();
-      ctx.log.info("update.ready", { version });
+      ctx.log.info(
+        "update.ready",
+        replaced
+          ? { version, replaced_version: replaced.version }
+          : { version },
+      );
       this.#announce({ kind: "ready", version });
+      if (replaced) {
+        await this.#removeStaged(replaced, staged);
+      }
+      if (
+        !this.#stopped &&
+        this.#generation === generation &&
+        this.#state.kind === "ready" &&
+        this.#state.version === version &&
+        this.#isAutoInstallEnabled() &&
+        !this.#autoInstallDismissedVersions.has(version)
+      ) {
+        const runtime = ctx.get<ComputerDaemonModule>("ComputerDaemon");
+        ctx.log.info("update.auto_install_waiting", {
+          version,
+          running: runtime.running(),
+          debounce_ms: this.#idleDebounceMs(),
+        });
+        this.#enterWaiting(version, "auto");
+      }
     } catch (error) {
-      if (this.#generation !== generation || signal?.aborted) {
+      if (installTookOver()) return;
+      if (!isCurrent()) {
         if (
           this.#generation === generation &&
+          this.#checkRunId === runId &&
           (this.#state.kind === "checking" ||
             this.#state.kind === "downloading")
         ) {
@@ -1623,8 +2334,58 @@ export class UpdaterModule implements Module {
         }
         return;
       }
-      this.#failCheck(error);
+      this.#failCheck(error, manifestTargetUrl, keepPriorReady());
+    } finally {
+      parentSignal?.removeEventListener("abort", forwardParentAbort);
+      if (this.#activeCheckAbort === runAbort) {
+        this.#activeCheckAbort = undefined;
+      }
     }
+  }
+
+  #downloadIdleTimeoutMs(): number {
+    const raw = this.#options.downloadIdleTimeoutMs;
+    if (raw === undefined) return DEFAULT_UPDATE_IDLE_TIMEOUT_MS;
+    return Number.isFinite(raw) && raw > 0
+      ? Math.max(1, Math.floor(raw))
+      : DEFAULT_UPDATE_IDLE_TIMEOUT_MS;
+  }
+
+  async #fetchResponse(
+    url: URL,
+    options: {
+      readonly signal?: AbortSignal;
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly idleTimeoutMs?: number;
+      readonly onTimeout?: () => void;
+    } = {},
+  ): Promise<Response> {
+    const idleTimeoutMs =
+      options.idleTimeoutMs ?? this.#downloadIdleTimeoutMs();
+    if (!this.#options.fetch) {
+      return updateFetch(url, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.headers ? { headers: options.headers } : {}),
+        idleTimeoutMs,
+      });
+    }
+    if (options.signal?.aborted) {
+      throw abortReasonToError(options.signal);
+    }
+    const init: RequestInit = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.headers ? { headers: options.headers } : {}),
+    };
+    return raceWithSignalAndTimeout(
+      this.#options.fetch(url, init),
+      options.signal,
+      idleTimeoutMs,
+      url.pathname,
+      () => options.onTimeout?.(),
+      (lateResponse) => {
+        void lateResponse.body?.cancel().catch(() => undefined);
+      },
+    );
   }
 
   // Follows redirects: GitHub sends release files from another host. The
@@ -1635,18 +2396,42 @@ export class UpdaterModule implements Module {
     maxBytes: number,
     signal?: AbortSignal,
   ): Promise<Buffer | undefined> {
-    const response = this.#options.fetch
-      ? await this.#options.fetch(url)
-      : await updateFetch(url, signal ? { signal } : undefined);
-    if (response.status === 404) {
-      await response.body?.cancel().catch(() => undefined);
-      return undefined;
+    const reqAbort = new AbortController();
+    const forwardAbort = (): void => {
+      reqAbort.abort(signal?.reason);
+    };
+    if (signal?.aborted) throw abortReasonToError(signal);
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+    try {
+      const response = await this.#fetchResponse(url, {
+        signal: reqAbort.signal,
+        onTimeout: () =>
+          reqAbort.abort(new DownloadTimeoutError(`${url.pathname} timed out`)),
+      });
+      if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new UpdateFetchError(
+          `${url.pathname} returned ${response.status}`,
+          {
+            url,
+            ...(response.url ? { finalUrl: response.url } : {}),
+            httpStatus: response.status,
+          },
+        );
+      }
+      return await readBoundedResponseBytes(
+        response,
+        maxBytes,
+        url.pathname,
+        reqAbort.signal,
+      );
+    } finally {
+      signal?.removeEventListener("abort", forwardAbort);
     }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new UpdateError(`${url.pathname} returned ${response.status}`);
-    }
-    return readBoundedResponseBytes(response, maxBytes, url.pathname, signal);
   }
 
   async #ensureSafeDownloadDirectory(): Promise<void> {
@@ -1683,54 +2468,391 @@ export class UpdaterModule implements Module {
     }
   }
 
-  // Streams to an exclusive temporary file while hashing, then atomically
-  // renames into place; a mismatch deletes the partial file without ever
-  // following a symlink at `file`.
+  async #inspectExistingPart(
+    partFile: string,
+    pkg: UpdatePackage,
+  ): Promise<
+    | { readonly kind: "none" }
+    | { readonly kind: "complete" }
+    | { readonly kind: "partial"; readonly size: number }
+  > {
+    const info = await lstat(partFile).catch(() => undefined);
+    if (!info) return { kind: "none" };
+    if (info.isSymbolicLink() || !info.isFile()) {
+      await rm(partFile, this.#rmOptions(info.isDirectory())).catch(
+        () => undefined,
+      );
+      throw new DownloadIntegrityError(
+        "Update partial file is not a regular file",
+      );
+    }
+    if (process.platform !== "win32") {
+      const uid = this.#expectedUid();
+      if (uid !== undefined && info.uid !== uid) {
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        throw new DownloadIntegrityError(
+          "Update partial file is not owned by the current user",
+        );
+      }
+      if ((info.mode & 0o077) !== 0) {
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        return { kind: "none" };
+      }
+    }
+    if (info.size <= 0 || info.size > pkg.size) {
+      await rm(partFile, this.#rmOptions()).catch(() => undefined);
+      return { kind: "none" };
+    }
+    if (info.size === pkg.size) {
+      try {
+        const hashed = await sha256RegularFileNoFollow(
+          partFile,
+          this.#expectedUid(),
+        );
+        if (hashed.size === pkg.size && hashed.sha256 === pkg.sha256) {
+          return { kind: "complete" };
+        }
+      } catch {
+        // Re-download from scratch below after deleting the unreadable/invalid file.
+      }
+      await rm(partFile, this.#rmOptions()).catch(() => undefined);
+      return { kind: "none" };
+    }
+    return { kind: "partial", size: info.size };
+  }
+
+  // Streams to a deterministic partial file while hashing, supporting HTTP
+  // Range resume across transient drops and restarts, then atomically renames
+  // into place once full-file size and SHA-256 match. Checksum/size errors,
+  // symlinks, invalid ranges, and explicit cancelDownload() delete the partial
+  // file; transient network/stall errors and stop() retain it for resume.
   async #download(
     url: URL,
     file: string,
+    partFile: string,
     pkg: UpdatePackage,
+    version: string,
+    generation: number,
+    runId: number,
+    signal?: AbortSignal,
+    emitDownloadingState = true,
+  ): Promise<void> {
+    const untrackPart = this.#trackActivePath(partFile);
+    this.#activePartFile = partFile;
+    const throttleMs = Math.max(
+      0,
+      this.#options.progressThrottleMs ?? PROGRESS_THROTTLE_MS,
+    );
+    const maxRetries = Math.max(
+      0,
+      this.#options.downloadRetryCount ?? DOWNLOAD_RETRY_COUNT,
+    );
+    const defaultRetryDelay = Math.min(
+      DOWNLOAD_RETRY_DELAY_MS,
+      Math.max(0, this.#options.retryDelayMs ?? DOWNLOAD_RETRY_DELAY_MS),
+    );
+    const retryDelayBase = Math.max(
+      0,
+      this.#options.downloadRetryDelayMs ?? defaultRetryDelay,
+    );
+    let lastEmitAt: number | undefined;
+    let sampleAt: number | undefined;
+    let sampleBytes = 0;
+    let smoothedSpeed: number | undefined;
+
+    const resetSpeedWindow = (bytesDownloaded: number): void => {
+      sampleAt = Date.now();
+      sampleBytes = bytesDownloaded;
+      smoothedSpeed = undefined;
+    };
+
+    const emitProgress = (bytesDownloaded: number, force: boolean): void => {
+      if (
+        !emitDownloadingState ||
+        this.#generation !== generation ||
+        this.#checkRunId !== runId ||
+        signal?.aborted
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (!force && lastEmitAt !== undefined && now - lastEmitAt < throttleMs) {
+        return;
+      }
+      if (sampleAt !== undefined) {
+        const elapsedMs = now - sampleAt;
+        const deltaBytes = bytesDownloaded - sampleBytes;
+        if (elapsedMs >= SPEED_MIN_SAMPLE_MS && deltaBytes >= 0) {
+          const instant = (deltaBytes * 1000) / elapsedMs;
+          smoothedSpeed =
+            smoothedSpeed === undefined
+              ? instant
+              : smoothedSpeed * (1 - SPEED_EMA_ALPHA) +
+                instant * SPEED_EMA_ALPHA;
+          sampleAt = now;
+          sampleBytes = bytesDownloaded;
+        }
+      }
+      lastEmitAt = now;
+      const bytesPerSecond =
+        smoothedSpeed !== undefined &&
+        Number.isFinite(smoothedSpeed) &&
+        smoothedSpeed >= 1
+          ? Math.round(smoothedSpeed)
+          : undefined;
+      this.#setState({
+        kind: "downloading",
+        version,
+        progress: {
+          bytesDownloaded: Math.min(pkg.size, Math.max(0, bytesDownloaded)),
+          bytesTotal: pkg.size,
+          ...(bytesPerSecond !== undefined ? { bytesPerSecond } : {}),
+        },
+      });
+    };
+
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          for (let restarts = 0; ; restarts += 1) {
+            signal?.throwIfAborted();
+            const hasExistingPart =
+              (await lstat(partFile).catch(() => undefined)) !== undefined;
+            if (hasExistingPart) {
+              await this.#ensureSafeDownloadDirectory();
+            }
+            const existing = hasExistingPart
+              ? await this.#inspectExistingPart(partFile, pkg)
+              : ({ kind: "none" } as const);
+            if (existing.kind === "complete") {
+              emitProgress(pkg.size, true);
+              await rename(partFile, file);
+              return;
+            }
+            const offset = existing.kind === "partial" ? existing.size : 0;
+            try {
+              await this.#downloadAttempt(
+                url,
+                file,
+                partFile,
+                pkg,
+                offset,
+                resetSpeedWindow,
+                emitProgress,
+                signal,
+              );
+              return;
+            } catch (error) {
+              if (error instanceof RestartFromZeroError && restarts < 1) {
+                continue;
+              }
+              throw error;
+            }
+          }
+        } catch (error) {
+          if (
+            signal?.reason instanceof DownloadCanceledError ||
+            error instanceof DownloadCanceledError
+          ) {
+            await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            throw error;
+          }
+          if (
+            !isRetryableDownloadError(error) ||
+            attempt >= maxRetries ||
+            signal?.aborted ||
+            this.#generation !== generation ||
+            this.#checkRunId !== runId
+          ) {
+            throw error;
+          }
+          const retryNumber = attempt + 1;
+          this.#ctx?.log.info("update.download_retry", {
+            version,
+            attempt: retryNumber,
+            max_retries: maxRetries,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          await delayWithSignal(retryDelayBase * retryNumber, signal);
+        }
+      }
+    } finally {
+      if (this.#activePartFile === partFile) {
+        this.#activePartFile = undefined;
+      }
+      untrackPart();
+    }
+  }
+
+  async #downloadAttempt(
+    url: URL,
+    file: string,
+    partFile: string,
+    pkg: UpdatePackage,
+    offset: number,
+    resetSpeedWindow: (bytesDownloaded: number) => void,
+    emitProgress: (bytesDownloaded: number, force: boolean) => void,
     signal?: AbortSignal,
   ): Promise<void> {
-    const response = this.#options.fetch
-      ? await this.#options.fetch(url)
-      : await updateFetch(url, signal ? { signal } : undefined);
-    if (!response.ok || !response.body) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new UpdateError(`${url.pathname} returned ${response.status}`);
-    }
+    const idleTimeoutMs = this.#downloadIdleTimeoutMs();
+    const attemptAbort = new AbortController();
+    const forwardAbort = (): void => {
+      attemptAbort.abort(signal?.reason);
+    };
+    if (signal?.aborted) throw abortReasonToError(signal);
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+
+    let idleTimer: NodeJS.Timeout | undefined;
+    const armIdleTimer = (): void => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        attemptAbort.abort(
+          new DownloadTimeoutError(`${url.pathname} timed out`),
+        );
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+
+    let response: Response | undefined;
+    let fileHandle: FileHandle | undefined;
+    let sink: WriteStream | undefined;
     try {
+      response = await this.#fetchResponse(url, {
+        signal: attemptAbort.signal,
+        ...(offset > 0 ? { headers: { range: `bytes=${offset}-` } } : {}),
+        idleTimeoutMs,
+        onTimeout: () =>
+          attemptAbort.abort(
+            new DownloadTimeoutError(`${url.pathname} timed out`),
+          ),
+      });
+
+      if (offset > 0 && response.status === 416) {
+        await response.body?.cancel().catch(() => undefined);
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        throw new RestartFromZeroError("Range not satisfiable (416)");
+      }
+
+      if (!response.ok || !response.body) {
+        const status = response.status;
+        await response.body?.cancel().catch(() => undefined);
+        throw new DownloadHttpStatusError(
+          `${url.pathname} returned ${status}`,
+          isRetryableHttpStatus(status),
+        );
+      }
+
       await this.#ensureSafeDownloadDirectory();
-    } catch (error) {
-      await response.body.cancel().catch(() => undefined);
-      throw error;
-    }
-    const partFile = `${file}.${randomUUID()}.part`;
-    const untrackPart = this.#trackActivePath(partFile);
-    let sink: ReturnType<typeof createWriteStream> | undefined;
-    try {
-      sink = createWriteStream(partFile, { flags: "wx", mode: 0o600 });
+
+      let startOffset = 0;
+      let hash = createHash("sha256");
+      if (offset > 0 && response.status === 206) {
+        const parsedRange = parseContentRange(
+          response.headers.get("content-range"),
+        );
+        if (
+          !parsedRange ||
+          parsedRange.start !== offset ||
+          parsedRange.end !== pkg.size - 1 ||
+          parsedRange.total !== pkg.size
+        ) {
+          await response.body.cancel().catch(() => undefined);
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          throw new RestartFromZeroError("Invalid Content-Range header");
+        }
+        const seeded = await seedHashFromRegularFileNoFollow(
+          partFile,
+          offset,
+          this.#expectedUid(),
+          attemptAbort.signal,
+        );
+        if (!seeded) {
+          await response.body.cancel().catch(() => undefined);
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          throw new RestartFromZeroError("Partial file changed before resume");
+        }
+        fileHandle = await open(partFile, writeAppendNoFollowFlags(), 0o600);
+        const appendInfo = await fileHandle.stat();
+        if (!appendInfo.isFile() || appendInfo.size !== offset) {
+          await fileHandle.close().catch(() => undefined);
+          fileHandle = undefined;
+          await response.body.cancel().catch(() => undefined);
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+          throw new RestartFromZeroError("Partial file changed before append");
+        }
+        hash = seeded;
+        startOffset = offset;
+      } else if (offset > 0 && response.status === 200) {
+        // Server ignored Range and returned the full representation.
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        fileHandle = await open(partFile, writeExclusiveNoFollowFlags(), 0o600);
+      } else if (offset === 0 && response.status === 206) {
+        await response.body.cancel().catch(() => undefined);
+        throw new DownloadHttpStatusError(
+          `${url.pathname} returned unexpected 206`,
+          false,
+        );
+      } else {
+        fileHandle = await open(partFile, writeExclusiveNoFollowFlags(), 0o600);
+      }
+
+      sink = fileHandle.createWriteStream({ autoClose: true });
+      fileHandle = undefined;
+
+      resetSpeedWindow(startOffset);
+      emitProgress(startOffset, true);
+      armIdleTimer();
       await this.#verify(
         Readable.fromWeb(response.body as never),
         pkg,
         sink,
-        signal,
+        attemptAbort.signal,
+        {
+          hash,
+          initialBytes: startOffset,
+          onChunk: (receivedBytes) => {
+            armIdleTimer();
+            emitProgress(receivedBytes, false);
+          },
+        },
       );
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      signal?.throwIfAborted();
       await rename(partFile, file);
+      emitProgress(pkg.size, true);
     } catch (error) {
-      // A body that fails early can do so before the file has even opened;
-      // removed before it closes, the file would be created again behind
-      // the removal and left half-written.
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      // Ensure the write handle closes before any removal so Windows/POSIX
+      // never leave an orphan file created behind `rm()`.
       if (sink) {
         if (!sink.destroyed) sink.destroy();
         if (!sink.closed) await once(sink, "close").catch(() => {});
+      } else if (fileHandle) {
+        await fileHandle.close().catch(() => undefined);
+        await response?.body?.cancel().catch(() => undefined);
       } else {
-        await response.body.cancel().catch(() => undefined);
+        await response?.body?.cancel().catch(() => undefined);
       }
-      await rm(partFile, this.#rmOptions()).catch(() => undefined);
-      throw error;
+
+      const mappedError = signal?.aborted
+        ? abortReasonToError(signal)
+        : attemptAbort.signal.reason instanceof DownloadTimeoutError
+          ? attemptAbort.signal.reason
+          : error;
+
+      const shouldDeletePart =
+        mappedError instanceof DownloadCanceledError ||
+        mappedError instanceof DownloadIntegrityError ||
+        mappedError instanceof RestartFromZeroError;
+      if (shouldDeletePart) {
+        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+      }
+      throw mappedError;
     } finally {
-      untrackPart();
+      clearTimeout(idleTimer);
+      signal?.removeEventListener("abort", forwardAbort);
     }
   }
 
@@ -1739,23 +2861,34 @@ export class UpdaterModule implements Module {
     pkg: UpdatePackage,
     sink?: NodeJS.WritableStream,
     signal?: AbortSignal,
+    options?: {
+      readonly hash?: Hash;
+      readonly initialBytes?: number;
+      readonly onChunk?: (receivedBytes: number) => void;
+    },
   ): Promise<void> {
-    const hash = createHash("sha256");
-    let received = 0;
+    const hash = options?.hash ?? createHash("sha256");
+    let received = options?.initialBytes ?? 0;
+    const onChunk = options?.onChunk;
     async function* meter(chunks: AsyncIterable<Buffer>) {
       for await (const chunk of chunks) {
         signal?.throwIfAborted();
         received += chunk.length;
         if (received > pkg.size)
-          throw new UpdateError("Update package is larger than announced");
+          throw new DownloadIntegrityError(
+            "Update package is larger than announced",
+          );
         hash.update(chunk);
+        onChunk?.(received);
         yield chunk;
       }
     }
     if (sink) await pipeline(source, meter, sink, signal ? { signal } : {});
     else for await (const _chunk of meter(source));
     if (received !== pkg.size || hash.digest("hex") !== pkg.sha256)
-      throw new UpdateError("Update package does not match its checksum");
+      throw new DownloadIntegrityError(
+        "Update package does not match its checksum",
+      );
   }
 
   // Checks the setup program again, since it waited on disk, then starts it
@@ -2359,16 +3492,46 @@ export class UpdaterModule implements Module {
     };
   }
 
+  #stagedRootPath(staged: StagedUpdate): string {
+    return staged.mode === "windows-setup"
+      ? staged.path
+      : path.dirname(staged.path);
+  }
+
+  async #stagedExists(staged: StagedUpdate): Promise<boolean> {
+    const entry = await lstat(staged.path).catch(() => undefined);
+    return staged.mode === "windows-setup"
+      ? entry?.isFile() === true
+      : entry?.isDirectory() === true;
+  }
+
+  async #removeStaged(
+    staged: StagedUpdate,
+    keep?: StagedUpdate,
+  ): Promise<void> {
+    const target = this.#stagedRootPath(staged);
+    if (
+      keep &&
+      this.#normalizeCleanupPath(this.#stagedRootPath(keep)) ===
+        this.#normalizeCleanupPath(target)
+    ) {
+      return;
+    }
+    await rm(target, this.#rmOptions(staged.mode !== "windows-setup")).catch(
+      (error) => {
+        this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
+      },
+    );
+  }
+
   #protectedCleanupPaths(): Set<string> {
     const protectedPaths = new Set<string>(this.#activePaths);
     const staged = this.#staged;
     if (staged) {
       protectedPaths.add(this.#normalizeCleanupPath(staged.path));
-      if (staged.mode === "app-bundle" || staged.mode === "windows-archive") {
-        protectedPaths.add(
-          this.#normalizeCleanupPath(path.dirname(staged.path)),
-        );
-      }
+      protectedPaths.add(
+        this.#normalizeCleanupPath(this.#stagedRootPath(staged)),
+      );
     }
     return protectedPaths;
   }
@@ -2458,6 +3621,24 @@ export class UpdaterModule implements Module {
     };
   }
 
+  async #isPreservablePartialDownload(
+    dir: string,
+    name: string,
+  ): Promise<boolean> {
+    if (!RESUMABLE_PART_RE.test(name)) return false;
+    const candidate = path.join(dir, name);
+    const info = await lstat(candidate).catch(() => undefined);
+    if (!info || info.isSymbolicLink() || !info.isFile() || info.size <= 0) {
+      return false;
+    }
+    if (process.platform !== "win32") {
+      const uid = this.#expectedUid();
+      if (uid !== undefined && info.uid !== uid) return false;
+      if ((info.mode & 0o077) !== 0) return false;
+    }
+    return true;
+  }
+
   // Leftovers from an earlier update: downloads, the replaced bundle and
   // unused stages in downloadDirectory as well as legacy .LingerX-old-* /
   // .Linger-old-* and .LingerX-update-* / .Linger-update-* entries beside the
@@ -2501,6 +3682,16 @@ export class UpdaterModule implements Module {
               this.#options.downloadDirectory,
               name,
               install,
+            ))
+          ) {
+            this.#preservedStaged = true;
+            continue;
+          }
+          if (
+            preserveVerifiedNewer &&
+            (await this.#isPreservablePartialDownload(
+              this.#options.downloadDirectory,
+              name,
             ))
           ) {
             this.#preservedStaged = true;
@@ -2584,24 +3775,142 @@ export class UpdaterModule implements Module {
     return Math.min(base * 2 ** exponent, cap);
   }
 
+  #now(): number {
+    return (this.#options.now ?? Date.now)();
+  }
+
+  #cooldownMs(): number {
+    const raw = this.#options.updateCooldownMs;
+    if (raw === undefined) return DEFAULT_UPDATE_COOLDOWN_MS;
+    return Number.isFinite(raw) && raw >= 0
+      ? Math.floor(raw)
+      : DEFAULT_UPDATE_COOLDOWN_MS;
+  }
+
+  #remainingCooldownMs(): number {
+    const cooldownMs = this.#cooldownMs();
+    if (cooldownMs <= 0 || !this.#ctx) return 0;
+    const installedAt = this.#ctx.config.get().lastUpdateInstall?.installedAt;
+    if (!installedAt) return 0;
+    const installedMs = Date.parse(installedAt);
+    if (!Number.isFinite(installedMs)) return 0;
+    const elapsed = this.#now() - installedMs;
+    if (elapsed < 0 || elapsed >= cooldownMs) return 0;
+    return cooldownMs - elapsed;
+  }
+
+  #recordInstalledUpdate(
+    version: string,
+    forced: boolean,
+    interruptedRuns: number,
+  ): void {
+    this.#ctx?.config.update({
+      lastUpdateInstall: {
+        version,
+        installedAt: new Date(this.#now()).toISOString(),
+        forced,
+        ...(interruptedRuns > 0 ? { interruptedRuns } : {}),
+      },
+    });
+  }
+
+  #recordPostRestartRecovery(ctx: ModuleContext): void {
+    const last = ctx.config.get().lastUpdateInstall;
+    if (!last || last.recoveredAt) return;
+    if (
+      !isValidVersion(this.#options.version) ||
+      !isValidVersion(last.version) ||
+      compareVersions(this.#options.version, last.version) < 0
+    ) {
+      return;
+    }
+    const recoveredAt = new Date(this.#now()).toISOString();
+    ctx.log.info("update.post_restart_completed", {
+      version: this.#options.version,
+      installed_version: last.version,
+      installed_at: last.installedAt,
+      forced: last.forced === true,
+      interrupted_runs: last.interruptedRuns ?? 0,
+    });
+    ctx.config.update({
+      lastUpdateInstall: {
+        ...last,
+        recoveredAt,
+      },
+    });
+  }
+
+  #deferUntilCooldown(version: string, delayMs: number): void {
+    this.#prepareAbort?.abort();
+    this.#clearWaitListener();
+    this.#setState({ kind: "waiting", version });
+    const generation = this.#generation;
+    this.#cooldownTimer = setTimeout(() => {
+      this.#cooldownTimer = undefined;
+      if (
+        this.#stopped ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting"
+      ) {
+        return;
+      }
+      void this.install();
+    }, delayMs);
+    this.#cooldownTimer.unref?.();
+  }
+
+  #escalationThreshold(): number {
+    const raw = this.#options.failureEscalationThreshold;
+    if (raw === undefined) return DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD;
+    return Number.isFinite(raw) && raw >= 1
+      ? Math.floor(raw)
+      : DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD;
+  }
+
   #clearCheckFailures(): void {
+    if (this.#consecutiveCheckFailures > 0 && this.#ctx) {
+      this.#ctx.log.info("update.check_recovered", {
+        previous_failures: this.#consecutiveCheckFailures,
+        ...(this.#suppressedCheckFailures > 0
+          ? { suppressed_failures: this.#suppressedCheckFailures }
+          : {}),
+      });
+    }
     this.#consecutiveCheckFailures = 0;
     this.#lastCheckFailure = undefined;
+    this.#escalatedCheckFailure = undefined;
     this.#suppressedCheckFailures = 0;
   }
 
   // Deduplicates repeated identical check errors so an offline or blocked
-  // environment does not flood desktop logs across backoff retries.
-  #failCheck(error: unknown): void {
+  // environment does not flood desktop logs across backoff retries, while
+  // attaching structured target/status metadata and escalating persistent runs.
+  #failCheck(error: unknown, fallbackUrl?: URL, preserveReady = false): void {
+    const diag = classifyUpdateCheckError(error, { url: fallbackUrl });
     const message =
-      error instanceof UpdateError || error instanceof ManifestError
+      error instanceof UpdateError ||
+      error instanceof ManifestError ||
+      error instanceof UpdateFetchError
         ? error.message
-        : String(error);
+        : diag.message;
     this.#consecutiveCheckFailures += 1;
+    const retryMs = this.#nextRetryDelayMs();
+    const threshold = this.#escalationThreshold();
+    const baseFields: Record<string, unknown> = {
+      error: message,
+      error_category: diag.errorCategory,
+      ...(diag.url ? { url: diag.url } : {}),
+      ...(diag.host ? { host: diag.host } : {}),
+      ...(diag.finalUrl ? { final_url: diag.finalUrl } : {}),
+      ...(diag.httpStatus !== undefined
+        ? { http_status: diag.httpStatus }
+        : {}),
+      consecutive_failures: this.#consecutiveCheckFailures,
+      retry_ms: retryMs,
+    };
     if (message !== this.#lastCheckFailure) {
       this.#ctx!.log.warn("update.check_failed", {
-        error: message,
-        retry_ms: this.#nextRetryDelayMs(),
+        ...baseFields,
         ...(this.#suppressedCheckFailures > 0
           ? { suppressed_failures: this.#suppressedCheckFailures }
           : {}),
@@ -2611,7 +3920,23 @@ export class UpdaterModule implements Module {
     } else {
       this.#suppressedCheckFailures += 1;
     }
-    this.#setState({ kind: "failed", error: message });
+    if (
+      this.#consecutiveCheckFailures >= threshold &&
+      this.#escalatedCheckFailure !== message
+    ) {
+      this.#escalatedCheckFailure = message;
+      this.#ctx!.log.error("update.check_escalated", {
+        ...baseFields,
+        threshold,
+        diagnostic: formatEscalatedCheckDiagnostic(
+          { ...diag, message },
+          this.#consecutiveCheckFailures,
+        ),
+      });
+    }
+    if (!preserveReady) {
+      this.#setState({ kind: "failed", error: message });
+    }
   }
 
   #fail(event: string, error: unknown): void {

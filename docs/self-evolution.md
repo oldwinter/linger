@@ -54,18 +54,19 @@ LingerX prevents all three structurally:
                                   GitHub Merge Queue
 ```
 
-| Layer                | Path                                                           | Responsibility                                                                                        |
-| -------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Policy & Ratchet     | `evolution/policy.json`, `evolution/schema.mjs`                | Scoring weights (`0.30/0.35/0.20/0.15`), hard invariants, WIP caps, `compareScorecards` ratchet.      |
-| Scorecard CLI        | `evolution/collect-scorecard.mjs`, `evolution/ratchet-cli.mjs` | Collects git drift/rework, bundle size, telemetry, UX & benchmark outputs; exits `0`/`10`/`1`.        |
-| Evaluator Guard      | `evolution/evaluator-guard.mjs`, `.github/CODEOWNERS`          | Blocks edits to 12 protected evaluator paths unless labeled `evolution-evaluator-approved`.           |
-| Structured Intake    | `evolution/intake/finding-schema.mjs`, `ingest-findings.mjs`   | Validates `schema_version: 1` findings, deduplicates by SHA-256 ID, syncs labeled GitHub Issues.      |
-| Dispatch & Digest    | `evolution/intake/dispatch-planner.mjs`                        | Enforces WIP caps, P0 aging, Red-Main Circuit Breaker; generates Daily 5-Minute Human Batch Digest.   |
-| Dogfood Telemetry    | `evolution/telemetry/dogfood-metrics.mjs`                      | Read-only TeamHub SQL (`SET TRANSACTION READ ONLY`) or JSON export of dogfooding North-Star metrics.  |
-| UX Blind A/B Harness | `evolution/ux/journeys.json`, `evolution/ux/blind-judge.mjs`   | 8 locked core journeys, usability proxies, seeded Pairwise Blind A/B judge, Cohen's kappa tracker.    |
-| Canary Self-Upgrade  | `evolution/canary/self-upgrade.mjs`                            | Semver + SHA-256 staged upgrade, health probes, automatic rollback to `last_known_good` + P0 filing.  |
-| CI Automation        | `.github/workflows/evolution-ratchet.yml`                      | Runs `evaluator-guard`, `evolution/**/*.test.mjs`, and daily scheduled scorecard summary + artifact.  |
-| Quota Watchdog       | `apps/teamhub/internal/taskexecution/quota_watchdog.go`        | Recovers stalled quota-waiting Tasks automatically with bounded `MaxAutoQuotaResumes` dead-lettering. |
+| Layer                | Path                                                           | Responsibility                                                                                                                                                                                  |
+| -------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Policy & Ratchet     | `evolution/policy.json`, `evolution/schema.mjs`                | Scoring weights (`0.30/0.35/0.20/0.15`), hard invariants, WIP caps, `compareScorecards` ratchet.                                                                                                |
+| Scorecard CLI        | `evolution/collect-scorecard.mjs`, `evolution/ratchet-cli.mjs` | Collects git drift/rework, bundle size, telemetry, UX & benchmark outputs; exits `0`/`10`/`1`.                                                                                                  |
+| Evaluator Guard      | `evolution/evaluator-guard.mjs`, `.github/CODEOWNERS`          | Blocks edits to 12 protected evaluator paths unless labeled `evolution-evaluator-approved`.                                                                                                     |
+| Structured Intake    | `evolution/intake/finding-schema.mjs`, `ingest-findings.mjs`   | Validates `schema_version: 1` findings, deduplicates by SHA-256 ID, syncs labeled GitHub Issues.                                                                                                |
+| Dispatch & Digest    | `evolution/intake/dispatch-planner.mjs`                        | Enforces WIP caps, P0 aging, Red-Main Circuit Breaker; generates Daily 5-Minute Human Batch Digest.                                                                                             |
+| Dogfood Telemetry    | `evolution/telemetry/dogfood-metrics.mjs`                      | Read-only TeamHub SQL (`SET TRANSACTION READ ONLY`) or JSON export of dogfooding North-Star metrics.                                                                                            |
+| UX Blind A/B Harness | `evolution/ux/journeys.json`, `evolution/ux/blind-judge.mjs`   | 8 locked core journeys, usability proxies, seeded Pairwise Blind A/B judge, Cohen's kappa tracker.                                                                                              |
+| Canary Self-Upgrade  | `evolution/canary/self-upgrade.mjs`                            | Semver + SHA-256 staged upgrade, health probes, automatic rollback to `last_known_good` + P0 filing.                                                                                            |
+| Harness2 RSI Loop    | `evolution/rsi/` ([guide](../evolution/rsi/README.md))         | Redacted raw trajectory export (TeamHub PG + Antigravity/Pi/Codex + daemon logs), failure clustering, and Google Harness2 dual-level RSI (`Propose-Probe-Compose` + Domain Experience Library). |
+| CI Automation        | `.github/workflows/evolution-ratchet.yml`                      | Runs `evaluator-guard`, `evolution/**/*.test.mjs`, and daily scheduled scorecard summary + artifact.                                                                                            |
+| Quota Watchdog       | `apps/teamhub/internal/taskexecution/quota_watchdog.go`        | Recovers stalled quota-waiting Tasks automatically with bounded `MaxAutoQuotaResumes` dead-lettering.                                                                                           |
 
 ## 3. Fitness Scorecard & Autonomy Tiers
 

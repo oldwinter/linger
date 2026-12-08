@@ -1,9 +1,11 @@
 package workspace
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -91,4 +93,56 @@ func TestPiConfigDigestFollowsSettingsAndModelsOnly(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
 		t.Fatalf("the digest created files: %v", entries)
 	}
+}
+
+func TestPreparePiExternalGatewayOverlayRejectsSymlinksAndOversizedFiles(t *testing.T) {
+	t.Run("rejects oversized models.json and settings.json", func(t *testing.T) {
+		srcModels := t.TempDir()
+		oversized := bytes.Repeat([]byte("a"), 512*1024+16)
+		if err := os.WriteFile(filepath.Join(srcModels, "models.json"), oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := PreparePiExternalGatewayOverlay(filepath.Join(t.TempDir(), "out1"), srcModels, "extgw-magpie", "http://127.0.0.1:54321/p/abc/v1", "k"); err == nil {
+			t.Fatal("expected error for oversized models.json")
+		}
+
+		srcSettings := t.TempDir()
+		if err := os.WriteFile(filepath.Join(srcSettings, "models.json"), []byte(`{"providers":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcSettings, "settings.json"), oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := PreparePiExternalGatewayOverlay(filepath.Join(t.TempDir(), "out2"), srcSettings, "extgw-magpie", "http://127.0.0.1:54321/p/abc/v1", "k"); err == nil {
+			t.Fatal("expected error for oversized settings.json")
+		}
+	})
+
+	t.Run("rejects symlinked source files via O_NOFOLLOW", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privilege on Windows")
+		}
+		secretFile := filepath.Join(t.TempDir(), "secret.json")
+		if err := os.WriteFile(secretFile, []byte(`{"secret":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcDir := t.TempDir()
+		if err := os.Symlink(secretFile, filepath.Join(srcDir, "models.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := PreparePiExternalGatewayOverlay(filepath.Join(t.TempDir(), "out-sym1"), srcDir, "extgw-magpie", "http://127.0.0.1:54321/p/abc/v1", "k"); err == nil {
+			t.Fatal("expected symlinked models.json to be rejected")
+		}
+
+		srcDir2 := t.TempDir()
+		if err := os.WriteFile(filepath.Join(srcDir2, "models.json"), []byte(`{"providers":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(secretFile, filepath.Join(srcDir2, "settings.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := PreparePiExternalGatewayOverlay(filepath.Join(t.TempDir(), "out-sym2"), srcDir2, "extgw-magpie", "http://127.0.0.1:54321/p/abc/v1", "k"); err == nil {
+			t.Fatal("expected symlinked settings.json to be rejected")
+		}
+	})
 }

@@ -46,10 +46,16 @@ export function IntroduceInRoom({
       return message.id;
     },
     onSuccess: (_messageId, room) =>
-      setSent({ roomId: room.id, roomName: room.name }),
+      setSent({
+        roomId: room.id,
+        roomName: room.direct_peer?.display_name ?? room.name,
+      }),
   });
   const sendable = (rooms.data?.items ?? []).filter(
-    (room) => room.kind !== "thread",
+    (room) =>
+      room.kind !== "thread" &&
+      !room.archived_at &&
+      room.participation !== "left",
   );
   const items: ActionMenuItem[] = rooms.isPending
     ? [{ disabled: true, label: t(wikiTimelineMessages.loadingRooms) }]
@@ -65,7 +71,7 @@ export function IntroduceInRoom({
               />
             ),
             keepOpen: true,
-            label: room.name,
+            label: room.direct_peer?.display_name ?? room.name,
             onSelect: () => send.mutate(room),
           }))
         : [{ disabled: true, label: t(wikiTimelineMessages.noRoomsAvailable) }];

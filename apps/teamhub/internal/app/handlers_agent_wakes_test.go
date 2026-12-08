@@ -27,7 +27,6 @@ func (recorder *serviceWakeRecorder) Flush() {
 }
 
 func TestStreamAgentWakes(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	broker := realtime.NewBroker(4)
 	app := &App{
 		broker:      broker,

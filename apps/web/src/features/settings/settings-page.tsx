@@ -4,7 +4,6 @@ import {
   AiChipIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
-  Award01Icon,
   EyeIcon,
   Idea01Icon,
   KeyboardIcon,
@@ -35,7 +34,6 @@ import {
   setLocalAiLabEnabled,
   useLocalAiLabEnabled,
 } from "./local-ai-lab-toggle";
-import { SaveDiagnosticsButton } from "./save-diagnostics-button";
 import { settingsMessages } from "./settings.messages";
 
 type NavScrollFade = "none" | "left" | "right" | "both";
@@ -201,11 +199,6 @@ export function SettingsLayout() {
               role="group"
             >
               <SettingsLink
-                icon={<Icon icon={Award01Icon} size={14} />}
-                label={t(settingsMessages.localArena)}
-                to="local-arena"
-              />
-              <SettingsLink
                 icon={<Icon icon={Shield01Icon} size={14} />}
                 label={t(settingsMessages.privacyRouter)}
                 to="privacy-router"
@@ -223,9 +216,8 @@ export function SettingsLayout() {
             </div>
           ) : null}
         </nav>
-        <SaveDiagnosticsButton className="shrink-0 md:mt-3" />
       </aside>
-      <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
+      <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense
           fallback={
             <SettingsSectionLoading

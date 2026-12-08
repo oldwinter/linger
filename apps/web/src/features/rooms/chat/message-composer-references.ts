@@ -34,6 +34,81 @@ export type MessageSkillQuery = MessageMentionQuery & {
   agent: TeamHubActorRef;
 };
 
+/** Room-level slash action displayed in its own layered section under `/`. */
+export interface ComposerSlashCommand {
+  readonly id: string;
+  /** Canonical trigger token starting with `/`, e.g. `"/jury"`. */
+  readonly command: string;
+  readonly title: string;
+  readonly description: string;
+  readonly hint?: string;
+  readonly keywords?: readonly string[];
+  readonly onSelect: (remainder: string) => void;
+}
+
+/**
+ * Detects a room-level slash command query at the start of the composer draft
+ * (e.g. `/`, `/j`, `/jury`). Never fires in the middle of a URL or path.
+ */
+export function findSlashCommandQuery(
+  body: string,
+  cursor: number,
+): MessageMentionQuery | null {
+  const boundedCursor = Math.max(0, Math.min(cursor, body.length));
+  const beforeCursor = body.slice(0, boundedCursor);
+  const match = beforeCursor.match(/^\s*(\/([\p{L}\p{N}_-]*))$/u);
+  if (!match) return null;
+  const fullToken = match[1]!;
+  const query = match[2] ?? "";
+  const start = boundedCursor - fullToken.length;
+  return {
+    start,
+    end: boundedCursor,
+    query,
+  };
+}
+
+export function findSlashCommandCandidates(
+  query: MessageMentionQuery | null,
+  commands: readonly ComposerSlashCommand[],
+): readonly ComposerSlashCommand[] {
+  if (!query || commands.length === 0) return [];
+  const normalized = query.query.toLocaleLowerCase();
+  if (!normalized) return commands;
+  return commands.filter((item) => {
+    const bare = item.command.replace(/^\/+/u, "").toLocaleLowerCase();
+    const haystack = [
+      bare,
+      item.title,
+      item.description,
+      ...(item.keywords ?? []),
+    ]
+      .join(" ")
+      .toLocaleLowerCase();
+    return haystack.includes(normalized);
+  });
+}
+
+/** Matches a submitted draft like `/jury` or `/jury Should we adopt X?`. */
+export function parseSlashCommandSubmission(
+  body: string,
+  commands: readonly ComposerSlashCommand[],
+): {
+  readonly command: ComposerSlashCommand;
+  readonly remainder: string;
+} | null {
+  const trimmed = body.trim();
+  if (!trimmed.startsWith("/") || commands.length === 0) return null;
+  const match = trimmed.match(/^(\/[\p{L}\p{N}_-]+)(?:\s+([\s\S]*))?$/u);
+  if (!match) return null;
+  const token = (match[1] ?? "").toLocaleLowerCase();
+  const remainder = (match[2] ?? "").trim();
+  const found = commands.find(
+    (item) => item.command.toLocaleLowerCase() === token,
+  );
+  return found ? { command: found, remainder } : null;
+}
+
 export function formatDocumentToken(
   document: MessageDocumentOption,
   options: MessageDocumentOption[] = [document],

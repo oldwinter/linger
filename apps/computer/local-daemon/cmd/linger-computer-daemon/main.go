@@ -120,18 +120,56 @@ func main() {
 	}
 }
 
+type daemonArgs struct {
+	configPath    string
+	desktopSocket string
+}
+
+func parseDaemonArgs(args []string) (daemonArgs, error) {
+	var parsed daemonArgs
+	for rest := args; len(rest) > 0; {
+		if len(rest) < 2 {
+			return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+		}
+		flag, value := rest[0], rest[1]
+		rest = rest[2:]
+		switch flag {
+		case "--config":
+			if parsed.configPath != "" || value == "" {
+				return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+			}
+			parsed.configPath = value
+		case "--desktop-socket":
+			if parsed.desktopSocket != "" || value == "" {
+				return daemonArgs{}, errors.New("linger-computer-daemon requires a non-empty --desktop-socket <path>")
+			}
+			parsed.desktopSocket = value
+		default:
+			return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+		}
+	}
+	if parsed.configPath == "" {
+		return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
+	}
+	return parsed, nil
+}
+
 // recoverPendingUpgrade settles an unconfirmed self-update before any daemon
 // initialization that could fail, so a new bundle that cannot start does not
 // crash-loop under its supervisor.
 func recoverPendingUpgrade(args []string) *selfupdate.Handoff {
-	if len(args) != 2 || args[0] != "--config" || args[1] == "" {
+	parsed, err := parseDaemonArgs(args)
+	if err != nil {
+		return nil //nolint:nilerr // invalid flags fall through to run for normal error reporting
+	}
+	if parsed.desktopSocket != "" {
 		return nil
 	}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil //nolint:nilerr // without its own path the daemon has no install layout to recover
 	}
-	absoluteConfig, err := filepath.Abs(args[1])
+	absoluteConfig, err := filepath.Abs(parsed.configPath)
 	if err != nil {
 		return nil //nolint:nilerr // an unresolvable config path leaves normal startup to report it
 	}
@@ -148,23 +186,24 @@ func run(args []string) (resultErr error) {
 	if len(args) > 0 && args[0] == "probe-runtimes" {
 		return runProbeRuntimes(context.Background(), args[1:], computerconfig.ProcessEnvironment(), os.Stdout)
 	}
-	if len(args) != 2 || args[0] != "--config" || args[1] == "" {
-		return errors.New("linger-computer-daemon requires --config <path>")
+	parsed, err := parseDaemonArgs(args)
+	if err != nil {
+		return err
 	}
 	environment := computerconfig.ProcessEnvironment()
 	executable, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	serviceCommand, err := boundServiceCommand(environment["LINGER_COMPUTER_SERVICE_COMMAND"], args[1], executable)
+	serviceCommand, err := boundServiceCommand(environment["LINGER_COMPUTER_SERVICE_COMMAND"], parsed.configPath, executable)
 	if err != nil {
 		return err
 	}
-	computer, err := computerconfig.Load(args[1], environment)
+	computer, err := computerconfig.Load(parsed.configPath, environment)
 	if err != nil {
 		return err
 	}
-	absoluteConfig, err := filepath.Abs(args[1])
+	absoluteConfig, err := filepath.Abs(parsed.configPath)
 	if err != nil {
 		return err
 	}
@@ -172,7 +211,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	if computer.Desktop != nil {
-		if err := protectDesktopDirectories(args[1], computer.StateDirectory); err != nil {
+		if err := protectDesktopDirectories(parsed.configPath, computer.StateDirectory); err != nil {
 			slog.Warn("desktop.protect_private_directories_failed", "error", err)
 		}
 	}
@@ -269,6 +308,7 @@ func run(args []string) (resultErr error) {
 	}
 	var warmupPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	var warmupOMLXPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
+	var onLocalModelUnloaded atomic.Pointer[func(string)]
 	localModels := localmodels.New(localmodels.Options{
 		ToolHandle: localModelsToolHandle, Environment: baseProviderEnvironment,
 		Backends:                 localBackends,
@@ -293,6 +333,11 @@ func run(args []string) (resultErr error) {
 			select {
 			case runtimeRefresh <- struct{}{}:
 			default:
+			}
+		},
+		OnModelUnloaded: func(modelID string) {
+			if fn := onLocalModelUnloaded.Load(); fn != nil {
+				(*fn)(modelID)
 			}
 		},
 		WarmupPrefix: func(warmupCtx context.Context, target localmodels.PrefixWarmupTarget) (bool, error) {
@@ -350,7 +395,8 @@ func run(args []string) (resultErr error) {
 		}
 	}
 	shapeDiscovered := func(result provider.DiscoveryResult) provider.DiscoveryResult {
-		return shapeDiscoveredResult(result, localModelsStateDir, piCatalog, localModels.Snapshot())
+		effectiveEnv := currentProviderEnvironment()
+		return shapeDiscoveredResultWithEnv(result, localModelsStateDir, baseProviderEnvironment, effectiveEnv, piCatalog, localModels.Snapshot())
 	}
 	terminalCache := provider.NewTerminalEnvironmentCache()
 	discover := func(ctx context.Context, options provider.DiscoveryOptions) (provider.DiscoveryResult, error) {
@@ -510,13 +556,32 @@ func run(args []string) (resultErr error) {
 		}
 		defer func() { resultErr = errors.Join(resultErr, toolManager.Close()) }()
 	}
-	// The Desktop app owns stdio: stdin carries its hello and permission
-	// answers, stdout the status lines and permission requests.
+	// The Desktop app connects over either a private local Unix socket
+	// (--desktop-socket, allowing detach/reconnect across updates) or stdio.
 	var desktop *desktopChannel
+	var desktopBridgeServer *desktopBridge
 	permissionOptions := localtools.ComputerPermissionOptions{Platform: runtime.GOOS, Desktop: computer.Desktop != nil}
 	if computer.Desktop != nil {
-		desktop = newDesktopChannel(os.Stdout)
-		permissionOptions.Linger = desktop
+		if parsed.desktopSocket != "" {
+			if desktopBridgeSupported() {
+				desktopBridgeServer = newDesktopBridge(desktopBridgeOptions{
+					SocketPath: parsed.desktopSocket,
+					Identity: computeDesktopIdentity(
+						executable,
+						resolveLingerAppVersion(environment),
+						transport.ReleaseVersion,
+						computer.ComputerID,
+					),
+				})
+				permissionOptions.Linger = desktopBridgeServer
+			} else {
+				slog.Warn("desktop.socket_unsupported_platform", "platform", runtime.GOOS)
+			}
+		}
+		if desktopBridgeServer == nil {
+			desktop = newDesktopChannel(os.Stdout)
+			permissionOptions.Linger = desktop
+		}
 		permissionOptions.EmbeddedCua = computer.Desktop.CuaSocket != ""
 	}
 	if toolManager != nil {
@@ -696,6 +761,8 @@ func run(args []string) (resultErr error) {
 		HerdrCore:           herdrCore,
 		WindowsGitBash:      daemonWindowsGitBash,
 		LocalModels:         localModels,
+		LocalModelsStateDir: localModelsStateDir,
+		BasePiAgentDir:      baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
 		DownloadSourceFile:  downloadSourceFile,
 		DownloadSourceEnv:   baseProviderEnvironment,
 		LocalSpeech:         localSpeech,
@@ -723,6 +790,12 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	handleLocalModelUnloaded := func(modelID string) {
+		env := currentProviderEnvironment()
+		reconcilePiProviderAfterUnload(providerCatalog, env, localModelsStateDir, modelID)
+		localDaemon.InvalidateManagedPiResidents(localmodels.ManagedPiDir(localModelsStateDir), "local_model_unloaded")
+	}
+	onLocalModelUnloaded.Store(&handleLocalModelUnloaded)
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(signalCtx)
@@ -787,7 +860,13 @@ func run(args []string) (resultErr error) {
 			defer unregisterNativeHost()
 		}
 	}
-	if desktop != nil {
+	if desktopBridgeServer != nil {
+		desktopBridgeServer.SetComputerUseHandlers(localDaemon.StopComputerUseApp, localDaemon.StopAllComputerUse)
+		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
+			return err
+		}
+		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
+	} else if desktop != nil {
 		desktop.onStopComputerUseApp = localDaemon.StopComputerUseApp
 		desktop.onStopAllComputerUse = localDaemon.StopAllComputerUse
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
@@ -1772,22 +1851,97 @@ func runtimeModelCatalogs(diagnostics []provider.RuntimeDiagnostic) map[string][
 // Pi catalog entries without mutating the input, and rebuilds Installations so
 // provider lookup sees the same shaped catalog.
 func shapeDiscoveredResult(result provider.DiscoveryResult, localModelsStateDir string, piCatalog *localmodels.PiCatalog, snapshot *wire.LocalModelsSnapshot) provider.DiscoveryResult {
+	return shapeDiscoveredResultWithEnv(result, localModelsStateDir, nil, nil, piCatalog, snapshot)
+}
+
+func shapeDiscoveredResultWithEnv(
+	result provider.DiscoveryResult,
+	localModelsStateDir string,
+	baseEnvironment map[string]string,
+	effectiveEnvironment map[string]string,
+	piCatalog *localmodels.PiCatalog,
+	snapshot *wire.LocalModelsSnapshot,
+) provider.DiscoveryResult {
 	source := localmodels.ReadOverlay(localModelsStateDir)
-	diagnostics := byokRuntimeCatalogs(result.Diagnostics, source)
-	diagnostics = piCatalog.Merge(diagnostics, source, snapshot)
+	byokCreds, _ := localmodels.LoadByokCredentials(localModelsStateDir)
+	managedProbe := localmodels.GatewayRuntime(effectiveEnvironment, localModelsStateDir, "pi")
+	var diagnostics []provider.RuntimeDiagnostic
+	if source != nil && source.Mode == "byok" {
+		diagnostics = byokRuntimeCatalogs(result.Diagnostics, source, byokCreds)
+		diagnostics = piCatalog.MergeWithContext(diagnostics, source, snapshot, localModelsStateDir, baseEnvironment, managedProbe)
+	} else {
+		diagnostics = piCatalog.MergeWithContext(result.Diagnostics, source, snapshot, localModelsStateDir, baseEnvironment, managedProbe)
+		diagnostics = byokRuntimeCatalogs(diagnostics, source, byokCreds)
+	}
 	return provider.DiscoveryResult{
 		Diagnostics:   diagnostics,
 		Installations: provider.InstallationsFromDiagnostics(diagnostics),
 	}
 }
 
+func baseNonManagedPiDir(baseEnvironment map[string]string, localModelsStateDir string) string {
+	for key, value := range baseEnvironment {
+		if !strings.EqualFold(key, "PI_CODING_AGENT_DIR") {
+			continue
+		}
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" && filepath.IsAbs(trimmed) && !localmodels.IsManagedPiDir(localModelsStateDir, trimmed) {
+			return filepath.Clean(trimmed)
+		}
+		return ""
+	}
+	return ""
+}
+
+// reconcilePiProviderAfterUnload updates Pi's cached ProviderInstallation
+// immediately when a local model unloads so Operations admitted before the
+// asynchronous Runtime discovery completes no longer carry a stale managed
+// PI_CODING_AGENT_DIR or unloaded DefaultModel.
+func reconcilePiProviderAfterUnload(providerCatalog *lingercontext.ProviderCatalog, environment map[string]string, localModelsStateDir, modelID string) {
+	if providerCatalog == nil {
+		return
+	}
+	gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, "pi")
+	nextPiDir := strings.TrimSpace(environment["PI_CODING_AGENT_DIR"])
+	providerCatalog.Update("pi", func(install *lingercontext.ProviderInstallation) {
+		if install.Environment == nil {
+			install.Environment = make(map[string]string)
+		}
+		if nextPiDir != "" {
+			setEnvFold(install.Environment, "PI_CODING_AGENT_DIR", nextPiDir)
+		} else {
+			for key, value := range install.Environment {
+				if strings.EqualFold(key, "PI_CODING_AGENT_DIR") && localmodels.IsManagedPiDir(localModelsStateDir, value) {
+					delete(install.Environment, key)
+				}
+			}
+		}
+		install.ModelGateway = gateway
+		if localmodels.IsLocalRuntimeModel(install.DefaultModel) &&
+			(!gateway || !localmodels.ManagedPiHasModel(localModelsStateDir, install.DefaultModel)) {
+			install.DefaultModel = ""
+			for _, model := range install.Models {
+				if model.IsDefault && !localmodels.IsLocalRuntimeModel(model.ID) && !localmodels.IsByokRuntimeModel(model.ID) {
+					install.DefaultModel = model.ID
+					break
+				}
+			}
+		}
+		install.APILink = gateway || slices.ContainsFunc(install.Models, provider.RuntimeModel.OnAPILink)
+	})
+	slog.Info("local_models.pi_route_reconciled", "model", modelID, "model_gateway", gateway, "managed_pi_dir", localmodels.IsManagedPiDir(localModelsStateDir, nextPiDir))
+}
+
 // byokRuntimeCatalogs shapes Pi's BYOK catalog entries across every source mode
-// (display label and default reasoning effort disabled until explicitly chosen)
-// so coexisting BYOK entries in local or subscription modes never inherit an
-// unsupported reasoning level. In BYOK mode it also marks the active BYOK model
-// default and preserves loaded local models alongside it. External subscription
-// Runtimes (Codex, Claude, Antigravity) are never modified.
-func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *localmodels.OverlayState) []provider.RuntimeDiagnostic {
+// (display label, default reasoning effort disabled until explicitly chosen,
+// and effective manual or probed concurrency) so coexisting BYOK entries in
+// local or subscription modes never inherit an unsupported reasoning level and
+// carry their configured or probed concurrency. In BYOK mode it also marks the
+// active BYOK model default and preserves loaded local models alongside it.
+// External subscription Runtimes (Codex, Claude, Antigravity) are never
+// modified.
+func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *localmodels.OverlayState, byokCreds *localmodels.ByokCredentials) []provider.RuntimeDiagnostic {
+	byokConcurrency := min(int(byokCreds.EffectiveConcurrency()), provider.MaxRuntimeModelConcurrency)
 	shaped := append([]provider.RuntimeDiagnostic(nil), diagnostics...)
 	changed := false
 	for index, diagnostic := range shaped {
@@ -1799,6 +1953,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 				byokModel := diagnostic.Models[i]
 				byokModel.Label, byokModel.IsDefault = source.ModelLabel, true
 				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort)
+				byokModel.Concurrency = byokConcurrency
 				models := make([]provider.RuntimeModel, 0, len(diagnostic.Models))
 				models = append(models, byokModel)
 				for idx, model := range diagnostic.Models {
@@ -1822,12 +1977,16 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 				models = append([]provider.RuntimeModel(nil), diagnostic.Models...)
 			}
 			updated := model
+			if source != nil && source.Mode != "byok" {
+				updated.IsDefault = false
+			}
 			if source != nil && source.RuntimeModel == model.ID && source.ModelLabel != "" {
 				updated.Label = source.ModelLabel
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
 				updated.Label = suffix
 			}
 			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated.AllowedReasoningEffort, updated.DefaultReasoningEffort)
+			updated.Concurrency = byokConcurrency
 			models[idx] = updated
 		}
 		if models != nil {
@@ -1955,6 +2114,7 @@ func resolveStartupLocalModelsToolWithKeys(
 			"version", resolution.Active.Manifest.Version,
 			"channel", resolution.Active.Manifest.Channel,
 			"sequence", resolution.Active.Manifest.Sequence,
+			"source", resolution.Active.Record.EffectiveSource(),
 			"kit_dir", resolution.Active.KitDir,
 		)
 	case resolution.RetiredStale:

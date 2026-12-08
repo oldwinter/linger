@@ -66,11 +66,13 @@ type codexProcess struct {
 	home       string
 	executable string
 	pathEnv    string
+	envDigest  string
 	configArgs []string
 	// withoutWebTools records that web_search was launched disabled.
 	withoutWebTools bool
 	// readOnlySweep records that sandbox_mode="read-only" was forced at launch.
 	readOnlySweep bool
+	modelProvider string
 	dir           string
 	model         string
 	effort        string
@@ -179,9 +181,11 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 		stdout:    stdoutR, stderrR: stderrR, release: release,
 		baseLog: logger,
 		key:     key, home: home, executable: executable, pathEnv: profile.Env["PATH"],
-		configArgs:      append([]string(nil), profile.CodexConfigArgs...),
+		envDigest:       codexEnvDigest(profile.Env),
+		configArgs:      codexLaunchConfigArgs(profile, spec, home, slog.New(slog.DiscardHandler)),
 		withoutWebTools: spec.WithoutNativeWebTools,
 		readOnlySweep:   spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep,
+		modelProvider:   codexNormalizeModelProvider(profile.CodexModelProvider),
 		dir:             spec.Dir, model: spec.Model, effort: spec.Effort,
 		authPrint: authPrint, skillPrint: skillPrint,
 		stdoutDone: make(chan struct{}), waitDone: make(chan struct{}),

@@ -79,7 +79,7 @@ export async function executeFileCommand(
     return;
   }
   const [
-    { TeamHubWorkingCopies },
+    { TeamHubWorkingCopies, exportReadOnlyDocument },
     { createHostTeamHubWorkingCopyStateFiles, createHostTeamHubWorkspaceFiles },
   ] = await commandDependency(() =>
     Promise.all([
@@ -87,89 +87,176 @@ export async function executeFileCommand(
       import("./files/teamhub-workspace-files.js"),
     ]),
   );
-  let stateWorkspace = directory;
-  let stateNamespace = client.config.identityKey;
-  let legacyWorkspacePath: string | undefined;
-  let legacyNamespace: string | undefined;
-  if (stateRoot !== undefined) {
-    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
-    stateWorkspace = await realpath(stateRoot);
-    const normalizedDir =
-      process.platform === "win32" ? directory.toLowerCase() : directory;
-    stateNamespace = createHash("sha256")
-      .update(`${client.config.identityKey}\0${normalizedDir}`)
-      .digest("hex");
-    legacyWorkspacePath = directory;
-    legacyNamespace = client.config.identityKey;
-  }
-  const stateFiles = createHostTeamHubWorkingCopyStateFiles({
-    workspacePath: stateWorkspace,
-    signal,
-    namespace: stateNamespace,
-    ...(legacyWorkspacePath ? { legacyWorkspacePath } : {}),
-    ...(legacyNamespace ? { legacyNamespace } : {}),
-  });
-  await stateFiles.withPinnedDirectory(async (pinnedStateFiles) => {
-    const files = createHostTeamHubWorkspaceFiles({
+  const requestedFormat = command.body.format as
+    | "markdown"
+    | "blocks"
+    | "html"
+    | undefined;
+  const createWorkspaceFiles = () =>
+    createHostTeamHubWorkspaceFiles({
       workspacePath: directory,
       runtimeWorkspacePath: directory,
       readOnlyPaths: [],
       signal,
     });
-    // Metadata records the downloaded base only. It never authorizes a TeamHub write.
-    const options = {
-      files,
-      stateFiles: pinnedStateFiles,
-      stateBinding: client.config.identityKey,
-      integrityKey: client.config.identityKey,
+  const runStatelessExport = async () => {
+    const base = await exportReadOnlyDocument({
+      name: String(command.body.name),
+      targetPath,
+      format: requestedFormat,
+      raw: command.body.raw === true,
+      files: createWorkspaceFiles(),
       backend,
-    };
-    const copies = new TeamHubWorkingCopies(options);
-    if (command.route === "docs/get") {
-      const base = await copies.get(
-        String(command.body.name),
-        targetPath,
-        command.body.format as "markdown" | "blocks" | "html" | undefined,
-        command.body.raw === true,
-      );
-      const saveArguments = ["docs", "replace", base.documentId, targetPath];
-      await emit({
-        status: "downloaded",
-        document_id: base.documentId,
-        version_id: base.versionId,
-        name: base.name,
-        file_path: targetPath,
-        ...(base.readOnly &&
-        ["blocks", "html"].includes(String(command.body.format))
-          ? {
-              save_command: saveCommand(
-                saveArguments,
-                process.platform === "win32" ? "powershell" : "sh",
-              ),
-              ...(process.platform === "win32"
-                ? {
-                    save_command_shell: "powershell",
-                    save_command_bash: saveCommand(saveArguments, "sh"),
-                  }
-                : {}),
-            }
-          : {}),
-      });
+    });
+    await emit({
+      status: "downloaded",
+      document_id: base.documentId,
+      version_id: base.versionId,
+      name: base.name,
+      file_path: targetPath,
+    });
+  };
+  // Read-only exports (default / --format markdown / --raw) can never be saved
+  // via `docs replace`, so they never touch `.teamhub` working-copy state.
+  if (
+    command.route === "docs/get" &&
+    requestedFormat !== "blocks" &&
+    requestedFormat !== "html"
+  ) {
+    await runStatelessExport();
+    return;
+  }
+  const prepareStateFiles = async () => {
+    let stateWorkspace = directory;
+    let stateNamespace = client.config.identityKey;
+    let legacyWorkspacePath: string | undefined;
+    let legacyNamespace: string | undefined;
+    if (stateRoot !== undefined) {
+      await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+      stateWorkspace = await realpath(stateRoot);
+      const normalizedDir =
+        process.platform === "win32" ? directory.toLowerCase() : directory;
+      stateNamespace = createHash("sha256")
+        .update(`${client.config.identityKey}\0${normalizedDir}`)
+        .digest("hex");
+      legacyWorkspacePath = directory;
+      legacyNamespace = client.config.identityKey;
+    }
+    return createHostTeamHubWorkingCopyStateFiles({
+      workspacePath: stateWorkspace,
+      signal,
+      namespace: stateNamespace,
+      ...(legacyWorkspacePath ? { legacyWorkspacePath } : {}),
+      ...(legacyNamespace ? { legacyNamespace } : {}),
+    });
+  };
+  let stateFiles: ReturnType<typeof createHostTeamHubWorkingCopyStateFiles>;
+  try {
+    stateFiles = await prepareStateFiles();
+  } catch (error) {
+    // Even for --format blocks/html, if the state root is read-only/unwritable,
+    // allow read-only `docs get` inspection without recording a working-copy
+    // receipt (and without emitting `save_command`), while `docs replace` stays
+    // strictly fail-closed.
+    if (command.route === "docs/get" && isUnwritableStateError(error)) {
+      await runStatelessExport();
       return;
     }
-    const result = await copies.replace(
-      String(command.body.document_id),
-      targetPath,
-    );
-    await emit({
-      status: result.unchanged ? "unchanged" : "replaced",
-      document_id: result.documentId,
-      revision_id: result.versionId,
-      history_entry_id: result.historyEntryId,
-      name: result.name,
-      unchanged: result.unchanged,
+    throw error;
+  }
+  let enteredPinnedState = false;
+  try {
+    await stateFiles.withPinnedDirectory(async (pinnedStateFiles) => {
+      enteredPinnedState = true;
+      const files = createWorkspaceFiles();
+      // Metadata records the downloaded base only. It never authorizes a TeamHub write.
+      const options = {
+        files,
+        stateFiles: pinnedStateFiles,
+        stateBinding: client.config.identityKey,
+        integrityKey: client.config.identityKey,
+        backend,
+      };
+      const copies = new TeamHubWorkingCopies(options);
+      if (command.route === "docs/get") {
+        let receiptRecorded = true;
+        const base = await copies.get(
+          String(command.body.name),
+          targetPath,
+          requestedFormat,
+          command.body.raw === true,
+          {
+            ignoreReceiptWriteError: (error) => {
+              if (!isUnwritableStateError(error)) return false;
+              receiptRecorded = false;
+              return true;
+            },
+          },
+        );
+        const saveArguments = ["docs", "replace", base.documentId, targetPath];
+        await emit({
+          status: "downloaded",
+          document_id: base.documentId,
+          version_id: base.versionId,
+          name: base.name,
+          file_path: targetPath,
+          ...(receiptRecorded &&
+          base.readOnly &&
+          ["blocks", "html"].includes(String(command.body.format))
+            ? {
+                save_command: saveCommand(
+                  saveArguments,
+                  process.platform === "win32" ? "powershell" : "sh",
+                ),
+                ...(process.platform === "win32"
+                  ? {
+                      save_command_shell: "powershell",
+                      save_command_bash: saveCommand(saveArguments, "sh"),
+                    }
+                  : {}),
+              }
+            : {}),
+        });
+        return;
+      }
+      const result = await copies.replace(
+        String(command.body.document_id),
+        targetPath,
+      );
+      await emit({
+        status: result.unchanged ? "unchanged" : "replaced",
+        document_id: result.documentId,
+        revision_id: result.versionId,
+        history_entry_id: result.historyEntryId,
+        name: result.name,
+        unchanged: result.unchanged,
+      });
     });
-  });
+  } catch (error) {
+    if (
+      command.route === "docs/get" &&
+      !enteredPinnedState &&
+      isUnwritableStateError(error)
+    ) {
+      await runStatelessExport();
+      return;
+    }
+    throw error;
+  }
+}
+
+function isUnwritableStateError(error: unknown): boolean {
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 4 && current && typeof current === "object";
+    depth++
+  ) {
+    const code = (current as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 function saveCommand(
   args: readonly string[],

@@ -24,6 +24,11 @@ import {
   renderCommandError,
   errorExitCode,
 } from "./command-errors.js";
+import {
+  EXIT_CODE_PENDING_CONFIRMATION,
+  isPendingConfirmationResult,
+  renderPendingConfirmation,
+} from "./confirmation-contract.js";
 import type { CliTiming } from "./timing.js";
 import {
   commandSchema,
@@ -83,6 +88,7 @@ function externalOutcomeUnknown(error: unknown, operationId: string): CliError {
       ),
       operation_id: operationId,
       retryable: false,
+      dispatched: true,
     },
   );
 }
@@ -128,7 +134,7 @@ function unexpectedFailure(error: unknown, operationId?: string): CliError {
     return new CliError(
       "outcome_unknown",
       "The operation outcome is unknown. Run the same command again with --operation-id set to this Operation ID: TeamHub returns the original result instead of submitting it twice.",
-      { operation_id: operationId },
+      { operation_id: operationId, retryable: true, dispatched: true },
     );
   return new CliError(
     "internal_error",
@@ -207,6 +213,29 @@ export async function runCli(
           json ? undefined : 2,
         ) + "\n",
       );
+      return 0;
+    }
+    if (selected.offline) {
+      if (!selected.offlineExecute) {
+        throw new CliError(
+          "internal_error",
+          "This offline command has no local executor in this CLI build.",
+        );
+      }
+      const input = { ...(command.body.input as Record<string, unknown>) };
+      const result = await selected.offlineExecute(input, {
+        cwd: dependencies.cwd,
+        localPath,
+        timing: dependencies.timing,
+        target: command.target,
+      });
+      const projected = selected.project ? selected.project(result) : result;
+      const output = json
+        ? JSON.stringify(projected)
+        : selected.render
+          ? selected.render(projected, input)
+          : JSON.stringify(projected);
+      if (output) await dependencies.stdout(output + "\n");
       return 0;
     }
     const configured = await (dependencies.timing
@@ -313,27 +342,34 @@ export async function runCli(
       };
       const client = createTeamHubClient(config, dependencies);
       const toolName = normalized.toolName ?? selected!.toolName;
-      const emit = async (result: Record<string, unknown>) => {
+      const emit = async (result: Record<string, unknown>): Promise<number> => {
         const projected = selected!.project
           ? selected!.project(result)
           : result;
+        const pendingConfirmation = isPendingConfirmationResult(projected);
         const output = json
           ? JSON.stringify(projected)
-          : selected!.render
-            ? selected!.render(projected, input)
-            : JSON.stringify(projected);
+          : pendingConfirmation
+            ? renderPendingConfirmation(projected)
+            : selected!.render
+              ? selected!.render(projected, input)
+              : JSON.stringify(projected);
         if (output) await dependencies.stdout(output + "\n");
+        return pendingConfirmation ? EXIT_CODE_PENDING_CONFIRMATION : 0;
       };
       if (selected!.fileRoute) {
         const { executeFileCommand } = await import("./file-executor.js");
+        let fileExitCode = 0;
         await executeFileCommand(
           { route: selected!.fileRoute, body: input },
           client,
-          emit,
+          async (result) => {
+            fileExitCode = await emit(result);
+          },
           dependencies.timing,
           stateRoot,
         );
-        return 0;
+        return fileExitCode;
       }
       // TeamHub deduplicates a write by this ID. The caller passes the same
       // --operation-id to retry an unknown outcome; otherwise every
@@ -387,8 +423,7 @@ export async function runCli(
         if (!externalWrite || isConnectedAppRejection(error)) throw error;
         throw externalOutcomeUnknown(error, operationId!);
       }
-      await emit(result);
-      return 0;
+      return await emit(result);
     };
     return await dispatch(await normalize());
   } catch (error) {

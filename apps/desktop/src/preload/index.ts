@@ -114,6 +114,8 @@ const api: LingerDesktopApi = {
     install: () => ipcRenderer.invoke(IPC.updateInstall),
     installNow: () => ipcRenderer.invoke(IPC.updateInstallNow),
     cancelWait: () => ipcRenderer.invoke(IPC.updateCancelWait),
+    cancelDownload: () => ipcRenderer.invoke(IPC.updateCancelDownload),
+    openDownloadPage: () => ipcRenderer.invoke(IPC.updateOpenDownloadPage),
     check: () => ipcRenderer.invoke(IPC.updateCheck),
     getInfo: () => ipcRenderer.invoke(IPC.updateInfo),
     setChannel: (channel) => ipcRenderer.invoke(IPC.updateSetChannel, channel),
@@ -269,6 +271,11 @@ const api: LingerDesktopApi = {
   },
   piRuntime: {
     prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
+  },
+  localGateway: {
+    getInstallSpec: () => ipcRenderer.invoke(IPC.localGatewayGetInstallSpec),
+    installMagpie: (request) =>
+      ipcRenderer.invoke(IPC.localGatewayInstallMagpie, request),
   },
   pinnedCards: {
     list: () => ipcRenderer.invoke(IPC.pinnedCardsList),

@@ -1,4 +1,4 @@
-import type { InputHTMLAttributes, ReactNode } from "react";
+import type { InputHTMLAttributes, KeyboardEvent, ReactNode } from "react";
 import { useId } from "react";
 
 export const fieldControlClassName =
@@ -12,6 +12,7 @@ export function Field({
   inputClassName = "",
   label,
   labelAction,
+  onKeyDown,
   suffix,
   ...props
 }: Omit<InputHTMLAttributes<HTMLInputElement>, "size"> & {
@@ -28,6 +29,17 @@ export function Field({
   const hintId = hint ? `${inputId}-hint` : undefined;
   const errorId = error ? `${inputId}-error` : undefined;
   const describedBy = [hintId, errorId].filter(Boolean).join(" ") || undefined;
+
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (
+      (event.nativeEvent.isComposing || event.keyCode === 229) &&
+      event.key === "Enter"
+    ) {
+      event.preventDefault();
+      return;
+    }
+    onKeyDown?.(event);
+  }
 
   return (
     <div className={`ui-field ${className}`}>
@@ -55,6 +67,7 @@ export function Field({
           aria-invalid={error ? true : undefined}
           className={`${fieldControlClassName} ${suffix ? "pr-11" : ""} ${inputClassName}`}
           id={inputId}
+          onKeyDown={handleKeyDown}
           {...props}
         />
         {suffix ? (

@@ -29,12 +29,14 @@ import {
 import {
   BaseVsLoraSandbox,
   createHostMemoryProbe,
+  createHostTelemetryProbe,
   createLoraForgeApp,
   createNodeProcessRunner,
   IdleGateMonitor,
   LoraAdapterRegistry,
   LoraTrainer,
   type LocalProcessRunner,
+  type TelemetryProvider,
 } from "./lora-forge/index.js";
 import { mirrorHome } from "./paths.js";
 
@@ -73,6 +75,8 @@ export interface MountLocalAiLabOptions {
   readonly signal?: AbortSignal;
   /** Optional process runner override for deterministic testing. */
   readonly processRunner?: LocalProcessRunner;
+  /** Optional host telemetry override for deterministic testing. */
+  readonly telemetryProvider?: TelemetryProvider;
   /** Optional host physical unified memory override in bytes (defaults to `os.totalmem()`). */
   readonly hostTotalMemoryBytes?: number;
   /** Optional Airlock-protected cloud LLM caller for hybrid `/jury` debates. */
@@ -115,12 +119,21 @@ export async function mountLocalAiLabRoutes(
   const forgeDir = path.join(rootDir, "lora-forge");
   const routerDir = path.join(rootDir, "hybrid-router");
 
-  const llmCaller = createLoopbackLlmCaller({
+  const rawLlmCaller = createLoopbackLlmCaller({
     baseUrl: resolveLocalAiLabLlmUrl({
       loopbackLlmUrl: options.loopbackLlmUrl,
       environment: env,
     }),
   });
+  let activeLocalInferenceSlots = 0;
+  const llmCaller: LocalLlmCaller = async (request, signal) => {
+    activeLocalInferenceSlots += 1;
+    try {
+      return await rawLlmCaller(request, signal);
+    } finally {
+      activeLocalInferenceSlots = Math.max(0, activeLocalInferenceSlots - 1);
+    }
+  };
 
   const debateOrchestrator = new CyberDebateOrchestrator({
     llmCaller,
@@ -142,17 +155,14 @@ export async function mountLocalAiLabRoutes(
   });
 
   const hostMemoryProbe = createHostMemoryProbe();
+  const hostTelemetryProbe = createHostTelemetryProbe({
+    memoryProbe: hostMemoryProbe,
+    totalMemoryBytes: () => options.hostTotalMemoryBytes ?? os.totalmem(),
+    getActiveInferenceSlots: () => activeLocalInferenceSlots,
+  });
   const idleGateMonitor = new IdleGateMonitor({
-    telemetryProvider: async () => ({
-      powerSource: "ac",
-      activeInferenceSlots: 0,
-      activeUserSessions: 0,
-      userIdleSeconds: 600,
-      thermalState: "nominal",
-      freeMemoryBytes: await hostMemoryProbe.readAvailableMemoryBytes(),
-      totalMemoryBytes: os.totalmem(),
-      observedAt: new Date().toISOString(),
-    }),
+    telemetryProvider:
+      options.telemetryProvider ?? (() => hostTelemetryProbe.readSnapshot()),
     logger: options.logger.child({ role: "lora-forge" }),
   });
   const adapterRegistry = new LoraAdapterRegistry({

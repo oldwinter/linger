@@ -1705,6 +1705,77 @@ describe("Connected apps", () => {
       screen.getByRole("region", { name: zhCN.googleDirectOAuth.cardTitle }),
     ).toBeVisible();
   });
+
+  it("renders cleanly when the connector catalog omits or nulls apps and uses generous touch height for the Connected only switch", async () => {
+    const runtime = await testRuntime();
+    runtime.server.on("GET", "/v0/external-apps", () => ({}));
+
+    renderPage(runtime, "/apps?app=gmail");
+
+    const connectedSwitch = await screen.findByRole("switch", {
+      name: "Connected only",
+    });
+    expect(connectedSwitch).toBeVisible();
+    expect(connectedSwitch.closest("label")?.className).toContain("min-h-10");
+  });
+
+  it("matches localized zh-CN app descriptions and webhooks, guards IME Escape, wraps the filter bar, and clamps webhook summary", async () => {
+    const runtime = await testRuntime();
+    await setLanguage("zh-CN");
+    renderPage(runtime);
+
+    const searchInput = await screen.findByRole("searchbox", {
+      name: zhCN.connectors.searchConnectors,
+    });
+
+    // Filter bar wraps cleanly on narrow viewports.
+    const categories = screen.getByRole("group", {
+      name: zhCN.connectors.connectorCategories,
+    });
+    expect(categories.parentElement).toHaveClass(
+      "flex-wrap",
+      "justify-between",
+    );
+
+    // Searching by localized app description matches GitHub in zh-CN.
+    fireEvent.change(searchInput, {
+      target: { value: "\u81ea\u6709\u4ed3\u5e93" },
+    });
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: zhCN.connectors.applicationConnections,
+        }),
+      )
+        .getAllByRole("article")
+        .map((card) => within(card).getAllByRole("button")[0]!.ariaLabel),
+    ).toEqual(["GitHub"]);
+
+    // Escape during IME composition must not clear the search input.
+    fireEvent.keyDown(searchInput, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(searchInput, {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+    });
+    expect(searchInput).toHaveValue("\u81ea\u6709\u4ed3\u5e93");
+
+    // Non-composing Escape clears the search input.
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(searchInput).toHaveValue("");
+
+    // Searching by localized Webhooks title shows the shortcut with line-clamp-2.
+    fireEvent.change(searchInput, { target: { value: "\u5165\u7ad9" } });
+    const webhooksShortcut = screen.getByRole("region", {
+      name: zhCN.connectors.webhooksShortcutTitle,
+    });
+    expect(webhooksShortcut).toBeVisible();
+    const summaryText = within(webhooksShortcut).getByText(
+      zhCN.connectors.webhooksShortcutSummary,
+    );
+    expect(summaryText).toHaveClass("line-clamp-2");
+    expect(summaryText).not.toHaveClass("truncate");
+  });
 });
 
 function LocationProbe() {

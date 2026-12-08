@@ -7,6 +7,7 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   refreshAction: "Refresh",
   tabRouting: "Hybrid routing",
   tabPrivacy: "Privacy airlock",
+  tabPrivacyPending: "Privacy airlock ({count})",
   loading: "Loading privacy router telemetry",
   loadErrorTitle: "Unable to load privacy router telemetry.",
   retryAction: "Try again",
@@ -14,6 +15,7 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   noComputerDescription:
     "Connect a local computer in Settings → Computers to inspect its Privacy Airlock and hybrid routing controls.",
   openComputersAction: "Open Computers",
+  openAirlockTabAria: "Open Privacy Airlock settings",
   computersLoadError: "Unable to load local computers.",
 
   // Privacy Shield Popover
@@ -21,6 +23,10 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   shieldActiveCount: {
     one: "{count} masked",
     other: "{count} masked",
+  },
+  shieldPendingCount: {
+    one: "{count} pending",
+    other: "{count} pending",
   },
   shieldClean: "Clean",
   shieldPopoverTitle: "Session Privacy Shield",
@@ -44,12 +50,25 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   policyModeBadgeStrict: "Strict",
   policyModeBadgePermissive: "Permissive",
   policyModeBadgeOff: "Off",
+  policyDowngradeOffTitle: "Turn off Privacy Airlock?",
+  policyDowngradeOffDescription:
+    "Sensitive entities, API keys, and private keys will no longer be redacted or blocked before prompts are sent to cloud models.",
+  policyDowngradeOffAction: "Turn off airlock",
+  policyDowngradePermissiveTitle: "Switch to Permissive mode?",
+  policyDowngradePermissiveDescription:
+    "High-risk secrets such as private keys will no longer be blocked before going to cloud models. They will be pseudonymized automatically instead.",
+  policyDowngradePermissiveAction: "Switch to permissive",
+  policyOffBanner:
+    "Privacy Airlock is turned off. Sensitive entities and secrets are sent directly to cloud models without redaction or blocking.",
+  restoreStandardProtection: "Restore Standard Protection",
   shieldPendingTitle: "Decision required",
   shieldPendingDescription:
     "Outbound cloud request paused due to high-risk entities.",
   decisionPseudonymizeAndSend: "Pseudonymize & send",
   decisionFallbackLocal: "Fallback to local",
   decisionAbort: "Abort",
+  decisionRecordedNotice:
+    "Decision saved. Retry the paused request within 5 minutes.",
   glossaryHeading: "Custom protected glossary",
   glossaryHint:
     "Project codenames, internal companies, or client names to mask before cloud calls.",
@@ -59,6 +78,8 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   glossaryAddAction: "Add term",
   glossaryEmpty: "No custom glossary terms configured.",
   glossaryRemoveAria: "Remove glossary term {term}",
+  glossaryRemovedNotice: 'Removed "{term}" from protected glossary.',
+  glossaryUndoRemove: "Undo",
 
   // Entity Categories
   categoryApiKey: "API Keys",

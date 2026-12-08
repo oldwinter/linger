@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Spinner } from "@/components/ui/spinner";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -42,6 +43,8 @@ function guaranteeMessage(key: AgentPackageSandboxGuarantee) {
       return m.guaranteeZeroTools;
     case "zero_personal_data":
       return m.guaranteeZeroPersonalData;
+    default:
+      return null;
   }
 }
 
@@ -79,6 +82,9 @@ export function AgentPackageTrialModal({
   const [guarantees, setGuarantees] =
     useState<readonly AgentPackageSandboxGuarantee[]>(DEFAULT_GUARANTEES);
   const [busy, setBusy] = useState(false);
+  const [pendingUserPrompt, setPendingUserPrompt] = useState<string | null>(
+    null,
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [blocked, setBlocked] = useState<AgentPackageBlockedResponse | null>(
     null,
@@ -161,6 +167,7 @@ export function AgentPackageTrialModal({
     if (trimmed.length > MAX_AGENT_PACKAGE_PREVIEW_MESSAGE_CHARS) return;
 
     setBusy(true);
+    setPendingUserPrompt(trimmed);
     setErrorMessage(null);
     setBlocked(null);
 
@@ -175,6 +182,17 @@ export function AgentPackageTrialModal({
     abortRef.current = controller;
 
     try {
+      const maxDecodedBytes = Math.floor(
+        (MAX_AGENT_PACKAGE_ARCHIVE_BASE64_CHARS * 3) / 4,
+      );
+      if (file.size > maxDecodedBytes) {
+        if (mountedRef.current) {
+          setDraft(trimmed);
+          setErrorMessage(t(m.trialErrorTooLarge));
+        }
+        return;
+      }
+
       let encoded = archiveBase64Ref.current;
       if (!encoded) {
         encoded = await encodeArchiveFileToBase64(file);
@@ -210,7 +228,10 @@ export function AgentPackageTrialModal({
       setManifest(response.manifest_summary);
       setMaxTurns(response.max_turns || MAX_AGENT_PACKAGE_PREVIEW_TURNS);
       setTurnsUsed(response.turn_index);
-      if (response.sandbox_guarantees.length > 0) {
+      if (
+        Array.isArray(response.sandbox_guarantees) &&
+        response.sandbox_guarantees.length > 0
+      ) {
         setGuarantees(response.sandbox_guarantees);
       }
       setMessages([
@@ -227,7 +248,10 @@ export function AgentPackageTrialModal({
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) {
+        setPendingUserPrompt(null);
+        setBusy(false);
+      }
     }
   }
 
@@ -244,6 +268,7 @@ export function AgentPackageTrialModal({
     abortRef.current?.abort();
     abortRef.current = null;
     setBusy(false);
+    setPendingUserPrompt(null);
     setMessages([]);
     setTurnsUsed(0);
     setDraft("");
@@ -309,7 +334,7 @@ export function AgentPackageTrialModal({
           data-testid="agent-package-trial-turn-counter"
         >
           {trialComplete
-            ? t(m.trialTurnLimitBadge)
+            ? t(m.trialTurnLimitBadge, { max: maxTurns, used: turnsUsed })
             : `${t(m.trialTurnCounter, { used: turnsUsed, max: maxTurns })} · ${t(m.trialTurnsRemaining, { remaining: remainingTurns })}`}
         </span>
       }
@@ -360,7 +385,10 @@ export function AgentPackageTrialModal({
                 key={guarantee}
               >
                 <Icon icon={Shield01Icon} size={11} />
-                {t(guaranteeMessage(guarantee))}
+                {(() => {
+                  const msg = guaranteeMessage(guarantee);
+                  return msg ? t(msg) : String(guarantee);
+                })()}
               </span>
             ))}
           </div>
@@ -368,7 +396,7 @@ export function AgentPackageTrialModal({
 
         {/* Transcript viewport */}
         <div className="workspace-scrollbar flex max-h-80 min-h-48 flex-col gap-2.5 overflow-y-auto rounded-xl border border-border bg-app-surface p-3">
-          {messages.length === 0 && !busy ? (
+          {messages.length === 0 && !busy && !pendingUserPrompt ? (
             <div className="m-auto max-w-md space-y-2 py-6 text-center">
               <p className="text-sm font-medium text-foreground">
                 {t(m.trialEmptyTitle)}
@@ -378,44 +406,60 @@ export function AgentPackageTrialModal({
               </p>
             </div>
           ) : (
-            messages.map((msg, idx) => (
-              <div
-                className={cn(
-                  "flex flex-col gap-1",
-                  msg.role === "user" ? "items-end" : "items-start",
-                )}
-                data-role={msg.role}
-                key={`${msg.role}-${idx}`}
-              >
-                <span className="px-1 text-[10px] font-medium text-muted-foreground">
-                  {msg.role === "user" ? t(m.trialRoleUser) : displayName}
-                </span>
+            <>
+              {messages.map((msg, idx) => (
                 <div
                   className={cn(
-                    "max-w-[85%] whitespace-pre-wrap rounded-xl border px-3 py-2 text-xs leading-5 [overflow-wrap:anywhere]",
-                    msg.role === "user"
-                      ? "border-primary/25 bg-primary/10 text-foreground"
-                      : "border-border bg-muted/35 text-foreground",
+                    "flex flex-col gap-1",
+                    msg.role === "user" ? "items-end" : "items-start",
                   )}
+                  data-role={msg.role}
+                  key={`${msg.role}-${idx}`}
                 >
-                  {msg.content}
+                  <span className="px-1 text-[10px] font-medium text-muted-foreground">
+                    {msg.role === "user" ? t(m.trialRoleUser) : displayName}
+                  </span>
+                  <div
+                    className={cn(
+                      "max-w-[85%] whitespace-pre-wrap rounded-xl border px-3 py-2 text-xs leading-5 [overflow-wrap:anywhere]",
+                      msg.role === "user"
+                        ? "border-primary/25 bg-primary/10 text-foreground"
+                        : "border-border bg-muted/35 text-foreground",
+                    )}
+                  >
+                    {msg.content}
+                  </div>
                 </div>
-              </div>
-            ))
+              ))}
+              {pendingUserPrompt ? (
+                <div
+                  className="flex flex-col items-end gap-1"
+                  data-testid="agent-package-trial-pending-user"
+                >
+                  <span className="px-1 text-[10px] font-medium text-muted-foreground">
+                    {t(m.trialRoleUser)}
+                  </span>
+                  <div className="max-w-[85%] whitespace-pre-wrap rounded-xl border border-primary/25 bg-primary/10 px-3 py-2 text-xs leading-5 text-foreground [overflow-wrap:anywhere]">
+                    {pendingUserPrompt}
+                  </div>
+                </div>
+              ) : null}
+            </>
           )}
           {busy ? (
             <div
               className="inline-flex items-center gap-1.5 self-start rounded-xl border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
               role="status"
             >
-              {t(m.trialSendingAction)}
+              <Spinner size={13} />
+              <span>{t(m.trialSendingAction)}</span>
             </div>
           ) : null}
           <div ref={transcriptEndRef} />
         </div>
 
-        {/* Starter prompt chips (hidden once all 3 turns are spent) */}
-        {!trialComplete ? (
+        {/* Starter prompt chips (shown only before the first turn) */}
+        {messages.length === 0 && !pendingUserPrompt && !trialComplete ? (
           <div className="flex flex-wrap gap-1.5">
             {starterPrompts.map((prompt, idx) => (
               <button
@@ -430,14 +474,15 @@ export function AgentPackageTrialModal({
               </button>
             ))}
           </div>
-        ) : (
+        ) : null}
+        {trialComplete ? (
           <p
             className="rounded-xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2 text-xs text-(--app-status-success-text)"
             role="status"
           >
             {t(m.trialCompleteBanner)}
           </p>
-        )}
+        ) : null}
 
         {blocked ? (
           <AgentPackageBlockedAlert mode="import" response={blocked} />
@@ -462,7 +507,7 @@ export function AgentPackageTrialModal({
         >
           <textarea
             aria-label={t(m.trialInputLabel)}
-            className="max-h-28 min-h-10 flex-1 resize-y rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+            className="max-h-28 min-h-10 flex-1 resize-y rounded-xl border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             data-autofocus=""
             disabled={busy || trialComplete}
             maxLength={MAX_AGENT_PACKAGE_PREVIEW_MESSAGE_CHARS}

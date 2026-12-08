@@ -52,7 +52,10 @@ import {
 import { downloadInRegion } from "@linger/local-installation/region";
 import { latestLegacyBackup } from "@linger/local-installation/legacy-database";
 import { legacyMigrationPending } from "@linger/local-installation/home";
-import { loadInstance } from "@linger/local-installation/instance";
+import {
+  loadInstance,
+  privateDirectory,
+} from "@linger/local-installation/instance";
 import {
   isStopCoveredByCompletion,
   readStopCompletion,
@@ -61,10 +64,19 @@ import {
   foldersInUse,
   inspectNativeProcess,
 } from "@linger/local-installation/native-process";
-import { isValidSemver } from "@linger/local-installation/localmodels-active";
+import {
+  isValidSemver,
+  resolveEffectiveToolSource,
+} from "@linger/local-installation/localmodels-active";
+import {
+  localmodelsToolEnvironment,
+  localmodelsToolFromEnvironment,
+} from "@linger/local-installation/localmodels-computer";
 import {
   bundledToolArchivePath,
   ensureLocalmodelsTool,
+  localmodelsBaseDirectory,
+  localmodelsStateDirectory,
   readPublishedTool,
 } from "@linger/local-installation/localmodels-tool";
 import {
@@ -96,6 +108,7 @@ import {
 } from "@linger/local-installation/setup-models";
 import {
   LIBRARY_MODEL_ID,
+  parseGpuVendor,
   type SetupChoice,
   type SetupMemory,
   setupChoices,
@@ -481,6 +494,11 @@ export interface LocalServerStatus {
   readonly backgroundModel?: SetupBackgroundModel;
   // While an installation runs or after it failed: the source it installs.
   readonly source?: "local" | "subscription" | "byok";
+  // While an installer job is running or after it failed: the installer's own
+  // stage (such as "runtime" or "services") and structured failure codes.
+  readonly installerStage?: string;
+  readonly errorCode?: string;
+  readonly errorCauseCode?: string;
 }
 
 export interface LocalModelsDegradedStatus {
@@ -516,7 +534,7 @@ export interface LocalServerOptions {
   readonly daemonExecutable?:
     | string
     | (() => string | undefined | Promise<string | undefined>);
-  // The bundled installer (installer.js, web/, native-process-worker.mjs).
+  // The bundled installer (installer.js, native-process-worker.mjs, v2-esm-resolve.mjs).
   readonly installerDirectory: string;
   // Shared bundled Node.js executable shipped with Computer tools
   // (resources/runtime/bin/node(.exe)), reused for Native services.
@@ -822,6 +840,9 @@ export class LocalServerModule implements Module {
   #locationChoiceSeq = 0;
   #refusal: WindowsPrivateRefusal | undefined;
   #failure: LocalServerFailure | undefined;
+  #installerStage: string | undefined;
+  #installerErrorCode: string | undefined;
+  #installerErrorCauseCode: string | undefined;
   // While failed for low free GPU memory: how much was free and needed.
   #gpuMemory: GpuMemoryShortfall | undefined;
   #waiting: LocalServerWaiting | undefined;
@@ -835,6 +856,9 @@ export class LocalServerModule implements Module {
   #preStagedLocalmodelsKeys = new Set<string>();
   #preStagedNativeComponentKeys = new Set<string>();
   #stagingSources = new Map<string, Promise<void>>();
+  #backgroundTool:
+    | { home: string; controller: AbortController; promise: Promise<void> }
+    | undefined;
   #abortedStaging = new WeakSet<Promise<void>>();
   #prestage: PrestageTask | undefined;
   readonly #prestageSettling = new Map<string, Promise<unknown>>();
@@ -1041,6 +1065,7 @@ export class LocalServerModule implements Module {
     this.#offServerChanged = ctx.bus.on("server.changed", (serverUrl) => {
       if (this.#origin && sameOrigin(this.#origin, serverUrl)) return;
       this.#cancelBackgroundReconcile();
+      void this.#cancelBackgroundLocalmodelsTool();
       this.#origin = undefined;
       if (ctx.config.get().localServer !== false)
         ctx.config.update({ localServer: false });
@@ -1085,6 +1110,7 @@ export class LocalServerModule implements Module {
       this.#hadRunningInstallAtStop || this.#running !== undefined;
     this.#cancelPrestage("stopped");
     this.#cancelBackgroundReconcile();
+    void this.#cancelBackgroundLocalmodelsTool();
     this.#recoveryGraceAbort?.abort();
     this.#runtimes.stopAll();
     this.#background.stop();
@@ -1120,8 +1146,19 @@ export class LocalServerModule implements Module {
     this.#installAbort?.abort();
     const bgWaitMs = Math.min(QUIT_BACKGROUND_STOP_WAIT_MS, remainingMs());
     const cancelWaitMs = Math.min(QUIT_CANCEL_ACTIVE_TIMEOUT_MS, remainingMs());
+    const backgroundToolStopped = this.#cancelBackgroundLocalmodelsTool();
+    let backgroundToolTimer: ReturnType<typeof setTimeout> | undefined;
     await Promise.all([
       this.#background.stopAndWait(bgWaitMs),
+      Promise.race([
+        backgroundToolStopped,
+        new Promise<void>((resolve) => {
+          backgroundToolTimer = setTimeout(resolve, cancelWaitMs);
+          backgroundToolTimer.unref?.();
+        }),
+      ]).finally(() => {
+        clearTimeout(backgroundToolTimer);
+      }),
       this.#installer
         ?.cancelActive(AbortSignal.timeout(cancelWaitMs))
         .catch(() => undefined),
@@ -1829,6 +1866,16 @@ export class LocalServerModule implements Module {
       ...(this.#source &&
       (this.#phase === "installing" || this.#phase === "failed")
         ? { source: this.#source }
+        : {}),
+      ...(this.#installerStage &&
+      (this.#phase === "installing" || this.#phase === "failed")
+        ? { installerStage: this.#installerStage }
+        : {}),
+      ...(this.#installerErrorCode && this.#phase === "failed"
+        ? { errorCode: this.#installerErrorCode }
+        : {}),
+      ...(this.#installerErrorCauseCode && this.#phase === "failed"
+        ? { errorCauseCode: this.#installerErrorCauseCode }
         : {}),
     };
   }
@@ -2770,6 +2817,7 @@ export class LocalServerModule implements Module {
         const value = version(reason[key]);
         return value !== null ? { [key]: value } : {};
       };
+      const vendor = parseGpuVendor(reason.gpuVendor);
       return {
         code: reason.code as string,
         ...counted("gpuIndex"),
@@ -2778,6 +2826,7 @@ export class LocalServerModule implements Module {
         ...versioned("detectedCudaVersion"),
         ...versioned("requiredCudaVersion"),
         ...versioned("driverVersion"),
+        ...(vendor !== undefined ? { gpuVendor: vendor } : {}),
       };
     };
     const reasons = [
@@ -3055,6 +3104,7 @@ export class LocalServerModule implements Module {
     if (!status.available)
       throw new Error("Running LingerX on this computer is not supported here");
     this.#cancelBackgroundReconcile();
+    void this.#cancelBackgroundLocalmodelsTool();
     const installAbort = new AbortController();
     this.#installAbort = installAbort;
     const signal = AbortSignal.any([this.#abort.signal, installAbort.signal]);
@@ -3081,6 +3131,9 @@ export class LocalServerModule implements Module {
       // A retry starts over from the first step.
       this.#step = "prepare";
       this.#progress = 0;
+      this.#installerStage = undefined;
+      this.#installerErrorCode = undefined;
+      this.#installerErrorCauseCode = undefined;
       this.#endSignIn();
       this.#advance("prepare", 0, "Checking this computer…");
       if (this.#locationError) throw new Error(this.#locationError);
@@ -3178,16 +3231,20 @@ export class LocalServerModule implements Module {
           .prewarmAssets(origin);
       };
       const runInstaller = async (next: LocalServerPlan, fresh = false) => {
-        return this.#timed("installer_job", () =>
+        const result = await this.#timed("installer_job", () =>
           installer.run(
             next,
             signal,
-            (stage, share, text, transfer) =>
-              this.#advance(stage, share, text, transfer),
+            (stage, share, text, transfer, installerStage) =>
+              this.#advance(stage, share, text, transfer, installerStage),
             fresh,
             prewarm,
           ),
         );
+        // Clear the finished job's stage before post-job steps (sign-in,
+        // connect, enrollment, agents) run so later failures do not inherit it.
+        this.#installerStage = undefined;
+        return result;
       };
       // Reuse a fresh non-local recommendation from the setup window check
       // instead of running a duplicate setup inspection.
@@ -3370,12 +3427,49 @@ export class LocalServerModule implements Module {
       await prune;
       await installer.shutdown();
       this.#set("ready", "LingerX is running on this computer.");
+      this.#scheduleBackgroundLocalmodelsTool(home);
     } catch (error) {
       this.#endSignIn();
       if (signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
+      const jobFailure = error as {
+        installerStage?: unknown;
+        installerErrorCode?: unknown;
+        installerErrorCauseCode?: unknown;
+      } | null;
+      const reportedStage =
+        typeof jobFailure?.installerStage === "string" &&
+        jobFailure.installerStage
+          ? jobFailure.installerStage
+          : undefined;
+      const installerStage = reportedStage ?? this.#installerStage;
+      const installerErrorCode =
+        typeof jobFailure?.installerErrorCode === "string" &&
+        jobFailure.installerErrorCode
+          ? jobFailure.installerErrorCode
+          : undefined;
+      const installerErrorCauseCode =
+        typeof jobFailure?.installerErrorCauseCode === "string" &&
+        jobFailure.installerErrorCauseCode
+          ? jobFailure.installerErrorCauseCode
+          : undefined;
+      if (reportedStage) {
+        this.#installerStage = reportedStage;
+        const failedStep = STAGES[reportedStage]?.[0];
+        if (failedStep) {
+          const steps = this.#steps();
+          this.#step = steps.includes(failedStep) ? failedStep : "prepare";
+        }
+      }
+      this.#installerErrorCode = installerErrorCode;
+      this.#installerErrorCauseCode = installerErrorCauseCode;
       this.#ctx?.log.warn("local_server.install_failed", {
         step: this.#step,
+        ...(installerStage ? { stage: installerStage } : {}),
+        ...(installerErrorCode ? { error_code: installerErrorCode } : {}),
+        ...(installerErrorCauseCode
+          ? { error_cause_code: installerErrorCauseCode }
+          : {}),
         error: message,
       });
       this.#set(
@@ -3399,6 +3493,7 @@ export class LocalServerModule implements Module {
     share: number,
     message: string,
     transfer?: Transfer,
+    installerStage?: string,
   ): void {
     const steps = this.#steps();
     share = Math.min(1, Math.max(0, share));
@@ -3415,6 +3510,7 @@ export class LocalServerModule implements Module {
       (steps.indexOf(step) + share) / steps.length,
     );
     this.#transfer = transfer && { ...transfer, label: message };
+    this.#installerStage = installerStage;
     this.#set("installing", message);
   }
 
@@ -4319,6 +4415,13 @@ export class LocalServerModule implements Module {
     if (phase !== "installing" && phase !== "ready" && phase !== "failed") {
       this.#progress = 0;
       this.#step = "prepare";
+    }
+    if (phase !== "installing" && phase !== "failed") {
+      this.#installerStage = undefined;
+    }
+    if (phase !== "failed") {
+      this.#installerErrorCode = undefined;
+      this.#installerErrorCauseCode = undefined;
     }
     if (phase === "ready") this.#progress = 1;
     if (phase !== "installing") this.#transfer = undefined;
@@ -5960,6 +6063,7 @@ export class LocalServerModule implements Module {
         if (signal.aborted) return;
       }
       this.#ctx?.bus.emit("local-server.changed");
+      this.#scheduleBackgroundLocalmodelsTool(record.home);
       this.#ctx?.log.info("local_server.resume_succeeded", {
         total_ms: Date.now() - startedAt,
         background: true,
@@ -6200,6 +6304,7 @@ export class LocalServerModule implements Module {
         currentRecord.origin,
       );
       this.#set("ready", "LingerX is running on this computer.");
+      this.#scheduleBackgroundLocalmodelsTool(currentRecord.home);
       this.#ctx?.log.info("local_server.resume_succeeded", {
         total_ms: Date.now() - startedAt,
       });
@@ -6264,6 +6369,7 @@ export class LocalServerModule implements Module {
   // is left of that instance.
   async #reset(): Promise<void> {
     this.#cancelBackgroundReconcile();
+    void this.#cancelBackgroundLocalmodelsTool();
     const ctx = this.#ctx!;
     try {
       await rm(this.#recordFile(), { force: true });
@@ -6747,6 +6853,118 @@ export class LocalServerModule implements Module {
     });
     ctx.bus.emit("computer.runtime");
     return true;
+  }
+
+  #cancelBackgroundLocalmodelsTool(): Promise<void> {
+    const active = this.#backgroundTool;
+    if (!active) return Promise.resolve();
+    this.#backgroundTool = undefined;
+    active.controller.abort();
+    return active.promise;
+  }
+
+  // Non-local installs (BYOK / subscription) skip downloading the localmodels
+  // kit during setup and resume so Ready never stalls on the network. Stage the
+  // pinned kit asynchronously afterward and hand its paths to ComputerDaemon
+  // when idle so local models, speech, TTS, and decoupled kit updates still
+  // become available once online.
+  #scheduleBackgroundLocalmodelsTool(home: string): void {
+    const ctx = this.#ctx;
+    if (!ctx || this.#abort.signal.aborted) return;
+    if (localmodelsToolFromEnvironment(ctx.config.get().runtimeEnvironment))
+      return;
+    const normalizedHome = path.resolve(home);
+    if (
+      this.#backgroundTool &&
+      this.#backgroundTool.home === normalizedHome &&
+      !this.#backgroundTool.controller.signal.aborted
+    ) {
+      return;
+    }
+    void this.#cancelBackgroundLocalmodelsTool();
+    const controller = new AbortController();
+    const signal = AbortSignal.any([this.#abort.signal, controller.signal]);
+    const promise = this.#stageBackgroundLocalmodelsTool(home, signal)
+      .catch((error: unknown) => {
+        if (signal.aborted) return;
+        this.#ctx?.log.warn("local_server.background_tool_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        if (this.#backgroundTool?.controller === controller) {
+          this.#backgroundTool = undefined;
+        }
+      });
+    this.#backgroundTool = { home: normalizedHome, controller, promise };
+  }
+
+  async #stageBackgroundLocalmodelsTool(
+    home: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const distributionFile = path.join(
+      this.#options.installerDirectory,
+      "distribution.json",
+    );
+    const source = await readPublishedTool(distributionFile);
+    if (!source || signal.aborted) return;
+    const lingerVersion = await this.#resolveAppVersion();
+    if (signal.aborted) return;
+    const effective = await resolveEffectiveToolSource(home, source, {
+      ...(lingerVersion ? { lingerVersion } : {}),
+      retireStale: true,
+    });
+    if (!effective.source || signal.aborted) return;
+    const startedAt = Date.now();
+    const tool = await ensureLocalmodelsTool(
+      home,
+      { signal },
+      {
+        source: effective.source,
+        origin: effective.origin,
+        ...(effective.origin === "bundled"
+          ? { bundledArchivePath: bundledToolArchivePath(distributionFile) }
+          : {}),
+        fetcher: followHttps(this.#options.fetch ?? fetch),
+      },
+    );
+    if (signal.aborted) return;
+    const stateDirectory = localmodelsStateDirectory(home);
+    const baseDirectory = localmodelsBaseDirectory(home);
+    await privateDirectory(stateDirectory);
+    await privateDirectory(baseDirectory);
+    if (signal.aborted) return;
+    const record = await this.#readRecord();
+    if (signal.aborted) return;
+    const currentConfig = this.#ctx?.config.get();
+    if (
+      !this.#ctx ||
+      !currentConfig ||
+      record?.home !== home ||
+      currentConfig.serverUrl === undefined ||
+      !sameOrigin(currentConfig.serverUrl, record.origin) ||
+      !currentConfig.computerId ||
+      localmodelsToolFromEnvironment(currentConfig.runtimeEnvironment)
+    ) {
+      return;
+    }
+    const nextEnvironment = {
+      ...(currentConfig.runtimeEnvironment ?? {}),
+      ...localmodelsToolEnvironment({
+        python: tool.python,
+        moduleDirectory: tool.moduleDir,
+        stateDirectory,
+        baseDirectory,
+      }),
+    };
+    this.#ctx.config.update({ runtimeEnvironment: nextEnvironment });
+    this.#ctx.log.info("local_server.background_tool_ready", {
+      sha256: effective.source.sha256.slice(0, 12),
+      origin: effective.origin,
+      ms: Date.now() - startedAt,
+    });
+    this.#ctx.bus.emit("computer.runtime");
   }
 
   // Reads the desktop instance's current origin from instance.json via the
@@ -7458,11 +7676,13 @@ function gpuMemoryGuidance(shortfall: GpuMemoryShortfall | undefined): string {
   return `The graphics card doesn't have enough free memory for this local model${counts ? ` (${formatGpuMemoryShortfall(counts)})` : ""}. Close programs that use the GPU and try again, or choose another AI runtime.`;
 }
 
-// A failed installer job as an error; low free GPU memory carries a code so
-// the setup page says it in the person's language.
+// A failed installer job as an error; carries the installer's failing stage
+// and structured error codes for diagnostics, plus low free GPU memory counts
+// so the setup page says it in the person's language.
 function installJobError(
   job: Pick<
     Job,
+    | "stage"
     | "errorCode"
     | "errorCauseCode"
     | "errorReasons"
@@ -7479,11 +7699,22 @@ function installJobError(
     job.errorGpuMemory?.freeBytes,
     job.errorGpuMemory?.requiredBytes,
   );
-  return gpuMemory
-    ? Object.assign(error, {
-        code: "local_model_gpu_memory" satisfies LocalServerFailure,
-        ...(counts ? { gpuMemory: counts } : {}),
-      })
+  const metadata: {
+    code?: LocalServerFailure;
+    gpuMemory?: GpuMemoryShortfall;
+    installerStage?: string;
+    installerErrorCode?: string;
+    installerErrorCauseCode?: string;
+  } = {};
+  if (gpuMemory) {
+    metadata.code = "local_model_gpu_memory";
+    if (counts) metadata.gpuMemory = counts;
+  }
+  if (job.stage) metadata.installerStage = job.stage;
+  if (job.errorCode) metadata.installerErrorCode = job.errorCode;
+  if (job.errorCauseCode) metadata.installerErrorCauseCode = job.errorCauseCode;
+  return Object.keys(metadata).length > 0
+    ? Object.assign(error, metadata)
     : error;
 }
 
@@ -7698,6 +7929,7 @@ export class InstallerApi {
       share: number,
       message: string,
       transfer?: Transfer,
+      installerStage?: string,
     ) => void,
     fresh = false,
     onOriginReady?: (origin: string) => void,
@@ -7837,6 +8069,7 @@ export class InstallerApi {
               ? { name: bytes.name }
               : {}),
           },
+          job.stage,
         );
       }
       if (finished(job)) {
@@ -7883,7 +8116,13 @@ export class InstallerApi {
       ) {
         approved = planId;
         replanCause = undefined;
-        onStep("services", 0, "Deploying the local model");
+        onStep(
+          "services",
+          0,
+          "Deploying the local model",
+          undefined,
+          "runtime",
+        );
         job = await this.#json<Job>(
           `/api/jobs/${encodeURIComponent(job.id)}/retry`,
           { localModelsApproval: planId },
@@ -7900,7 +8139,13 @@ export class InstallerApi {
           !!job.errorCauseCode && RETRY_APPLY_CAUSES.has(job.errorCauseCode);
         if (approved && !retriedApply && retryableApply) {
           retriedApply = true;
-          onStep("services", 0, "Deploying the local model");
+          onStep(
+            "services",
+            0,
+            "Deploying the local model",
+            undefined,
+            "runtime",
+          );
           job = await this.#json<Job>(
             `/api/jobs/${encodeURIComponent(job.id)}/retry`,
             { localModelsApproval: approved },
@@ -7910,7 +8155,13 @@ export class InstallerApi {
         if (!replanned && !(retriedApply && retryableApply)) {
           replanned = true;
           replanCause = job;
-          onStep("services", 0, "Deploying the local model");
+          onStep(
+            "services",
+            0,
+            "Deploying the local model",
+            undefined,
+            "runtime",
+          );
           job = await this.#json<Job>(
             `/api/jobs/${encodeURIComponent(job.id)}/retry`,
             { localModelsReplan: true },
@@ -7930,7 +8181,14 @@ export class InstallerApi {
         signal,
       });
       job = await this.#poll(job.id, signal, () => {
-        if (shown) onStep(shown[0], shown[1], "Reconnecting to the installer…");
+        if (shown)
+          onStep(
+            shown[0],
+            shown[1],
+            "Reconnecting to the installer…",
+            undefined,
+            job.stage,
+          );
       });
     }
   }

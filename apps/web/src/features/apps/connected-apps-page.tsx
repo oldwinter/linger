@@ -31,6 +31,7 @@ import {
   shownWebSearchBackends,
   webSearchBackendsQueryOptions,
 } from "@/features/web-search/web-search-backends";
+import { webSearchBackendDescription } from "@/features/web-search/web-search-backend-text";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -38,6 +39,7 @@ import { useT } from "@/i18n/use-translation";
 import { AppLogo } from "./app-logo";
 import {
   ANOTHER_ME_ONLY_APPS,
+  appDescription,
   appSummary,
   groupCatalogApps,
   WEB_SEARCH_FILTER,
@@ -77,12 +79,18 @@ const LazyWebhooksManagementSection = lazy(() =>
   })),
 );
 
-function matchesWebhooksShortcutQuery(normalizedQuery: string): boolean {
+function matchesWebhooksShortcutQuery(
+  normalizedQuery: string,
+  t: Translate,
+): boolean {
   if (!normalizedQuery) return false;
   return (
     "webhooks".includes(normalizedQuery) ||
     "inbound webhook".includes(normalizedQuery) ||
-    normalizedQuery.includes("webhook")
+    normalizedQuery.includes("webhook") ||
+    t(m.webhooksShortcutTitle).toLowerCase().includes(normalizedQuery) ||
+    t(m.webhooksShortcutSummary).toLowerCase().includes(normalizedQuery) ||
+    t(m.filterWebhooks).toLowerCase().includes(normalizedQuery)
   );
 }
 
@@ -99,6 +107,7 @@ function matchesConnectorQuery(
   return (
     app.display_name.toLowerCase().includes(normalizedQuery) ||
     appSummary(app, t).toLowerCase().includes(normalizedQuery) ||
+    appDescription(app, t).toLowerCase().includes(normalizedQuery) ||
     app.description.toLowerCase().includes(normalizedQuery)
   );
 }
@@ -129,8 +138,10 @@ export function ConnectedAppsPage() {
     googleDirectOAuthQueryOptions(client, directGoogleTenantId),
   );
   // TeamHub lists only Connections that are not revoked.
-  const visibleConnections = connections.data?.connections ?? [];
-  const allApps = apps.data?.apps ?? [];
+  const visibleConnections = Array.isArray(connections.data?.connections)
+    ? connections.data.connections
+    : [];
+  const allApps = Array.isArray(apps.data?.apps) ? apps.data.apps : [];
   const groups = groupCatalogApps(allApps);
   const catalogApps = groups.flatMap((entry) => entry.apps);
   // Apps outside the groups are not offered, but an account already connected
@@ -198,6 +209,9 @@ export function ConnectedAppsPage() {
     ? baseSearchBackends.filter(
         (backend) =>
           backend.name.toLowerCase().includes(normalizedQuery) ||
+          webSearchBackendDescription(backend, t)
+            .toLowerCase()
+            .includes(normalizedQuery) ||
           backend.description.toLowerCase().includes(normalizedQuery),
       )
     : baseSearchBackends;
@@ -224,7 +238,7 @@ export function ConnectedAppsPage() {
     !webhooksFilter &&
     effectiveFilter === "all" &&
     hasSearch &&
-    matchesWebhooksShortcutQuery(normalizedQuery);
+    matchesWebhooksShortcutQuery(normalizedQuery, t);
   const emptySearchTab =
     searchFilter &&
     hasSearch &&
@@ -304,7 +318,7 @@ export function ConnectedAppsPage() {
 
   // Groups decide only what the grid offers; the dialog opens for any app
   // TeamHub lists, so links like Agent Info's `?app=googledrive` still work.
-  const selectedApp = apps.data?.apps.find((app) => app.key === requestedApp);
+  const selectedApp = allApps.find((app) => app.key === requestedApp);
 
   function openApp(appKey: TeamHubExternalAppKey) {
     setSearchParams(
@@ -366,6 +380,12 @@ export function ConnectedAppsPage() {
                   className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
                   onChange={(event) => setSearchQuery(event.target.value)}
                   onKeyDown={(event) => {
+                    if (
+                      event.nativeEvent.isComposing ||
+                      event.keyCode === 229
+                    ) {
+                      return;
+                    }
                     if (event.key === "Escape" && searchQuery) {
                       event.preventDefault();
                       setSearchQuery("");
@@ -388,7 +408,7 @@ export function ConnectedAppsPage() {
                 ) : null}
               </label>
             </div>
-            <div className="mb-5 flex items-start gap-3">
+            <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
               <div
                 aria-label={t(m.connectorCategories)}
                 className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
@@ -408,7 +428,7 @@ export function ConnectedAppsPage() {
               </div>
               <label
                 className={cn(
-                  "inline-flex h-7 shrink-0 cursor-pointer select-none items-center gap-2 text-sm transition-colors duration-150 motion-reduce:transition-none",
+                  "inline-flex min-h-10 shrink-0 cursor-pointer select-none items-center gap-2 text-sm transition-colors duration-150 motion-reduce:transition-none md:min-h-9",
                   connectedOnly
                     ? "text-foreground"
                     : "text-muted-foreground hover:text-foreground",
@@ -520,7 +540,7 @@ export function ConnectedAppsPage() {
                     <h2 className="text-sm font-medium text-foreground">
                       {t(m.webhooksShortcutTitle)}
                     </h2>
-                    <p className="truncate text-xs text-muted-foreground">
+                    <p className="line-clamp-2 text-xs text-muted-foreground">
                       {t(m.webhooksShortcutSummary)}
                     </p>
                   </div>

@@ -589,3 +589,44 @@ func TestLiveApprovalsSourceRoomChipAndRunsSearchTouchTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveOfflineBannerSuppressedWhenShellHandlesIt(t *testing.T) {
+	t.Cleanup(func() {
+		i18n.SetPreference(config.LanguageEN)
+	})
+	i18n.SetPreference(config.LanguageEN)
+
+	_, store, _ := setupLiveHarness(t)
+	offlineSnap := store.Snapshot()
+	offlineSnap.OfflineViewingCache = true
+	offlineSnap.TransientError = "network unreachable"
+
+	standaloneCtl := live.NewController(store, live.NavigationHooks{})
+	ttStandalone := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			standaloneCtl.View(c, offlineSnap)
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttStandalone.Frame()
+	if !ttStandalone.HasText(i18n.T("live.offline_banner")) {
+		t.Fatalf("expected offline banner when ShellHandlesOfflineBanner is false, texts=%v", ttStandalone.Texts())
+	}
+
+	shellCtl := live.NewController(store, live.NavigationHooks{
+		ShellHandlesOfflineBanner: true,
+	})
+	ttShell := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			shellCtl.View(c, offlineSnap)
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttShell.Frame()
+	if ttShell.HasText(i18n.T("live.offline_banner")) {
+		t.Fatalf("expected duplicate offline banner suppressed when ShellHandlesOfflineBanner is true, texts=%v", ttShell.Texts())
+	}
+	if ttShell.HasText("network unreachable") {
+		t.Fatalf("expected transient error suppressed while offline banner is handled by shell, texts=%v", ttShell.Texts())
+	}
+}

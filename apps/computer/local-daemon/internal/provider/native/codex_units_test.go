@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -600,13 +601,13 @@ func TestCodexToolOutputTokenLimitFollowsContextWindow(t *testing.T) {
 		}
 	}
 	spec := RunSpec{Dir: "/work", Model: "local", ContextWindow: 64896}
-	small := codexBindingFingerprint("/home", "", spec)
+	small := codexBindingFingerprint("/home", "", "openai", nil, spec)
 	spec.ContextWindow = 272000
-	if large := codexBindingFingerprint("/home", "", spec); large == small {
+	if large := codexBindingFingerprint("/home", "", "openai", nil, spec); large == small {
 		t.Fatal("a different tool output limit must rebind the thread")
 	}
 	spec.ContextWindow = 400000
-	if capped := codexBindingFingerprint("/home", "", spec); capped != codexBindingFingerprint("/home", "", RunSpec{Dir: "/work", Model: "local", ContextWindow: 1048576}) {
+	if capped := codexBindingFingerprint("/home", "", "openai", nil, spec); capped != codexBindingFingerprint("/home", "", "openai", nil, RunSpec{Dir: "/work", Model: "local", ContextWindow: 1048576}) {
 		t.Fatal("windows that keep the same limit must keep the thread")
 	}
 }
@@ -770,8 +771,8 @@ func TestCodexReadOnlySweepSandboxAndResidentIsolation(t *testing.T) {
 		t.Fatalf("read_only_sweep resident matched normal spec: fields=%v", fields)
 	}
 
-	fpSweep := codexBindingFingerprint("/home", "", spec)
-	fpNormal := codexBindingFingerprint("/home", "", RunSpec{
+	fpSweep := codexBindingFingerprint("/home", "", "openai", nil, spec)
+	fpNormal := codexBindingFingerprint("/home", "", "openai", nil, RunSpec{
 		Dir:   "/work",
 		Model: "gpt-5",
 		CodexPermissionHook: &permission.CodexHook{
@@ -781,5 +782,299 @@ func TestCodexReadOnlySweepSandboxAndResidentIsolation(t *testing.T) {
 	})
 	if fpSweep == fpNormal {
 		t.Fatal("read_only_sweep must produce a distinct thread binding fingerprint")
+	}
+}
+
+func TestCodexEffectiveAndDeclaredModelProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"empty config defaults to openai", `{"config":{"features":{"memories":false,"memory_tool":false}}}`, "openai"},
+		{"null model_provider defaults to openai", `{"config":{"model_provider":null}}`, "openai"},
+		{"top-level custom provider", `{"config":{"model_provider":"custom"}}`, "custom"},
+		{"active profile overrides top-level", `{"config":{"model_provider":"openai","profile":"work","profiles":{"work":{"model_provider":"gateway"}}}}`, "gateway"},
+		{"inactive profile ignored", `{"config":{"model_provider":"openai","profiles":{"work":{"model_provider":"gateway"}}}}`, "openai"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := codexEffectiveModelProvider(json.RawMessage(tc.raw)); got != tc.want {
+				t.Fatalf("codexEffectiveModelProvider = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	if got := codexNormalizeModelProvider(""); got != "openai" {
+		t.Fatalf("default model provider = %q", got)
+	}
+	if got := codexNormalizeModelProvider(" custom "); got != "custom" {
+		t.Fatalf("trimmed custom provider = %q", got)
+	}
+
+	spec := RunSpec{Dir: "/work", Model: "gpt-5"}
+	defaultFP := codexBindingFingerprint("/home", "digest", "", nil, spec)
+	openaiFP := codexBindingFingerprint("/home", "digest", "openai", nil, spec)
+	customFP := codexBindingFingerprint("/home", "digest", "custom", nil, spec)
+	overrideFP := codexBindingFingerprint("/home", "digest", "custom", []string{"-c", `model_providers.custom.base_url="http://127.0.0.1:9999/v1"`}, spec)
+	if defaultFP != openaiFP {
+		t.Fatal("empty and openai providers must share the same binding fingerprint")
+	}
+	if customFP == openaiFP {
+		t.Fatal("distinct model providers must not share a binding fingerprint")
+	}
+	if overrideFP == customFP {
+		t.Fatal("distinct launch config overrides must not share a binding fingerprint")
+	}
+	process := &codexProcess{modelProvider: "custom"}
+	if fields := codexMismatch(Profile{CodexModelProvider: "openai"}, spec, "")(process); !slices.Contains(fields, "model_provider") {
+		t.Fatalf("expected model_provider mismatch, got %v", fields)
+	}
+	if fields := codexMismatch(Profile{CodexModelProvider: "custom"}, spec, "")(process); slices.Contains(fields, "model_provider") {
+		t.Fatalf("unexpected model_provider mismatch: %v", fields)
+	}
+	// Changing or removing -c overrides on AgentArgs/ComputerArgs (such as a
+	// profile provider override or provider base_url) must recycle the resident.
+	overrideSpec := RunSpec{Dir: "/work", Model: "gpt-5", AgentArgs: []string{"-c", `profiles.work.model_provider="custom"`}}
+	overrideProc := &codexProcess{
+		configArgs:    codexLaunchConfigArgs(Profile{CodexModelProvider: "openai"}, overrideSpec, "", slog.New(slog.DiscardHandler)),
+		modelProvider: codexNormalizeModelProvider("openai"),
+		dir:           "/work",
+		model:         "gpt-5",
+	}
+	if fields := codexMismatch(Profile{CodexModelProvider: "openai"}, spec, "")(overrideProc); !slices.Contains(fields, "config_args") {
+		t.Fatalf("removing -c profiles.work.model_provider must mismatch config_args, got %v", fields)
+	}
+	urlSpecA := RunSpec{Dir: "/work", Model: "gpt-5", AgentArgs: []string{"-c", `model_providers.custom.base_url="http://127.0.0.1:1111/v1"`}}
+	urlSpecB := RunSpec{Dir: "/work", Model: "gpt-5", AgentArgs: []string{"-c", `model_providers.custom.base_url="http://127.0.0.1:2222/v1"`}}
+	urlProc := &codexProcess{
+		configArgs:    codexLaunchConfigArgs(Profile{CodexModelProvider: "custom"}, urlSpecA, "", slog.New(slog.DiscardHandler)),
+		modelProvider: codexNormalizeModelProvider("custom"),
+		dir:           "/work",
+		model:         "gpt-5",
+	}
+	if fields := codexMismatch(Profile{CodexModelProvider: "custom"}, urlSpecB, "")(urlProc); !slices.Contains(fields, "config_args") {
+		t.Fatalf("changing -c model_providers.custom.base_url must mismatch config_args, got %v", fields)
+	}
+}
+
+func TestCodexUnhandledItemAfterRetryEmitsWorking(t *testing.T) {
+	proc := &codexProcess{home: "/home"}
+	op := newCodexOperation(proc, Profile{}, RunSpec{}, "hi", 1, true, false, slog.New(slog.DiscardHandler))
+	op.noteRetry(time.Now(), "reconnecting", RuntimeFailureDiagnostics{Code: "responseStreamDisconnected"}, Event{Kind: EventRetry})
+	op.item("item/started", &codexItem{ID: "plan-1", Type: "plan"})
+	select {
+	case ev := <-op.events:
+		if ev.Kind != EventStatus || ev.Status != "working" || ev.TurnID != "" {
+			t.Fatalf("unexpected event after plan item: %+v", ev)
+		}
+	default:
+		t.Fatal("expected working status event when an unhandled non-input item ends a retry")
+	}
+}
+
+func TestCodexCompletedTurnWinsOverTimeoutFailure(t *testing.T) {
+	proc := &codexProcess{home: "/home"}
+	op := newCodexOperation(proc, Profile{}, RunSpec{}, "hi", 1, true, false, slog.New(slog.DiscardHandler))
+	op.noteRetry(time.Now(), "rate limited", RuntimeFailureDiagnostics{Code: "rateLimitExceeded"}, Event{Kind: EventRetry})
+	op.turnFinished(&codexNotification{
+		Turn: struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Error  *struct {
+				Message        string          `json:"message"`
+				CodexErrorInfo json.RawMessage `json:"codexErrorInfo"`
+			} `json:"error"`
+			Usage json.RawMessage `json:"usage"`
+		}{ID: "turn-1", Status: "completed"},
+	})
+	got := op.timeoutFailure(CodexRetryTimeoutMarker, time.Second)
+	if got.status != statusCompleted || got.err != "" {
+		t.Fatalf("timeoutFailure after completed turn = %+v, want completed", got)
+	}
+}
+
+func TestCodexWaitTurnRetryNeverResetsTimers(t *testing.T) {
+	newWaitOp := func(spec RunSpec) *codexOperation {
+		proc := &codexProcess{
+			home:      "/home",
+			transport: &codexTransport{dead: make(chan struct{})},
+		}
+		return newCodexOperation(proc, Profile{}, spec, "hi", 1, true, false, slog.New(slog.DiscardHandler))
+	}
+	streamRetries := func(op *codexOperation, stop <-chan struct{}, interval time.Duration, diag RuntimeFailureDiagnostics) <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				op.noteRetry(time.Now(), "retrying", diag, Event{Kind: EventRetry, Diagnostics: diag.Sanitized()})
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+		return done
+	}
+
+	t.Run("first-progress deadline does not reset under continuous retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			op := newWaitOp(RunSpec{
+				FirstProgressBudget: 80 * time.Millisecond,
+				SilenceBudget:       5 * time.Second,
+				RetryBudget:         5 * time.Second,
+			})
+			op.turnStarted(&codexNotification{Turn: struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+				Error  *struct {
+					Message        string          `json:"message"`
+					CodexErrorInfo json.RawMessage `json:"codexErrorInfo"`
+				} `json:"error"`
+				Usage json.RawMessage `json:"usage"`
+			}{ID: "turn-1"}})
+			stop := make(chan struct{})
+			streamDone := streamRetries(op, stop, 15*time.Millisecond, RuntimeFailureDiagnostics{Code: "responseStreamDisconnected"})
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			failure := op.waitTurn(ctx)
+			elapsed := time.Since(start)
+			close(stop)
+			<-streamDone
+			if failure.status != statusTimeout || !strings.HasPrefix(failure.err, CodexFirstTurnNoProgressMarker) {
+				t.Fatalf("failure = %+v (elapsed=%v)", failure, elapsed)
+			}
+			if elapsed != 80*time.Millisecond {
+				t.Fatalf("first-progress timer elapsed = %v, want exact 80ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("silence deadline does not reset under continuous retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			op := newWaitOp(RunSpec{
+				FirstProgressBudget: 5 * time.Second,
+				SilenceBudget:       90 * time.Millisecond,
+				RetryBudget:         5 * time.Second,
+			})
+			op.noteProgress(time.Now())
+			stop := make(chan struct{})
+			status503 := 503
+			streamDone := streamRetries(op, stop, 15*time.Millisecond, RuntimeFailureDiagnostics{Code: "httpConnectionFailed", StatusCode: &status503})
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			failure := op.waitTurn(ctx)
+			elapsed := time.Since(start)
+			close(stop)
+			<-streamDone
+			if failure.status != statusTimeout || !strings.HasPrefix(failure.err, CodexSemanticInactivityMarker) {
+				t.Fatalf("failure = %+v (elapsed=%v)", failure, elapsed)
+			}
+			if elapsed != 90*time.Millisecond {
+				t.Fatalf("silence timer elapsed = %v, want exact 90ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("retry budget does not reset under continuous retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			op := newWaitOp(RunSpec{
+				FirstProgressBudget: 5 * time.Second,
+				SilenceBudget:       5 * time.Second,
+				RetryBudget:         80 * time.Millisecond,
+			})
+			op.noteProgress(time.Now())
+			stop := make(chan struct{})
+			streamDone := streamRetries(op, stop, 15*time.Millisecond, RuntimeFailureDiagnostics{Code: "rateLimitExceeded"})
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			failure := op.waitTurn(ctx)
+			elapsed := time.Since(start)
+			close(stop)
+			<-streamDone
+			if failure.status != statusTimeout || !strings.HasPrefix(failure.err, CodexRetryTimeoutMarker) {
+				t.Fatalf("failure = %+v (elapsed=%v)", failure, elapsed)
+			}
+			if elapsed != 80*time.Millisecond {
+				t.Fatalf("retry budget timer elapsed = %v, want exact 80ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("progress ends first retry episode and arms fresh budget for second retry episode", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			op := newWaitOp(RunSpec{
+				FirstProgressBudget: 5 * time.Second,
+				SilenceBudget:       5 * time.Second,
+				RetryBudget:         90 * time.Millisecond,
+			})
+			op.noteProgress(time.Now())
+			ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			defer cancel()
+			driverDone := make(chan struct{})
+			go func() {
+				defer close(driverDone)
+				op.noteRetry(time.Now(), "network blip", RuntimeFailureDiagnostics{Code: "responseStreamDisconnected"}, Event{Kind: EventRetry})
+				time.Sleep(40 * time.Millisecond)
+				op.noteProgress(time.Now())
+				time.Sleep(70 * time.Millisecond)
+				// Past the original 90ms window; must still be running and start a fresh 90ms episode.
+				status429 := 429
+				op.noteRetry(time.Now(), "rate limit", RuntimeFailureDiagnostics{Code: "httpConnectionFailed", StatusCode: &status429}, Event{Kind: EventRetry})
+			}()
+			start := time.Now()
+			failure := op.waitTurn(ctx)
+			elapsed := time.Since(start)
+			<-driverDone
+			if failure.status != statusTimeout || !strings.HasPrefix(failure.err, CodexRetryTimeoutMarker) {
+				t.Fatalf("failure = %+v (elapsed=%v)", failure, elapsed)
+			}
+			if elapsed != 200*time.Millisecond {
+				t.Fatalf("second retry episode elapsed = %v, want exact 200ms", elapsed)
+			}
+			op.mu.Lock()
+			code, diag := op.failureCode, op.turnDiag
+			op.mu.Unlock()
+			if code != "rate_limited" || diag.StatusCode == nil || *diag.StatusCode != 429 {
+				t.Fatalf("code/diag = %q / %+v, want rate_limited/429", code, diag)
+			}
+		})
+	})
+}
+
+func TestCodexMismatchDetectsEnvDigestChangeIgnoringTempVars(t *testing.T) {
+	baseEnv := map[string]string{
+		"PATH":                   "/usr/bin",
+		"LINGER_GATEWAY_API_KEY": "magpie-lingerx-bot-a",
+		"TMPDIR":                 "/tmp/op-1",
+		"TMP":                    "/tmp/op-1",
+		"TEMP":                   "/tmp/op-1",
+	}
+	proc := &codexProcess{
+		pathEnv:   "/usr/bin",
+		envDigest: codexEnvDigest(baseEnv),
+	}
+	sameLogical := map[string]string{
+		"PATH":                   "/usr/bin",
+		"LINGER_GATEWAY_API_KEY": "magpie-lingerx-bot-a",
+		"TMPDIR":                 "/tmp/op-2",
+		"TMP":                    "/tmp/op-2",
+		"TEMP":                   "/tmp/op-2",
+	}
+	if fields := codexMismatch(Profile{Env: sameLogical}, RunSpec{}, "")(proc); slices.Contains(fields, "env") {
+		t.Fatalf("transient temp var change should not trigger env mismatch: %v", fields)
+	}
+	rotatedBot := map[string]string{
+		"PATH":                   "/usr/bin",
+		"LINGER_GATEWAY_API_KEY": "magpie-lingerx-bot-b",
+		"TMPDIR":                 "/tmp/op-2",
+	}
+	if fields := codexMismatch(Profile{Env: rotatedBot}, RunSpec{}, "")(proc); !slices.Contains(fields, "env") {
+		t.Fatalf("gateway attribution key rotation must trigger env mismatch: %v", fields)
 	}
 }

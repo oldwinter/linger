@@ -26,6 +26,24 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	d.admissionMu.Lock()
 	defer d.admissionMu.Unlock()
 	if d.draining {
+		if (d.shutdownReason == UpdateInstallShutdownReason || d.shutdownReason == HostRestartShutdownReason) &&
+			command.OperationID != "" && command.ExecutionContextKey != "" && command.RuntimeInstanceID != "" {
+			event := withOperationIdentity(protocol.Event{
+				Type:            protocol.EventOperationFailed,
+				Stage:           "operation_admission",
+				ProtocolVersion: command.ProtocolVersion,
+				Sequence:        1,
+				SentAt:          time.Now().UTC(),
+				Payload: mustJSON(map[string]any{
+					"code":      "EXECUTION_NOT_ADMITTED",
+					"message":   "Local Computer is restarting (" + d.shutdownReason + ")",
+					"retryable": true,
+				}),
+			}, command)
+			if sendErr := stream.Send(ctx, event); sendErr == nil {
+				return nil
+			}
+		}
 		return errors.New("Local Computer Daemon is draining")
 	}
 	if command.OperationID == "" || command.ExecutionContextKey == "" || command.RuntimeInstanceID == "" || len(command.ContextViewRef) == 0 {

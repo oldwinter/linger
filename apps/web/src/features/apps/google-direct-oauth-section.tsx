@@ -10,9 +10,9 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
-import { type Translate, translate } from "@/i18n/language";
+import { type Translate, type Translation, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
 import { cn } from "@/lib/cn";
 
@@ -46,6 +46,18 @@ const SERVICE_LABELS: Record<GoogleDirectServiceKey, Message> = {
   google_calendar: m.serviceCalendar,
   googledrive: m.serviceDrive,
 };
+
+function serviceLabel(service: string, t: Translate): string {
+  return Object.hasOwn(SERVICE_LABELS, service)
+    ? t(SERVICE_LABELS[service as GoogleDirectServiceKey])
+    : service;
+}
+
+function scopeLabel(scope: string, t: Translate): string {
+  return Object.hasOwn(SCOPE_LABELS, scope)
+    ? t(SCOPE_LABELS[scope as GoogleDirectOAuthScope])
+    : scope;
+}
 
 interface DraftFormState {
   authMode: GoogleAuthMode;
@@ -174,7 +186,8 @@ export function GoogleDirectOAuthSection({
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const t = useT();
+  const translation = useTranslation();
+  const { t } = translation;
   const params = useParams<{ tenantId?: string }>();
   const routeTenantId = explicitTenantId ?? params.tenantId;
 
@@ -416,8 +429,11 @@ export function GoogleDirectOAuthSection({
         </div>
       ) : data ? (
         <>
-          <TokenHealthRow config={data} t={t} />
-          <ServiceCoexistenceGrid services={data.services} t={t} />
+          <TokenHealthRow config={data} translation={translation} />
+          <ServiceCoexistenceGrid
+            services={Array.isArray(data.services) ? data.services : []}
+            t={t}
+          />
 
           {!data.storage_available ? (
             <p className="mt-3 text-xs text-app-danger" role="alert">
@@ -560,7 +576,7 @@ export function GoogleDirectOAuthSection({
                             </StatusPill>
                           </span>
                           <span className="mt-0.5 block text-[11px] text-muted-foreground">
-                            {t(SCOPE_LABELS[scope.key])}
+                            {scopeLabel(scope.key, t)}
                           </span>
                         </label>
                       </div>
@@ -661,11 +677,12 @@ export function GoogleDirectOAuthSection({
 
 function TokenHealthRow({
   config,
-  t,
+  translation,
 }: {
   config: GoogleDirectOAuthConfigView;
-  t: Translate;
+  translation: Translation;
 }) {
+  const { t } = translation;
   if (
     !config.configured &&
     !config.account_email &&
@@ -687,7 +704,11 @@ function TokenHealthRow({
       {config.token_expires_at ? (
         <span>
           {t(m.tokenExpiresAt, {
-            time: formatUpdatedAt(config.token_expires_at),
+            time: formatUpdatedAt(
+              config.token_expires_at,
+              undefined,
+              translation,
+            ),
           })}
         </span>
       ) : null}
@@ -721,7 +742,7 @@ function ServiceCoexistenceGrid({
               key={service.service}
             >
               <span className="truncate text-xs font-medium text-foreground">
-                {t(SERVICE_LABELS[service.service])}
+                {serviceLabel(service.service, t)}
               </span>
               <StatusPill tone={badge.tone}>{badge.label}</StatusPill>
             </div>

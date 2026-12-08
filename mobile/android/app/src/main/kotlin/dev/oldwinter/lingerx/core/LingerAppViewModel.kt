@@ -1,0 +1,1933 @@
+package dev.oldwinter.lingerx.core
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.util.Base64
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import dev.oldwinter.lingerx.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
+import java.io.File
+import java.time.Instant
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+enum class RootTab(val index: Int) {
+    ROOMS(0),
+    LIVE(1),
+    WORK(2),
+    LIBRARY(3),
+    MORE(4);
+
+    companion object {
+        fun fromIndex(index: Int): RootTab = entries.firstOrNull { it.index == index } ?: ROOMS
+    }
+}
+
+sealed interface AppRoute {
+    data object Connect : AppRoute
+    data class Main(val tab: RootTab = RootTab.ROOMS) : AppRoute
+    data class RoomChat(val roomId: String) : AppRoute
+    data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
+}
+
+data class MinimizedVoiceCall(
+    val roomId: String,
+    val roomName: String,
+    val agentId: String,
+    val agentName: String,
+)
+
+data class TownToast(
+    val id: Long,
+    val message: String,
+    val actionLabel: String? = null,
+    val isError: Boolean = false,
+    val onAction: (() -> Unit)? = null,
+)
+
+data class LingerUiState(
+    val route: AppRoute = AppRoute.Main(RootTab.ROOMS),
+    val nativeCoreActive: Boolean = false,
+    val lastRev: Long = 0L,
+    val core: CoreScopeDto = CoreScopeDto(),
+    val discovered: List<DiscoveredHostDto> = emptyList(),
+    val roomsScope: RoomsScopeDto = RoomsScopeDto(),
+    val activeRoomDetail: RoomDetailScopeDto? = null,
+    val liveScope: LiveScopeDto = LiveScopeDto(),
+    val libraryScope: LibraryScopeDto = LibraryScopeDto(),
+    val settingsScope: SettingsScopeDto = SettingsScopeDto(),
+    val activeVoiceSession: VoicePreparedSessionDto? = null,
+    val minimizedVoice: MinimizedVoiceCall? = null,
+    val toast: TownToast? = null,
+    val workItems: List<WorkItemDto> = emptyList(),
+    val libraryDocs: List<LibraryDocDto> = emptyList(),
+    val isRefreshing: Boolean = false,
+    val bannerError: String? = null,
+    val busy: Boolean = false,
+) {
+    fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {
+        "light" -> false
+        "dark" -> true
+        else -> osIsDark
+    }
+}
+
+/**
+ * Single-activity reactive state holder backed by mobile/corebridge over JNI.
+ * Falls back cleanly to a deterministic offline preview state mirroring
+ * mobile/corebridge/demo.go when liblingercore.so is not bundled.
+ */
+class LingerAppViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val _uiState = MutableStateFlow(seedPreviewState(osDark = false))
+    val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
+
+    val voiceController: VoiceMediaController = PreviewVoiceMediaController(scope = viewModelScope)
+
+    private var bootStarted = false
+    private var localMsgSeq = 20L
+    private var localWorkSeq = 20L
+    private var localVoiceSeq = 0L
+    private var toastSeq = 0L
+    private var toastDismissJob: Job? = null
+    private var refreshJob: Job? = null
+
+    private val localMessages = ConcurrentHashMap<String, List<MessageDto>>()
+    private val localDemoRooms = ConcurrentHashMap<String, RoomListItemDto>()
+    private val roomDetailsCache = ConcurrentHashMap<String, RoomDetailScopeDto>()
+    private val demoUnreadOverrides = ConcurrentHashMap<String, Long>()
+    private val previousWorkStatuses = ConcurrentHashMap<String, String>()
+
+    init {
+        seedLocalDemoCaches(_uiState.value)
+    }
+
+    private fun seedLocalDemoCaches(seed: LingerUiState) {
+        val msgsByRoom = defaultPreviewMessages()
+        localMessages.clear()
+        localMessages.putAll(msgsByRoom)
+        roomDetailsCache.clear()
+        val avatars = seed.roomsScope.actorAvatars
+        seed.roomsScope.rooms.forEach { room ->
+            roomDetailsCache[room.id] = RoomDetailScopeDto(
+                roomId = room.id,
+                room = room,
+                messages = msgsByRoom[room.id].orEmpty(),
+                actorAvatars = avatars,
+            )
+        }
+    }
+
+    private fun clearDemoRuntimeCaches() {
+        localDemoRooms.clear()
+        demoUnreadOverrides.clear()
+        roomDetailsCache.clear()
+    }
+
+    private fun isLocalDemoRoom(roomId: String): Boolean = localDemoRooms.containsKey(roomId)
+
+    private fun buildCachedOrFallbackDetail(
+        roomId: String,
+        state: LingerUiState,
+    ): RoomDetailScopeDto {
+        val summary = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+            ?: localDemoRooms[roomId]
+        val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+        val cached = roomDetailsCache[roomId]
+        if (cached != null) {
+            return cached.copy(
+                room = summary ?: cached.room,
+                actorAvatars = mergedAvatars + cached.actorAvatars,
+            )
+        }
+        val localMsgs = if (!state.nativeCoreActive || state.core.demoMode || isLocalDemoRoom(roomId)) {
+            localMessages[roomId].orEmpty()
+        } else {
+            emptyList()
+        }
+        return RoomDetailScopeDto(
+            roomId = roomId,
+            room = summary,
+            messages = localMsgs,
+            actorAvatars = mergedAvatars,
+        )
+    }
+
+    private fun resolveAgentName(state: LingerUiState, roomId: String, agentId: String): String {
+        val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+        return room?.directPeer?.takeIf { it.id == agentId || agentId.isBlank() }?.displayName
+            ?: room?.memberPreview?.firstOrNull { it.id == agentId }?.displayName
+            ?: state.libraryScope.agents.firstOrNull { it.actor.id == agentId }?.actor?.displayName
+            ?: room?.directPeer?.displayName
+            ?: "Scout"
+    }
+
+    fun ensureStarted(osIsDark: Boolean, startInDemo: Boolean = true) {
+        if (bootStarted) {
+            syncSystemDark(osIsDark)
+            return
+        }
+        bootStarted = true
+        val app = getApplication<Application>()
+        val dataDir = File(app.filesDir, "linger-core").absolutePath
+        val cacheDir = File(app.cacheDir, "linger-core").absolutePath
+        val localeTag = Locale.getDefault().toLanguageTag()
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val hostBridge = HostBridge(
+                context = app,
+                appVersion = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE.toLong(),
+                onEventEnvelope = { event -> handleCoreEvent(event) },
+                onOpenExternalUrl = { url -> openExternalUrl(app, url) },
+            )
+            val cfg = StartConfigDto(
+                dataDir = dataDir,
+                cacheDir = cacheDir,
+                appVersion = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE.toLong(),
+                platform = "android",
+                locale = localeTag,
+                isDark = osIsDark,
+                autoConnect = !startInDemo,
+                startDiscovery = true,
+                demoMode = startInDemo,
+            )
+            val result = CoreBridge.start(cfg, hostBridge)
+            if (result.isSuccess) {
+                if (!startInDemo) {
+                    clearDemoRuntimeCaches()
+                }
+                _uiState.update { it.copy(nativeCoreActive = true, bannerError = null) }
+                val initialScopes = buildList {
+                    addAll(listOf("core", "discovered", "rooms", "live", "work", "library", "settings"))
+                    if (startInDemo) {
+                        addAll(DEMO_ROOM_IDS.map { "room:$it" })
+                    }
+                }
+                refreshScopes(initialScopes)
+            } else {
+                // Keep interactive offline demo preview active when native .so is absent.
+                val seed = seedPreviewState(osDark = osIsDark).copy(
+                    nativeCoreActive = false,
+                    route = if (startInDemo) AppRoute.Main(RootTab.ROOMS) else AppRoute.Connect,
+                )
+                seedLocalDemoCaches(seed)
+                _uiState.value = seed
+            }
+        }
+    }
+
+    private fun handleCoreEvent(event: EventEnvelopeDto) {
+        when (event.type) {
+            "snapshot.changed" -> {
+                val dirty = if (event.dirty.isEmpty()) {
+                    listOf("core", "rooms", "live")
+                } else {
+                    event.dirty
+                }
+                val currentRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
+                val scopes = buildList {
+                    addAll(dirty)
+                    if (
+                        currentRoomId != null &&
+                        !isLocalDemoRoom(currentRoomId) &&
+                        dirty.any { it == "rooms" || it == "room:$currentRoomId" }
+                    ) {
+                        add("room:$currentRoomId")
+                    }
+                }.distinct()
+                viewModelScope.launch(Dispatchers.IO) {
+                    refreshScopes(scopes)
+                }
+            }
+
+            "nav.replace" -> {
+                val obj = event.data as? JsonObject ?: return
+                val tab = (obj["tab"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
+                _uiState.update { it.copy(route = AppRoute.Main(RootTab.fromIndex(tab))) }
+            }
+        }
+    }
+
+    private fun refreshScopes(scopes: List<String>) {
+        val resp = CoreBridge.snapshot(scopes = scopes)
+        if (!resp.ok || resp.unchanged) return
+
+        val decodedRoomDetails = mutableMapOf<String, RoomDetailScopeDto>()
+        resp.data.forEach { (key, el) ->
+            if (key.startsWith("room:")) {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomDetailScopeDto>(el) }
+                    .onSuccess { detail ->
+                        val resolvedId = detail.roomId.ifBlank { key.removePrefix("room:") }
+                        if (resolvedId.isNotBlank() && !isLocalDemoRoom(resolvedId)) {
+                            val normalized = detail.copy(roomId = resolvedId)
+                            decodedRoomDetails[resolvedId] = normalized
+                            roomDetailsCache[resolvedId] = normalized
+                        }
+                    }
+            }
+        }
+
+        _uiState.update { prev ->
+            var next = prev.copy(lastRev = resp.rev)
+            resp.data["core"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(el) }
+                    .onSuccess { core ->
+                        if (prev.core.demoMode && !core.demoMode) {
+                            clearDemoRuntimeCaches()
+                        }
+                        next = next.copy(
+                            core = core,
+                            bannerError = core.transientError?.takeIf { it.isNotBlank() },
+                        )
+                    }
+            }
+            resp.data["discovered"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<List<DiscoveredHostDto>>(el) }
+                    .onSuccess { list -> next = next.copy(discovered = list) }
+            }
+            resp.data["library"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
+                    .onSuccess { scope ->
+                        next = next.copy(libraryScope = scope)
+                        if (scope.documents.isNotEmpty()) {
+                            next = next.copy(libraryDocs = scope.documents.map { it.toLibraryDocDto() })
+                        } else if (!next.core.demoMode) {
+                            next = next.copy(libraryDocs = emptyList())
+                        }
+                    }
+            }
+            resp.data["rooms"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomsScopeDto>(el) }
+                    .onSuccess { scope ->
+                        val mergedRooms = if (next.core.demoMode) {
+                            val extras = localDemoRooms.values.filter { local ->
+                                scope.rooms.none { it.id == local.id }
+                            }
+                            (extras + scope.rooms).map { rm ->
+                                val overrideUnread = demoUnreadOverrides[rm.id]
+                                if (overrideUnread != null) {
+                                    rm.copy(
+                                        unreadMessageCount = overrideUnread,
+                                        readThroughRoomSeq = (rm.latestRoomSeq - overrideUnread).coerceAtLeast(0L),
+                                    )
+                                } else {
+                                    rm
+                                }
+                            }
+                        } else {
+                            scope.rooms
+                        }
+                        val mergedScope = scope.copy(
+                            rooms = mergedRooms,
+                            actorAvatars = next.libraryScope.actorAvatars + scope.actorAvatars,
+                        )
+                        val totalUnread = mergedRooms.sumOf { it.unreadMessageCount }
+                        next = next.copy(
+                            roomsScope = mergedScope,
+                            core = if (next.core.demoMode && demoUnreadOverrides.isNotEmpty()) {
+                                next.core.copy(unreadRoomTotal = totalUnread)
+                            } else {
+                                next.core
+                            },
+                        )
+                        mergedRooms.forEach { rm ->
+                            roomDetailsCache[rm.id]?.let { existing ->
+                                roomDetailsCache[rm.id] = existing.copy(
+                                    room = rm,
+                                    actorAvatars = mergedScope.actorAvatars + existing.actorAvatars,
+                                )
+                            }
+                        }
+                    }
+            }
+            resp.data["live"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<LiveScopeDto>(el) }
+                    .onSuccess { scope -> next = next.copy(liveScope = scope) }
+            }
+            resp.data["work"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkScopeDto>(el) }
+                    .onSuccess { scope ->
+                        val actorNames = buildMap {
+                            next.libraryScope.actors.forEach { put(it.id, it.displayName) }
+                            next.libraryScope.agents.forEach { put(it.actor.id, it.actor.displayName) }
+                        }
+                        if (!scope.isEmpty) {
+                            next = next.copy(workItems = scope.toUiWorkItems(actorNames))
+                        } else if (!next.core.demoMode) {
+                            next = next.copy(workItems = emptyList())
+                        }
+                    }
+            }
+            resp.data["settings"]?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
+                    .onSuccess { scope -> next = next.copy(settingsScope = scope) }
+            }
+            val openRoomId = (next.route as? AppRoute.RoomChat)?.roomId
+            if (openRoomId != null) {
+                decodedRoomDetails[openRoomId]?.let { detail ->
+                    val mergedAvatars = next.roomsScope.actorAvatars + detail.actorAvatars
+                    val updated = detail.copy(actorAvatars = mergedAvatars)
+                    roomDetailsCache[openRoomId] = updated
+                    next = next.copy(activeRoomDetail = updated)
+                }
+            }
+            next
+        }
+    }
+
+    // --- Navigation ---
+
+    fun selectTab(tab: RootTab) {
+        _uiState.update { it.copy(route = AppRoute.Main(tab)) }
+        dispatchAsync("lifecycle.setActiveTab", buildJsonObject { put("tab", tab.index) })
+    }
+
+    fun openConnect() {
+        _uiState.update { it.copy(route = AppRoute.Connect) }
+    }
+
+    fun openRoom(roomId: String) {
+        val state = _uiState.value
+        val activeVoiceRoute = state.route as? AppRoute.Voice
+        val preservedMinimized = if (activeVoiceRoute != null && state.activeVoiceSession != null) {
+            MinimizedVoiceCall(
+                roomId = activeVoiceRoute.roomId,
+                roomName = activeVoiceRoute.roomName,
+                agentId = activeVoiceRoute.agentId,
+                agentName = resolveAgentName(state, activeVoiceRoute.roomId, activeVoiceRoute.agentId),
+            )
+        } else {
+            state.minimizedVoice
+        }
+
+        val seededDetail = buildCachedOrFallbackDetail(roomId, state)
+        roomDetailsCache[roomId] = seededDetail
+        demoUnreadOverrides.remove(roomId)
+
+        if (!state.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            _uiState.update {
+                it.copy(
+                    route = AppRoute.RoomChat(roomId),
+                    activeRoomDetail = seededDetail,
+                    minimizedVoice = preservedMinimized,
+                )
+            }
+            markRoomRead(roomId)
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                route = AppRoute.RoomChat(roomId),
+                activeRoomDetail = seededDetail,
+                minimizedVoice = preservedMinimized,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            CoreBridge.dispatch("rooms.loadMessages", buildJsonObject {
+                put("room_id", roomId)
+                put("older", false)
+            })
+            CoreBridge.dispatch("rooms.markRead", buildJsonObject { put("room_id", roomId) })
+            refreshScopes(listOf("core", "rooms", "room:$roomId"))
+        }
+    }
+
+    fun openVoice(roomId: String) {
+        val state = _uiState.value
+        if (state.minimizedVoice?.roomId == roomId && state.activeVoiceSession != null) {
+            resumeVoice()
+            return
+        }
+
+        // Cleanly close any existing minimized call for a different room before starting a new one.
+        val previousSessionId = state.activeVoiceSession?.sessionId
+        if (state.minimizedVoice != null || !previousSessionId.isNullOrBlank()) {
+            voiceController.disconnect()
+            if (!previousSessionId.isNullOrBlank()) {
+                dispatchAsync("voice.endSession", buildJsonObject { put("session_id", previousSessionId) })
+            }
+        }
+
+        val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
+        val roomName = room?.name ?: "Acme Launch"
+        val agentId = room?.directPeer?.id
+            ?: room?.memberPreview?.firstOrNull { it.kind == "agent" }?.id
+            ?: "act_scout"
+        _uiState.update {
+            it.copy(
+                route = AppRoute.Voice(roomId, roomName, agentId),
+                minimizedVoice = null,
+            )
+        }
+
+        if (!state.nativeCoreActive) {
+            localVoiceSeq += 1
+            val session = VoicePreparedSessionDto(
+                allowed = true,
+                sessionId = "vs_preview_$localVoiceSeq",
+                roomId = roomId,
+                purpose = "live",
+                endpoint = "wss://demo.livekit.invalid",
+                demo = true,
+            )
+            _uiState.update { it.copy(activeVoiceSession = session) }
+            voiceController.connect(session)
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("voice.prepareSession", buildJsonObject {
+                put("room_id", roomId)
+                put("purpose", "live")
+            })
+            if (resp.ok && resp.data != null) {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<VoicePreparedSessionDto>(resp.data) }
+                    .onSuccess { session ->
+                        _uiState.update { it.copy(activeVoiceSession = session) }
+                        voiceController.connect(session)
+                    }
+            } else if (!resp.ok) {
+                _uiState.update { it.copy(bannerError = resp.message) }
+            }
+        }
+    }
+
+    fun minimizeVoice() {
+        val state = _uiState.value
+        val voiceRoute = state.route as? AppRoute.Voice ?: return
+        val agentName = resolveAgentName(state, voiceRoute.roomId, voiceRoute.agentId)
+        val minimized = MinimizedVoiceCall(
+            roomId = voiceRoute.roomId,
+            roomName = voiceRoute.roomName,
+            agentId = voiceRoute.agentId,
+            agentName = agentName,
+        )
+        val seededDetail = buildCachedOrFallbackDetail(voiceRoute.roomId, state)
+        _uiState.update {
+            it.copy(
+                minimizedVoice = minimized,
+                route = AppRoute.RoomChat(voiceRoute.roomId),
+                activeRoomDetail = seededDetail,
+            )
+        }
+    }
+
+    fun resumeVoice() {
+        val minimized = _uiState.value.minimizedVoice ?: return
+        _uiState.update {
+            it.copy(
+                route = AppRoute.Voice(
+                    roomId = minimized.roomId,
+                    roomName = minimized.roomName,
+                    agentId = minimized.agentId,
+                ),
+                minimizedVoice = null,
+            )
+        }
+    }
+
+    fun endVoice() {
+        voiceController.disconnect()
+        val state = _uiState.value
+        val sessionId = state.activeVoiceSession?.sessionId
+        val voiceRoute = state.route as? AppRoute.Voice
+        val seededDetail = voiceRoute?.let { buildCachedOrFallbackDetail(it.roomId, state) }
+        _uiState.update {
+            it.copy(
+                activeVoiceSession = null,
+                minimizedVoice = null,
+                route = if (voiceRoute != null) AppRoute.RoomChat(voiceRoute.roomId) else it.route,
+                activeRoomDetail = seededDetail ?: it.activeRoomDetail,
+            )
+        }
+        if (!sessionId.isNullOrBlank()) {
+            dispatchAsync("voice.endSession", buildJsonObject { put("session_id", sessionId) })
+        }
+    }
+
+    fun navigateBack(): Boolean {
+        return when (_uiState.value.route) {
+            is AppRoute.Voice -> {
+                minimizeVoice()
+                true
+            }
+            is AppRoute.RoomChat -> {
+                _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
+                true
+            }
+            is AppRoute.Connect -> {
+                if (_uiState.value.core.isConnected) {
+                    _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
+                    true
+                } else {
+                    false
+                }
+            }
+            is AppRoute.Main -> {
+                val tab = (_uiState.value.route as AppRoute.Main).tab
+                if (tab != RootTab.ROOMS) {
+                    selectTab(RootTab.ROOMS)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    // --- Global Toast / Feedback ---
+
+    fun showToast(
+        message: String,
+        actionLabel: String? = null,
+        isError: Boolean = false,
+        onAction: (() -> Unit)? = null,
+    ) {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        toastDismissJob?.cancel()
+        val nextId = ++toastSeq
+        _uiState.update {
+            it.copy(
+                toast = TownToast(
+                    id = nextId,
+                    message = trimmed,
+                    actionLabel = actionLabel,
+                    isError = isError,
+                    onAction = onAction,
+                ),
+            )
+        }
+        toastDismissJob = viewModelScope.launch {
+            delay(TOAST_AUTO_DISMISS_MS)
+            _uiState.update { st ->
+                if (st.toast?.id == nextId) st.copy(toast = null) else st
+            }
+        }
+    }
+
+    fun dismissToast() {
+        toastDismissJob?.cancel()
+        toastDismissJob = null
+        _uiState.update { it.copy(toast = null) }
+    }
+
+    // --- Rooms & Chat actions ---
+
+    fun toggleRoomPin(roomId: String, pinned: Boolean) {
+        val pinnedTimestamp = if (pinned) currentUtcIso() else null
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            localDemoRooms[roomId]?.let { local ->
+                localDemoRooms[roomId] = local.copy(pinnedAt = pinnedTimestamp)
+            }
+            _uiState.update { st ->
+                val updated = st.roomsScope.rooms.map { rm ->
+                    if (rm.id == roomId) rm.copy(pinnedAt = pinnedTimestamp) else rm
+                }
+                roomDetailsCache[roomId]?.let { cached ->
+                    roomDetailsCache[roomId] = cached.copy(room = cached.room?.copy(pinnedAt = pinnedTimestamp))
+                }
+                st.copy(
+                    roomsScope = st.roomsScope.copy(rooms = updated),
+                    activeRoomDetail = st.activeRoomDetail?.takeIf { it.roomId == roomId }?.let { detail ->
+                        detail.copy(room = detail.room?.copy(pinnedAt = pinnedTimestamp))
+                    } ?: st.activeRoomDetail,
+                )
+            }
+            return
+        }
+        dispatchAsync("rooms.togglePin", buildJsonObject {
+            put("room_id", roomId)
+            put("pinned", pinned)
+        }, scopes = listOf("rooms", "room:$roomId"))
+    }
+
+    fun markRoomRead(roomId: String) {
+        demoUnreadOverrides.remove(roomId)
+        localDemoRooms[roomId]?.let { local ->
+            localDemoRooms[roomId] = local.copy(
+                unreadMessageCount = 0L,
+                readThroughRoomSeq = local.latestRoomSeq,
+            )
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map { rm ->
+                if (rm.id == roomId) rm.copy(unreadMessageCount = 0L, readThroughRoomSeq = rm.latestRoomSeq) else rm
+            }
+            val total = updated.sumOf { it.unreadMessageCount }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = total),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            return
+        }
+        dispatchAsync("rooms.markRead", buildJsonObject { put("room_id", roomId) }, listOf("core", "rooms"))
+    }
+
+    fun markAllRoomsRead() {
+        demoUnreadOverrides.clear()
+        localDemoRooms.keys.forEach { key ->
+            localDemoRooms[key]?.let { local ->
+                localDemoRooms[key] = local.copy(
+                    unreadMessageCount = 0L,
+                    readThroughRoomSeq = local.latestRoomSeq,
+                )
+            }
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map {
+                it.copy(unreadMessageCount = 0L, readThroughRoomSeq = it.latestRoomSeq)
+            }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = 0L),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+        if (!_uiState.value.nativeCoreActive) {
+            return
+        }
+        dispatchAsync("rooms.markAllRead", null, listOf("core", "rooms"))
+    }
+
+    fun restoreRoomUnread(roomId: String, previousUnread: Long) {
+        val clamped = previousUnread.coerceAtLeast(0L)
+        if (clamped == 0L) {
+            markRoomRead(roomId)
+            return
+        }
+        if (!_uiState.value.nativeCoreActive || _uiState.value.core.demoMode) {
+            demoUnreadOverrides[roomId] = clamped
+        }
+        localDemoRooms[roomId]?.let { local ->
+            localDemoRooms[roomId] = local.copy(
+                unreadMessageCount = clamped,
+                readThroughRoomSeq = (local.latestRoomSeq - clamped).coerceAtLeast(0L),
+            )
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map { rm ->
+                if (rm.id == roomId) {
+                    rm.copy(
+                        unreadMessageCount = clamped,
+                        readThroughRoomSeq = (rm.latestRoomSeq - clamped).coerceAtLeast(0L),
+                    )
+                } else {
+                    rm
+                }
+            }
+            val total = updated.sumOf { it.unreadMessageCount }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = total),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+    }
+
+    fun restoreAllRoomsUnread(previousCounts: Map<String, Long>) {
+        if (previousCounts.isEmpty()) return
+        val keepOverrides = !_uiState.value.nativeCoreActive || _uiState.value.core.demoMode
+        previousCounts.forEach { (id, count) ->
+            val clamped = count.coerceAtLeast(0L)
+            if (keepOverrides) {
+                if (clamped > 0L) {
+                    demoUnreadOverrides[id] = clamped
+                } else {
+                    demoUnreadOverrides.remove(id)
+                }
+            }
+            localDemoRooms[id]?.let { local ->
+                localDemoRooms[id] = local.copy(
+                    unreadMessageCount = clamped,
+                    readThroughRoomSeq = (local.latestRoomSeq - clamped).coerceAtLeast(0L),
+                )
+            }
+        }
+        _uiState.update { st ->
+            val updated = st.roomsScope.rooms.map { rm ->
+                val restored = previousCounts[rm.id]
+                if (restored != null) {
+                    val clamped = restored.coerceAtLeast(0L)
+                    rm.copy(
+                        unreadMessageCount = clamped,
+                        readThroughRoomSeq = (rm.latestRoomSeq - clamped).coerceAtLeast(0L),
+                    )
+                } else {
+                    rm
+                }
+            }
+            val total = updated.sumOf { it.unreadMessageCount }
+            st.copy(
+                core = st.core.copy(unreadRoomTotal = total),
+                roomsScope = st.roomsScope.copy(rooms = updated),
+            )
+        }
+    }
+
+    fun toggleRoomUnread(roomId: String) {
+        val room = _uiState.value.roomsScope.rooms.firstOrNull { it.id == roomId } ?: return
+        if (room.unreadMessageCount > 0L) {
+            markRoomRead(roomId)
+        } else {
+            restoreRoomUnread(roomId, 1L)
+        }
+    }
+
+    fun setDraft(roomId: String, text: String) {
+        roomDetailsCache[roomId]?.let { cached ->
+            roomDetailsCache[roomId] = cached.copy(draft = text)
+        }
+        _uiState.update { st ->
+            val detail = st.activeRoomDetail?.takeIf { it.roomId == roomId } ?: return@update st
+            st.copy(activeRoomDetail = detail.copy(draft = text))
+        }
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            return
+        }
+        dispatchAsync("rooms.setDraft", buildJsonObject {
+            put("room_id", roomId)
+            put("text", text)
+        })
+    }
+
+    fun sendMessage(roomId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        demoUnreadOverrides.remove(roomId)
+
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            val timestamp = currentLocalHHmm()
+            localMsgSeq += 1
+            val msg = MessageDto(
+                id = "msg_local_$localMsgSeq",
+                tenantId = _uiState.value.core.tenantId ?: "ten_demo",
+                roomId = roomId,
+                roomSeq = localMsgSeq,
+                author = ActorRefDto(
+                    id = "act_alex",
+                    tenantId = _uiState.value.core.tenantId ?: "ten_demo",
+                    kind = "human",
+                    displayName = "Alex",
+                ),
+                messageKind = "conversation",
+                rawMessage = trimmed,
+                createdAt = timestamp,
+            )
+            val updatedList = localMessages[roomId].orEmpty() + msg
+            localMessages[roomId] = updatedList
+            _uiState.update { st ->
+                val rooms = st.roomsScope.rooms.map { rm ->
+                    if (rm.id == roomId) {
+                        rm.copy(
+                            latestMessage = LatestMessageSummaryDto(
+                                id = msg.id,
+                                roomSeq = localMsgSeq,
+                                rawMessage = trimmed,
+                                author = msg.author,
+                                createdAt = timestamp,
+                            ),
+                            latestRoomSeq = localMsgSeq,
+                            readThroughRoomSeq = localMsgSeq,
+                            unreadMessageCount = 0L,
+                            updatedAt = timestamp,
+                        )
+                    } else {
+                        rm
+                    }
+                }
+                val updatedRoom = rooms.firstOrNull { it.id == roomId }
+                if (updatedRoom != null && isLocalDemoRoom(roomId)) {
+                    localDemoRooms[roomId] = updatedRoom
+                }
+                val updatedDetail = (st.activeRoomDetail?.takeIf { it.roomId == roomId }
+                    ?: buildCachedOrFallbackDetail(roomId, st)).copy(
+                    room = updatedRoom ?: st.activeRoomDetail?.room,
+                    messages = updatedList,
+                    draft = "",
+                )
+                roomDetailsCache[roomId] = updatedDetail
+                st.copy(
+                    core = st.core.copy(unreadRoomTotal = rooms.sumOf { it.unreadMessageCount }),
+                    roomsScope = st.roomsScope.copy(rooms = rooms),
+                    activeRoomDetail = if ((st.route as? AppRoute.RoomChat)?.roomId == roomId) {
+                        updatedDetail
+                    } else {
+                        st.activeRoomDetail
+                    },
+                )
+            }
+            return
+        }
+        dispatchAsync("rooms.sendMessage", buildJsonObject {
+            put("room_id", roomId)
+            put("text", trimmed)
+        }, scopes = listOf("rooms", "room:$roomId"))
+    }
+
+    fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
+        if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            val msgs = localMessages[roomId].orEmpty().map { msg ->
+                val card = msg.card
+                if (card != null && card.decisionId == decisionId) {
+                    msg.copy(card = card.copy(status = "decided", outcome = decision, decidedAt = currentLocalHHmm()))
+                } else {
+                    msg
+                }
+            }
+            localMessages[roomId] = msgs
+            roomDetailsCache[roomId]?.let { cached ->
+                roomDetailsCache[roomId] = cached.copy(messages = msgs)
+            }
+            _uiState.update { st ->
+                val remaining = st.liveScope.pendingDecisions.filterNot { it.card.decisionId == decisionId }
+                val counts = NeedsYouInboxCountsDto(
+                    needsYou = remaining.size + st.liveScope.blockedTerminals.size,
+                )
+                st.copy(
+                    core = st.core.copy(pendingDecisionCount = remaining.size, needsYouCounts = counts),
+                    roomsScope = st.roomsScope.copy(pendingDecisions = remaining),
+                    liveScope = st.liveScope.copy(pendingDecisions = remaining, needsYouCounts = counts),
+                    activeRoomDetail = st.activeRoomDetail?.takeIf { it.roomId == roomId }?.copy(messages = msgs)
+                        ?: st.activeRoomDetail,
+                )
+            }
+            return
+        }
+        dispatchAsync("rooms.decideCard", buildJsonObject {
+            put("room_id", roomId)
+            put("decision_id", decisionId)
+            put("decision", decision)
+            put("request", buildJsonObject {
+                put("decision", decision)
+                put("expected_version", expectedVersion)
+            })
+        }, scopes = listOf("core", "rooms", "live", "room:$roomId"))
+    }
+
+    fun replyBlockedTerminal(item: BlockedTerminalDto, text: String) {
+        if (!_uiState.value.nativeCoreActive) {
+            _uiState.update { st ->
+                val remaining = st.liveScope.blockedTerminals.filterNot { it.id == item.id }
+                val counts = NeedsYouInboxCountsDto(
+                    needsYou = st.liveScope.pendingDecisions.size + remaining.size,
+                )
+                st.copy(
+                    core = st.core.copy(blockedTerminalCount = remaining.size, needsYouCounts = counts),
+                    liveScope = st.liveScope.copy(blockedTerminals = remaining, needsYouCounts = counts),
+                )
+            }
+            return
+        }
+        dispatchAsync("inbox.replyTerminal", buildJsonObject {
+            put("item", CoreBridgeJson.encodeToJsonElement(item))
+            put("text", text)
+        }, scopes = listOf("core", "live"))
+    }
+
+    fun createRoom(name: String, description: String = "") {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val state = _uiState.value
+        if (!state.nativeCoreActive || state.core.demoMode) {
+            val timestamp = currentLocalHHmm()
+            val id = "room_local_${System.currentTimeMillis()}"
+            val scout = ActorRefDto("act_scout", state.core.tenantId ?: "ten_demo", "agent", "Scout")
+            val newRoom = RoomListItemDto(
+                id = id,
+                tenantId = state.core.tenantId ?: "ten_demo",
+                kind = "group",
+                name = trimmed,
+                description = description.takeIf { it.isNotBlank() },
+                memberPreview = listOf(scout),
+                createdAt = timestamp,
+                updatedAt = timestamp,
+            )
+            localDemoRooms[id] = newRoom
+            localMessages[id] = emptyList()
+            roomDetailsCache[id] = RoomDetailScopeDto(
+                roomId = id,
+                room = newRoom,
+                messages = emptyList(),
+                actorAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars,
+            )
+            _uiState.update { st ->
+                st.copy(roomsScope = st.roomsScope.copy(rooms = listOf(newRoom) + st.roomsScope.rooms))
+            }
+            openRoom(id)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("rooms.create", buildJsonObject {
+                put("name", trimmed)
+                put("description", description)
+            })
+            refreshScopes(listOf("rooms"))
+            if (!resp.ok && !resp.message.isNullOrBlank()) {
+                _uiState.update { it.copy(bannerError = resp.message) }
+                return@launch
+            }
+            val createdRoom = (resp.data as? JsonObject)?.get("room")?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomListItemDto>(el) }.getOrNull()
+            }
+            if (createdRoom != null && createdRoom.id.isNotBlank()) {
+                withContext(Dispatchers.Main) {
+                    openRoom(createdRoom.id)
+                }
+            }
+        }
+    }
+
+    // --- Interactive Work & Library Flows ---
+
+    fun toggleWorkItemDone(id: String) {
+        val timestamp = currentLocalHHmm()
+        _uiState.update { st ->
+            val updated = st.workItems.map { item ->
+                if (item.id != id) {
+                    item
+                } else if (item.isDone) {
+                    val restored = previousWorkStatuses.remove(id) ?: "open"
+                    item.copy(status = restored, updatedAt = timestamp)
+                } else {
+                    previousWorkStatuses[id] = item.status
+                    item.copy(status = "done", updatedAt = timestamp)
+                }
+            }
+            st.copy(workItems = updated)
+        }
+    }
+
+    fun addPocketNote(title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return
+        localWorkSeq += 1
+        val note = WorkItemDto(
+            id = "note_local_$localWorkSeq",
+            title = trimmed,
+            status = "open",
+            assigneeId = "act_alex",
+            assigneeName = "Alex",
+            roomId = null,
+            updatedAt = currentLocalHHmm(),
+            category = "note",
+        )
+        _uiState.update { st ->
+            st.copy(workItems = listOf(note) + st.workItems)
+        }
+    }
+
+    fun openDirectRoomWithAgent(agentId: String, agentName: String) {
+        val cleanId = agentId.trim()
+        if (cleanId.isEmpty()) return
+        val state = _uiState.value
+        val existing = state.roomsScope.rooms.firstOrNull { rm ->
+            rm.isDirect && (rm.directPeer?.id == cleanId || rm.memberPreview.any { it.id == cleanId })
+        }
+        if (existing != null) {
+            openRoom(existing.id)
+            return
+        }
+
+        if (!state.nativeCoreActive || state.core.demoMode) {
+            val timestamp = currentLocalHHmm()
+            val tenantId = state.core.tenantId ?: "ten_demo"
+            val resolvedName = agentName.trim().ifBlank {
+                state.libraryScope.agents.firstOrNull { it.actor.id == cleanId }?.actor?.displayName ?: cleanId
+            }
+            val roomId = "room_direct_$cleanId"
+            val peer = ActorRefDto(id = cleanId, tenantId = tenantId, kind = "agent", displayName = resolvedName)
+            localMsgSeq += 1
+            val intro = MessageDto(
+                id = "msg_local_$localMsgSeq",
+                tenantId = tenantId,
+                roomId = roomId,
+                roomSeq = localMsgSeq,
+                author = peer,
+                messageKind = "conversation",
+                rawMessage = "Ready whenever you are. Share a task or question and we will pick it up right away.",
+                createdAt = timestamp,
+            )
+            val newRoom = RoomListItemDto(
+                id = roomId,
+                tenantId = tenantId,
+                kind = "direct",
+                name = resolvedName,
+                directPeer = peer,
+                memberPreview = listOf(peer),
+                latestMessage = LatestMessageSummaryDto(
+                    id = intro.id,
+                    roomSeq = localMsgSeq,
+                    rawMessage = intro.rawMessage,
+                    messageKind = "conversation",
+                    author = peer,
+                    createdAt = timestamp,
+                ),
+                latestRoomSeq = localMsgSeq,
+                readThroughRoomSeq = localMsgSeq,
+                unreadMessageCount = 0L,
+                createdAt = timestamp,
+                updatedAt = timestamp,
+            )
+            val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
+            localDemoRooms[roomId] = newRoom
+            localMessages[roomId] = listOf(intro)
+            roomDetailsCache[roomId] = RoomDetailScopeDto(
+                roomId = roomId,
+                room = newRoom,
+                messages = listOf(intro),
+                actorAvatars = mergedAvatars,
+            )
+            _uiState.update { st ->
+                st.copy(
+                    roomsScope = st.roomsScope.copy(
+                        rooms = listOf(newRoom) + st.roomsScope.rooms,
+                        actorAvatars = mergedAvatars,
+                    ),
+                )
+            }
+            openRoom(roomId)
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("rooms.openDirect", buildJsonObject {
+                put("peer_actor_id", cleanId)
+            })
+            refreshScopes(listOf("rooms"))
+            if (!resp.ok) {
+                val msg = resp.message ?: "Unable to open direct chat"
+                _uiState.update { it.copy(bannerError = msg) }
+                return@launch
+            }
+            val openedRoom = (resp.data as? JsonObject)?.get("room")?.let { el ->
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomListItemDto>(el) }.getOrNull()
+            }
+            if (openedRoom != null && openedRoom.id.isNotBlank()) {
+                withContext(Dispatchers.Main) {
+                    openRoom(openedRoom.id)
+                }
+            }
+        }
+    }
+
+    // --- Pairing, Hosts & Demo ---
+
+    fun enableDemoAndEnter() {
+        if (!_uiState.value.nativeCoreActive) {
+            _uiState.update {
+                it.copy(
+                    core = it.core.copy(demoMode = true, phase = "connected", online = true),
+                    workItems = it.workItems.ifEmpty { defaultWorkItems() },
+                    libraryDocs = it.libraryDocs.ifEmpty { defaultLibraryDocs() },
+                    route = AppRoute.Main(RootTab.ROOMS),
+                )
+            }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            CoreBridge.dispatch("demo.enable")
+            val scopes = listOf("core", "discovered", "rooms", "live", "work", "library", "settings") +
+                DEMO_ROOM_IDS.map { "room:$it" }
+            refreshScopes(scopes)
+            _uiState.update {
+                it.copy(
+                    workItems = it.workItems.ifEmpty { defaultWorkItems() },
+                    libraryDocs = it.libraryDocs.ifEmpty { defaultLibraryDocs() },
+                    route = AppRoute.Main(RootTab.ROOMS),
+                )
+            }
+        }
+    }
+
+    /**
+     * Decodes a packed 8-bit grayscale luminance frame via the shared Go corebridge
+     * (`qr.decodeGray`, pure-Go gozxing with MultiQR fallback, zero GMS).
+     * Intended to be invoked from a background CameraX analyzer thread.
+     */
+    fun decodeQrFrame(width: Int, height: Int, luma: ByteArray): QrDecodeResultDto? {
+        if (!_uiState.value.nativeCoreActive) return null
+        if (width <= 0 || height <= 0 || luma.size.toLong() < width.toLong() * height.toLong()) return null
+        val encoded = Base64.encodeToString(luma, Base64.NO_WRAP)
+        val resp = CoreBridge.dispatch(
+            type = "qr.decodeGray",
+            payload = buildJsonObject {
+                put("width", width)
+                put("height", height)
+                put("luma_base64", encoded)
+            },
+        )
+        if (!resp.ok || resp.data == null) return null
+        return runCatching {
+            CoreBridgeJson.decodeFromJsonElement<QrDecodeResultDto>(resp.data)
+        }.getOrNull()
+    }
+
+    fun pairWithUri(uri: String, allowPlainHttp: Boolean = false) {
+        val trimmed = uri.trim()
+        if (trimmed.isEmpty()) return
+        if (!_uiState.value.nativeCoreActive) {
+            enableDemoAndEnter()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(busy = true, bannerError = null) }
+            val resp = CoreBridge.dispatch("pair.withUri", buildJsonObject {
+                put("uri", trimmed)
+                put("allow_plain_http", allowPlainHttp)
+            })
+            if (resp.ok) {
+                clearDemoRuntimeCaches()
+            }
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+            _uiState.update {
+                it.copy(
+                    busy = false,
+                    bannerError = if (resp.ok) null else resp.message,
+                    route = if (resp.ok) AppRoute.Main(RootTab.ROOMS) else it.route,
+                )
+            }
+        }
+    }
+
+    fun pairWithPin(baseUrl: String, pin: String, confirmedFp: String = "", allowPlainHttp: Boolean = false) {
+        val cleanUrl = baseUrl.trim()
+        val cleanPin = pin.trim()
+        if (cleanUrl.isEmpty() || cleanPin.isEmpty()) return
+        if (!_uiState.value.nativeCoreActive) {
+            enableDemoAndEnter()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(busy = true, bannerError = null) }
+            val resp = CoreBridge.dispatch("pair.withPin", buildJsonObject {
+                put("base_url", cleanUrl)
+                put("pin", cleanPin)
+                put("confirmed_fp", confirmedFp)
+                put("allow_plain_http", allowPlainHttp)
+            })
+            if (resp.ok) {
+                clearDemoRuntimeCaches()
+            }
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+            _uiState.update {
+                it.copy(
+                    busy = false,
+                    bannerError = if (resp.ok) null else resp.message,
+                    route = if (resp.ok) AppRoute.Main(RootTab.ROOMS) else it.route,
+                )
+            }
+        }
+    }
+
+    fun loginDirect(url: String, email: String, password: String, allowPlainHttp: Boolean = false) {
+        if (!_uiState.value.nativeCoreActive) {
+            enableDemoAndEnter()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(busy = true, bannerError = null) }
+            val resp = CoreBridge.dispatch("auth.loginDirect", buildJsonObject {
+                put("url", url.trim())
+                put("email", email.trim())
+                put("password", password)
+                put("allow_plain_http", allowPlainHttp)
+            })
+            if (resp.ok) {
+                clearDemoRuntimeCaches()
+            }
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+            _uiState.update {
+                it.copy(
+                    busy = false,
+                    bannerError = if (resp.ok) null else resp.message,
+                    route = if (resp.ok) AppRoute.Main(RootTab.ROOMS) else it.route,
+                )
+            }
+        }
+    }
+
+    fun disconnectHost() {
+        voiceController.disconnect()
+        clearDemoRuntimeCaches()
+        if (!_uiState.value.nativeCoreActive) {
+            _uiState.update {
+                it.copy(
+                    core = it.core.copy(phase = "disconnected", demoMode = false),
+                    activeVoiceSession = null,
+                    minimizedVoice = null,
+                    route = AppRoute.Connect,
+                )
+            }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            CoreBridge.dispatch("demo.disable")
+            CoreBridge.dispatch("host.disconnect")
+            refreshScopes(listOf("core", "discovered", "settings"))
+            _uiState.update {
+                it.copy(
+                    activeVoiceSession = null,
+                    minimizedVoice = null,
+                    route = AppRoute.Connect,
+                )
+            }
+        }
+    }
+
+    fun refreshAll() {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshing = true) }
+            val startedAt = System.currentTimeMillis()
+            try {
+                if (_uiState.value.nativeCoreActive) {
+                    withContext(Dispatchers.IO) {
+                        val resp = CoreBridge.dispatch("host.refresh", null)
+                        if (!resp.ok && !resp.message.isNullOrBlank()) {
+                            _uiState.update { it.copy(bannerError = resp.message) }
+                        }
+                        val openRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
+                        val scopes = buildList {
+                            addAll(listOf("core", "rooms", "live", "work", "library", "settings"))
+                            if (openRoomId != null && !isLocalDemoRoom(openRoomId)) {
+                                add("room:$openRoomId")
+                            }
+                        }
+                        refreshScopes(scopes)
+                    }
+                }
+                val remainingMs = REFRESH_MIN_SETTLE_MS - (System.currentTimeMillis() - startedAt)
+                if (remainingMs > 0L) {
+                    delay(remainingMs)
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshing = false) }
+            }
+        }
+    }
+
+    // --- Preferences & Lifecycle ---
+
+    fun setThemePreference(theme: String) {
+        _uiState.update { st ->
+            st.copy(
+                core = st.core.copy(prefs = st.core.prefs.copy(theme = theme)),
+                settingsScope = st.settingsScope.copy(prefs = st.settingsScope.prefs.copy(theme = theme)),
+            )
+        }
+        dispatchAsync("prefs.setTheme", buildJsonObject { put("theme", theme) }, listOf("core", "settings"))
+    }
+
+    fun setLanguagePreference(language: String) {
+        val resolved = when (language) {
+            "zh-Hans" -> "zh-Hans"
+            "en" -> "en"
+            else -> Locale.getDefault().toLanguageTag()
+        }
+        _uiState.update { st ->
+            st.copy(
+                core = st.core.copy(
+                    prefs = st.core.prefs.copy(language = language),
+                    activeLocale = resolved,
+                ),
+                settingsScope = st.settingsScope.copy(
+                    prefs = st.settingsScope.prefs.copy(language = language),
+                    activeLocale = resolved,
+                ),
+            )
+        }
+        dispatchAsync("prefs.setLanguage", buildJsonObject { put("language", language) }, listOf("core", "settings"))
+    }
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        _uiState.update { st ->
+            st.copy(
+                core = st.core.copy(prefs = st.core.prefs.copy(hapticsDisabled = !enabled)),
+                settingsScope = st.settingsScope.copy(prefs = st.settingsScope.prefs.copy(hapticsDisabled = !enabled)),
+            )
+        }
+        dispatchAsync("prefs.setHaptics", buildJsonObject { put("enabled", enabled) }, listOf("core", "settings"))
+    }
+
+    fun syncSystemDark(isDark: Boolean) {
+        _uiState.update { it.copy(core = it.core.copy(systemDark = isDark)) }
+        dispatchAsync("lifecycle.setSystemDark", buildJsonObject { put("is_dark", isDark) })
+    }
+
+    fun setSuspended(suspended: Boolean) {
+        dispatchAsync("lifecycle.setSuspended", buildJsonObject { put("suspended", suspended) })
+    }
+
+    fun handleDeepLink(rawUri: String) {
+        if (rawUri.isBlank()) return
+        dispatchAsync("lifecycle.openUrl", buildJsonObject { put("url", rawUri) }, listOf("core"))
+        if (rawUri.startsWith("linger://pair") || rawUri.startsWith("lingerx://pair")) {
+            pairWithUri(rawUri)
+        }
+    }
+
+    fun clearBannerError() {
+        _uiState.update { it.copy(bannerError = null) }
+        dispatchAsync("lifecycle.clearError")
+    }
+
+    private fun dispatchAsync(
+        type: String,
+        payload: JsonObject? = null,
+        scopes: List<String> = emptyList(),
+    ) {
+        if (!_uiState.value.nativeCoreActive) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch(type, payload)
+            if (!resp.ok && !resp.message.isNullOrBlank()) {
+                _uiState.update { it.copy(bannerError = resp.message) }
+            }
+            if (scopes.isNotEmpty()) {
+                refreshScopes(scopes)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        toastDismissJob?.cancel()
+        refreshJob?.cancel()
+        voiceController.disconnect()
+        CoreBridge.stop()
+        super.onCleared()
+    }
+
+    companion object {
+        private const val TOAST_AUTO_DISMISS_MS: Long = 3_200L
+        private const val REFRESH_MIN_SETTLE_MS: Long = 350L
+        private val LOCAL_HHMM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+        private val DEMO_ROOM_IDS: List<String> = listOf(
+            "room_acme",
+            "room_scout",
+            "room_release",
+            "room_design",
+            "room_notes",
+        )
+
+        private fun currentLocalHHmm(): String = LocalTime.now().format(LOCAL_HHMM_FORMATTER)
+
+        private fun currentUtcIso(): String = Instant.now().toString()
+
+        private fun openExternalUrl(context: Context, url: String): Boolean {
+            return runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        private fun defaultAvatars(): Map<String, ResolvedAvatarDto> = mapOf(
+            "act_scout" to ResolvedAvatarDto("figure:polar_bear:BA4734", "figure", "polar_bear", "avatar_polar_bear", "#BA4734"),
+            "act_modeler" to ResolvedAvatarDto("figure:frog:4A644E", "figure", "frog", "avatar_frog", "#4A644E"),
+            "act_analyst" to ResolvedAvatarDto("figure:pelican:3D618B", "figure", "pelican", "avatar_pelican", "#3D618B"),
+            "act_ops" to ResolvedAvatarDto("figure:fox:356B70", "figure", "fox", "avatar_fox", "#356B70"),
+            "act_crane" to ResolvedAvatarDto("figure:crane:744C3B", "figure", "crane", "avatar_crane", "#744C3B"),
+            "act_axolotl" to ResolvedAvatarDto("figure:axolotl:4B6188", "figure", "axolotl", "avatar_axolotl", "#4B6188"),
+        )
+
+        private fun defaultApprovalCard(): DecisionCardDto = DecisionCardDto(
+            decisionId = "dec_tests",
+            kind = "runtime_permission",
+            status = "pending",
+            title = "Run mobile unit tests",
+            intent = "Verify Wave 1 corebridge race tests before bundling Android .so",
+            version = 1L,
+            requester = MessageCardActorRefDto("act_scout", "agent", "Scout"),
+            decisionOwner = MessageCardActorRefDto("act_alex", "human", "Alex"),
+            runtimePermission = buildJsonObject {
+                put("command", "go test -race ./...")
+                put("cwd", "mobile")
+                put(
+                    "diff",
+                    "--- a/internal/state/store.go\n" +
+                        "+++ b/internal/state/store.go\n" +
+                        "@@ -124,2 +124,6 @@\n" +
+                        "+  OnNavigate func(tab int, path string)\n" +
+                        "+  OnHapticsChanged func(enabled bool)",
+                )
+            },
+        )
+
+        private fun defaultPreviewMessages(): Map<String, List<MessageDto>> {
+            val human = ActorRefDto("act_alex", "ten_demo", "human", "Alex")
+            val scout = ActorRefDto("act_scout", "ten_demo", "agent", "Scout")
+            val modeler = ActorRefDto("act_modeler", "ten_demo", "agent", "Deal Modeler")
+            val analyst = ActorRefDto("act_analyst", "ten_demo", "agent", "Research Analyst")
+            val ops = ActorRefDto("act_ops", "ten_demo", "agent", "Release Ops")
+            val design = ActorRefDto("act_axolotl", "ten_demo", "agent", "Design Critic")
+            val notes = ActorRefDto("act_crane", "ten_demo", "agent", "Notes Clerk")
+            val card = defaultApprovalCard()
+            return mapOf(
+                "room_acme" to listOf(
+                    MessageDto(
+                        id = "msg_acme_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_acme",
+                        roomSeq = 1L,
+                        author = modeler,
+                        rawMessage = "Pricing rollout sheet is reconciled. Q4 starter tier holds +4.2% gross margin after Android build distribution.",
+                        createdAt = "14:02",
+                    ),
+                    MessageDto(
+                        id = "msg_acme_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_acme",
+                        roomSeq = 2L,
+                        author = analyst,
+                        rawMessage = "Confirmed zero GMS requirement when reusing CameraX + ZXing core for offline QR pairing.",
+                        createdAt = "14:04",
+                    ),
+                    MessageDto(
+                        id = "msg_acme_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_acme",
+                        roomSeq = 3L,
+                        author = human,
+                        rawMessage = "@Scout run the decoupled corebridge race suite and report binary size delta.",
+                        segments = listOf(
+                            MessageSegmentDto(type = "mention", content = "@Scout", actor = scout),
+                            MessageSegmentDto(type = "text", content = " run the decoupled corebridge race suite and report binary size delta."),
+                        ),
+                        createdAt = "14:06",
+                    ),
+                    MessageDto(
+                        id = "msg_acme_4",
+                        tenantId = "ten_demo",
+                        roomId = "room_acme",
+                        roomSeq = 4L,
+                        author = scout,
+                        messageKind = "decision_requested",
+                        rawMessage = "Requesting permission to run mobile unit tests with -race.",
+                        card = card,
+                        cardTitle = card.title,
+                        cardKind = card.kind,
+                        createdAt = "14:10",
+                    ),
+                ),
+                "room_scout" to listOf(
+                    MessageDto(
+                        id = "msg_scout_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_scout",
+                        roomSeq = 1L,
+                        author = human,
+                        rawMessage = "Morning Scout - what needs my attention before the Android build cut?",
+                        createdAt = "14:00",
+                    ),
+                    MessageDto(
+                        id = "msg_scout_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_scout",
+                        roomSeq = 2L,
+                        author = scout,
+                        rawMessage = "Two items in Live: one runtime permission card in Acme Launch and one keystore prompt on Studio Mac.",
+                        createdAt = "14:04",
+                    ),
+                    MessageDto(
+                        id = "msg_scout_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_scout",
+                        roomSeq = 3L,
+                        author = scout,
+                        rawMessage = "Indexing local cache changes and standing by for live voice briefing.",
+                        createdAt = "14:08",
+                    ),
+                ),
+                "room_release" to listOf(
+                    MessageDto(
+                        id = "msg_rel_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_release",
+                        roomSeq = 1L,
+                        author = ops,
+                        rawMessage = "Cut candidate tag v0.4.0-rc2 and verified 16 KB ELF page alignment on arm64-v8a.",
+                        createdAt = "13:26",
+                    ),
+                    MessageDto(
+                        id = "msg_rel_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_release",
+                        roomSeq = 2L,
+                        author = modeler,
+                        rawMessage = "Release artifact stays at 8.3 MB stripped, well inside our 12 MB mobile budget.",
+                        createdAt = "13:37",
+                    ),
+                    MessageDto(
+                        id = "msg_rel_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_release",
+                        roomSeq = 3L,
+                        author = ops,
+                        rawMessage = "arm64-v8a build matrix synced to API 36 / NDK r27c.",
+                        createdAt = "13:44",
+                    ),
+                ),
+                "room_design" to listOf(
+                    MessageDto(
+                        id = "msg_des_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_design",
+                        roomSeq = 1L,
+                        author = design,
+                        rawMessage = "Checked warm-paper contrast on Pixel 9 Pro; 0.5dp hairlines hold cleanly in both light and dark modes.",
+                        createdAt = "12:50",
+                    ),
+                    MessageDto(
+                        id = "msg_des_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_design",
+                        roomSeq = 2L,
+                        author = human,
+                        rawMessage = "Looks sharp. Keep the inline composer borderless and preserve tabular numerals on timestamps.",
+                        createdAt = "13:02",
+                    ),
+                    MessageDto(
+                        id = "msg_des_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_design",
+                        roomSeq = 3L,
+                        author = design,
+                        rawMessage = "Town Paper flush hairlines look clean at 390dp.",
+                        createdAt = "13:12",
+                    ),
+                ),
+                "room_notes" to listOf(
+                    MessageDto(
+                        id = "msg_not_1",
+                        tenantId = "ten_demo",
+                        roomId = "room_notes",
+                        roomSeq = 1L,
+                        author = notes,
+                        rawMessage = "Indexed 148 mobile architecture notes and tagged all SQLite cache benchmarks.",
+                        createdAt = "08:51",
+                    ),
+                    MessageDto(
+                        id = "msg_not_2",
+                        tenantId = "ten_demo",
+                        roomId = "room_notes",
+                        roomSeq = 2L,
+                        author = human,
+                        rawMessage = "Please archive the FTS5 vs RRF recall comparison under Library.",
+                        createdAt = "09:05",
+                    ),
+                    MessageDto(
+                        id = "msg_not_3",
+                        tenantId = "ten_demo",
+                        roomId = "room_notes",
+                        roomSeq = 3L,
+                        author = notes,
+                        rawMessage = "Archived SQLite FTS5 hybrid RRF benchmark notes.",
+                        createdAt = "09:15",
+                    ),
+                ),
+            )
+        }
+
+        private fun defaultWorkItems(): List<WorkItemDto> = listOf(
+            WorkItemDto(
+                id = "work_1",
+                title = "Verify Android arm64-v8a 16 KB ELF alignment",
+                status = "in_progress",
+                assigneeId = "act_ops",
+                assigneeName = "Release Ops",
+                roomId = "room_release",
+                updatedAt = "14:05",
+                category = "task",
+            ),
+            WorkItemDto(
+                id = "work_2",
+                title = "Approve corebridge race test permission",
+                status = "open",
+                assigneeId = "act_scout",
+                assigneeName = "Scout",
+                roomId = "room_acme",
+                updatedAt = "14:10",
+                category = "task",
+            ),
+            WorkItemDto(
+                id = "work_3",
+                title = "Audit Town Paper dark-mode hairline contrast",
+                status = "done",
+                assigneeId = "act_axolotl",
+                assigneeName = "Design Critic",
+                roomId = "room_design",
+                updatedAt = "13:12",
+                category = "task",
+            ),
+            WorkItemDto(
+                id = "routine_1",
+                title = "Morning briefing digest (09:00 daily)",
+                status = "in_progress",
+                assigneeId = "act_scout",
+                assigneeName = "Scout",
+                roomId = "room_scout",
+                updatedAt = "09:00",
+                category = "routine",
+            ),
+            WorkItemDto(
+                id = "routine_2",
+                title = "Weekly APK binary size and FTS5 check",
+                status = "open",
+                assigneeId = "act_ops",
+                assigneeName = "Release Ops",
+                roomId = "room_release",
+                updatedAt = "08:30",
+                category = "routine",
+            ),
+            WorkItemDto(
+                id = "note_1",
+                title = "Keep QR pairing strictly offline via CameraX + ZXing",
+                status = "open",
+                assigneeId = "act_alex",
+                assigneeName = "Alex",
+                roomId = "room_acme",
+                updatedAt = "13:48",
+                category = "note",
+            ),
+            WorkItemDto(
+                id = "note_2",
+                title = "Confirm minimized voice bar timer survives tab switch",
+                status = "open",
+                assigneeId = "act_alex",
+                assigneeName = "Alex",
+                roomId = "room_scout",
+                updatedAt = "12:20",
+                category = "note",
+            ),
+        )
+
+        private fun defaultLibraryDocs(): List<LibraryDocDto> = listOf(
+            LibraryDocDto(
+                id = "doc_1",
+                title = "Android Hybrid Architecture v2",
+                kind = "spec",
+                updatedAt = "14:00",
+                summary = "Go corebridge JNI seam, reactive snapshots, and Compose shell.",
+            ),
+            LibraryDocDto(
+                id = "doc_2",
+                title = "SQLite FTS5 Hybrid RRF Benchmarks",
+                kind = "research",
+                updatedAt = "09:15",
+                summary = "Offline recall latency and ranking comparison across 148 workspace notes.",
+            ),
+            LibraryDocDto(
+                id = "doc_3",
+                title = "Town Paper Design Tokens",
+                kind = "guide",
+                updatedAt = "13:12",
+                summary = "Warm flush hairlines, 390dp density budget, and light/dark contrast targets.",
+            ),
+            LibraryDocDto(
+                id = "doc_4",
+                title = "Q4 Pricing and Margin Rollout",
+                kind = "sheet",
+                updatedAt = "14:02",
+                summary = "Starter tier +4.2% gross margin reconciliation after Android distribution.",
+            ),
+        )
+
+        fun seedPreviewState(osDark: Boolean): LingerUiState {
+            val scout = ActorRefDto("act_scout", "ten_demo", "agent", "Scout")
+            val modeler = ActorRefDto("act_modeler", "ten_demo", "agent", "Deal Modeler")
+            val analyst = ActorRefDto("act_analyst", "ten_demo", "agent", "Research Analyst")
+            val ops = ActorRefDto("act_ops", "ten_demo", "agent", "Release Ops")
+            val design = ActorRefDto("act_axolotl", "ten_demo", "agent", "Design Critic")
+            val notes = ActorRefDto("act_crane", "ten_demo", "agent", "Notes Clerk")
+            val avatars = defaultAvatars()
+            val card = defaultApprovalCard()
+            val host = HostProfileDto(
+                id = "host_studio_mac",
+                name = "Studio Mac",
+                mode = "companion",
+                primaryUrl = "https://192.168.1.42:48210",
+                tls = true,
+                tlsFingerprint = "DEMO-7A4C-9E21-5F08",
+                desktopVersion = "0.3.2",
+                lastRttMs = 12,
+            )
+            val discovered = listOf(
+                DiscoveredHostDto(
+                    instanceName = "Studio Mac._linger._tcp.local.",
+                    hostId = "host_studio_mac",
+                    name = "Studio Mac",
+                    host = "192.168.1.42",
+                    port = 48210,
+                    tls = true,
+                    tlsFingerprint = "DEMO-7A4C-9E21-5F08",
+                    pairingOpen = true,
+                    baseUrl = "https://192.168.1.42:48210",
+                ),
+            )
+            val rooms = listOf(
+                RoomListItemDto(
+                    id = "room_acme",
+                    tenantId = "ten_demo",
+                    kind = "group",
+                    name = "Acme Launch",
+                    description = "Android native release coordination",
+                    memberPreview = listOf(scout, modeler, analyst, ops),
+                    latestMessage = LatestMessageSummaryDto("msg_acme_4", 4L, "Waiting approval: Run mobile unit tests", "decision_requested", scout, "14:10"),
+                    latestRoomSeq = 4L,
+                    readThroughRoomSeq = 2L,
+                    unreadMessageCount = 2L,
+                    pinnedAt = "2026-12-08T00:00:00Z",
+                    updatedAt = "14:10",
+                ),
+                RoomListItemDto(
+                    id = "room_scout",
+                    tenantId = "ten_demo",
+                    kind = "direct",
+                    name = "Scout",
+                    directPeer = scout,
+                    memberPreview = listOf(scout),
+                    latestMessage = LatestMessageSummaryDto("msg_scout_3", 3L, "Indexing local cache changes and standing by for live voice briefing.", "conversation", scout, "14:08"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 3L,
+                    pinnedAt = "2026-12-07T23:00:00Z",
+                    updatedAt = "14:08",
+                ),
+                RoomListItemDto(
+                    id = "room_release",
+                    tenantId = "ten_demo",
+                    kind = "group",
+                    name = "Release Ops",
+                    description = "Android builds, signing, and CI checks",
+                    memberPreview = listOf(ops, modeler),
+                    latestMessage = LatestMessageSummaryDto("msg_rel_3", 3L, "arm64-v8a build matrix synced to API 36 / NDK r27c.", "conversation", ops, "13:44"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 2L,
+                    unreadMessageCount = 1L,
+                    updatedAt = "13:44",
+                ),
+                RoomListItemDto(
+                    id = "room_design",
+                    tenantId = "ten_demo",
+                    kind = "direct",
+                    name = "Design Review",
+                    directPeer = design,
+                    memberPreview = listOf(design),
+                    latestMessage = LatestMessageSummaryDto("msg_des_3", 3L, "Town Paper flush hairlines look clean at 390dp.", "conversation", design, "13:12"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 3L,
+                    updatedAt = "13:12",
+                ),
+                RoomListItemDto(
+                    id = "room_notes",
+                    tenantId = "ten_demo",
+                    kind = "direct",
+                    name = "Research Notes",
+                    directPeer = notes,
+                    memberPreview = listOf(notes),
+                    latestMessage = LatestMessageSummaryDto("msg_not_3", 3L, "Archived SQLite FTS5 hybrid RRF benchmark notes.", "conversation", notes, "09:15"),
+                    latestRoomSeq = 3L,
+                    readThroughRoomSeq = 3L,
+                    updatedAt = "09:15",
+                ),
+            )
+            val pending = listOf(
+                PendingDecisionDto("room_acme", "Acme Launch", "group", "msg_acme_4", card, "14:10"),
+            )
+            val blocked = listOf(
+                BlockedTerminalDto(
+                    id = "term_demo_1",
+                    computerId = "comp_studio_mac",
+                    computerName = "Studio Mac",
+                    computerOnline = true,
+                    address = "local/codex-mobile",
+                    app = "codex",
+                    name = "android-bridge",
+                    cwd = "~/orca/workspaces/linger/whelk/mobile",
+                    title = "Confirm APK signing keystore path? [y/N]",
+                    roomId = "room_acme",
+                    roomName = "Acme Launch",
+                    blockKind = "input_required",
+                    blockReason = "Waiting for keystore confirmation",
+                    tail = "$ ./scripts/build-android-core.sh arm64-v8a\n  -> liblingercore.so (8.3 MB)\nConfirm APK signing keystore path? [y/N]",
+                ),
+            )
+            val agents = listOf(
+                TenantAgentDto(ActorDto("act_scout", "ten_demo", "agent", "Scout"), "coordinator", "figure:polar_bear:BA4734", description = "Triage coordinator and Another Me"),
+                TenantAgentDto(ActorDto("act_modeler", "ten_demo", "agent", "Deal Modeler"), "specialist", "figure:frog:4A644E", description = "Pricing and scenario modeling"),
+                TenantAgentDto(ActorDto("act_analyst", "ten_demo", "agent", "Research Analyst"), "specialist", "figure:pelican:3D618B", description = "Market synthesis and benchmarks"),
+                TenantAgentDto(ActorDto("act_ops", "ten_demo", "agent", "Release Ops"), "specialist", "figure:fox:356B70", description = "Build, CI, and Android releases"),
+                TenantAgentDto(ActorDto("act_axolotl", "ten_demo", "agent", "Design Critic"), "specialist", "figure:axolotl:4B6188", description = "Visual craft and typography"),
+                TenantAgentDto(ActorDto("act_crane", "ten_demo", "agent", "Notes Clerk"), "specialist", "figure:crane:744C3B", description = "Research notes and wiki index"),
+            )
+            return LingerUiState(
+                route = AppRoute.Main(RootTab.ROOMS),
+                nativeCoreActive = false,
+                core = CoreScopeDto(
+                    demoMode = true,
+                    activeHost = host,
+                    systemDark = osDark,
+                    phase = "connected",
+                    sseState = "connected",
+                    online = true,
+                    rttMs = 12,
+                    activeVia = "lan",
+                    activeEndpoint = host.primaryUrl,
+                    tenantId = "ten_demo",
+                    needsYouAvailable = true,
+                    needsYouCounts = NeedsYouInboxCountsDto(needsYou = pending.size + blocked.size),
+                    pendingDecisionCount = pending.size,
+                    blockedTerminalCount = blocked.size,
+                    unreadRoomTotal = 3L,
+                ),
+                discovered = discovered,
+                roomsScope = RoomsScopeDto(
+                    rooms = rooms,
+                    workingRoomIds = mapOf("room_scout" to true),
+                    pendingDecisions = pending,
+                    actorAvatars = avatars,
+                ),
+                liveScope = LiveScopeDto(
+                    pendingDecisions = pending,
+                    blockedTerminals = blocked,
+                    actorAvatars = avatars,
+                    needsYouAvailable = true,
+                    needsYouCounts = NeedsYouInboxCountsDto(needsYou = pending.size + blocked.size),
+                ),
+                libraryScope = LibraryScopeDto(
+                    agents = agents,
+                    actorAvatars = avatars,
+                ),
+                settingsScope = SettingsScopeDto(
+                    hosts = listOf(host),
+                    activeHost = host,
+                ),
+                workItems = defaultWorkItems(),
+                libraryDocs = defaultLibraryDocs(),
+            )
+        }
+    }
+}

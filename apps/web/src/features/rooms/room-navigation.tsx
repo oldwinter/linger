@@ -10,6 +10,7 @@ import {
   type Ref,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { createPortal } from "react-dom";
 import { Link, useLocation, useParams } from "react-router";
 
 import {
@@ -82,6 +83,7 @@ export function RoomNavigation({
   actionCenterOpen: controlledActionCenterOpen,
   actionCenterTabRequest,
   autoListCollapsed = false,
+  chatListToggleHost,
   username,
   anotherMeRoomId,
   navigationStatus,
@@ -103,6 +105,12 @@ export function RoomNavigation({
   actionCenterOpen?: boolean;
   actionCenterTabRequest?: { seq: number; tab?: ActionCenterTab };
   autoListCollapsed?: boolean;
+  /**
+   * Optional overlay container mounted inside `.app-shell` after
+   * `.app-work-surface` so the persistent toggle stays later in DOM order than
+   * every desktop draggable header bar.
+   */
+  chatListToggleHost?: HTMLElement | null;
   username: string;
   anotherMeRoomId?: string;
   navigationStatus?: ReactNode;
@@ -238,16 +246,20 @@ export function RoomNavigation({
         setSecondaryMounted(true);
         if (!stayedInRooms || reduceMotion) {
           setSecondaryExpanded(true);
-          return;
+        } else {
+          setSecondaryExpanded(false);
         }
-        setSecondaryExpanded(false);
-        const frame = window.requestAnimationFrame(() => {
-          setSecondaryExpanded(true);
-        });
-        return () => window.cancelAnimationFrame(frame);
+        return;
       }
-      setSecondaryExpanded(true);
-      return;
+      if (secondaryExpanded) return;
+      if (!stayedInRooms || reduceMotion) {
+        setSecondaryExpanded(true);
+        return;
+      }
+      const frame = window.requestAnimationFrame(() => {
+        setSecondaryExpanded(true);
+      });
+      return () => window.cancelAnimationFrame(frame);
     }
 
     setSecondaryExpanded(false);
@@ -261,7 +273,12 @@ export function RoomNavigation({
       SECONDARY_NAV_TRANSITION_MS + 80,
     );
     return () => window.clearTimeout(timer);
-  }, [roomNavigationVisible, secondaryMounted, secondaryNavigationVisible]);
+  }, [
+    roomNavigationVisible,
+    secondaryExpanded,
+    secondaryMounted,
+    secondaryNavigationVisible,
+  ]);
   const handleToggleChatList = useCallback(() => {
     if (secondaryNavigationVisible) {
       if (desktopShell) setListCollapsed(true);
@@ -330,6 +347,32 @@ export function RoomNavigation({
     tenantId: tenant.id,
     ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
   });
+  const chatListToggle = showChatListToggle ? (
+    <button
+      aria-expanded={secondaryNavigationVisible}
+      aria-label={t(
+        secondaryNavigationVisible
+          ? roomListMessages.hideChatList
+          : navigationMessages.showChatList,
+      )}
+      className={`chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
+        secondaryNavigationVisible
+          ? "bg-card text-foreground shadow-outline hover:bg-muted"
+          : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
+      }`}
+      data-testid="chat-list-toggle"
+      data-voice-close={secondaryNavigationVisible || undefined}
+      onClick={handleToggleChatList}
+      title={t(
+        secondaryNavigationVisible
+          ? roomListMessages.hideChatList
+          : navigationMessages.showChatList,
+      )}
+      type="button"
+    >
+      <SidebarLeftVisibilityIcon open={secondaryNavigationVisible} />
+    </button>
+  ) : null;
   return (
     <NavigationDrawer
       ariaLabel={t(navigationMessages.roomNavigation)}
@@ -358,32 +401,6 @@ export function RoomNavigation({
         ref={navigationWidth.styleRef}
         style={navigationWidth.style}
       >
-        {showChatListToggle ? (
-          <button
-            aria-expanded={secondaryNavigationVisible}
-            aria-label={t(
-              secondaryNavigationVisible
-                ? roomListMessages.hideChatList
-                : navigationMessages.showChatList,
-            )}
-            className={`chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
-              secondaryNavigationVisible
-                ? "bg-card text-foreground shadow-outline hover:bg-muted"
-                : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
-            }`}
-            data-testid="chat-list-toggle"
-            data-voice-close={secondaryNavigationVisible || undefined}
-            onClick={handleToggleChatList}
-            title={t(
-              secondaryNavigationVisible
-                ? roomListMessages.hideChatList
-                : navigationMessages.showChatList,
-            )}
-            type="button"
-          >
-            <SidebarLeftVisibilityIcon open={secondaryNavigationVisible} />
-          </button>
-        ) : null}
         <nav
           aria-label={t(navigationMessages.primary)}
           data-voice-area="navigation"
@@ -532,7 +549,7 @@ export function RoomNavigation({
               />
             </Suspense>
           ) : null}
-          <div className="primary-navigation-footer flex shrink-0 flex-col gap-1">
+          <div className="primary-navigation-footer flex shrink-0 flex-col gap-2.5">
             {accountMenu}
           </div>
         </nav>
@@ -585,6 +602,13 @@ export function RoomNavigation({
             aria-label={t(navigationMessages.resizeChatList)}
           />
         ) : null}
+        {/* Keep the toggle last in DOM order (or portaled into the shell's
+            trailing overlay) so no subsequent drag region can swallow hits. */}
+        {chatListToggle
+          ? chatListToggleHost
+            ? createPortal(chatListToggle, chatListToggleHost)
+            : chatListToggle
+          : null}
       </aside>
     </NavigationDrawer>
   );
@@ -635,6 +659,7 @@ function RailLink({
         active ? "text-app-ink" : "text-app-muted"
       }`}
       onClick={onNavigate}
+      title={label}
       to={to}
     >
       {icon}

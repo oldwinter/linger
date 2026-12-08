@@ -15,12 +15,20 @@ export type LocalModelPool = Schemas["LocalModelPool"];
 export type LocalModelHost = Schemas["LocalModelHost"];
 export type LocalModelStorage = Schemas["LocalModelStorage"];
 export type LocalModelStorageFile = Schemas["LocalModelStorageFile"];
+export type LocalModelEngineUpdate = Schemas["LocalModelEngineUpdate"];
 export type LocalModelActionRequest = Schemas["LocalModelActionRequest"];
 export type LocalModelAction = LocalModelActionRequest["action"];
 export type LocalModelsRefreshAccepted = Schemas["LocalModelsRefreshAccepted"];
+export type LocalMultimodalStatusView = Schemas["LocalMultimodalStatusView"];
+export type LocalMultimodalArbiterStatus =
+  Schemas["LocalMultimodalArbiterStatus"];
+export type LocalMultimodalImageStatus = Schemas["LocalMultimodalImageStatus"];
+export type LocalMultimodalVideoStatus = Schemas["LocalMultimodalVideoStatus"];
 
 const localModelsPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models";
+const localMultimodalStatusPath =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status";
 const localModelActionPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions";
 
@@ -31,6 +39,16 @@ export function tenantLocalModelsQueryKey(tenantId: string) {
 
 export function localModelsQueryKey(tenantId: string, computerId: string) {
   return [...tenantLocalModelsQueryKey(tenantId), computerId] as const;
+}
+
+export function localMultimodalStatusQueryKey(
+  tenantId: string,
+  computerId: string,
+) {
+  return [
+    ...localModelsQueryKey(tenantId, computerId),
+    "multimodal-status",
+  ] as const;
 }
 
 /** Invalidates the Computer's inventory, library, and model-source queries after an offline refusal. */
@@ -76,6 +94,32 @@ export function localModelsQueryOptions(
   });
 }
 
+/**
+ * Live local multimodal engine and 24 GiB unified-memory MemoryArbiter status
+ * from an online owned Local Computer.
+ */
+export function localMultimodalStatusQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+) {
+  return queryOptions({
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET(localMultimodalStatusPath, {
+          params: { path: { computerId, tenantId } },
+          signal,
+        }),
+      ),
+    queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
+    refetchInterval: 10_000,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+    retry: false,
+    staleTime: 5_000,
+  });
+}
+
 /** Identifies pending memory/model refreshes for one Computer. */
 export function localModelsRefreshMutationKey(
   tenantId: string,
@@ -107,7 +151,9 @@ export function localModelActionMutationKey(
 
 export interface LocalModelActionInput {
   action: LocalModelAction;
+  deferUntilIdle?: boolean;
   force?: boolean;
+  forceTerminate?: boolean;
   modelId: string;
   unloadFirst?: string[];
 }
@@ -117,12 +163,21 @@ export function actOnLocalComputerModel(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
-  { action, force, modelId, unloadFirst }: LocalModelActionInput,
+  {
+    action,
+    deferUntilIdle,
+    force,
+    forceTerminate,
+    modelId,
+    unloadFirst,
+  }: LocalModelActionInput,
 ) {
   const body: LocalModelActionRequest = {
     action,
     ...(unloadFirst?.length ? { unload_first: unloadFirst } : {}),
     ...(force ? { force: true } : {}),
+    ...(deferUntilIdle ? { defer_until_idle: true } : {}),
+    ...(forceTerminate ? { force_terminate: true } : {}),
   };
   return teamHubData(
     client.api.POST(localModelActionPath, {

@@ -93,6 +93,12 @@ type Options struct {
 	// LocalModels runs owner-chosen localmodels library actions; nil
 	// refuses each with TOOL_NOT_INSTALLED.
 	LocalModels LocalModelLibrary
+	// LocalModelsStateDir is the shared directory holding model-source.json,
+	// byok.json, and managed pi-home/.pi/agent.
+	LocalModelsStateDir string
+	// BasePiAgentDir is an optional non-managed PI_CODING_AGENT_DIR from the
+	// user's base environment restored when a Pi call targets a personal model.
+	BasePiAgentDir string
 	// LocalModelsKit manages decoupled localmodels kit updates; nil refuses
 	// kit update commands with KIT_UPDATE_DISABLED.
 	LocalModelsKit LocalModelsKitUpdater
@@ -207,9 +213,15 @@ type Daemon struct {
 	// byokEndpoint holds whether the current Agent Service declared
 	// serviceFeatureByokEndpoint in its welcome.
 	byokEndpoint atomic.Bool
+	// byokConcurrency holds whether the current Agent Service declared
+	// serviceFeatureByokConcurrency in its welcome.
+	byokConcurrency atomic.Bool
 	// directPiModelSource holds whether the current Agent Service declared
 	// serviceFeatureDirectPiModelSource in its welcome.
 	directPiModelSource atomic.Bool
+	// localGatewayV1 holds whether the current Agent Service declared
+	// serviceFeatureLocalGatewayV1 in its welcome.
+	localGatewayV1 atomic.Bool
 	// localModelsDiagnostics holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsDiagnostics in its welcome.
 	localModelsDiagnostics atomic.Bool
@@ -243,6 +255,12 @@ type Daemon struct {
 	// localModelsKitUpdate holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsKitUpdate in its welcome.
 	localModelsKitUpdate atomic.Bool
+	// localModelsKitCurrentEngines holds whether the current Agent Service
+	// declared serviceFeatureLocalModelsKitCurrentEngines in its welcome.
+	localModelsKitCurrentEngines atomic.Bool
+	// localModelsEngineUpgrade holds whether the current Agent Service declared
+	// serviceFeatureLocalModelsEngineUpgrade in its welcome.
+	localModelsEngineUpgrade atomic.Bool
 	// localSpeechForwardCompat holds whether the current Agent Service declared
 	// serviceFeatureLocalSpeechForwardCompat in its welcome.
 	localSpeechForwardCompat atomic.Bool
@@ -331,26 +349,29 @@ type Daemon struct {
 	activeOperations  map[string]*activeOperation
 	// A yielded Operation whose native cleanup is unknown still occupies this
 	// Computer. Its Runtime refuses new work until the Daemon restarts.
-	uncleanOperations  []OperationIdentity
-	preparationMu      sync.Mutex
-	preparedOperations map[string]*preparedOperation
-	providerPrepareMu  sync.Mutex
-	providerPrepares   map[string]*providerPrepare
-	sessionCompactMu   sync.Mutex
-	sessionCompacts    map[string]*sessionCompact
-	takeParkedSession  func(runtimeType, contextKey string) parkedSession
-	modelInvoker       ModelInvoker
-	modelInvokeMu      sync.Mutex
-	modelInvokes       map[string]*modelInvoke
-	localModels        LocalModelLibrary
-	localModelsKit     LocalModelsKitUpdater
-	localSpeech        LocalSpeechLibrary
-	localTts           LocalTtsLibrary
-	localMedia         *LocalMediaService
-	modelSource        ModelSourceManager
-	systemTelemetry    SystemTelemetryProvider
-	localAiControl     *LocalAiController
-	telemetryTracker   *telemetry.Tracker
+	uncleanOperations   []OperationIdentity
+	preparationMu       sync.Mutex
+	preparedOperations  map[string]*preparedOperation
+	providerPrepareMu   sync.Mutex
+	providerPrepares    map[string]*providerPrepare
+	sessionCompactMu    sync.Mutex
+	sessionCompacts     map[string]*sessionCompact
+	takeParkedSession   func(runtimeType, contextKey string) parkedSession
+	modelInvoker        ModelInvoker
+	modelInvokeMu       sync.Mutex
+	modelInvokes        map[string]*modelInvoke
+	localModels         LocalModelLibrary
+	localModelsStateDir string
+	basePiAgentDir      string
+	localModelsKit      LocalModelsKitUpdater
+	localSpeech         LocalSpeechLibrary
+	localTts            LocalTtsLibrary
+	localMedia          *LocalMediaService
+	externalGateway     *ExternalGatewayService
+	modelSource         ModelSourceManager
+	systemTelemetry     SystemTelemetryProvider
+	localAiControl      *LocalAiController
+	telemetryTracker    *telemetry.Tracker
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
 	dialNetwork func(ctx context.Context, network, address string) error
@@ -441,6 +462,7 @@ type Daemon struct {
 	// an earlier Daemon process.
 	welcomedEpochs map[uint64]bool
 	locallyStopped map[string]bool
+	shutdownReason string
 }
 
 type activeOperation struct {
@@ -491,6 +513,9 @@ func New(options Options) (*Daemon, error) {
 	if executor.SubscriptionPool == nil && subPool != nil {
 		executor.SubscriptionPool = subPool
 	}
+	if executor.QuotaCooldown == nil {
+		executor.QuotaCooldown = provider.NewQuotaCooldownTracker(executor.Now)
+	}
 	var windowsGitBash *bool
 	if options.WindowsGitBash != nil {
 		enabled := *options.WindowsGitBash
@@ -514,6 +539,8 @@ func New(options Options) (*Daemon, error) {
 		modelInvoker:          options.ModelInvoker,
 		modelInvokes:          make(map[string]*modelInvoke),
 		localModels:           options.LocalModels,
+		localModelsStateDir:   options.LocalModelsStateDir,
+		basePiAgentDir:        options.BasePiAgentDir,
 		localSpeech:           options.LocalSpeech,
 		localTts:              options.LocalTts,
 		localMedia:            resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
@@ -571,6 +598,14 @@ func New(options Options) (*Daemon, error) {
 	if d.localAiControl != nil {
 		if d.localMedia != nil {
 			d.localAiControl.SetLocalMedia(d.localMedia)
+		}
+		if d.stateDirectory != "" {
+			d.externalGateway = NewExternalGatewayService(ExternalGatewayServiceOptions{
+				StateDir: d.stateDirectory,
+				Env:      options.DownloadSourceEnv,
+				Airlock:  d.localAiControl,
+			})
+			d.localAiControl.SetExternalGateway(d.externalGateway)
 		}
 		if snapshotter, ok := d.localModels.(localModelSnapshotProvider); ok {
 			d.localAiControl.SetLocalModelsSnapshotter(snapshotter.Snapshot)
@@ -687,6 +722,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	defer func() {
+		if d.externalGateway != nil {
+			d.externalGateway.Close()
+		}
 		if d.localMedia != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = d.localMedia.Close(closeCtx)
@@ -884,6 +922,14 @@ func (d *Daemon) ResumeAdmission() {
 // recorded when the user confirms "Quit and Stop Tasks" in the Desktop app.
 const DesktopQuitStopTasksReason = "desktop_quit_stop_tasks"
 
+// UpdateInstallShutdownReason is the structured operation.cancelled reason
+// recorded when the Desktop app stops active tasks to install an update.
+const UpdateInstallShutdownReason = "update_install"
+
+// HostRestartShutdownReason is the structured operation.cancelled reason
+// recorded when the Desktop app restarts the host daemon.
+const HostRestartShutdownReason = "host_restart"
+
 const defaultShutdownReason = "Local Computer Daemon is shutting down"
 
 // Drain stops admissions and cancels in-flight Operations with the default
@@ -904,6 +950,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.admissionMu.Lock()
 	d.closing = true
 	d.draining = true
+	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
 	d.cancelSessionCompacts(sessionCompactAll, "drain")

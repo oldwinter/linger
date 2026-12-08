@@ -52,7 +52,10 @@ type Draft struct {
 	Author   store.Actor
 	Content  Content
 	// Kind is conversation, agent_runtime, task_terminal_notice or room_notice.
-	Kind                 string
+	Kind string
+	// DeliveryMode is "queue" (default) or "steer" for Human conversation
+	// Messages when an Agent already has a running Run.
+	DeliveryMode         string
 	ReplyToMessageID     string
 	CardContextMessageID string
 	// ContextMessageIDs quote earlier Messages of the same Room.
@@ -160,6 +163,13 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 	if kind == "" {
 		kind = "conversation"
 	}
+	deliveryMode := draft.DeliveryMode
+	if deliveryMode == "" {
+		deliveryMode = "queue"
+	}
+	if deliveryMode != "queue" && deliveryMode != "steer" {
+		return Persisted{}, ErrInvalid
+	}
 	if draft.TenantID == "" || draft.RoomID == "" || draft.Author.TenantID != draft.TenantID ||
 		kind != "conversation" && kind != "agent_runtime" && kind != "task_terminal_notice" && kind != "room_notice" ||
 		!validCardTitle(draft.CardTitle, kind) || draft.CardKind != "" && (draft.CardKind != "profile" || draft.CardTitle == "") ||
@@ -237,7 +247,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		ID: messageID, TenantID: draft.TenantID, RoomID: draft.RoomID,
 		AuthorActorID: draft.Author.ID, Body: content.RawMessage, Segments: segments,
 		CardContextMessageID: pgtype.Text{String: draft.CardContextMessageID, Valid: draft.CardContextMessageID != ""},
-		MessageKind:          kind, LocalRunID: localRunID,
+		MessageKind:          kind, DeliveryMode: deliveryMode, LocalRunID: localRunID,
 		Notice:                  draft.Notice,
 		CardTitle:               pgtype.Text{String: draft.CardTitle, Valid: draft.CardTitle != ""},
 		CardKind:                pgtype.Text{String: draft.CardKind, Valid: draft.CardKind != ""},
@@ -269,7 +279,8 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 	return Persisted{
 		Message: Message{
 			ID: message.ID, RoomID: message.RoomID, Author: draft.Author, MessageKind: kind,
-			RawMessage: message.Body, Segments: append([]Segment(nil), content.Segments...),
+			DeliveryMode: message.DeliveryMode,
+			RawMessage:   message.Body, Segments: append([]Segment(nil), content.Segments...),
 			CreatedAt: message.CreatedAt.Time, ReplyToMessageID: draft.ReplyToMessageID,
 			LocalRunID: message.LocalRunID.String,
 		},
@@ -352,6 +363,7 @@ type payloadMessage struct {
 	RoomID               string           `json:"room_id"`
 	Author               actorRef         `json:"author"`
 	MessageKind          string           `json:"message_kind"`
+	DeliveryMode         string           `json:"delivery_mode,omitempty"`
 	RawMessage           string           `json:"raw_message"`
 	Segments             json.RawMessage  `json:"segments"`
 	Attachments          []Attachment     `json:"attachments"`
@@ -379,10 +391,14 @@ func (message Persisted) payload() payloadMessage {
 	if attachments == nil {
 		attachments = []Attachment{}
 	}
+	deliveryMode := ""
+	if message.Message.MessageKind == "conversation" && message.Message.DeliveryMode != "" {
+		deliveryMode = message.Message.DeliveryMode
+	}
 	return payloadMessage{
 		ID: message.Message.ID, TenantID: message.tenantID, RoomID: message.Message.RoomID,
 		Author:      actorRef{ID: author.ID, TenantID: author.TenantID, Kind: author.Kind, DisplayName: author.DisplayName},
-		MessageKind: message.Message.MessageKind, RawMessage: message.body,
+		MessageKind: message.Message.MessageKind, DeliveryMode: deliveryMode, RawMessage: message.body,
 		Segments: message.segments, Attachments: attachments, ContextMessages: message.contexts,
 		ReplyToMessageID: message.Message.ReplyToMessageID, CardContextMessageID: message.cardContextMessageID,
 		Card: message.Card, Notice: message.notice, CardTitle: message.cardTitle, CardKind: message.cardKind, CreatedAt: message.Message.CreatedAt,

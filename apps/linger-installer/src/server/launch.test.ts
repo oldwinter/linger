@@ -1,12 +1,5 @@
 import { expect, test, afterEach } from "vitest";
-import {
-  mkdtemp,
-  rm,
-  readFile,
-  stat,
-  mkdir,
-  writeFile,
-} from "node:fs/promises";
+import { mkdtemp, rm, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { launchInstaller } from "./launch.js";
@@ -14,31 +7,27 @@ import { launchInstaller } from "./launch.js";
 // DACL that the Windows private-path tests check.
 const posixModes = process.platform !== "win32";
 const clean: Array<() => Promise<unknown>> = [];
+async function readJson<T>(response: Response): Promise<T> {
+  return (await response.json()) as T;
+}
 afterEach(async () => {
   for (const fn of clean.splice(0).reverse()) await fn();
 });
-test("launcher passes only owner-private local HTML path to opener and removes file after exchange", async () => {
+test("launcher writes owner-private local HTML launcher and removes file after exchange", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "installer-launch-"));
   clean.push(() => rm(home, { recursive: true, force: true }));
-  await mkdir(path.join(home, "web"));
-  await writeFile(path.join(home, "web/index.html"), "offline");
-  let opened = "";
   const server = await launchInstaller({
     home,
     sourceRepo: home,
-    webDir: path.join(home, "web"),
-    open: async (target) => {
-      opened = target;
-    },
   });
   clean.push(server.close);
-  expect(opened).toBe(path.join(home, "installer", "launch.html"));
-  if (posixModes) expect((await stat(opened)).mode & 0o777).toBe(0o600);
-  const html = await readFile(opened, "utf8");
+  const launcher = path.join(home, "installer", "launch.html");
+  if (posixModes) expect((await stat(launcher)).mode & 0o777).toBe(0o600);
+  const html = await readFile(launcher, "utf8");
   expect(html).toContain("#token=");
   expect(html).toContain('lang="en"');
   expect(html).toContain("Open Linger installer");
-  expect(opened).not.toContain(server.bootstrapToken);
+  expect(launcher).not.toContain(server.bootstrapToken);
   expect(
     (
       await fetch(server.origin + "/api/session", {
@@ -48,24 +37,17 @@ test("launcher passes only owner-private local HTML path to opener and removes f
       })
     ).status,
   ).toBe(200);
-  await expect(stat(opened)).rejects.toHaveProperty("code", "ENOENT");
+  await expect(stat(launcher)).rejects.toHaveProperty("code", "ENOENT");
 });
 
-test("reopening mints fresh browser bootstrap and preserves existing manager and running job", async () => {
+test("reopening mints fresh session bootstrap and preserves existing manager and running job", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "installer-reopen-"));
   clean.push(() => rm(home, { recursive: true, force: true }));
-  await mkdir(path.join(home, "web"));
-  await writeFile(path.join(home, "web/index.html"), "offline");
   let release!: () => void;
   let runs = 0;
-  const opened: string[] = [];
   const options = {
     home,
     sourceRepo: home,
-    webDir: path.join(home, "web"),
-    open: async (file: string) => {
-      opened.push(file);
-    },
     dependencies: {
       run: async (
         _input: unknown,
@@ -100,7 +82,7 @@ test("reopening mints fresh browser bootstrap and preserves existing manager and
     body: JSON.stringify({ token: first.bootstrapToken }),
   });
   const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
-  const job = await (
+  const job = await readJson<{ id: string }>(
     await fetch(`${first.origin}/api/jobs`, {
       method: "POST",
       headers: {
@@ -109,14 +91,17 @@ test("reopening mints fresh browser bootstrap and preserves existing manager and
         Cookie: cookie,
       },
       body: JSON.stringify({ instance: "default" }),
-    })
-  ).json();
+    }),
+  );
   const second = await launchInstaller(options);
   expect(second.reused).toBe(true);
   expect(second.origin).toBe(first.origin);
   await second.closed;
   await second.close();
-  const html = await readFile(opened.at(-1)!, "utf8");
+  const html = await readFile(
+    path.join(home, "installer", "launch.html"),
+    "utf8",
+  );
   const token = html.match(/#token=([A-Za-z0-9_-]+)/)?.[1];
   expect(Boolean(token) && token !== first.bootstrapToken).toBe(true);
   const fresh = await fetch(`${first.origin}/api/session`, {
@@ -135,11 +120,11 @@ test("reopening mints fresh browser bootstrap and preserves existing manager and
     ).status,
   ).toBe(401);
   const freshCookie = fresh.headers.get("set-cookie")!.split(";")[0]!;
-  const current = await (
+  const current = await readJson<{ id: string; state: string }>(
     await fetch(`${first.origin}/api/jobs/${job.id}`, {
       headers: { Cookie: freshCookie },
-    })
-  ).json();
+    }),
+  );
   expect(current.id).toBe(job.id);
   expect(current.state).toBe("running");
   expect(runs).toBe(1);
@@ -176,18 +161,15 @@ test("reopen requires a separate private control capability and refuses non-priv
   expect(refused).toBe(true);
 });
 
-test("browser opener failure preserves a reachable installer and private launcher", async () => {
+test("headless launch and reopen keep a reachable installer and private launcher", async () => {
   const home = await mkdtemp(path.join(tmpdir(), "installer-headless-"));
   clean.push(() => rm(home, { recursive: true, force: true }));
   const server = await launchInstaller({
     home,
     sourceRepo: home,
-    open: async () => {
-      throw new Error("xdg-open unavailable");
-    },
   });
   clean.push(server.close);
-  expect((await fetch(server.origin)).status).toBeLessThan(500);
+  expect((await fetch(server.origin)).status).toBe(404);
   if (posixModes)
     expect(
       (await stat(path.join(home, "installer/launch.html"))).mode & 0o777,
@@ -195,9 +177,6 @@ test("browser opener failure preserves a reachable installer and private launche
   const reopened = await launchInstaller({
     home,
     sourceRepo: home,
-    open: async () => {
-      throw new Error("no browser");
-    },
   });
   expect(reopened.reused).toBe(true);
 });
@@ -321,7 +300,7 @@ test("after a failed attempt the desktop's next launch replaces the idle manager
     body: JSON.stringify({ token: native.bootstrapToken }),
   });
   const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
-  const job = await (
+  const job = await readJson<{ id: string }>(
     await fetch(`${native.origin}/api/jobs`, {
       method: "POST",
       headers: {
@@ -330,8 +309,8 @@ test("after a failed attempt the desktop's next launch replaces the idle manager
         Cookie: cookie,
       },
       body: JSON.stringify({ instance: "desktop" }),
-    })
-  ).json();
+    }),
+  );
   // A running job is never interrupted, and the reason says so.
   await expect(
     launchInstaller({ ...options, sourceRepo: "/source/two" }),
@@ -342,11 +321,11 @@ test("after a failed attempt the desktop's next launch replaces the idle manager
   });
   release();
   for (;;) {
-    const current = await (
+    const current = await readJson<{ state: string }>(
       await fetch(`${native.origin}/api/jobs/${job.id}`, {
         headers: { Cookie: cookie },
-      })
-    ).json();
+      }),
+    );
     if (current.state === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }

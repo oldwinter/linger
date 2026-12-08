@@ -227,6 +227,12 @@ describe("Pinned Live Cards (#06-A)", () => {
     // Permanent lightweight button — never hidden with opacity-0.
     expect(pinButton.className).not.toContain("opacity-0");
     expect(pinButton).toHaveAttribute("aria-pressed", "false");
+    // Hover-only overflow menu sits to the LEFT of the permanent pin button so the corner stays flush.
+    const moreButton = screen.getByRole("button", { name: "Widget actions" });
+    expect(
+      moreButton.compareDocumentPosition(pinButton) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     fireEvent.click(pinButton);
 
@@ -439,6 +445,10 @@ describe("Pinned Live Cards (#06-A)", () => {
     fireEvent.click(floatButton);
 
     const picker = await screen.findByTestId("desktop-replace-picker");
+    expect(picker).toHaveAttribute(
+      "aria-label",
+      "3 floating windows already open",
+    );
     expect(picker).toHaveTextContent("Card One");
     const replaceFirst = picker.querySelectorAll("li button")[0]!;
     fireEvent.click(replaceFirst);
@@ -452,16 +462,36 @@ describe("Pinned Live Cards (#06-A)", () => {
       );
     });
 
-    // Opacity slider updates the now-floating Card Four window
+    // Opacity slider fires leading-edge immediately and coalesces rapid drag steps per frame
     const slider = await waitFor(() => {
       const el = card4.querySelector<HTMLInputElement>('input[type="range"]');
       expect(el).not.toBeNull();
       return el!;
     });
-    await act(async () => {
-      fireEvent.change(slider, { target: { value: "80" } });
-    });
-    expect(api.update).toHaveBeenCalledWith("pw_4", { opacity: 0.8 });
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      });
+    try {
+      await act(async () => {
+        fireEvent.change(slider, { target: { value: "80" } });
+        fireEvent.change(slider, { target: { value: "70" } });
+        fireEvent.change(slider, { target: { value: "60" } });
+      });
+      expect(api.update).toHaveBeenCalledTimes(1);
+      expect(api.update).toHaveBeenCalledWith("pw_4", { opacity: 0.8 });
+      await act(async () => {
+        const nextFrame = rafQueue.shift();
+        nextFrame?.(16);
+      });
+      expect(api.update).toHaveBeenCalledTimes(2);
+      expect(api.update).toHaveBeenLastCalledWith("pw_4", { opacity: 0.6 });
+    } finally {
+      rafSpy.mockRestore();
+    }
 
     // Inline 2-step remove confirmation deletes Card Four and closes its Desktop window
     const removeBtn = Array.from(card4.querySelectorAll("button")).find((btn) =>
@@ -479,6 +509,102 @@ describe("Pinned Live Cards (#06-A)", () => {
       ).not.toBeInTheDocument();
     });
     expect(api.close).toHaveBeenCalledWith("pw_4");
+  });
+
+  it("renders a primary Go to Chat CTA on empty state and surfaces Desktop cloud-sync errors with Retry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let items: PinnedWidget[] = [];
+    let failSync = true;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+        items,
+        max_widgets: 20,
+        max_desktop_pinned: 3,
+        desktop_pinned_count: items.filter((w) => w.desktop_pinned).length,
+      }))
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}",
+        ({ body, params }) => {
+          if (failSync) {
+            return teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Offline");
+          }
+          const patch = body as Partial<PinnedWidget>;
+          items = items.map((w) =>
+            w.id === params.widgetId ? { ...w, ...patch } : w,
+          );
+          return items.find((w) => w.id === params.widgetId)!;
+        },
+      );
+
+    const emptyView = render(
+      <MemoryRouter initialEntries={[`/t/${tenantId}/library/pinned-cards`]}>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <Routes>
+              <Route
+                element={<PinnedWidgetsPage />}
+                path="/t/:tenantId/library/pinned-cards"
+              />
+            </Routes>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const empty = await screen.findByTestId("pinned-widgets-empty");
+    expect(empty).toBeVisible();
+    expect(screen.getByRole("link", { name: "Go to Chat" })).toHaveAttribute(
+      "href",
+      `/t/${encodeURIComponent(tenantId)}/rooms`,
+    );
+    emptyView.unmount();
+
+    // Verify non-limit cloud-sync errors surface inline alert + Retry during Desktop pop-out.
+    items = [
+      makeWidget({
+        id: "pw_sync_1",
+        tenant_id: tenantId,
+        title: "Sync Check Card",
+        desktop_pinned: false,
+      }),
+    ];
+    installDesktopPinnedCardsMock({ maxWindows: 3, items: [] });
+
+    render(
+      <MemoryRouter initialEntries={[`/t/${tenantId}/library/pinned-cards`]}>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <Routes>
+              <Route
+                element={<PinnedWidgetsPage />}
+                path="/t/:tenantId/library/pinned-cards"
+              />
+            </Routes>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const card = await screen.findByTestId("pinned-widget-card-pw_sync_1");
+    const floatButton = Array.from(card.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Float on Desktop"),
+    )!;
+    fireEvent.click(floatButton);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Floating window opened, but syncing its pinned state to the cloud failed.",
+    );
+
+    failSync = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(items[0]?.desktop_pinned).toBe(true);
   });
 
   it("keeps complete zh-CN translations with zero exclamation marks", () => {

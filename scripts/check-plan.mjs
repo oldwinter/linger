@@ -31,12 +31,11 @@ const COMPUTER_GO_PATHS = [
   // The Daemon's Runtime minimums are checked against the Runtime versions
   // the pinned localmodels kit installs.
   "apps/desktop/distribution/",
-  "apps/computer/package.json",
-  "apps/computer/local-daemon/",
-  "apps/computer/run-test.sh",
+  "apps/computer/",
   "contracts/generated/go/runnergateway/",
   "contracts/runner-gateway/fixtures/",
   "packages/secguard-go/",
+  "scripts/computer-tool-bundle.mjs",
   "scripts/managed-tools-",
   "scripts/local-computer-node-distributions.mjs",
   "scripts/test-fixtures/managed-tools-fixture.mjs",
@@ -69,6 +68,7 @@ export const TARGETS = [
   {
     target: "check-voice-runtime",
     lane: "fast",
+    ci: "voice-runtime",
     packages: ["apps/voice-runtime"],
   },
   {
@@ -140,6 +140,7 @@ export const TARGETS = [
     lane: "fast",
     paths: [
       "scripts/",
+      ".agents/skills/linger-release/scripts/",
       ".agents/skills/verify-linger/scripts/",
       "contracts/",
       ".dockerignore",
@@ -192,7 +193,6 @@ export const TARGETS = [
     packages: ["apps/computer", "apps/node-services", "apps/teamhub-cli"],
     paths: [
       ...COMPUTER_GO_PATHS,
-      "scripts/computer-tool-bundle.mjs",
       "scripts/prepare-local-computer-release.mjs",
       "scripts/test-fixtures/",
     ],
@@ -212,6 +212,7 @@ export const TARGETS = [
     ci: "teamhub-migrations",
     local: false,
     paths: [
+      "apps/teamhub/cmd/migrate/",
       "apps/teamhub/migrations/",
       "apps/teamhub/internal/platform/migrations/",
       "apps/teamhub/tests/integration/fresh_postgres_migration_test.go",

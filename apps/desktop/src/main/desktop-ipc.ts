@@ -1,6 +1,6 @@
 import os from "node:os";
 
-import { app, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { app, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import { LOCAL_MODEL_ID_PATTERN } from "@linger/service-kit/local-model-id";
 import { z } from "zod";
 
@@ -22,6 +22,7 @@ import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   THEME_PREFERENCES,
   configuredUpdateFeedUrl,
+  isAutoInstallUpdatesWhenIdle,
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
@@ -36,6 +37,11 @@ import {
 import type { HerdrCoreBridgeHost } from "./herdr-core/module.js";
 import type { LanguageModule } from "./language.js";
 import type { LocalModelsStorageHost } from "./local-models-storage.js";
+import {
+  executeMagpieInstall,
+  getMagpieInstallSpec,
+  MAGPIE_RELEASES_URL,
+} from "./magpie-install-gate.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
@@ -52,9 +58,11 @@ import {
 import type { DesktopTrayHost } from "./tray.js";
 import { DEFAULT_FEED_URL } from "./update-manifest.js";
 import {
+  cancelDownloadingDesktopUpdate,
   cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
+  openDesktopUpdateDownloadPage,
   shellUpdateView,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
@@ -205,6 +213,7 @@ const settingsPatchInput = z
       .refine(noControlChars, "Invalid display name")
       .optional(),
     preventSleep: z.boolean().optional(),
+    autoInstallUpdatesWhenIdle: z.boolean().optional(),
   })
   .strict();
 
@@ -357,6 +366,7 @@ const screenRecallConfigPatchInput = z
     visualDeltaThreshold: z.number().finite().min(0.01).max(1).optional(),
     rawFrameRetentionHours: z.number().finite().min(0).max(168).optional(),
     maxRecords: z.number().int().min(50).max(20_000).optional(),
+    indexingMode: z.enum(["native_ocr", "local_vlm"]).optional(),
     localVlmUrl: z
       .string()
       .min(1)
@@ -614,6 +624,7 @@ export class DesktopIpcModule implements Module {
         serverUrl: config.serverUrl ?? "",
         displayName: config.displayName ?? this.#defaultDisplayName,
         preventSleep: power.alwaysOn(),
+        autoInstallUpdatesWhenIdle: isAutoInstallUpdatesWhenIdle(config),
       };
     };
     const handle = (
@@ -655,6 +666,12 @@ export class DesktopIpcModule implements Module {
     handle(IPC.workspaceRevoke, (grantId) => {
       grants.revoke(grantIdInput.parse(grantId));
     });
+    const bundleStore = optionalModule<BundleStoreModule>("BundleStore");
+    const bundleUpdater = optionalModule<BundleUpdaterModule>("BundleUpdater");
+    const orchestrator = optionalModule<ReleaseOrchestratorModule>(
+      "ReleaseOrchestrator",
+    );
+
     handle(IPC.settingsGet, () => settings());
     handle(IPC.settingsSet, (patch) => {
       const parsed = settingsPatchInput.parse(patch);
@@ -666,6 +683,23 @@ export class DesktopIpcModule implements Module {
       }
       if (parsed.preventSleep !== undefined)
         power.setAlwaysOn(parsed.preventSleep);
+      if (parsed.autoInstallUpdatesWhenIdle !== undefined) {
+        const previousAutoInstall = isAutoInstallUpdatesWhenIdle(
+          ctx.config.get(),
+        );
+        ctx.config.update({
+          autoInstallUpdatesWhenIdle: parsed.autoInstallUpdatesWhenIdle,
+        });
+        if (parsed.autoInstallUpdatesWhenIdle !== previousAutoInstall) {
+          updater.onAutoInstallPreferenceChanged?.(
+            parsed.autoInstallUpdatesWhenIdle,
+          );
+          orchestrator?.onAutoInstallPreferenceChanged?.(
+            parsed.autoInstallUpdatesWhenIdle,
+          );
+          pushSettings();
+        }
+      }
       return settings();
     });
     handle(IPC.notificationsBadge, (count) => {
@@ -769,12 +803,6 @@ export class DesktopIpcModule implements Module {
         throw new Error(failureMessage);
       }
     });
-    const bundleStore = optionalModule<BundleStoreModule>("BundleStore");
-    const bundleUpdater = optionalModule<BundleUpdaterModule>("BundleUpdater");
-    const orchestrator = optionalModule<ReleaseOrchestratorModule>(
-      "ReleaseOrchestrator",
-    );
-
     const mergedUpdateState = (): DesktopUpdateState =>
       mergeDesktopUpdateState({
         shellState: shellUpdateView(updater.state()),
@@ -802,7 +830,12 @@ export class DesktopIpcModule implements Module {
 
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
-      await installDesktopUpdate({ updater, orchestrator, bundleUpdater });
+      await installDesktopUpdate({
+        updater,
+        orchestrator,
+        bundleUpdater,
+        userInitiated: true,
+      });
     });
     handle(IPC.updateInstallNow, async () => {
       await installDesktopUpdate({
@@ -810,10 +843,17 @@ export class DesktopIpcModule implements Module {
         orchestrator,
         bundleUpdater,
         force: true,
+        userInitiated: true,
       });
     });
     handle(IPC.updateCancelWait, () => {
       cancelWaitingDesktopUpdate({ updater, orchestrator });
+    });
+    handle(IPC.updateCancelDownload, async () => {
+      await cancelDownloadingDesktopUpdate({ updater });
+    });
+    handle(IPC.updateOpenDownloadPage, async () => {
+      await openDesktopUpdateDownloadPage({ updater, bundleUpdater });
     });
     handle(IPC.updateCheck, async () => {
       await Promise.all([updater.check(), bundleUpdater?.check()]);
@@ -1023,6 +1063,39 @@ export class DesktopIpcModule implements Module {
         piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
       });
     }
+
+    handleMainFrame(IPC.localGatewayGetInstallSpec, () =>
+      getMagpieInstallSpec(),
+    );
+    handleMainFrame(IPC.localGatewayInstallMagpie, (request) =>
+      executeMagpieInstall(rejectForbiddenKeys(request), {
+        confirmWithSponsor: async (spec) => {
+          const detailLines = [
+            `Command: ${spec.homebrewCommand.join(" ")}`,
+            "",
+            "Before installing, confirm that you accept:",
+            ...spec.disclosures.map((d) => `- ${d.title}: ${d.summary}`),
+          ];
+          const res = await dialog.showMessageBox({
+            type: "question",
+            buttons: ["Cancel", "Install Magpie"],
+            defaultId: 0,
+            cancelId: 0,
+            title: "Install Magpie Local Gateway",
+            message: "Allow LingerX to install Magpie via Homebrew cask?",
+            detail: detailLines.join("\n"),
+            noLink: true,
+          });
+          return res.response === 1;
+        },
+        openReleasesUrl: async (url) => {
+          if (url !== MAGPIE_RELEASES_URL) {
+            throw new Error("Refused non-official Magpie releases URL");
+          }
+          await shell.openExternal(MAGPIE_RELEASES_URL);
+        },
+      }),
+    );
 
     const mobileCompanion = this.#mobileCompanion;
     if (mobileCompanion) {

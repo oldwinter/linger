@@ -2,10 +2,12 @@ package native
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,27 +236,88 @@ func TestAntigravityAnswersADeniedPermissionReview(t *testing.T) {
 	}
 }
 
-func TestAntigravityReportsAnUnknownRetainedSessionAsNotFound(t *testing.T) {
+func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
 	for _, mode := range []string{"unknown-session", "load-error"} {
 		t.Run(mode, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			var logMu sync.Mutex
 			h := newAgyHarness(t, mode, nil)
-			run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ExposeTurnStarted: true})
+			base := h.runtime.(*antigravityRuntime).profile
+			base.Logger = slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			rt := newAntigravityRuntime(base)
+			run, err := rt.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ResumeRequired: true, ExposeTurnStarted: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			events, outcome := drainAgy(t, run)
-			if outcome.Status != statusFailed || outcome.FailureCode != "session_not_found" || !outcome.ResumeRefused || outcome.SessionID != "" {
-				t.Fatalf("outcome=%+v", outcome)
+			if outcome.Status != statusCompleted || outcome.SessionID != "fake-session" || outcome.FailureCode != "" {
+				t.Fatalf("outcome=%+v, want completed self-healed session fake-session", outcome)
 			}
-			// The Run started on the retained session before agy refused it.
-			if len(events) != 1 || events[0].Kind != EventStatus || events[0].SessionID != "moved-session" {
-				t.Fatalf("events=%+v", events)
+			if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.Error, "-32603") {
+				t.Fatalf("outcome leaked raw ACP error: %+v", outcome)
 			}
-			if requests := h.requests(t); len(requests["session/prompt"]) != 0 {
-				t.Fatalf("requests=%v", requests)
+			var starts []Event
+			for _, ev := range events {
+				if ev.Kind == EventStatus && ev.TurnID != "" {
+					starts = append(starts, ev)
+				}
+			}
+			// Early-started run emits a single turn-started event before self-healing;
+			// outcome.SessionID carries the replacement session ID.
+			if len(starts) != 1 || starts[0].SessionID != "moved-session" {
+				t.Fatalf("starts=%+v, want single early start on moved-session", starts)
+			}
+			requests := h.requests(t)
+			if len(requests["session/load"]) != 1 || len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 1 {
+				t.Fatalf("requests=%v, want 1 session/load, 1 session/new, 1 session/prompt", requests)
+			}
+			logMu.Lock()
+			gotLog := logBuf.String()
+			logMu.Unlock()
+			if !strings.Contains(gotLog, "antigravity.session.dropped_stale_created_new") ||
+				!strings.Contains(gotLog, "dropped stale session -> created new") {
+				t.Fatalf("expected stale-session drop log, got:\n%s", gotLog)
 			}
 		})
 	}
+}
+
+func TestAntigravityPreservesRealAuthAndPermissionErrorsOnSessionResume(t *testing.T) {
+	t.Run("load_permission_error_not_swallowed", func(t *testing.T) {
+		h := newAgyHarness(t, "load-permission-error", nil)
+		run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "existing-session"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode == "session_not_found" {
+			t.Fatalf("outcome=%+v, want non-session_not_found failure", outcome)
+		}
+		if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.PublicDetail, "-32603") {
+			t.Fatalf("PublicDetail leaked raw ACP error: %q", outcome.PublicDetail)
+		}
+		if requests := h.requests(t); len(requests["session/new"]) != 0 || len(requests["session/prompt"]) != 0 {
+			t.Fatalf("permission error must not fall back to session/new: %v", requests)
+		}
+	})
+
+	t.Run("fallback_session_new_failure_sanitizes_public_detail", func(t *testing.T) {
+		h := newAgyHarness(t, "load-and-new-error", nil)
+		run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "stale-session"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed {
+			t.Fatalf("outcome=%+v, want failed", outcome)
+		}
+		if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.PublicDetail, "-32603") {
+			t.Fatalf("PublicDetail leaked raw ACP error: %q", outcome.PublicDetail)
+		}
+		if requests := h.requests(t); len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 0 {
+			t.Fatalf("requests=%v, want single fallback session/new attempt and no prompt", requests)
+		}
+	})
 }
 
 func TestAntigravityReportsStructuredFailures(t *testing.T) {
@@ -659,18 +722,18 @@ func TestAntigravityStartsAResumedRunBeforeTheSessionLoads(t *testing.T) {
 	drainAgy(t, run)
 }
 
-func TestAntigravityReturnsSessionNotFoundWhenResumedSessionIsMissing(t *testing.T) {
+func TestAntigravitySelfHealsWhenResumedSessionReplaysNoPrompts(t *testing.T) {
 	h := newAgyHarness(t, "unknown-session", nil)
 	run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ExposeTurnStarted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, outcome := drainAgy(t, run)
-	if outcome.Status != statusFailed || outcome.FailureCode != "session_not_found" {
-		t.Fatalf("outcome=%+v, want failed session_not_found", outcome)
+	if outcome.Status != statusCompleted || outcome.SessionID != "fake-session" || outcome.FailureCode != "" {
+		t.Fatalf("outcome=%+v, want completed self-healed session fake-session", outcome)
 	}
-	if requests := h.requests(t); len(requests["session/new"]) != 0 || len(requests["session/prompt"]) != 0 {
-		t.Fatalf("requests=%v, want no silent session/new or session/prompt", requests)
+	if requests := h.requests(t); len(requests["session/new"]) != 1 || len(requests["session/prompt"]) != 1 {
+		t.Fatalf("requests=%v, want single fallback session/new and session/prompt", requests)
 	}
 }
 
@@ -2530,4 +2593,215 @@ func TestAntigravityReadOnlySweepPreToolUseHardDeniesMutationsAndUsesWildcardMat
 	if meta.AddDir != roEP.Dir() {
 		t.Fatalf("read_only_sweep AddDir = %q, want wildcard endpoint dir %q", meta.AddDir, roEP.Dir())
 	}
+}
+
+func TestAntigravityModelIDValidationAndFriendlyErrors(t *testing.T) {
+	t.Run("unknown_model_rejected_before_set_config_option", func(t *testing.T) {
+		var logMu sync.Mutex
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		program, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		record := filepath.Join(t.TempDir(), "requests.jsonl")
+		rt := newAntigravityRuntime(Profile{
+			Program: program,
+			Env:     map[string]string{agyFakeEnv: "turn", agyFakeRecordEnv: record, "HOME": dir},
+			Logger:  logger,
+		})
+		run, err := rt.Start(t.Context(), "hello", RunSpec{Dir: dir, Model: "gemini-4-neon"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("outcome=%+v, want failed model_not_offered with ModelRejected and ExitConfirmed", outcome)
+		}
+		if outcome.OfferedModelsCount == nil || *outcome.OfferedModelsCount != 2 {
+			t.Fatalf("OfferedModelsCount=%v, want 2", outcome.OfferedModelsCount)
+		}
+		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
+			if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
+				t.Fatalf("outcome leaked raw ACP protocol error: %q", field)
+			}
+			if !strings.Contains(field, "gemini-4-neon") || !strings.Contains(field, "gemini-pro, gemini-flash") {
+				t.Fatalf("outcome missing requested or offered models: %q", field)
+			}
+		}
+		h := agyHarness{record: record}
+		requests := h.requests(t)
+		if len(requests["session/set_config_option"]) != 0 || len(requests["session/prompt"]) != 0 {
+			t.Fatalf("unknown model must fail before set_config_option/prompt, got requests=%v", requests)
+		}
+		logMu.Lock()
+		gotLog := logBuf.String()
+		logMu.Unlock()
+		if !strings.Contains(gotLog, "antigravity.model.not_offered") ||
+			!strings.Contains(gotLog, "requested_model=gemini-4-neon") ||
+			!strings.Contains(gotLog, "offered_models_count=2") {
+			t.Fatalf("expected structured model_not_offered log, got:\n%s", gotLog)
+		}
+	})
+
+	t.Run("syntax_invalid_model_rejected_before_spawn", func(t *testing.T) {
+		for _, bad := range []string{"--bad-flag", "gemini 4\nneon", "bad\tmodel"} {
+			t.Run(bad, func(t *testing.T) {
+				h := newAgyHarness(t, "turn", nil)
+				run, err := h.runtime.Start(t.Context(), "hello", RunSpec{
+					Dir:           h.dir,
+					Model:         bad,
+					OfferedModels: []string{"gemini-pro", "gemini-flash"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, outcome := drainAgy(t, run)
+				if outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
+					t.Fatalf("outcome=%+v", outcome)
+				}
+				if outcome.OfferedModelsCount == nil || *outcome.OfferedModelsCount != 2 {
+					t.Fatalf("OfferedModelsCount=%v, want 2", outcome.OfferedModelsCount)
+				}
+				if strings.Contains(outcome.PublicDetail, "ACP error") || strings.Contains(outcome.PublicDetail, "-32602") {
+					t.Fatalf("PublicDetail leaked raw ACP error: %q", outcome.PublicDetail)
+				}
+				if !strings.Contains(outcome.PublicDetail, "gemini-pro, gemini-flash") {
+					t.Fatalf("PublicDetail missing offered models: %q", outcome.PublicDetail)
+				}
+				if _, statErr := os.Stat(h.record); !os.IsNotExist(statErr) {
+					t.Fatalf("syntax-invalid model spawned agy process (record exists: %v)", statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("acp_32602_sanitized_when_server_omits_config_options", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{agyFakeNoDefaultsEnv: "1"})
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{
+			Dir:           h.dir,
+			Model:         "unknown-model",
+			OfferedModels: []string{"gemini-pro", "gemini-flash"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("outcome=%+v", outcome)
+		}
+		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
+			if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
+				t.Fatalf("leaked raw ACP -32602: %q", field)
+			}
+		}
+		if !strings.Contains(outcome.PublicDetail, "unknown-model") || !strings.Contains(outcome.PublicDetail, "gemini-pro, gemini-flash") {
+			t.Fatalf("PublicDetail missing friendly guidance: %q", outcome.PublicDetail)
+		}
+	})
+
+	t.Run("acp_32602_sanitized_when_advertised_model_rejected", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{agyFakeFailModelEnv: "gemini-flash"})
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir, Model: "gemini-flash"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || !outcome.ModelRejected || !outcome.ExitConfirmed {
+			t.Fatalf("outcome=%+v", outcome)
+		}
+		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
+			if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
+				t.Fatalf("leaked raw ACP -32602: %q", field)
+			}
+		}
+		if !strings.Contains(outcome.PublicDetail, "gemini-flash") || !strings.Contains(outcome.PublicDetail, "gemini-pro") {
+			t.Fatalf("PublicDetail=%q", outcome.PublicDetail)
+		}
+	})
+
+	t.Run("dynamic_model_allowed_when_advertised_by_session", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{agyFakeExtraModelsEnv: "gemini-3.5-pro-preview"})
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir, Model: "gemini-3.5-pro-preview"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusCompleted {
+			t.Fatalf("dynamic model outcome=%+v, want completed", outcome)
+		}
+	})
+
+	t.Run("custom_alias_allowed_when_session_omits_catalog", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{agyFakeNoDefaultsEnv: "1"})
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir, Model: "custom:my-alias@v2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusCompleted {
+			t.Fatalf("custom alias outcome=%+v, want completed", outcome)
+		}
+		var selected []string
+		for _, frame := range h.requests(t)["session/set_config_option"] {
+			params := frame["params"].(map[string]any)
+			selected = append(selected, params["configId"].(string)+"="+params["value"].(string))
+		}
+		if !reflect.DeepEqual(selected, []string{"model=custom:my-alias@v2"}) {
+			t.Fatalf("selected=%v, want [model=custom:my-alias@v2]", selected)
+		}
+	})
+
+	t.Run("thinking_level_32602_sanitized_without_rejecting_model", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{agyFakeFailModelEnv: "ultra"})
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir, Model: "gemini-pro", Effort: "ultra"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_not_offered" || outcome.ModelRejected {
+			t.Fatalf("thinking level outcome=%+v, want failed model_not_offered with ModelRejected=false", outcome)
+		}
+		for _, field := range []string{outcome.PublicDetail, outcome.Error} {
+			if strings.Contains(field, "ACP error") || strings.Contains(field, "-32602") {
+				t.Fatalf("thinking level leaked raw ACP -32602: %q", field)
+			}
+		}
+		if !strings.Contains(outcome.PublicDetail, "thinking level") || !strings.Contains(outcome.PublicDetail, "ultra") {
+			t.Fatalf("PublicDetail=%q", outcome.PublicDetail)
+		}
+	})
+
+	t.Run("non_model_acp_errors_not_misclassified", func(t *testing.T) {
+		authCode, _ := acpOptionFailureDiagnostics(&acpError{Code: acpAuthRequired, Message: "Authentication required"})
+		if authCode != "authentication_required" {
+			t.Fatalf("authCode=%q, want authentication_required", authCode)
+		}
+		rateCode, rateDiag := acpOptionFailureDiagnostics(&acpError{
+			Code:    -32603,
+			Message: "Quota exceeded",
+			Data:    json.RawMessage(`{"status":429,"code":"RESOURCE_EXHAUSTED"}`),
+		})
+		if rateCode != "rate_limited" || rateDiag.StatusCode == nil || *rateDiag.StatusCode != 429 {
+			t.Fatalf("rateCode=%q diag=%+v, want rate_limited 429", rateCode, rateDiag)
+		}
+		svcCode, svcDiag := acpOptionFailureDiagnostics(&acpError{
+			Code:    -32603,
+			Message: "Upstream unavailable",
+			Data:    json.RawMessage(`{"status":503,"code":"UNAVAILABLE"}`),
+		})
+		if svcCode != "model_service_error" || svcDiag.StatusCode == nil || *svcDiag.StatusCode != 503 {
+			t.Fatalf("svcCode=%q diag=%+v, want model_service_error 503", svcCode, svcDiag)
+		}
+		permMsg := acpPublicErrorMessage("fallback", &acpError{Code: -32603, Message: "operation not permitted"})
+		if permMsg != "Antigravity could not access its local runtime files" {
+			t.Fatalf("permMsg=%q", permMsg)
+		}
+		unknownModelMsg := acpPublicErrorMessage("fallback", &acpError{Code: acpInvalidParams, Message: "Unknown model ID: gemini-4-neon"})
+		if strings.Contains(unknownModelMsg, "-32602") || strings.Contains(unknownModelMsg, "ACP error") {
+			t.Fatalf("unknownModelMsg leaked raw code: %q", unknownModelMsg)
+		}
+	})
 }

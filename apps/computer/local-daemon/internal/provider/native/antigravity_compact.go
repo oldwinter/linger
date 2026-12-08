@@ -151,7 +151,11 @@ func (s *ParkedSession) compactAntigravity(ctx context.Context, instructions str
 		unregister         = func() {}
 	)
 	if hookEP != nil {
-		unreg := hookEP.Register(sessionID, func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
+		isolatedStoreRoot := ""
+		if proc.runtimeHome != "" {
+			isolatedStoreRoot = storeRoot
+		}
+		compactHandler := func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
 			hookMu.Lock()
 			if req.TranscriptPath != "" {
 				hookTranscriptPath = req.TranscriptPath
@@ -167,6 +171,16 @@ func (s *ParkedSession) compactAntigravity(ctx context.Context, instructions str
 				return AntigravityHookResponse{Decision: "deny", Reason: "Tools are disabled during compaction."}
 			}
 			return AntigravityHookResponse{}
+		}
+		childHandler := func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
+			if req.HookEventName == "PreToolUse" {
+				return AntigravityHookResponse{Decision: "deny", Reason: "Tools are disabled during compaction."}
+			}
+			return AntigravityHookResponse{}
+		}
+		unreg := hookEP.RegisterWithScope(sessionID, compactHandler, antigravityHookScope{
+			isolatedStoreRoot: isolatedStoreRoot,
+			childHandler:      childHandler,
 		})
 		unregister = func() { unregOnce.Do(unreg) }
 		defer unregister()

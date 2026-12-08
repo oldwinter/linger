@@ -204,6 +204,16 @@ export const FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION = "0.75.0";
 // handles `execute:google_direct` RPCs with secret-free token health telemetry.
 export const FIRST_GOOGLE_DIRECT_COMPUTER_VERSION = "0.76.0";
 
+// The first release that decodes execute:local_models action "upgrade_engine"
+// and its defer_until_idle / force_terminate fields. An older Computer closes
+// the connection on an action or field it cannot decode.
+export const FIRST_LOCAL_MODELS_ENGINE_UPGRADE_COMPUTER_VERSION = "0.76.0";
+
+// The first release that decodes explicit BYOK `concurrency` on
+// `ByokConfigInput` and reports it on `ByokSummary` and `RuntimeModel` once
+// welcomed with `byok_concurrency`.
+export const FIRST_BYOK_CONCURRENCY_COMPUTER_VERSION = "0.77.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */
@@ -242,6 +252,11 @@ export interface LocalComputerModel {
   readonly link?: "api" | "subscription";
   /** Verified effective concurrency reported by the Computer when known. */
   readonly concurrency?: number;
+  /** True when `concurrency` was explicitly configured by the operator or
+   * statically probed from a private server's slot count (for example BYOK
+   * settings or llama.cpp /props) rather than probed from a local library
+   * model. */
+  readonly concurrencyFixed?: boolean;
 }
 
 export type LocalReasoningEffort = string;
@@ -740,7 +755,13 @@ export type LocalAiControlActionName =
   | "update_policy"
   | "update_glossary"
   | "purge_vault"
-  | "submit_decision";
+  | "submit_decision"
+  | "local_gateway_status"
+  | "local_gateway_models"
+  | "local_gateway_takeover"
+  | "local_gateway_restore"
+  | "local_media_status"
+  | "local_media_models";
 
 export interface LocalAiControlCommand {
   readonly tenantId: string;
@@ -1001,6 +1022,12 @@ export const runtimeModelCatalogForComputer = (
           ? localModelsByPiId.get(normalizeLocalPiModel(model.id))
           : undefined,
       );
+      const explicitConcurrency =
+        typeof model.concurrency === "number" &&
+        Number.isSafeInteger(model.concurrency) &&
+        model.concurrency >= 1
+          ? model.concurrency
+          : undefined;
       return {
         id: model.id,
         label: model.label,
@@ -1010,6 +1037,9 @@ export const runtimeModelCatalogForComputer = (
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(model.is_default ? { isDefault: true } : {}),
         ...(model.link ? { link: model.link } : {}),
+        ...(explicitConcurrency !== undefined
+          ? { concurrency: explicitConcurrency, concurrencyFixed: true }
+          : {}),
       };
     });
     catalog[runtimeType] = diagnostic?.model_catalog_error
@@ -1075,7 +1105,13 @@ export const validateRuntimeModelCatalog = (
           typeof model.isDefault !== "boolean") ||
         (model.link !== undefined &&
           model.link !== "api" &&
-          model.link !== "subscription")
+          model.link !== "subscription") ||
+        (model.concurrency !== undefined &&
+          (!Number.isSafeInteger(model.concurrency) ||
+            model.concurrency < 1 ||
+            model.concurrency > 32)) ||
+        (model.concurrencyFixed !== undefined &&
+          typeof model.concurrencyFixed !== "boolean")
       ) {
         throw new TypeError(
           `Local Runtime "${runtimeType}" has an invalid model`,

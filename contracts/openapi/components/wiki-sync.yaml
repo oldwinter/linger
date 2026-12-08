@@ -1,0 +1,278 @@
+components:
+  schemas:
+    WikiSyncLinkFormat:
+      type: string
+      enum: [markdown, obsidian]
+      description: Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+    WikiSyncExportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Optional Wiki collection prefix filter (for example projects or topics).
+        page_keys:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 255
+          description: Optional explicit list of Wiki page keys to export.
+    WikiSyncExportPage:
+      type: object
+      additionalProperties: false
+      required:
+        - document_id
+        - page_key
+        - title
+        - collection
+        - version_id
+        - sha256
+        - size_bytes
+        - updated_at
+        - markdown
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 255
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        markdown:
+          type: string
+    WikiSyncExportResponse:
+      type: object
+      additionalProperties: false
+      required: [wiki_revision_id, published_at, pages]
+      properties:
+        wiki_revision_id:
+          type: string
+          maxLength: 128
+        published_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        pages:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiSyncExportPage"
+    WikiSyncPullEdit:
+      type: object
+      additionalProperties: false
+      required: [page_key, local_sha256, markdown]
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 255
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        base_version_id:
+          type: string
+          maxLength: 128
+          description: Remote version ID recorded when this local file was last synced.
+        base_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+          description: Remote content SHA-256 recorded when this local file was last synced.
+        local_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        title:
+          type: string
+          maxLength: 255
+        markdown:
+          type: string
+          maxLength: 524288
+        summary:
+          type: string
+          maxLength: 500
+    WikiSyncPullRequest:
+      type: object
+      additionalProperties: false
+      required: [edits]
+      properties:
+        dry_run:
+          type: boolean
+          default: false
+          description: Validate edits and detect conflicts without writing source correction documents.
+        edits:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/WikiSyncPullEdit"
+    WikiSyncPullOutcomeStatus:
+      type: string
+      enum: [applied, dry_run, conflict, unchanged, rejected]
+    WikiSyncPullResultItem:
+      type: object
+      additionalProperties: false
+      required: [page_key, status, message]
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 255
+        status:
+          $ref: "#/components/schemas/WikiSyncPullOutcomeStatus"
+        message:
+          type: string
+          minLength: 1
+          maxLength: 500
+        correction_document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        remote_version_id:
+          type: string
+          maxLength: 128
+        remote_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+    WikiSyncPullResponse:
+      type: object
+      additionalProperties: false
+      required: [dry_run, results]
+      properties:
+        dry_run:
+          type: boolean
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiSyncPullResultItem"
+    WikiGardenRedaction:
+      type: object
+      additionalProperties: false
+      required: [kind, count, description]
+      properties:
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 80
+        count:
+          type: integer
+          minimum: 1
+        description:
+          type: string
+          minLength: 1
+          maxLength: 500
+    WikiGardenExportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional Wiki page Document ID to sanitize and export.
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Optional Wiki page key (for example topics/architecture.md) to sanitize and export.
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Optional Wiki collection filter when exporting multiple pages.
+        link_format:
+          $ref: "#/components/schemas/WikiSyncLinkFormat"
+          default: markdown
+        include_frontmatter:
+          type: boolean
+          default: true
+        anonymize_contacts:
+          type: boolean
+          default: true
+    WikiGardenExportPage:
+      type: object
+      additionalProperties: false
+      required:
+        - document_id
+        - page_key
+        - slug
+        - title
+        - collection
+        - updated_at
+        - original_markdown
+        - sanitized_markdown
+        - redactions
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 255
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        original_markdown:
+          type: string
+        sanitized_markdown:
+          type: string
+        redactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiGardenRedaction"
+    WikiGardenExportResponse:
+      type: object
+      additionalProperties: false
+      required: [blocked, pages]
+      properties:
+        blocked:
+          type: boolean
+          description: Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true.
+        pages:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiGardenExportPage"
+    WikiGardenBlockedResponse:
+      type: object
+      additionalProperties: false
+      required: [blocked, code, message, findings]
+      properties:
+        blocked:
+          type: boolean
+          description: Always true when secret scanning blocks public Knowledge Garden export.
+        code:
+          type: string
+          minLength: 1
+          maxLength: 80
+        message:
+          type: string
+          minLength: 1
+          maxLength: 500
+        findings:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "./agent-package.yaml#/components/schemas/AgentPackageSecretFinding"

@@ -20,9 +20,16 @@ import {
   type DesktopPinnedCardWindowView,
   type PinnedCardSizePreset,
 } from "../shared/pinned-cards.js";
+import {
+  SOURCE_LANGUAGE,
+  translator,
+  type Language,
+} from "../i18n/language.js";
 import { headlessDisplay } from "./headless.js";
+import type { LanguageModule } from "./language.js";
 import type { Module, ModuleContext } from "./modules.js";
 import { hasControlChars } from "./navigation.js";
+import { pinnedCardMessages } from "./pinned-cards.messages.js";
 import { currentShellColors, onShellThemeChange } from "./shell-theme.js";
 import type { WindowManagerModule } from "./window-manager.js";
 
@@ -137,6 +144,7 @@ export interface PinnedCardWindowManagerOptions {
   readonly onOpenSource?: (target: PinnedCardSourceTarget) => void;
   readonly onChange?: (state: DesktopPinnedCardState) => void;
   readonly getBackgroundColor?: () => string;
+  readonly getLanguage?: () => Language;
 }
 
 interface ManagedPinnedCard {
@@ -266,16 +274,23 @@ function validateHtmlFragment(raw: string):
   return { ok: true, html: raw };
 }
 
-export function buildPinnedCardDocument(card: {
-  readonly title: string;
-  readonly sourceRoomId: string;
-  readonly sourceMessageId: string;
-  readonly htmlFragment: string;
-}): string {
+export function buildPinnedCardDocument(
+  card: {
+    readonly title: string;
+    readonly sourceRoomId: string;
+    readonly sourceMessageId: string;
+    readonly htmlFragment: string;
+  },
+  language: Language = SOURCE_LANGUAGE,
+): string {
   const safeTitle = escapeHtml(card.title);
+  const safeLang = escapeHtml(language);
+  const openInRoomLabel = escapeHtml(
+    translator(language)(pinnedCardMessages.openInRoom),
+  );
   const deepLink = `lingerx://room/${encodeURIComponent(card.sourceRoomId)}?message=${encodeURIComponent(card.sourceMessageId)}`;
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${safeLang}">
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy" content="${PINNED_CARD_CSP}" />
@@ -337,7 +352,7 @@ export function buildPinnedCardDocument(card: {
   <div class="linger-pinned-shell">
     <header class="linger-pinned-bar">
       <span class="linger-pinned-title">${safeTitle}</span>
-      <a class="linger-pinned-jump" href="${escapeHtml(deepLink)}">Open in Room</a>
+      <a class="linger-pinned-jump" href="${escapeHtml(deepLink)}">${openInRoomLabel}</a>
     </header>
     <main class="linger-pinned-body">${card.htmlFragment}</main>
   </div>
@@ -476,6 +491,16 @@ export class PinnedCardWindowManager {
       await existing.window
         .loadURL(this.#cardUrl(request.widgetId))
         .catch(() => undefined);
+      if (existing.window.isDestroyed() || this.#stopping) {
+        if (this.#cards.get(request.widgetId)?.window === existing.window) {
+          this.#cards.delete(request.widgetId);
+          this.#notifyChanged();
+        }
+        return this.#reject(
+          "UNAVAILABLE",
+          "Pinned card window was closed before reload completed",
+        );
+      }
       existing.window.show();
       existing.window.focus();
       this.#notifyChanged();
@@ -588,6 +613,16 @@ export class PinnedCardWindowManager {
     });
 
     await win.loadURL(this.#cardUrl(request.widgetId)).catch(() => undefined);
+    if (win.isDestroyed() || this.#stopping) {
+      if (this.#cards.get(request.widgetId)?.window === win) {
+        this.#cards.delete(request.widgetId);
+        this.#notifyChanged();
+      }
+      return this.#reject(
+        "UNAVAILABLE",
+        "Pinned card window was closed before load completed",
+      );
+    }
     this.#notifyChanged();
     return {
       ok: true,
@@ -644,6 +679,13 @@ export class PinnedCardWindowManager {
       await card.window
         .loadURL(this.#cardUrl(card.widgetId))
         .catch(() => undefined);
+      if (card.window.isDestroyed() || this.#stopping) {
+        if (this.#cards.get(widgetId)?.window === card.window) {
+          this.#cards.delete(widgetId);
+          this.#notifyChanged();
+        }
+        return null;
+      }
     }
     this.#notifyChanged();
     return this.#toView(card);
@@ -700,7 +742,8 @@ export class PinnedCardWindowManager {
         headers: this.#baseHeaders("text/plain; charset=utf-8"),
       });
     }
-    return new Response(buildPinnedCardDocument(card), {
+    const language = this.#options.getLanguage?.() ?? SOURCE_LANGUAGE;
+    return new Response(buildPinnedCardDocument(card, language), {
       status: 200,
       headers: this.#baseHeaders("text/html; charset=utf-8"),
     });
@@ -824,14 +867,16 @@ export interface DesktopPinnedCardsHost {
 // routing verified source jump-back links back to the primary app window.
 export class PinnedCardsModule implements Module, DesktopPinnedCardsHost {
   readonly name = "PinnedCards";
-  readonly dependsOn = ["Config", "WindowManager"];
+  readonly dependsOn = ["Config", "Language", "WindowManager"];
   #manager: PinnedCardWindowManager | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   async start(ctx: ModuleContext): Promise<void> {
+    const language = ctx.get<LanguageModule>("Language");
     const windows = ctx.get<WindowManagerModule>("WindowManager");
     const manager = new PinnedCardWindowManager({
       headless: headlessDisplay(),
+      getLanguage: () => language.current(),
       onOpenSource: ({ roomId, messageId }) => {
         const tenantId = ctx.config.get().tenantId;
         if (!tenantId) return;

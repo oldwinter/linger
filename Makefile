@@ -1,7 +1,7 @@
 .PHONY: contracts-generate contracts-verify computer-release-local source-archive source-dependencies
 .PHONY: check-teamhub-cli check-installer check-desktop check-chrome-extension
 .PHONY: check check-planned check-heavy-lane check-web check-web-static check-web-tests
-.PHONY: check-computer check-computer-go check-computer-release check-node-services check-node-services-static check-node-services-tests check-voice-runtime
+.PHONY: check-computer check-computer-go check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
 .PHONY: check-teamhub check-teamhub-tooling check-teamhub-integration
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
 .PHONY: check-contracts check-packages check-scripts check-scripts-fast check-scripts-heavy check-docs check-repository check-repository-gate
@@ -109,28 +109,38 @@ check-web-tests:
 
 NODE_SERVICES_TYPES = pnpm --filter @linger/node-services typecheck
 NODE_SERVICES_LINT = pnpm --filter @linger/node-services lint
-NODE_SERVICES_TESTS = pnpm --filter @linger/node-services test
-NODE_SERVICES_BUILD = pnpm --filter @linger/node-services build
+NODE_SERVICES_POSTGRES_TESTS := \
+	tests/document/bodies.postgres.test.ts \
+	tests/memory/chunk-index-sql.test.ts \
+	tests/memory/scheduler-state.postgres.test.ts \
+	tests/memory/session-facts.postgres.test.ts \
+	tests/memory/session-source-sql.test.ts \
+	tests/memory/source-retention.postgres.test.ts \
+	tests/memory/wiki-index.postgres.test.ts
 
 check-node-services:
 	pnpm --filter @linger/node-services check
 
-# CI runs these as separate jobs (tests in shards, e.g. SHARD=2/2);
-# check-node-services stays the local entry point.
+# CI runs these as separate jobs; check-node-services stays the local entry point.
 check-node-services-static:
 	pnpm exec concurrently --success all --names types,lint \
 		"$(NODE_SERVICES_TYPES)" \
 		"$(NODE_SERVICES_LINT)"
-	$(NODE_SERVICES_BUILD)
 
 check-node-services-tests:
-	$(NODE_SERVICES_TESTS)$(if $(SHARD), --shard=$(SHARD))
+	pnpm --filter @linger/node-services exec vitest run$(foreach project,$(PROJECTS), --project $(project))
+
+check-node-services-postgres:
+	@test -n "$${MEMORY_CHUNK_TEST_DATABASE_URL:-}" && test -n "$${MEMORY_SOURCE_TEST_DATABASE_URL:-}" || { \
+		echo "Set MEMORY_CHUNK_TEST_DATABASE_URL and MEMORY_SOURCE_TEST_DATABASE_URL before running check-node-services-postgres" >&2; \
+		exit 2; \
+	}
+	pnpm --filter @linger/node-services exec vitest run --no-file-parallelism --maxWorkers=1 $(NODE_SERVICES_POSTGRES_TESTS)
 
 check-computer:
 	pnpm --filter @linger/computer typecheck
 	pnpm --filter @linger/computer lint
 	$(COMPUTER_TEST_RUNNER) pnpm --filter @linger/computer test
-	$(MAKE) -C apps/teamhub lint-go-daemon
 	$(MAKE) check-computer-go
 	LINGER_GO_LOCAL_DAEMON_TEST=1 $(COMPUTER_TEST_RUNNER) pnpm --filter @linger/node-services exec vitest run --project agent tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
 
@@ -160,12 +170,25 @@ check-desktop:
 	# The Go daemon that packaging bundles, for every platform the app ships on.
 	cd apps/desktop && node scripts/build-daemon.mjs --all
 
-# The Go and Python unit tests of check-computer, which CI runs on its own.
+# The Go format, lint, race, and unit checks plus Python unit tests of
+# check-computer, which CI runs on its own.
+COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig
+COMPUTER_GO_LOCALMODELS_RACE_RUN := Test(ProgressPublish|LoadPhaseStarted|KitUpdaterRollbackRefresh|Concurrency|Race|Lock|Lease|Adopt)
+
 check-computer-go:
+	@unformatted="$$(cd apps/computer/local-daemon && gofmt -l cmd internal)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "The following Local Computer Daemon Go files are not gofmt-formatted:"; \
+		printf '%s\n' "$$unformatted"; \
+		exit 1; \
+	fi
+	$(MAKE) -C apps/teamhub lint-go-daemon
 	cd apps/computer/local-daemon && go test ./... -run '^$$'
 	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/platform/...
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$)')
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/provider/native ./internal/uiruntime
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test -race $(COMPUTER_GO_RACE_PACKAGES)
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test -race ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/localmodels ./internal/provider/native ./internal/uiruntime
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
 
 check-computer-release:

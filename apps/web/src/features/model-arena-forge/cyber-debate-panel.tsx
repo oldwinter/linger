@@ -231,6 +231,36 @@ export function CyberDebatePanel({
     }
   }
 
+  function resolvePersonaDisplayName(personaId: string): string {
+    switch (personaId) {
+      case "sharp_pm":
+        return t(m.personaSharpPmName);
+      case "paranoid_security":
+        return t(m.personaParanoidSecurityName);
+      case "pragmatic_architect":
+        return t(m.personaPragmaticArchitectName);
+      case "cost_controller":
+        return t(m.personaCostControllerName);
+      default: {
+        const configured = resolvedPersonas.find(
+          (persona) => persona.id === personaId,
+        );
+        if (configured) {
+          return displayPersonaName(configured);
+        }
+        for (const round of result?.rounds ?? []) {
+          const turn = round.turns.find(
+            (entry) => entry.personaId === personaId,
+          );
+          if (turn?.personaName) {
+            return turn.personaName;
+          }
+        }
+        return personaId;
+      }
+    }
+  }
+
   function displayPersonaRole(persona: DebatePersonaConfig): string {
     switch (persona.presetId) {
       case "sharp_pm":
@@ -587,7 +617,7 @@ export function CyberDebatePanel({
                           {div.positions.map((pos) => (
                             <li key={`${div.topic}:${pos.personaId}`}>
                               <span className="font-medium text-foreground">
-                                {pos.personaId}:
+                                {resolvePersonaDisplayName(pos.personaId)}:
                               </span>{" "}
                               {pos.stance}
                             </li>

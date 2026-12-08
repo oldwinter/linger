@@ -1359,7 +1359,22 @@ describe("VoiceSettingsPage", () => {
     expect(enabledLiveRadio).toHaveAttribute("aria-checked", "true");
     expect(enabledStandardRadio).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Meetings only")).toBeInTheDocument();
-    expect(screen.getByText("Read aloud only")).toBeInTheDocument();
+    const ttsSectionLive = screen.getByRole("region", {
+      name: "Text-to-speech",
+    });
+    expect(
+      within(ttsSectionLive).getByText("Standard only"),
+    ).toBeInTheDocument();
+    const ttsSwitchLive = within(ttsSectionLive).getByRole("switch", {
+      name: "Text-to-speech",
+    });
+    expect(ttsSwitchLive).toBeChecked();
+    fireEvent.click(ttsSwitchLive);
+    expect(within(ttsSectionLive).getByText("Off")).toBeInTheDocument();
+    fireEvent.click(ttsSwitchLive);
+    expect(
+      within(ttsSectionLive).getByText("Standard only"),
+    ).toBeInTheDocument();
 
     // Turning Speech-to-text off while Live voice is active dims Model/Language but keeps Microphone active (not dimmed).
     const speechSectionLive = screen.getByRole("region", {
@@ -1442,5 +1457,58 @@ describe("VoiceSettingsPage", () => {
     ).toBeVisible();
     expect(screen.queryByRole("main")).toBeNull();
     expect(document.querySelectorAll("main")).toHaveLength(0);
+  });
+
+  it("keeps the page container and the collapsible Advanced & hardware section non-shrinking inside the Settings scroll container", async () => {
+    const fixture = setupFixture();
+    const baseComputer = fixture.runtime.seed.localComputers[0]!;
+    fixture.runtime.seed.localComputers = [
+      baseComputer,
+      {
+        ...baseComputer,
+        computer_id: "comp-workstation",
+        display_name: "Workstation Linux",
+        status: "online",
+      },
+    ];
+    renderVoicePage(fixture);
+
+    const advancedSection = await screen.findByRole("region", {
+      name: "Advanced & hardware",
+    });
+    expect(advancedSection.parentElement).not.toHaveClass("min-h-0");
+    expect(advancedSection).toHaveClass("overflow-hidden", "shrink-0");
+
+    const toggle = within(advancedSection).getByRole("button", {
+      name: /Advanced & hardware/u,
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    expect(
+      within(advancedSection).getByRole("button", { name: /Studio Mac/u }),
+    ).toBeVisible();
+    const gpuSwitch = within(advancedSection).getByRole("switch", {
+      name: "Use GPU",
+    });
+    expect(gpuSwitch).toBeChecked();
+  });
+
+  it("renders cleanly when /local-speech returns available: true with missing or null models", async () => {
+    const fixture = setupFixture({
+      view: {
+        available: true,
+        models: null as never,
+      },
+    });
+    renderVoicePage(fixture);
+
+    expect(
+      await screen.findByRole("region", { name: "Speech-to-text" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Voice" }),
+    ).toBeVisible();
   });
 });

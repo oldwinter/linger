@@ -141,3 +141,89 @@ redeliverUnconfirmedInputs:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+queuedMessages:
+  get:
+    operationId: listRoomQueuedMessages
+    summary: List unclaimed queued Human Messages waiting for an Agent in this Room or Thread
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Unclaimed queued Human conversation Messages for a Room member, oldest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-run-control.yaml#/components/schemas/RoomQueuedMessageList"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+steerQueuedMessage:
+  post:
+    operationId: steerRoomQueuedMessage
+    summary: Promote an unclaimed queued Human Message to steer into the active running Run
+    description: >-
+      Moves an unclaimed queued Human Message from its queued Run into steering on each
+      target Agent that currently has an active running Run, without creating a duplicate
+      Room Message. When no target Agent has a running Run or the Message was already
+      claimed, nothing is duplicated and the resulting status is reported.
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: messageId
+        in: path
+        required: true
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Promotion outcome for the queued Message.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-run-control.yaml#/components/schemas/RoomQueuedMessageSteerResult"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+cancelQueuedMessage:
+  post:
+    operationId: cancelRoomQueuedMessage
+    summary: Cancel an unclaimed queued Human Message before an Agent claims it
+    description: >-
+      Withdraws an unclaimed queued Human Message from every queued Run waiting on it and
+      records a Room Agent message cancellation so it is never re-queued. Other queued
+      Messages and already-running Runs stay untouched.
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: messageId
+        in: path
+        required: true
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Cancellation outcome for the queued Message.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-run-control.yaml#/components/schemas/RoomQueuedMessageCancelResult"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

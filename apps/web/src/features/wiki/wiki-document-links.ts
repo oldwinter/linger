@@ -49,6 +49,7 @@ export async function findWikiPageDocument(
   const indexKey = pageKey.endsWith(".md") ? undefined : `${pageKey}/index.md`;
   const matchesPage = (item: WikiDocument, key: string) =>
     item.tenant_id === source.tenant_id &&
+    Array.isArray(item.from) &&
     item.from.some(
       (binding) =>
         binding.binding_kind === "wiki_page" &&
@@ -70,10 +71,11 @@ export async function findWikiPageDocument(
         },
       }),
     );
-    const target = page.items.find((item) => matchesPage(item, primaryKey));
+    const pageItems = Array.isArray(page?.items) ? page.items : [];
+    const target = pageItems.find((item) => matchesPage(item, primaryKey));
     if (target) return target.id;
     if (indexKey && !indexDocumentId) {
-      indexDocumentId = page.items.find((item) =>
+      indexDocumentId = pageItems.find((item) =>
         matchesPage(item, indexKey),
       )?.id;
     }
@@ -113,9 +115,11 @@ export function useWikiDocumentLinks(
 
   function openLink(event: SyntheticEvent) {
     if (anchorLinks.openAnchor(event)) return;
-    const binding = document?.from.find(
-      (source) => source.binding_kind === "wiki_page" && source.page_key,
-    );
+    const binding = Array.isArray(document?.from)
+      ? document.from.find(
+          (source) => source.binding_kind === "wiki_page" && source.page_key,
+        )
+      : undefined;
     const anchor =
       event.target instanceof Element ? event.target.closest("a[href]") : null;
     if (

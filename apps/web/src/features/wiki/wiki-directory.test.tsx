@@ -185,11 +185,22 @@ async function setup(
   return { ...view, router, runtime, queryClient, pages };
 }
 describe("Wiki directory", () => {
-  it("opens Wiki on the Profile tab and switches to the Wiki tab", async () => {
-    await setup();
+  it("opens Wiki on the Wiki tab when pages exist and switches cleanly to the Profile tab", async () => {
+    const { router } = await setup();
     expect(
       screen.queryByRole("navigation", { name: "Wiki directory" }),
     ).toBeNull();
+    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Wiki" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      screen.getByRole("heading", { name: "Wiki", level: 1 }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Profile" }));
+    expect(router.state.location.search).toBe("?tab=profile");
     expect(screen.getByRole("tab", { name: "Profile" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -204,9 +215,6 @@ describe("Wiki directory", () => {
     // The page title is Wiki; the name appears once, in the details card.
     const name = within(details).getByRole("heading", { level: 2 }).textContent;
     expect(screen.getAllByRole("heading", { name })).toHaveLength(1);
-    expect(
-      screen.getByRole("heading", { name: "Wiki", level: 1 }),
-    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Change cover" })).toBeNull();
     expect(screen.queryByRole("textbox", { name: "Name" })).toBeNull();
     const content = screen.getByRole("article", { name: "Profile content" });
@@ -350,9 +358,13 @@ describe("Wiki directory", () => {
       ...timeline.querySelectorAll(".wiki-profile-timeline-entry"),
     ].map((entry) => entry.textContent);
     expect(entries).toEqual([
-      `2026.02–PresentExample Co · ${place}Product ManagerLeads the voice product.Owns the voice assistant launch.Works with the agent team.`,
-      "2019.06–2020.01Example LabBuilt screening models.",
+      `2026.02–PresentExample Co · ${place}Product Manager`,
+      "2019.06–2020.01Example Lab",
     ]);
+    expect(within(content).queryByText("Leads the voice product.")).toBeNull();
+    expect(
+      within(content).queryByText("Owns the voice assistant launch."),
+    ).toBeNull();
     const overview = within(content).getByText("Avery leads research.");
     expect(
       overview.compareDocumentPosition(timeline) &
@@ -521,6 +533,12 @@ describe("Wiki directory", () => {
       ["\u22642019\u2013\u22642024", "2019\u20132024"],
       ["\u22642019-2024", "2019-2024"],
       ["\u22642019\u2013Present", "2019\u2013Present"],
+      ["2018\u20132018", "2018"],
+      ["2018-2018", "2018"],
+      ["2018 - 2018", "2018"],
+      ["2018\u2013\u22642018", "2018"],
+      ["\u22642018\u20132018", "2018"],
+      ["\u22642018\u2013\u22642018", "2018"],
       ["2019\u20132024", "2019\u20132024"],
       ["\u20132018", "\u20132018"],
       ["2020", "2020"],
@@ -531,7 +549,7 @@ describe("Wiki directory", () => {
   });
   it("says the Profile is being written while an Agent builds it", async () => {
     await setup(
-      "/t/tenant-northstar/library/wiki",
+      "/t/tenant-northstar/library/wiki?tab=profile",
       undefined,
       {},
       {
@@ -543,7 +561,7 @@ describe("Wiki directory", () => {
   });
   it("keeps the current Profile under the update card", async () => {
     await setup(
-      "/t/tenant-northstar/library/wiki",
+      "/t/tenant-northstar/library/wiki?tab=profile",
       undefined,
       {},
       {

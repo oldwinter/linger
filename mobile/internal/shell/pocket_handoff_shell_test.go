@@ -310,7 +310,8 @@ func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
 	appShell.BriefingScreen().MinimizeIfOpen()
 	tt.Frame()
 
-	// 3. lingerx://room/room_general routes to TabRooms.
+	// 3. lingerx://room/room_general routes to TabRooms, and desktop pinned-card
+	// links with ?message=<msgId> route to the room and focus the target message.
 	store.SetActiveTab(state.TabWork)
 	if !appShell.HandleDeepLink("lingerx://room/room_general") {
 		t.Fatal("HandleDeepLink(room) failed")
@@ -318,6 +319,28 @@ func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
 	tt.Frame()
 	if store.Snapshot().ActiveTab != state.TabRooms {
 		t.Fatalf("expected TabRooms after lingerx://room/room_general, got %v", store.Snapshot().ActiveTab)
+	}
+	store.SetActiveTab(state.TabWork)
+	if !appShell.HandleDeepLink("lingerx://room/room_general?message=msg_1") {
+		t.Fatal("HandleDeepLink(room with ?message=msg_1) failed")
+	}
+	tt.Frame()
+	if store.Snapshot().ActiveTab != state.TabRooms || store.Routers[state.TabRooms].Path() != "/rooms/room_general" {
+		t.Fatalf("expected TabRooms /rooms/room_general after ?message=msg_1, tab=%v path=%q",
+			store.Snapshot().ActiveTab, store.Routers[state.TabRooms].Path())
+	}
+	if got := appShell.Rooms().FocusedMessageID("room_general"); got != "msg_1" {
+		t.Fatalf("FocusedMessageID(room_general) = %q, want msg_1", got)
+	}
+	if err := tt.Click(i18n.T("common.dismiss")); err != nil {
+		t.Fatalf("expected focused message banner dismissible: %v (texts=%v)", err, tt.Texts())
+	}
+	tt.Frame()
+	if got := appShell.Rooms().FocusedMessageID("room_general"); got != "" {
+		t.Fatalf("expected focused message cleared after Dismiss, got %q", got)
+	}
+	if appShell.HandleDeepLink("lingerx://room/room_general?message=msg_1&extra=1") {
+		t.Fatal("HandleDeepLink must still fail closed on unknown query parameters alongside ?message=")
 	}
 
 	// 3b. Security P0-1: unknown host_id MUST be rejected (never silently dispatched to active host)

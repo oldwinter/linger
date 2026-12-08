@@ -146,6 +146,16 @@ export interface SavingsCockpitSnapshot {
   readonly updated_at: string;
 }
 
+export interface HybridRuntimeAvailability {
+  readonly localModelAvailable: boolean;
+  readonly memoryArbiterYielded: boolean;
+  readonly effectiveLocalAvailable: boolean;
+  readonly privacyAirlockEnabled: boolean;
+  readonly activeLocalModelId: string | null;
+  readonly activeLocalModelBytes: number;
+  readonly updatedAt: string;
+}
+
 export interface PrivacyRouterOverview {
   readonly computer_id: string;
   readonly policy: PrivacyPolicyState;
@@ -157,6 +167,7 @@ export interface PrivacyRouterOverview {
   >;
   readonly savings: SavingsCockpitSnapshot;
   readonly pricing_models: readonly ModelPricingRate[];
+  readonly runtime_availability?: HybridRuntimeAvailability;
 }
 
 export class PrivacyRouterApiError extends Error {

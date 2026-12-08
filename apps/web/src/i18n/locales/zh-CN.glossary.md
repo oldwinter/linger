@@ -22,7 +22,7 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 | Token vs API key                         | 令牌 vs API 密钥                  | Session/auth token vs provider key             |
 | Read aloud / engine / model / voice      | 朗读 / 朗读引擎 / 朗读模型 / 音色 | Avoid bare `TTS 引擎` / `TTS 模型`             |
 | Dictation / Cloud dictation (Soniox)     | 听写 / 云端听写（Soniox）         | Avoid bare `Soniox 云端`                       |
-| Thinking effort / Reasoning              | 思考强度                          | Unified across Agent settings                  |
+| Thinking / Thinking effort / Reasoning   | 思考深度                          | Unified across Agent settings                  |
 | Thread / Messages / Chat / Direct chat   | 话题 / 消息 / 对话 / 私聊         | Distinct UI scopes                             |
 | Library / Connectors / Space / Workspace | 资料库 / 连接器 / 空间 / 工作区   | Distinct navigation concepts                   |
 | Wake / Watch / Pause / Enable (Routine)  | 唤醒 / 监听 / 暂停 / 启用         | Routine lifecycle verbs                        |

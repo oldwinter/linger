@@ -23,6 +23,7 @@ import { suppressFollowUpClick } from "./suppress-follow-up-click";
 
 export interface SelectItemProps {
   children: ReactNode;
+  "data-voice-risk"?: "confirm" | "never";
   disabled?: boolean;
   /** Optional section heading rendered above contiguous items sharing this group label. */
   group?: string;
@@ -342,6 +343,7 @@ export function SelectPopup({
                   : undefined
               }
               aria-selected={option.value === value}
+              data-voice-risk={option["data-voice-risk"]}
               disabled={option.disabled}
               onClick={() => onChoose(option)}
               onKeyDown={(event) => {

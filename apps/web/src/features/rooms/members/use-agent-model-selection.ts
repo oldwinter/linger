@@ -1,6 +1,7 @@
 import {
   findRuntimeModelMatch,
   normalizeLocalPiModel,
+  sameLocalPiModel,
 } from "@linger/service-kit/local-pi-model";
 import { useQuery } from "@tanstack/react-query";
 
@@ -63,21 +64,7 @@ export function reasoningEffortLabel(
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : value;
 }
 
-export { normalizeLocalPiModel };
-
-/**
- * Compares two local Pi model selectors after normalization, returning false
- * whenever either side is empty or missing so absent `pi_model` entries never
- * match an empty or non-Pi selector.
- */
-export function isSameLocalPiModel(
-  a: string | null | undefined,
-  b: string | null | undefined,
-): boolean {
-  const left = normalizeLocalPiModel(a);
-  const right = normalizeLocalPiModel(b);
-  return Boolean(left && right) && left === right;
-}
+export { normalizeLocalPiModel, sameLocalPiModel as isSameLocalPiModel };
 
 /** Clean base title for a local Pi model so narrow triggers do not clip mid-quant. */
 export function localPiBaseName(
@@ -188,15 +175,20 @@ export function useResolvedAgentModelDisplay(
     ...localModelsQueryOptions(client, tenantId, computerId ?? ""),
     enabled: isLocalLibraryPiModel,
   });
+  // `enabled: false` still surfaces cached data from the Models page; gate it
+  // here so non-Pi and BYOK Agents never read cached local-library rows.
+  const activeLocalModels = isLocalLibraryPiModel
+    ? localModels.data
+    : undefined;
   const localModel =
-    isLocalLibraryPiModel && resolvedPiModel && localModels.data?.available
-      ? localModels.data.models.find((item) =>
-          isSameLocalPiModel(item.model.pi_model, resolvedPiModel),
+    activeLocalModels?.available && resolvedPiModel
+      ? activeLocalModels.models.find((item) =>
+          sameLocalPiModel(item.model.pi_model, resolvedPiModel),
         )?.model
       : undefined;
   const engineBadge =
-    isLocalLibraryPiModel && resolvedPiModel && localModels.data
-      ? localModelEngineBadges(localModels.data).get(resolvedPiModel)
+    activeLocalModels && resolvedPiModel
+      ? localModelEngineBadges(activeLocalModels).get(resolvedPiModel)
       : undefined;
   const rawLabel =
     catalogLabel ??

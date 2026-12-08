@@ -44,6 +44,7 @@ export const taskDetail = {
   queued_message_count: 0,
 };
 export const commandExamples: Record<string, string[]> = {
+  search_capabilities: ["local image", "--limit", "5"],
   get_room_members: [],
   get_team_md: [],
   read_messages: [],
@@ -445,6 +446,21 @@ export const commandExamples: Record<string, string[]> = {
   import_agent_package: [
     "--file",
     "playground/bot.linger-agent.zip",
+    "--dry-run",
+  ],
+  sync_wiki_vault: [
+    "--dir",
+    "playground/wiki-vault",
+    "--mode",
+    "bidirectional",
+    "--obsidian",
+    "--dry-run",
+  ],
+  export_wiki_garden: [
+    "--output",
+    "playground/garden",
+    "--collection",
+    "topics",
     "--dry-run",
   ],
 };

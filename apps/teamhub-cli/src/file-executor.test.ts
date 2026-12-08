@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+  chmod,
   mkdtemp,
   mkdir,
   readdir,
@@ -703,5 +704,185 @@ describe("independent CLI local files", () => {
     await expect(realpath(path.join(f.cwd, ".teamhub"))).rejects.toMatchObject({
       code: "ENOENT",
     });
+  });
+
+  it("exports read-only docs get statelessly when stateRoot is unwritable while keeping docs replace fail-closed", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const f = await fixture();
+    const lockedParent = path.join(f.cwd, "readonly-config");
+    await mkdir(lockedParent, { recursive: true, mode: 0o700 });
+    const missingStateRoot = path.join(lockedParent, "state");
+    const existingLockedStateRoot = path.join(f.cwd, "locked-state");
+    await mkdir(existingLockedStateRoot, { recursive: true, mode: 0o700 });
+
+    await chmod(lockedParent, 0o500);
+    await chmod(existingLockedStateRoot, 0o500);
+    try {
+      // 1. Default (markdown), explicit markdown, and --raw never touch stateRoot or create .teamhub.
+      for (const [label, extra] of [
+        ["default.md", {}],
+        ["explicit.md", { format: "markdown" }],
+        ["raw.md", { format: "markdown", raw: true }],
+      ] as const) {
+        const body = `# ${label}\nhello`;
+        const target = path.join(f.cwd, label);
+        f.fetcher.mockResolvedValueOnce(
+          new Response(body, {
+            headers: {
+              "x-content-sha256": digest(body),
+              "x-document-version-id": "rev_ro",
+              "x-document-read-only": "true",
+              "x-document-filename": Buffer.from(label).toString("base64url"),
+            },
+          }),
+        );
+        const emit = vi.fn<(result: Record<string, unknown>) => Promise<void>>(
+          async () => {},
+        );
+        await executeFileCommand(
+          {
+            route: "docs/get",
+            body: { name: "document_ro", target_path: target, ...extra },
+          },
+          f.client,
+          emit,
+          undefined,
+          missingStateRoot,
+        );
+        expect(await readFile(target, "utf8")).toBe(body);
+        expect(emit.mock.calls[0]![0]).toMatchObject({
+          status: "downloaded",
+          document_id: "document_ro",
+          version_id: "rev_ro",
+          file_path: target,
+        });
+        expect(emit.mock.calls[0]![0]).not.toHaveProperty("save_command");
+      }
+      await expect(
+        realpath(path.join(f.cwd, ".teamhub")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+
+      // 2. --format blocks falls back to stateless export without save_command when stateRoot is unwritable.
+      const blocksBody = '{"version":1,"blocks":[]}';
+      const blocksTarget = path.join(f.cwd, "doc.blocks.json");
+      f.fetcher.mockClear();
+      f.fetcher.mockResolvedValueOnce(
+        new Response(blocksBody, {
+          headers: {
+            "x-content-sha256": digest(blocksBody),
+            "x-document-version-id": "rev_blocks",
+            "x-document-read-only": "true",
+            "x-document-filename":
+              Buffer.from("doc.blocks.json").toString("base64url"),
+          },
+        }),
+      );
+      const blocksEmit = vi.fn<
+        (result: Record<string, unknown>) => Promise<void>
+      >(async () => {});
+      await executeFileCommand(
+        {
+          route: "docs/get",
+          body: {
+            name: "document_ro",
+            target_path: blocksTarget,
+            format: "blocks",
+          },
+        },
+        f.client,
+        blocksEmit,
+        undefined,
+        existingLockedStateRoot,
+      );
+      expect(await readFile(blocksTarget, "utf8")).toBe(blocksBody);
+      expect(blocksEmit.mock.calls[0]![0]).not.toHaveProperty("save_command");
+      expect(f.fetcher).toHaveBeenCalledTimes(1);
+
+      // 3. docs replace remains strictly fail-closed on unwritable stateRoot.
+      f.fetcher.mockClear();
+      await expect(
+        executeFileCommand(
+          replaceCommand(f.source),
+          f.client,
+          async () => {},
+          undefined,
+          missingStateRoot,
+        ),
+      ).rejects.toMatchObject({
+        code: expect.stringMatching(/^E(ACCES|PERM|ROFS)$/u),
+      });
+      expect(f.fetcher).not.toHaveBeenCalled();
+    } finally {
+      await chmod(lockedParent, 0o700);
+      await chmod(existingLockedStateRoot, 0o700);
+    }
+  });
+
+  it("handles pre-existing read-only .teamhub receipt directory on docs get --format html without double-fetching", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const f = await fixture();
+    const stateRoot = path.join(f.cwd, "preseeded-state");
+    const firstFile = path.join(f.cwd, "first.html");
+    const htmlA = "<p>first</p>";
+    f.fetcher.mockResolvedValueOnce(
+      new Response(htmlA, {
+        headers: {
+          "x-content-sha256": digest(htmlA),
+          "x-document-version-id": "rev_1",
+          "x-document-read-only": "true",
+          "x-document-filename":
+            Buffer.from("first.html").toString("base64url"),
+        },
+      }),
+    );
+    await executeFileCommand(
+      {
+        route: "docs/get",
+        body: { name: "document_a", target_path: firstFile, format: "html" },
+      },
+      f.client,
+      async () => {},
+      undefined,
+      stateRoot,
+    );
+
+    const filesDir = path.join(stateRoot, ".teamhub", "files");
+    const namespaces = await readdir(filesDir);
+    const nsDir = path.join(filesDir, namespaces[0]!);
+    await chmod(nsDir, 0o500);
+    try {
+      const secondFile = path.join(f.cwd, "second.html");
+      const htmlB = "<p>second</p>";
+      f.fetcher.mockClear();
+      f.fetcher.mockResolvedValueOnce(
+        new Response(htmlB, {
+          headers: {
+            "x-content-sha256": digest(htmlB),
+            "x-document-version-id": "rev_2",
+            "x-document-read-only": "true",
+            "x-document-filename":
+              Buffer.from("second.html").toString("base64url"),
+          },
+        }),
+      );
+      const emit = vi.fn<(result: Record<string, unknown>) => Promise<void>>(
+        async () => {},
+      );
+      await executeFileCommand(
+        {
+          route: "docs/get",
+          body: { name: "document_b", target_path: secondFile, format: "html" },
+        },
+        f.client,
+        emit,
+        undefined,
+        stateRoot,
+      );
+      expect(await readFile(secondFile, "utf8")).toBe(htmlB);
+      expect(f.fetcher).toHaveBeenCalledTimes(1);
+      expect(emit.mock.calls[0]![0]).not.toHaveProperty("save_command");
+    } finally {
+      await chmod(nsDir, 0o700);
+    }
   });
 });

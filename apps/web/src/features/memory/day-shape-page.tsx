@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -119,9 +121,17 @@ export function DayShapePage() {
           {t(m.loadingDay)}
         </p>
       ) : meetings.isError ? (
-        <p className="text-sm text-destructive" role="alert">
-          {t(m.meetingsLoadFailed)}
-        </p>
+        <div className="flex flex-col items-start gap-3" role="alert">
+          <p className="text-sm text-destructive">{t(m.meetingsLoadFailed)}</p>
+          <Button
+            onClick={() => void meetings.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : (
         <>
           <p className="text-sm text-foreground" role="status">
@@ -152,9 +162,16 @@ export function DayShapePage() {
                       className="min-w-0 truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       to={meetingPath(tenantId, meeting.id)}
                     >
-                      {t(m.meetingNamed, {
-                        when: formatMeetingWhen(date, meeting.time, t, locale),
-                      })}
+                      {meeting.title ||
+                        meeting.customTitle ||
+                        t(m.meetingNamed, {
+                          when: formatMeetingWhen(
+                            date,
+                            meeting.time,
+                            t,
+                            locale,
+                          ),
+                        })}
                     </Link>
                   ) : (
                     <span className="min-w-0 truncate text-sm text-muted-foreground">

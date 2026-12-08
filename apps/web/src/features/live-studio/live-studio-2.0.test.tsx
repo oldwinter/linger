@@ -43,7 +43,10 @@ import {
   WEBM_VIDEO_BITS_PER_SECOND,
 } from "./timelapse-exporter";
 import { readTimelapseThemePalette } from "./timelapse-palette";
-import { createSampleTimelapseData } from "./timelapse-renderer";
+import {
+  createSampleTimelapseData,
+  renderTimelapseFrame,
+} from "./timelapse-renderer";
 import { createTimelapseSoundController } from "./timelapse-sound";
 import type { LiveStudioAgentEntry, LiveStudioHandoffEdge } from "./types";
 
@@ -528,14 +531,39 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
       "normal",
     );
 
-    // Clicking native midpoint <button> opens dark frosted Flight Pill with safe redacted text + Room link
+    // Hovering a hit arc previews Flight Pill temporarily and leaving clears the preview
+    const hitPaths = document.querySelectorAll(".live-studio-handoff-hit");
+    expect(hitPaths.length).toBeGreaterThan(0);
+    fireEvent.mouseEnter(hitPaths[0]!);
+    expect(screen.getByTestId("handoff-flight-pill")).toHaveAttribute(
+      "aria-label",
+      "Fox → Pelican",
+    );
+    fireEvent.mouseLeave(hitPaths[0]!);
+    expect(screen.queryByTestId("handoff-flight-pill")).toBeNull();
+
+    // Clicking native midpoint <button> locks dark frosted Flight Pill with safe redacted text + Room link
     fireEvent.click(screen.getByTestId("handoff-lane-btn-0"));
     const pill = screen.getByTestId("handoff-flight-pill");
+    expect(pill).toHaveAttribute("aria-label", "Fox → Pelican");
     expect(pill).toHaveTextContent("Fox → Pelican");
     expect(pill).not.toHaveTextContent("client-repo-alpha");
     expect(
       within(pill).getByTestId("handoff-flight-pill-room-link"),
     ).toHaveAttribute("href", "/t/tenant-1/rooms/room-collab/chat");
+
+    // Moving off the clicked arc or hovering another arc never steals or closes the clicked Flight Pill
+    fireEvent.mouseLeave(hitPaths[0]!);
+    expect(screen.getByTestId("handoff-flight-pill")).toHaveTextContent(
+      "Fox → Pelican",
+    );
+    if (hitPaths[1]) {
+      fireEvent.mouseEnter(hitPaths[1]);
+      expect(screen.getByTestId("handoff-flight-pill")).toHaveTextContent(
+        "Fox → Pelican",
+      );
+      fireEvent.mouseLeave(hitPaths[1]);
+    }
 
     // Pressing Esc dismisses Flight Pill
     fireEvent.keyDown(window, { key: "Escape" });
@@ -554,45 +582,104 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
     expect(toggle).toHaveAttribute("data-lane-mode", "smart");
   });
 
-  it("adapts composition cleanly across 1-bot loft and 8-bot Top-6 + overflow roster", () => {
-    const single = rankStudioAgents([
-      makeAgent({ actor_id: "solo", display_name: "Solo", state: "working" }),
-    ]);
-    expect(single.layoutVariant).toBe("compact-loft");
-    expect(single.overflow).toHaveLength(0);
-
-    const eightAgents: LiveStudioAgentEntry[] = Array.from(
-      { length: 8 },
+  it("renders all 12 Agents on native full-roster cards without 6-desk truncation or overflow strip, and only spotlights connected Agents", () => {
+    const twelveAgents: LiveStudioAgentEntry[] = Array.from(
+      { length: 12 },
       (_, idx) =>
         makeAgent({
           actor_id: `a-${idx + 1}`,
           display_name: `Bot ${idx + 1}`,
-          state: idx === 7 ? "needs_you" : idx < 4 ? "working" : "idle",
+          role: `Specialist ${idx + 1}`,
+          state:
+            idx === 0
+              ? "needs_you"
+              : idx === 1
+                ? "error"
+                : idx < 6
+                  ? "working"
+                  : idx === 6
+                    ? "look_around"
+                    : idx === 7
+                      ? "waiting_quota"
+                      : idx === 8
+                        ? "done"
+                        : "idle",
         }),
     );
-    const ranked = rankStudioAgents(eightAgents);
+    const edges: LiveStudioHandoffEdge[] = [
+      {
+        from_actor_id: "a-1",
+        kind: "recent_handoff",
+        label: "Internal release handoff",
+        occurred_at: new Date().toISOString(),
+        room_id: "room-main",
+        to_actor_id: "a-12",
+      },
+    ];
+
+    // Timelapse engine helper `rankStudioAgents` remains intact for 10s canvas replays.
+    const ranked = rankStudioAgents(twelveAgents);
     expect(ranked.layoutVariant).toBe("open-studio");
     expect(ranked.seated).toHaveLength(6);
-    expect(ranked.seated[0]?.actor_id).toBe("a-8"); // needs_you prioritized first
-    expect(ranked.overflow).toHaveLength(2);
+    expect(ranked.overflow).toHaveLength(6);
 
     render(
       <MemoryRouter>
         <StudioMicroOffice
-          agents={eightAgents}
-          handoffEdges={[]}
+          agents={twelveAgents}
+          handoffEdges={edges}
           lighting="day"
           onSelectAgent={vi.fn()}
+          redact={true}
           reducedMotion={false}
+          tenantId="tenant-1"
           visible={true}
         />
       </MemoryRouter>,
     );
-    expect(screen.getByTestId("studio-overflow-badge")).toHaveTextContent(
-      "+2 more",
+
+    const floor = screen.getByTestId("live-studio-floor");
+    expect(floor.className).toContain("live-studio-floor");
+    expect(floor.className).not.toContain("live-studio-cinema-shell");
+    expect(screen.queryByTestId("studio-overflow-badge")).toBeNull();
+    expect(screen.queryByTestId("studio-roster-strip")).toBeNull();
+
+    // All 12 Agents render as full workstation cards in the native grid.
+    const grid = screen.getByTestId("studio-desk-grid");
+    expect(within(grid).getAllByRole("button")).toHaveLength(12);
+    for (let i = 1; i <= 12; i += 1) {
+      expect(screen.getByTestId(`studio-desk-a-${i}`)).toBeVisible();
+    }
+
+    // Hovering an isolated Agent with no handoff edges does NOT dim other cards.
+    fireEvent.mouseEnter(screen.getByTestId("studio-desk-a-5"));
+    expect(screen.getByTestId("studio-desk-a-1")).toHaveAttribute(
+      "data-spotlight",
+      "normal",
     );
-    // All 8 agents remain accessible via the bottom roster strip
-    expect(screen.getByTestId("studio-roster-a-7")).toBeVisible();
+
+    // Focusing a connected Agent spotlights its partner (even the 12th Agent) and dims unrelated cards.
+    fireEvent.focus(screen.getByTestId("studio-desk-a-1"));
+    expect(screen.getByTestId("studio-desk-a-1")).toHaveAttribute(
+      "data-spotlight",
+      "active",
+    );
+    expect(screen.getByTestId("studio-desk-a-12")).toHaveAttribute(
+      "data-spotlight",
+      "connected",
+    );
+    expect(screen.getByTestId("spotlight-role-a-12")).toHaveTextContent("In ←");
+    expect(screen.getByTestId("studio-desk-a-5")).toHaveAttribute(
+      "data-spotlight",
+      "dimmed",
+    );
+
+    // Clicking empty studio floor clears spotlight cleanly.
+    fireEvent.pointerDown(floor);
+    expect(screen.getByTestId("studio-desk-a-5")).toHaveAttribute(
+      "data-spotlight",
+      "normal",
+    );
   });
 
   it("participates in Bot FM exclusive audio arbitration without overlapping playback", async () => {
@@ -620,5 +707,53 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
     await enableBotFm();
     expect(onForcedMute).toHaveBeenCalledTimes(1);
     sound.dispose();
+  });
+
+  it("locks timelapse simulated clock at 23:00 during Act 1 opening and 06:30 during Act 3 dawn finale", () => {
+    const sample = createSampleTimelapseData();
+    const palette = readTimelapseThemePalette(null);
+    const labels = {
+      activeWindow: "4h 12m active",
+      brandMark: "LingerX",
+      dawnTitle: "Morning handoff ready",
+      idleReplayNote: "Standing by",
+      metrics: [],
+      redactedBadge: "Redacted",
+      titleNight: "While you slept",
+    };
+
+    const openingCtx = makeMockCanvas2d();
+    renderTimelapseFrame(openingCtx, {
+      aspectRatio: "16:9",
+      avatarImages: new Map(),
+      data: sample,
+      height: 540,
+      labels,
+      palette,
+      progress: 0.05,
+      redact: true,
+      width: 960,
+    });
+    const openingTexts = (
+      openingCtx.fillText as unknown as ReturnType<typeof vi.fn>
+    ).mock.calls.map((args) => String(args[0]));
+    expect(openingTexts).toContain("23:00");
+
+    const finaleCtx = makeMockCanvas2d();
+    renderTimelapseFrame(finaleCtx, {
+      aspectRatio: "16:9",
+      avatarImages: new Map(),
+      data: sample,
+      height: 540,
+      labels,
+      palette,
+      progress: 0.94,
+      redact: true,
+      width: 960,
+    });
+    const finaleTexts = (
+      finaleCtx.fillText as unknown as ReturnType<typeof vi.fn>
+    ).mock.calls.map((args) => String(args[0]));
+    expect(finaleTexts).toContain("06:30");
   });
 });

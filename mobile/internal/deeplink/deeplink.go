@@ -33,6 +33,7 @@ const (
 	KindTalk     Kind = "talk"
 	KindBriefing Kind = "briefing"
 	KindRoom     Kind = "room"
+	KindWidget   Kind = "widget"
 )
 
 // Reason classifies why Parse rejected a deep-link URI so callers can surface
@@ -107,7 +108,9 @@ type Link struct {
 	RoomID     string
 	DecisionID string
 	BriefingID string
+	WidgetID   string
 	EventID    string
+	MessageID  string
 	Utterance  string
 	Source     string
 }
@@ -310,7 +313,7 @@ func Parse(raw string) (Link, error) {
 		if len(segments) != 1 || !isValidID(segments[0]) {
 			return Link{}, newParseError(ReasonInvalidID, "missing or invalid room_id path segment")
 		}
-		if err := rejectUnknownParams(q, "host_id", "event_id"); err != nil {
+		if err := rejectUnknownParams(q, "host_id", "event_id", "message"); err != nil {
 			return Link{}, err
 		}
 		hostID, err := optionalID(q, "host_id")
@@ -321,12 +324,60 @@ func Parse(raw string) (Link, error) {
 		if err != nil {
 			return Link{}, err
 		}
+		messageID, err := optionalID(q, "message")
+		if err != nil {
+			return Link{}, err
+		}
+		if eventID != "" && messageID != "" && eventID != messageID {
+			return Link{}, newParseError(ReasonDuplicateParam, "conflicting event_id and message parameters")
+		}
 		return Link{
-			Kind:    KindRoom,
-			RawURI:  trimmed,
-			RoomID:  segments[0],
-			HostID:  hostID,
-			EventID: eventID,
+			Kind:      KindRoom,
+			RawURI:    trimmed,
+			RoomID:    segments[0],
+			HostID:    hostID,
+			EventID:   eventID,
+			MessageID: messageID,
+		}, nil
+
+	case string(KindWidget):
+		if len(segments) > 1 {
+			return Link{}, newParseError(ReasonMalformed, "too many widget path segments")
+		}
+		if err := rejectUnknownParams(q, "widget_id", "room_id", "host_id"); err != nil {
+			return Link{}, err
+		}
+		widgetID := ""
+		if len(segments) == 1 {
+			if !isValidID(segments[0]) {
+				return Link{}, newParseError(ReasonInvalidID, "invalid widget_id path segment")
+			}
+			widgetID = segments[0]
+		}
+		qWidgetID, err := optionalID(q, "widget_id")
+		if err != nil {
+			return Link{}, err
+		}
+		if qWidgetID != "" {
+			if widgetID != "" && widgetID != qWidgetID {
+				return Link{}, newParseError(ReasonDuplicateParam, "conflicting widget_id in path and query")
+			}
+			widgetID = qWidgetID
+		}
+		roomID, err := optionalID(q, "room_id")
+		if err != nil {
+			return Link{}, err
+		}
+		hostID, err := optionalID(q, "host_id")
+		if err != nil {
+			return Link{}, err
+		}
+		return Link{
+			Kind:     KindWidget,
+			RawURI:   trimmed,
+			WidgetID: widgetID,
+			RoomID:   roomID,
+			HostID:   hostID,
 		}, nil
 
 	default:
@@ -368,6 +419,29 @@ func BuildRoomURI(roomID, hostID, eventID string) string {
 	}
 	if id := strings.TrimSpace(eventID); isValidID(id) {
 		q.Set("event_id", id)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// BuildRoomMessageURI builds a canonical lingerx://room/<roomID>?message=<messageID>
+// deep link matching Desktop pinned-card cross-device handoff URIs. Returns ""
+// when roomID is invalid or messageID is non-empty yet fails strict ID validation.
+func BuildRoomMessageURI(roomID, messageID, hostID string) string {
+	roomID = strings.TrimSpace(roomID)
+	if !isValidID(roomID) {
+		return ""
+	}
+	u := url.URL{Scheme: "lingerx", Host: string(KindRoom), Path: "/" + roomID}
+	q := url.Values{}
+	if id := strings.TrimSpace(messageID); id != "" {
+		if !isValidID(id) {
+			return ""
+		}
+		q.Set("message", id)
+	}
+	if id := strings.TrimSpace(hostID); isValidID(id) {
+		q.Set("host_id", id)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -427,6 +501,29 @@ func BuildBriefingSessionURI(briefingID, hostID string) string {
 		u.Path = "/" + briefingID
 	}
 	q := url.Values{}
+	if id := strings.TrimSpace(hostID); isValidID(id) {
+		q.Set("host_id", id)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// BuildWidgetURI builds a canonical lingerx://widget[/<widgetID>] deep link for
+// iOS WidgetKit / Android Glance pinned live card taps. Returns "" when widgetID
+// is non-empty yet fails strict identifier validation.
+func BuildWidgetURI(widgetID, roomID, hostID string) string {
+	u := url.URL{Scheme: "lingerx", Host: string(KindWidget)}
+	widgetID = strings.TrimSpace(widgetID)
+	if widgetID != "" {
+		if !isValidID(widgetID) {
+			return ""
+		}
+		u.Path = "/" + widgetID
+	}
+	q := url.Values{}
+	if id := strings.TrimSpace(roomID); isValidID(id) {
+		q.Set("room_id", id)
+	}
 	if id := strings.TrimSpace(hostID); isValidID(id) {
 		q.Set("host_id", id)
 	}

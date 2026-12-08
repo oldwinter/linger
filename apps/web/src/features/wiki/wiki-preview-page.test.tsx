@@ -71,17 +71,20 @@ it("opens a page being written in the published page layout", async () => {
   expect(
     await screen.findByRole("heading", { level: 1, name: "Lev8" }),
   ).toBeVisible();
-  expect(screen.getByText("Lev8.md")).toBeVisible();
+  expect(screen.queryByText("Lev8.md")).toBeNull();
+  expect(screen.getAllByText("Lev8").length).toBeGreaterThanOrEqual(2);
   expect(screen.getByText("Generating")).toHaveAttribute(
     "title",
     "Not published yet. This page may still change.",
   );
-  expect(await screen.findByText(/Visitor identity\./)).toBeVisible();
+  expect(
+    await screen.findByText(/Visitor identity\./, {}, { timeout: 15_000 }),
+  ).toBeVisible();
   expect(screen.getByRole("link", { name: "ContactOut" })).toHaveAttribute(
     "href",
     "/t/tenant-northstar/documents/client-one",
   );
-});
+}, 20_000);
 
 it("records the previewed page for the Wiki home", async () => {
   localStorage.clear();

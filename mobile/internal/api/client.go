@@ -143,7 +143,7 @@ func (e *APIError) IsPayloadTooLarge() bool {
 		return true
 	}
 	switch strings.ToUpper(e.Code) {
-	case "PAYLOAD_TOO_LARGE", "DOCUMENT_ASSET_TOO_LARGE", "REQUEST_TOO_LARGE", "FILE_TOO_LARGE":
+	case "PAYLOAD_TOO_LARGE", "PACKAGE_TOO_LARGE", "DOCUMENT_ASSET_TOO_LARGE", "REQUEST_TOO_LARGE", "FILE_TOO_LARGE":
 		return true
 	default:
 		return false

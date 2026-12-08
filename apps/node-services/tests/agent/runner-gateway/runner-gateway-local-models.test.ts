@@ -243,6 +243,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -283,6 +287,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -322,6 +330,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -361,6 +373,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -399,6 +415,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -437,6 +457,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -475,6 +499,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -512,6 +540,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -548,6 +580,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -584,6 +620,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -619,6 +659,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -654,6 +698,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -688,6 +736,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     [
@@ -722,6 +774,10 @@ describe("Runner Gateway local models", () => {
         "local_speech_forward_compat",
         "windows_git_bash",
         "local_models_kit_update",
+        "local_models_kit_current_engines",
+        "local_models_engine_upgrade",
+        "byok_concurrency",
+        "local_gateway_v1",
       ],
     ],
     ["0.51.0", undefined],
@@ -2389,5 +2445,123 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
     await pushState(2, "loading");
     await pushState(3, "loaded");
     await expect(loadPromise).resolves.toBe(true);
+  });
+
+  it("relays upgrade_engine with defer_until_idle and force_terminate to 0.76.0+ Computers and accepts engine_update snapshots", async () => {
+    const { gateway, connection, command, computerRegistry } = await connect(
+      undefined,
+      "0.76.0",
+    );
+    await connection.receive({
+      type: "runner.local_models",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 1,
+      local_models: {
+        ...snapshot("0.2.0"),
+        models: [
+          {
+            ...snapshot("0.2.0").models[0]!,
+            state: "loaded",
+            engine: "polystrata",
+            engine_label: "PolyStrata 0.2.19-poly.1 · CUDA",
+            engine_update: {
+              available: true,
+              upgradeable: true,
+              installed_version: "0.2.19-poly.1",
+              target_version: "0.2.20-poly.1",
+              download_bytes: 120_000_000,
+              reuses_weights: true,
+              requires_restart: true,
+              upgrade_state: "waiting_for_idle",
+              deferred: true,
+            },
+          },
+        ],
+      },
+    });
+    await vi.waitFor(() =>
+      expect(
+        computerRegistry.localModels(target.computerId)[0]?.models[0]
+          ?.engine_update?.upgrade_state,
+      ).toBe("waiting_for_idle"),
+    );
+
+    const pending = gateway.actOnLocalModels({
+      ...target,
+      action: "upgrade_engine",
+      modelId: "qwen3-4b:Q4_K_M",
+      deferUntilIdle: true,
+      expiresAt: inSeconds(30),
+    });
+    const sentCmd = await command();
+    expect(sentCmd).toMatchObject({
+      type: "execute",
+      kind: "local_models",
+      action: "upgrade_engine",
+      model_id: "qwen3-4b:Q4_K_M",
+      defer_until_idle: true,
+    });
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        ...identityOf(sentCmd),
+        type: "executed",
+        kind: "local_models",
+        outcome: "accepted",
+        action: "upgrade_engine",
+        model_id: "qwen3-4b:Q4_K_M",
+      }),
+    );
+    await expect(pending).resolves.toEqual({ outcome: "accepted" });
+
+    const pendingForce = gateway.actOnLocalModels({
+      ...target,
+      action: "upgrade_engine",
+      modelId: "qwen3-4b:Q4_K_M",
+      forceTerminate: true,
+      expiresAt: inSeconds(30),
+    });
+    const forceCmd = await command();
+    expect(forceCmd).toMatchObject({
+      action: "upgrade_engine",
+      model_id: "qwen3-4b:Q4_K_M",
+      force_terminate: true,
+    });
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        ...identityOf(forceCmd),
+        type: "executed",
+        kind: "local_models",
+        outcome: "refused",
+        action: "upgrade_engine",
+        model_id: "qwen3-4b:Q4_K_M",
+        refusal: { code: "MODEL_BUSY", detail: "active lease" },
+      }),
+    );
+    await expect(pendingForce).resolves.toEqual({
+      outcome: "refused",
+      refusal: { code: "MODEL_BUSY", detail: "active lease" },
+    });
+  });
+
+  it("refuses upgrade_engine with ENGINE_UPGRADE_UNSUPPORTED before sending to Computers older than 0.76.0", async () => {
+    const { gateway, report, sent } = await connect(undefined, "0.75.0");
+    await report(1);
+    const ack = await gateway.actOnLocalModels({
+      ...target,
+      action: "upgrade_engine",
+      modelId: "qwen3-4b:Q4_K_M",
+      expiresAt: inSeconds(30),
+    });
+    expect(ack).toEqual({
+      outcome: "refused",
+      refusal: {
+        code: "ENGINE_UPGRADE_UNSUPPORTED",
+        detail:
+          "Local Computer must be updated before upgrading inference engines in place",
+      },
+    });
+    expect(sent.filter(isLocalModelsCommand)).toHaveLength(0);
   });
 });

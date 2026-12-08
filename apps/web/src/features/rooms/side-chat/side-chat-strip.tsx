@@ -294,68 +294,68 @@ export function SideChatStrip({
             <Icon icon={Add01Icon} size={14} />
           </button>
         ) : null}
-
-        {archivedItems.length > 0 ? (
-          <div className="relative shrink-0" ref={archivedMenuRef}>
-            <button
-              aria-expanded={archivedOpen}
-              className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              data-testid="side-chat-archived-toggle"
-              data-voice-risk="never"
-              onClick={() => setArchivedOpen((open) => !open)}
-              type="button"
-            >
-              <Icon icon={Archive02Icon} size={13} />
-              <span>
-                {t(sideChatMessages.archivedToggle, {
-                  count: archivedItems.length,
-                })}
-              </span>
-              <Icon icon={ArrowDown01Icon} size={12} />
-            </button>
-            {archivedOpen ? (
-              <div
-                className="absolute left-0 top-full z-30 mt-1 w-64 rounded-xl border border-border bg-popover p-1.5 shadow-lg"
-                data-testid="side-chat-archived-menu"
-              >
-                {archivedItems.map((item) => (
-                  <div
-                    className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
-                    key={item.id}
-                  >
-                    <button
-                      className="min-w-0 flex-1 truncate text-left text-foreground"
-                      onClick={() => {
-                        setArchivedOpen(false);
-                        void navigate(roomChatHref(tenantId, item.id));
-                      }}
-                      title={item.title}
-                      type="button"
-                    >
-                      {item.title}
-                    </button>
-                    <Button
-                      className="!h-6 !rounded-md !px-2 text-2xs"
-                      disabled={updateMutation.isPending}
-                      onClick={() => {
-                        setArchivedOpen(false);
-                        updateMutation.mutate({
-                          sideChatId: item.id,
-                          archived: false,
-                        });
-                      }}
-                      size="compact"
-                      tone="ghost"
-                    >
-                      {t(sideChatMessages.restoreAction)}
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
       </div>
+
+      {archivedItems.length > 0 ? (
+        <div className="relative shrink-0" ref={archivedMenuRef}>
+          <button
+            aria-expanded={archivedOpen}
+            className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="side-chat-archived-toggle"
+            data-voice-risk="never"
+            onClick={() => setArchivedOpen((open) => !open)}
+            type="button"
+          >
+            <Icon icon={Archive02Icon} size={13} />
+            <span>
+              {t(sideChatMessages.archivedToggle, {
+                count: archivedItems.length,
+              })}
+            </span>
+            <Icon icon={ArrowDown01Icon} size={12} />
+          </button>
+          {archivedOpen ? (
+            <div
+              className="absolute right-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+              data-testid="side-chat-archived-menu"
+            >
+              {archivedItems.map((item) => (
+                <div
+                  className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
+                  key={item.id}
+                >
+                  <button
+                    className="min-w-0 flex-1 truncate text-left text-foreground"
+                    onClick={() => {
+                      setArchivedOpen(false);
+                      void navigate(roomChatHref(tenantId, item.id));
+                    }}
+                    title={item.title}
+                    type="button"
+                  >
+                    {item.title}
+                  </button>
+                  <Button
+                    className="!h-6 !rounded-md !px-2 text-2xs"
+                    disabled={updateMutation.isPending}
+                    onClick={() => {
+                      setArchivedOpen(false);
+                      updateMutation.mutate({
+                        sideChatId: item.id,
+                        archived: false,
+                      });
+                    }}
+                    size="compact"
+                    tone="ghost"
+                  >
+                    {t(sideChatMessages.restoreAction)}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {isSideChat ? (
         <div
@@ -377,6 +377,12 @@ export function SideChatStrip({
                 maxLength={120}
                 onChange={(event) => setRenameDraft(event.target.value)}
                 onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                    }
+                    return;
+                  }
                   if (event.key === "Escape") {
                     setRenaming(false);
                     setRenameDraft(currentRoom.name);

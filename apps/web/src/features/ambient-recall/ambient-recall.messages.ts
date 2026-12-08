@@ -32,6 +32,8 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   sentinelMasterLabel: "Enable Ambient Sentinel",
   sentinelMasterDescription:
     "Stays off by default. Turn on only the local sources you want watched.",
+  sentinelPreviewNotice:
+    "Experimental preview: background desktop watchers are still being connected. Rules you add here are compiled and saved locally for when watchers go live.",
   sentinelPause: "Pause",
   sentinelResume: "Resume",
   sentinelSourcesHeading: "Signal Sources",
@@ -60,7 +62,7 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
     "Every dropped and classified event ran locally at zero cloud cost.",
 
   // Rules
-  rulesHeading: "Compiled Rules (My Rules)",
+  rulesHeading: "Local Trigger Rules",
   rulesEmpty:
     "No ambient rules yet. Add a natural-language condition below to compile local matchers.",
   addRuleHeading: "Add Rule",
@@ -107,7 +109,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
     "Change-gated on-device visual memory. Never records blind video and rejects any non-loopback endpoint.",
   recallMasterLabel: "Enable Local Screen Recall",
   recallMasterDescription:
-    "Captures only on active window switch or perceptual visual delta, indexed exclusively by your loopback VLM/OCR.",
+    "Captures only on active window switch or perceptual visual delta. Defaults to zero-GPU native OCR so your 24 GB Mac keeps full memory headroom for local chat models.",
+  recallIndexingModeLabel: "Indexing engine",
+  indexingModeNativeOcr: "Native OCR (Zero GPU · Recommended)",
+  indexingModeLocalVlm: "Local VLM (Experimental · Uses GPU)",
   recallPause30m: "Pause 30m",
   recallResume: "Resume",
   recallDeleteLastHour: "Delete Last Hour",

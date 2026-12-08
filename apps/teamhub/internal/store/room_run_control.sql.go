@@ -11,6 +11,104 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const cancelEmptyQueuedAgentLocalRunSilently = `-- name: CancelEmptyQueuedAgentLocalRunSilently :execrows
+UPDATE agent_local_runs
+SET status = 'canceled',
+    terminal = $1::jsonb,
+    status_room_id = NULL,
+    queue_ahead = NULL,
+    finished_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE run_id = $2::text
+  AND context_key = $3::text
+  AND status = 'queued'
+`
+
+type CancelEmptyQueuedAgentLocalRunSilentlyParams struct {
+	Terminal   []byte `json:"terminal"`
+	RunID      string `json:"run_id"`
+	ContextKey string `json:"context_key"`
+}
+
+func (q *Queries) CancelEmptyQueuedAgentLocalRunSilently(ctx context.Context, arg CancelEmptyQueuedAgentLocalRunSilentlyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelEmptyQueuedAgentLocalRunSilently, arg.Terminal, arg.RunID, arg.ContextKey)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const countAgentLocalRunInputs = `-- name: CountAgentLocalRunInputs :one
+SELECT count(*)::bigint
+FROM agent_local_run_inputs
+WHERE run_id = $1::text
+`
+
+func (q *Queries) CountAgentLocalRunInputs(ctx context.Context, runID string) (int64, error) {
+	row := q.db.QueryRow(ctx, countAgentLocalRunInputs, runID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const getRoomQueuedMessageControlAuthority = `-- name: GetRoomQueuedMessageControlAuthority :one
+SELECT m.id AS message_id,
+       m.tenant_id,
+       m.room_id,
+       caller.id AS caller_actor_id,
+       (m.author_actor_id = caller.id OR membership.role = 'owner')::boolean AS allowed
+FROM rooms room
+JOIN actors caller
+  ON caller.tenant_id = room.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(room.id)
+ AND membership.actor_id = caller.id
+ AND room_actor_participating(room.id, caller.id)
+JOIN messages m
+  ON m.id = $2::text
+ AND m.room_id = room.id
+ AND m.tenant_id = room.tenant_id
+ AND m.message_kind = 'conversation'
+JOIN actors author
+  ON author.id = m.author_actor_id
+ AND author.tenant_id = m.tenant_id
+ AND author.kind = 'human'
+WHERE room.id = $3::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+`
+
+type GetRoomQueuedMessageControlAuthorityParams struct {
+	AccountID string `json:"account_id"`
+	MessageID string `json:"message_id"`
+	RoomID    string `json:"room_id"`
+}
+
+type GetRoomQueuedMessageControlAuthorityRow struct {
+	MessageID     string `json:"message_id"`
+	TenantID      string `json:"tenant_id"`
+	RoomID        string `json:"room_id"`
+	CallerActorID string `json:"caller_actor_id"`
+	Allowed       bool   `json:"allowed"`
+}
+
+// Authorizes a Human Room member to promote or cancel a queued Message in the
+// Room or Thread and tells whether the caller may mutate it (author or owner).
+func (q *Queries) GetRoomQueuedMessageControlAuthority(ctx context.Context, arg GetRoomQueuedMessageControlAuthorityParams) (GetRoomQueuedMessageControlAuthorityRow, error) {
+	row := q.db.QueryRow(ctx, getRoomQueuedMessageControlAuthority, arg.AccountID, arg.MessageID, arg.RoomID)
+	var i GetRoomQueuedMessageControlAuthorityRow
+	err := row.Scan(
+		&i.MessageID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.CallerActorID,
+		&i.Allowed,
+	)
+	return i, err
+}
+
 const getRoomRunForControl = `-- name: GetRoomRunForControl :one
 SELECT run.run_id,run.status,run.context_room_id,run.agent_management_id,run.agent_actor_id,
        ARRAY(
@@ -66,6 +164,145 @@ func (q *Queries) GetRoomRunForControl(ctx context.Context, arg GetRoomRunForCon
 	return i, err
 }
 
+const hasActiveRunningRunInContext = `-- name: HasActiveRunningRunInContext :one
+SELECT EXISTS (
+    SELECT 1
+    FROM agent_local_runs run
+    WHERE run.context_key = $1::text
+      AND run.status = 'running'
+      AND NOT run.cancellation_requested
+)::boolean
+`
+
+func (q *Queries) HasActiveRunningRunInContext(ctx context.Context, contextKey string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasActiveRunningRunInContext, contextKey)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const insertRoomAgentMessageCancellation = `-- name: InsertRoomAgentMessageCancellation :exec
+INSERT INTO room_agent_message_cancellations(tenant_id, room_id, agent_actor_id, message_id)
+VALUES ($1::text, $2::text, $3::text, $4::text)
+ON CONFLICT DO NOTHING
+`
+
+type InsertRoomAgentMessageCancellationParams struct {
+	TenantID     string `json:"tenant_id"`
+	RoomID       string `json:"room_id"`
+	AgentActorID string `json:"agent_actor_id"`
+	MessageID    string `json:"message_id"`
+}
+
+func (q *Queries) InsertRoomAgentMessageCancellation(ctx context.Context, arg InsertRoomAgentMessageCancellationParams) error {
+	_, err := q.db.Exec(ctx, insertRoomAgentMessageCancellation,
+		arg.TenantID,
+		arg.RoomID,
+		arg.AgentActorID,
+		arg.MessageID,
+	)
+	return err
+}
+
+const listAgentContextKeysForRoomMessage = `-- name: ListAgentContextKeysForRoomMessage :many
+SELECT DISTINCT input.context_key
+FROM agent_runtime_inputs input
+JOIN agent_execution_contexts context
+  ON context.context_key = input.context_key
+WHERE input.source_message_id = $1::text
+  AND input.source_kind = 'inbox'
+  AND context.tenant_id = $2::text
+  AND context.context_kind = 'meta'
+ORDER BY input.context_key
+`
+
+type ListAgentContextKeysForRoomMessageParams struct {
+	MessageID string `json:"message_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+func (q *Queries) ListAgentContextKeysForRoomMessage(ctx context.Context, arg ListAgentContextKeysForRoomMessageParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listAgentContextKeysForRoomMessage, arg.MessageID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var context_key string
+		if err := rows.Scan(&context_key); err != nil {
+			return nil, err
+		}
+		items = append(items, context_key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentRuntimeInputsForMessageInContext = `-- name: ListAgentRuntimeInputsForMessageInContext :many
+SELECT input.input_id,
+       input.status AS input_status,
+       input.local_run_id,
+       coalesce(run.run_id, '')::text AS linked_run_id,
+       coalesce(run.status, '')::text AS linked_run_status,
+       coalesce(run.cancellation_requested, false)::boolean AS linked_run_cancellation_requested
+FROM agent_runtime_inputs input
+LEFT JOIN agent_local_run_inputs link
+  ON link.context_key = input.context_key
+ AND link.input_id = input.input_id
+ AND link.relation = 'initial'
+LEFT JOIN agent_local_runs run
+  ON run.run_id = link.run_id
+ AND run.context_key = link.context_key
+WHERE input.context_key = $1::text
+  AND input.source_message_id = $2::text
+  AND input.source_kind = 'inbox'
+ORDER BY input.input_sequence, input.input_id
+`
+
+type ListAgentRuntimeInputsForMessageInContextParams struct {
+	ContextKey string `json:"context_key"`
+	MessageID  string `json:"message_id"`
+}
+
+type ListAgentRuntimeInputsForMessageInContextRow struct {
+	InputID                        string      `json:"input_id"`
+	InputStatus                    string      `json:"input_status"`
+	LocalRunID                     pgtype.Text `json:"local_run_id"`
+	LinkedRunID                    string      `json:"linked_run_id"`
+	LinkedRunStatus                string      `json:"linked_run_status"`
+	LinkedRunCancellationRequested bool        `json:"linked_run_cancellation_requested"`
+}
+
+func (q *Queries) ListAgentRuntimeInputsForMessageInContext(ctx context.Context, arg ListAgentRuntimeInputsForMessageInContextParams) ([]ListAgentRuntimeInputsForMessageInContextRow, error) {
+	rows, err := q.db.Query(ctx, listAgentRuntimeInputsForMessageInContext, arg.ContextKey, arg.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentRuntimeInputsForMessageInContextRow{}
+	for rows.Next() {
+		var i ListAgentRuntimeInputsForMessageInContextRow
+		if err := rows.Scan(
+			&i.InputID,
+			&i.InputStatus,
+			&i.LocalRunID,
+			&i.LinkedRunID,
+			&i.LinkedRunStatus,
+			&i.LinkedRunCancellationRequested,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFailedRoomIDsForTenantAccount = `-- name: ListFailedRoomIDsForTenantAccount :many
 SELECT latest.room_id
 FROM (
@@ -104,6 +341,135 @@ func (q *Queries) ListFailedRoomIDsForTenantAccount(ctx context.Context, arg Lis
 			return nil, err
 		}
 		items = append(items, room_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRoomQueuedMessagesForAccount = `-- name: ListRoomQueuedMessagesForAccount :many
+SELECT m.id AS message_id,
+       m.tenant_id,
+       m.room_id,
+       m.body AS raw_message,
+       m.created_at,
+       author.id AS author_id,
+       author.kind AS author_kind,
+       author.display_name AS author_display_name,
+       agent.id AS agent_id,
+       agent.kind AS agent_kind,
+       agent.display_name AS agent_display_name,
+       run.run_id,
+       input.input_sequence,
+       EXISTS (
+           SELECT 1
+           FROM agent_local_runs active_run
+           WHERE active_run.context_key = run.context_key
+             AND active_run.status = 'running'
+             AND NOT active_run.cancellation_requested
+       )::boolean AS has_running_run
+FROM rooms room
+JOIN actors caller
+  ON caller.tenant_id = room.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(room.id)
+ AND membership.actor_id = caller.id
+ AND room_actor_participating(room.id, caller.id)
+JOIN messages m
+  ON m.room_id = room.id
+ AND m.tenant_id = room.tenant_id
+ AND m.message_kind = 'conversation'
+JOIN actors author
+  ON author.id = m.author_actor_id
+ AND author.tenant_id = m.tenant_id
+ AND author.kind = 'human'
+JOIN agent_runtime_inputs input
+  ON input.source_message_id = m.id
+ AND input.source_kind = 'inbox'
+ AND input.status = 'handled'
+JOIN agent_local_run_inputs link
+  ON link.context_key = input.context_key
+ AND link.input_id = input.input_id
+ AND link.relation = 'initial'
+JOIN agent_local_runs run
+  ON run.run_id = link.run_id
+ AND run.context_key = link.context_key
+ AND run.status = 'queued'
+ AND NOT run.cancellation_requested
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+ AND context.tenant_id = room.tenant_id
+ AND context.context_kind = 'meta'
+JOIN actors agent
+  ON agent.id = context.agent_actor_id
+ AND agent.tenant_id = context.tenant_id
+WHERE room.id = $2::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM room_agent_message_cancellations cancellation
+      WHERE cancellation.agent_actor_id = context.agent_actor_id
+        AND cancellation.message_id = m.id
+  )
+ORDER BY input.input_sequence, m.created_at, m.id, agent.id
+`
+
+type ListRoomQueuedMessagesForAccountParams struct {
+	AccountID string `json:"account_id"`
+	RoomID    string `json:"room_id"`
+}
+
+type ListRoomQueuedMessagesForAccountRow struct {
+	MessageID         string             `json:"message_id"`
+	TenantID          string             `json:"tenant_id"`
+	RoomID            string             `json:"room_id"`
+	RawMessage        string             `json:"raw_message"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	AuthorID          string             `json:"author_id"`
+	AuthorKind        string             `json:"author_kind"`
+	AuthorDisplayName string             `json:"author_display_name"`
+	AgentID           string             `json:"agent_id"`
+	AgentKind         string             `json:"agent_kind"`
+	AgentDisplayName  string             `json:"agent_display_name"`
+	RunID             string             `json:"run_id"`
+	InputSequence     int64              `json:"input_sequence"`
+	HasRunningRun     bool               `json:"has_running_run"`
+}
+
+// Unclaimed queued Human conversation Messages waiting for an Agent in this
+// Room or Thread, oldest first.
+func (q *Queries) ListRoomQueuedMessagesForAccount(ctx context.Context, arg ListRoomQueuedMessagesForAccountParams) ([]ListRoomQueuedMessagesForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listRoomQueuedMessagesForAccount, arg.AccountID, arg.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoomQueuedMessagesForAccountRow{}
+	for rows.Next() {
+		var i ListRoomQueuedMessagesForAccountRow
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.RawMessage,
+			&i.CreatedAt,
+			&i.AuthorID,
+			&i.AuthorKind,
+			&i.AuthorDisplayName,
+			&i.AgentID,
+			&i.AgentKind,
+			&i.AgentDisplayName,
+			&i.RunID,
+			&i.InputSequence,
+			&i.HasRunningRun,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -370,4 +736,116 @@ func (q *Queries) ListTenantRunningTasks(ctx context.Context, arg ListTenantRunn
 		return nil, err
 	}
 	return items, nil
+}
+
+const markQueuedInboxInputCanceled = `-- name: MarkQueuedInboxInputCanceled :execrows
+UPDATE agent_runtime_inputs
+SET local_run_id = NULL,
+    selection_result = '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb,
+    updated_at = clock_timestamp()
+WHERE context_key = $1::text
+  AND input_id = $2::text
+  AND status = 'handled'
+`
+
+type MarkQueuedInboxInputCanceledParams struct {
+	ContextKey string `json:"context_key"`
+	InputID    string `json:"input_id"`
+}
+
+func (q *Queries) MarkQueuedInboxInputCanceled(ctx context.Context, arg MarkQueuedInboxInputCanceledParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markQueuedInboxInputCanceled, arg.ContextKey, arg.InputID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const promoteQueuedInboxInputToSteer = `-- name: PromoteQueuedInboxInputToSteer :execrows
+WITH updated_payload AS (
+    SELECT jsonb_set(
+        payload,
+        '{acceptedNotification,messages,0,deliveryMode}',
+        '"steer"'::jsonb,
+        true
+    ) AS payload
+    FROM agent_runtime_inputs
+    WHERE context_key = $2::text
+      AND input_id = $3::text
+      AND status = 'handled'
+)
+UPDATE agent_runtime_inputs input
+SET status = 'steering',
+    local_run_id = NULL,
+    steer_group_id = $1::text,
+    selection_result = '{"selected":"trusted_inbox_notification"}'::jsonb,
+    payload = updated_payload.payload,
+    payload_hash = sha256(convert_to(updated_payload.payload::text, 'UTF8')),
+    updated_at = clock_timestamp()
+FROM updated_payload
+WHERE input.context_key = $2::text
+  AND input.input_id = $3::text
+  AND input.status = 'handled'
+`
+
+type PromoteQueuedInboxInputToSteerParams struct {
+	SteerGroupID string `json:"steer_group_id"`
+	ContextKey   string `json:"context_key"`
+	InputID      string `json:"input_id"`
+}
+
+func (q *Queries) PromoteQueuedInboxInputToSteer(ctx context.Context, arg PromoteQueuedInboxInputToSteerParams) (int64, error) {
+	result, err := q.db.Exec(ctx, promoteQueuedInboxInputToSteer, arg.SteerGroupID, arg.ContextKey, arg.InputID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const publishAgentInboxWake = `-- name: PublishAgentInboxWake :exec
+SELECT publish_teamhub_realtime_wake('agent-inbox:all', $1::text, $2::text, 0, 0)
+`
+
+type PublishAgentInboxWakeParams struct {
+	Kind       string `json:"kind"`
+	ContextKey string `json:"context_key"`
+}
+
+func (q *Queries) PublishAgentInboxWake(ctx context.Context, arg PublishAgentInboxWakeParams) error {
+	_, err := q.db.Exec(ctx, publishAgentInboxWake, arg.Kind, arg.ContextKey)
+	return err
+}
+
+const publishRoomRunStatusInvalidation = `-- name: PublishRoomRunStatusInvalidation :exec
+SELECT publish_teamhub_realtime_wake('tenant:' || $1::text, 'invalidate.room-run-status', $2::text, 0, 0)
+`
+
+type PublishRoomRunStatusInvalidationParams struct {
+	TenantID string `json:"tenant_id"`
+	RoomID   string `json:"room_id"`
+}
+
+func (q *Queries) PublishRoomRunStatusInvalidation(ctx context.Context, arg PublishRoomRunStatusInvalidationParams) error {
+	_, err := q.db.Exec(ctx, publishRoomRunStatusInvalidation, arg.TenantID, arg.RoomID)
+	return err
+}
+
+const setMessageDeliveryModeSteer = `-- name: SetMessageDeliveryModeSteer :exec
+UPDATE messages
+SET delivery_mode = 'steer'
+WHERE id = $1::text
+  AND room_id = $2::text
+  AND tenant_id = $3::text
+  AND delivery_mode <> 'steer'
+`
+
+type SetMessageDeliveryModeSteerParams struct {
+	MessageID string `json:"message_id"`
+	RoomID    string `json:"room_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+func (q *Queries) SetMessageDeliveryModeSteer(ctx context.Context, arg SetMessageDeliveryModeSteerParams) error {
+	_, err := q.db.Exec(ctx, setMessageDeliveryModeSteer, arg.MessageID, arg.RoomID, arg.TenantID)
+	return err
 }

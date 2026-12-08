@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -134,8 +135,29 @@ describe("AgentMcpServersSection", () => {
     expect(screen.queryByText(/ghp_super_secret_token_9999/)).toBeNull();
     expect(screen.getByText(/Authorization: Bear\*\*\*9999/)).toBeVisible();
 
+    const removeButton = screen.getByRole("button", {
+      name: "Remove github-tools",
+    });
+    expect(removeButton).toHaveAttribute("data-voice-risk", "never");
+
+    // Clicking remove opens confirmation dialog; cancelling keeps the server.
+    fireEvent.click(removeButton);
+    const cancelDialog = await screen.findByRole("dialog", {
+      name: "Remove MCP server “github-tools”?",
+    });
     fireEvent.click(
-      screen.getByRole("button", { name: "Remove github-tools" }),
+      within(cancelDialog).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByText("github-tools")).toBeVisible();
+
+    // Confirming permanently deletes the server.
+    fireEvent.click(removeButton);
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Remove MCP server “github-tools”?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Remove server" }),
     );
     await waitFor(() =>
       expect(

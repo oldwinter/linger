@@ -32,12 +32,15 @@ vi.mock("@linger/local-installation/setup-plan", () => ({
 import { initializeInstance } from "@linger/local-installation/instance";
 import { atomicPrivate as privateWrite } from "@linger/local-installation/instance";
 import { expect, test, afterEach, vi } from "vitest";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunInstallation } from "./jobs.js";
 import { startInstallerServer, type ServerOptions } from "./server.js";
 const cleanup: Array<() => Promise<unknown>> = [];
+async function readJson<T>(response: Response): Promise<T> {
+  return (await response.json()) as T;
+}
 afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) await fn();
 });
@@ -47,13 +50,10 @@ async function setup(
 ) {
   const home = await mkdtemp(path.join(tmpdir(), "installer-api-"));
   cleanup.push(() => rm(home, { recursive: true, force: true }));
-  await mkdir(path.join(home, "web"));
-  await writeFile(path.join(home, "web/index.html"), "offline");
   let calls = 0;
   const server = await startInstallerServer({
     home,
     sourceRepo: home,
-    webDir: path.join(home, "web"),
     dependencies: {
       run: async (_input, _signal, emit) => {
         calls++;
@@ -94,7 +94,9 @@ async function setup(
 }
 test("config exposes defaults and validates input before starting work", async () => {
   const { api, calls } = await setup();
-  const config = await (await api("/api/config")).json();
+  const config = await readJson<{ instance: string; email: string }>(
+    await api("/api/config"),
+  );
   expect(config.instance).toBe("default");
   expect(config.email).toBe("admin@gmail.com");
   expect(config).not.toHaveProperty("password");
@@ -111,9 +113,11 @@ test("action-required install does not claim ready and SSE replays sequenced def
   const { api } = await setup();
   const response = await api("/api/jobs", "POST", { instance: "default" });
   expect(response.status).toBe(202);
-  const job = await response.json();
+  const job = await readJson<{ id: string }>(response);
   await new Promise((resolve) => setTimeout(resolve, 30));
-  const current = await (await api("/api/jobs/" + job.id)).json();
+  const current = await readJson<{ state: string }>(
+    await api("/api/jobs/" + job.id),
+  );
   expect(current.state).toBe("waiting_user");
   const stream = await api("/api/jobs/" + job.id + "/events?after=0");
   expect(stream.headers.get("content-type")).toContain("text/event-stream");
@@ -148,14 +152,21 @@ test("only authenticated dedicated login response exposes private account and us
       provisioned: true,
     }),
   );
-  const config = await (await api("/api/config")).json();
+  const config = await readJson<{
+    accountExists: boolean;
+    computerName: string;
+  }>(await api("/api/config"));
   expect(config.accountExists).toBe(true);
   expect(config.computerName).toBe("My work computer");
   expect(config).not.toHaveProperty("password");
   const response = await api("/api/instances/default/login");
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("no-store");
-  const login = await response.json();
+  const login = await readJson<{
+    email: string;
+    password: string;
+    origin: string;
+  }>(response);
   expect(login.email).toBe("owner@linger.local");
   expect(login.password === "visible-on-completion-only").toBe(true);
   expect(login.origin).toBe(instance.origin);
@@ -184,25 +195,26 @@ test("HTTP disconnect keeps job alive, duplicate clicks share the same job, shut
     });
     return { state: "ready", code: 0, message: "Complete" };
   });
-  const first = await (
-    await api("/api/jobs", "POST", { instance: "default" })
-  ).json();
+  const first = await readJson<{ id: string }>(
+    await api("/api/jobs", "POST", { instance: "default" }),
+  );
   const stream = await api(`/api/jobs/${first.id}/events`);
   const reader = stream.body!.getReader();
   await reader.read();
   await reader.cancel();
-  const second = await (
-    await api("/api/jobs", "POST", { instance: "default" })
-  ).json();
+  const second = await readJson<{ id: string }>(
+    await api("/api/jobs", "POST", { instance: "default" }),
+  );
   expect(second.id).toBe(first.id);
   expect(calls()).toBe(1);
   expect(aborted).toBe(false);
   expect((await api("/api/shutdown", "POST")).status).toBe(409);
   release();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  expect((await (await api(`/api/jobs/${first.id}`)).json()).state).toBe(
-    "succeeded",
-  );
+  expect(
+    (await readJson<{ state: string }>(await api(`/api/jobs/${first.id}`)))
+      .state,
+  ).toBe("succeeded");
 });
 
 test("retry accepts model authority only and retains original private job configuration", async () => {
@@ -226,7 +238,9 @@ test("retry accepts model authority only and retains original private job config
       apiKey: "private-model-key",
     },
   };
-  const first = await (await api("/api/jobs", "POST", original)).json();
+  const first = await readJson<{ id: string }>(
+    await api("/api/jobs", "POST", original),
+  );
   await new Promise((resolve) => setTimeout(resolve, 30));
   for (const authority of [
     { password: "replacement-secret" },
@@ -254,7 +268,10 @@ test("setup inspection is authorized, no-store, and never starts an installation
   const response = await api("/api/setup");
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("no-store");
-  const report = await response.json();
+  const report = await readJson<{
+    choices: string[];
+    hardware: { totalMemoryBytes: number };
+  }>(response);
   expect(report.choices).toEqual(["local-models", "codex", "claude", "pi"]);
   expect(report.hardware.totalMemoryBytes).toBeGreaterThan(0);
   expect(calls()).toBe(0);
@@ -398,5 +415,7 @@ test("runtime login probe timeout returns 504 RUNTIME_LOGIN_TIMEOUT instead of 4
     code: "ABCD",
   });
   expect(invalid.status).toBe(400);
-  expect((await invalid.json()).code).toBe("INVALID_REQUEST");
+  expect((await readJson<{ code: string }>(invalid)).code).toBe(
+    "INVALID_REQUEST",
+  );
 });

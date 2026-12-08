@@ -1,4 +1,15 @@
 export {
+  createAppleVisionOcr,
+  type AppleVisionOcrOptions,
+  type AppleVisionProcessRunner,
+  type NativeOcrRecognizer,
+} from "./apple-vision-ocr.js";
+export {
+  AUTO_LOCAL_MODEL_ID,
+  resetLoopbackModelDiscoveryCache,
+  resolveLoopbackModelId,
+} from "./loopback-model-discovery.js";
+export {
   CapturePipeline,
   computePerceptualSignature,
   visualDeltaRatio,
@@ -60,6 +71,7 @@ export {
   type RecallStats,
   type ScreenCapturer,
   type ScreenRecallConfig,
+  type ScreenRecallIndexingMode,
   type ScreenRecallSnapshot,
 } from "./types.js";
 export {
@@ -69,4 +81,5 @@ export {
   type LocalVisionIndexerOptions,
   type PurgeExpiredResult,
   type VisionIndexer,
+  type VisionIndexerConfig,
 } from "./vision-indexer.js";

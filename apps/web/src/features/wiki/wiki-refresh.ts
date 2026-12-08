@@ -15,7 +15,17 @@ import { clearDismissedWikiRefreshFailure } from "./wiki-refresh-dismissal";
 export type WikiRefreshFailureReason =
   components["schemas"]["PersonalWikiFailureReason"];
 
+export type WikiRefreshDiagnostics =
+  components["schemas"]["PersonalWikiDiagnostics"];
+
+export interface WikiRefreshTarget {
+  date?: string;
+  documentIds?: string[];
+  pageKeys?: string[];
+}
+
 export interface WikiRefreshStatus {
+  diagnostics?: WikiRefreshDiagnostics;
   preview?: Record<string, string>;
   failed: boolean;
   failureReason?: WikiRefreshFailureReason;
@@ -55,12 +65,19 @@ export function useRequestWikiRefresh(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () =>
-      teamHubData(
+    mutationFn: (target?: WikiRefreshTarget) => {
+      const body: components["schemas"]["PersonalWikiRefreshRequest"] = {};
+      if (target?.date) body.date = target.date;
+      if (target?.pageKeys?.length) body.page_keys = target.pageKeys;
+      if (target?.documentIds?.length) body.document_ids = target.documentIds;
+      const hasBody = Object.keys(body).length > 0;
+      return teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/personal-wiki/refresh", {
           params: { path: { tenantId } },
+          ...(hasBody ? { body } : {}),
         }),
-      ),
+      );
+    },
     onSuccess: () => invalidateWikiAfterRefresh(queryClient, tenantId),
   });
 }
@@ -139,6 +156,7 @@ export function usePersonalWikiRefresh(tenantId: string): WikiRefreshStatus {
   }, [state, tenantId]);
 
   return {
+    diagnostics: wiki.data?.diagnostics,
     preview: refreshing && revision ? preview.data : undefined,
     failed: wiki.data?.state === "failed",
     failureReason:

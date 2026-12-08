@@ -229,3 +229,72 @@ func TestHTTPWikiCandidateGeneratorSendsLargeUpdatesWithSafeFilenames(t *testing
 		t.Fatalf("10,001 base pages error=%v sent=%d", err, basePages)
 	}
 }
+
+func TestHTTPWikiCandidateGeneratorIncludesSafeRemoteErrorCode(t *testing.T) {
+	sourceDigest := sha256.Sum256([]byte("source"))
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantErr    error
+		wantSubstr string
+		forbid     string
+	}{
+		{
+			name:       "retryable 503 preserves safe code and drops message",
+			status:     http.StatusServiceUnavailable,
+			body:       `{"error":{"code":"WIKI_REFRESH_GENERATION_UNAVAILABLE","disposition":"retryable","message":"sensitive-provider-body"}}`,
+			wantErr:    ErrRuntimeUnavailable,
+			wantSubstr: `code="WIKI_REFRESH_GENERATION_UNAVAILABLE"`,
+			forbid:     "sensitive-provider-body",
+		},
+		{
+			name:       "terminal 422 preserves safe code and drops message",
+			status:     http.StatusUnprocessableEntity,
+			body:       `{"error":{"code":"WIKI_CANDIDATE_VALIDATION_FAILED","disposition":"terminal","message":"sensitive-page-snippet"}}`,
+			wantErr:    ErrWikiCandidateTerminal,
+			wantSubstr: `code="WIKI_CANDIDATE_VALIDATION_FAILED"`,
+			forbid:     "sensitive-page-snippet",
+		},
+		{
+			name:       "unsafe error code characters are omitted",
+			status:     http.StatusServiceUnavailable,
+			body:       `{"error":{"code":"BAD CODE WITH SPACES","disposition":"retryable","message":"secret"}}`,
+			wantErr:    ErrRuntimeUnavailable,
+			wantSubstr: `status=503 content_type="application/json"`,
+			forbid:     "BAD CODE",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header().Set("Content-Type", "application/json")
+				writer.WriteHeader(tc.status)
+				_, _ = writer.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			generator, err := NewHTTPWikiCandidateGenerator(server.URL, "candidate-token", server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = generator.GenerateWikiCandidates(context.Background(), WikiCandidateGenerationRequest{
+				RefreshID: "refresh-a", TenantID: "tenant-a", GeneratorAgentActorID: "agent-a", Mode: "initialize",
+				Changes: WikiCandidateSourceChanges{
+					Added: []WikiCandidateSource{{
+						DocumentID: "document-a", DocumentVersionID: "version-a", Filename: "note.md", SizeBytes: 6,
+						SHA256: hex.EncodeToString(sourceDigest[:]), Content: []byte("source"),
+					}},
+				},
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error %q missing %q", err.Error(), tc.wantSubstr)
+			}
+			if strings.Contains(err.Error(), tc.forbid) {
+				t.Fatalf("error %q leaked forbidden substring %q", err.Error(), tc.forbid)
+			}
+		})
+	}
+}

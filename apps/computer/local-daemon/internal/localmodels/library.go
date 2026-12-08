@@ -86,6 +86,10 @@ type Options struct {
 	// CatalogChanged is told that the downloaded library models the Pi
 	// catalog lists changed, including on the first read that finds any.
 	CatalogChanged func()
+	// OnModelUnloaded runs synchronously after a local model is unloaded or
+	// removed and purged from pi-home/.pi/agent/models.json, so the Daemon can
+	// drop stale provider routing and parked Pi residents before replying.
+	OnModelUnloaded func(modelID string)
 	// ProgressInterval bounds how often job progress is published.
 	ProgressInterval time.Duration
 	StatusTimeout    time.Duration
@@ -144,6 +148,7 @@ type Library struct {
 	publish                  func(wire.LocalModelsSnapshot)
 	runtimeChanged           func()
 	catalogChanged           func()
+	onModelUnloaded          func(modelID string)
 	progressInterval         time.Duration
 	statusTimeout            time.Duration
 	actionTimeout            time.Duration
@@ -171,6 +176,7 @@ type Library struct {
 	closed  bool
 	current *wire.LocalModelsSnapshot
 	specs   []DirectPiModelSpec
+	specGen uint64
 	// loaded identifies the loaded models of the last status read; nil
 	// before the first one.
 	loaded *string
@@ -218,6 +224,15 @@ type Library struct {
 	// so EnsureLoaded and IsLoadedHealthy never take the cached-loaded fast path
 	// against a model server that is shutting down.
 	unloading map[string]struct{}
+	// pendingEngineUpgrades queues owner-requested in-place engine upgrades
+	// deferred until the last active inference lease for that model releases.
+	pendingEngineUpgrades map[string]pendingEngineUpgrade
+	// engineUpgrades tracks live staging/restarting overlays by model ID.
+	engineUpgrades map[string]*engineUpgradeOverlay
+	// engineUpgradeNotices holds terminal rollback/failure notices overlaid onto
+	// engine_update without altering model.State.
+	engineUpgradeNotices map[string]*engineUpgradeNotice
+	engineUpgradeSeq     uint64
 	// healthURLs caches validated explicit loopback health_url endpoints from
 	// runtime-index.json keyed by model ID so warm-cache health probes honor
 	// custom health paths without extra disk I/O.
@@ -315,6 +330,7 @@ func New(options Options) *Library {
 	library := &Library{
 		toolHandle: handle, stateDir: strings.TrimSpace(options.StateDirectory), backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
+		onModelUnloaded:  options.OnModelUnloaded,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
 		ensureLoadTimeout:        options.EnsureLoadTimeout,
 		warmupPrefix:             options.WarmupPrefix,
@@ -331,11 +347,14 @@ func New(options Options) *Library {
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
 		activity: make(map[string]*modelActivity), unloading: make(map[string]struct{}),
-		healthURLs:     make(map[string]cachedHealthEndpoint),
-		diskEngines:    make(map[string]string),
-		bgRefreshDelay: 250 * time.Millisecond,
-		launchCtx:      launchCtx,
-		launchCancel:   launchCancel,
+		pendingEngineUpgrades: make(map[string]pendingEngineUpgrade),
+		engineUpgrades:        make(map[string]*engineUpgradeOverlay),
+		engineUpgradeNotices:  make(map[string]*engineUpgradeNotice),
+		healthURLs:            make(map[string]cachedHealthEndpoint),
+		diskEngines:           make(map[string]string),
+		bgRefreshDelay:        250 * time.Millisecond,
+		launchCtx:             launchCtx,
+		launchCancel:          launchCancel,
 	}
 	probeCacheDir := options.ProbeCacheDirectory
 	if probeCacheDir == "" && options.JobDirectory != "" {
@@ -399,6 +418,11 @@ func (l *Library) ActiveJobCount() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	count := len(l.jobs) + l.activePreLaunch + len(l.unloading)
+	for id := range l.engineUpgrades {
+		if _, counted := l.jobs[id]; !counted {
+			count++
+		}
+	}
 	if l.current != nil {
 		for _, model := range l.current.Models {
 			if model.State != "downloading" && model.State != "loading" {
@@ -450,6 +474,7 @@ func (l *Library) Close() {
 	}
 	l.cancelAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
+	clear(l.pendingEngineUpgrades)
 	if l.launchCancel != nil {
 		l.launchCancel()
 		l.launchCancel = nil
@@ -576,6 +601,7 @@ func (l *Library) reserveLaunch(gen uint64) *wire.LocalModelActionRefusal {
 func (l *Library) beginStopAll() func() {
 	l.mu.Lock()
 	l.cancelStartupRestoreLocked()
+	clear(l.pendingEngineUpgrades)
 	l.stoppingCount++
 	l.stopGen++
 	if l.launchCancel != nil {
@@ -863,7 +889,7 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 		l.mu.Unlock()
 		return false
 	}
-	if len(l.jobs) > 0 || len(l.unloading) > 0 || l.hasAdoptedJobLocked(*l.current) {
+	if len(l.jobs) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 || len(l.pendingEngineUpgrades) > 0 || l.hasAdoptedJobLocked(*l.current) {
 		l.mu.Unlock()
 		return false
 	}
@@ -933,26 +959,81 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 	return true
 }
 
+func mergeLoadedSpecsInto(existing, incoming []DirectPiModelSpec) []DirectPiModelSpec {
+	if len(existing) == 0 {
+		return slices.Clone(incoming)
+	}
+	out := slices.Clone(existing)
+	for _, spec := range incoming {
+		idx := slices.IndexFunc(out, func(cur DirectPiModelSpec) bool {
+			return sameLocalPiModel(cur.PiModel, spec.PiModel) || (cur.Provider != "" && cur.Provider == spec.Provider && cur.Model == spec.Model)
+		})
+		if idx >= 0 {
+			out[idx] = spec
+		} else {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
+func canonicalSpecPiModel(s DirectPiModelSpec) string {
+	if strings.TrimSpace(s.PiModel) != "" {
+		return s.PiModel
+	}
+	if s.Provider != "" && s.Model != "" {
+		return s.Provider + "/" + s.Model
+	}
+	return ""
+}
+
+func sameDirectPiSpecConfig(a, b DirectPiModelSpec) bool {
+	return a.Provider == b.Provider &&
+		a.Model == b.Model &&
+		sameLocalPiModel(canonicalSpecPiModel(a), canonicalSpecPiModel(b)) &&
+		normalizeProviderBaseURLForMatch(a.BaseURL) == normalizeProviderBaseURLForMatch(b.BaseURL) &&
+		a.ContextTokens == b.ContextTokens &&
+		strings.TrimSpace(a.API) == strings.TrimSpace(b.API) &&
+		a.Vision == b.Vision &&
+		strings.TrimSpace(a.Name) == strings.TrimSpace(b.Name) &&
+		strings.TrimSpace(a.APIKeyFile) == strings.TrimSpace(b.APIKeyFile) &&
+		strings.TrimSpace(a.DefaultEffort) == strings.TrimSpace(b.DefaultEffort) &&
+		slices.Equal(a.Efforts, b.Efforts)
+}
+
 func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpec DirectPiModelSpec) {
 	tool := l.currentTool()
 	if tool == nil || tool.StateDirectory == "" {
 		return
 	}
 	stateDir := tool.StateDirectory
-	loadedSpecs := collectLoadedDiskSpecs(records, targetSpec)
-	l.mu.Lock()
-	l.recordDiskEnginesLocked(records)
-	if len(l.specs) == 0 || !slices.ContainsFunc(l.specs, func(s DirectPiModelSpec) bool {
-		return sameLocalPiModel(s.PiModel, targetSpec.PiModel) && s.BaseURL == targetSpec.BaseURL
-	}) {
-		l.specs = loadedSpecs
+	if targetSpec.PiModel == "" && targetSpec.Provider != "" && targetSpec.Model != "" {
+		targetSpec.PiModel = targetSpec.Provider + "/" + targetSpec.Model
 	}
+	l.mu.Lock()
+	if l.closed || l.stoppingCount > 0 {
+		l.mu.Unlock()
+		return
+	}
+	startStopGen := l.stopGen
+	l.recordDiskEnginesLocked(records)
+	// Merge only targetSpec (never pre-unload disk records) and do not bump
+	// specGen so an authoritative Refresh still prunes unloaded providers.
+	l.specs = mergeLoadedSpecsInto(l.specs, []DirectPiModelSpec{targetSpec})
 	l.mu.Unlock()
 	if managedPiMatchesLocalSpec(stateDir, targetSpec) {
 		return
 	}
 	syncProfile := func() {
-		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, l.environment["HOME"], loadedSpecs, ""); err != nil {
+		l.mu.Lock()
+		stillCurrent := !l.closed && l.stoppingCount == 0 && l.stopGen == startStopGen && slices.ContainsFunc(l.specs, func(s DirectPiModelSpec) bool {
+			return sameDirectPiSpecConfig(s, targetSpec)
+		})
+		l.mu.Unlock()
+		if !stillCurrent {
+			return
+		}
+		if _, _, err := upsertLocalPiModelSpecsWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), []DirectPiModelSpec{targetSpec}, ""); err != nil {
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}
@@ -981,7 +1062,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 		cachedSnapshot = cloneSnapshot(*l.current)
 	}
 	cachedSpecs := slices.Clone(l.specs)
-	unloadingTarget := localModelID != "" && l.isUnloadingLocked(localModelID)
+	unloadingTarget := localModelID != "" && (l.isUnloadingLocked(localModelID) || l.isEngineRestartingLocked(localModelID))
 	l.mu.Unlock()
 	if unloadingTarget {
 		return nil, "", false
@@ -1069,7 +1150,7 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 			continue
 		}
 		l.mu.Lock()
-		recUnloading := l.isUnloadingLocked(rec.ID)
+		recUnloading := l.isUnloadingLocked(rec.ID) || l.isEngineRestartingLocked(rec.ID)
 		l.mu.Unlock()
 		if recUnloading {
 			return nil, "", false
@@ -1128,15 +1209,30 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	l.mu.Unlock()
 	tool := l.currentTool()
 	var effectiveSpecs []DirectPiModelSpec
+	var refreshGen uint64
 	if snapshot.Available {
 		l.reconcileProbes(&snapshot)
 		toolStateDir := l.effectiveStateDir()
 		effectiveSpecs = specsFromSnapshot(toolStateDir, snapshot, parsedSpecs)
 		l.mu.Lock()
+		if l.stoppingCount > 0 || l.stopGen != startStopGen {
+			current := l.currentSnapshotLocked()
+			l.mu.Unlock()
+			l.refreshMu.Unlock()
+			return current
+		}
 		l.specs = effectiveSpecs
+		l.specGen++
+		refreshGen = l.specGen
 		l.mu.Unlock()
 		if toolStateDir != "" {
 			syncProfile := func() {
+				l.mu.Lock()
+				skipStale := l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen || l.specGen != refreshGen
+				l.mu.Unlock()
+				if skipStale {
+					return
+				}
 				if _, _, err := SyncLocalPiProfileWithUserHome(toolStateDir, l.environment["HOME"], effectiveSpecs, ""); err != nil {
 					slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 				}
@@ -1169,8 +1265,16 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	changed := false
 	catalogChanged := false
 	l.mu.Lock()
+	if l.stoppingCount > 0 || l.stopGen != startStopGen {
+		current := l.currentSnapshotLocked()
+		l.mu.Unlock()
+		l.refreshMu.Unlock()
+		return current
+	}
 	if snapshot.Available {
-		l.specs = effectiveSpecs
+		if l.specGen == refreshGen {
+			l.specs = effectiveSpecs
+		}
 		if runtimeIndexHealth != nil {
 			l.healthURLs = runtimeIndexHealth
 		} else {
@@ -1394,7 +1498,7 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		}
 	}
 	if len(unloadedIDs) > 0 {
-		l.markModelsUnloaded(unloadedIDs)
+		l.finalizeUnloadedModels(unloadedIDs)
 		l.scheduleBackgroundRefresh()
 	}
 }
@@ -1485,6 +1589,10 @@ func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 			remaining = append(remaining, spec)
 		}
 		l.specs = remaining
+		l.specGen++
+	}
+	for id := range unloadedIDs {
+		delete(l.healthURLs, id)
 	}
 	for key := range l.diskEngines {
 		if _, dropModel := unloadedPiModels[key]; dropModel {
@@ -1496,6 +1604,47 @@ func (l *Library) markModelsUnloaded(unloadedIDs map[string]struct{}) {
 				delete(l.diskEngines, key)
 			}
 		}
+	}
+}
+
+func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec) {
+	if stateDir == "" {
+		return
+	}
+	syncProfile := func() {
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), specs, ""); err != nil {
+			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
+		}
+	}
+	if l.withPiSettingsSync != nil {
+		l.withPiSettingsSync(syncProfile)
+		return
+	}
+	syncProfile()
+}
+
+// finalizeUnloadedModels clears in-memory loaded/endpoint state, immediately
+// removes the unloaded provider(s) from pi-home/.pi/agent/models.json even
+// before or if a trailing Python status read fails, and invokes onModelUnloaded
+// so parked Pi residents and stale provider routing are cleared synchronously.
+func (l *Library) finalizeUnloadedModels(unloadedIDs map[string]struct{}) {
+	if len(unloadedIDs) == 0 {
+		return
+	}
+	l.markModelsUnloaded(unloadedIDs)
+	if stateDir := l.effectiveStateDir(); stateDir != "" {
+		l.syncLocalPiProfile(stateDir, l.Specs())
+	}
+	if l.onModelUnloaded == nil {
+		return
+	}
+	ids := make([]string, 0, len(unloadedIDs))
+	for id := range unloadedIDs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		l.onModelUnloaded(id)
 	}
 }
 
@@ -1517,7 +1666,7 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	read := l.current != nil
 	known := read && l.current.Available
 	cached := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID })
-	unloading := cached != nil && l.isUnloadingLocked(cached.ID)
+	unloading := cached != nil && (l.isUnloadingLocked(cached.ID) || l.isEngineRestartingLocked(cached.ID))
 	snapshotTrusted := !l.settleWaited || l.postSettleSnapshot
 	l.mu.Unlock()
 	cachedLoadedUnhealthy := false
@@ -1567,7 +1716,7 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	}
 	row := snapshot.Models[index]
 	l.mu.Lock()
-	unloading = l.isUnloadingLocked(row.ID)
+	unloading = l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID)
 	l.mu.Unlock()
 	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
 		return nil
@@ -1688,6 +1837,7 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool) wir
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
+	l.applyEngineUpgradeOverlaysLocked(&snapshot)
 	l.current = &snapshot
 	if snapshot.Available {
 		l.lastRefreshAt = l.now()
@@ -1786,7 +1936,18 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		return l.startJob(ctx, action, deadline)
 	case ActionLoad:
 		return l.startLoad(ctx, action, deadline, false)
-	case ActionUnload, ActionRemove, ActionCancel:
+	case ActionUpgradeEngine:
+		return l.startEngineUpgrade(ctx, action, deadline)
+	case ActionCancel:
+		if l.cancelDeferredEngineUpgrade(action.Model) {
+			return nil, true
+		}
+		return l.runAction(ctx, action, deadline)
+	case ActionUnload, ActionRemove:
+		l.mu.Lock()
+		delete(l.pendingEngineUpgrades, action.Model)
+		delete(l.engineUpgradeNotices, action.Model)
+		l.mu.Unlock()
 		return l.runAction(ctx, action, deadline)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true
@@ -1835,9 +1996,22 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 	go func() {
 		defer l.wg.Done()
 		cancelledProbe := false
-		if action.Name == ActionUnload || action.Name == ActionRemove {
+		marksUnloading := action.Name == ActionUnload || action.Name == ActionRemove
+		clearUnloading := func() {
+			if !marksUnloading {
+				return
+			}
+			l.mu.Lock()
+			delete(l.unloading, action.Model)
+			l.mu.Unlock()
+		}
+		if marksUnloading {
 			cancelledProbe = l.cancelProbe(action.Model)
-			l.cancelPrefixWarmup(action.Model)
+			l.mu.Lock()
+			l.cancelPrefixWarmupLocked(action.Model)
+			l.unloading[action.Model] = struct{}{}
+			l.mu.Unlock()
+			defer clearUnloading()
 		}
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		defer cancel()
@@ -1848,16 +2022,21 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		// Publish the refreshed snapshot before answering a successful action so
 		// the gateway receives the updated state ahead of the reply.
 		if refusal == nil {
+			if marksUnloading {
+				l.finalizeUnloadedModels(map[string]struct{}{action.Model: {}})
+			}
 			snap := l.Refresh(l.ctx)
-			if action.Name == ActionUnload || action.Name == ActionRemove {
+			if marksUnloading {
 				l.persistStandbyResumeIfIdle(snap)
 			}
+			clearUnloading()
 			answer.give(nil)
 			if action.Name != ActionCancel {
 				l.runtimeChanged()
 			}
 			return
 		}
+		clearUnloading()
 		answer.give(refusal)
 		if answer.missed() || cancelledProbe {
 			// Nobody heard the refusal, or an active concurrency probe was
@@ -1975,18 +2154,20 @@ func (l *Library) runBackendUnloadAction(
 	go func() {
 		defer l.wg.Done()
 		cancelledProbe := l.cancelProbe(modelID)
+		clearUnloading := func() {
+			l.mu.Lock()
+			delete(l.unloading, modelID)
+			l.mu.Unlock()
+		}
 		l.mu.Lock()
 		l.cancelPrefixWarmupLocked(modelID)
 		l.unloading[modelID] = struct{}{}
 		l.mu.Unlock()
+		defer clearUnloading()
 
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		err := backend.UnloadModel(runCtx, modelID)
 		cancel()
-
-		l.mu.Lock()
-		delete(l.unloading, modelID)
-		l.mu.Unlock()
 
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
@@ -1998,13 +2179,15 @@ func (l *Library) runBackendUnloadAction(
 		slog.Info("local_models.action_finished", "action", ActionUnload, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
-			l.markModelsUnloaded(map[string]struct{}{modelID: {}})
+			l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
 			snap := l.Refresh(l.ctx)
 			l.persistStandbyResumeIfIdle(snap)
+			clearUnloading()
 			answer.give(nil)
 			l.runtimeChanged()
 			return
 		}
+		clearUnloading()
 		answer.give(refusal)
 		if answer.missed() || cancelledProbe {
 			l.Refresh(l.ctx)
@@ -2494,6 +2677,7 @@ func (l *Library) phaseStarted(event libraryEvent) {
 		l.refreshMu.Unlock()
 		return
 	}
+	l.applyEngineUpgradeOverlaysLocked(&snapshot)
 	key := loadedKey(snapshot)
 	changed := l.loaded != nil && *l.loaded != key
 	l.loaded = &key
@@ -2548,6 +2732,19 @@ func (l *Library) applyProgressEvent(event libraryEvent, immediate bool) {
 	if toPublish != nil {
 		l.publish(*toPublish)
 	}
+}
+
+// publishThrottledLocked publishes a throttled progress snapshot while keeping
+// mu released across l.publish so gateway writes never block state reads.
+// Callers must hold publishMu and mu; mu is re-acquired before returning.
+func (l *Library) publishThrottledLocked() {
+	toPublish := l.prepareThrottledPublishLocked()
+	if toPublish == nil {
+		return
+	}
+	l.mu.Unlock()
+	l.publish(*toPublish)
+	l.mu.Lock()
 }
 
 // prepareThrottledPublishLocked returns a cloned snapshot to publish now if
@@ -2954,7 +3151,7 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	read = l.current != nil
 	known = read && l.current.Available
 	cached = l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) })
-	unloading := cached != nil && l.isUnloadingLocked(cached.ID)
+	unloading := cached != nil && (l.isUnloadingLocked(cached.ID) || l.isEngineRestartingLocked(cached.ID))
 	snapshotTrusted := !l.settleWaited || l.postSettleSnapshot
 	l.mu.Unlock()
 	if known && cached == nil {
@@ -3034,7 +3231,7 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	}
 	row := snapshot.Models[index]
 	l.mu.Lock()
-	unloading = l.isUnloadingLocked(row.ID)
+	unloading = l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID)
 	l.mu.Unlock()
 	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
 		return nil
@@ -3100,10 +3297,11 @@ func (l *Library) ensureByIDWithMode(ctx context.Context, id, state string, wait
 		cachedRow = &copied
 	}
 	_, running := l.jobs[id]
+	restarting := l.isEngineRestartingLocked(id)
 	l.mu.Unlock()
 	if cachedRow != nil {
 		rowState := loadState(*cachedRow)
-		if rowState == "loaded" {
+		if rowState == "loaded" && !restarting {
 			// Only trust a cached loaded row when post-settle state is trusted
 			// and either a newer commit arrived while queued or live loopback
 			// /health confirms the server is still answering.
@@ -3114,8 +3312,8 @@ func (l *Library) ensureByIDWithMode(ctx context.Context, id, state string, wait
 			state = rowState
 		}
 	}
-	if running && state != "loaded" {
-		// A load the Models page just started: wait for it, not a second one.
+	if restarting || (running && state != "loaded") {
+		// A load or in-place engine swap is active: wait for it, not a second load.
 		state = "loading"
 	}
 	if state == "loaded" {
@@ -3204,16 +3402,18 @@ func (l *Library) waitLoaded(ctx, budget context.Context, id string, since uint6
 		available := l.current != nil && l.current.Available
 		row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == id })
 		_, running := l.jobs[id]
-		settled := !running && l.commits > since
+		restarting := l.isEngineRestartingLocked(id)
+		pendingJobRefresh := false
 		if ended, ok := l.jobEnded[id]; ok && l.commits <= ended {
-			settled = false
+			pendingJobRefresh = true
 		}
+		settled := !running && !restarting && !pendingJobRefresh && l.commits > since
 		l.mu.Unlock()
 		if available {
 			switch {
-			case row != nil && row.State == "loaded" && (!requireSettled || settled):
+			case row != nil && row.State == "loaded" && !restarting && !pendingJobRefresh && (!requireSettled || settled):
 				return nil
-			case !settled || (row != nil && row.State == "loading"):
+			case restarting || pendingJobRefresh || !settled || (row != nil && row.State == "loading"):
 			case row != nil && row.State == "failed" && row.Error != nil && row.Error.Code != "":
 				return &LocalModelLoadError{Code: row.Error.Code, ModelID: id}
 			default:
@@ -3404,8 +3604,8 @@ func (l *Library) AcquireUse(piModel string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			var deferred []deferredEngineUpgradeLaunch
 			l.mu.Lock()
-			defer l.mu.Unlock()
 			for _, id := range ids {
 				current := l.activity[id]
 				if current == nil {
@@ -3416,7 +3616,20 @@ func (l *Library) AcquireUse(piModel string) func() {
 				}
 				if current.activeLeases == 0 {
 					current.lastUsedAt = l.now()
+					if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
+						delete(l.pendingEngineUpgrades, id)
+						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
+							deferred = append(deferred, *launch)
+						}
+					}
 				}
+			}
+			l.mu.Unlock()
+			for _, item := range deferred {
+				if item.overlayID != 0 {
+					l.publishEngineUpgradeSnapshot(true)
+				}
+				l.launchDeferredEngineUpgrade(item.action, item.overlayID)
 			}
 		})
 	}
@@ -3465,7 +3678,7 @@ func (l *Library) WillLoad(piModel string) bool {
 	if !hasLegacyTool && l.loadBackendFor(*row) == nil {
 		return false
 	}
-	if l.isUnloadingLocked(row.ID) {
+	if l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID) {
 		return true
 	}
 	switch loadState(*row) {
@@ -3493,7 +3706,7 @@ func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
 			return true
 		}
 		row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) })
-		unloading := row != nil && l.isUnloadingLocked(row.ID)
+		unloading := row != nil && (l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID))
 		l.mu.Unlock()
 		if row == nil {
 			return true
@@ -3529,7 +3742,7 @@ func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
 		return true
 	}
 	row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) })
-	unloading := row != nil && l.isUnloadingLocked(row.ID)
+	unloading := row != nil && (l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID))
 	l.mu.Unlock()
 	if row == nil {
 		return true
@@ -3787,7 +4000,7 @@ func (l *Library) touchActivity(id string) {
 func (l *Library) touchActivityIfNotUnloading(id string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.isUnloadingLocked(id) {
+	if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 		return false
 	}
 	l.touchActivityLocked(id)
@@ -3871,6 +4084,9 @@ func (l *Library) sweepIdleModels() {
 		if _, warming := l.prefixWarmups[model.ID]; warming {
 			continue
 		}
+		if l.hasPendingOrActiveEngineUpgradeLocked(model.ID) {
+			continue
+		}
 		act := l.activity[model.ID]
 		if act == nil || act.activeLeases > 0 || act.lastUsedAt.IsZero() || now.Sub(act.lastUsedAt) < l.idleUnloadTTL {
 			continue
@@ -3910,7 +4126,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 	_, probing := l.probes[id]
 	_, warming := l.prefixWarmups[id]
 	act := l.activity[id]
-	if row == nil || row.State != "loaded" || l.isModelPinnedByBackend(id) || running || probing || warming || act == nil || act.activeLeases > 0 || act.lastUsedAt.IsZero() {
+	if row == nil || row.State != "loaded" || l.isModelPinnedByBackend(id) || running || probing || warming || l.hasPendingOrActiveEngineUpgradeLocked(id) || act == nil || act.activeLeases > 0 || act.lastUsedAt.IsZero() {
 		l.mu.Unlock()
 		return
 	}
@@ -3941,6 +4157,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 			l.Refresh(l.ctx)
 			return
 		}
+		l.finalizeUnloadedModels(map[string]struct{}{id: {}})
 		snap := l.Refresh(l.ctx)
 		l.persistStandbyResumeIfIdle(snap)
 		l.runtimeChanged()
@@ -3968,6 +4185,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		l.Refresh(l.ctx)
 		return
 	}
+	l.finalizeUnloadedModels(map[string]struct{}{id: {}})
 	snap := l.Refresh(l.ctx)
 	l.persistStandbyResumeIfIdle(snap)
 	l.runtimeChanged()

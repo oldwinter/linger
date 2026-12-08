@@ -6,6 +6,7 @@ import {
   startVoiceService,
   VOICE_READY_WAIT_MS,
   VOICE_RECONCILE_POLL_MS,
+  VOICE_STARTUP_RECONCILE_BASE_MS,
   type VoiceWorker,
   type VoiceWorkerSpawn,
 } from "../src/voice/service.js";
@@ -34,6 +35,8 @@ async function harness(
     env?: NodeJS.ProcessEnv;
     failure?: "network" | number | "json";
     healthy?: boolean;
+    modelsInstalled?: () => boolean;
+    installModels?: () => Promise<void>;
   } = {},
 ) {
   vi.useFakeTimers();
@@ -88,7 +91,10 @@ async function harness(
     } as unknown as HttpHost,
     environment: { ...environment, ...options.env },
     fetch: fetchImpl as unknown as typeof fetch,
-    installModels: async () => undefined,
+    installModels: options.installModels ?? (async () => undefined),
+    ...(options.modelsInstalled
+      ? { modelsInstalled: options.modelsInstalled }
+      : {}),
     probeWorker: async (port) => {
       probed.push(port);
       return health.healthy;
@@ -310,6 +316,100 @@ describe("voice worker reconcile", () => {
     teamHub.failure = undefined;
     await vi.advanceTimersByTimeAsync(VOICE_RECONCILE_POLL_MS);
     expect(spawned).toHaveLength(2);
+    await shutdown();
+  });
+
+  it("retries a failed startup reconcile with exponential backoff before the poll", async () => {
+    const { spawned, of, teamHub, shutdown } = await harness({
+      keys: { soniox_api_key: SONIOX },
+      failure: "network",
+    });
+    expect(teamHub.calls).toBe(1);
+    expect(spawned).toHaveLength(0);
+
+    // First retry fires at 1s and still fails, scheduling the next retry at +2s.
+    await vi.advanceTimersByTimeAsync(VOICE_STARTUP_RECONCILE_BASE_MS - 1);
+    expect(teamHub.calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(teamHub.calls).toBe(2);
+    expect(spawned).toHaveLength(0);
+
+    // TeamHub recovers before the 2s retry; workers spawn promptly well before 60s.
+    teamHub.failure = undefined;
+    await vi.advanceTimersByTimeAsync(VOICE_STARTUP_RECONCILE_BASE_MS * 2 - 1);
+    expect(teamHub.calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(teamHub.calls).toBe(3);
+    expect(of("asr")).toHaveLength(1);
+    expect(of("recorder")).toHaveLength(1);
+
+    // No further startup retry fires after initial reconcile succeeded.
+    await vi.advanceTimersByTimeAsync(VOICE_STARTUP_RECONCILE_BASE_MS * 4);
+    expect(teamHub.calls).toBe(3);
+    await shutdown();
+  });
+
+  it("cancels a pending startup retry once an explicit reconcile succeeds", async () => {
+    const { of, teamHub, service, shutdown } = await harness({
+      keys: { soniox_api_key: SONIOX },
+      failure: "network",
+    });
+    expect(teamHub.calls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+    teamHub.failure = undefined;
+    expect(await service.reconcile()).toBe(true);
+    expect(teamHub.calls).toBe(2);
+    expect(of("asr")).toHaveLength(1);
+    expect(of("recorder")).toHaveLength(1);
+
+    // Crossing the old 1s backoff deadline does not trigger another fetch.
+    await vi.advanceTimersByTimeAsync(VOICE_STARTUP_RECONCILE_BASE_MS * 4);
+    expect(teamHub.calls).toBe(2);
+    await shutdown();
+  });
+
+  it("cancels a pending startup retry cleanly when stopped", async () => {
+    const { teamHub, shutdown } = await harness({
+      keys: { soniox_api_key: SONIOX },
+      failure: "network",
+    });
+    expect(teamHub.calls).toBe(1);
+
+    await shutdown();
+    await vi.advanceTimersByTimeAsync(VOICE_RECONCILE_POLL_MS * 2);
+    expect(teamHub.calls).toBe(1);
+  });
+
+  it("hands repeated startup failures over to the 60s poll once backoff reaches the poll interval", async () => {
+    const { of, teamHub, shutdown } = await harness({
+      keys: { soniox_api_key: SONIOX },
+      failure: "network",
+    });
+    expect(teamHub.calls).toBe(1);
+
+    // Startup backoff retries at 1s, 2s, 4s, 8s, 16s (t=31s) and schedules 32s (t=63s).
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+      const before = teamHub.calls;
+      await vi.advanceTimersByTimeAsync(delay);
+      expect(teamHub.calls).toBe(before + 1);
+    }
+    expect(teamHub.calls).toBe(6);
+
+    // t=60s poll + t=63s final 32s startup retry both run; after that backoff >= 60s stops.
+    await vi.advanceTimersByTimeAsync(33_000);
+    expect(teamHub.calls).toBe(8);
+
+    // From t=64s to t=180s, only the two 60s polls (t=120s and t=180s) fire.
+    await vi.advanceTimersByTimeAsync(VOICE_RECONCILE_POLL_MS * 2);
+    expect(teamHub.calls).toBe(10);
+
+    // Recovery after handing over to the poll still spawns workers on the next poll.
+    teamHub.failure = undefined;
+    await vi.advanceTimersByTimeAsync(VOICE_RECONCILE_POLL_MS);
+    expect(teamHub.calls).toBe(11);
+    expect(of("asr")).toHaveLength(1);
+    expect(of("recorder")).toHaveLength(1);
     await shutdown();
   });
 
@@ -714,4 +814,146 @@ describe("voice worker reconcile", () => {
       await shutdown();
     },
   );
+
+  it("keeps readiness ready while voice model packages download, without bypassing reconcile readiness", async () => {
+    let installed = false;
+    let finishInstall!: () => void;
+    const installModels = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishInstall = () => {
+            installed = true;
+            resolve();
+          };
+        }),
+    );
+    const { spawned, route, health, shutdown } = await harness({
+      keys: { local_asr_enabled: true },
+      healthy: false,
+      modelsInstalled: () => installed,
+      installModels,
+    });
+
+    expect(installModels).toHaveBeenCalledTimes(1);
+    expect(spawned).toHaveLength(0);
+    expect(await route.readiness!()).toEqual({ ready: true });
+
+    let reconcileAnswer: unknown;
+    const pendingReconcile = Promise.resolve(
+      route.fetch(reconcileRequest()),
+    ).then(async (response) => {
+      reconcileAnswer = await response.json();
+    });
+    await vi.advanceTimersByTimeAsync(VOICE_READY_WAIT_MS);
+    await pendingReconcile;
+    expect(reconcileAnswer).toEqual({ ready: false });
+    expect(await route.readiness!()).toEqual({ ready: true });
+
+    finishInstall();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(await route.readiness!()).toEqual({
+      ready: false,
+      reason: "voice_worker_reconnecting",
+    });
+
+    health.healthy = true;
+    expect(await route.readiness!()).toEqual({ ready: true });
+    const afterInstall = await route.fetch(reconcileRequest());
+    expect(await afterInstall.json()).toEqual({ ready: true });
+    await shutdown();
+  });
+
+  it("keeps /readyz returning 200 across failed voice model downloads and starts workers after retry succeeds", async () => {
+    let installed = false;
+    let shouldFail = true;
+    const installModels = vi.fn(async () => {
+      if (shouldFail) throw new Error("registry unreachable");
+      installed = true;
+    });
+    const { spawned, route, shutdown, log } = await harness({
+      keys: { local_asr_enabled: true },
+      modelsInstalled: () => installed,
+      installModels,
+    });
+
+    expect(spawned).toHaveLength(0);
+    expect(await route.readiness!()).toEqual({ ready: true });
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "voice.model_install_failed",
+      expect.objectContaining({
+        error: expect.objectContaining({
+          name: "Error",
+          message: "registry unreachable",
+        }),
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(spawned).toHaveLength(0);
+    expect(await route.readiness!()).toEqual({ ready: true });
+
+    shouldFail = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(spawned.map(({ worker }) => worker)).toEqual(["asr", "recorder"]);
+    expect(await route.readiness!()).toEqual({ ready: true });
+    await shutdown();
+  });
+
+  it("answers HTTP 200 on HttpHost /readyz while voice model packages are not installed", async () => {
+    const host = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    const children: Worker[] = [];
+    let nextPort = 42_000;
+    const neverInstalled = new Promise<void>(() => {});
+    const service = await startVoiceService({
+      logger: { log: vi.fn() } as unknown as JsonLogger,
+      http: host,
+      environment,
+      fetch: vi.fn(async () => Response.json({ local_asr_enabled: true })),
+      modelsInstalled: () => false,
+      installModels: () => neverInstalled,
+      probeWorker: async () => false,
+      allocatePort: async () => nextPort++,
+      spawnWorker: () => {
+        const child = new Worker();
+        children.push(child);
+        return child as unknown as ChildProcess;
+      },
+    });
+    host.finishStartup();
+    try {
+      await service.reconcile();
+      const readyz = await fetch(`${host.url}/readyz`);
+      expect(readyz.status).toBe(200);
+      expect(await readyz.json()).toEqual({ status: "ok" });
+    } finally {
+      const stopped = service.stop();
+      for (const child of children) child.emit("exit", 0, null);
+      await stopped;
+      await host.close();
+    }
+  });
+
+  it("backs off instead of spinning when installModels resolves without installing the package", async () => {
+    const installModels = vi.fn(async () => undefined);
+    const { spawned, route, shutdown } = await harness({
+      keys: { xai_api_key: XAI },
+      modelsInstalled: () => false,
+      installModels,
+    });
+
+    expect(spawned).toHaveLength(0);
+    // One eager startup prefetch plus one worker-start attempt before backoff.
+    expect(installModels).toHaveBeenCalledTimes(2);
+    expect(await route.readiness!()).toEqual({ ready: true });
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(installModels).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(installModels).toHaveBeenCalledTimes(3);
+    expect(spawned).toHaveLength(0);
+    await shutdown();
+  });
 });

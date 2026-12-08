@@ -196,6 +196,253 @@ describe("isAllowedByokUrl", () => {
 });
 
 describe("BYOK daemon model-source integration", () => {
+  it("surfaces plain-text stderr when listByokModels and checkByokEndpoint receive no JSON on stdout", async () => {
+    const home = await makeHome();
+    const runDaemon = vi.fn(async () => ({
+      code: 1,
+      stdout: "",
+      stderr:
+        "warning: noisy line\nerror: Runtime state has a foreign or unreadable owner\n",
+    }));
+    await expect(
+      listByokModels(
+        home,
+        {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+        },
+        new AbortController().signal,
+        { runDaemon },
+      ),
+    ).rejects.toMatchObject({
+      code: "LOCALMODELS_STATE_OWNER_UNSAFE",
+    });
+
+    await expect(
+      checkByokEndpoint(
+        home,
+        {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+          modelId: "test-model",
+        },
+        new AbortController().signal,
+        { runDaemon },
+      ),
+    ).rejects.toMatchObject({
+      code: "LOCALMODELS_STATE_OWNER_UNSAFE",
+    });
+  });
+
+  it("prefers structured JSON error message over stderr and falls back when JSON has no message or streams are empty", async () => {
+    const home = await makeHome();
+    const structured = vi.fn(async () => ({
+      code: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        code: "INVALID_KEY",
+        message: "Structured error wins",
+      }),
+      stderr: "stderr noise should not override\n",
+    }));
+    await expect(
+      listByokModels(
+        home,
+        {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+        },
+        new AbortController().signal,
+        { runDaemon: structured },
+      ),
+    ).rejects.toMatchObject({
+      code: "INVALID_KEY",
+      message: "Structured error wins",
+    });
+
+    const jsonWithoutMessage = vi.fn(async () => ({
+      code: 1,
+      stdout: JSON.stringify({ ok: false }),
+      stderr: "stderr noise\n",
+    }));
+    await expect(
+      listByokModels(
+        home,
+        {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+        },
+        new AbortController().signal,
+        { runDaemon: jsonWithoutMessage },
+      ),
+    ).rejects.toMatchObject({
+      code: "BYOK_MODELS_FAILED",
+      message:
+        "Could not list the endpoint's models. Check the URL, API key and network.",
+    });
+
+    const emptyBoth = vi.fn(async () => ({
+      code: 1,
+      stdout: "",
+      stderr: "   \n  ",
+    }));
+    await expect(
+      listByokModels(
+        home,
+        {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+        },
+        new AbortController().signal,
+        { runDaemon: emptyBoth },
+      ),
+    ).rejects.toMatchObject({
+      code: "BYOK_MODELS_FAILED",
+      message:
+        "Could not list the endpoint's models. Check the URL, API key and network.",
+    });
+  });
+
+  it("redacts secrets from stderr before surfacing endpoint or source-apply failures", async () => {
+    const home = await makeHome();
+    const runDaemon = vi.fn(async () => ({
+      code: 1,
+      stdout: "",
+      stderr:
+        "error: proxy https://user:secretpass@proxy.local:8080 rejected custom-secret-key-999\r\n",
+    }));
+    const listError = await listByokModels(
+      home,
+      {
+        baseUrl: "https://api.example.com",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+        apiKey: "custom-secret-key-999",
+      },
+      new AbortController().signal,
+      { runDaemon },
+    ).catch((error: unknown) => error);
+    expect(listError).toMatchObject({ code: "BYOK_MODELS_FAILED" });
+    expect((listError as Error).message).toContain("rejected");
+    expect((listError as Error).message).toContain("[REDACTED]");
+    expect((listError as Error).message).not.toContain("custom-secret-key-999");
+    expect((listError as Error).message).not.toContain("secretpass");
+
+    const applyFailed = await applyNativeSource(
+      home,
+      "local",
+      "pi",
+      { signal: new AbortController().signal },
+      { runDaemon },
+    );
+    expect(applyFailed?.state).toBe("failed");
+    expect(applyFailed?.message).toContain("rejected");
+    expect(applyFailed?.message).not.toContain("secretpass");
+
+    const byokApplyFailed = await prepareByokRuntime(
+      {
+        baseUrl: "https://api.anthropic.com",
+        path: "/v1",
+        endpoint: "/messages",
+        protocol: "anthropic",
+        apiKey: "apply-secret-token-777",
+        modelId: "claude-sonnet-4-6",
+        runtime: "claude",
+      },
+      {
+        home,
+        signal: new AbortController().signal,
+        onEvent: () => {},
+      },
+      {
+        prepareNative: async () => ({
+          code: 0,
+          state: "ready",
+          message: "ok",
+        }),
+        runDaemon: async () => ({
+          code: 1,
+          stdout: "",
+          stderr:
+            "error: proxy https://user:applypass@proxy.local rejected apply-secret-token-777\n",
+        }),
+      },
+    );
+    expect(byokApplyFailed).toMatchObject({
+      code: 1,
+      state: "failed",
+      details: { code: "BYOK_GATEWAY_FAILED" },
+    });
+    expect(byokApplyFailed.message).toContain("rejected");
+    expect(byokApplyFailed.message).toContain("[REDACTED]");
+    expect(byokApplyFailed.message).not.toContain("apply-secret-token-777");
+    expect(byokApplyFailed.message).not.toContain("applypass");
+  });
+
+  it("splits bare carriage-return progress stderr and redacts secrets crossing the 300-char cap", async () => {
+    const home = await makeHome();
+    await expect(
+      listByokModels(
+        home,
+        {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+        },
+        new AbortController().signal,
+        {
+          runDaemon: async () => ({
+            code: 1,
+            stdout: "",
+            stderr: "downloading 50%\rerror: failed",
+          }),
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: "BYOK_MODELS_FAILED",
+      message: "failed",
+    });
+
+    const boundarySecret = "sk-boundary-secret-9876543210";
+    const longStderr = `error: ${"x".repeat(288)}${boundarySecret}${"y".repeat(40)}`;
+    const truncatedError = await listByokModels(
+      home,
+      {
+        baseUrl: "https://api.example.com",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+        apiKey: boundarySecret,
+      },
+      new AbortController().signal,
+      {
+        runDaemon: async () => ({
+          code: 1,
+          stdout: "",
+          stderr: longStderr,
+        }),
+      },
+    ).catch((error: unknown) => error);
+    expect(truncatedError).toMatchObject({ code: "BYOK_MODELS_FAILED" });
+    const message = (truncatedError as Error).message;
+    expect(message).toHaveLength(300);
+    expect(message.endsWith("\u2026")).toBe(true);
+    expect(message).toContain("[REDACTED]");
+    expect(message).not.toContain("sk-boundary");
+  });
+
   it("passes BYOK secrets over stdin to daemon model-source check and never in argv", async () => {
     const home = await makeHome();
     const calls: { args: string[]; input?: string }[] = [];
@@ -1429,6 +1676,38 @@ describe("single-writer model-source.json delegation across model-source apply",
       expect.any(Object),
     );
     expect(resolveEnv).not.toHaveBeenCalled();
+  });
+
+  it("logs model-source apply context under stage runtime when the daemon call throws", async () => {
+    const home = await makeHome();
+    const events: { kind: string; stage?: string; message: string }[] = [];
+    const timeout = Object.assign(
+      new Error("Command produced no output for 240 s"),
+      { code: "COMMAND_TIMEOUT" },
+    );
+    await expect(
+      applyNativeSource(
+        home,
+        "subscription",
+        "codex",
+        {
+          signal: new AbortController().signal,
+          onEvent: (event) => events.push(event),
+        },
+        {
+          runDaemon: async () => {
+            throw timeout;
+          },
+        },
+      ),
+    ).rejects.toBe(timeout);
+    expect(events).toContainEqual({
+      kind: "log",
+      stage: "runtime",
+      message: expect.stringMatching(
+        /^model-source apply \(subscription\/codex\) failed after \d+\.\ds: Command produced no output for 240 s\n$/,
+      ),
+    });
   });
 });
 

@@ -25,18 +25,18 @@ const (
 	// OMLXLegacyBaseURLEnvKey is the shared fallback loopback URL override.
 	OMLXLegacyBaseURLEnvKey = "OMLX_BASE_URL"
 	// OMLXAPIKeyEnvKey supplies an optional bearer token for loopback oMLX requests.
-	OMLXAPIKeyEnvKey = "LINGER_OMLX_API_KEY"
+	OMLXAPIKeyEnvKey = "LINGER_OMLX_API_KEY" //nolint:gosec // G101: environment variable name, not a credential
 	// OMLXAPIKeyFileEnvKey supplies an optional 0600 file containing the oMLX bearer token.
-	OMLXAPIKeyFileEnvKey = "LINGER_OMLX_API_KEY_FILE"
+	OMLXAPIKeyFileEnvKey = "LINGER_OMLX_API_KEY_FILE" //nolint:gosec // G101: environment variable name, not a credential
 	// OMLXBinEnvKey overrides the oMLX CLI binary path for managed headless launches.
 	OMLXBinEnvKey = "LINGER_OMLX_BIN"
 	// OMLXAutoStartEnvKey controls managed headless launch ("true"/"1" forces start even with an empty model dir; "false"/"0" disables).
 	OMLXAutoStartEnvKey = "LINGER_OMLX_AUTO_START"
 	// OMLXMaxContextTokensEnvKey overrides the 24 GiB unified-memory context-window safety clamp.
-	OMLXMaxContextTokensEnvKey = "LINGER_OMLX_MAX_CONTEXT_TOKENS"
+	OMLXMaxContextTokensEnvKey = "LINGER_OMLX_MAX_CONTEXT_TOKENS" //nolint:gosec // G101: environment variable name, not a credential
 
 	omlxRuntimeDescriptorFilename = "omlx-runtime.json"
-	omlxManagedAPIKeyFilename     = "omlx-api-key"
+	omlxManagedAPIKeyFilename     = "omlx-api-key" //nolint:gosec // G101: filename constant, not a credential
 	omlxAppBundleCLIPath          = "/Applications/oMLX.app/Contents/MacOS/omlx-cli"
 	defaultOMLXAttachProbeTimeout = 300 * time.Millisecond
 	maxOMLXUserSettingsBytes      = 256 << 10

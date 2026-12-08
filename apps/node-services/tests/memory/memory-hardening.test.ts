@@ -457,8 +457,9 @@ describe("Session fact extraction & index hardening", () => {
       }),
       {
         begin: vi.fn(async () => {
-          throw new Error(
-            "db write failed Authorization: Bearer " + "sec" + "ret",
+          throw Object.assign(
+            new Error("db write failed Authorization: Bearer " + "sec" + "ret"),
+            { code: "23514" },
           );
         }),
       },

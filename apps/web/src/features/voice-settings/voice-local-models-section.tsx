@@ -222,15 +222,16 @@ export function VoiceLocalModelsSection({
   });
 
   const view = speechQuery.data;
+  const viewModels = Array.isArray(view?.models) ? view.models : [];
   const selectedModel = resolveSelectedSpeechModel(
-    view?.available ? view.models : [],
+    view?.available ? viewModels : [],
     settings.local_model_id,
     view?.config?.model_id,
   );
   const resolvedComputerName =
-    computerName ?? view?.computer.display_name ?? "";
+    computerName ?? view?.computer?.display_name ?? "";
   const isOffline =
-    computerOffline || (view ? view.computer.status === "offline" : false);
+    computerOffline || (view ? view.computer?.status === "offline" : false);
   const canAct = Boolean(computerId && view?.viewer_is_owner && !isOffline);
 
   const actionMutation = useMutation<
@@ -554,9 +555,9 @@ export function VoiceLocalModelsSection({
       settings.local_model_id ??
       undefined)
     : undefined;
-  const failedModel = view?.models.find((model) => model.id === failedModelId);
+  const failedModel = viewModels.find((model) => model.id === failedModelId);
   const alternativeModel = runtimeFailed
-    ? view?.models.find(
+    ? viewModels.find(
         (model) => model.id !== failedModelId && model.state === "idle",
       )
     : undefined;
@@ -670,7 +671,7 @@ export function VoiceLocalModelsSection({
     );
   }
 
-  if (isOffline && (!view || !view.available || view.models.length === 0)) {
+  if (isOffline && (!view || !view.available || viewModels.length === 0)) {
     return (
       <div className="space-y-3">
         {compactHeader}
@@ -738,7 +739,7 @@ export function VoiceLocalModelsSection({
     );
   }
 
-  const models = view?.models ?? [];
+  const models = viewModels;
   const showTopBar = Boolean(
     !compact &&
     view?.available &&
@@ -776,7 +777,7 @@ export function VoiceLocalModelsSection({
         </div>
       ) : null}
 
-      {isOffline && view?.models.length ? (
+      {isOffline && viewModels.length ? (
         <FormFeedback tone="warning">
           <RichMessage
             message={m.unavailableOfflineBody}
@@ -1448,7 +1449,7 @@ function RuntimeFailureCard({
             {t(m.actionSwitchToCloud)}
           </Button>
         ) : null}
-        <SaveDiagnosticsButton className="" />
+        <SaveDiagnosticsButton />
       </div>
     </div>
   );

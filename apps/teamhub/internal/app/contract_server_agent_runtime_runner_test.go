@@ -75,7 +75,6 @@ func TestConnectAgentRuntimeLocalComputerResultCarriesDeploymentFlags(t *testing
 }
 
 func TestRecordAgentRuntimeUsageTotalsRejectsEmptyUsage(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{agentRuntimeState: &agentruntimestate.Service{}}
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "usage-totals-test") })

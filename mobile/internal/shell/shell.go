@@ -24,6 +24,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/screens/connect"
 	"github.com/oldwinter/linger/mobile/internal/screens/library"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
+	"github.com/oldwinter/linger/mobile/internal/screens/pinnedcards"
 	"github.com/oldwinter/linger/mobile/internal/screens/quicktalk"
 	"github.com/oldwinter/linger/mobile/internal/screens/rooms"
 	"github.com/oldwinter/linger/mobile/internal/screens/settings"
@@ -56,6 +57,7 @@ type Shell struct {
 	voiceScr     *voiceScreen.Screen
 	briefingScr  *briefing.Screen
 	quickTalkScr *quicktalk.Screen
+	pinnedScr    *pinnedcards.Screen
 	systemDark   func() bool
 
 	mu             sync.Mutex
@@ -140,6 +142,8 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenEdgeAssistant:       s.OpenEdgeAssistant,
 		OnOpenDocument:            s.OpenLibraryDocument,
 		OnOpenRoutine:             s.OpenRoutine,
+		OnOpenPinnedCards:         s.OpenPinnedCards,
+		OnOpenWorkItem:            s.OpenWorkItem,
 		ShellHandlesOfflineBanner: true,
 	})
 	s.liveCtl = live.NewController(store, live.NavigationHooks{
@@ -149,11 +153,12 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenSettingsKey: func(kind, key string) {
 			s.OpenMoreRoute("/more/settings?focus=" + kind + "&key=" + key)
 		},
-		OnOpenTerminals:  s.OpenTerminals,
-		OnOpenWorkspaces: s.OpenWorkspaces,
-		OnOpenBriefing:   s.OpenBriefing,
-		OnAuthenticate:   s.authenticateBiometric,
-		ShowToast:        s.ShowToast,
+		OnOpenTerminals:           s.OpenTerminals,
+		OnOpenWorkspaces:          s.OpenWorkspaces,
+		OnOpenBriefing:            s.OpenBriefing,
+		OnAuthenticate:            s.authenticateBiometric,
+		ShowToast:                 s.ShowToast,
+		ShellHandlesOfflineBanner: true,
 	})
 	s.terminalsScr = terminals.New(terminals.Deps{
 		Store:           store,
@@ -183,13 +188,14 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnNotify:   store.Notify,
 	})
 	s.libraryScr = library.New(library.Deps{
-		Store:            store,
-		OnOpenRoom:       s.OpenRoom,
-		OnOpenWorkItem:   s.OpenWorkItem,
-		OnOpenPocketNote: s.OpenPocketNote,
-		OnOpenRoutine:    s.OpenRoutine,
-		ShowToast:        s.ShowToast,
-		OnNotify:         store.Notify,
+		Store:             store,
+		OnOpenRoom:        s.OpenRoom,
+		OnOpenWorkItem:    s.OpenWorkItem,
+		OnOpenPocketNote:  s.OpenPocketNote,
+		OnOpenRoutine:     s.OpenRoutine,
+		OnOpenPinnedCards: s.OpenPinnedCards,
+		ShowToast:         s.ShowToast,
+		OnNotify:          store.Notify,
 	})
 	s.settingsScr = settings.New(settings.Deps{
 		Store:         store,
@@ -238,6 +244,11 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenRoom: s.OpenRoom,
 		ShowToast:  s.ShowToast,
 	})
+	s.pinnedScr = pinnedcards.New(pinnedcards.Deps{
+		Store:      store,
+		OnOpenRoom: s.OpenRoom,
+		ShowToast:  s.ShowToastWithTone,
+	})
 	store.SetOnQuickAskFlushed(func(count int) {
 		if count > 0 {
 			s.ShowToast(i18n.Tf("quicktalk.toast_flushed", map[string]any{"count": count}))
@@ -280,6 +291,9 @@ func (s *Shell) Close() {
 	if s.libraryScr != nil {
 		s.libraryScr.Close()
 	}
+	if s.settingsScr != nil {
+		s.settingsScr.Close()
+	}
 	if s.voiceScr != nil {
 		s.voiceScr.Close()
 	}
@@ -288,6 +302,9 @@ func (s *Shell) Close() {
 	}
 	if s.quickTalkScr != nil {
 		s.quickTalkScr.Close()
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.Close()
 	}
 }
 
@@ -304,6 +321,9 @@ func (s *Shell) SetWindow(w *mygo.Window) {
 	s.roomsCtl.SetWindow(w)
 	if s.libraryScr != nil {
 		s.libraryScr.SetWindow(w)
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.SetWindow(w)
 	}
 }
 
@@ -387,6 +407,23 @@ func (s *Shell) BriefingScreen() *briefing.Screen { return s.briefingScr }
 
 // QuickTalkScreen returns the Pocket Handoff Quick-Talk intercom screen controller.
 func (s *Shell) QuickTalkScreen() *quicktalk.Screen { return s.quickTalkScr }
+
+// PinnedCardsScreen returns the Pinned Live Cards Wall screen controller.
+func (s *Shell) PinnedCardsScreen() *pinnedcards.Screen { return s.pinnedScr }
+
+// OpenPinnedCards presents the Pinned Live Cards Wall modal sheet, optionally
+// focusing widgetID when opened from a chat card or lingerx://widget/<id> deep link.
+func (s *Shell) OpenPinnedCards(widgetID string) {
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.MinimizeIfOpen()
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.Open(widgetID)
+	}
+}
 
 func (s *Shell) authenticateBiometric(ctx context.Context, reason string) error {
 	s.mu.Lock()
@@ -495,13 +532,20 @@ func (s *Shell) dispatchParsedDeepLink(link deeplink.Link) bool {
 		s.OpenBriefing()
 		return true
 	case deeplink.KindRoom:
-		s.OpenRoom(link.RoomID)
+		if link.MessageID != "" {
+			s.OpenRoomMessage(link.RoomID, link.MessageID)
+		} else {
+			s.OpenRoom(link.RoomID)
+		}
 		return true
 	case deeplink.KindTalk:
 		s.OpenQuickTalk(link.Utterance, link.Source)
 		return true
 	case deeplink.KindApproval:
 		s.OpenApprovalFocus(link.DecisionID, link.RoomID)
+		return true
+	case deeplink.KindWidget:
+		s.OpenPinnedCards(link.WidgetID)
 		return true
 	default:
 		return false
@@ -643,6 +687,18 @@ func (s *Shell) resetScreensForHostChange() {
 	if s.quickTalkScr != nil {
 		s.quickTalkScr.ResetForHostChange()
 	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.ResetForHostChange()
+	}
+	if s.libraryScr != nil {
+		s.libraryScr.ResetForHostChange()
+	}
+	if s.settingsScr != nil {
+		s.settingsScr.ResetPrivacyRouterForHostChange()
+	}
+	if s.roomsCtl != nil {
+		s.roomsCtl.ResetForHostChange()
+	}
 }
 
 // OpenRoom switches to Tab 1 and opens roomID.
@@ -650,6 +706,13 @@ func (s *Shell) OpenRoom(roomID string) {
 	s.stopLiveTelemetry()
 	s.stopTerminalAttach()
 	s.roomsCtl.OpenRoom(roomID)
+}
+
+// OpenRoomMessage switches to Tab 1, opens roomID, and focuses messageID.
+func (s *Shell) OpenRoomMessage(roomID, messageID string) {
+	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
+	s.roomsCtl.OpenRoomMessage(roomID, messageID)
 }
 
 // OpenWorkItem switches to Tab 3 Work > Issues and opens the work item detail sheet.
@@ -1117,6 +1180,9 @@ func (s *Shell) View(c *ui.Context) {
 		if s.quickTalkScr != nil {
 			s.quickTalkScr.ViewSheet(c, snap)
 		}
+		if s.pinnedScr != nil {
+			s.pinnedScr.View(c, snap)
+		}
 		s.viewHostSwitcherSheet(c, snap)
 		s.viewEdgeAssistantSheet(c, snap)
 		return
@@ -1141,6 +1207,9 @@ func (s *Shell) View(c *ui.Context) {
 	}
 	if s.quickTalkScr != nil {
 		s.quickTalkScr.ViewSheet(c, snap)
+	}
+	if s.pinnedScr != nil {
+		s.pinnedScr.View(c, snap)
 	}
 	s.viewHostSwitcherSheet(c, snap)
 	s.viewEdgeAssistantSheet(c, snap)
@@ -1342,10 +1411,44 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 	})
 }
 
+const (
+	tabIconWrapWidth  float32 = 48
+	tabIconWrapHeight float32 = 24
+	tabIconGlyphSize  float32 = 19
+)
+
+// tabBadgeRect computes the overlay badge pill rectangle anchored outward from
+// the upper-right shoulder of the centered tab icon so wide badges like "99+"
+// expand rightward instead of occluding the icon center, while leaving clean
+// vertical clearance inside the active tab capsule.
+func tabBadgeRect(iconWrap ui.Rect, badgeTxt string) ui.Rect {
+	cx := iconWrap.X + iconWrap.W/2
+	bw := float32(15)
+	bx := cx + 4.5
+	if len(badgeTxt) >= 2 {
+		bw = 19.5
+		bx = cx + 4
+	}
+	if len(badgeTxt) >= 3 {
+		bw = 23
+		bx = cx + 3.5
+	}
+	bh := float32(15)
+	by := iconWrap.Y - 1
+	return ui.Rect{X: bx, Y: by, W: bw, H: bh}
+}
+
+func tabBadgeFontSize(badgeTxt string) float32 {
+	if len(badgeTxt) >= 3 {
+		return 8
+	}
+	return 8.5
+}
+
 func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn theme.IconFunc, haloSurf ui.Color, active bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	iconWrap := ui.Row(c).Size(40, 22).Radius(11).Background(ui.Transparent).AlignItems(ui.Center).Justify(ui.Center)
+	iconWrap := ui.Row(c).Size(tabIconWrapWidth, tabIconWrapHeight).Radius(12).Background(ui.Transparent).AlignItems(ui.Center).Justify(ui.Center)
 	if item.Badge != "" {
 		badgeTxt := item.Badge
 		badgeBg := item.BadgeColor
@@ -1356,26 +1459,19 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 			badgeFg = ex.DockActivePill
 		}
 		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
-			bw := float32(15)
-			if len(badgeTxt) >= 2 {
-				bw = 20
+			br := tabBadgeRect(r, badgeTxt)
+			outer := ui.Rect{X: br.X - 1.5, Y: br.Y - 1.5, W: br.W + 3, H: br.H + 3}
+			p.Fill(outer, haloSurf, outer.H/2)
+			p.Fill(br, badgeBg, br.H/2)
+			fontSize := tabBadgeFontSize(badgeTxt)
+			tw, th := p.MeasureText(0, ui.Span{Text: badgeTxt, Size: fontSize})
+			tx := br.X + (br.W-tw)/2
+			if tx < br.X+1.5 {
+				tx = br.X + 1.5
 			}
-			if len(badgeTxt) >= 3 {
-				bw = 25
-			}
-			bh := float32(15)
-			bx := r.X + r.W - bw - 1
-			by := r.Y - 3
-			outer := ui.Rect{X: bx - 1.5, Y: by - 1.5, W: bw + 3, H: bh + 3}
-			p.Fill(outer, haloSurf, (bh+3)/2)
-			p.Fill(ui.Rect{X: bx, Y: by, W: bw, H: bh}, badgeBg, bh/2)
-			tw, th := p.MeasureText(0, ui.Span{Text: badgeTxt, Size: 8.5})
-			tx := bx + (bw-tw)/2
-			if tx < bx+2 {
-				tx = bx + 2
-			}
-			ty := by + (bh-th)/2
-			p.Text(tx, ty, badgeTxt, 8.5, badgeFg)
+			// Digits have no descender; nudge down 1pt for true optical centering.
+			ty := br.Y + (br.H-th)/2 + 1
+			p.Text(tx, ty, badgeTxt, fontSize, badgeFg)
 		})
 	} else if item.BadgeDot {
 		dotCol := item.BadgeColor
@@ -1384,14 +1480,15 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 		}
 		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			const dotSize = float32(7)
-			dx := r.X + r.W - dotSize - 1
-			dy := r.Y - 2
+			cx := r.X + r.W/2
+			dx := cx + 6
+			dy := r.Y
 			p.Fill(ui.Rect{X: dx - 1.5, Y: dy - 1.5, W: dotSize + 3, H: dotSize + 3}, haloSurf, (dotSize+3)/2)
 			p.Fill(ui.Rect{X: dx, Y: dy, W: dotSize, H: dotSize}, dotCol, dotSize/2)
 		})
 	}
 	iconWrap.Children(func() {
-		theme.IconBox(c, 19, iconCol, iconFn)
+		theme.IconBox(c, tabIconGlyphSize, iconCol, iconFn)
 	})
 }
 
@@ -1565,10 +1662,25 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 	padRight := float32(16)
 	padLeft := float32(18)
 	barGap := float32(8)
-	if tab == state.TabLive && m.Width > 0 && m.Width < 360 {
-		padRight = 8
-		padLeft = 10
+	compactLiveChip := false
+	dotOnlyLiveChip := false
+	if tab == state.TabLive && m.Width > 0 && m.Width <= 414 {
+		padRight = 10
+		padLeft = 14
 		barGap = 2
+		compactLiveChip = true
+		if titleSize > 20 {
+			titleSize = 20
+		}
+		if m.Width < 360 {
+			padRight = 8
+			padLeft = 10
+			barGap = 0
+			dotOnlyLiveChip = true
+			if titleSize > 18 {
+				titleSize = 18
+			}
+		}
 	}
 	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, padRight, padBottom, padLeft).Gap(barGap).Background(t.Background).
 		AlignItems(ui.Center).Justify(ui.SpaceBetween).Shrink(0)
@@ -1616,7 +1728,11 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 				s.OpenTerminals("")
 			}
 		}
-		components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenHostSwitcher)
+		if compactLiveChip {
+			components.ConnectionHealthChipCompact(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenHostSwitcher, dotOnlyLiveChip)
+		} else {
+			components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenHostSwitcher)
+		}
 	})
 }
 

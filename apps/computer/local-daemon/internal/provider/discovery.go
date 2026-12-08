@@ -36,6 +36,13 @@ type RuntimeDiagnostic struct {
 	// Internal provenance: only an authentication probe failure may be
 	// retried without rerunning version and protocol discovery.
 	authProbeFailed bool
+	// authProbeTimedOut marks a diagnostic failure caused by an inconclusive
+	// deadline exceeded timeout rather than a definite logout or exit error.
+	authProbeTimedOut bool
+	// authProbeDegraded records that a ready Runtime retained its cached ready
+	// state across one or more inconclusive probe timeouts while retrying with
+	// exponential backoff.
+	authProbeDegraded bool
 	// searchPath is the PATH this observation searched and executable the
 	// file it probed, so the monitor can notice an install or upgrade
 	// without a full discovery (changedInstallations).
@@ -60,6 +67,10 @@ type RuntimeModel struct {
 	Link string `json:"link,omitempty"`
 	// IsDefault marks the model the Runtime runs when none is selected.
 	IsDefault bool `json:"is_default,omitempty"`
+	// Concurrency is an explicitly configured or statically probed maximum
+	// concurrent request limit (for example from BYOK settings or private
+	// llama.cpp /props); zero when automatic.
+	Concurrency int `json:"concurrency,omitempty"`
 	// resolved is the concrete model an alias runs, which a gateway lists.
 	resolved string
 }
@@ -332,21 +343,23 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Runtime version could not be verified"), true
 	}
 	// A cold --version process may exhaust its attempt under startup load.
-	// Protocol/authentication still receive their own bounded phase afterward.
-	probe, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
+	// Protocol handshake and authentication each receive their own bounded
+	// phase inside the enclosing candidate walk deadline so a slow handshake
+	// does not starve the authentication probe.
 	environment := options.Environment
 	if kind == "codex" {
 		// Discovery lists models, so its home reuses a Context's catalog
 		// instead of fetching it on every refresh.
-		prepared, release, err := localworkspace.CodexProbeEnvironment(probe, environment, version, codexProbeModelsCache(options.RuntimeHomeRoot), options.TempBase)
+		prepCtx, prepCancel := context.WithTimeout(ctx, budget)
+		prepared, release, err := localworkspace.CodexProbeEnvironment(prepCtx, environment, version, codexProbeModelsCache(options.RuntimeHomeRoot), options.TempBase)
+		prepCancel()
 		if err != nil {
 			return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Codex diagnostic home could not be prepared"), false
 		}
 		defer release()
 		environment = prepared
 	}
-	outcome := probeRuntime(probe, kind, candidate.canonical, environment, budget, probeOptions{
+	outcome := probeRuntime(ctx, kind, candidate.canonical, environment, budget, probeOptions{
 		runtimeHomeRoot:               options.RuntimeHomeRoot,
 		tempBase:                      options.TempBase,
 		skipModelCatalog:              options.SkipModelCatalog,
@@ -354,6 +367,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	})
 	observation.Status = outcome.Status
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
+	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	if outcome.Status != "ready" {
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}
@@ -536,6 +550,11 @@ const (
 // reports, as the Runner Gateway schema bounds it.
 const MaxRuntimeModelContextWindow = maxModelContextWindow
 
+// MaxRuntimeModelConcurrency is the largest explicit or statically probed
+// concurrency limit a catalog model reports, as the Runner Gateway schema
+// bounds it.
+const MaxRuntimeModelConcurrency = 32
+
 // ValidRuntimeModel reports whether model has the shape normalizeRuntimeModels
 // gives every catalog entry, which the Runner Gateway schema accepts: an ID
 // and a label within the bound, known and distinct reasoning efforts with
@@ -556,6 +575,9 @@ func ValidRuntimeModel(model RuntimeModel) bool {
 		return false
 	}
 	if model.ContextWindow < 0 || model.ContextWindow > maxModelContextWindow {
+		return false
+	}
+	if model.Concurrency < 0 || model.Concurrency > MaxRuntimeModelConcurrency {
 		return false
 	}
 	return model.Link == "" || model.Link == linkAPI || model.Link == linkSubscription
@@ -619,6 +641,34 @@ func FilterLegacyReasoningEfforts(observations []RuntimeDiagnostic) ([]RuntimeDi
 		return observations, false
 	}
 	return filtered, true
+}
+
+// StripRuntimeModelConcurrency returns a copy of observations with every
+// model's explicit concurrency cleared to zero so older Agent Services that do
+// not accept RuntimeModel.concurrency can decode the frame, and reports whether
+// anything was stripped.
+func StripRuntimeModelConcurrency(observations []RuntimeDiagnostic) ([]RuntimeDiagnostic, bool) {
+	changed := false
+	stripped := make([]RuntimeDiagnostic, len(observations))
+	for i, diagnostic := range observations {
+		stripped[i] = diagnostic
+		if diagnostic.Models == nil {
+			continue
+		}
+		models := make([]RuntimeModel, len(diagnostic.Models))
+		for j, model := range diagnostic.Models {
+			models[j] = model
+			if model.Concurrency != 0 {
+				models[j].Concurrency = 0
+				changed = true
+			}
+		}
+		stripped[i].Models = models
+	}
+	if !changed {
+		return observations, false
+	}
+	return stripped, true
 }
 func truncateRunes(value string, limit int) string {
 	characters := []rune(value)

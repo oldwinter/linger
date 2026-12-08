@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -336,10 +337,11 @@ func MaskToken(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	if len(trimmed) <= 10 {
+	runes := []rune(trimmed)
+	if len(runes) <= 10 {
 		return "••••"
 	}
-	return trimmed[:4] + "…" + trimmed[len(trimmed)-4:]
+	return string(runes[:4]) + "…" + string(runes[len(runes)-4:])
 }
 
 // MapPushLanguage maps a mobile UI locale string onto Push Service alert languages.
@@ -416,7 +418,7 @@ type Options struct {
 func NewManager(opts Options) *Manager {
 	prov := opts.Provider
 	if prov == nil {
-		prov = MyGoProvider{}
+		prov = defaultProvider()
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
@@ -929,13 +931,33 @@ func parsePushServiceError(statusCode int, raw []byte) *api.APIError {
 		envelope.Error.StatusCode = statusCode
 		return envelope.Error
 	}
-	msg := strings.TrimSpace(string(raw))
-	if len(msg) > 240 {
-		msg = msg[:240]
-	}
+	msg := truncateUTF8Bytes(strings.TrimSpace(string(raw)), 240)
 	return &api.APIError{
 		StatusCode: statusCode,
 		Code:       http.StatusText(statusCode),
 		Message:    msg,
 	}
+}
+
+// truncateUTF8Bytes returns the longest valid UTF-8 prefix of s whose byte
+// length does not exceed maxBytes, stopping cleanly on a rune boundary.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		n := utf8.RuneLen(r)
+		if i+n > maxBytes {
+			break
+		}
+		end = i + n
+	}
+	return s[:end]
 }

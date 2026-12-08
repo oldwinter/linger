@@ -1686,4 +1686,360 @@ describe("BundleUpdaterModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("logs structured URL/status/category diagnostics, escalates after 3 consecutive failures, suppresses duplicate warnings, and reports recovery", async () => {
+    const home = await makeTempDir("linger-updater-diag-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://releases.example.com/linger",
+      updateChannel: "stable",
+      installId: "diag-test",
+    });
+    let mode: "timeout" | "opaque_redirect" | "http_403" | "not_found" =
+      "timeout";
+    const warnings: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const errors: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const infos: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.3.7",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      failureEscalationThreshold: 3,
+      fetch: async () => {
+        if (mode === "timeout") {
+          throw new DOMException(
+            "The operation was aborted due to timeout",
+            "TimeoutError",
+          );
+        }
+        if (mode === "opaque_redirect") {
+          return {
+            type: "opaqueredirect",
+            status: 0,
+            ok: false,
+            url: "",
+            headers: new Headers(),
+            body: null,
+          } as unknown as Response;
+        }
+        if (mode === "http_403") {
+          return new Response("forbidden", { status: 403 });
+        }
+        return new Response("missing", { status: 404 });
+      },
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      {
+        config,
+        log: {
+          info: (event, fields) => infos.push({ event, fields }),
+          warn: (event, fields) => warnings.push({ event, fields }),
+          error: (event, fields) => errors.push({ event, fields }),
+        },
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      await updater.check();
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toEqual({
+        event: "bundle_updater.check_failed",
+        fields: expect.objectContaining({
+          error: "The operation was aborted due to timeout",
+          error_category: "timeout",
+          url: "https://releases.example.com/linger/channels/stable/app-manifest.json",
+          host: "releases.example.com",
+          consecutive_failures: 1,
+          channel: "stable",
+        }),
+      });
+      expect(errors).toHaveLength(0);
+
+      await updater.check();
+      expect(errors).toHaveLength(0);
+
+      // 3rd consecutive timeout escalates once.
+      await updater.check();
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toEqual({
+        event: "bundle_updater.check_escalated",
+        fields: expect.objectContaining({
+          error_category: "timeout",
+          host: "releases.example.com",
+          consecutive_failures: 3,
+          threshold: 3,
+        }),
+      });
+      expect(updater.diagnostics()).toMatchObject({
+        consecutiveFailures: 3,
+        escalated: true,
+        lastErrorCategory: "timeout",
+        lastErrorHost: "releases.example.com",
+      });
+
+      // 4th identical timeout after escalation is suppressed (no duplicate warn/error spam).
+      const warnsBefore = warnings.length;
+      await updater.check();
+      expect(warnings).toHaveLength(warnsBefore);
+      expect(errors).toHaveLength(1);
+      expect(updater.diagnostics().suppressedFailures).toBe(1);
+
+      // Switching failure mode to opaque redirect classifies as redirect_blocked and re-escalates once.
+      mode = "opaque_redirect";
+      await updater.check();
+      expect(warnings.at(-1)?.fields).toMatchObject({
+        error_category: "redirect_blocked",
+        suppressed_failures: 1,
+      });
+      expect(errors).toHaveLength(2);
+      expect(errors[1]?.fields).toMatchObject({
+        error_category: "redirect_blocked",
+      });
+
+      // Switching to HTTP 403 captures http_status and http_403 category.
+      mode = "http_403";
+      await updater.check();
+      expect(warnings.at(-1)?.fields).toMatchObject({
+        error_category: "http_403",
+        http_status: 403,
+      });
+
+      // Recovery resets counters and logs bundle_updater.check_recovered.
+      mode = "not_found";
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "idle" });
+      expect(updater.diagnostics()).toEqual({
+        consecutiveFailures: 0,
+        suppressedFailures: 0,
+        escalated: false,
+      });
+      expect(infos).toContainEqual(
+        expect.objectContaining({
+          event: "bundle_updater.check_recovered",
+          fields: expect.objectContaining({ previous_failures: 6 }),
+        }),
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("defers initial automatic bundle check across the post-install cooldown window", async () => {
+    vi.useFakeTimers();
+    try {
+      const nowMs = Date.parse("2026-12-07T18:16:30.000Z");
+      const home = await makeTempDir("linger-updater-cooldown-");
+      const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+      const config = new ConfigStore(path.join(home, "config.json"), {
+        updateFeedUrl: "https://releases.example.com/linger",
+        updateChannel: "stable",
+        lastUpdateInstall: {
+          version: "0.3.6",
+          installedAt: "2026-12-07T18:16:00.000Z",
+          forced: true,
+        },
+      });
+      let checks = 0;
+      const infos: Array<{ event: string; fields?: Record<string, unknown> }> =
+        [];
+      const updater = new BundleUpdaterModule({
+        shellVersion: "0.3.6",
+        target: "darwin-arm64",
+        enabled: true,
+        checkDelayMs: 60_000,
+        updateCooldownMs: 10 * 60_000,
+        now: () => nowMs,
+        fetch: async () => {
+          checks += 1;
+          return new Response("missing", { status: 404 });
+        },
+      });
+      const host = new ModuleHost(
+        [
+          {
+            name: "Config",
+            dependsOn: [],
+            start: async () => {},
+            stop: async () => {},
+          },
+          store,
+          updater,
+        ],
+        {
+          config,
+          log: {
+            info: (event, fields) => infos.push({ event, fields }),
+            warn: () => {},
+            error: () => {},
+          },
+          bus: new EventBus(),
+        },
+      );
+      await host.start();
+      try {
+        expect(infos).toContainEqual(
+          expect.objectContaining({
+            event: "bundle_updater.check_deferred_cooldown",
+            fields: expect.objectContaining({ last_version: "0.3.6" }),
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(9 * 60_000);
+        expect(checks).toBe(0);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(checks).toBeGreaterThan(0);
+      } finally {
+        await host.stop("quit");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves shell-required during periodic background polls without emitting transient checking", async () => {
+    const home = await makeTempDir("linger-poll-guard-home-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+    });
+    const dummyRef = {
+      artifactId: "x-111111111111",
+      format: "tar.zst" as const,
+      url: "https://cdn.example.com/x.tar.zst",
+      sha256: "a".repeat(64),
+      size: 10,
+    };
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.2.0",
+      appVersion: "0.2.0",
+      publishedAt: "2026-12-04T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.2.0",
+          inputHash: "1".repeat(64),
+          artifact: dummyRef,
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "2".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": dummyRef },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+    let manifestFetches = 0;
+    const bus = new EventBus();
+    const transitions: string[] = [];
+    bus.on("bundle.update_changed", (kind) => transitions.push(kind));
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const updater = new BundleUpdaterModule({
+        shellVersion: "0.1.16",
+        target: "darwin-arm64",
+        checkDelayMs: 20,
+        checkIntervalMs: 40,
+        publicKey: publicPem,
+        fetch: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.endsWith(".sig")) {
+            return new Response(signed.sig, { status: 200 });
+          }
+          manifestFetches += 1;
+          return new Response(new Uint8Array(signed.bytes), { status: 200 });
+        },
+      });
+      const host = new ModuleHost(
+        [
+          {
+            name: "Config",
+            dependsOn: [],
+            start: async () => {},
+            stop: async () => {},
+          },
+          store,
+          updater,
+        ],
+        { config, log: noopLog, bus },
+      );
+      await host.start();
+      try {
+        // Initial delayed poll + two periodic interval polls, advanced
+        // deterministically so no background poll can overlap manual check().
+        await vi.advanceTimersByTimeAsync(20);
+        expect(updater.state()).toEqual({
+          kind: "shell-required",
+          version: "0.2.0",
+          minShellVersion: "0.2.0",
+        });
+        expect(manifestFetches).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(40);
+        expect(manifestFetches).toBe(2);
+
+        await vi.advanceTimersByTimeAsync(40);
+        expect(manifestFetches).toBe(3);
+
+        // Only the initial idle -> checking -> shell-required transitions ran;
+        // subsequent periodic polls did not flicker through `checking` or re-emit.
+        expect(transitions).toEqual(["checking", "shell-required"]);
+
+        // Explicit manual check() still shows checking feedback.
+        await updater.check();
+        expect(manifestFetches).toBe(4);
+        expect(transitions).toEqual([
+          "checking",
+          "shell-required",
+          "checking",
+          "shell-required",
+        ]);
+      } finally {
+        await host.stop("quit");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

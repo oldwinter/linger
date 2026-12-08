@@ -84,6 +84,10 @@ function computeRangeFromIso(preset: DateRangePreset): string | undefined {
   }
 }
 
+function safeArray<T>(value: readonly T[] | undefined | null): readonly T[] {
+  return Array.isArray(value) ? value : [];
+}
+
 function formatCapturedTime(iso: string, language: Language): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -155,15 +159,23 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
     screenRecallSearchQueryOptions(api, searchQuery),
   );
 
-  const { config, paused, pausedUntil, running, builtinProtections } = snapshot;
-  const records = searchResult.data?.items ?? snapshot.recentRecords;
+  const { config, paused, pausedUntil, running } = snapshot;
+  const builtinProtections = safeArray(snapshot.builtinProtections);
+  const blockedApps = safeArray(config.exclusions?.blockedApps);
+  const blockedTitlePatterns = safeArray(
+    config.exclusions?.blockedTitlePatterns,
+  );
+  const records = safeArray(searchResult.data?.items ?? snapshot.recentRecords);
   const totalMatches = searchResult.data?.total ?? records.length;
-  const availableApps =
-    searchResult.data?.availableApps ?? snapshot.availableApps;
-  const availableColors =
-    searchResult.data?.availableColors ?? snapshot.availableColors;
-  const availableTags =
-    searchResult.data?.availableTags ?? snapshot.availableTags;
+  const availableApps = safeArray(
+    searchResult.data?.availableApps ?? snapshot.availableApps,
+  );
+  const availableColors = safeArray(
+    searchResult.data?.availableColors ?? snapshot.availableColors,
+  );
+  const availableTags = safeArray(
+    searchResult.data?.availableTags ?? snapshot.availableTags,
+  );
 
   const hasFilters =
     queryText.trim().length > 0 ||
@@ -305,29 +317,31 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
         {/* Panic Controls & Retention TTL Bar */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3">
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              aria-pressed={paused}
-              loading={pauseRecall.isPending || resumeRecall.isPending}
-              onClick={() => {
-                setMutationError(null);
-                if (paused) {
-                  resumeRecall.mutate(undefined, {
-                    onError: reportMutationError,
-                  });
-                } else {
-                  pauseRecall.mutate(THIRTY_MINUTES_MS, {
-                    onError: reportMutationError,
-                  });
-                }
-              }}
-              size="compact"
-              tone="secondary"
-            >
-              {pauseRecall.isPending || resumeRecall.isPending ? null : (
-                <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
-              )}
-              {paused ? t(m.recallResume) : t(m.recallPause30m)}
-            </Button>
+            {config.enabled ? (
+              <Button
+                aria-pressed={paused}
+                loading={pauseRecall.isPending || resumeRecall.isPending}
+                onClick={() => {
+                  setMutationError(null);
+                  if (paused) {
+                    resumeRecall.mutate(undefined, {
+                      onError: reportMutationError,
+                    });
+                  } else {
+                    pauseRecall.mutate(THIRTY_MINUTES_MS, {
+                      onError: reportMutationError,
+                    });
+                  }
+                }}
+                size="compact"
+                tone="secondary"
+              >
+                {pauseRecall.isPending || resumeRecall.isPending ? null : (
+                  <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+                )}
+                {paused ? t(m.recallResume) : t(m.recallPause30m)}
+              </Button>
+            ) : null}
 
             <Button
               data-voice-risk="never"
@@ -346,36 +360,68 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             </Button>
           </div>
 
-          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-            <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-              <Icon icon={Clock01Icon} size={13} />
-              {t(m.recallRetentionLabel)}
-            </span>
-            <div className="w-full sm:w-60">
-              <Select
-                aria-label={t(m.recallRetentionLabel)}
-                disabled={updateConfig.isPending}
-                onValueChange={(value) => {
-                  const hours = Number(value);
-                  if (Number.isFinite(hours) && hours >= 0) {
-                    setMutationError(null);
-                    updateConfig.mutate(
-                      { rawFrameRetentionHours: hours },
-                      { onError: reportMutationError },
-                    );
-                  }
-                }}
-                value={String(config.rawFrameRetentionHours)}
-                variant="pill"
-              >
-                <SelectItem data-voice-risk="never" value="0">
-                  {t(m.retention0h)}
-                </SelectItem>
-                <SelectItem value="1">{t(m.retention1h)}</SelectItem>
-                <SelectItem value="6">{t(m.retention6h)}</SelectItem>
-                <SelectItem value="24">{t(m.retention24h)}</SelectItem>
-                <SelectItem value="72">{t(m.retention72h)}</SelectItem>
-              </Select>
+          <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                {t(m.recallIndexingModeLabel)}
+              </span>
+              <div className="w-full sm:w-64">
+                <Select
+                  aria-label={t(m.recallIndexingModeLabel)}
+                  disabled={updateConfig.isPending}
+                  onValueChange={(value) => {
+                    if (value === "native_ocr" || value === "local_vlm") {
+                      setMutationError(null);
+                      updateConfig.mutate(
+                        { indexingMode: value },
+                        { onError: reportMutationError },
+                      );
+                    }
+                  }}
+                  value={config.indexingMode ?? "native_ocr"}
+                  variant="pill"
+                >
+                  <SelectItem value="native_ocr">
+                    {t(m.indexingModeNativeOcr)}
+                  </SelectItem>
+                  <SelectItem value="local_vlm">
+                    {t(m.indexingModeLocalVlm)}
+                  </SelectItem>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                <Icon icon={Clock01Icon} size={13} />
+                {t(m.recallRetentionLabel)}
+              </span>
+              <div className="w-full sm:w-60">
+                <Select
+                  aria-label={t(m.recallRetentionLabel)}
+                  disabled={updateConfig.isPending}
+                  onValueChange={(value) => {
+                    const hours = Number(value);
+                    if (Number.isFinite(hours) && hours >= 0) {
+                      setMutationError(null);
+                      updateConfig.mutate(
+                        { rawFrameRetentionHours: hours },
+                        { onError: reportMutationError },
+                      );
+                    }
+                  }}
+                  value={String(config.rawFrameRetentionHours)}
+                  variant="pill"
+                >
+                  <SelectItem data-voice-risk="never" value="0">
+                    {t(m.retention0h)}
+                  </SelectItem>
+                  <SelectItem value="1">{t(m.retention1h)}</SelectItem>
+                  <SelectItem value="6">{t(m.retention6h)}</SelectItem>
+                  <SelectItem value="24">{t(m.retention24h)}</SelectItem>
+                  <SelectItem value="72">{t(m.retention72h)}</SelectItem>
+                </Select>
+              </div>
             </div>
           </div>
         </div>
@@ -555,10 +601,10 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                   </p>
                 ) : null}
 
-                {record.visual_tags.length > 0 ||
-                record.dominant_colors.length > 0 ? (
+                {safeArray(record.visual_tags).length > 0 ||
+                safeArray(record.dominant_colors).length > 0 ? (
                   <div className="mt-2 flex flex-wrap gap-1.5">
-                    {record.visual_tags.map((tag) => (
+                    {safeArray(record.visual_tags).map((tag) => (
                       <span
                         className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground"
                         key={`tag-${tag}`}
@@ -566,7 +612,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                         #{tag}
                       </span>
                     ))}
-                    {record.dominant_colors.map((color) => (
+                    {safeArray(record.dominant_colors).map((color) => (
                       <span
                         className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground"
                         key={`color-${color}`}
@@ -577,9 +623,9 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                   </div>
                 ) : null}
 
-                {record.urls.length > 0 ? (
+                {safeArray(record.urls).length > 0 ? (
                   <div className="mt-2 flex min-w-0 flex-wrap gap-2">
-                    {record.urls.map((url) => (
+                    {safeArray(record.urls).map((url) => (
                       <a
                         className="block max-w-full truncate text-xs text-app-link underline-offset-2 hover:underline"
                         href={url}
@@ -631,7 +677,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                   <span>{builtinProtectionLabel(item.id, item.label)}</span>
                 </div>
                 <p className="mt-1 text-[11px] text-muted-foreground">
-                  {item.examples.join(", ")}
+                  {safeArray(item.examples).join(", ")}
                 </p>
               </div>
             ))}
@@ -666,13 +712,13 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
               {t(m.privacyAdd)}
             </Button>
           </form>
-          {config.exclusions.blockedApps.length === 0 ? (
+          {blockedApps.length === 0 ? (
             <p className="text-xs text-muted-foreground">
               {t(m.privacyNoBlockedApps)}
             </p>
           ) : (
             <div className="flex flex-wrap gap-1.5">
-              {config.exclusions.blockedApps.map((appName) => (
+              {blockedApps.map((appName) => (
                 <span
                   className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs text-foreground"
                   key={appName}
@@ -727,13 +773,13 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
               {t(m.privacyAdd)}
             </Button>
           </form>
-          {config.exclusions.blockedTitlePatterns.length === 0 ? (
+          {blockedTitlePatterns.length === 0 ? (
             <p className="text-xs text-muted-foreground">
               {t(m.privacyNoBlockedPatterns)}
             </p>
           ) : (
             <div className="flex flex-wrap gap-1.5">
-              {config.exclusions.blockedTitlePatterns.map((pattern) => (
+              {blockedTitlePatterns.map((pattern) => (
                 <span
                   className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 font-mono text-xs text-foreground"
                   key={pattern}

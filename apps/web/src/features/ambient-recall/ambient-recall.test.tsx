@@ -144,8 +144,9 @@ function createFakeAmbientRecallApi(options?: {
       visualDeltaThreshold: 0.12,
       rawFrameRetentionHours: 24,
       maxRecords: 2_000,
-      localVlmUrl: "http://127.0.0.1:11434/v1/chat/completions",
-      localVlmModelId: "qwen2.5vl:3b",
+      indexingMode: "native_ocr",
+      localVlmUrl: "http://127.0.0.1:8000/v1/chat/completions",
+      localVlmModelId: "auto",
       localOcrUrl: null,
       inferenceTimeoutMs: 15_000,
       exclusions: {
@@ -649,9 +650,26 @@ describe("AmbientRecallPage", () => {
     expect(
       await screen.findByText("24/7 Local Ambient Sentinel"),
     ).toBeVisible();
+    expect(
+      document.querySelector('[data-sentinel-preview-notice="true"]'),
+    ).not.toBeNull();
 
     fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
     expect(await screen.findByText("100% Local Screen Recall")).toBeVisible();
+
+    // Switch indexing engine from zero-GPU native OCR to experimental Local VLM.
+    const engineSelect = screen.getByRole("combobox", {
+      name: "Indexing engine",
+    });
+    fireEvent.click(engineSelect);
+    const vlmOption = await screen.findByRole("option", {
+      name: "Local VLM (Experimental · Uses GPU)",
+    });
+    fireEvent.click(vlmOption);
+
+    await waitFor(() => {
+      expect(getRecallState().config.indexingMode).toBe("local_vlm");
+    });
 
     // Open Raw-frame retention TTL select and choose 0h immediate purge.
     const ttlSelect = screen.getByRole("combobox", {
@@ -865,7 +883,7 @@ describe("AmbientRecallPage", () => {
     });
   });
 
-  it("wraps sentinel and recall toggle switches in accessible touch targets and aligns zh-CN My Rules heading", async () => {
+  it("wraps sentinel and recall toggle switches in accessible touch targets and uses a distinct Local Trigger Rules heading", async () => {
     const { api } = createFakeAmbientRecallApi({
       sentinelEnabled: true,
       recallEnabled: true,
@@ -879,6 +897,10 @@ describe("AmbientRecallPage", () => {
       expect(toggle).not.toHaveClass("h-5", "w-9");
     }
 
+    expect(
+      screen.getByRole("heading", { name: "Local Trigger Rules" }),
+    ).toBeVisible();
+
     fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
     const recallSwitch = await screen.findByRole("switch", {
       name: "Enable Local Screen Recall",
@@ -891,7 +913,76 @@ describe("AmbientRecallPage", () => {
     );
     expect(recallSwitch).not.toHaveClass("h-5", "w-9");
 
-    expect(zhCN.ambientRecall.rulesHeading).toContain(zhCN.settings.myRules);
+    // Distinct from Settings > My Rules so navigation labels do not collide.
+    expect(zhCN.ambientRecall.rulesHeading).not.toContain(
+      zhCN.settings.myRules,
+    );
     expect(zhCN.ambientRecall.rulesHeading).not.toContain("My Rules");
+    expect(zhCN.ambientRecall.rulesHeading).toBe(
+      "\u672c\u673a\u89e6\u53d1\u89c4\u5219",
+    );
+  });
+
+  it("hides Pause 30m when Screen Recall is off and reveals it once enabled", async () => {
+    const { api } = createFakeAmbientRecallApi({
+      sentinelEnabled: false,
+      recallEnabled: false,
+    });
+    renderPage({ api, initialTab: "screen-recall" });
+
+    const recallSwitch = await screen.findByRole("switch", {
+      name: "Enable Local Screen Recall",
+    });
+    expect(recallSwitch).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByRole("button", { name: "Pause 30m" })).toBeNull();
+
+    fireEvent.click(recallSwitch);
+    expect(
+      await screen.findByRole("button", { name: "Pause 30m" }),
+    ).toBeVisible();
+  });
+
+  it("renders Screen Recall safely when a partial desktop snapshot omits optional arrays", async () => {
+    const { api } = createFakeAmbientRecallApi({ recallEnabled: true });
+    const partialApi: AmbientRecallApi = {
+      ...api,
+      screenRecall: {
+        ...api.screenRecall,
+        getSnapshot: async () => {
+          const base = await api.screenRecall.getSnapshot();
+          return {
+            ...base,
+            config: {
+              ...base.config,
+              exclusions: {} as ScreenRecallSnapshot["config"]["exclusions"],
+            },
+            builtinProtections:
+              undefined as unknown as ScreenRecallSnapshot["builtinProtections"],
+            recentRecords: [
+              {
+                ...base.recentRecords[0]!,
+                visual_tags: undefined as unknown as readonly string[],
+                dominant_colors: undefined as unknown as readonly string[],
+                urls: undefined as unknown as readonly string[],
+              },
+            ],
+            availableApps: undefined as unknown as readonly string[],
+            availableColors: undefined as unknown as readonly string[],
+            availableTags: undefined as unknown as readonly string[],
+          };
+        },
+        search: async () => ({
+          items: undefined as unknown as readonly RecallRecord[],
+          total: 0,
+          availableApps: undefined as unknown as readonly string[],
+          availableColors: undefined as unknown as readonly string[],
+          availableTags: undefined as unknown as readonly string[],
+        }),
+      },
+    };
+
+    renderPage({ api: partialApi, initialTab: "screen-recall" });
+    expect(await screen.findByText("100% Local Screen Recall")).toBeVisible();
+    expect(screen.getByText("No custom blocked apps added.")).toBeVisible();
   });
 });

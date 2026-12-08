@@ -115,10 +115,17 @@ func TestGatewayKeysAndCapabilityPrefixURLRedaction(t *testing.T) {
 		input, expected string
 	}{
 		{`{"gateway_key":"gw-secret-value","magpie_key":"mp-secret-value"}`, `{"gateway_key":"[REDACTED]","magpie_key":"[REDACTED]"}`},
-		{`CUSTOM_GATEWAY_KEY=secret123 custom-magpie-key=secret456 ok=1`, `CUSTOM_GATEWAY_KEY=[REDACTED] custom-magpie-key=[REDACTED] ok=1`},
+		{`{"caller_key":"magpie-lingerx-bot1","callerkey":"magpie-lingerx-bot2"}`, `{"caller_key":"[REDACTED]","callerkey":"[REDACTED]"}`},
+		{`CUSTOM_GATEWAY_KEY=secret123 custom-magpie-key=secret456 MY_CALLER_KEY=secret789 ok=1`, `CUSTOM_GATEWAY_KEY=[REDACTED] custom-magpie-key=[REDACTED] MY_CALLER_KEY=[REDACTED] ok=1`},
 		{"http://127.0.0.1:54321/p/" + capHex + "/v1/chat/completions", "http://127.0.0.1:54321/p/[REDACTED]/v1/chat/completions"},
 		{"ANTHROPIC_BASE_URL=http://127.0.0.1:54321/p/" + capHex, "ANTHROPIC_BASE_URL=http://127.0.0.1:54321/p/[REDACTED]"},
+		{`\"http://127.0.0.1:54321/p/` + capHex + `\"`, `\"http://127.0.0.1:54321/p/[REDACTED]\"`},
+		{"`http://127.0.0.1:54321/p/" + capHex + "`", "`http://127.0.0.1:54321/p/[REDACTED]`"},
+		{"url=http://127.0.0.1:54321/p/" + capHex + "&next=1", "url=http://127.0.0.1:54321/p/[REDACTED]&next=1"},
+		{"see http://127.0.0.1:54321/p/" + capHex + ".", "see http://127.0.0.1:54321/p/[REDACTED]."},
 		{"error dialing /p/" + strings.Repeat("ef", 16) + "/v1/messages?x=1", "error dialing /p/[REDACTED]/v1/messages?x=1"},
+		// Non-hex continuation chars in [A-Za-z0-9_-] must not partially redact a longer identifier.
+		{"https://example.test/p/" + strings.Repeat("ab", 8) + "xyz/home", "https://example.test/p/" + strings.Repeat("ab", 8) + "xyz/home"},
 		// Benign short numeric/word segments stay readable.
 		{"https://example.test/p/12345/home", "https://example.test/p/12345/home"},
 		{"/p/shorthex/v1/models", "/p/shorthex/v1/models"},

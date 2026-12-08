@@ -1,18 +1,15 @@
 // Package i18n provides bilingual (English and Simplified Chinese) ICU MessageFormat
-// translation catalogs and CLDR formatting backed by github.com/egoist/mygo/i18n.
+// translation catalogs and date/duration formatting.
 package i18n
 
 import (
 	"embed"
-	"io/fs"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	mygoi18n "github.com/egoist/mygo/i18n"
-	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
 
@@ -30,23 +27,13 @@ type localeSnapshot struct {
 }
 
 var (
-	catalog       *mygoi18n.Catalog
 	stateMu       sync.Mutex
 	sysLocaleFunc func() string
 	currentState  atomic.Pointer[localeSnapshot]
 )
 
 func init() {
-	sub, err := fs.Sub(localesFS, "locales")
-	if err != nil {
-		panic(err)
-	}
-	cat, err := mygoi18n.NewCatalog(sub, LocaleEN)
-	if err != nil {
-		panic(err)
-	}
-	mygoi18n.Register(cat)
-	catalog = cat
+	initCatalogBackend()
 	currentState.Store(&localeSnapshot{
 		pref:   config.LanguageSystem,
 		active: LocaleEN,
@@ -66,11 +53,6 @@ func MyGoLocaleTarget(pref config.LanguagePreference) string {
 		return ""
 	}
 	return ResolveLocale(norm, "")
-}
-
-// Catalog returns the registered MyGo ICU catalog.
-func Catalog() *mygoi18n.Catalog {
-	return catalog
 }
 
 // NormalizeSystemLocale maps an OS/environment locale tag to a shipped catalog language.
@@ -162,24 +144,19 @@ func ActiveLocale() string {
 	return snap.active
 }
 
-// T formats a zero-argument key in the active locale (hitting MyGo's zero-alloc fast cache).
+// T formats a zero-argument key in the active locale.
 func T(key string) string {
-	return catalog.Format(ActiveLocale(), key, nil)
+	return formatCatalog(ActiveLocale(), key, nil)
 }
 
 // Tf formats an ICU MessageFormat key with arguments in the active locale.
 func Tf(key string, args map[string]any) string {
-	return catalog.Format(ActiveLocale(), key, args)
+	return formatCatalog(ActiveLocale(), key, args)
 }
 
 // Tp formats an ICU MessageFormat key for a specific locale (matching shipped languages).
 func Tp(locale, key string, args map[string]any) string {
-	return catalog.Format(NormalizeSystemLocale(locale), key, args)
-}
-
-// FormatDate formats a timestamp using CLDR rules in the active locale.
-func FormatDate(t time.Time, opts mygoi18n.DateOptions) string {
-	return mygoi18n.FormatDate(ActiveLocale(), t, opts)
+	return formatCatalog(NormalizeSystemLocale(locale), key, args)
 }
 
 // FormatDateTime formats a timestamp as localized short month/day and 24-hour time.
@@ -187,7 +164,7 @@ func FormatDateTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return mygoi18n.FormatDate(ActiveLocale(), t.Local(), mygoi18n.DateOptions{Skeleton: "MMMdHm"})
+	return formatDateSkeleton(ActiveLocale(), t.Local(), "MMMdHm")
 }
 
 // FormatDateTimeUTC formats a timestamp in UTC with a localized UTC suffix.
@@ -195,7 +172,7 @@ func FormatDateTimeUTC(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return mygoi18n.FormatDate(ActiveLocale(), t.UTC(), mygoi18n.DateOptions{Skeleton: "MMMdHm"}) + " " + T("time.utc_suffix")
+	return formatDateSkeleton(ActiveLocale(), t.UTC(), "MMMdHm") + " " + T("time.utc_suffix")
 }
 
 // FormatClockTime formats a timestamp's 24-hour clock time.
@@ -203,7 +180,7 @@ func FormatClockTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return mygoi18n.FormatDate(ActiveLocale(), t.Local(), mygoi18n.DateOptions{Skeleton: "Hm"})
+	return formatDateSkeleton(ActiveLocale(), t.Local(), "Hm")
 }
 
 // FormatRoomTime renders a concise room timestamp ("now", "5m", "2h", or localized month/day).
@@ -221,7 +198,7 @@ func FormatRoomTime(t time.Time) string {
 	if d < 24*time.Hour {
 		return Tf("time.hours_short", map[string]any{"count": int(d.Hours())})
 	}
-	return mygoi18n.FormatDate(ActiveLocale(), t.Local(), mygoi18n.DateOptions{Skeleton: "MMMd"})
+	return formatDateSkeleton(ActiveLocale(), t.Local(), "MMMd")
 }
 
 // FormatElapsed formats seconds into a compact elapsed string ("0s", "12s", "2m 5s", "2h 15m").

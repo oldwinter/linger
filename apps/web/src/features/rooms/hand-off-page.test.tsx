@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { HandOffPage } from "./hand-off-page";
 
@@ -110,6 +111,34 @@ it("matches the current actor by tenant and focuses the title field once loaded"
   ).not.toBeInTheDocument();
   expect(
     screen.getByRole("button", { name: "Hand it to Maya Chen" }),
+  ).toBeVisible();
+});
+
+it("shows a retryable alert instead of an empty candidate state when members fail to load", async () => {
+  const runtime = createTestTeamHubRuntime();
+  let failed = true;
+  runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => {
+    if (failed) {
+      return teamHubErrorResponse(503, "UNAVAILABLE", "Members unavailable");
+    }
+    return {
+      items: runtime.seed.membersByRoom.get("room-gtm-launch") ?? [],
+      page: { has_more: false },
+    };
+  });
+  renderPage(runtime, "/t/tenant-northstar/rooms/room-gtm-launch/hand-off");
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This room could not be opened.",
+  );
+  expect(
+    screen.queryByText("There is no one else here to hand work to."),
+  ).toBeNull();
+
+  failed = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(
+    await screen.findByRole("button", { name: "Hand it to Maya Chen" }),
   ).toBeVisible();
 });
 

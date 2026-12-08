@@ -186,14 +186,21 @@ export function formatMeetingWhen(
   });
 }
 
-/** The reader title of a meeting: its folder's start time, because the
- * meeting's own title is a generated recording ID. */
+/** The reader title of a meeting: its generated title when set, otherwise a localized start-time heading. */
 export function meetingTitle(
-  entry: Pick<TeamHubMemoryEntry, "path" | "title">,
+  entry: Pick<TeamHubMemoryEntry, "path" | "title"> & {
+    meeting?: Pick<NonNullable<TeamHubMemoryEntry["meeting"]>, "title">;
+  },
+  t: Translate = translate,
+  locale: string = formatLocale(),
 ) {
+  const generated = entry.meeting?.title?.trim();
+  if (generated) return generated;
   const when = meetingWhen(entry.path);
   return when
-    ? `Meeting · ${formatMeetingWhen(when.date, when.time)}`
+    ? t(m.meetingHeading, {
+        when: formatMeetingWhen(when.date, when.time, t, locale),
+      })
     : entry.title;
 }
 

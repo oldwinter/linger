@@ -83,7 +83,11 @@ export type ServiceFeature =
   | "local_models_forward_compat"
   | "local_speech_forward_compat"
   | "windows_git_bash"
-  | "local_models_kit_update";
+  | "local_models_kit_update"
+  | "local_models_kit_current_engines"
+  | "local_models_engine_upgrade"
+  | "byok_concurrency"
+  | "local_gateway_v1";
 export type JsonValue =
   | null
   | boolean
@@ -155,12 +159,19 @@ export type CapabilityComputerPermission = LocalSkillCommandIdentity & {
   kind: "computer_permission";
 };
 /**
- * Ask the Computer to act on its model library. The Computer answers at once with accepted or refused and supervises the localmodels job itself; progress and the outcome arrive as runner.local_models snapshots. refresh rereads the library and needs no model_id; every other action names one. unload_first is only for load.
+ * Ask the Computer to act on its model library. The Computer answers at once with accepted or refused and supervises the localmodels job itself; progress and the outcome arrive as runner.local_models snapshots. refresh rereads the library and needs no model_id; every other action names one. unload_first and force are only for load; upgrade_engine, defer_until_idle, and force_terminate are sent only to Computer 0.76.0 and later.
  */
 export type CapabilityLocalModelsExecute = LocalSkillCommandIdentity & {
   type: "execute";
   kind: "local_models";
-  action: "download" | "cancel" | "load" | "unload" | "remove" | "refresh";
+  action:
+    | "download"
+    | "cancel"
+    | "load"
+    | "unload"
+    | "remove"
+    | "refresh"
+    | "upgrade_engine";
   model_id?: LocalModelId;
   /**
    * @maxItems 64
@@ -170,6 +181,14 @@ export type CapabilityLocalModelsExecute = LocalSkillCommandIdentity & {
    * Only for load. Override the memory safety guard when the Computer allows forced loading.
    */
   force?: boolean;
+  /**
+   * Only for upgrade_engine. Defer the engine swap until active inference leases release on a loaded model.
+   */
+  defer_until_idle?: boolean;
+  /**
+   * Only for upgrade_engine. Start the engine swap immediately after TeamHub stops active Agent Runs.
+   */
+  force_terminate?: boolean;
 } & {
   [k: string]: unknown;
 };
@@ -333,7 +352,11 @@ export type LocalAiControlAction =
   | "update_policy"
   | "update_glossary"
   | "purge_vault"
-  | "submit_decision";
+  | "submit_decision"
+  | "local_gateway_status"
+  | "local_gateway_models"
+  | "local_gateway_takeover"
+  | "local_gateway_restore";
 /**
  * Pushes TeamHub's authoritative subscription account profile configuration to the Local Computer Daemon for atomic reconciliation.
  */
@@ -740,6 +763,15 @@ export type LocalModelRecommendationReason =
   | "long_context"
   | "best_quality_for_hardware"
   | "prefix_cache";
+/**
+ * Live in-place inference engine upgrade overlay managed by the Daemon while model.state preserves the model's underlying serving state.
+ */
+export type LocalModelEngineUpgradeState =
+  | "staging"
+  | "waiting_for_idle"
+  | "restarting"
+  | "rolled_back"
+  | "failed";
 export type LocalModelsKitUpdateState =
   | "idle"
   | "checking"
@@ -922,7 +954,14 @@ export type CapabilityComputerPermissionFailed = LocalSkillCommandIdentity & {
 export type CapabilityLocalModelsAccepted = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "local_models";
-  action: "download" | "cancel" | "load" | "unload" | "remove" | "refresh";
+  action:
+    | "download"
+    | "cancel"
+    | "load"
+    | "unload"
+    | "remove"
+    | "refresh"
+    | "upgrade_engine";
   model_id?: LocalModelId;
   outcome: "accepted";
 };
@@ -932,7 +971,14 @@ export type CapabilityLocalModelsAccepted = LocalSkillCommandIdentity & {
 export type CapabilityLocalModelsRefused = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "local_models";
-  action: "download" | "cancel" | "load" | "unload" | "remove" | "refresh";
+  action:
+    | "download"
+    | "cancel"
+    | "load"
+    | "unload"
+    | "remove"
+    | "refresh"
+    | "upgrade_engine";
   model_id?: LocalModelId;
   refusal: LocalModelActionRefusal;
   outcome: "refused";
@@ -962,7 +1008,9 @@ export type LocalModelActionRefusalCode =
   | "CANCELLED"
   | "UNKNOWN_ERROR"
   | "TOOL_NOT_INSTALLED"
-  | "TOOL_FAILED";
+  | "TOOL_FAILED"
+  | "ENGINE_UPGRADE_UNSUPPORTED"
+  | "MODEL_BUSY";
 /**
  * The Computer accepted the localmodels kit update action.
  */
@@ -1762,6 +1810,10 @@ export interface ByokConfigInput {
   api_key?: string;
   model_id?: string;
   context_window?: number;
+  /**
+   * Explicit maximum concurrent model requests; omitted uses automatic concurrency.
+   */
+  concurrency?: number;
   reuse_saved_key?: boolean;
 }
 /**
@@ -2131,6 +2183,10 @@ export interface RuntimeModel {
    * True for the model the Runtime runs when none is selected.
    */
   is_default?: boolean;
+  /**
+   * Explicitly configured or statically probed maximum concurrent model requests (for example from BYOK settings or private llama.cpp /props); sent only after the Agent Service declares byok_concurrency.
+   */
+  concurrency?: number;
 }
 export interface ManagedService {
   name: string;
@@ -2716,13 +2772,14 @@ export interface LocalModel {
    * Estimated single-stream decode speed on this host; absent when unknown. Sent only when runner.welcome service_features names local_models_catalog_v2.
    */
   estimated_tokens_per_second?: number;
+  engine_update?: LocalModelEngineUpdate;
 }
 export interface LocalModelAvailability {
   downloadable: boolean;
   reason?: LocalModelAvailabilityReason;
 }
 /**
- * Present only when downloadable is false.
+ * Why the model cannot be downloaded, or why a downloadable model cannot currently fit in memory (MEMORY_INSUFFICIENT).
  */
 export interface LocalModelAvailabilityReason {
   code:
@@ -3017,6 +3074,75 @@ export interface LocalModelBaselineComparison {
   context_delta_tokens: number;
 }
 /**
+ * Per-model inference engine drift and in-place upgrade state. Sent only when runner.welcome service_features names local_models_engine_upgrade.
+ */
+export interface LocalModelEngineUpdate {
+  available: boolean;
+  upgradeable: boolean;
+  installed_version?: string;
+  target_version?: string;
+  installed_label?: string;
+  target_label?: string;
+  /**
+   * Structured blocker code such as cuda_driver_update_required, unsupported_platform, glibc_too_old, missing_host_library, insufficient_disk, model_retired, or weights_changed.
+   */
+  blocked_reason?: string;
+  download_bytes?: NonNegativeInteger;
+  disk_delta_bytes?: number;
+  reuses_weights?: boolean;
+  requires_restart?: boolean;
+  release_notes?: string;
+  upgrade_state?: LocalModelEngineUpgradeState;
+  progress?: LocalModelDownloadProgress1;
+  error?: LocalModelError1;
+  deferred?: boolean;
+}
+export interface LocalModelDownloadProgress1 {
+  step: "download" | "verify";
+  done_bytes: NonNegativeInteger;
+  total_bytes: NonNegativeInteger;
+  bytes_per_second?: NonNegativeInteger;
+  /**
+   * Download source the kit is using. Sent only when runner.welcome service_features names local_models_download_source.
+   */
+  source?: string;
+}
+export interface LocalModelError1 {
+  code: LocalModelErrorCode;
+  /**
+   * Diagnostic text for display; never matched on.
+   */
+  detail?: string;
+  /**
+   * Why a GATEWAY_REGISTRATION_FAILED happened, from the failed job's error line. GATEWAY_HOME_NOT_PRIVATE: the local gateway's private folder at path has another owner.
+   */
+  cause?: "GATEWAY_HOME_NOT_PRIVATE";
+  /**
+   * The folder the cause names.
+   */
+  path?: string;
+  /**
+   * A place a model can live: gpu:<index>, system (RAM beside GPUs) or unified (RAM of a GPU-less or Apple silicon host).
+   */
+  pool?: string;
+  /**
+   * With LOAD_NO_ROOM.
+   */
+  need_bytes?: number;
+  /**
+   * With LOAD_NO_ROOM.
+   */
+  free_bytes?: number;
+  /**
+   * Minimum additional free memory needed to load even at the lowest posture rung.
+   */
+  shortfall_bytes?: number;
+  /**
+   * True when the owner may override admission with Load Anyway (--force).
+   */
+  can_force?: boolean;
+}
+/**
  * Present only when localmodels debug mode is active and the Agent Service declared local_models_diagnostics.
  */
 export interface LocalModelsDebugInfo {
@@ -3044,6 +3170,12 @@ export interface LocalModelsKitUpdateStatus {
   channel?: string;
   current_version?: string;
   current_origin?: LocalModelsKitOrigin;
+  /**
+   * Installed inference and voice runtime engine versions in the active localmodels kit. Sent only when runner.welcome service_features names local_models_kit_current_engines.
+   */
+  current_engines?: {
+    [k: string]: string;
+  };
   available_version?: string;
   available_engines?: {
     [k: string]: string;
@@ -3755,7 +3887,7 @@ export interface ModelSourceStatus {
   byok: ByokSummary;
 }
 /**
- * path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there.
+ * path and endpoint are sent only to an Agent Service that declares byok_endpoint, and are omitted when empty: a configured summary without them appends nothing there. concurrency is sent only to an Agent Service that declares byok_concurrency.
  */
 export interface ByokSummary {
   configured: boolean;
@@ -3765,6 +3897,10 @@ export interface ByokSummary {
   endpoint?: ByokUrlPath;
   model_id?: string;
   context_window?: number;
+  /**
+   * Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.
+   */
+  concurrency?: number;
   key_saved: boolean;
 }
 export interface ByokTestResult {
@@ -4087,7 +4223,7 @@ export interface ModelInvoked {
   runner_id: Id;
   invoke_id: Id;
   /**
-   * context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes; otherwise the Daemon downgrades them to failed and runtime_unavailable.
+   * context_too_long and unsupported are sent only after a runner.welcome whose service_features names model_invoke_outcomes (otherwise downgraded to failed and runtime_unavailable); rate_limited is sent only after a runner.welcome whose service_features names byok_concurrency (otherwise downgraded to failed).
    */
   outcome:
     | "completed"
@@ -4100,6 +4236,7 @@ export interface ModelInvoked {
     | "runtime_incompatible"
     | "context_too_long"
     | "unsupported"
+    | "rate_limited"
     | "failed";
   /**
    * The reply of a completed call. For a session call that timed_out, was output_limited or canceled, what the model had streamed so far, when anything.

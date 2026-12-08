@@ -50,7 +50,7 @@ import {
   renderRuntimeContinuationReminder,
 } from "../prompt/inbox-notification.js";
 import { runPriorities, RunPriority } from "../../model-tasks.js";
-import { runKind } from "./run-kind.js";
+import { allowsSteerDelivery, runKind } from "./run-kind.js";
 
 /** The Run's own agent in `agent.model_request`; a sub-agent logs its id. */
 const MAIN_AGENT = "main";
@@ -693,13 +693,16 @@ export class RunLoop {
     expectedSourceInboxId?: string,
   ): Promise<void> {
     const intent = this.#activeRunIntent;
-    // A chat does not wait for a Meta Run that has not reached its Runtime,
-    // first or after a yield: the Run goes back to the queue and the chat is
-    // claimed first. A Run the Provider already started is steered instead.
+    const steerAllowed = allowsSteerDelivery(messages);
+    // A chat with explicit steer does not wait for a Meta Run that has not
+    // reached its Runtime, first or after a yield: the Run goes back to the
+    // queue and the chat is claimed first. A queued conversation message never
+    // preempts or raises the active Run's priority.
     // Capture nextActivation synchronously before queuing on #trustedSteerTail
     // so an activation completing before apply() still resolves to it.
     const preempt =
       intent !== null &&
+      steerAllowed &&
       this.#isMetaChat(messages) &&
       expectedSourceInboxId !== undefined &&
       intent.priority.value > runPriorities.chat &&
@@ -708,7 +711,7 @@ export class RunLoop {
         : undefined;
     if (preempt) {
       preempt.intent.preemption.abort(new LocalRunPreemptedError());
-    } else {
+    } else if (steerAllowed) {
       // Raised before the steer waits for the Provider, so a Run still
       // waiting for its place waits as what the steer needs.
       intent?.priority.raise(
@@ -2406,6 +2409,10 @@ export class RunLoop {
     },
   ): Promise<void> {
     const intent = preempt?.intent ?? this.#activeRunIntent;
+    if (!allowsSteerDelivery(messages)) {
+      await this.#enqueueSteer(groupId, messages);
+      return;
+    }
     if (!intent) {
       await this.#enqueueSteer(groupId, messages);
       return;
@@ -2621,6 +2628,8 @@ export class RunLoop {
 }
 
 const DESKTOP_QUIT_STOP_TASKS_REASON = "desktop_quit_stop_tasks";
+const UPDATE_INSTALL_REASON = "update_install";
+const HOST_RESTART_REASON = "host_restart";
 
 interface StopTasksErrorCause {
   readonly code?: unknown;
@@ -2635,35 +2644,76 @@ function isDesktopQuitStopTasksError(error: unknown): boolean {
   return code === "cancelled" && message === DESKTOP_QUIT_STOP_TASKS_REASON;
 }
 
+function hostRestartOrUpdateReason(
+  error: unknown,
+): typeof UPDATE_INSTALL_REASON | typeof HOST_RESTART_REASON | undefined {
+  if (!(error instanceof ProviderRunInterruptedError)) return undefined;
+  const cause = error.cause;
+  if (typeof cause !== "object" || cause === null) return undefined;
+  const { code, message } = cause as StopTasksErrorCause;
+  if (
+    code === UPDATE_INSTALL_REASON ||
+    (code === "cancelled" && message === UPDATE_INSTALL_REASON)
+  ) {
+    return UPDATE_INSTALL_REASON;
+  }
+  if (
+    code === HOST_RESTART_REASON ||
+    (code === "cancelled" && message === HOST_RESTART_REASON)
+  ) {
+    return HOST_RESTART_REASON;
+  }
+  return undefined;
+}
+
 const failedRunTerminal = (
   error: unknown,
   signal: AbortSignal,
   runtimeType: RuntimeExecutionFailure["runtime_type"],
-) =>
-  error instanceof ProviderRunCleanupError
-    ? ({
-        type: "failed",
-        error: "Provider cancellation cleanup is unconfirmed",
-        failure: runFailure(
-          "cleanup_unconfirmed",
-          runtimeType,
-          error.cause instanceof Error
-            ? formatRuntimeFailureDetail(error.cause.message)
-            : undefined,
-        ),
-      } as const)
-    : signal.reason instanceof LocalRunCancellationRequestedError ||
-        signal.reason instanceof LocalRunStoppedError ||
-        isDesktopQuitStopTasksError(error)
-      ? ({ type: "canceled" } as const)
-      : ({
-          type: "failed",
-          failure: classifiedRunFailure(error, runtimeType),
-          error:
-            error instanceof ProviderRunInterruptedError
-              ? "process_interrupted"
-              : errorMessage(error),
-        } as const);
+) => {
+  if (error instanceof ProviderRunCleanupError) {
+    return {
+      type: "failed",
+      error: "Provider cancellation cleanup is unconfirmed",
+      failure: runFailure(
+        "cleanup_unconfirmed",
+        runtimeType,
+        error.cause instanceof Error
+          ? formatRuntimeFailureDetail(error.cause.message)
+          : undefined,
+      ),
+    } as const;
+  }
+  if (
+    signal.reason instanceof LocalRunCancellationRequestedError ||
+    signal.reason instanceof LocalRunStoppedError ||
+    isDesktopQuitStopTasksError(error)
+  ) {
+    return { type: "canceled" } as const;
+  }
+  const restartReason = hostRestartOrUpdateReason(error);
+  if (restartReason) {
+    return {
+      type: "failed",
+      error: restartReason,
+      failure: runFailure(
+        "interrupted",
+        runtimeType,
+        restartReason === UPDATE_INSTALL_REASON
+          ? "Interrupted by desktop update installation (reason=update_install); check progress and retry."
+          : "Interrupted by host restart (reason=host_restart); check progress and retry.",
+      ),
+    } as const;
+  }
+  return {
+    type: "failed",
+    failure: classifiedRunFailure(error, runtimeType),
+    error:
+      error instanceof ProviderRunInterruptedError
+        ? "process_interrupted"
+        : errorMessage(error),
+  } as const;
+};
 
 /**
  * Every failed Run names its cause for the Room. A Runtime failure keeps the

@@ -59,9 +59,14 @@ describe("carry a decision", () => {
     );
   });
 
-  it("offers rooms and leaves threads out", () => {
+  it("offers active rooms and leaves threads, archived rooms, and left rooms out", () => {
     const rooms = roomsThatCanReceive([
       room("thread", "A thread", "thread"),
+      {
+        ...room("archived", "Archived room"),
+        archived_at: "2026-11-02T00:00:00Z",
+      },
+      { ...room("left", "Left room"), participation: "left" },
       room("zeta", "zeta"),
       {
         ...room("codex", "Chat", "direct"),

@@ -640,6 +640,13 @@
         display: none;
       }
 
+      .secondary-actions {
+        margin-top: 10px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
       /* Progressive disclosure drawer (failed mode only) */
       .disclosure-wrap {
         width: 100%;
@@ -827,9 +834,11 @@
       }
 
       .editing .actions,
+      .editing .secondary-actions,
       .editing .code,
       .editing .countdown,
       [data-mode="setup"] .actions,
+      [data-mode="setup"] .secondary-actions,
       [data-mode="setup"] .countdown {
         display: none;
       }
@@ -889,13 +898,16 @@
 
       /* Mode visibility rules */
       [data-mode="updating"] .actions,
+      [data-mode="updating"] .secondary-actions,
       [data-mode="updating"] #reason,
       [data-mode="updating"] .code,
       [data-mode="updating"] .countdown,
       [data-mode="starting"] .actions,
+      [data-mode="starting"] .secondary-actions,
       [data-mode="starting"] .code,
       [data-mode="starting"] .countdown,
       [data-mode="failed"] #edit,
+      [data-mode="failed"] .secondary-actions,
       [data-mode="failed"] .code,
       [data-mode="failed"] .countdown {
         display: none;
@@ -1418,6 +1430,7 @@
         </div>
 
         <span class="countdown" id="countdown" aria-live="off"></span>
+        <div class="secondary-actions" id="secondary-actions" hidden></div>
 
         <div
           class="disclosure-wrap failed-only"
@@ -1635,8 +1648,17 @@
         !local && Boolean(server) && isLoopbackServer(server);
 
       let shellProgressTimer;
+      let reconnectTimer;
       let toastTimer;
       let retrying = false;
+
+      const stopReconnectCountdown = () => {
+        if (reconnectTimer !== undefined) {
+          clearInterval(reconnectTimer);
+          reconnectTimer = undefined;
+        }
+        $("countdown").textContent = "";
+      };
 
       const showToast = (message) => {
         const el = $("toast");
@@ -1657,6 +1679,7 @@
 
       const setRetryingUi = (active) => {
         retrying = active;
+        if (active) stopReconnectCountdown();
         $("stage").dataset.state = active ? "retrying" : "idle";
         const retryBtn = $("retry");
         retryBtn.disabled = active;
@@ -1669,6 +1692,7 @@
             ? t("restartLocalService")
             : t("tryAgain");
         $("send").hidden = active || !params.has("send");
+        $("secondary-actions").hidden = active || !localUnreachable;
       };
 
       const consumeRecentRetry = () => {
@@ -1848,6 +1872,11 @@
           $("reason").replaceChildren(...tSpans("localUnreachable", { host }));
           $("retry-label").textContent = t("restartLocalService");
           $("local-logs").hidden = false;
+          const editBtn = $("edit");
+          editBtn.className = "mini-btn";
+          const secondaryActions = $("secondary-actions");
+          secondaryActions.appendChild(editBtn);
+          secondaryActions.hidden = false;
         } else {
           $("reason").replaceChildren(...tSpans("unreachable", { host }));
         }
@@ -1869,12 +1898,14 @@
 
       const triggerRetry = () => {
         if (retrying) return;
+        stopReconnectCountdown();
         if (local === "failed" || localUnreachable) {
           if (local === "failed") setDisclosureOpen(false);
           setRetryingUi(true);
           markRetryStarted();
           postAction("app://offline/restart");
         } else {
+          setRetryingUi(true);
           connect(server);
         }
       };
@@ -1997,20 +2028,27 @@
           triggerRetry();
         }
       });
-      // Retry on its own while the user is not editing.
-      if (server && !local) {
+      // Retry on its own only for remote servers while idle and not editing.
+      if (server && !local && !localUnreachable) {
         let left = 15;
         const tick = () => {
+          if (retrying) {
+            stopReconnectCountdown();
+            return;
+          }
           if (document.body.classList.contains("editing")) {
             $("countdown").textContent = "";
             return;
           }
           left -= 1;
-          if (left <= 0) return connect(server);
+          if (left <= 0) {
+            stopReconnectCountdown();
+            return connect(server);
+          }
           $("countdown").textContent = t("retrying", { seconds: left });
         };
         tick();
-        setInterval(tick, 1000);
+        reconnectTimer = setInterval(tick, 1000);
       }
     </script>
   </body>

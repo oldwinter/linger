@@ -16,12 +16,21 @@ import (
 )
 
 var issueFilterKeys = []string{
+	"work.filter.active",
 	"work.filter.mine",
 	"work.filter.open",
 	"work.filter.in_progress",
 	"work.filter.waiting",
 	"work.filter.resolved",
 	"work.filter.archived",
+}
+
+func isWorkItemWaiting(wi api.WorkItem) bool {
+	if wi.State == "waiting" {
+		return true
+	}
+	return wi.TaskExecution != nil &&
+		strings.TrimSpace(wi.TaskExecution.Status) == api.TenantRunningTaskStatusWaitingForApproval
 }
 
 func (s *Screen) viewIssuesSegment(c *ui.Context) {
@@ -33,6 +42,9 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 	allItems := append([]api.WorkItem(nil), s.workItems...)
 	s.mu.Unlock()
 	filtered := s.filterWorkItems(allItems)
+	if s.issueFilter < 0 || s.issueFilter >= len(issueFilterKeys) {
+		s.issueFilter = 0
+	}
 	activeFilter := i18n.T(issueFilterKeys[s.issueFilter])
 
 	ui.Scroll(c).FillWidth().Grow(1).Basis(0).TrackScroll(&s.scroll[SegmentIssues]).Children(func() {
@@ -78,7 +90,11 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 						})
 						ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 							if wi.TaskExecution != nil {
-								components.StatusDotPill(c, i18n.Tf("work.issues.exec", map[string]any{"status": i18n.StatusLabel(wi.TaskExecution.Status)}), components.ToneBrand)
+								execTone := components.ToneBrand
+								if strings.TrimSpace(wi.TaskExecution.Status) == api.TenantRunningTaskStatusWaitingForApproval {
+									execTone = components.ToneWarning
+								}
+								components.StatusDotPill(c, i18n.Tf("work.issues.exec", map[string]any{"status": i18n.StatusLabel(wi.TaskExecution.Status)}), execTone)
 							}
 							if len(wi.Assignees) > 0 {
 								components.AvatarBadge(c, wi.Assignees[0].Actor.DisplayName, 20)
@@ -233,7 +249,11 @@ func (s *Screen) filterWorkItems(items []api.WorkItem) []api.WorkItem {
 	for _, wi := range items {
 		isArchived := wi.ArchivedAt != nil
 		switch s.issueFilter {
-		case 0: // Mine
+		case 0: // Active (all non-archived, non-resolved items including autonomous agent tasks)
+			if isArchived || wi.State == "resolved" {
+				continue
+			}
+		case 1: // Mine
 			if isArchived {
 				continue
 			}
@@ -249,23 +269,23 @@ func (s *Screen) filterWorkItems(items []api.WorkItem) []api.WorkItem {
 					continue
 				}
 			}
-		case 1: // Open
+		case 2: // Open
 			if isArchived || wi.State != "open" {
 				continue
 			}
-		case 2: // In Progress
+		case 3: // In Progress
 			if isArchived || wi.State != "in_progress" {
 				continue
 			}
-		case 3: // Waiting
-			if isArchived || wi.State != "waiting" {
+		case 4: // Waiting (includes in-progress items whose task execution awaits approval)
+			if isArchived || !isWorkItemWaiting(wi) {
 				continue
 			}
-		case 4: // Resolved
+		case 5: // Resolved
 			if isArchived || wi.State != "resolved" {
 				continue
 			}
-		case 5: // Archived
+		case 6: // Archived
 			if !isArchived {
 				continue
 			}
@@ -340,7 +360,7 @@ func (s *Screen) viewCreateWorkItemSheet(c *ui.Context) {
 										bg = ex.BrandTint
 										fg = ex.BrandText
 									}
-									chip := ui.Row(c.Key("ca_"+act.ID)).MinHeight(theme.TouchTarget).
+									chip := ui.Row(c.Key("ca_" + act.ID)).MinHeight(theme.TouchTarget).
 										AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 										Role(ui.RoleButton).Label(act.DisplayName).Checked(selected).Disabled(s.createBusy)
 									chip.Children(func() {
@@ -382,7 +402,7 @@ func (s *Screen) viewCreateWorkItemSheet(c *ui.Context) {
 										bg = t.Accent
 										fg = t.AccentText
 									}
-									chip := ui.Row(c.Key("cr_"+id)).MinHeight(theme.TouchTarget).
+									chip := ui.Row(c.Key("cr_" + id)).MinHeight(theme.TouchTarget).
 										AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 										Role(ui.RoleButton).Label(label).Checked(selected).Disabled(s.createBusy)
 									chip.Children(func() {

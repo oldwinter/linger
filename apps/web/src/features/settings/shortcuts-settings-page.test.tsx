@@ -8,6 +8,8 @@ import {
 } from "@testing-library/react";
 
 import type { DesktopQuickNoteShortcutState } from "@/app/desktop-shell";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { keyboardShortcutGroups } from "./keyboard-shortcuts";
 import {
   formatAcceleratorKeys,
@@ -17,6 +19,7 @@ import {
 
 afterEach(() => {
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  resetLanguageForTest();
 });
 
 describe("Shortcuts settings page", () => {
@@ -267,5 +270,28 @@ describe("Shortcuts settings page", () => {
         shiftKey: true,
       }),
     ).toBeNull();
+  });
+
+  it("translates every shortcut group, action, and note in zh-CN including Side Chat", async () => {
+    await setLanguage("zh-CN");
+    render(<ShortcutsSettingsPage />);
+
+    expect(
+      screen.getByText(zhCN.shortcutsSettings.actionOpenSideChat),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Open a new Side Chat in the current direct chat"),
+    ).toBeNull();
+
+    for (const group of keyboardShortcutGroups) {
+      expect(screen.queryByText(group.title)).toBeNull();
+      expect(screen.queryByText(group.description)).toBeNull();
+      for (const shortcut of group.shortcuts) {
+        expect(screen.queryByText(shortcut.action)).toBeNull();
+        if (shortcut.note) {
+          expect(screen.queryByText(shortcut.note)).toBeNull();
+        }
+      }
+    }
   });
 });

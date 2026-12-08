@@ -296,7 +296,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                 {recentOnly ? (
                   // The past seven days as the same gray squares, one per day,
                   // large enough to carry their weekday, date, and count.
-                  <div className="mx-auto grid max-w-2xl grid-cols-7 gap-1 text-[9.5px] tracking-tight text-app-muted sm:gap-3 sm:text-[12px] sm:tracking-normal">
+                  <div className="mx-auto grid max-w-2xl grid-cols-7 gap-1 text-[11px] tracking-tight text-app-muted sm:gap-3 sm:text-xs sm:tracking-normal">
                     {recentDays.map((day) => {
                       const level = meetingLevel(day.count);
                       return (

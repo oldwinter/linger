@@ -690,7 +690,7 @@ case "$ARGS" in
     exit 0
     ;;
   *" kit migrate "*)
-    printf '{"migrated":[],"skipped_running":[],"errors":[]}\n'
+    printf '{"schema":"localmodels.kit-migrate/v1","tool_version":"%s","python":"/kit/python/bin/python3","python_minor":"3.12","ok":true,"migrated":[],"skipped_running":[],"unchanged":[],"foundations":[],"errors":[]}\n'
     exit 0
     ;;
   *" library status "*)
@@ -701,7 +701,7 @@ case "$ARGS" in
     exit 2
     ;;
 esac
-`, version)
+`, version, version)
 		return "python/bin/python3", []byte(script)
 	}
 
@@ -726,7 +726,7 @@ func main() {
 	case strings.Contains(joined, "capabilities"):
 		fmt.Print("{\"schema\":\"localmodels.capabilities/v1\",\"compatibility\":{\"cliContract\":\"3.1\"}}")
 	case strings.Contains(joined, "kit migrate"):
-		fmt.Print("{\"migrated\":[],\"skipped_running\":[],\"errors\":[]}")
+		fmt.Print("{\"schema\":\"localmodels.kit-migrate/v1\",\"tool_version\":\"0.1.0.dev120\",\"python\":\"C:\\\\kit\\\\python\\\\python.exe\",\"python_minor\":\"3.12\",\"ok\":true,\"migrated\":[],\"skipped_running\":[],\"unchanged\":[],\"foundations\":[],\"errors\":[]}")
 	case strings.Contains(joined, "library status"):
 		fmt.Print("{\"schema\":\"localmodels.library-status/v1\",\"tool_version\":\"0.1.0.dev120\",\"observed_at\":\"2026-12-06T00:00:00Z\",\"host\":{\"platform\":\"windows\",\"arch\":\"x86_64\",\"os_label\":\"Windows\",\"engine_label\":\"llama.cpp\",\"ram_total_bytes\":17179869184,\"disk_free_bytes\":10737418240,\"gpus\":[]},\"pools\":[],\"models\":[]}")
 	default:

@@ -30,10 +30,25 @@ describe("CI outputs", () => {
       "packages/service-kit/src/index.ts",
       "contracts/generated/typescript/src/index.ts",
     ],
+    "node-services": [
+      "apps/node-services/src/main.ts",
+      "apps/teamhub-cli/src/main.ts",
+      "apps/computer/local-daemon/internal/permission/action.go",
+      "apps/teamhub/internal/permissionreview/service.go",
+      "apps/teamhub/internal/typedcard/decision_runtime_permission.go",
+      "packages/document-model/src/index.ts",
+      "contracts/runner-gateway/envelope.schema.json",
+      "scripts/test-fixtures/example.mjs",
+    ],
     packages: [
       "packages/document-model/src/index.ts",
       "contracts/generated/typescript/src/index.ts",
       "contracts/fixtures/example.json",
+    ],
+    "voice-runtime": [
+      "apps/voice-runtime/src/main.ts",
+      "packages/service-kit/src/index.ts",
+      "contracts/generated/typescript/src/index.ts",
     ],
     "teamhub-cli": [
       "apps/teamhub-cli/src/main.ts",
@@ -83,11 +98,14 @@ describe("CI outputs", () => {
     ],
     "computer-go": [
       "apps/computer/package.json",
+      "apps/computer/tools/pi-mcp.mjs",
+      "apps/computer/tests/computer-tools.test.ts",
       "pnpm-lock.yaml",
       "apps/computer/local-daemon/internal/daemon/daemon.go",
       "apps/computer/run-test.sh",
       "contracts/generated/go/runnergateway/types.go",
       "contracts/runner-gateway/fixtures/example.json",
+      "scripts/computer-tool-bundle.mjs",
       "scripts/managed-tools-install.mjs",
       "scripts/local-computer-node-distributions.mjs",
       "scripts/test-fixtures/managed-tools-fixture.mjs",
@@ -95,6 +113,7 @@ describe("CI outputs", () => {
       ".github/workflows/ci.yml",
     ],
     "teamhub-migrations": [
+      "apps/teamhub/cmd/migrate/main.go",
       "apps/teamhub/migrations/00898_voice_settings.sql",
       "apps/teamhub/internal/platform/migrations/migrations.go",
       "apps/teamhub/tests/integration/fresh_postgres_migration_test.go",
@@ -120,13 +139,14 @@ describe("CI outputs", () => {
   ];
   const nodeKeys = [
     "web",
+    "node-services",
     "packages",
+    "voice-runtime",
     "teamhub-cli",
     "chrome-extension",
     "installer",
     "desktop",
     "contracts",
-    "node-services",
   ];
 
   it("lists the CI output keys", () => {
@@ -188,6 +208,7 @@ describe("CI outputs", () => {
     const outputs = ci(["apps/teamhub/internal/app/app.go"]);
     expect(outputs.teamhub).toBe("true");
     expect(outputs["teamhub-migrations"]).toBe("false");
+    expect(outputs["node-services"]).toBe("false");
   });
 
   it("keeps a nested package.json out of the everything set", () => {
@@ -246,6 +267,7 @@ describe("local plan", () => {
       installer: "true",
       desktop: "true",
       web: "false",
+      "node-services": "false",
       "teamhub-cli": "false",
     });
   });
@@ -254,6 +276,7 @@ describe("local plan", () => {
     expect(ci(["packages/document-model/src/index.ts"])).toMatchObject({
       packages: "true",
       web: "true",
+      "node-services": "true",
       installer: "false",
       desktop: "false",
       "teamhub-cli": "false",
@@ -313,6 +336,16 @@ describe("local plan", () => {
   it("runs check-scripts-fast for verify-linger script changes", () => {
     const file =
       ".agents/skills/verify-linger/scripts/verify-network-faults.mjs";
+    expect(local([file])).toEqual([
+      "check-repository",
+      "check-docs",
+      "check-scripts-fast",
+    ]);
+    expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
+  });
+
+  it("runs check-scripts-fast for linger-release script changes", () => {
+    const file = ".agents/skills/linger-release/scripts/check-release-plan.mjs";
     expect(local([file])).toEqual([
       "check-repository",
       "check-docs",

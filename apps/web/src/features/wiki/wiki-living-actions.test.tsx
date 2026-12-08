@@ -156,6 +156,9 @@ describe("WikiLivingActions", () => {
     expect(
       await screen.findByText(/Unified AI collaboration suite/),
     ).toBeInTheDocument();
+    // Raw internal documentId and pageKey stay hidden from the human-facing summary card.
+    expect(screen.queryByText(new RegExp(DOC_ID))).toBeNull();
+    expect(screen.queryByText("projects/lingerx.md")).toBeNull();
 
     fireEvent.click(
       screen.getByRole("button", { name: translate(m.askOpenInChat) }),
@@ -286,6 +289,8 @@ describe("WikiLivingActions", () => {
     const input = await screen.findByLabelText(
       translate(m.dispatchInstructionLabel),
     );
+    expect(screen.queryByText(new RegExp(DOC_ID))).toBeNull();
+    expect(screen.queryByText("projects/lingerx.md")).toBeNull();
     fireEvent.change(input, {
       target: { value: "Review the P2 sync contracts" },
     });

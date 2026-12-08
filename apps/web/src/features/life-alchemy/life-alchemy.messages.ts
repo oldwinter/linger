@@ -10,6 +10,8 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
 
   // Controls
   monthInputLabel: "Target month",
+  previousMonth: "Previous month",
+  nextMonth: "Next month",
   stampMonth: "Stamp month",
   stampingMonth: "Stamping…",
   refreshOverview: "Refresh",
@@ -57,6 +59,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   statRecaps: "Recaps",
   flipToBack: "Flip stub",
   flipToFront: "Show front",
+  unsavedDraftIndicator: "Unsaved changes",
   savePng: "Save PNG",
   savingPng: "Saving…",
   highlightsLabel: "Selected lines",
@@ -96,6 +99,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   distanceOneMonth: "One month ago",
   distanceTwoWeeks: "Two weeks ago",
   distanceEarlier: "{days} days ago",
+  distanceEarlierFallback: "Earlier",
   flashbackSaveToPocket: "Save to Pocket Notes",
   flashbackSaving: "Saving…",
   flashbackSavedToast: "Saved one scrubbed line to today's Pocket Note.",
@@ -115,6 +119,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   undercurrentTry: "Try for 14 days",
   undercurrentDismiss: "Not now",
   undercurrentMute: "Mute",
+  undercurrentUnmute: "Restore observations",
   undercurrentMutedBody:
     "Undercurrent observations are muted. Zero reminders will appear.",
   undercurrentDismissedBody:
@@ -155,6 +160,15 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   undercurrentNotesTitle: "Short notes cluster near finished work",
   undercurrentNotesHypothesis:
     "Days with brief Pocket Notes often overlap with completed tasks. Keeping notes short before wrapping up may make handoffs lighter.",
+  undercurrentNotesEvidence:
+    "{notes} Pocket Notes alongside {finished} finished items in the latest stub window.",
+  sampleHighlight1:
+    "Trimmed one recurring checklist down to three quiet morning steps.",
+  sampleHighlight2:
+    "Wrapped [title] review early and parked open follow-ups for next week.",
+  sampleHighlight3: "Closed [ref] after writing a two-line note in [path].",
+  sampleFlippedNote:
+    "Example back-of-stub reflection. Press stamp to compile your own month.",
   weekdaySunday: "Sunday",
   weekdayMonday: "Monday",
   weekdayTuesday: "Tuesday",

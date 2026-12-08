@@ -30,6 +30,7 @@ func (ctl *Controller) viewChat(c *ui.Context, snap state.Snapshot, roomID, pare
 }
 
 func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, parentRoomID string, isThread, inSplitPane bool) {
+	ctl.syncJuryClientChanged()
 	t := c.Theme()
 	ex := theme.Extra(t)
 	msgs, hasMore := ctl.store.RoomMessages(roomID)
@@ -159,9 +160,64 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 			})
 		}
 
-		// Optional focused pinned message banner (when jumped from Room Inspector > Pins).
+		// Background Task activity banner mirroring Rooms list badges inside the chat view.
+		if bgTasks := snap.RunningTasksForRoom(roomID); len(bgTasks) > 0 {
+			badgeLbl, badgeTone := roomRunningTasksBadge(bgTasks)
+			anyWaiting := false
+			var targetTask *api.TenantRunningTask
+			for i := range bgTasks {
+				if bgTasks[i].IsWaitingForApproval() {
+					anyWaiting = true
+					if targetTask == nil && strings.TrimSpace(bgTasks[i].WorkItemID) != "" {
+						cp := bgTasks[i]
+						targetTask = &cp
+					}
+				}
+			}
+			if targetTask == nil {
+				for i := range bgTasks {
+					if strings.TrimSpace(bgTasks[i].WorkItemID) != "" {
+						cp := bgTasks[i]
+						targetTask = &cp
+						break
+					}
+				}
+			}
+			bannerTone := badgeTone
+			if anyWaiting {
+				bannerTone = components.ToneWarning
+			} else if bannerTone == components.ToneSuccess {
+				bannerTone = components.ToneInfo
+			}
+			bannerMsg := badgeLbl
+			if len(bgTasks) == 1 && strings.TrimSpace(bgTasks[0].Title) != "" {
+				bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(bgTasks[0].Title)
+			} else if targetTask != nil && anyWaiting && strings.TrimSpace(targetTask.Title) != "" {
+				bannerMsg = badgeLbl + " \u00b7 " + strings.TrimSpace(targetTask.Title)
+			}
+			actionLbl := ""
+			var onAction func()
+			if targetTask != nil && ctl.nav.OnOpenWorkItem != nil {
+				targetWorkItemID := strings.TrimSpace(targetTask.WorkItemID)
+				actionLbl = i18n.T("chat.bg_task_view")
+				if anyWaiting {
+					actionLbl = i18n.T("chat.bg_task_review")
+				}
+				onAction = func() {
+					components.HapticLight()
+					ctl.nav.OnOpenWorkItem(targetWorkItemID)
+				}
+			}
+			ui.Box(c.Key("bg_tasks_banner_"+roomID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
+				components.StatusBanner(c, bannerTone, bannerMsg, actionLbl, onAction)
+			})
+		}
+
+		// Optional focused pinned message banner (when jumped from Room Inspector > Pins)
+		// or deep-link focused message banner (when opened via lingerx://room/<id>?message=<msgId>).
 		ctl.mu.Lock()
 		focusedPin := ctl.focusedPinByRoom[roomID]
+		focusedMsgID := ctl.focusedMessageIDByRoom[roomID]
 		ctl.mu.Unlock()
 		if focusedPin != nil {
 			ui.Box(c.Key("focused_pin_"+focusedPin.ID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
@@ -174,7 +230,38 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 						ctl.mu.Lock()
 						delete(ctl.focusedPinByRoom, roomID)
 						ctl.mu.Unlock()
+						ctl.store.Notify()
 					})
+			})
+		} else if focusedMsgID != "" {
+			var focusedMsg *api.Message
+			for i := range msgs {
+				if msgs[i].ID == focusedMsgID {
+					focusedMsg = &msgs[i]
+					break
+				}
+			}
+			bannerText := i18n.Tf("chat.message_focus_loading", map[string]any{"id": focusedMsgID})
+			if focusedMsg != nil {
+				preview := strings.TrimSpace(focusedMsg.RawMessage)
+				if preview == "" && focusedMsg.CardTitle != nil {
+					preview = strings.TrimSpace(*focusedMsg.CardTitle)
+				}
+				if preview == "" {
+					preview = focusedMsgID
+				}
+				bannerText = i18n.Tf("chat.message_focus_banner", map[string]any{
+					"author":  focusedMsg.Author.DisplayName,
+					"message": preview,
+				})
+			}
+			ui.Box(c.Key("focused_msg_"+focusedMsgID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
+				components.StatusBanner(c, components.ToneInfo, bannerText, i18n.T("common.dismiss"), func() {
+					ctl.mu.Lock()
+					delete(ctl.focusedMessageIDByRoom, roomID)
+					ctl.mu.Unlock()
+					ctl.store.Notify()
+				})
 			})
 		}
 
@@ -227,7 +314,7 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 					if m.MessageKind == "agent_runtime" {
 						continue
 					}
-					ctl.viewMessageRow(c, snap, roomID, m, m.Author.ID == myActorID, isThread)
+					ctl.viewMessageRow(c, snap, roomID, m, m.Author.ID == myActorID, isThread, focusedMsgID != "" && m.ID == focusedMsgID)
 				}
 			})
 		})
@@ -249,10 +336,12 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 	ctl.viewZoomLightbox(c)
 	ctl.viewHTMLPreviewSheet(c)
 	ctl.viewMailCanvasSheet(c)
+	ctl.viewJuryAndShieldSheets(c)
+	ctl.viewSecretOverrideConfirmSheet(c)
 	ctl.viewInspectorSheet(c, snap)
 }
 
-func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID string, m api.Message, isOwn, isThread bool) {
+func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID string, m api.Message, isOwn, isThread, highlighted bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
@@ -273,7 +362,11 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 		hasHTML ||
 		len(m.Attachments) > 0
 
-	ui.Column(c.Key(m.ID)).FillWidth().AlignItems(align).Gap(6).Children(func() {
+	row := ui.Column(c.Key(m.ID)).FillWidth().AlignItems(align).Gap(6)
+	if highlighted {
+		row.Padding(8, 10).Radius(14).Background(ex.InfoTint).Border(1, ex.Brand.Alpha(0.35))
+	}
+	row.Children(func() {
 		// Clean own-message metadata aligned right above the user's obsidian pill (omitting redundant self-name).
 		if isOwn {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.End).Gap(4).Children(func() {
@@ -338,24 +431,52 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 				if strings.TrimSpace(m.RawMessage) != "" {
 					markdown.View(c, m.RawMessage, &markdown.Options{WrapCode: true})
 				}
-				// Inline html_fragment segments rendered safely as summary + opt-in WebView preview sheet.
+				// Inline html_fragment segments: render structured /jury verdicts natively;
+				// other fragments render as summary + opt-in WebView preview sheet.
 				for si, seg := range m.Segments {
 					if seg.Type == "html_fragment" && strings.TrimSpace(seg.HTML) != "" {
 						seg := seg
+						if jv, ok := api.ExtractJuryVerdictCardFromHTML(seg.HTML); ok {
+							ctl.viewJuryVerdictMessageCard(c, m.ID, si, jv)
+							continue
+						}
 						title := seg.Content
 						if title == "" {
 							title = i18n.T("chat.html_widget_title")
 						}
+						pinnedWidget, isPinned := snap.FindPinnedWidgetBySource(roomID, m.ID)
+						pinKey := roomID + ":" + m.ID
+						ctl.mu.Lock()
+						pinning := ctl.pinningKeys[pinKey]
+						ctl.mu.Unlock()
 						ui.Row(c.Key(si)).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).
-							AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+							AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Wrap().Children(func() {
 							ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 								ui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(t.Text)
 								ui.Text(c, i18n.T("chat.html_widget_subtitle")).FontSize(12).TextColor(t.TextMuted)
 							})
-							prevBtn := components.CompactSecondaryButton(c, i18n.T("chat.preview_btn"), nil, false)
-							if prevBtn.Clicked() {
-								ctl.openHTMLPreview(title, seg.HTML)
-							}
+							ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+								pinLbl := i18n.T("pinned.chat_pin_btn")
+								if isPinned {
+									pinLbl = i18n.T("pinned.chat_pinned_btn")
+								} else if pinning {
+									pinLbl = i18n.T("pinned.chat_pinning_btn")
+								}
+								pinBtn := components.CompactSecondaryButton(c, pinLbl, theme.IconPin, pinning || snap.ActiveHost == nil)
+								if pinBtn.Clicked() {
+									if isPinned {
+										if ctl.nav.OnOpenPinnedCards != nil {
+											ctl.nav.OnOpenPinnedCards(pinnedWidget.ID)
+										}
+									} else {
+										ctl.pinHTMLFragmentAsync(roomID, m.ID, title, seg.HTML)
+									}
+								}
+								prevBtn := components.CompactSecondaryButton(c, i18n.T("chat.preview_btn"), nil, false)
+								if prevBtn.Clicked() {
+									ctl.openHTMLPreviewForMessage(roomID, m.ID, title, seg.HTML)
+								}
+							})
 						})
 					}
 				}
@@ -646,6 +767,12 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 
 	sendNow := func(text string) {
 		text = strings.TrimSpace(text)
+		// /jury slash command opens the local multi-persona Jury runner sheet
+		// instead of spamming raw `/jury ...` text into the Room timeline.
+		if topic, isJury := parseJurySlashTopic(text); isJury {
+			ctl.OpenJuryRunner(roomID, topic)
+			return
+		}
 		// Scenario D: Pre-send Local Secret Guard inspects outgoing drafts before network send.
 		if draftGuardEnabled && text != "" {
 			ctl.mu.Lock()
@@ -664,81 +791,7 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 				}
 			}
 		}
-
-		ctl.mu.Lock()
-		if ctl.sendingRooms[roomID] {
-			ctl.mu.Unlock()
-			return
-		}
-		curUploads := append([]api.MessageAttachmentUpload(nil), ctl.pendingUploads[roomID]...)
-		curReply := ctl.replyTarget[roomID]
-		if text == "" && len(curUploads) == 0 {
-			ctl.mu.Unlock()
-			return
-		}
-		uploadIDs := make([]string, 0, len(curUploads))
-		submittedUploads := make(map[string]bool, len(curUploads))
-		for _, up := range curUploads {
-			uploadIDs = append(uploadIDs, up.ID)
-			submittedUploads[up.ID] = true
-		}
-		var replyID *string
-		if curReply != nil {
-			id := curReply.ID
-			replyID = &id
-		}
-		ctl.sendingRooms[roomID] = true
-		delete(ctl.sendErrors, roomID)
-		delete(ctl.draftGuard, roomID)
-		delete(ctl.secretOverride, roomID)
-		delete(ctl.polishPreview, roomID)
-		delete(ctl.polishUndo, roomID)
-		ctl.mu.Unlock()
-
-		// Preserve draft text, uploads, and reply target until SendMessage succeeds
-		// so a failed send never destroys unsent user input, while leaving any
-		// newer text/uploads/reply entered during the in-flight request intact.
-		if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
-			ctl.store.SetDraft(roomID, text)
-		}
-		draftSeq := ctl.store.DraftSeq(roomID)
-		components.HapticLight()
-		go func() {
-			_, err := ctl.store.SendMessageForDraftSeq(context.Background(), roomID, text, replyID, uploadIDs, draftSeq)
-			ctl.mu.Lock()
-			delete(ctl.sendingRooms, roomID)
-			if err == nil {
-				if len(submittedUploads) > 0 {
-					remaining := make([]api.MessageAttachmentUpload, 0, len(ctl.pendingUploads[roomID]))
-					for _, up := range ctl.pendingUploads[roomID] {
-						if !submittedUploads[up.ID] {
-							remaining = append(remaining, up)
-						}
-					}
-					if len(remaining) == 0 {
-						delete(ctl.pendingUploads, roomID)
-					} else {
-						ctl.pendingUploads[roomID] = remaining
-					}
-				}
-				if replyID != nil {
-					if cur := ctl.replyTarget[roomID]; cur != nil && cur.ID == *replyID {
-						delete(ctl.replyTarget, roomID)
-					}
-				}
-				delete(ctl.sendErrors, roomID)
-				ctl.scrollToBottom[roomID] = true
-			} else {
-				ctl.sendErrors[roomID] = api.PresentError(err)
-			}
-			ctl.mu.Unlock()
-			if err == nil {
-				ctl.store.ClearDraftIfSeq(roomID, draftSeq)
-			} else if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
-				ctl.store.SetDraft(roomID, text)
-			}
-			ctl.store.Notify()
-		}()
+		ctl.dispatchRoomMessage(roomID, text)
 	}
 
 	m := layout.Of(c)
@@ -797,6 +850,11 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 						ctl.mu.Unlock()
 						ctl.store.SetStatusMessage(i18n.T("chat.edge_redacted_toast"))
 					}
+					dualBtn := components.CompactSecondaryButton(c, i18n.T("privacy.shield_compare_btn"), nil, false)
+					dualBtn.MinHeight(theme.TouchTarget)
+					if dualBtn.Clicked() {
+						ctl.OpenDraftGuardSheet(roomID)
+					}
 					overrideBtn := components.CompactSecondaryButton(c, i18n.T("chat.edge_send_anyway_btn"), nil, false)
 					overrideBtn.MinHeight(theme.TouchTarget)
 					if overrideBtn.Clicked() {
@@ -804,11 +862,21 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 						if cur == "" {
 							cur = strings.TrimSpace(guardRes.Original)
 						}
-						ctl.mu.Lock()
-						ctl.secretOverride[roomID] = cur
-						delete(ctl.draftGuard, roomID)
-						ctl.mu.Unlock()
-						sendNow(cur)
+						if !guardRes.WarnOnly {
+							components.HapticWarning()
+							ctl.mu.Lock()
+							ctl.secretOverrideConfirmRoomID = roomID
+							ctl.secretOverrideConfirmText = cur
+							ctl.secretOverrideConfirmCount = len(guardRes.Findings)
+							ctl.secretOverrideConfirmOpen = true
+							ctl.mu.Unlock()
+						} else {
+							ctl.mu.Lock()
+							ctl.secretOverride[roomID] = cur
+							delete(ctl.draftGuard, roomID)
+							ctl.mu.Unlock()
+							sendNow(cur)
+						}
 					}
 					dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
 					dismBtn.MinHeight(theme.TouchTarget)
@@ -900,6 +968,9 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 			})
 		}
 
+		// Contextual /jury launch banner & quiet DraftGuard shield capsule (only when active).
+		ctl.viewJuryComposerAssist(c, roomID, draft, draftGuardEnabled, guardRes)
+
 		// Sculpted V3 Swiss Ceramic Composer Island: clean TextAreaBase + inline tools + Cobalt Send button.
 		island := ui.Column(c).FillWidth().Background(ex.ComposerBg).Radius(20).
 			Border(1, ex.ComposerBorder).Padding(10, 10, 6, 16).Gap(4)
@@ -969,7 +1040,13 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 							composerToolChip(c, i18n.T("chat.edge_polish_btn"), func() {
 								ctl.runComposerPolish(roomID)
 							})
+							composerToolChip(c, i18n.T("privacy.shield_chip_btn"), func() {
+								ctl.OpenDraftGuardSheet(roomID)
+							})
 						}
+						composerToolChip(c, i18n.T("jury.chip_btn"), func() {
+							ctl.OpenJuryRunner(roomID, "")
+						})
 					})
 				})
 
@@ -1009,6 +1086,114 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 // on roomID's current composer draft.
 func (ctl *Controller) RunComposerPolish(roomID string) {
 	ctl.runComposerPolish(roomID)
+}
+
+func (ctl *Controller) dispatchRoomMessage(roomID, text string) {
+	ctl.mu.Lock()
+	if ctl.sendingRooms[roomID] {
+		ctl.mu.Unlock()
+		return
+	}
+	curUploads := append([]api.MessageAttachmentUpload(nil), ctl.pendingUploads[roomID]...)
+	curReply := ctl.replyTarget[roomID]
+	if text == "" && len(curUploads) == 0 {
+		ctl.mu.Unlock()
+		return
+	}
+	uploadIDs := make([]string, 0, len(curUploads))
+	submittedUploads := make(map[string]bool, len(curUploads))
+	for _, up := range curUploads {
+		uploadIDs = append(uploadIDs, up.ID)
+		submittedUploads[up.ID] = true
+	}
+	var replyID *string
+	if curReply != nil {
+		id := curReply.ID
+		replyID = &id
+	}
+	ctl.sendingRooms[roomID] = true
+	delete(ctl.sendErrors, roomID)
+	delete(ctl.draftGuard, roomID)
+	delete(ctl.secretOverride, roomID)
+	delete(ctl.polishPreview, roomID)
+	delete(ctl.polishUndo, roomID)
+	ctl.mu.Unlock()
+
+	// Preserve draft text, uploads, and reply target until SendMessage succeeds
+	// so a failed send never destroys unsent user input, while leaving any
+	// newer text/uploads/reply entered during the in-flight request intact.
+	if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
+		ctl.store.SetDraft(roomID, text)
+	}
+	draftSeq := ctl.store.DraftSeq(roomID)
+	components.HapticLight()
+	go func() {
+		_, err := ctl.store.SendMessageForDraftSeq(context.Background(), roomID, text, replyID, uploadIDs, draftSeq)
+		ctl.mu.Lock()
+		delete(ctl.sendingRooms, roomID)
+		if err == nil {
+			if len(submittedUploads) > 0 {
+				remaining := make([]api.MessageAttachmentUpload, 0, len(ctl.pendingUploads[roomID]))
+				for _, up := range ctl.pendingUploads[roomID] {
+					if !submittedUploads[up.ID] {
+						remaining = append(remaining, up)
+					}
+				}
+				if len(remaining) == 0 {
+					delete(ctl.pendingUploads, roomID)
+				} else {
+					ctl.pendingUploads[roomID] = remaining
+				}
+			}
+			if replyID != nil {
+				if cur := ctl.replyTarget[roomID]; cur != nil && cur.ID == *replyID {
+					delete(ctl.replyTarget, roomID)
+				}
+			}
+			delete(ctl.sendErrors, roomID)
+			ctl.scrollToBottom[roomID] = true
+		} else {
+			ctl.sendErrors[roomID] = api.PresentError(err)
+		}
+		ctl.mu.Unlock()
+		if err == nil {
+			ctl.store.ClearDraftIfSeq(roomID, draftSeq)
+		} else if strings.TrimSpace(ctl.store.GetDraft(roomID)) == "" && text != "" {
+			ctl.store.SetDraft(roomID, text)
+		}
+		ctl.store.Notify()
+	}()
+}
+
+func (ctl *Controller) viewSecretOverrideConfirmSheet(c *ui.Context) {
+	ctl.mu.Lock()
+	roomID := ctl.secretOverrideConfirmRoomID
+	text := ctl.secretOverrideConfirmText
+	count := ctl.secretOverrideConfirmCount
+	ctl.mu.Unlock()
+	if roomID == "" || text == "" {
+		ctl.secretOverrideConfirmOpen = false
+		return
+	}
+	if count < 1 {
+		count = 1
+	}
+	components.ActionSheet(c, &ctl.secretOverrideConfirmOpen, mobile.ActionSheetOptions{
+		Title:   i18n.T("chat.edge_send_anyway_confirm_title"),
+		Message: i18n.Tf("chat.edge_send_anyway_confirm_body", map[string]any{"count": count}),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("chat.edge_send_anyway_confirm_btn"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			ctl.mu.Lock()
+			ctl.secretOverride[roomID] = text
+			delete(ctl.draftGuard, roomID)
+			ctl.mu.Unlock()
+			ctl.dispatchRoomMessage(roomID, text)
+		},
+	})
 }
 
 func (ctl *Controller) runComposerPolish(roomID string) {
@@ -1134,8 +1319,14 @@ func (ctl *Controller) destroyHTMLWebView() {
 }
 
 func (ctl *Controller) openHTMLPreview(title, html string) {
+	ctl.openHTMLPreviewForMessage("", "", title, html)
+}
+
+func (ctl *Controller) openHTMLPreviewForMessage(roomID, msgID, title, html string) {
 	ctl.destroyHTMLWebView()
 	ctl.mu.Lock()
+	ctl.htmlRoomID = strings.TrimSpace(roomID)
+	ctl.htmlMsgID = strings.TrimSpace(msgID)
 	ctl.htmlTitle = title
 	ctl.htmlContent = html
 	ctl.htmlOpen = true
@@ -1172,11 +1363,35 @@ func (ctl *Controller) viewHTMLPreviewSheet(c *ui.Context) {
 		ctl.mu.Lock()
 		title := ctl.htmlTitle
 		html := ctl.htmlContent
+		htmlRoomID := ctl.htmlRoomID
+		htmlMsgID := ctl.htmlMsgID
+		pinning := htmlRoomID != "" && htmlMsgID != "" && ctl.pinningKeys[htmlRoomID+":"+htmlMsgID]
 		wv := ctl.htmlWebView
 		ctl.mu.Unlock()
+		snap := ctl.store.Snapshot()
+		pinnedWidget, isPinned := snap.FindPinnedWidgetBySource(htmlRoomID, htmlMsgID)
 		ui.Column(c).Fill().Padding(10, 14, 16, 14).Gap(8).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 				ui.Text(c, title).FontSize(16).Bold().TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+				if htmlRoomID != "" && htmlMsgID != "" && strings.TrimSpace(html) != "" {
+					lbl := i18n.T("pinned.chat_pin_btn")
+					if isPinned {
+						lbl = i18n.T("pinned.chat_pinned_btn")
+					} else if pinning {
+						lbl = i18n.T("pinned.chat_pinning_btn")
+					}
+					if components.CompactSecondaryButton(c, lbl, theme.IconPin, pinning || snap.ActiveHost == nil).Clicked() {
+						if isPinned {
+							ctl.htmlOpen = false
+							ctl.destroyHTMLWebView()
+							if ctl.nav.OnOpenPinnedCards != nil {
+								ctl.nav.OnOpenPinnedCards(pinnedWidget.ID)
+							}
+						} else {
+							ctl.pinHTMLFragmentAsync(htmlRoomID, htmlMsgID, title, html)
+						}
+					}
+				}
 				if components.SecondaryTouchButton(c, i18n.T("common.close"), false).Clicked() {
 					ctl.htmlOpen = false
 					ctl.destroyHTMLWebView()
@@ -1194,6 +1409,53 @@ func (ctl *Controller) viewHTMLPreviewSheet(c *ui.Context) {
 	if wasOpen && !ctl.htmlOpen {
 		ctl.destroyHTMLWebView()
 	}
+}
+
+func (ctl *Controller) pinHTMLFragmentAsync(roomID, msgID, title, htmlFragment string) {
+	roomID = strings.TrimSpace(roomID)
+	msgID = strings.TrimSpace(msgID)
+	if roomID == "" || msgID == "" || strings.TrimSpace(htmlFragment) == "" {
+		return
+	}
+	pinKey := roomID + ":" + msgID
+	ctl.mu.Lock()
+	if ctl.pinningKeys == nil {
+		ctl.pinningKeys = map[string]bool{}
+	}
+	if ctl.pinningKeys[pinKey] {
+		ctl.mu.Unlock()
+		return
+	}
+	ctl.pinningKeys[pinKey] = true
+	ctl.sendErrors[roomID] = ""
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+
+	summary := api.BuildSafePinnedWidgetSummary(title, htmlFragment)
+	preset := api.PinnedWidgetSizeMedium
+	desktop := false
+	req := api.CreatePinnedWidgetRequest{
+		SourceRoomID:    roomID,
+		SourceMessageID: msgID,
+		Title:           title,
+		HTMLFragment:    htmlFragment,
+		SummaryJSON:     &summary,
+		SizePreset:      &preset,
+		DesktopPinned:   &desktop,
+	}
+
+	go func() {
+		_, err := ctl.store.CreatePinnedWidget(context.Background(), req)
+		ctl.mu.Lock()
+		delete(ctl.pinningKeys, pinKey)
+		if err != nil {
+			ctl.sendErrors[roomID] = api.PresentError(err)
+		} else {
+			ctl.inlineNotice = i18n.T("pinned.created_toast")
+		}
+		ctl.mu.Unlock()
+		ctl.store.Notify()
+	}()
 }
 
 // OpenMailCanvas fetches and opens the Mail Canvas sheet for documentID.
@@ -1366,6 +1628,20 @@ func (ctl *Controller) viewSkillSheet(c *ui.Context, snap state.Snapshot, roomID
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(12, 16, 20, 16).Gap(8).Children(func() {
 				ui.Text(c, i18n.T("chat.skill_sheet_title")).FontSize(16).Bold().TextColor(t.Text)
+				// Built-in /jury multi-persona verdict runner entry.
+				juryRow := ui.Row(c.Key("sk_builtin_jury")).FillWidth().MinHeight(48).Padding(8, 10).Gap(6).
+					Radius(10).Background(t.Surface).Border(1, t.Border).AlignItems(ui.Center).
+					Role(ui.RoleButton).Label(i18n.T("jury.sheet_title"))
+				juryRow.Children(func() {
+					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+						ui.Text(c, i18n.T("jury.chip_btn")).FontSize(14).FontWeight(600).TextColor(t.Accent)
+						ui.Text(c, i18n.T("jury.sheet_sub")).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+					})
+				})
+				if juryRow.Clicked() {
+					ctl.skillSheetOpen = false
+					ctl.OpenJuryRunner(roomID, "")
+				}
 				if len(snap.SkillManifests) == 0 {
 					ui.Text(c, i18n.T("chat.skill_empty")).FontSize(13).TextColor(t.TextMuted)
 				}

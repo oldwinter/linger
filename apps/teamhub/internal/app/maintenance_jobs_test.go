@@ -109,6 +109,25 @@ func TestMaintenanceJobsSchedulesQuotaWatchdogSweep(t *testing.T) {
 	}
 }
 
+func TestMaintenanceJobsSchedulesInterruptWatchdogSweep(t *testing.T) {
+	workers := river.NewWorkers()
+	periodic := (&App{cfg: config.Default()}).maintenanceJobs(workers, false)
+	kinds := registeredKinds(workers)
+	if !slices.Contains(kinds, "maintenance.interrupt_watchdog_sweep") {
+		t.Fatalf("registered maintenance kinds = %v, missing maintenance.interrupt_watchdog_sweep", kinds)
+	}
+	foundInterval := false
+	for _, job := range periodic {
+		if periodicIntervalOf(t, job) == taskexecution.DefaultInterruptWatchdogInterval {
+			foundInterval = true
+			break
+		}
+	}
+	if !foundInterval {
+		t.Fatalf("expected periodic job with interval %s", taskexecution.DefaultInterruptWatchdogInterval)
+	}
+}
+
 func TestLookAroundJobsRegisterDedicatedQueueWorkerAndStartupResume(t *testing.T) {
 	a := &App{
 		cfg:        config.Default(),

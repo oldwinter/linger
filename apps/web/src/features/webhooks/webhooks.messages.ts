@@ -143,6 +143,12 @@ export const webhooksMessages = defineMessages("webhooks", {
   deleteConfirmDescription:
     "Deleting “{name}” permanently removes this callback URL and its recent delivery history. External senders will receive 404 responses.",
   deleteConfirmAction: "Delete webhook",
+  removeRuleConfirmTitle: "Remove filter rule?",
+  removeRuleConfirmDescription:
+    "Remove filter rule “{rule}” from “{name}”? More incoming events may match the remaining rules.",
+  removeLastRuleConfirmDescription:
+    "“{rule}” is the last filter rule on “{name}”. Removing it reverts this webhook to accepting all signed events.",
+  removeRuleConfirmAction: "Remove rule",
 
   // Deliveries panel
   deliveriesHeading: "Recent deliveries",
@@ -170,6 +176,7 @@ export const webhooksMessages = defineMessages("webhooks", {
   deliveryStatusDisabled: "Endpoint disabled",
   deliveryStatusPayloadInvalid: "Invalid payload",
   deliveryStatusDeliveryFailed: "Delivery failed",
+  deliveryStatusUnknown: "Unknown",
 
   // Delivery error troubleshooting hints
   deliveryErrorSignatureInvalid:

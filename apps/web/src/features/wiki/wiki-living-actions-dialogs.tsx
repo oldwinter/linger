@@ -63,15 +63,11 @@ function useWikiPageMarkdown(
 }
 
 function WikiContextSummaryCard({
-  documentId,
-  pageKey,
   title,
   markdown,
   isPending,
   isError,
 }: {
-  documentId: string;
-  pageKey?: string;
   title: string;
   markdown?: string;
   isPending: boolean;
@@ -83,13 +79,7 @@ function WikiContextSummaryCard({
     <div className="rounded-lg border border-border bg-[var(--app-status-neutral-surface)]/60 p-3 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-semibold text-foreground">{title}</span>
-        <span className="font-mono text-[11px] text-app-muted">
-          {t(m.documentIdLabel)}: {documentId}
-        </span>
       </div>
-      {pageKey ? (
-        <p className="mt-0.5 font-mono text-[11px] text-app-muted">{pageKey}</p>
-      ) : null}
       {isPending ? (
         <p className="mt-2 flex items-center gap-1.5 text-app-muted">
           <Spinner size={12} />
@@ -263,11 +253,9 @@ export function WikiAskDialog({
         onSubmit={handleSubmit}
       >
         <WikiContextSummaryCard
-          documentId={documentId}
           isError={markdownQuery.isError}
           isPending={markdownQuery.isPending}
           markdown={markdownQuery.data}
-          pageKey={pageKey}
           title={title}
         />
 
@@ -406,7 +394,7 @@ export function WikiDispatchDialog({
             },
           }),
         );
-        body = `${payload.chatMessage}\nWork Item ID: ${created.id}`;
+        body = `${payload.chatMessage}\n${t(m.dispatchWorkItemIdLine, { id: created.id })}`;
       }
 
       await roomMessageSender(client).createMessage({
@@ -481,11 +469,9 @@ export function WikiDispatchDialog({
         onSubmit={handleSubmit}
       >
         <WikiContextSummaryCard
-          documentId={documentId}
           isError={markdownQuery.isError}
           isPending={markdownQuery.isPending}
           markdown={markdownQuery.data}
-          pageKey={pageKey}
           title={title}
         />
 
