@@ -3,15 +3,18 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import http from "node:http";
@@ -5462,6 +5465,279 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       }),
     );
     await host.stop("quit");
+  });
+
+  it("rejects HTTP 206 resume when earlier .part bytes are tampered in place before completion, never renames, and cleans up .part", async () => {
+    const payload = Buffer.from(
+      "LingerX-resumable-update-archive-payload-with-verified-integrity!",
+    );
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const partName = feed.partName;
+    const archiveName = "LingerX-0.17.0-macos-arm64.app.tar.gz";
+
+    let partPath = "";
+    const renameSpy = vi.spyOn(fsPromises, "rename");
+    const tampered = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        expect(new Headers(init?.headers).get("range")).toBe("bytes=20-");
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(payload.subarray(20, 40));
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            // Tamper byte 0 in-place after the resume prefix hash was seeded
+            // while keeping the exact file size intact.
+            const fd = openSync(partPath, "r+");
+            try {
+              const flipped = Buffer.from([payload[0]! ^ 0xff]);
+              writeSync(fd, flipped, 0, 1, 0);
+            } finally {
+              closeSync(fd);
+            }
+            controller.enqueue(payload.subarray(40));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 206,
+          headers: {
+            "content-range": `bytes 20-${payload.length - 1}/${payload.length}`,
+            "content-length": String(payload.length - 20),
+          },
+        });
+      },
+    });
+    partPath = path.join(tampered.downloads, partName);
+    try {
+      mkdirSync(tampered.downloads, { recursive: true, mode: 0o700 });
+      writeFileSync(partPath, payload.subarray(0, 20), { mode: 0o600 });
+      await tampered.updater.check();
+
+      expect(tampered.updater.state()).toEqual({
+        kind: "failed",
+        error: "Update package does not match its checksum",
+      });
+      expect(
+        renameSpy.mock.calls.some(([src]) => String(src) === partPath),
+      ).toBe(false);
+      expect(existsSync(partPath)).toBe(false);
+      expect(existsSync(path.join(tampered.downloads, archiveName))).toBe(
+        false,
+      );
+      expect(readdirSync(tampered.downloads)).toEqual([]);
+    } finally {
+      renameSpy.mockRestore();
+      await tampered.host.stop("quit");
+    }
+
+    // Untampered HTTP 206 resume of the same signed release still passes full-file verification.
+    const healthy = await setup(feed, {
+      downloadRetryCount: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        expect(new Headers(init?.headers).get("range")).toBe("bytes=20-");
+        return new Response(payload.subarray(20), {
+          status: 206,
+          headers: {
+            "content-range": `bytes 20-${payload.length - 1}/${payload.length}`,
+            "content-length": String(payload.length - 20),
+          },
+        });
+      },
+    });
+    try {
+      mkdirSync(healthy.downloads, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        path.join(healthy.downloads, partName),
+        payload.subarray(0, 20),
+        { mode: 0o600 },
+      );
+      await healthy.updater.check();
+      expect(healthy.updater.state()).toEqual({
+        kind: "ready",
+        version: "0.17.0",
+      });
+    } finally {
+      await healthy.host.stop("quit");
+    }
+  });
+
+  it("rejects .part files whose POSIX permissions widen before rename and checks staged Windows LingerX.exe integrity", async () => {
+    if (process.platform !== "win32") {
+      const payload = Buffer.from("permission-checked-update-payload-content");
+      const feed = signedPayloadRelease("0.17.0", payload);
+      let partPath = "";
+      const { updater, downloads, host } = await setup(feed, {
+        downloadRetryCount: 0,
+        fetch: async (url) => {
+          if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(payload.subarray(0, 16));
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              chmodSync(partPath, 0o644);
+              controller.enqueue(payload.subarray(16));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          });
+        },
+      });
+      partPath = path.join(downloads, feed.partName);
+      try {
+        await updater.check();
+        expect(updater.state()).toEqual({
+          kind: "failed",
+          error: "Update partial file has unsafe permissions",
+        });
+        expect(existsSync(partPath)).toBe(false);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // Tampering staged LingerX.exe after extraction is caught before launching the Windows helper.
+    const winFeed = release("0.17.6", {
+      target: "win32-x64-archive",
+      file: "Linger-0.17.6-windows-x64-portable.zip",
+    });
+    const root = tempDirectory();
+    const programs = path.join(root, "Programs");
+    const installDir = path.join(programs, "Linger");
+    mkdirSync(installDir, { recursive: true });
+    const verifyWinSig = vi.fn(async () => {});
+    const winUpdater = new UpdaterModule({
+      version: "0.16.7",
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup", installDir },
+      downloadDirectory: path.join(root, "updates"),
+      logDirectory: path.join(root, "logs"),
+      fetch: winFeed.fetch,
+      verifyWindowsAppSignature: verifyWinSig,
+      extract: async (_archive, app) => {
+        const comp = path.join(app, "resources", "computer");
+        mkdirSync(comp, { recursive: true });
+        writeFileSync(path.join(app, "LingerX.exe"), "MZ-original-app");
+        writeFileSync(
+          path.join(comp, "linger-computer-daemon.exe"),
+          "MZ-original-helper",
+        );
+      },
+      publicKey: winFeed.publicKey,
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 60 * 60_000,
+    });
+    const winHost = testHost(
+      [
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        winUpdater,
+      ],
+      { autoInstallUpdatesWhenIdle: false },
+    );
+    await winHost.start();
+    try {
+      await winUpdater.check();
+      expect(winUpdater.state()).toEqual({ kind: "ready", version: "0.17.6" });
+      expect(verifyWinSig).toHaveBeenCalledOnce();
+      writeFileSync(
+        path.join(programs, ".LingerX-update-0.17.6", "Linger", "LingerX.exe"),
+        "MZ-tampered-app",
+      );
+      await winUpdater.install();
+      expect(winUpdater.state()).toMatchObject({
+        kind: "failed",
+        error: expect.stringMatching(/app executable.*verified checksum/i),
+      });
+    } finally {
+      await winHost.stop("quit");
+    }
+  });
+
+  it("redacts proxy credentials, bearer tokens, and sensitive query parameters in #failCheck logs, retry logs, and state.error", async () => {
+    const feed = release("0.17.0");
+    const sensitiveError = new Error(
+      "Proxy tunnel failed via http://proxy-user:proxy-pass@proxy.internal:8080/feed?token=sample-query-secret-value with Bearer sample-bearer-token-value",
+    );
+    const warnings: Array<{
+      event: string;
+      fields?: Record<string, unknown>;
+    }> = [];
+    const infos: Array<{
+      event: string;
+      fields?: Record<string, unknown>;
+    }> = [];
+    const { updater, host } = await setup(feed, {
+      downloadRetryCount: 1,
+      downloadRetryDelayMs: 1,
+      fetch: async (url) => {
+        if (url.pathname.endsWith(".tar.gz")) {
+          throw sensitiveError;
+        }
+        return feed.fetch(url);
+      },
+    });
+    const warnSpy = vi
+      .spyOn(host.ctx.log, "warn")
+      .mockImplementation((event, fields) => {
+        warnings.push({ event, fields });
+      });
+    const infoSpy = vi
+      .spyOn(host.ctx.log, "info")
+      .mockImplementation((event, fields) => {
+        infos.push({ event, fields });
+      });
+    try {
+      await updater.check();
+      const state = updater.state();
+      expect(state.kind).toBe("failed");
+      const exposedError = state.kind === "failed" ? state.error : "";
+      expect(exposedError).not.toContain("proxy-user:proxy-pass");
+      expect(exposedError).not.toContain("sample-bearer-token-value");
+      expect(exposedError).not.toContain("sample-query-secret-value");
+      expect(exposedError).toContain("http://[REDACTED]@proxy.internal:8080");
+      expect(exposedError).toContain("Bearer [REDACTED]");
+      expect(exposedError).toContain("?token=[REDACTED]");
+
+      const checkFailedLog = warnings.find(
+        (entry) => entry.event === "update.check_failed",
+      );
+      expect(checkFailedLog).toBeDefined();
+      const loggedError =
+        typeof checkFailedLog?.fields?.error === "string"
+          ? checkFailedLog.fields.error
+          : "";
+      expect(loggedError).toBe(exposedError);
+      expect(loggedError).not.toContain("proxy-user:proxy-pass");
+      expect(loggedError).not.toContain("sample-bearer-token-value");
+      expect(loggedError).not.toContain("sample-query-secret-value");
+
+      const retryLog = infos.find(
+        (entry) => entry.event === "update.download_retry",
+      );
+      expect(retryLog).toBeDefined();
+      const retryError =
+        typeof retryLog?.fields?.error === "string"
+          ? retryLog.fields.error
+          : "";
+      expect(retryError).not.toContain("proxy-user:proxy-pass");
+      expect(retryError).not.toContain("sample-bearer-token-value");
+      expect(retryError).not.toContain("sample-query-secret-value");
+      expect(retryError).toContain("http://[REDACTED]@proxy.internal:8080");
+      expect(retryError).toContain("Bearer [REDACTED]");
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+      await host.stop("quit");
+    }
   });
 });
 

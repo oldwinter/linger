@@ -1,3 +1,4 @@
+import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -42,6 +43,7 @@ export interface UpdateFetchOptions {
   readonly resolveProxy?: (url: string) => Promise<string>;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly onResponse?: (info: UpdateFetchResponseInfo) => void;
+  readonly allowLocal?: boolean;
 }
 
 type ProxyRoute =
@@ -116,7 +118,12 @@ function assertAllowedUpdateUrl(
   if (url.username || url.password) {
     throw new Error("Refusing update URL with embedded credentials");
   }
-  if (forbidRestrictedRedirect && isRestrictedNetworkHost(url.hostname)) {
+  if (
+    forbidRestrictedRedirect &&
+    (isRestrictedNetworkHost(url.hostname) ||
+      (net.isIP(stripIpv6Brackets(url.hostname)) !== 0 &&
+        isRestrictedResolvedIp(url.hostname)))
+  ) {
     throw new Error(`Refusing update redirect to restricted host`);
   }
 }
@@ -166,6 +173,194 @@ function formatHostPort(hostname: string, port: number): string {
 function tlsServername(hostname: string): string | undefined {
   const bare = stripIpv6Brackets(hostname);
   return net.isIP(bare) === 0 ? bare : undefined;
+}
+
+function httpsProxyTlsOptions(
+  proxyHost: string,
+): Pick<https.RequestOptions, "servername" | "checkServerIdentity"> {
+  const bare = stripIpv6Brackets(proxyHost);
+  const servername = tlsServername(bare);
+  if (servername !== undefined) {
+    return { servername };
+  }
+  return {
+    // Prevent Node's https client from deriving SNI from `headers.host`
+    // (which carries the target origin authority, not the proxy host) while
+    // verifying the proxy certificate against the proxy IP literal instead of
+    // falling back to "localhost".
+    servername: "",
+    checkServerIdentity: (_host, cert) => tls.checkServerIdentity(bare, cert),
+  };
+}
+
+function isRestrictedIpv4Octets(
+  a: number,
+  b: number,
+  _c: number,
+  _d: number,
+): boolean {
+  // 0.0.0.0/8 (unspecified), 10.0.0.0/8 (RFC1918), 100.64.0.0/10 (CGNAT),
+  // 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / cloud metadata),
+  // 172.16.0.0/12 (RFC1918), 192.168.0.0/16 (RFC1918), 224.0.0.0/4+ (multicast/reserved).
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a >= 224
+  );
+}
+
+/**
+ * Returns true if a resolved IPv4 or IPv6 literal falls into loopback,
+ * RFC1918 private, link-local (including cloud metadata 169.254.169.254),
+ * CGNAT, multicast/reserved, ULA, or IPv4-mapped/compatible/NAT64 ranges.
+ */
+export function isRestrictedResolvedIp(address: string): boolean {
+  const bare = stripIpv6Brackets(address.trim()).toLowerCase();
+  if (!bare) return true;
+  if (isRestrictedNetworkHost(bare)) return true;
+  if (net.isIPv4(bare)) {
+    const octets = bare.split(".").map((part) => Number(part));
+    if (octets.length !== 4) return true;
+    return isRestrictedIpv4Octets(
+      octets[0]!,
+      octets[1]!,
+      octets[2]!,
+      octets[3]!,
+    );
+  }
+  if (net.isIPv6(bare) || bare.includes(":")) {
+    const bytes = parseIpv6Bytes(bare);
+    if (!bytes) return true;
+    const isAllZeroPrefix12 = bytes.subarray(0, 12).every((v) => v === 0);
+    // Unspecified (::), loopback (::1), or deprecated IPv4-compatible (::a.b.c.d).
+    if (isAllZeroPrefix12) {
+      if (
+        bytes[12] === 0 &&
+        bytes[13] === 0 &&
+        bytes[14] === 0 &&
+        (bytes[15] === 0 || bytes[15] === 1)
+      ) {
+        return true;
+      }
+      return isRestrictedIpv4Octets(
+        bytes[12]!,
+        bytes[13]!,
+        bytes[14]!,
+        bytes[15]!,
+      );
+    }
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d, including expanded hex forms).
+    const isV4Mapped =
+      bytes.subarray(0, 10).every((v) => v === 0) &&
+      bytes[10] === 0xff &&
+      bytes[11] === 0xff;
+    if (isV4Mapped) {
+      return isRestrictedIpv4Octets(
+        bytes[12]!,
+        bytes[13]!,
+        bytes[14]!,
+        bytes[15]!,
+      );
+    }
+    // NAT64 well-known prefix (64:ff9b::/96).
+    const isNat64 =
+      bytes[0] === 0x00 &&
+      bytes[1] === 0x64 &&
+      bytes[2] === 0xff &&
+      bytes[3] === 0x9b &&
+      bytes.subarray(4, 12).every((v) => v === 0);
+    if (isNat64) {
+      return isRestrictedIpv4Octets(
+        bytes[12]!,
+        bytes[13]!,
+        bytes[14]!,
+        bytes[15]!,
+      );
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8).
+    const first = bytes[0]!;
+    const second = bytes[1]!;
+    if (
+      (first & 0xfe) === 0xfc ||
+      (first === 0xfe && (second & 0xc0) === 0x80) ||
+      first === 0xff
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Builds a Node `net.LookupFunction` that resolves all addresses for a
+ * direct-connection hostname and rejects the connection if any resolved
+ * address targets a loopback, private, link-local, or CGNAT network.
+ */
+export function createSafeDirectLookup(
+  resolveDns?: typeof dns.lookup,
+): net.LookupFunction {
+  return (hostname, options, callback) => {
+    const normalizedOptions =
+      typeof options === "number" ? { family: options } : options;
+    const wantAll = Boolean(normalizedOptions?.all);
+    const queryOptions: dns.LookupAllOptions = {
+      ...(normalizedOptions?.family !== undefined
+        ? { family: normalizedOptions.family }
+        : {}),
+      ...(normalizedOptions?.hints !== undefined
+        ? { hints: normalizedOptions.hints }
+        : {}),
+      ...(normalizedOptions?.verbatim !== undefined
+        ? { verbatim: normalizedOptions.verbatim }
+        : {}),
+      all: true,
+    };
+    const lookupFn = resolveDns ?? dns.lookup;
+    lookupFn(hostname, queryOptions, (err, results) => {
+      if (err) {
+        callback(err, "", 0);
+        return;
+      }
+      const rawResults = results as unknown;
+      const list: readonly dns.LookupAddress[] = Array.isArray(rawResults)
+        ? (rawResults as readonly dns.LookupAddress[])
+        : typeof rawResults === "string"
+          ? [{ address: rawResults, family: net.isIP(rawResults) || 4 }]
+          : [];
+      if (list.length === 0) {
+        callback(
+          new Error(`DNS lookup returned no addresses for ${hostname}`),
+          "",
+          0,
+        );
+        return;
+      }
+      for (const entry of list) {
+        if (isRestrictedResolvedIp(entry.address)) {
+          callback(
+            new Error(
+              "Refusing direct update connection to restricted IP address",
+            ),
+            "",
+            0,
+          );
+          return;
+        }
+      }
+      if (wantAll) {
+        callback(null, [...list]);
+        return;
+      }
+      const first = list[0]!;
+      callback(null, first.address, first.family);
+    });
+  };
 }
 
 function parseHostPort(
@@ -500,7 +695,6 @@ async function openHttpConnectTunnel(
   const authority = formatHostPort(target.hostname, targetPort(target));
   const headers: Record<string, string> = { host: authority };
   if (proxy.authHeader) headers["proxy-authorization"] = proxy.authHeader;
-  const proxyClient = proxy.kind === "https" ? https : http;
   return new Promise<net.Socket>((resolve, reject) => {
     let settled = false;
     const finish = (error: Error | undefined, socket?: net.Socket): void => {
@@ -513,14 +707,26 @@ async function openHttpConnectTunnel(
         resolve(socket!);
       }
     };
-    const connectReq = proxyClient.request({
-      host: proxy.host,
-      port: proxy.port,
-      method: "CONNECT",
-      path: authority,
-      headers,
-      agent: false,
-    });
+    const connectReq =
+      proxy.kind === "https"
+        ? https.request({
+            host: proxy.host,
+            port: proxy.port,
+            method: "CONNECT",
+            path: authority,
+            headers,
+            agent: false,
+            rejectUnauthorized: true,
+            ...httpsProxyTlsOptions(proxy.host),
+          })
+        : http.request({
+            host: proxy.host,
+            port: proxy.port,
+            method: "CONNECT",
+            path: authority,
+            headers,
+            agent: false,
+          });
     const onAbort = signal
       ? () => {
           const reason = abortReasonError(signal);
@@ -735,13 +941,19 @@ function requestOverTunnelSocket(
     tunnel.destroy();
     return Promise.reject(abortReasonError(signal));
   }
+  const bareTargetHost = stripIpv6Brackets(url.hostname);
   const servername =
-    url.protocol === "https:" ? tlsServername(url.hostname) : undefined;
+    url.protocol === "https:" ? tlsServername(bareTargetHost) : undefined;
   const transport: net.Socket =
     url.protocol === "https:"
       ? tls.connect({
           socket: tunnel,
-          ...(servername ? { servername } : {}),
+          ...(servername
+            ? { servername }
+            : {
+                checkServerIdentity: (_host, cert) =>
+                  tls.checkServerIdentity(bareTargetHost, cert),
+              }),
           rejectUnauthorized: true,
         })
       : tunnel;
@@ -774,6 +986,7 @@ async function getOverRoute(
   route: ProxyRoute,
   headers: Readonly<Record<string, string>>,
   idleTimeoutMs: number,
+  allowLocalUpdateUrl: boolean,
   signal?: AbortSignal,
 ): Promise<http.IncomingMessage> {
   if (route.kind === "direct") {
@@ -786,8 +999,12 @@ async function getOverRoute(
     if (!client) {
       throw new Error(`Unsupported protocol ${url.protocol}`);
     }
+    const requestOptions: http.RequestOptions = {
+      headers,
+      ...(allowLocalUpdateUrl ? {} : { lookup: createSafeDirectLookup() }),
+    };
     return requestViaClient(
-      (onResponse) => client.get(url, { headers }, onResponse),
+      (onResponse) => client.get(url, requestOptions, onResponse),
       url.pathname,
       idleTimeoutMs,
       signal,
@@ -796,7 +1013,6 @@ async function getOverRoute(
 
   if (route.kind === "http" || route.kind === "https") {
     if (url.protocol === "http:") {
-      const proxyClient = route.kind === "https" ? https : http;
       const proxyHeaders: Record<string, string> = {
         ...headers,
         host: url.host,
@@ -807,16 +1023,29 @@ async function getOverRoute(
       };
       return requestViaClient(
         (onResponse) =>
-          proxyClient.get(
-            {
-              host: route.host,
-              port: route.port,
-              path: url.toString(),
-              headers: proxyHeaders,
-              agent: false,
-            },
-            onResponse,
-          ),
+          route.kind === "https"
+            ? https.get(
+                {
+                  host: route.host,
+                  port: route.port,
+                  path: url.toString(),
+                  headers: proxyHeaders,
+                  agent: false,
+                  rejectUnauthorized: true,
+                  ...httpsProxyTlsOptions(route.host),
+                },
+                onResponse,
+              )
+            : http.get(
+                {
+                  host: route.host,
+                  port: route.port,
+                  path: url.toString(),
+                  headers: proxyHeaders,
+                  agent: false,
+                },
+                onResponse,
+              ),
         url.pathname,
         idleTimeoutMs,
         signal,
@@ -846,6 +1075,7 @@ async function getWithProxyFallback(
   headers: Readonly<Record<string, string>>,
   idleTimeoutMs: number,
   options: UpdateFetchOptions,
+  allowLocalUpdateUrl: boolean,
 ): Promise<http.IncomingMessage> {
   const routes = await resolveProxyRoutes(url, options);
   let lastError: unknown;
@@ -858,6 +1088,7 @@ async function getWithProxyFallback(
         route,
         headers,
         idleTimeoutMs,
+        allowLocalUpdateUrl,
         options.signal,
       );
     } catch (error) {
@@ -897,7 +1128,8 @@ export async function updateFetch(
   let target = url;
   let requireHttps = url.protocol === "https:";
   const initialRestricted = isRestrictedNetworkHost(url.hostname);
-  assertAllowedUpdateUrl(target, requireHttps);
+  const allowLocalUpdateUrl = options.allowLocal ?? initialRestricted;
+  assertAllowedUpdateUrl(target, requireHttps, !allowLocalUpdateUrl);
   for (let redirects = 0; ; redirects += 1) {
     signal?.throwIfAborted();
     const response = await getWithProxyFallback(
@@ -905,6 +1137,7 @@ export async function updateFetch(
       requestHeaders,
       idleTimeoutMs,
       options,
+      allowLocalUpdateUrl,
     );
     const status = response.statusCode ?? 0;
     const location = response.headers.location;
@@ -914,7 +1147,7 @@ export async function updateFetch(
         throw new Error(`${url.pathname} redirected too many times`);
       const next = new URL(location, target);
       if (target.protocol === "https:") requireHttps = true;
-      assertAllowedUpdateUrl(next, requireHttps, !initialRestricted);
+      assertAllowedUpdateUrl(next, requireHttps, !allowLocalUpdateUrl);
       target = next;
       continue;
     }
