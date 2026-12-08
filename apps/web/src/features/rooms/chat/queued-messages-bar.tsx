@@ -70,8 +70,7 @@ export function QueuedMessagesBar({
                 const pendingAction = pendingActionByMessageId[item.message_id];
                 const canControl =
                   canManageAll ||
-                  !currentActorId ||
-                  item.author.id === currentActorId;
+                  Boolean(currentActorId && item.author.id === currentActorId);
                 const preview = summarizeQueuedMessage(item.raw_message);
                 const agentNames = showTargetAgents
                   ? item.target_agents
