@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -160,5 +163,270 @@ func TestExternalGatewayServiceLifecycleAndBindOperation(t *testing.T) {
 	gemSpec := provider.OperationSpec{Provider: "gemini", AgentID: "actor_gem"}
 	if code, err := svc.BindOperation(&gemSpec); err == nil || code != localmodels.ExternalGatewayErrAirlockUnsupportedProtocol {
 		t.Fatalf("expected gemini BindOperation fail-closed %s, got code=%q err=%v", localmodels.ExternalGatewayErrAirlockUnsupportedProtocol, code, err)
+	}
+}
+
+func startMockMagpieServer(t *testing.T, modelID string) (*httptest.Server, int) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/hello":
+			_, _ = w.Write([]byte(`{"name":"magpie","version":"0.9.2"}`))
+		case "/v1/models":
+			_, _ = fmt.Fprintf(w, `{"data":[{"id":%q,"display_name":"Mock Model","owned_by":"anthropic","reasoning":true}]}`, modelID)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	_, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi(%q): %v", portStr, err)
+	}
+	return srv, port
+}
+
+func TestExternalGatewayServiceCustomPortStatusModelsAndRestart(t *testing.T) {
+	_, customPort := startMockMagpieServer(t, "anthropic/claude-custom-port")
+	stateDir := t.TempDir()
+	hostHome := t.TempDir()
+
+	// Do not pass a PortOverride prober: default prober resolves settings.json or 3425.
+	svc := NewExternalGatewayService(ExternalGatewayServiceOptions{
+		StateDir:      stateDir,
+		HostHome:      hostHome,
+		StopResidents: func() (int, error) { return 0, nil },
+	})
+	defer svc.Close()
+
+	takePayload := fmt.Sprintf(`{"port":%d,"runtimes":["claude","pi"]}`, customPort)
+	takeRes, err := svc.TakeoverPayload(context.Background(), json.RawMessage(takePayload))
+	if err != nil {
+		t.Fatalf("TakeoverPayload(customPort=%d): %v", customPort, err)
+	}
+	if takeRes["enabled"] != true || takeRes["port"] != customPort || takeRes["model_count"] != 1 {
+		t.Fatalf("unexpected takeover result: %+v", takeRes)
+	}
+
+	// StatusPayload and ModelsPayload must probe customPort instead of 3425.
+	statusRes, err := svc.StatusPayload(context.Background(), json.RawMessage(`{"force":true}`))
+	if err != nil {
+		t.Fatalf("StatusPayload after custom-port takeover: %v", err)
+	}
+	probeMap, ok := statusRes["probe"].(map[string]any)
+	if !ok || probeMap["ready"] != true || probeMap["port"] != customPort || statusRes["port"] != customPort || statusRes["model_count"] != 1 {
+		t.Fatalf("StatusPayload probed wrong port or missed models: %+v", statusRes)
+	}
+
+	modelsRes, err := svc.ModelsPayload(context.Background())
+	if err != nil {
+		t.Fatalf("ModelsPayload after custom-port takeover: %v", err)
+	}
+	if modelsRes["port"] != customPort || modelsRes["total"] != 1 {
+		t.Fatalf("ModelsPayload probed wrong port: %+v", modelsRes)
+	}
+
+	// Simulate daemon restart with only persisted local-gateway.json on disk.
+	restarted := NewExternalGatewayService(ExternalGatewayServiceOptions{
+		StateDir:      stateDir,
+		HostHome:      hostHome,
+		StopResidents: func() (int, error) { return 0, nil },
+	})
+	defer restarted.Close()
+
+	restartedStatus, err := restarted.StatusPayload(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("restarted StatusPayload: %v", err)
+	}
+	restartedProbe, _ := restartedStatus["probe"].(map[string]any)
+	if restartedProbe["ready"] != true || restartedProbe["port"] != customPort || restartedStatus["model_count"] != 1 {
+		t.Fatalf("restarted StatusPayload probed wrong port: %+v", restartedStatus)
+	}
+
+	restartedModels, err := restarted.ModelsPayload(context.Background())
+	if err != nil {
+		t.Fatalf("restarted ModelsPayload: %v", err)
+	}
+	if restartedModels["port"] != customPort || restartedModels["total"] != 1 {
+		t.Fatalf("restarted ModelsPayload probed wrong port: %+v", restartedModels)
+	}
+}
+
+func TestExternalGatewayServiceTakeoverValidationNoProxyLeakOrMutationAndRollback(t *testing.T) {
+	_, portA := startMockMagpieServer(t, "anthropic/claude-a")
+	_, portB := startMockMagpieServer(t, "anthropic/claude-b")
+	stateDir := t.TempDir()
+	hostHome := t.TempDir()
+
+	svc := NewExternalGatewayService(ExternalGatewayServiceOptions{
+		StateDir:      stateDir,
+		HostHome:      hostHome,
+		StopResidents: func() (int, error) { return 0, nil },
+	})
+	defer svc.Close()
+
+	// 1. Invalid fallback_policy on initial takeover must not leak a proxy listener or write state.
+	badInitial := fmt.Sprintf(`{"port":%d,"runtimes":["claude"],"fallback_policy":"bogus_policy"}`, portA)
+	if _, err := svc.TakeoverPayload(context.Background(), json.RawMessage(badInitial)); err == nil {
+		t.Fatal("expected invalid fallback_policy to fail")
+	} else {
+		var gwErr *ExternalGatewayActionError
+		if !errors.As(err, &gwErr) || gwErr.Code != "EXTGW_INVALID_REQUEST" {
+			t.Fatalf("unexpected error for invalid fallback_policy: %v", err)
+		}
+	}
+	svc.mu.Lock()
+	leakedProxy := svc.proxy
+	svc.mu.Unlock()
+	if leakedProxy != nil {
+		t.Fatalf("failed initial takeover leaked proxy listening on %s", leakedProxy.Addr())
+	}
+	if state, err := localmodels.ReadExternalGatewayState(stateDir); err != nil || state != nil {
+		t.Fatalf("expected no persisted state after failed initial takeover, got state=%+v err=%v", state, err)
+	}
+
+	// 2. Valid takeover on portA starts proxy targeting portA.
+	goodInitial := fmt.Sprintf(`{"port":%d,"runtimes":["claude"]}`, portA)
+	if _, err := svc.TakeoverPayload(context.Background(), json.RawMessage(goodInitial)); err != nil {
+		t.Fatalf("valid takeover on portA failed: %v", err)
+	}
+	svc.mu.Lock()
+	liveProxy := svc.proxy
+	svc.mu.Unlock()
+	if liveProxy == nil || liveProxy.UpstreamPort() != portA {
+		t.Fatalf("expected live proxy targeting %d, got %+v", portA, liveProxy)
+	}
+
+	// 3. Failed second takeover targeting portB must not mutate the live proxy port or disk state.
+	badSecond := fmt.Sprintf(`{"port":%d,"runtimes":["claude"],"fallback_policy":"bogus_policy"}`, portB)
+	if _, err := svc.TakeoverPayload(context.Background(), json.RawMessage(badSecond)); err == nil {
+		t.Fatal("expected second takeover with bogus fallback_policy to fail")
+	}
+	if gotPort := liveProxy.UpstreamPort(); gotPort != portA {
+		t.Fatalf("failed takeover mutated live proxy upstream port from %d to %d", portA, gotPort)
+	}
+	if state, err := localmodels.ReadExternalGatewayState(stateDir); err != nil || state == nil || state.Port != portA {
+		t.Fatalf("disk state changed after failed takeover: state=%+v err=%v", state, err)
+	}
+
+	// 4. Proxy update failure (self-loop to proxy's own bound port) rolls back disk state to portA.
+	_, boundPortStr, err := net.SplitHostPort(liveProxy.Addr())
+	if err != nil {
+		t.Fatalf("SplitHostPort(proxy): %v", err)
+	}
+	boundPort, err := strconv.Atoi(boundPortStr)
+	if err != nil {
+		t.Fatalf("Atoi(proxy port): %v", err)
+	}
+	svc.requireLiveOnTake = false
+	selfLoopReq := fmt.Sprintf(`{"port":%d,"runtimes":["claude"]}`, boundPort)
+	if _, err := svc.TakeoverPayload(context.Background(), json.RawMessage(selfLoopReq)); err == nil {
+		t.Fatal("expected self-loop takeover to fail with EXTGW_PROXY_FAILED")
+	} else {
+		var gwErr *ExternalGatewayActionError
+		if !errors.As(err, &gwErr) || gwErr.Code != "EXTGW_PROXY_FAILED" {
+			t.Fatalf("expected EXTGW_PROXY_FAILED on self-loop, got %v", err)
+		}
+	}
+	if gotPort := liveProxy.UpstreamPort(); gotPort != portA {
+		t.Fatalf("self-loop failure mutated live proxy port from %d to %d", portA, gotPort)
+	}
+	if state, err := localmodels.ReadExternalGatewayState(stateDir); err != nil || state == nil || !state.Enabled || state.Port != portA {
+		t.Fatalf("expected disk state rolled back to enabled port %d, got state=%+v err=%v", portA, state, err)
+	}
+}
+
+func TestExternalGatewayServiceSecondaryTakeoverRemovesPiProvider(t *testing.T) {
+	_, customPort := startMockMagpieServer(t, "anthropic/claude-sonnet-4-5")
+	stateDir := t.TempDir()
+	hostHome := t.TempDir()
+
+	// Seed managed pi-home with an existing user provider and pre-takeover default.
+	piDir := localmodels.ManagedPiDir(stateDir)
+	if err := os.MkdirAll(piDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(piDir): %v", err)
+	}
+	seedModels := `{"providers":{"custom-user":{"baseUrl":"http://127.0.0.1:11434/v1","api":"openai-completions","apiKey":"none","models":[{"id":"seed-model"}]}}}`
+	if err := os.WriteFile(filepath.Join(piDir, "models.json"), []byte(seedModels), 0o600); err != nil {
+		t.Fatalf("WriteFile(models.json): %v", err)
+	}
+	seedSettings := `{"defaultProvider":"custom-user","defaultModel":"seed-model"}`
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(seedSettings), 0o600); err != nil {
+		t.Fatalf("WriteFile(settings.json): %v", err)
+	}
+
+	svc := NewExternalGatewayService(ExternalGatewayServiceOptions{
+		StateDir:      stateDir,
+		HostHome:      hostHome,
+		StopResidents: func() (int, error) { return 0, nil },
+	})
+	defer svc.Close()
+
+	// First takeover includes "pi" and sets Pi default to extgw-magpie.
+	firstReq := fmt.Sprintf(`{"port":%d,"runtimes":["claude","pi"],"set_pi_default":true}`, customPort)
+	if _, err := svc.TakeoverPayload(context.Background(), json.RawMessage(firstReq)); err != nil {
+		t.Fatalf("first takeover: %v", err)
+	}
+	modelsAfterFirst, err := os.ReadFile(filepath.Join(piDir, "models.json"))
+	if err != nil {
+		t.Fatalf("read models.json after first takeover: %v", err)
+	}
+	if !strings.Contains(string(modelsAfterFirst), localmodels.ExternalGatewayProviderMagpie) {
+		t.Fatalf("expected %s in models.json after first takeover: %s", localmodels.ExternalGatewayProviderMagpie, modelsAfterFirst)
+	}
+
+	// Second takeover omits port (must keep customPort) and removes "pi".
+	secondRes, err := svc.TakeoverPayload(context.Background(), json.RawMessage(`{"runtimes":["claude"]}`))
+	if err != nil {
+		t.Fatalf("second takeover removing pi: %v", err)
+	}
+	if secondRes["port"] != customPort {
+		t.Fatalf("expected second takeover without port to keep %d, got %+v", customPort, secondRes["port"])
+	}
+	modelsAfterSecond, err := os.ReadFile(filepath.Join(piDir, "models.json"))
+	if err != nil {
+		t.Fatalf("read models.json after second takeover: %v", err)
+	}
+	if strings.Contains(string(modelsAfterSecond), localmodels.ExternalGatewayProviderMagpie) {
+		t.Fatalf("expected %s to be removed from models.json when pi is dropped: %s", localmodels.ExternalGatewayProviderMagpie, modelsAfterSecond)
+	}
+	if !strings.Contains(string(modelsAfterSecond), "custom-user") {
+		t.Fatalf("expected existing user provider to remain in models.json: %s", modelsAfterSecond)
+	}
+	settingsAfterSecond, err := os.ReadFile(filepath.Join(piDir, "settings.json"))
+	if err != nil {
+		t.Fatalf("read settings.json after second takeover: %v", err)
+	}
+	if !strings.Contains(string(settingsAfterSecond), `"custom-user"`) {
+		t.Fatalf("expected pre-takeover defaultProvider restored in settings.json, got %s", settingsAfterSecond)
+	}
+}
+
+func TestExternalGatewayServiceBindOperationLogsWarnOnCorruptState(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.WriteFile(localmodels.ExternalGatewayStatePath(stateDir), []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt local-gateway.json: %v", err)
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	svc := NewExternalGatewayService(ExternalGatewayServiceOptions{
+		StateDir: stateDir,
+		HostHome: t.TempDir(),
+		Logger:   logger,
+	})
+	defer svc.Close()
+
+	spec := provider.OperationSpec{Provider: "claude", AgentID: "actor_alpha"}
+	if code, err := svc.BindOperation(&spec); err != nil || code != "" || spec.ExternalGateway != nil {
+		t.Fatalf("expected direct fallback on corrupt state, got code=%q err=%v binding=%+v", code, err, spec.ExternalGateway)
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "external_gateway.state_read_failed") || !strings.Contains(logged, "bind_operation") {
+		t.Fatalf("expected WARN log for unreadable local-gateway state, got: %s", logged)
 	}
 }

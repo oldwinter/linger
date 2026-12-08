@@ -103,14 +103,22 @@ func (a *App) dispatchLocalGatewayControl(
 		}
 	}
 	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded == nil {
 		return nil, &localGatewayUpstreamError{
 			Status:  http.StatusBadGateway,
 			Code:    "BAD_GATEWAY",
 			Message: "Invalid local gateway response payload.",
 		}
 	}
-	if result, ok := decoded["result"].(map[string]any); ok {
+	if rawResult, hasResult := decoded["result"]; hasResult {
+		result, ok := rawResult.(map[string]any)
+		if !ok || result == nil {
+			return nil, &localGatewayUpstreamError{
+				Status:  http.StatusBadGateway,
+				Code:    "BAD_GATEWAY",
+				Message: "Invalid local gateway response payload.",
+			}
+		}
 		return result, nil
 	}
 	return decoded, nil
@@ -225,6 +233,10 @@ func (a *App) listLocalComputerLocalGatewayModels(c *gin.Context) {
 	result, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "local_gateway_models", nil)
 	if err != nil {
 		a.writeLocalGatewayError(c, err)
+		return
+	}
+	if result == nil {
+		a.writeError(c, http.StatusBadGateway, "BAD_GATEWAY", "Invalid local gateway response payload.")
 		return
 	}
 	result["computer_id"] = computer.ComputerID

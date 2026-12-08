@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 
 import { redactDiagnostics } from "./diagnostics-redaction.js";
-import { sanitizeXdgEnv } from "./open-url.js";
 
 export const MAGPIE_HOMEBREW_CASK = "homebrew/cask/magpie" as const;
 export const MAGPIE_HOMEBREW_COMMAND = [
@@ -78,23 +77,39 @@ export interface MagpieInstallDeps {
 const DEFAULT_BREW_INSTALL_TIMEOUT_MS = 180_000;
 const MAX_INSTALL_OUTPUT_CHARS = 512;
 
-const BREW_STRIPPED_ENV_KEYS = new Set([
-  "HOMEBREW_CASK_OPTS",
-  "HOMEBREW_API_DOMAIN",
+// Strict minimal allowlist passed to `brew install --cask` so Electron/LingerX
+// secrets, dynamic loader hooks, Homebrew feed/binary overrides (`HOMEBREW_*`),
+// and scripting runtime hooks (`RUBY*`, `GEM_*`, `PERL5*`, `PYTHON*`) can never
+// leak into the Homebrew subprocess.
+const BREW_ALLOWED_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "TMPDIR",
+  "LC_ALL",
+  "LC_COLLATE",
+  "LC_CTYPE",
+  "LC_MESSAGES",
+  "LC_MONETARY",
+  "LC_NUMERIC",
+  "LC_TIME",
 ]);
 
 let brewInstallInFlight = false;
 
-// Strips Electron/LingerX secrets, dynamic loader hooks, and Homebrew override
-// variables that could redirect cask arguments or package feeds before spawning
-// `brew`.
+// Builds a strict minimal environment for spawning `brew`, stripping all
+// Electron/LingerX secrets, loader hooks, `HOMEBREW_*` overrides, and scripting
+// interpreter variables (`RUBYOPT`/`RUBYLIB`/`GEM_*`/`PERL5OPT`/`PYTHON*`).
 export function sanitizeBrewInstallEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const clean = sanitizeXdgEnv(sourceEnv);
-  for (const key of Object.keys(clean)) {
-    if (BREW_STRIPPED_ENV_KEYS.has(key.toUpperCase())) {
-      delete clean[key];
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    if (BREW_ALLOWED_ENV_KEYS.has(key)) {
+      clean[key] = value;
     }
   }
   return clean;
@@ -234,6 +249,16 @@ function sanitizeInstallSummary(raw: string): string {
   return `${redacted.slice(0, MAX_INSTALL_OUTPUT_CHARS)}...`;
 }
 
+function sanitizeInstallError(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return sanitizeInstallSummary(raw);
+}
+
 // Executes a strictly hardcoded, shell-free Magpie install action only after
 // both payload validation (all 3 disclosures + sponsorConfirmed=true) and a
 // native main-process Sponsor confirmation prompt succeed. Never runs curl|sh.
@@ -266,7 +291,20 @@ export async function executeMagpieInstall(
         releasesUrl: MAGPIE_RELEASES_URL,
       };
     }
-    await deps.openReleasesUrl(MAGPIE_RELEASES_URL);
+    try {
+      await deps.openReleasesUrl(MAGPIE_RELEASES_URL);
+    } catch (error) {
+      return {
+        ok: false,
+        method: request.method,
+        status: "failed",
+        code: "OPEN_RELEASES_FAILED",
+        message:
+          sanitizeInstallError(error) ||
+          "Could not open official Magpie releases page.",
+        releasesUrl: MAGPIE_RELEASES_URL,
+      };
+    }
     return {
       ok: true,
       method: request.method,
@@ -312,7 +350,21 @@ export async function executeMagpieInstall(
   }
   brewInstallInFlight = true;
   try {
-    const approved = await deps.confirmWithSponsor(spec);
+    let approved: boolean;
+    try {
+      approved = await deps.confirmWithSponsor(spec);
+    } catch (error) {
+      return {
+        ok: false,
+        method: request.method,
+        status: "failed",
+        code: "SPONSOR_DIALOG_FAILED",
+        message:
+          sanitizeInstallError(error) ||
+          "Could not display native Sponsor confirmation dialog.",
+        releasesUrl: MAGPIE_RELEASES_URL,
+      };
+    }
     if (!approved) {
       return {
         ok: false,
@@ -325,11 +377,24 @@ export async function executeMagpieInstall(
     }
 
     const runner = deps.runBrewInstall ?? defaultRunBrewInstall;
-    const outcome = await runner("brew", [
-      "install",
-      "--cask",
-      MAGPIE_HOMEBREW_CASK,
-    ]);
+    let outcome: { exitCode: number; output: string };
+    try {
+      outcome = await runner("brew", [
+        "install",
+        "--cask",
+        MAGPIE_HOMEBREW_CASK,
+      ]);
+    } catch (error) {
+      return {
+        ok: false,
+        method: request.method,
+        status: "failed",
+        code: "HOMEBREW_INSTALL_FAILED",
+        message:
+          sanitizeInstallError(error) || "Homebrew failed to install Magpie.",
+        releasesUrl: MAGPIE_RELEASES_URL,
+      };
+    }
     if (outcome.exitCode !== 0) {
       return {
         ok: false,
