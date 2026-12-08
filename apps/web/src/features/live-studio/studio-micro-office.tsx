@@ -6,6 +6,8 @@ import {
   Route01Icon,
   Search01Icon,
   Sun01Icon,
+  VolumeHighIcon,
+  VolumeOffIcon,
 } from "@hugeicons/core-free-icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -31,6 +33,8 @@ import {
   type HandoffActorAnchor,
   StudioHandoffOverlay,
 } from "./studio-handoff-overlay";
+import { WhipCrackOverlay, WhipIcon } from "./studio-whip-icon";
+import type { StudioWhipController, WhipDeskEffect } from "./studio-whip-nudge";
 import type {
   LiveStudioAgentEntry,
   LiveStudioHandoffEdge,
@@ -53,6 +57,7 @@ export interface StudioMicroOfficeProps {
   readonly selectedActorId?: string;
   readonly tenantId?: string;
   readonly visible: boolean;
+  readonly whip?: StudioWhipController;
 }
 
 interface MeasuredCardRect {
@@ -268,6 +273,7 @@ export function StudioMicroOffice({
   selectedActorId,
   tenantId = "",
   visible,
+  whip,
 }: StudioMicroOfficeProps) {
   const t = useT();
   const gridStageRef = useRef<HTMLDivElement>(null);
@@ -434,7 +440,7 @@ export function StudioMicroOffice({
       if (!(target instanceof Element)) return;
       if (
         target.closest(
-          ".live-studio-desk, .live-studio-handoff-hit, .live-studio-lane-midpoint-btn, .live-studio-flight-pill, .live-studio-lane-toggle",
+          ".live-studio-desk, .live-studio-desk-whip-btn, .live-studio-handoff-hit, .live-studio-lane-midpoint-btn, .live-studio-flight-pill, .live-studio-lane-toggle",
         )
       ) {
         return;
@@ -473,8 +479,9 @@ export function StudioMicroOffice({
       data-lane-mode={laneMode}
       data-lighting={effectiveLighting}
       data-testid="live-studio-floor"
+      data-whip-mode={whip?.whipMode ? "true" : "false"}
     >
-      {/* Top studio bar: lighting mode, quota countdown, active status pills, and tri-state handoff lane toggle */}
+      {/* Top studio bar: lighting mode, quota countdown, active status pills, handoff lane toggle, and Supervisor Whip */}
       <div className="relative z-10 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-app-surface/90 px-3.5 py-2.5 backdrop-blur-sm">
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill tone={isNightQuota ? "warning" : "neutral"}>
@@ -493,6 +500,15 @@ export function StudioMicroOffice({
               resetAt={effectiveQuotaResetAt}
               visible={visible}
             />
+          ) : null}
+
+          {whip?.whipMode ? (
+            <span
+              className="live-studio-whip-mode-hint"
+              data-testid="studio-whip-mode-hint"
+            >
+              {t(m.whipModeHint)}
+            </span>
           ) : null}
         </div>
 
@@ -545,6 +561,48 @@ export function StudioMicroOffice({
               </span>
             </button>
           ) : null}
+
+          {whip ? (
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                aria-label={t(
+                  whip.whipMode ? m.whipModePutDownAria : m.whipModePickUpAria,
+                )}
+                aria-pressed={whip.whipMode}
+                className="live-studio-whip-toggle"
+                data-active={whip.whipMode ? "true" : "false"}
+                data-testid="studio-whip-mode-toggle"
+                data-voice-risk="never"
+                onClick={whip.toggleWhipMode}
+                type="button"
+              >
+                <WhipIcon size={15} />
+                <span>
+                  {t(whip.whipMode ? m.whipModePutDown : m.whipModePickUp)}
+                </span>
+              </button>
+
+              <button
+                aria-label={t(
+                  whip.soundEnabled ? m.whipSoundOnAria : m.whipSoundOffAria,
+                )}
+                aria-pressed={whip.soundEnabled}
+                className="live-studio-whip-sound-btn"
+                data-testid="studio-whip-sound-toggle"
+                data-voice-risk="never"
+                onClick={whip.toggleSound}
+                title={t(
+                  whip.soundEnabled ? m.whipSoundOnAria : m.whipSoundOffAria,
+                )}
+                type="button"
+              >
+                <Icon
+                  icon={whip.soundEnabled ? VolumeHighIcon : VolumeOffIcon}
+                  size={15}
+                />
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -581,11 +639,15 @@ export function StudioMicroOffice({
                     cur === agent.actor_id ? null : cur,
                   )
                 }
+                onWhip={whip?.whipAgent}
                 reducedMotion={reducedMotion}
                 selected={selectedActorId === agent.actor_id}
                 spotlightRole={spotlightRole}
                 spotlightState={spotlightState}
                 visible={visible}
+                whipEffect={whip?.effectsByActor[agent.actor_id]}
+                whipMode={Boolean(whip?.whipMode)}
+                whipNowMs={whip?.nowMs ?? 0}
               />
             );
           })}
@@ -617,11 +679,15 @@ interface StudioAgentDeskCardProps {
   readonly onSelect: (agent: LiveStudioAgentEntry) => void;
   readonly onSpotlightEnter: () => void;
   readonly onSpotlightLeave: () => void;
+  readonly onWhip?: (agent: LiveStudioAgentEntry) => void;
   readonly reducedMotion: boolean;
   readonly selected: boolean;
   readonly spotlightRole?: HandoffSpotlightRole;
   readonly spotlightState: SpotlightCardState;
   readonly visible: boolean;
+  readonly whipEffect?: WhipDeskEffect;
+  readonly whipMode: boolean;
+  readonly whipNowMs: number;
 }
 
 function StudioAgentDeskCard({
@@ -630,11 +696,15 @@ function StudioAgentDeskCard({
   onSelect,
   onSpotlightEnter,
   onSpotlightLeave,
+  onWhip,
   reducedMotion,
   selected,
   spotlightRole,
   spotlightState,
   visible,
+  whipEffect,
+  whipMode,
+  whipNowMs,
 }: StudioAgentDeskCardProps) {
   const t = useT();
   const avatarKey = resolveAgentAvatarKey({
@@ -644,10 +714,21 @@ function StudioAgentDeskCard({
   });
   const appearance = agentAvatarAppearance(avatarKey);
   const label = stateLabel(agent.state, t);
+  const isOverdrive = Boolean(
+    whipEffect && whipEffect.overdriveUntil > whipNowMs,
+  );
+  const cooldownSec =
+    whipEffect && whipEffect.cooldownUntil > whipNowMs
+      ? Math.ceil((whipEffect.cooldownUntil - whipNowMs) / 1000)
+      : 0;
+  const impactActive = Boolean(whipEffect?.impactActive);
+  const comboCount = whipEffect?.comboCount ?? 0;
+  const hasQuickWhip = Boolean(!whipMode && onWhip);
+
   const shouldAnimateAvatar =
     visible &&
     !reducedMotion &&
-    (agent.state === "working" || agent.state === "look_around");
+    (agent.state === "working" || agent.state === "look_around" || isOverdrive);
   const showMonitorSmoke = agent.state === "error" && agent.error_streak >= 3;
   const showConfetti = agent.state === "done" && !reducedMotion;
 
@@ -659,302 +740,424 @@ function StudioAgentDeskCard({
       : (agent.activity_label ?? label);
 
   return (
-    <button
-      aria-label={t(m.deskCardAria, { name: agent.display_name, state: label })}
-      aria-pressed={selected}
-      className={`live-studio-desk group flex min-w-0 w-full cursor-pointer flex-col gap-3 p-3.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-        selected ? "ring-2 ring-ring" : ""
-      }`}
-      data-actor-id={agent.actor_id}
-      data-compacting={agent.compacting ? "true" : "false"}
-      data-motion-family={appearance.motion}
-      data-selected={selected ? "true" : "false"}
-      data-spotlight={spotlightState}
-      data-state={agent.state}
-      data-testid={`studio-desk-${agent.actor_id}`}
-      data-voice-risk="confirm"
-      onBlur={onSpotlightLeave}
-      onClick={() => onSelect(agent)}
-      onFocus={onSpotlightEnter}
+    <div
+      className="live-studio-desk-wrap group/desk relative min-w-0"
+      data-whip-active={
+        impactActive || Boolean(whipEffect?.bubbleText) ? "true" : "false"
+      }
       onMouseEnter={onSpotlightEnter}
       onMouseLeave={onSpotlightLeave}
-      ref={cardRef}
-      title={hoverTitle}
-      type="button"
     >
-      <div className="flex min-w-0 items-start justify-between gap-3">
-        {/* Character workstation avatar zone */}
-        <div
-          className={`relative flex min-w-0 flex-1 items-center gap-3 ${
-            agent.state === "look_around" && !reducedMotion
-              ? "live-studio-patrol-actor"
-              : ""
-          }`}
-          data-patrol={agent.state === "look_around" ? "true" : undefined}
-        >
-          <div className="relative size-12 shrink-0">
-            <AgentAvatarPortrait
-              animate={shouldAnimateAvatar}
-              avatarKey={avatarKey}
-              cheer={agent.state === "done" && !reducedMotion ? 1 : 0}
-            />
+      <button
+        aria-label={
+          whipMode
+            ? t(m.whipDeskCardWhipAria, {
+                name: agent.display_name,
+                state: label,
+              })
+            : t(m.deskCardAria, { name: agent.display_name, state: label })
+        }
+        aria-pressed={whipMode ? undefined : selected}
+        className={`live-studio-desk group flex h-full min-w-0 w-full cursor-pointer flex-col gap-3 p-3.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          selected ? "ring-2 ring-ring" : ""
+        }`}
+        data-actor-id={agent.actor_id}
+        data-compacting={agent.compacting ? "true" : "false"}
+        data-has-quick-whip={hasQuickWhip ? "true" : "false"}
+        data-motion-family={appearance.motion}
+        data-overdrive={isOverdrive ? "true" : "false"}
+        data-selected={selected ? "true" : "false"}
+        data-spotlight={spotlightState}
+        data-state={agent.state}
+        data-testid={`studio-desk-${agent.actor_id}`}
+        data-voice-risk={whipMode ? "never" : "confirm"}
+        data-whipped={impactActive ? "true" : "false"}
+        onBlur={(event) => {
+          if (
+            !event.currentTarget.parentElement?.contains(event.relatedTarget)
+          ) {
+            onSpotlightLeave();
+          }
+        }}
+        onClick={() => (whipMode && onWhip ? onWhip(agent) : onSelect(agent))}
+        onFocus={onSpotlightEnter}
+        onMouseEnter={onSpotlightEnter}
+        ref={cardRef}
+        title={hoverTitle}
+        type="button"
+      >
+        <div className="flex min-w-0 items-start justify-between gap-3">
+          {/* Character workstation avatar zone */}
+          <div
+            className={`relative flex min-w-0 flex-1 items-center gap-3 ${
+              agent.state === "look_around" && !reducedMotion
+                ? "live-studio-patrol-actor"
+                : ""
+            }`}
+            data-patrol={agent.state === "look_around" ? "true" : undefined}
+          >
+            <div className="relative size-12 shrink-0">
+              <AgentAvatarPortrait
+                animate={shouldAnimateAvatar}
+                avatarKey={avatarKey}
+                cheer={
+                  (agent.state === "done" && !reducedMotion ? 1 : 0) +
+                  (whipEffect?.crackSeq ?? 0)
+                }
+              />
 
-            {/* Idle static zZ glyph */}
-            {agent.state === "idle" ? (
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute -top-1.5 -right-1.5 rounded-full border border-border bg-app-surface px-1 text-2xs font-medium text-app-muted"
-                data-testid="idle-zz-badge"
-              >
-                zZ
-              </span>
-            ) : null}
+              {/* Idle static zZ glyph */}
+              {agent.state === "idle" ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -top-1.5 -right-1.5 rounded-full border border-border bg-app-surface px-1 text-2xs font-medium text-app-muted"
+                  data-testid="idle-zz-badge"
+                >
+                  zZ
+                </span>
+              ) : null}
 
-            {/* Single non-looping "!" visual pop on entering working */}
-            {agent.state === "working" ? (
-              <span
-                aria-hidden="true"
-                className="live-studio-working-cue pointer-events-none absolute -top-2 -right-1.5 inline-flex size-4 items-center justify-center rounded-full bg-app-info text-2xs font-bold text-primary-foreground"
-                data-testid="working-cue-pop"
-                key={`${agent.actor_id}-${agent.updated_at ?? "working"}`}
-              >
-                !
-              </span>
-            ) : null}
+              {/* Single non-looping "!" visual pop on entering working */}
+              {agent.state === "working" ? (
+                <span
+                  aria-hidden="true"
+                  className="live-studio-working-cue pointer-events-none absolute -top-2 -right-1.5 inline-flex size-4 items-center justify-center rounded-full bg-app-info text-2xs font-bold text-primary-foreground"
+                  data-testid="working-cue-pop"
+                  key={`${agent.actor_id}-${agent.updated_at ?? "working"}`}
+                >
+                  !
+                </span>
+              ) : null}
 
-            {/* Look Around detective magnifying glass badge */}
-            {agent.state === "look_around" ? (
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute -right-1.5 -bottom-1.5 inline-flex size-5 items-center justify-center rounded-full border border-border bg-app-surface text-app-info shadow-sm"
-                data-testid="look-around-badge"
-              >
-                <Icon icon={Search01Icon} size={11} />
-              </span>
-            ) : null}
+              {/* Look Around detective magnifying glass badge */}
+              {agent.state === "look_around" ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -right-1.5 -bottom-1.5 inline-flex size-5 items-center justify-center rounded-full border border-border bg-app-surface text-app-info shadow-sm"
+                  data-testid="look-around-badge"
+                >
+                  <Icon icon={Search01Icon} size={11} />
+                </span>
+              ) : null}
 
-            {/* Restrained 1.4s done confetti burst */}
-            {showConfetti ? (
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-1/2 top-0"
-                data-testid="done-confetti"
-              >
-                {CONFETTI_DOT_IDS.map((dotId) => (
-                  <span className="live-studio-confetti-dot" key={dotId} />
-                ))}
-              </span>
-            ) : null}
-          </div>
-
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span className="truncate text-sm font-semibold text-app-ink">
-                {agent.display_name}
-              </span>
+              {/* Restrained 1.4s done confetti burst */}
+              {showConfetti ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-1/2 top-0"
+                  data-testid="done-confetti"
+                >
+                  {CONFETTI_DOT_IDS.map((dotId) => (
+                    <span className="live-studio-confetti-dot" key={dotId} />
+                  ))}
+                </span>
+              ) : null}
             </div>
-            {agent.role ? (
-              <p className="truncate text-xs text-app-muted">{agent.role}</p>
-            ) : null}
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-sm font-semibold text-app-ink">
+                  {agent.display_name}
+                </span>
+              </div>
+              {agent.role ? (
+                <p className="truncate text-xs text-app-muted">{agent.role}</p>
+              ) : null}
+            </div>
           </div>
-        </div>
 
-        {/* Right status badge / sign / spotlight direction role badge */}
-        <div className="flex shrink-0 flex-col items-end gap-1">
-          {spotlightRole ? (
-            <span
-              className="live-studio-role-badge"
-              data-role={spotlightRole}
-              data-testid={`spotlight-role-${agent.actor_id}`}
-            >
-              {roleBadgeText(spotlightRole, t)}
-            </span>
-          ) : null}
-
-          {agent.state === "needs_you" ? (
-            <span
-              className="live-studio-sign-badge inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-xs font-semibold shadow-sm"
-              data-testid="needs-you-sign"
-            >
-              <Icon icon={Alert02Icon} size={12} />
-              <span>{t(m.needsYouSignLabel)}</span>
-            </span>
-          ) : (
-            <StatusPill tone={statePillTone(agent.state)}>
-              <span className="inline-flex items-center gap-1">
-                {agent.state === "done" ? (
-                  <Icon icon={CheckmarkCircle02Icon} size={11} />
-                ) : null}
-                {agent.state === "waiting_quota" ? (
-                  <Icon icon={Moon02Icon} size={11} />
-                ) : null}
-                <span>{label}</span>
+          {/* Right status badge / sign / spotlight direction role badge */}
+          <div className="flex shrink-0 flex-col items-end gap-1">
+            {spotlightRole ? (
+              <span
+                className="live-studio-role-badge"
+                data-role={spotlightRole}
+                data-testid={`spotlight-role-${agent.actor_id}`}
+              >
+                {roleBadgeText(spotlightRole, t)}
               </span>
-            </StatusPill>
-          )}
+            ) : null}
 
-          {agent.state === "error" && agent.error_streak > 0 ? (
-            <span className="text-2xs font-medium text-(--app-status-danger-text) tabular-nums">
-              {t(m.errorStreakBadge, { count: agent.error_streak })}
-            </span>
-          ) : null}
-        </div>
-      </div>
+            {agent.state === "needs_you" ? (
+              <span
+                className="live-studio-sign-badge inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-xs font-semibold shadow-sm"
+                data-testid="needs-you-sign"
+              >
+                <Icon icon={Alert02Icon} size={12} />
+                <span>{t(m.needsYouSignLabel)}</span>
+              </span>
+            ) : (
+              <StatusPill tone={statePillTone(agent.state)}>
+                <span className="inline-flex items-center gap-1">
+                  {agent.state === "done" ? (
+                    <Icon icon={CheckmarkCircle02Icon} size={11} />
+                  ) : null}
+                  {agent.state === "waiting_quota" ? (
+                    <Icon icon={Moon02Icon} size={11} />
+                  ) : null}
+                  <span>{label}</span>
+                </span>
+              </StatusPill>
+            )}
 
-      {/* State-specific workstation strip */}
-      {agent.state === "working" ? (
-        <div className="space-y-1.5">
-          {agent.activity_label ? (
-            <p className="truncate text-xs text-app-body">
-              {agent.activity_label}
-            </p>
-          ) : null}
-          <div className="live-studio-working-bar" aria-hidden="true">
-            <div className="live-studio-working-bar-fill" />
-          </div>
-        </div>
-      ) : null}
-
-      {agent.state === "look_around" ? (
-        <p className="truncate text-xs text-app-muted">
-          {agent.activity_label || t(m.lookAroundPatrolLabel)}
-        </p>
-      ) : null}
-
-      {agent.state === "needs_you" ? (
-        agent.activity_label ? (
-          <div className="flex min-w-0 items-center justify-between gap-2 text-xs">
-            <span className="min-w-0 flex-1 truncate text-app-body">
-              {agent.activity_label}
-            </span>
-            <span className="shrink-0 font-medium text-app-warning">
-              {t(m.needsYouClickHint)}
-            </span>
-          </div>
-        ) : (
-          <p className="truncate text-xs font-medium text-app-warning">
-            {t(m.needsYouClickHint)}
-          </p>
-        )
-      ) : null}
-
-      {agent.state === "waiting_quota" ? (
-        <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-app-muted tabular-nums">
-          <span className="min-w-0 flex-1 truncate">
-            {agent.activity_label || t(m.lightingNightQuotaLabel)}
-          </span>
-          <QuotaDeskCountdownLabel
-            resetAt={agent.quota_reset_at}
-            visible={visible}
-          />
-        </div>
-      ) : null}
-
-      {agent.state === "error" ? (
-        <div className="flex items-center justify-between gap-2">
-          <p className="min-w-0 flex-1 truncate text-xs text-(--app-status-danger-text)">
-            {agent.activity_label || t(m.stateError)}
-          </p>
-          {showMonitorSmoke && !reducedMotion ? (
-            <svg
-              aria-label={t(m.errorSmokeAria)}
-              className="h-7 w-9 shrink-0 overflow-visible"
-              data-testid="monitor-smoke"
-              role="img"
-              viewBox="0 0 36 28"
-            >
-              <circle
-                className="live-studio-smoke-puff"
-                cx="14"
-                cy="11"
-                r="3"
-              />
-              <circle
-                className="live-studio-smoke-puff"
-                cx="20"
-                cy="9"
-                r="3.5"
-              />
-              <circle
-                className="live-studio-smoke-puff"
-                cx="17"
-                cy="12"
-                r="2.5"
-              />
-              <rect
-                className="fill-app-surface-soft stroke-app-danger"
-                height="10"
-                rx="2"
-                strokeWidth="1.2"
-                width="16"
-                x="10"
-                y="15"
-              />
-              <line
-                className="stroke-app-muted"
-                strokeWidth="1.2"
-                x1="14"
-                x2="22"
-                y1="27"
-                y2="27"
-              />
-            </svg>
-          ) : showMonitorSmoke && reducedMotion ? (
-            <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-danger-text)"
-              data-testid="monitor-smoke-static-warning"
-            >
-              <Icon icon={Alert02Icon} size={11} />
-              <span>
+            {agent.state === "error" && agent.error_streak > 0 ? (
+              <span className="text-2xs font-medium text-(--app-status-danger-text) tabular-nums">
                 {t(m.errorStreakBadge, { count: agent.error_streak })}
               </span>
+            ) : null}
+          </div>
+        </div>
+
+        {/* State-specific workstation strip */}
+        {agent.state === "working" ? (
+          <div className="space-y-1.5">
+            {agent.activity_label ? (
+              <p className="truncate text-xs text-app-body">
+                {agent.activity_label}
+              </p>
+            ) : null}
+            <div className="live-studio-working-bar" aria-hidden="true">
+              <div className="live-studio-working-bar-fill" />
+            </div>
+          </div>
+        ) : null}
+
+        {agent.state === "look_around" ? (
+          <p className="truncate text-xs text-app-muted">
+            {agent.activity_label || t(m.lookAroundPatrolLabel)}
+          </p>
+        ) : null}
+
+        {agent.state === "needs_you" ? (
+          agent.activity_label ? (
+            <div className="flex min-w-0 items-center justify-between gap-2 text-xs">
+              <span className="min-w-0 flex-1 truncate text-app-body">
+                {agent.activity_label}
+              </span>
+              <span className="shrink-0 font-medium text-app-warning">
+                {t(m.needsYouClickHint)}
+              </span>
+            </div>
+          ) : (
+            <p className="truncate text-xs font-medium text-app-warning">
+              {t(m.needsYouClickHint)}
+            </p>
+          )
+        ) : null}
+
+        {agent.state === "waiting_quota" ? (
+          <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-app-muted tabular-nums">
+            <span className="min-w-0 flex-1 truncate">
+              {agent.activity_label || t(m.lightingNightQuotaLabel)}
             </span>
-          ) : null}
+            <QuotaDeskCountdownLabel
+              resetAt={agent.quota_reset_at}
+              visible={visible}
+            />
+          </div>
+        ) : null}
+
+        {agent.state === "error" ? (
+          <div className="flex items-center justify-between gap-2">
+            <p className="min-w-0 flex-1 truncate text-xs text-(--app-status-danger-text)">
+              {agent.activity_label || t(m.stateError)}
+            </p>
+            {showMonitorSmoke && !reducedMotion ? (
+              <svg
+                aria-label={t(m.errorSmokeAria)}
+                className="h-7 w-9 shrink-0 overflow-visible"
+                data-testid="monitor-smoke"
+                role="img"
+                viewBox="0 0 36 28"
+              >
+                <circle
+                  className="live-studio-smoke-puff"
+                  cx="14"
+                  cy="11"
+                  r="3"
+                />
+                <circle
+                  className="live-studio-smoke-puff"
+                  cx="20"
+                  cy="9"
+                  r="3.5"
+                />
+                <circle
+                  className="live-studio-smoke-puff"
+                  cx="17"
+                  cy="12"
+                  r="2.5"
+                />
+                <rect
+                  className="fill-app-surface-soft stroke-app-danger"
+                  height="10"
+                  rx="2"
+                  strokeWidth="1.2"
+                  width="16"
+                  x="10"
+                  y="15"
+                />
+                <line
+                  className="stroke-app-muted"
+                  strokeWidth="1.2"
+                  x1="14"
+                  x2="22"
+                  y1="27"
+                  y2="27"
+                />
+              </svg>
+            ) : showMonitorSmoke && reducedMotion ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-danger-text)"
+                data-testid="monitor-smoke-static-warning"
+              >
+                <Icon icon={Alert02Icon} size={11} />
+                <span>
+                  {t(m.errorStreakBadge, { count: agent.error_streak })}
+                </span>
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {agent.state === "done" ? (
+          <p className="truncate text-xs text-app-success">
+            {agent.activity_label || t(m.doneCalmLabel)}
+          </p>
+        ) : null}
+
+        {agent.state === "idle" ? (
+          <p className="truncate text-xs text-app-muted">
+            {agent.activity_label || t(m.deskIdleNoRole)}
+          </p>
+        ) : null}
+
+        {/* Overdrive turbo strip & real nudge feedback */}
+        {isOverdrive || whipEffect?.deliveryBadge || cooldownSec > 0 ? (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums">
+              {isOverdrive ? (
+                <span
+                  className="live-studio-overdrive-badge"
+                  data-testid="studio-overdrive-badge"
+                >
+                  <span aria-hidden="true">🔥</span>
+                  <span>
+                    {comboCount > 1
+                      ? t(m.whipOverdriveComboBadge, { count: comboCount })
+                      : t(m.whipOverdriveBadge)}
+                  </span>
+                </span>
+              ) : null}
+
+              {whipEffect?.deliveryBadge ? (
+                <span
+                  className="rounded-full border border-border bg-app-surface-soft px-2 py-0.5 font-medium text-app-body"
+                  data-testid="studio-whip-delivery-badge"
+                >
+                  {whipEffect.deliveryBadge}
+                </span>
+              ) : null}
+
+              {cooldownSec > 0 ? (
+                <span className="text-app-muted">
+                  {t(m.whipCooldownTag, { seconds: cooldownSec })}
+                </span>
+              ) : null}
+            </div>
+
+            {isOverdrive && agent.state !== "working" ? (
+              <div aria-hidden="true" className="live-studio-working-bar">
+                <div className="live-studio-working-bar-fill" />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Context compaction robot vacuum easter egg */}
+        {agent.compacting ? (
+          reducedMotion ? (
+            <div
+              className="inline-flex items-center gap-1.5 self-start rounded-full border border-border bg-app-surface-soft px-2.5 py-0.5 text-2xs font-medium text-app-muted"
+              data-testid="compacting-static-pill"
+            >
+              <span>{t(m.compactingBadge)}</span>
+            </div>
+          ) : (
+            <div
+              aria-label={t(m.robotVacuumAria)}
+              className="live-studio-vacuum-track flex items-center justify-between px-2.5"
+              data-testid="robot-vacuum"
+              role="img"
+            >
+              <svg
+                aria-hidden="true"
+                className="live-studio-vacuum-bot h-4 w-5 text-app-ink"
+                viewBox="0 0 24 18"
+              >
+                <ellipse cx="12" cy="11" fill="currentColor" rx="9" ry="5" />
+                <circle className="fill-app-info" cx="12" cy="9" r="2" />
+              </svg>
+              <span className="ml-auto text-2xs font-medium text-app-muted">
+                {t(m.compactingBadge)}
+              </span>
+            </div>
+          )
+        ) : null}
+      </button>
+
+      {/* Floating comic speech bubble on whipped card */}
+      {whipEffect?.bubbleText ? (
+        <div
+          className="live-studio-whip-bubble"
+          data-testid={`studio-whip-bubble-${agent.actor_id}`}
+          data-tone={whipEffect.bubbleTone}
+          role="status"
+        >
+          {whipEffect.bubbleText}
         </div>
       ) : null}
 
-      {agent.state === "done" ? (
-        <p className="truncate text-xs text-app-success">
-          {agent.activity_label || t(m.doneCalmLabel)}
-        </p>
+      {/* Sweeping SVG lash + impact spark + crack stamp overlay */}
+      {impactActive && whipEffect ? (
+        <WhipCrackOverlay
+          crackLabel={t(m.whipCrackStamp)}
+          crackSeq={whipEffect.crackSeq}
+          reducedMotion={reducedMotion}
+        />
       ) : null}
 
-      {agent.state === "idle" ? (
-        <p className="truncate text-xs text-app-muted">
-          {agent.activity_label || t(m.deskIdleNoRole)}
-        </p>
+      {/* Normal-mode sibling quick-whip hover/focus/touch button (never nested inside desk button) */}
+      {hasQuickWhip && onWhip ? (
+        <button
+          aria-label={
+            cooldownSec > 0
+              ? t(m.whipDeskQuickCooldownAria, {
+                  name: agent.display_name,
+                  seconds: cooldownSec,
+                })
+              : t(m.whipDeskQuickAria, { name: agent.display_name })
+          }
+          className="live-studio-desk-whip-btn absolute right-2.5 bottom-2.5 z-20 opacity-0 group-hover/desk:opacity-100 group-focus-within/desk:opacity-100 focus-visible:opacity-100"
+          data-testid={`studio-desk-whip-${agent.actor_id}`}
+          data-voice-risk="never"
+          onBlur={(event) => {
+            if (
+              !event.currentTarget.parentElement?.contains(event.relatedTarget)
+            ) {
+              onSpotlightLeave();
+            }
+          }}
+          onClick={() => onWhip(agent)}
+          onFocus={onSpotlightEnter}
+          type="button"
+        >
+          <WhipIcon size={13} />
+          <span>
+            {cooldownSec > 0 ? `${cooldownSec}s` : t(m.whipDeskQuickLabel)}
+          </span>
+        </button>
       ) : null}
-
-      {/* Context compaction robot vacuum easter egg */}
-      {agent.compacting ? (
-        reducedMotion ? (
-          <div
-            className="inline-flex items-center gap-1.5 self-start rounded-full border border-border bg-app-surface-soft px-2.5 py-0.5 text-2xs font-medium text-app-muted"
-            data-testid="compacting-static-pill"
-          >
-            <span>{t(m.compactingBadge)}</span>
-          </div>
-        ) : (
-          <div
-            aria-label={t(m.robotVacuumAria)}
-            className="live-studio-vacuum-track flex items-center justify-between px-2.5"
-            data-testid="robot-vacuum"
-            role="img"
-          >
-            <svg
-              aria-hidden="true"
-              className="live-studio-vacuum-bot h-4 w-5 text-app-ink"
-              viewBox="0 0 24 18"
-            >
-              <ellipse cx="12" cy="11" fill="currentColor" rx="9" ry="5" />
-              <circle className="fill-app-info" cx="12" cy="9" r="2" />
-            </svg>
-            <span className="ml-auto text-2xs font-medium text-app-muted">
-              {t(m.compactingBadge)}
-            </span>
-          </div>
-        )
-      ) : null}
-    </button>
+    </div>
   );
 }

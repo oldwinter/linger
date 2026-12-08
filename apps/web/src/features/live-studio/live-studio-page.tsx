@@ -28,6 +28,7 @@ import {
   type StudioTimelapseHandle,
   StudioTimelapsePanel,
 } from "./studio-timelapse-panel";
+import { useStudioWhip } from "./studio-whip-nudge";
 
 /**
  * Lazy-loaded Live Studio page hosting the seven-state micro-office radar,
@@ -64,6 +65,11 @@ export function LiveStudioPage() {
       snapshotAgents.find((agent) => agent.actor_id === selectedActorId) ?? null
     );
   }, [selectedActorId, snapshot, snapshotAgents]);
+
+  const whip = useStudioWhip({
+    onOpenNeedsYouAgent: (agent) => setSelectedActorId(agent.actor_id),
+    tenantId,
+  });
 
   const timelapseEvents = Array.isArray(timelapse?.events)
     ? timelapse.events
@@ -267,6 +273,7 @@ export function LiveStudioPage() {
               selectedActorId={selectedAgent?.actor_id}
               tenantId={tenantId}
               visible={visible}
+              whip={whip}
             />
 
             {selectedAgent ? (
