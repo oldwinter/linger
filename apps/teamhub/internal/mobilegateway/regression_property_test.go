@@ -677,8 +677,11 @@ func TestPropertyWSWireReadWithIdleTimeout(t *testing.T) {
 
 		case 1:
 			// Peer sends WebSocket pings renewing deadline past initial idle, then binary payload.
-			idle := time.Duration(rapid.IntRange(25, 35).Draw(rt, "ping_idle_ms")) * time.Millisecond
-			pings := rapid.IntRange(2, 3).Draw(rt, "pings")
+			// Use generous idle headroom (>=160ms) vs per-ping gap (55ms) so loaded CI runners do not
+			// trip the idle timer before a ping arrives, while total duration (4*55ms = 220ms) still
+			// exceeds the initial idle window to prove deadline renewal.
+			idle := time.Duration(rapid.IntRange(160, 200).Draw(rt, "ping_idle_ms")) * time.Millisecond
+			pings := rapid.IntRange(4, 5).Draw(rt, "pings")
 			wantPayload := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "ping_bin_payload")
 
 			pongs := make(chan string, pings+1)
@@ -707,7 +710,7 @@ func TestPropertyWSWireReadWithIdleTimeout(t *testing.T) {
 				gotCh <- msg
 			}()
 
-			gap := idle / 2
+			const gap = 55 * time.Millisecond
 			for p := range pings {
 				time.Sleep(gap)
 				tag := fmt.Sprintf("p-%d", p)

@@ -281,7 +281,6 @@ func (u *propUnwrapFlusher) Unwrap() http.ResponseWriter { return u.ResponseWrit
 
 // Regression commits: 30e2192bd
 func TestPropertySSEWriterPerWriteDeadlineAndFailedLatch(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	t.Run("state_machine_failed_latch_deadlines_and_close", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
@@ -1473,7 +1472,6 @@ func TestPropertyHerdrCoreOpCacheConcurrencyBoundsAndTenantIsolation(t *testing.
 
 // Regression commits: e64c78e00
 func TestPropertyHerdrCoreAttachBoundsAndResumedClaim(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	const signingSecret = "prop-herdr-attach-secret"
 
 	var claimsMu sync.Mutex

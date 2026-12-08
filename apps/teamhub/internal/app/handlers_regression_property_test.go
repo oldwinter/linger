@@ -180,7 +180,6 @@ func TestPropertyResolveDefaultSubscriptionRuntime(t *testing.T) {
 
 // Regression commits: 0ec2159c9
 func TestPropertyAgentSendEmojiStructuredValidationIssues(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	engine := newAgentAPIContractTestEngine(&App{})
 
 	validEmojis := []string{"joy", "ok_hand", "+1", "heart", "tada", "rocket", "fire", "100", "eyes", "sparkles"}
@@ -401,7 +400,6 @@ func TestPropertyContentDispositionRFC5987FallbackFormatting(t *testing.T) {
 
 // Regression commits: 56f26e28e
 func TestPropertyUploadLimitBytesFormattingAnd413Details(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	const (
 		kb = int64(1024)
@@ -507,7 +505,6 @@ func TestPropertyUploadLimitBytesFormattingAnd413Details(t *testing.T) {
 
 // Regression commits: 3f68fbe16
 func TestPropertyLocalMediaHTTPRequestDecodeBounds(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	application := &App{}
 
 	t.Run("multipart_part_limit_and_guidance_finite_bounds", func(t *testing.T) {

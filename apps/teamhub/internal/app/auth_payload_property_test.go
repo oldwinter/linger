@@ -101,7 +101,6 @@ func propReadOnlyAllowlistSet() map[string]struct{} {
 
 // Regression commits: f23c1e169
 func TestPropertyAgentAPIAuthBeforeDecodeAndExecutionClaims(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	forbiddenSet := make(map[string]struct{}, len(agentExecutionClaimKeys))
 	for _, k := range agentExecutionClaimKeys {
@@ -313,7 +312,6 @@ func TestPropertyAgentAPIAuthBeforeDecodeAndExecutionClaims(t *testing.T) {
 
 // Regression commits: 1ca578d95
 func TestPropertyAgentAPIRunTokenBindingAndReadOnlySweepRoutes(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	allowlist := propReadOnlyAllowlistSet()
 	allowedRouteList := make([]string, 0, len(allowlist))
 	for k := range allowlist {
@@ -527,7 +525,6 @@ func TestPropertyAgentAPIRunTokenBindingAndReadOnlySweepRoutes(t *testing.T) {
 
 // Regression commits: f23c1e169
 func TestPropertyLocalAiLabJSONBoundsAndGlossaryValidation(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	// Shared 1 MiB + 16 KiB base buffer to avoid per-iteration megabyte allocations.
 	bigPad := strings.Repeat("a", (1<<20)+16384)
@@ -692,7 +689,6 @@ func TestPropertyLocalAiLabJSONBoundsAndGlossaryValidation(t *testing.T) {
 
 // Regression commits: a8b03f40c
 func TestPropertyLocalAiLabAudioProxyNoSniffAndByteCap(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	const maxProxyAudioBytes = 24 << 20
 
@@ -1040,7 +1036,6 @@ func TestPropertyLocalAiLabUpstreamURLGuardAndNoRedirects(t *testing.T) {
 
 // Regression commits: b17cca3ad
 func TestPropertyLocalAiLabHostOwnerAndComputerOwnershipAuthz(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	application := newLocalAiLabTestApp("", "")
 	var computers map[string]agentruntimestate.LocalComputer
@@ -1203,7 +1198,6 @@ func TestPropertyLocalAiLabHostOwnerAndComputerOwnershipAuthz(t *testing.T) {
 
 // Regression commits: a3ac379f7
 func TestPropertyAgentCLIPackageSelfExportAndExternalNonOwnerGate(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	built, err := agentpackage.BuildArchive(agentpackage.ExportSource{
 		Name:         "Self Export Bot",
@@ -1472,7 +1466,6 @@ func TestPropertyDirectGoogleActiveAnotherMeOnlyGate(t *testing.T) {
 
 // Regression commits: d239cd036
 func TestPropertyCORSExplicitCanonicalOriginAllowlist(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 
 	originGen := rapid.Custom(func(t *rapid.T) string {
 		scheme := rapid.SampledFrom([]string{"http", "https", "HTTP", "HTTPS"}).Draw(t, "scheme")

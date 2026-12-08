@@ -413,7 +413,7 @@ func TestPropertyRuntimeDiagnosticSignatureDedup_9b702999b(t *testing.T) {
 							nextDiags[0].Status = "ready"
 						}
 					} else {
-						nextDiags[1].Version = fmt.Sprintf("9.%d.0", step+1)
+						nextDiags[1].Version = fmt.Sprintf("mutated-%d-%s", step+1, nextDiags[1].Version)
 					}
 				}
 
