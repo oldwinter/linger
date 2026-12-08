@@ -917,6 +917,48 @@ func (e AgentModelsStatusResponseMode) Valid() bool {
 	}
 }
 
+// Defines values for AgentModelsSwitchOnBusy.
+const (
+	AgentModelsSwitchOnBusyDefer     AgentModelsSwitchOnBusy = "defer"
+	AgentModelsSwitchOnBusySkip      AgentModelsSwitchOnBusy = "skip"
+	AgentModelsSwitchOnBusyTerminate AgentModelsSwitchOnBusy = "terminate"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsSwitchOnBusy enum.
+func (e AgentModelsSwitchOnBusy) Valid() bool {
+	switch e {
+	case AgentModelsSwitchOnBusyDefer:
+		return true
+	case AgentModelsSwitchOnBusySkip:
+		return true
+	case AgentModelsSwitchOnBusyTerminate:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsSwitchScope.
+const (
+	AgentModelsSwitchScopeAll           AgentModelsSwitchScope = "all"
+	AgentModelsSwitchScopeFollowDefault AgentModelsSwitchScope = "follow_default"
+	AgentModelsSwitchScopeSelected      AgentModelsSwitchScope = "selected"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsSwitchScope enum.
+func (e AgentModelsSwitchScope) Valid() bool {
+	switch e {
+	case AgentModelsSwitchScopeAll:
+		return true
+	case AgentModelsSwitchScopeFollowDefault:
+		return true
+	case AgentModelsSwitchScopeSelected:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentPackagePlanItemKind.
 const (
 	AgentPackagePlanItemKindAgent     AgentPackagePlanItemKind = "agent"
@@ -4435,16 +4477,32 @@ type AgentModelsStatusResponse struct {
 // AgentModelsStatusResponseMode defines model for AgentModelsStatusResponse.Mode.
 type AgentModelsStatusResponseMode string
 
-// AgentModelsSwitchRequest Switch model inference source via Sponsor confirmation. Never accepts plaintext api_key or arbitrary base_url; BYOK mode reuses the saved Computer BYOK endpoint and key.
+// AgentModelsSwitchOnBusy defines model for AgentModelsSwitchOnBusy.
+type AgentModelsSwitchOnBusy string
+
+// AgentModelsSwitchRequest Switch model inference source via Sponsor confirmation. Never accepts plaintext api_key or arbitrary base_url; BYOK mode reuses the saved Computer BYOK endpoint and key. Supports explicit model, thinking effort, agent targeting, and graceful busy handling (defer/skip/terminate).
 type AgentModelsSwitchRequest struct {
-	ForceTerminate *bool                 `json:"force_terminate,omitempty"`
-	LocalModelId   *string               `json:"local_model_id,omitempty"`
-	Mode           AgentModelsSourceMode `json:"mode"`
-	ModelId        *string               `json:"model_id,omitempty"`
-	OperationId    *string               `json:"operation_id,omitempty"`
-	Reason         *string               `json:"reason,omitempty"`
-	Runtime        *AgentModelsRuntime   `json:"runtime,omitempty"`
+	// AgentIds Optional list of Agent actor IDs when agent_scope is selected.
+	AgentIds       *[]string               `json:"agent_ids,omitempty"`
+	AgentScope     *AgentModelsSwitchScope `json:"agent_scope,omitempty"`
+	ForceTerminate *bool                   `json:"force_terminate,omitempty"`
+	LocalModelId   *string                 `json:"local_model_id,omitempty"`
+	Mode           AgentModelsSourceMode   `json:"mode"`
+
+	// Model Optional target model ID override for subscription or BYOK mode.
+	Model       *string                  `json:"model,omitempty"`
+	ModelId     *string                  `json:"model_id,omitempty"`
+	OnBusy      *AgentModelsSwitchOnBusy `json:"on_busy,omitempty"`
+	OperationId *string                  `json:"operation_id,omitempty"`
+	Reason      *string                  `json:"reason,omitempty"`
+
+	// ReasoningEffort Optional thinking effort level validated against the Runtime model catalog.
+	ReasoningEffort *string             `json:"reasoning_effort,omitempty"`
+	Runtime         *AgentModelsRuntime `json:"runtime,omitempty"`
 }
+
+// AgentModelsSwitchScope defines model for AgentModelsSwitchScope.
+type AgentModelsSwitchScope string
 
 // AgentPackageBlockedResponse defines model for AgentPackageBlockedResponse.
 type AgentPackageBlockedResponse struct {

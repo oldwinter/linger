@@ -18,21 +18,43 @@ import (
 
 var runtimeCredentialPattern = regexp.MustCompile(`(?:mcp_ctx_|cli_ctx_|th_run_)[A-Za-z0-9._-]{32,}`)
 
+type errApplyPendingRuntimeSwitch struct {
+	tenantID string
+	actorID  string
+}
+
+func (errApplyPendingRuntimeSwitch) Error() string {
+	return "apply pending runtime switch before claiming queued run"
+}
+
 func (s *Service) ClaimLocalRun(ctx context.Context, input ClaimLocalRunInput) (ClaimLocalRunResult, error) {
 	if strings.TrimSpace(input.ClaimID) == "" || len(input.ClaimID) > 256 {
 		return ClaimLocalRunResult{}, ErrInvalid
 	}
+	for attempt := 0; attempt < 2; attempt++ {
+		result, err := s.claimLocalRunOnce(ctx, input, attempt == 0 && len(s.workSettledHooks) > 0)
+		var pending errApplyPendingRuntimeSwitch
+		if errors.As(err, &pending) {
+			s.notifyAgentLocalWorkSettled(ctx, pending.tenantID, pending.actorID)
+			continue
+		}
+		return result, err
+	}
+	return ClaimLocalRunResult{}, ErrConflict
+}
+
+func (s *Service) claimLocalRunOnce(ctx context.Context, input ClaimLocalRunInput, allowPendingSwitch bool) (ClaimLocalRunResult, error) {
 	return executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (ClaimLocalRunResult, error) {
 		// Serialize the queued -> running transition with configuration reservation.
 		// Lock registration before Context, matching the update authority boundary.
-		configurationStatus, err := queries.LockAgentLocalRunConfiguration(ctx, input.ContextKey)
+		lockedConfig, err := queries.LockAgentLocalRunConfiguration(ctx, input.ContextKey)
 		if isNoRows(err) {
 			return ClaimLocalRunResult{}, ErrNotFound
 		}
 		if err != nil {
 			return ClaimLocalRunResult{}, err
 		}
-		if configurationStatus != "active" {
+		if lockedConfig.Status != "active" {
 			return ClaimLocalRunResult{}, ErrConflict
 		}
 		owner, err := lockContext(ctx, queries, input.ContextKey)
@@ -66,6 +88,12 @@ func (s *Service) ClaimLocalRun(ctx context.Context, input ClaimLocalRunInput) (
 		}
 		if !isNoRows(err) {
 			return ClaimLocalRunResult{}, err
+		}
+		if allowPendingSwitch && lockedConfig.HasPendingRuntimeSwitch {
+			return ClaimLocalRunResult{}, errApplyPendingRuntimeSwitch{
+				tenantID: lockedConfig.TenantID,
+				actorID:  lockedConfig.ActorID,
+			}
 		}
 		live, err := queries.VoiceLiveOwnsContext(ctx, input.ContextKey)
 		if err != nil {
@@ -201,6 +229,7 @@ func continuesContext(ctx context.Context, queries *store.Queries, contextKey st
 // pending native questions expire with it: the native turn that asked them is
 // gone, and the resumed turn asks again if it still needs to.
 func (s *Service) RequeueLocalRun(ctx context.Context, input RequeueLocalRunInput) error {
+	var settledTenantID, settledActorID string
 	_, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (struct{}, error) {
 		contextRow, err := lockContext(ctx, queries, input.ContextKey)
 		if err != nil {
@@ -226,8 +255,12 @@ func (s *Service) RequeueLocalRun(ctx context.Context, input RequeueLocalRunInpu
 		if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, input.ContextKey); err != nil {
 			return struct{}{}, err
 		}
+		settledTenantID, settledActorID = contextRow.TenantID, contextRow.AgentActorID
 		return struct{}{}, nil
 	})
+	if err == nil && settledActorID != "" {
+		s.notifyAgentLocalWorkSettled(ctx, settledTenantID, settledActorID)
+	}
 	return err
 }
 
@@ -238,6 +271,7 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 	}
 	var commitResult string
 	var finishedAt time.Time
+	var settledTenantID, settledActorID string
 	result, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (FinishLocalRunResult, error) {
 		contextRow, err := lockContext(ctx, queries, input.ContextKey)
 		if err != nil {
@@ -307,11 +341,15 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 			return FinishLocalRunResult{}, err
 		}
 		commitResult, finishedAt = "committed", finished.FinishedAt.Time
+		settledTenantID, settledActorID = contextRow.TenantID, contextRow.AgentActorID
 		converted, err := localRunFromRow(ctx, queries, finished)
 		return FinishLocalRunResult{Run: converted, Session: session}, err
 	})
 	if err == nil {
 		observeRunTerminalCommit(ctx, input.RunID, stop.status, commitResult, finishedAt)
+		if settledActorID != "" {
+			s.notifyAgentLocalWorkSettled(ctx, settledTenantID, settledActorID)
+		}
 	}
 	return result, err
 }
@@ -485,14 +523,14 @@ func (s *Service) ClearRuntimeSession(ctx context.Context, input ClearRuntimeSes
 	return executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (ClearRuntimeSessionResult, error) {
 		if input.ExpectedCurrentConfigurationRevision != nil {
 			// Match configuration changes and deletion: registration before Context.
-			status, err := queries.LockAgentLocalRunConfiguration(ctx, input.ContextKey)
+			lockedConfig, err := queries.LockAgentLocalRunConfiguration(ctx, input.ContextKey)
 			if isNoRows(err) {
 				return ClearRuntimeSessionResult{}, ErrNotFound
 			}
 			if err != nil {
 				return ClearRuntimeSessionResult{}, err
 			}
-			if status != "active" {
+			if lockedConfig.Status != "active" {
 				return ClearRuntimeSessionResult{}, ErrConflict
 			}
 		}

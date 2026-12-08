@@ -1,6 +1,7 @@
 package agentregistry
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -240,5 +241,55 @@ func TestStoredRuntimeModelsCapsEffortsAndResolvesDefaultAlias(t *testing.T) {
 	claudeDefault, found := storedRuntimeModel(raw, "claude", "claude-default")
 	if !found || claudeDefault.Id != "claude-first" {
 		t.Fatalf("claude-default without is_default resolved to found=%v id=%q, want claude-first", found, claudeDefault.Id)
+	}
+}
+
+func TestResolveSubscriptionModelTargetValidatesCatalogAndEffort(t *testing.T) {
+	raw := []byte(`[
+		{"type":"antigravity","status":"ready","protocol":"acp","checked_at":"2026-12-08T00:00:00Z","models":[
+			{"id":"gemini-4-neon","label":"Gemini 4 Neon","allowed_reasoning_effort":["low","medium","high","xhigh"],"default_reasoning_effort":"medium","is_default":true},
+			{"id":"gemini-flash-no-effort","label":"Gemini Flash","allowed_reasoning_effort":[]}
+		]}
+	]`)
+
+	xhigh := "xhigh"
+	model, effort, err := ResolveSubscriptionModelTarget(raw, "antigravity", "gemini-4-neon", "", &xhigh)
+	if err != nil || model != "gemini-4-neon" || effort != "xhigh" {
+		t.Fatalf("explicit model+effort = (%q,%q,%v), want (gemini-4-neon,xhigh,nil)", model, effort, err)
+	}
+
+	model, effort, err = ResolveSubscriptionModelTarget(raw, "antigravity", "gemini-4-neon", "", nil)
+	if err != nil || model != "gemini-4-neon" || effort != "medium" {
+		t.Fatalf("explicit model default effort = (%q,%q,%v), want (gemini-4-neon,medium,nil)", model, effort, err)
+	}
+
+	model, effort, err = ResolveSubscriptionModelTarget(raw, "antigravity", "", "", &xhigh)
+	if err != nil || model != "gemini-4-neon" || effort != "xhigh" {
+		t.Fatalf("default model with xhigh = (%q,%q,%v), want (gemini-4-neon,xhigh,nil)", model, effort, err)
+	}
+
+	if _, _, err := ResolveSubscriptionModelTarget(raw, "antigravity", "does-not-exist", "", nil); !errors.Is(err, ErrInvalidModelTarget) {
+		t.Fatalf("unknown model err = %v, want ErrInvalidModelTarget", err)
+	}
+
+	ultra := "ultra"
+	if _, _, err := ResolveSubscriptionModelTarget(raw, "antigravity", "gemini-4-neon", "", &ultra); !errors.Is(err, ErrInvalidReasoningEffort) {
+		t.Fatalf("unsupported effort err = %v, want ErrInvalidReasoningEffort", err)
+	}
+
+	low := "low"
+	if _, _, err := ResolveSubscriptionModelTarget(raw, "antigravity", "gemini-flash-no-effort", "", &low); !errors.Is(err, ErrInvalidReasoningEffort) {
+		t.Fatalf("effort on no-effort model err = %v, want ErrInvalidReasoningEffort", err)
+	}
+
+	model, effort, err = ResolveSubscriptionModelTarget(raw, "antigravity", "gemini-flash-no-effort", "", nil)
+	if err != nil || model != "gemini-flash-no-effort" || effort != "" {
+		t.Fatalf("no-effort model = (%q,%q,%v), want (gemini-flash-no-effort,'',nil)", model, effort, err)
+	}
+
+	noCatalog := []byte(`[{"type":"antigravity","status":"ready","protocol":"acp","checked_at":"2026-12-08T00:00:00Z"}]`)
+	model, effort, err = ResolveSubscriptionModelTarget(noCatalog, "antigravity", "gemini-4-neon", "", &xhigh)
+	if err != nil || model != "gemini-4-neon" || effort != "xhigh" {
+		t.Fatalf("uncataloged runtime = (%q,%q,%v), want (gemini-4-neon,xhigh,nil)", model, effort, err)
 	}
 }

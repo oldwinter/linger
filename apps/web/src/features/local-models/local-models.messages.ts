@@ -210,6 +210,75 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionHeading: "CLI subscription runtimes",
   subscriptionDescription:
     "Use an authenticated coding CLI subscription on {computer}. Only runtimes that are signed in and ready can be selected.",
+  subscriptionBatchHeading: "Batch Agent Runtime & Model",
+  subscriptionBatchDescription:
+    "Configure a ready coding CLI subscription, model, and thinking depth to apply across Agents on {computer}.",
+  subscriptionSectionBatchEyebrow: "Section 1 · Runtime & Model",
+  subscriptionSectionPoolEyebrow: "Section 2 · Multi-subscription Account Pool",
+  subscriptionRuntimeSectionLabel: "Target subscription runtime",
+  subscriptionSelected: "Selected",
+  subscriptionSelectRuntime: "Select {runtime}",
+  subscriptionNoReadyRuntime:
+    "No subscription runtime is signed in and ready on {computer} yet.",
+  subscriptionAgentSummary: {
+    one: "Applies to {count} Agent on {computer} ({idle} idle · {busy} running)",
+    other:
+      "Applies to {count} Agents on {computer} ({idle} idle · {busy} running)",
+  },
+  subscriptionAgentSummaryNone:
+    "No Agents are assigned to {computer} yet. Switching updates the default subscription runtime.",
+  subscriptionPendingQueueLabel: {
+    one: "{count} Agent has a pending switch queued for after its current turn:",
+    other:
+      "{count} Agents have pending switches queued for after their current turns:",
+  },
+  subscriptionModelLabel: "Model",
+  subscriptionModelDefaultOption: "{runtime} default",
+  subscriptionModelDefaultTag: "Default",
+  subscriptionEffortLabel: "Thinking depth",
+  subscriptionEffortOff: "Off",
+  subscriptionEffortNone: "None",
+  subscriptionEffortMinimal: "Minimal",
+  subscriptionEffortLow: "Low",
+  subscriptionEffortMedium: "Medium",
+  subscriptionEffortHigh: "High",
+  subscriptionEffortExtraHigh: "XHigh",
+  subscriptionEffortMaximum: "Max",
+  subscriptionEffortUltra: "Ultra",
+  subscriptionScopeLabel: "Target scope",
+  subscriptionScopeAll: "All Agents ({count})",
+  subscriptionScopeFollowDefault: "Default-following ({count})",
+  subscriptionScopeSelected: "Selected Agents ({selected}/{total})",
+  subscriptionScopeSelectAll: "Select all",
+  subscriptionScopeClearAll: "Clear",
+  subscriptionAgentBusyBadge: "Running",
+  subscriptionAgentIdleBadge: "Idle",
+  subscriptionAgentPendingBadge: "Pending → {target}",
+  subscriptionAgentAnotherMeTag: "Another Me",
+  subscriptionOnBusyLabel: "When Agents are running",
+  subscriptionRecommendedBadge: "Recommended",
+  subscriptionOnBusyDeferTitle:
+    "Switch idle now; apply to busy Agents after their current turn",
+  subscriptionOnBusyDeferHint:
+    "Running tasks finish undisturbed and automatically adopt the new runtime and model on completion.",
+  subscriptionOnBusySkipTitle: "Switch idle Agents only",
+  subscriptionOnBusySkipHint:
+    "Leave busy Agents on their current runtime and model.",
+  subscriptionOnBusyTerminateTitle:
+    "Stop running tasks and switch all immediately",
+  subscriptionOnBusyTerminateHint:
+    "Cancels active turns on targeted Agents right away. Confirmation required.",
+  subscriptionApplyButton: {
+    one: "Apply to {count} Agent",
+    other: "Apply to {count} Agents",
+  },
+  subscriptionTerminateConfirmTitle: "Stop running tasks and switch now?",
+  subscriptionTerminateConfirmDescription: {
+    one: "{count} Agent ({names}) is currently running on {computer}. Stopping its active task cannot be undone.",
+    other:
+      "{count} Agents ({names}) are currently running on {computer}. Stopping their active tasks cannot be undone.",
+  },
+  subscriptionTerminateConfirmAction: "Terminate & Switch",
   subscriptionSwitchTo: "Switch to {runtime}",
   subscriptionStandbyHint:
     "Downloaded local models stay cached on disk (only unloaded from memory to standby), so you can switch back anytime without re-downloading.",
@@ -319,6 +388,7 @@ export const localModelsMessages = defineMessages("localModels", {
   leaveSubscriptionConfirm: "Switch model source",
   sourceByok: "BYOK · {model}",
   sourceSubscription: "Subscription · {runtime}",
+  sourceSubscriptionDetail: "Subscription · {runtime} · {model}",
   byokExplanation:
     "Use your own OpenAI- or Anthropic-compatible endpoint with Pi.",
   switched: "Switched.",
@@ -327,6 +397,15 @@ export const localModelsMessages = defineMessages("localModels", {
   agentsMoved: {
     one: "{count} Agent was moved.",
     other: "{count} Agents were moved.",
+  },
+  agentsDeferred: {
+    one: "{count} busy Agent queued for after its current turn ({names}).",
+    other:
+      "{count} busy Agents queued for after their current turns ({names}).",
+  },
+  agentsSkipped: {
+    one: "{count} busy Agent skipped ({names}).",
+    other: "{count} busy Agents skipped ({names}).",
   },
   tasksEnded: {
     one: "{count} task was ended.",

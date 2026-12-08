@@ -1097,6 +1097,7 @@ function ComputerModels({
             </Notice>
           ) : null}
           <SubscriptionPanel
+            agents={source.data?.agents}
             computer={computer}
             computerName={computerName}
             disabled={switching || offline}

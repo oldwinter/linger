@@ -9,6 +9,12 @@ export type ModelSourceView = Schemas["ModelSourceView"];
 export type ModelSourceStatus = Schemas["ModelSourceStatus"];
 export type ModelSourceMode = Schemas["ModelSourceMode"];
 export type ModelSourceRuntime = Schemas["ModelSourceRuntime"];
+export type ModelSourceOnBusy = Schemas["ModelSourceOnBusy"];
+export type ModelSourceAgentScope = Schemas["ModelSourceAgentScope"];
+export type ModelSourceComputerAgent = Schemas["ModelSourceComputerAgent"];
+export type ModelSourceAffectedAgent = Schemas["ModelSourceAffectedAgent"];
+export type ModelSourcePendingRuntimeTarget =
+  Schemas["ModelSourcePendingRuntimeTarget"];
 export type ModelSourceSwitchRequest = Schemas["ModelSourceSwitchRequest"];
 export type ByokInput = Schemas["ByokInput"];
 export type ByokTestRequest = Schemas["ByokTestRequest"];

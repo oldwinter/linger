@@ -1,8 +1,9 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import {
   appNames,
   appStatus,
@@ -14,20 +15,61 @@ import type {
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
 } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import type { Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { modelSourceRuntimeLabels } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
+import { joinList } from "./local-models-rules";
 import type { ModelSourceSwitcher } from "./model-source-panel";
-import type { ModelSourceStatus } from "./model-source-queries";
+import type {
+  ModelSourceAgentScope,
+  ModelSourceComputerAgent,
+  ModelSourceOnBusy,
+  ModelSourceStatus,
+  ModelSourceSwitchRequest,
+} from "./model-source-queries";
 import { SubscriptionAccountsPanel } from "./subscription-accounts-panel";
 import type { SubscriptionAccountRuntime } from "./subscription-accounts-queries";
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
+type SubscriptionRuntime = Exclude<TeamHubLocalRuntimeType, "pi">;
 
-const SUBSCRIPTION_RUNTIMES: readonly Exclude<TeamHubLocalRuntimeType, "pi">[] =
-  ["claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes"];
+const SUBSCRIPTION_RUNTIMES: readonly SubscriptionRuntime[] = [
+  "claude",
+  "codex",
+  "antigravity",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+];
+
+const selectClassName =
+  "h-9 w-full rounded-xl border border-border/70 bg-muted/45 px-3 text-sm text-foreground transition-[background-color,border-color,box-shadow] duration-150 hover:bg-muted/70 focus:border-foreground/25 focus:bg-card focus:shadow-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
+
+const effortMessages: Readonly<Record<string, Message>> = {
+  high: m.subscriptionEffortHigh,
+  low: m.subscriptionEffortLow,
+  max: m.subscriptionEffortMaximum,
+  medium: m.subscriptionEffortMedium,
+  minimal: m.subscriptionEffortMinimal,
+  none: m.subscriptionEffortNone,
+  off: m.subscriptionEffortOff,
+  ultra: m.subscriptionEffortUltra,
+  xhigh: m.subscriptionEffortExtraHigh,
+};
+
+function formatEffortLabel(value: string, t: Translate): string {
+  if (Object.hasOwn(effortMessages, value)) {
+    return t(effortMessages[value]!);
+  }
+  const words = value.replace(/[_-]+/gu, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : value;
+}
 
 export interface ResolvedSubscriptionStatus {
   activeRuntime: ModelSourceStatus["runtime"] | undefined;
@@ -91,7 +133,24 @@ function statusBadgeTone(
   }
 }
 
+function runtimeDisplayLabel(runtime: ModelSourceStatus["runtime"]): string {
+  return Object.hasOwn(modelSourceRuntimeLabels, runtime)
+    ? modelSourceRuntimeLabels[runtime]
+    : String(runtime ?? "");
+}
+
+function formatPendingTarget(
+  pending: NonNullable<ModelSourceComputerAgent["pending_switch"]>,
+  t: Translate,
+): string {
+  const base = `${runtimeDisplayLabel(pending.runtime)} · ${pending.model}`;
+  return pending.reasoning_effort
+    ? `${base} (${formatEffortLabel(pending.reasoning_effort, t)})`
+    : base;
+}
+
 export function SubscriptionPanel({
+  agents,
   computer,
   computerName,
   disabled,
@@ -101,6 +160,7 @@ export function SubscriptionPanel({
   switcher,
   tenantId,
 }: {
+  agents?: readonly ModelSourceComputerAgent[];
   computer?: InventoryComputer;
   computerName: string;
   disabled: boolean;
@@ -111,6 +171,8 @@ export function SubscriptionPanel({
   tenantId: string;
 }) {
   const t = useT();
+  const modelSelectId = useId();
+  const busyGroupName = useId();
   const computersHref = `/t/${encodeURIComponent(tenantId)}/settings/computers`;
   const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
   const safeComputer = computer
@@ -133,21 +195,156 @@ export function SubscriptionPanel({
     return Boolean(entry && entry.status !== "not_installed");
   });
 
-  const activeRuntimeLabel = Object.hasOwn(
-    modelSourceRuntimeLabels,
-    effectiveStatus.runtime,
-  )
-    ? modelSourceRuntimeLabels[effectiveStatus.runtime]
-    : String(effectiveStatus.runtime ?? "");
-  const readySubscriptionRuntime = safeComputer
-    ? SUBSCRIPTION_RUNTIMES.find(
-        (runtimeType) => appStatus(safeComputer, runtimeType) === "ready",
-      )
+  const readyRuntimes = visibleRuntimes.filter((runtimeType) =>
+    safeComputer ? appStatus(safeComputer, runtimeType) === "ready" : true,
+  );
+
+  const defaultTargetRuntime: SubscriptionRuntime | undefined =
+    resolved.activeRuntime &&
+    resolved.activeRuntime !== "pi" &&
+    readyRuntimes.includes(resolved.activeRuntime)
+      ? resolved.activeRuntime
+      : readyRuntimes[0];
+
+  const [stateComputerId, setStateComputerId] = useState(
+    computer?.computer_id ?? "",
+  );
+  const [chosenRuntime, setChosenRuntime] =
+    useState<SubscriptionRuntime | null>(null);
+  const [chosenModelByRuntime, setChosenModelByRuntime] = useState<
+    Partial<Record<SubscriptionRuntime, string>>
+  >({});
+  const [chosenEffortByModel, setChosenEffortByModel] = useState<
+    Record<string, string>
+  >({});
+  const [agentScope, setAgentScope] = useState<ModelSourceAgentScope>("all");
+  const [selectedActorIds, setSelectedActorIds] = useState<string[] | null>(
+    null,
+  );
+  const [onBusy, setOnBusy] = useState<ModelSourceOnBusy>("defer");
+  const [confirmTerminateOpen, setConfirmTerminateOpen] = useState(false);
+
+  const currentComputerId = computer?.computer_id ?? "";
+  if (stateComputerId !== currentComputerId) {
+    setStateComputerId(currentComputerId);
+    setChosenRuntime(null);
+    setChosenModelByRuntime({});
+    setChosenEffortByModel({});
+    setAgentScope("all");
+    setSelectedActorIds(null);
+    setOnBusy("defer");
+    setConfirmTerminateOpen(false);
+  }
+
+  const selectedRuntime: SubscriptionRuntime | undefined =
+    chosenRuntime && readyRuntimes.includes(chosenRuntime)
+      ? chosenRuntime
+      : defaultTargetRuntime;
+
+  const selectedRuntimeEntry = selectedRuntime
+    ? runtimes.find((item) => item.type === selectedRuntime)
     : undefined;
+  const discoveredModels = Array.isArray(selectedRuntimeEntry?.models)
+    ? selectedRuntimeEntry.models
+    : [];
+
+  const defaultModelId = (() => {
+    if (discoveredModels.length === 0) return "";
+    if (
+      effectiveStatus.mode === "subscription" &&
+      effectiveStatus.runtime === selectedRuntime &&
+      effectiveStatus.runtime_model &&
+      discoveredModels.some((item) => item.id === effectiveStatus.runtime_model)
+    ) {
+      return effectiveStatus.runtime_model;
+    }
+    const flaggedDefault = discoveredModels.find((item) => item.is_default);
+    return flaggedDefault?.id ?? discoveredModels[0]?.id ?? "";
+  })();
+
+  const requestedModelId = selectedRuntime
+    ? chosenModelByRuntime[selectedRuntime]
+    : undefined;
+  const selectedModelId =
+    requestedModelId &&
+    discoveredModels.some((item) => item.id === requestedModelId)
+      ? requestedModelId
+      : defaultModelId;
+
+  const selectedModel = discoveredModels.find(
+    (item) => item.id === selectedModelId,
+  );
+  const allowedEfforts = Array.isArray(selectedModel?.allowed_reasoning_effort)
+    ? selectedModel.allowed_reasoning_effort
+    : [];
+  const effortKey = `${selectedRuntime ?? ""}:${selectedModelId}`;
+  const defaultEffort = (() => {
+    if (allowedEfforts.length === 0) return "";
+    if (
+      effectiveStatus.mode === "subscription" &&
+      effectiveStatus.runtime === selectedRuntime &&
+      effectiveStatus.runtime_model === selectedModelId &&
+      effectiveStatus.reasoning_effort &&
+      allowedEfforts.includes(effectiveStatus.reasoning_effort)
+    ) {
+      return effectiveStatus.reasoning_effort;
+    }
+    if (
+      selectedModel?.default_reasoning_effort &&
+      allowedEfforts.includes(selectedModel.default_reasoning_effort)
+    ) {
+      return selectedModel.default_reasoning_effort;
+    }
+    return allowedEfforts[0] ?? "";
+  })();
+  const requestedEffort = chosenEffortByModel[effortKey];
+  const selectedEffort =
+    requestedEffort && allowedEfforts.includes(requestedEffort)
+      ? requestedEffort
+      : defaultEffort;
+
+  const computerAgents = Array.isArray(agents) ? agents : [];
+  const hasAgentsList = Array.isArray(agents);
+  const followDefaultAgents = computerAgents.filter(
+    (agent) =>
+      agent.agent_type === "anotherme" || agent.follows_another_me_runtime,
+  );
+  const validSelectedActorIds =
+    selectedActorIds === null
+      ? computerAgents.map((agent) => agent.actor_id)
+      : selectedActorIds.filter((id) =>
+          computerAgents.some((agent) => agent.actor_id === id),
+        );
+
+  const targetedAgents = (() => {
+    if (!hasAgentsList) return [];
+    switch (agentScope) {
+      case "follow_default":
+        return followDefaultAgents;
+      case "selected":
+        return computerAgents.filter((agent) =>
+          validSelectedActorIds.includes(agent.actor_id),
+        );
+      default:
+        return computerAgents;
+    }
+  })();
+
+  const targetedBusyAgents = targetedAgents.filter((agent) => agent.busy);
+  const targetedIdleCount = targetedAgents.length - targetedBusyAgents.length;
+  const pendingQueuedAgents = computerAgents.filter(
+    (
+      agent,
+    ): agent is ModelSourceComputerAgent & {
+      pending_switch: NonNullable<ModelSourceComputerAgent["pending_switch"]>;
+    } => agent.pending_switch != null,
+  );
+
+  const activeRuntimeLabel = runtimeDisplayLabel(effectiveStatus.runtime);
   const defaultPoolRuntime: SubscriptionAccountRuntime =
     resolved.activeRuntime && resolved.activeRuntime !== "pi"
       ? resolved.activeRuntime
-      : (readySubscriptionRuntime ?? "claude");
+      : (readyRuntimes[0] ?? "claude");
   const antigravityAvailable = Boolean(
     resolved.activeRuntime === "antigravity" ||
     runtimes.some(
@@ -155,19 +352,75 @@ export function SubscriptionPanel({
     ),
   );
 
+  const isSwitching = switcher.pending?.mode === "subscription";
+  const canSubmit =
+    Boolean(selectedRuntime) &&
+    !disabled &&
+    !offline &&
+    !isSwitching &&
+    (agentScope !== "selected" || validSelectedActorIds.length > 0);
+
+  function buildRequestPayload(): ModelSourceSwitchRequest | null {
+    if (!selectedRuntime) return null;
+    return {
+      mode: "subscription",
+      on_busy: onBusy,
+      runtime: selectedRuntime,
+      ...(selectedModelId ? { model: selectedModelId } : {}),
+      ...(selectedEffort ? { reasoning_effort: selectedEffort } : {}),
+      ...(hasAgentsList && agentScope !== "all"
+        ? {
+            agent_scope: agentScope,
+            ...(agentScope === "selected"
+              ? { agent_ids: validSelectedActorIds }
+              : {}),
+          }
+        : {}),
+    };
+  }
+
+  function handleApply() {
+    if (!canSubmit) return;
+    if (onBusy === "terminate" && targetedBusyAgents.length > 0) {
+      setConfirmTerminateOpen(true);
+      return;
+    }
+    const payload = buildRequestPayload();
+    if (payload) switcher.request(payload);
+  }
+
+  function toggleAgentSelection(actorId: string) {
+    setSelectedActorIds((current) => {
+      const base =
+        current === null
+          ? computerAgents.map((agent) => agent.actor_id)
+          : current;
+      return base.includes(actorId)
+        ? base.filter((id) => id !== actorId)
+        : [...base, actorId];
+    });
+  }
+
   return (
     <section
       aria-label={t(m.modeSubscription)}
-      className="mt-5 flex flex-col gap-4"
+      className="mt-5 flex flex-col gap-6"
     >
-      <div className="rounded-2xl bg-card p-5 shadow-outline">
+      {/* Section 1: Batch Agent Runtime & Model */}
+      <div
+        className="rounded-2xl bg-card p-5 shadow-outline"
+        data-subscription-section="batch"
+      >
         <div className="flex flex-col items-start justify-between gap-2.5 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
-            <h2 className="text-base font-medium text-foreground">
-              {t(m.subscriptionHeading)}
+            <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+              {t(m.subscriptionSectionBatchEyebrow)}
+            </span>
+            <h2 className="mt-2 text-base font-medium text-foreground">
+              {t(m.subscriptionBatchHeading)}
             </h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              {t(m.subscriptionDescription, { computer: computerName })}
+              {t(m.subscriptionBatchDescription, { computer: computerName })}
             </p>
           </div>
           {effectiveStatus.mode === "subscription" &&
@@ -179,100 +432,493 @@ export function SubscriptionPanel({
           ) : null}
         </div>
 
-        <div className="mt-4 divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
-          {visibleRuntimes.map((runtimeType) => {
-            const entry = runtimes.find((item) => item.type === runtimeType);
-            const runtimeStatus = safeComputer
-              ? appStatus(safeComputer, runtimeType)
-              : "ready";
-            const isReady = runtimeStatus === "ready";
-            const isCurrent = isReady && resolved.activeRuntime === runtimeType;
-            const isPending =
-              switcher.pending?.mode === "subscription" &&
-              switcher.pending.runtime === runtimeType;
-            const canSwitch = !disabled && !offline && !isCurrent && isReady;
-
-            return (
-              <div
-                key={runtimeType}
-                className="flex flex-col gap-2.5 px-4 py-3.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
-                      <RuntimeLogo size={18} type={runtimeType} />
+        {/* Live Agent scope & status banner */}
+        {hasAgentsList ? (
+          <div
+            className="mt-4 rounded-xl border border-border/60 bg-muted/35 px-3.5 py-2.5 text-xs text-foreground"
+            data-subscription-agent-summary=""
+          >
+            {computerAgents.length > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  {t(m.subscriptionAgentSummary, {
+                    busy: targetedBusyAgents.length,
+                    computer: computerName,
+                    count: targetedAgents.length,
+                    idle: targetedIdleCount,
+                  })}
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-app-success">
+                    {t(m.subscriptionAgentIdleBadge)} · {targetedIdleCount}
+                  </span>
+                  {targetedBusyAgents.length > 0 ? (
+                    <span className="rounded-full bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium text-app-warning">
+                      {t(m.subscriptionAgentBusyBadge)} ·{" "}
+                      {targetedBusyAgents.length}
                     </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">
-                          {appNames[runtimeType]}
-                        </span>
-                        {entry?.version ? (
-                          <span className="font-mono text-[11px] text-muted-foreground">
-                            {entry.version}
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <p className="text-muted-foreground">
+                {t(m.subscriptionAgentSummaryNone, { computer: computerName })}
+              </p>
+            )}
+
+            {pendingQueuedAgents.length > 0 ? (
+              <div
+                className="mt-2 border-t border-border/50 pt-2 text-xs text-muted-foreground"
+                data-subscription-pending-queue=""
+              >
+                <p className="font-medium text-foreground">
+                  {t(m.subscriptionPendingQueueLabel, {
+                    count: pendingQueuedAgents.length,
+                  })}
+                </p>
+                <ul className="mt-1 flex flex-wrap gap-1.5">
+                  {pendingQueuedAgents.map((agent) => (
+                    <li
+                      key={agent.actor_id}
+                      className="inline-flex items-center gap-1 rounded-full bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium text-app-warning"
+                    >
+                      <span>{agent.name}</span>
+                      <span>·</span>
+                      <span>
+                        {t(m.subscriptionAgentPendingBadge, {
+                          target: formatPendingTarget(agent.pending_switch, t),
+                        })}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Target Subscription Runtime Selector */}
+        <div className="mt-4">
+          <p className="mb-2 text-xs font-medium text-muted-foreground">
+            {t(m.subscriptionRuntimeSectionLabel)}
+          </p>
+          <div className="divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
+            {visibleRuntimes.map((runtimeType) => {
+              const entry = runtimes.find((item) => item.type === runtimeType);
+              const runtimeStatus = safeComputer
+                ? appStatus(safeComputer, runtimeType)
+                : "ready";
+              const isReady = runtimeStatus === "ready";
+              const isCurrent =
+                isReady && resolved.activeRuntime === runtimeType;
+              const isSelected = isReady && selectedRuntime === runtimeType;
+
+              return (
+                <div
+                  key={runtimeType}
+                  className={cn(
+                    "flex flex-col gap-2.5 px-4 py-3 transition-colors",
+                    isSelected ? "bg-muted/45" : "bg-transparent",
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
+                        <RuntimeLogo size={18} type={runtimeType} />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-foreground">
+                            {appNames[runtimeType]}
                           </span>
-                        ) : null}
-                        <span
-                          className={cn(
-                            "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                            statusBadgeTone(runtimeStatus),
-                          )}
-                        >
-                          {Object.hasOwn(runtimeStatusLabels, runtimeStatus)
-                            ? t(runtimeStatusLabels[runtimeStatus])
-                            : String(runtimeStatus ?? "")}
-                        </span>
+                          {entry?.version ? (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {entry.version}
+                            </span>
+                          ) : null}
+                          <span
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                              statusBadgeTone(runtimeStatus),
+                            )}
+                          >
+                            {Object.hasOwn(runtimeStatusLabels, runtimeStatus)
+                              ? t(runtimeStatusLabels[runtimeStatus])
+                              : String(runtimeStatus ?? "")}
+                          </span>
+                          {isCurrent ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+                              <span className="size-1.5 rounded-full bg-app-success" />
+                              {t(m.inUse)}
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      {isReady ? (
+                        <Button
+                          aria-label={t(m.subscriptionSelectRuntime, {
+                            runtime: appNames[runtimeType],
+                          })}
+                          aria-pressed={isSelected}
+                          disabled={disabled || offline}
+                          onClick={() => setChosenRuntime(runtimeType)}
+                          size="compact"
+                          tone={isSelected ? "primary" : "secondary"}
+                        >
+                          {isSelected
+                            ? t(m.subscriptionSelected)
+                            : t(m.subscriptionSelectRuntime, {
+                                runtime: appNames[runtimeType],
+                              })}
+                        </Button>
+                      ) : (
+                        <Link
+                          className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
+                          to={computersHref}
+                        >
+                          {t(m.subscriptionOpenComputers)}
+                        </Link>
+                      )}
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2">
-                    {isCurrent ? (
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs font-medium text-foreground">
-                        <span className="size-1.5 rounded-full bg-app-success" />
-                        {t(m.inUse)}
-                      </span>
-                    ) : isReady ? (
-                      <Button
-                        disabled={!canSwitch}
-                        loading={isPending}
-                        onClick={() =>
-                          switcher.request({
-                            mode: "subscription",
-                            runtime: runtimeType,
-                          })
-                        }
-                        size="compact"
-                        tone="primary"
-                      >
-                        {t(m.subscriptionSwitchTo, {
-                          runtime: appNames[runtimeType],
-                        })}
-                      </Button>
-                    ) : (
-                      <Link
-                        className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
-                        to={computersHref}
-                      >
-                        {t(m.subscriptionOpenComputers)}
-                      </Link>
-                    )}
+                  {runtimeStatus === "authentication_required" ? (
+                    <div className="rounded-lg bg-muted/45 px-3 py-2.5 text-xs">
+                      <LocalRuntimeAuthenticationGuidance
+                        computer={computer}
+                        computerName={computerName}
+                        runtimeType={runtimeType}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Model + Thinking Depth + Scope + Busy Policy Controls */}
+        {selectedRuntime ? (
+          <div className="mt-4 space-y-4 rounded-xl border border-border/60 bg-muted/20 p-4">
+            {/* Model & Thinking Depth */}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  className="mb-1.5 block text-xs font-medium text-foreground"
+                  htmlFor={modelSelectId}
+                >
+                  {t(m.subscriptionModelLabel)}
+                </label>
+                <select
+                  className={selectClassName}
+                  disabled={disabled || offline || isSwitching}
+                  id={modelSelectId}
+                  onChange={(event) =>
+                    setChosenModelByRuntime((prev) => ({
+                      ...prev,
+                      [selectedRuntime]: event.target.value,
+                    }))
+                  }
+                  value={selectedModelId}
+                >
+                  {discoveredModels.length > 0 ? (
+                    discoveredModels.map((modelItem) => (
+                      <option key={modelItem.id} value={modelItem.id}>
+                        {modelItem.label || modelItem.id}
+                        {modelItem.is_default
+                          ? ` (${t(m.subscriptionModelDefaultTag)})`
+                          : ""}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="">
+                      {t(m.subscriptionModelDefaultOption, {
+                        runtime: appNames[selectedRuntime],
+                      })}
+                    </option>
+                  )}
+                </select>
+              </div>
+
+              {allowedEfforts.length > 0 ? (
+                <div>
+                  <span className="mb-1.5 block text-xs font-medium text-foreground">
+                    {t(m.subscriptionEffortLabel)}
+                  </span>
+                  <div
+                    aria-label={t(m.subscriptionEffortLabel)}
+                    className="flex flex-wrap gap-1.5"
+                    role="group"
+                  >
+                    {allowedEfforts.map((effort) => {
+                      const active = selectedEffort === effort;
+                      return (
+                        <button
+                          key={effort}
+                          aria-pressed={active}
+                          className={cn(
+                            "h-9 rounded-xl border px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            active
+                              ? "border-foreground/30 bg-foreground text-background"
+                              : "border-border/70 bg-card text-foreground hover:bg-muted/70",
+                          )}
+                          disabled={disabled || offline || isSwitching}
+                          onClick={() =>
+                            setChosenEffortByModel((prev) => ({
+                              ...prev,
+                              [effortKey]: effort,
+                            }))
+                          }
+                          type="button"
+                        >
+                          {formatEffortLabel(effort, t)}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
+              ) : null}
+            </div>
 
-                {runtimeStatus === "authentication_required" ? (
-                  <div className="rounded-lg bg-muted/45 px-3 py-2.5 text-xs">
-                    <LocalRuntimeAuthenticationGuidance
-                      computer={computer}
-                      computerName={computerName}
-                      runtimeType={runtimeType}
-                    />
+            {/* Agent Scope Selector */}
+            {hasAgentsList && computerAgents.length > 0 ? (
+              <div>
+                <span className="mb-1.5 block text-xs font-medium text-foreground">
+                  {t(m.subscriptionScopeLabel)}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      {
+                        id: "all",
+                        label: t(m.subscriptionScopeAll, {
+                          count: computerAgents.length,
+                        }),
+                      },
+                      {
+                        id: "follow_default",
+                        label: t(m.subscriptionScopeFollowDefault, {
+                          count: followDefaultAgents.length,
+                        }),
+                      },
+                      {
+                        id: "selected",
+                        label: t(m.subscriptionScopeSelected, {
+                          selected: validSelectedActorIds.length,
+                          total: computerAgents.length,
+                        }),
+                      },
+                    ] as const
+                  ).map((option) => {
+                    const active = agentScope === option.id;
+                    return (
+                      <button
+                        key={option.id}
+                        aria-pressed={active}
+                        className={cn(
+                          "h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                          active
+                            ? "border-foreground/30 bg-foreground text-background"
+                            : "border-border/70 bg-card text-foreground hover:bg-muted/70",
+                        )}
+                        disabled={disabled || offline || isSwitching}
+                        onClick={() => setAgentScope(option.id)}
+                        type="button"
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {agentScope === "selected" ? (
+                  <div className="mt-2.5 rounded-xl border border-border/60 bg-card p-3">
+                    <div className="mb-2 flex items-center justify-end gap-3 text-xs">
+                      <button
+                        className="font-medium text-app-link underline-offset-2 hover:underline"
+                        onClick={() =>
+                          setSelectedActorIds(
+                            computerAgents.map((agent) => agent.actor_id),
+                          )
+                        }
+                        type="button"
+                      >
+                        {t(m.subscriptionScopeSelectAll)}
+                      </button>
+                      <button
+                        className="font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        onClick={() => setSelectedActorIds([])}
+                        type="button"
+                      >
+                        {t(m.subscriptionScopeClearAll)}
+                      </button>
+                    </div>
+                    <ul className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                      {computerAgents.map((agent) => {
+                        const checked = validSelectedActorIds.includes(
+                          agent.actor_id,
+                        );
+                        return (
+                          <li key={agent.actor_id}>
+                            <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/50">
+                              <span className="flex min-w-0 items-center gap-2">
+                                <input
+                                  checked={checked}
+                                  className="size-3.5 accent-foreground"
+                                  disabled={disabled || offline || isSwitching}
+                                  onChange={() =>
+                                    toggleAgentSelection(agent.actor_id)
+                                  }
+                                  type="checkbox"
+                                />
+                                <span className="truncate font-medium text-foreground">
+                                  {agent.name}
+                                </span>
+                                {agent.agent_type === "anotherme" ? (
+                                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                    {t(m.subscriptionAgentAnotherMeTag)}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1.5">
+                                <span className="font-mono text-[11px] text-muted-foreground">
+                                  {runtimeDisplayLabel(agent.runtime)} ·{" "}
+                                  {agent.model}
+                                </span>
+                                <span
+                                  className={cn(
+                                    "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                                    agent.busy
+                                      ? "bg-[var(--app-status-warning-surface)] text-app-warning"
+                                      : "bg-[var(--app-status-success-surface)] text-app-success",
+                                  )}
+                                >
+                                  {agent.busy
+                                    ? t(m.subscriptionAgentBusyBadge)
+                                    : t(m.subscriptionAgentIdleBadge)}
+                                </span>
+                              </span>
+                            </label>
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </div>
                 ) : null}
               </div>
-            );
-          })}
-        </div>
+            ) : null}
+
+            {/* Busy Agent Handling Policy */}
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-medium text-foreground">
+                {t(m.subscriptionOnBusyLabel)}
+              </legend>
+              <div className="space-y-2">
+                {(
+                  [
+                    {
+                      hint: t(m.subscriptionOnBusyDeferHint),
+                      recommended: true,
+                      title: t(m.subscriptionOnBusyDeferTitle),
+                      tone: "default",
+                      value: "defer",
+                    },
+                    {
+                      hint: t(m.subscriptionOnBusySkipHint),
+                      recommended: false,
+                      title: t(m.subscriptionOnBusySkipTitle),
+                      tone: "default",
+                      value: "skip",
+                    },
+                    {
+                      hint: t(m.subscriptionOnBusyTerminateHint),
+                      recommended: false,
+                      title: t(m.subscriptionOnBusyTerminateTitle),
+                      tone: "danger",
+                      value: "terminate",
+                    },
+                  ] as const
+                ).map((policy) => {
+                  const selected = onBusy === policy.value;
+                  const radioId = `${busyGroupName}-${policy.value}`;
+                  return (
+                    <label
+                      key={policy.value}
+                      className={cn(
+                        "flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs transition-colors",
+                        selected
+                          ? policy.tone === "danger"
+                            ? "border-[var(--app-status-danger-text)]/40 bg-[var(--app-status-danger-surface)]/45"
+                            : "border-foreground/25 bg-card"
+                          : "border-border/60 bg-card/60 hover:bg-card",
+                      )}
+                      htmlFor={radioId}
+                    >
+                      <input
+                        checked={selected}
+                        className="mt-0.5 size-3.5 shrink-0 accent-foreground"
+                        disabled={disabled || offline || isSwitching}
+                        id={radioId}
+                        name={busyGroupName}
+                        onChange={() => setOnBusy(policy.value)}
+                        type="radio"
+                        value={policy.value}
+                      />
+                      <span className="min-w-0 flex-1 font-medium text-foreground">
+                        {policy.title}
+                        {policy.recommended ? (
+                          <span className="ml-1.5 inline-flex rounded-full bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-app-success">
+                            {t(m.subscriptionRecommendedBadge)}
+                          </span>
+                        ) : null}
+                        <span className="mt-0.5 block font-normal text-[11px] text-muted-foreground">
+                          {policy.hint}
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+
+            {/* Primary Submit Action */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="text-xs text-muted-foreground">
+                <span>{appNames[selectedRuntime]}</span>
+                {selectedModel ? (
+                  <span> · {selectedModel.label || selectedModel.id}</span>
+                ) : null}
+                {selectedEffort ? (
+                  <span> · {formatEffortLabel(selectedEffort, t)}</span>
+                ) : null}
+              </div>
+              <Button
+                disabled={!canSubmit}
+                loading={isSwitching}
+                onClick={handleApply}
+                size="compact"
+                tone={onBusy === "terminate" ? "danger" : "primary"}
+              >
+                {hasAgentsList && targetedAgents.length > 0
+                  ? t(m.subscriptionApplyButton, {
+                      count: targetedAgents.length,
+                    })
+                  : t(m.subscriptionSwitchTo, {
+                      runtime: appNames[selectedRuntime],
+                    })}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="mt-4">
+            <FormFeedback tone="info">
+              {t(m.subscriptionNoReadyRuntime, { computer: computerName })}
+            </FormFeedback>
+          </div>
+        )}
 
         <div className="mt-4">
           <FormFeedback tone="info">
@@ -291,15 +937,66 @@ export function SubscriptionPanel({
         </div>
       </div>
 
-      <SubscriptionAccountsPanel
-        antigravityAvailable={antigravityAvailable}
-        computerId={computer?.computer_id}
-        defaultRuntime={defaultPoolRuntime}
-        disabled={disabled}
-        offline={offline}
-        tenantId={tenantId}
-      />
+      {/* Section 2: Multi-subscription Account Pool (with #683 Antigravity Vault) */}
+      <div className="flex flex-col gap-2" data-subscription-section="pool">
+        <div className="px-1">
+          <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+            {t(m.subscriptionSectionPoolEyebrow)}
+          </span>
+        </div>
+        <SubscriptionAccountsPanel
+          antigravityAvailable={antigravityAvailable}
+          computerId={computer?.computer_id}
+          defaultRuntime={defaultPoolRuntime}
+          disabled={disabled}
+          offline={offline}
+          tenantId={tenantId}
+        />
+      </div>
+
       {footerSlot}
+
+      {confirmTerminateOpen ? (
+        <ModalDialog
+          footer={
+            <>
+              <Button
+                onClick={() => setConfirmTerminateOpen(false)}
+                size="compact"
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                disabled={!canSubmit}
+                onClick={() => {
+                  setConfirmTerminateOpen(false);
+                  const payload = buildRequestPayload();
+                  if (payload) switcher.request(payload);
+                }}
+                size="compact"
+                tone="danger"
+              >
+                {t(m.subscriptionTerminateConfirmAction)}
+              </Button>
+            </>
+          }
+          onClose={() => setConfirmTerminateOpen(false)}
+          size="md"
+          title={t(m.subscriptionTerminateConfirmTitle)}
+        >
+          <p className="px-5 py-4 text-sm text-muted-foreground">
+            {t(m.subscriptionTerminateConfirmDescription, {
+              computer: computerName,
+              count: targetedBusyAgents.length,
+              names: joinList(
+                targetedBusyAgents.map((agent) => agent.name),
+                t,
+              ),
+            })}
+          </p>
+        </ModalDialog>
+      ) : null}
     </section>
   );
 }

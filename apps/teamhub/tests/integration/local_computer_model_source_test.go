@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
@@ -502,5 +503,342 @@ func TestLocalComputerModelSourceByokReapplyClearsAnotherMeBackgroundFailures(t 
 	decode(t, body, &anotherMe)
 	if anotherMe.BackgroundFailure != nil {
 		t.Fatalf("Another Me still shows background failure after BYOK reapply: %+v", anotherMe.BackgroundFailure)
+	}
+}
+
+// TestLocalComputerModelSourceBulkSwitchDeferSkipTerminateAndRestartDurability
+// verifies end-to-end against PostgreSQL:
+//  1. Explicit runtime + model + thinking effort switching (Antigravity + Gemini 4 Neon + XHigh),
+//  2. Catalog validation rejecting unknown models or unsupported efforts,
+//  3. on_busy=defer switching idle Agents immediately while persisting pending_runtime_* on
+//     busy Agents across multiple concurrent runs and auto-applying atomically once the last run finishes,
+//  4. on_busy=skip switching idle Agents only and leaving busy Agents untouched,
+//  5. Restart durability via StartEpoch reconciling persisted pending_runtime_* switches,
+//  6. on_busy=terminate + agent_scope=selected canceling and switching only targeted Agents,
+//  7. Concurrent FinishLocalRun vs ClaimLocalRun race applying pending switch before claiming queued work.
+func TestLocalComputerModelSourceBulkSwitchDeferSkipTerminateAndRestartDurability(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	management := &runStoppingAgentManagement{recordingAgentManagement: &recordingAgentManagement{}}
+	computers := &modelSourceComputers{status: nodeservicesinternal.ModelSourceStatus{
+		Mode: "subscription", Runtime: "antigravity", RuntimeModel: "antigravity-default",
+	}}
+	env, alice := newModelSourceEnv(t, management, computers)
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE local_computers
+SET runtime_inventory = '["codex","antigravity","pi"]'::jsonb,
+    runtime_diagnostics = jsonb_build_array(
+        jsonb_build_object(
+            'type','codex','status','ready','protocol','app-server','checked_at',to_jsonb(now()),
+            'models',jsonb_build_array(
+                jsonb_build_object('id','codex-default','label','Codex default','allowed_reasoning_effort',jsonb_build_array('low','medium','high'),'default_reasoning_effort','medium','is_default',true)
+            )
+        ),
+        jsonb_build_object(
+            'type','antigravity','status','ready','protocol','acp','checked_at',to_jsonb(now()),
+            'models',jsonb_build_array(
+                jsonb_build_object('id','gemini-4-neon','label','Gemini 4 Neon','allowed_reasoning_effort',jsonb_build_array('low','medium','high','xhigh'),'default_reasoning_effort','medium','is_default',true),
+                jsonb_build_object('id','gemini-flash-plain','label','Gemini Flash Plain','allowed_reasoning_effort',jsonb_build_array())
+            )
+        ),
+        jsonb_build_object('type','pi','status','ready','protocol','rpc','checked_at',to_jsonb(now()))
+    )
+WHERE computer_id = $1`, fixtureComputerID); err != nil {
+		t.Fatal(err)
+	}
+
+	base := "/v0/tenants/" + acmeTenant + "/local-computers/" + fixtureComputerID + "/model-source"
+	handler := env.server.Config.Handler
+
+	// Start an active Agent Service epoch so FinishLocalRun and ClaimLocalRun run through the real HTTP runtime API.
+	const epoch1 = "epoch-bulk-switch-1"
+	if code, raw := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/epochs", teamHubInternalToken, map[string]any{
+		"epoch": epoch1,
+	}); code != http.StatusOK {
+		t.Fatalf("start epoch1: %d %s", code, raw)
+	}
+	// Mark computer online again after StartEpoch resets local computers offline.
+	if _, err := env.pool.Exec(t.Context(), `UPDATE local_computers SET status='online', last_seen_at=now() WHERE computer_id=$1`, fixtureComputerID); err != nil {
+		t.Fatal(err)
+	}
+
+	agents := map[string]tenantAgentUpdateView{}
+	for _, name := range []string{"Worker", "Idler", "Custom"} {
+		status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/agents", map[string]any{
+			"name": name, "instructions": "Bulk switch work", "runtime": fixtureRuntime("codex-default"),
+		}, "bulk-switch-create-"+name)
+		if status != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", name, status, body)
+		}
+		var created tenantAgentUpdateView
+		decode(t, body, &created)
+		agents[name] = created
+	}
+	worker := agents["Worker"]
+	idler := agents["Idler"]
+	custom := agents["Custom"]
+
+	// Give Worker TWO concurrent running runs across two different rooms.
+	const room1 = "room_bulk_defer_1"
+	const room2 = "room_bulk_defer_2"
+	insertRuntimeRoomMembershipForAgent(t, env.pool, room1, worker.Actor.ID)
+	insertRuntimeRoomMembershipForAgent(t, env.pool, room2, worker.Actor.ID)
+	rs := agentruntimestate.New(env.pool)
+	ctx1, err := rs.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref: agentruntimestate.ContextRef{Kind: "meta", AgentID: worker.AgentManagementID, RoomID: room1}, TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, err := rs.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref: agentruntimestate.ContextRef{Kind: "meta", AgentID: worker.AgentManagementID, RoomID: room2}, TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO agent_local_runs(run_id,context_key,status,epoch,claim_id,claim_configuration_revision,started_at)
+VALUES('bulk-run-1',$1,'running',$3,'claim-1',1,clock_timestamp()),
+      ('bulk-run-2',$2,'running',$3,'claim-2',1,clock_timestamp())`,
+		ctx1.Context.ContextKey, ctx2.Context.ContextKey, epoch1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Catalog validation rejects unknown models and unsupported efforts before mutating the Computer.
+	if status, _, body := env.request(alice, http.MethodPost, base, map[string]any{
+		"mode": "subscription", "runtime": "antigravity", "model": "nonexistent-model", "on_busy": "defer",
+	}, ""); status != http.StatusBadRequest {
+		t.Fatalf("unknown model -> %d %s, want 400", status, body)
+	}
+	if status, _, body := env.request(alice, http.MethodPost, base, map[string]any{
+		"mode": "subscription", "runtime": "antigravity", "model": "gemini-4-neon", "reasoning_effort": "ultra", "on_busy": "defer",
+	}, ""); status != http.StatusBadRequest {
+		t.Fatalf("unsupported effort -> %d %s, want 400", status, body)
+	}
+	if status, _, body := env.request(alice, http.MethodPost, base, map[string]any{
+		"mode": "subscription", "runtime": "antigravity", "model": "gemini-flash-plain", "reasoning_effort": "low", "on_busy": "defer",
+	}, ""); status != http.StatusBadRequest {
+		t.Fatalf("effort on no-effort model -> %d %s, want 400", status, body)
+	}
+
+	// 2. on_busy=defer switches idle Agents immediately and queues pending_runtime_* on Worker without killing its runs.
+	status, _, body := env.request(alice, http.MethodPost, base, map[string]any{
+		"mode":             "subscription",
+		"runtime":          "antigravity",
+		"model":            "gemini-4-neon",
+		"reasoning_effort": "xhigh",
+		"on_busy":          "defer",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("defer switch failed: %d %s", status, body)
+	}
+	var view httpapi.ModelSourceView
+	decode(t, body, &view)
+	if view.UpdatedAgentCount == nil || *view.UpdatedAgentCount != 2 {
+		t.Fatalf("updated_agent_count = %v, want 2 (body=%s)", view.UpdatedAgentCount, body)
+	}
+	if view.DeferredAgentCount == nil || *view.DeferredAgentCount != 1 || view.DeferredAgents == nil || len(*view.DeferredAgents) != 1 {
+		t.Fatalf("deferred_agents = %+v (count=%v), want 1 Worker", view.DeferredAgents, view.DeferredAgentCount)
+	}
+	if (*view.DeferredAgents)[0].ActorId != worker.Actor.ID || (*view.DeferredAgents)[0].PendingSwitch == nil ||
+		(*view.DeferredAgents)[0].PendingSwitch.Runtime != httpapi.ModelSourceRuntimeAntigravity ||
+		(*view.DeferredAgents)[0].PendingSwitch.Model != "gemini-4-neon" ||
+		(*view.DeferredAgents)[0].PendingSwitch.ReasoningEffort == nil ||
+		*(*view.DeferredAgents)[0].PendingSwitch.ReasoningEffort != "xhigh" {
+		t.Fatalf("unexpected deferred agent payload: %+v", (*view.DeferredAgents)[0])
+	}
+	if view.TerminatedRunCount == nil || *view.TerminatedRunCount != 0 {
+		t.Fatalf("defer must never terminate runs, got terminated=%v", view.TerminatedRunCount)
+	}
+	// Verify Worker stays on codex with pending_runtime_* persisted while Idler & Custom switched immediately.
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND pending_runtime_type='antigravity' AND pending_runtime_model='gemini-4-neon' AND pending_runtime_reasoning_effort='xhigh'`, worker.Actor.ID) != 1 {
+		t.Fatal("Worker did not persist pending_runtime_* while keeping active codex config")
+	}
+	for _, idle := range []tenantAgentUpdateView{idler, custom} {
+		if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='antigravity' AND runtime_model='gemini-4-neon' AND runtime_reasoning_effort='xhigh' AND pending_runtime_type IS NULL`, idle.Actor.ID) != 1 {
+			t.Fatalf("idle agent %s did not switch immediately to antigravity/gemini-4-neon/xhigh", idle.Actor.ID)
+		}
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_local_runs WHERE run_id IN ('bulk-run-1','bulk-run-2') AND status='running'`) != 2 {
+		t.Fatal("defer switch unexpectedly altered running runs")
+	}
+
+	// GET /model-source exposes live busy and pending_switch status for owners.
+	status, _, body = env.request(alice, http.MethodGet, base, nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("GET model-source: %d %s", status, body)
+	}
+	var liveView httpapi.ModelSourceView
+	decode(t, body, &liveView)
+	if liveView.Agents == nil || len(*liveView.Agents) < 3 {
+		t.Fatalf("expected live agents list on GET model-source, got %+v", liveView.Agents)
+	}
+	foundWorkerPending := false
+	for _, a := range *liveView.Agents {
+		if a.ActorId == worker.Actor.ID && a.Busy && a.PendingSwitch != nil && a.PendingSwitch.Model == "gemini-4-neon" {
+			foundWorkerPending = true
+		}
+	}
+	if !foundWorkerPending {
+		t.Fatalf("GET model-source did not show Worker busy + pending_switch: %+v", *liveView.Agents)
+	}
+
+	// 3. Finishing Run 1 while Run 2 is still running must NOT apply pending switch yet.
+	if code, raw := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/runs/finish", teamHubInternalToken, map[string]any{
+		"context_key": ctx1.Context.ContextKey, "epoch": epoch1, "run_id": "bulk-run-1",
+		"terminal": map[string]any{"type": "succeeded"},
+	}); code != http.StatusOK {
+		t.Fatalf("finish bulk-run-1: %d %s", code, raw)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND pending_runtime_type='antigravity'`, worker.Actor.ID) != 1 {
+		t.Fatal("pending switch applied prematurely while bulk-run-2 was still running")
+	}
+
+	// Finishing Run 2 drains Worker's active work -> terminal hook auto-applies pending switch atomically!
+	if code, raw := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/runs/finish", teamHubInternalToken, map[string]any{
+		"context_key": ctx2.Context.ContextKey, "epoch": epoch1, "run_id": "bulk-run-2",
+		"terminal": map[string]any{"type": "succeeded"},
+	}); code != http.StatusOK {
+		t.Fatalf("finish bulk-run-2: %d %s", code, raw)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='antigravity' AND runtime_model='gemini-4-neon' AND runtime_reasoning_effort='xhigh' AND pending_runtime_type IS NULL AND configuration_revision=2 AND assignment_revision=2`, worker.Actor.ID) != 1 {
+		t.Fatal("terminal hook did not auto-apply Worker's deferred switch after last active run finished")
+	}
+
+	// 4. on_busy=skip switches idle Agents only and leaves busy Worker untouched without pending switch.
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO agent_local_runs(run_id,context_key,status,epoch,claim_id,claim_configuration_revision,started_at)
+VALUES('bulk-run-skip',$1,'running',$2,'claim-skip',2,clock_timestamp())`,
+		ctx1.Context.ContextKey, epoch1); err != nil {
+		t.Fatal(err)
+	}
+	computers.status = nodeservicesinternal.ModelSourceStatus{
+		Mode: "subscription", Runtime: "codex", RuntimeModel: "codex-default",
+	}
+	status, _, body = env.request(alice, http.MethodPost, base, map[string]any{
+		"mode": "subscription", "runtime": "codex", "model": "codex-default", "reasoning_effort": "medium", "on_busy": "skip",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("skip switch failed: %d %s", status, body)
+	}
+	var skipView httpapi.ModelSourceView
+	decode(t, body, &skipView)
+	if skipView.UpdatedAgentCount == nil || *skipView.UpdatedAgentCount != 2 ||
+		skipView.SkippedAgentCount == nil || *skipView.SkippedAgentCount != 1 ||
+		skipView.SkippedAgents == nil || len(*skipView.SkippedAgents) != 1 ||
+		(*skipView.SkippedAgents)[0].ActorId != worker.Actor.ID {
+		t.Fatalf("unexpected skip response: %s", body)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='antigravity' AND runtime_model='gemini-4-neon' AND pending_runtime_type IS NULL`, worker.Actor.ID) != 1 {
+		t.Fatal("on_busy=skip must leave busy Worker untouched with no pending switch")
+	}
+
+	// 5. Restart durability: defer switch while Worker runs, then StartEpoch (simulated restart) reconciles it.
+	status, _, body = env.request(alice, http.MethodPost, base, map[string]any{
+		"mode": "subscription", "runtime": "codex", "model": "codex-default", "reasoning_effort": "high", "on_busy": "defer",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("defer before restart failed: %d %s", status, body)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND pending_runtime_type='codex' AND pending_runtime_model='codex-default' AND pending_runtime_reasoning_effort='high'`, worker.Actor.ID) != 1 {
+		t.Fatal("pending switch was not persisted before restart")
+	}
+	// Simulate restart with fresh services wired just like App.
+	restartedRS := agentruntimestate.New(env.pool)
+	restartedRegistry := agentregistry.New(env.pool, nil, nil, management, nil)
+	restartedRS.OnAgentLocalWorkSettled(restartedRegistry.ApplyPendingRuntimeSwitchIfIdle)
+	restartedRS.OnAgentWorkReconcile(restartedRegistry.ReconcilePendingRuntimeSwitches)
+	const epoch2 = "epoch-bulk-switch-2"
+	if _, err := restartedRS.StartEpoch(t.Context(), epoch2); err != nil {
+		t.Fatalf("restarted StartEpoch: %v", err)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND runtime_model='codex-default' AND runtime_reasoning_effort='high' AND pending_runtime_type IS NULL`, worker.Actor.ID) != 1 {
+		t.Fatal("pending switch did not survive restart and reconcile on StartEpoch")
+	}
+
+	// Restore online status for remaining HTTP tests.
+	if _, err := env.pool.Exec(t.Context(), `UPDATE local_computers SET status='online', last_seen_at=now() WHERE computer_id=$1`, fixtureComputerID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. agent_scope=selected + on_busy=terminate cancels and switches ONLY Worker while leaving busy Idler untouched.
+	const roomIdler = "room_bulk_idler"
+	insertRuntimeRoomMembershipForAgent(t, env.pool, roomIdler, idler.Actor.ID)
+	idlerCtx, err := rs.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref: agentruntimestate.ContextRef{Kind: "meta", AgentID: idler.AgentManagementID, RoomID: roomIdler}, TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO agent_local_runs(run_id,context_key,status,epoch,claim_id,claim_configuration_revision,started_at)
+VALUES('bulk-term-worker',$1,'running',$3,'claim-tw',3,clock_timestamp()),
+      ('bulk-keep-idler',$2,'running',$3,'claim-ki',3,clock_timestamp())`,
+		ctx1.Context.ContextKey, idlerCtx.Context.ContextKey, epoch2); err != nil {
+		t.Fatal(err)
+	}
+	computers.status = nodeservicesinternal.ModelSourceStatus{
+		Mode: "subscription", Runtime: "antigravity", RuntimeModel: "antigravity-default",
+	}
+	status, _, body = env.request(alice, http.MethodPost, base, map[string]any{
+		"mode":             "subscription",
+		"runtime":          "antigravity",
+		"model":            "gemini-4-neon",
+		"reasoning_effort": "high",
+		"agent_scope":      "selected",
+		"agent_ids":        []string{worker.Actor.ID},
+		"on_busy":          "terminate",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("selected terminate switch failed: %d %s", status, body)
+	}
+	var termView httpapi.ModelSourceView
+	decode(t, body, &termView)
+	if termView.UpdatedAgentCount == nil || *termView.UpdatedAgentCount != 1 || termView.TerminatedRunCount == nil || *termView.TerminatedRunCount != 1 {
+		t.Fatalf("selected terminate response = %s", body)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_local_runs WHERE run_id='bulk-term-worker' AND status='canceled'`) != 1 {
+		t.Fatal("Worker run was not terminated")
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_local_runs WHERE run_id='bulk-keep-idler' AND status='running'`) != 1 {
+		t.Fatal("Unselected Idler run was unexpectedly terminated")
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex'`, idler.Actor.ID) != 1 {
+		t.Fatal("Unselected Idler was unexpectedly switched")
+	}
+
+	// 7. ClaimLocalRun pre-claim safety net: queued run claims at NEW configuration_revision.
+	if _, err := env.pool.Exec(t.Context(), `
+UPDATE agent_registrations
+SET pending_runtime_type='codex', pending_runtime_model='codex-default', pending_runtime_reasoning_effort='low'
+WHERE actor_id=$1`, worker.Actor.ID); err != nil {
+		t.Fatal(err)
+	}
+	var revBeforeClaim int64
+	if err := env.pool.QueryRow(t.Context(), `SELECT configuration_revision FROM agent_registrations WHERE actor_id=$1`, worker.Actor.ID).Scan(&revBeforeClaim); err != nil {
+		t.Fatal(err)
+	}
+	submitted, err := rs.SubmitTrustedTurn(t.Context(), agentruntimestate.SubmitTrustedTurnInput{
+		ContextKey: ctx1.Context.ContextKey,
+		Epoch:      epoch2,
+		Inputs:     []agentruntimestate.RuntimeInput{runtimeInput("inp-bulk-next", "trusted_turn", "room:"+room1, "next turn")},
+	})
+	if err != nil {
+		t.Fatalf("submit queued turn: %v", err)
+	}
+	// Claim through the real HTTP endpoint (wired to ApplyPendingRuntimeSwitchIfIdle).
+	if code, raw := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/runs/claim", teamHubInternalToken, map[string]any{
+		"context_key": ctx1.Context.ContextKey, "epoch": epoch2, "claim_id": "claim-next-turn",
+	}); code != http.StatusOK {
+		t.Fatalf("claim queued run with pending switch: %d %s", code, raw)
+	}
+	var claimedRev int64
+	if err := env.pool.QueryRow(t.Context(), `SELECT claim_configuration_revision FROM agent_local_runs WHERE run_id=$1`, submitted.RunID).Scan(&claimedRev); err != nil {
+		t.Fatal(err)
+	}
+	if claimedRev != revBeforeClaim+1 {
+		t.Fatalf("queued run claimed at revision %d, want %d (after applying pending switch)", claimedRev, revBeforeClaim+1)
+	}
+	if countRows(t, env, `SELECT count(*) FROM agent_registrations WHERE actor_id=$1 AND local_runtime_type='codex' AND runtime_model='codex-default' AND runtime_reasoning_effort='low' AND pending_runtime_type IS NULL`, worker.Actor.ID) != 1 {
+		t.Fatal("ClaimLocalRun did not apply pending switch atomically before claiming queued run")
 	}
 }

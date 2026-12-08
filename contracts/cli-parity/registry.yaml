@@ -2443,6 +2443,7 @@ operations:
       - models
       - switch
     server_action: models_source_switch
+    notes: Supports --model, --effort, --scope, --agent-ids, and --on-busy defer|skip|terminate (with --force-terminate alias for terminate) under Tier C confirmation.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source/models
     operation_id: listLocalComputerByokModels

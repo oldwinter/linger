@@ -244,7 +244,8 @@ LIMIT sqlc.arg(page_limit)::int;
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
        created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
-       runtime_configuration_revision,assignment_revision,follows_another_me_runtime
+       runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+       pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2
 FOR UPDATE;
@@ -300,6 +301,8 @@ ORDER BY actor_id;
 -- name: ApplyAgentConfigurationUpdate :execrows
 -- A new Computer, local Runtime or workspace grant is a new Runtime
 -- Assignment: its revision fences the Runners and Operations of the old one.
+-- Applying an immediate configuration update also clears any superseded
+-- deferred runtime switch target.
 UPDATE agent_registrations
 SET description=sqlc.arg(description)::text,runtime_model=sqlc.arg(runtime_model)::text,
     runtime_reasoning_effort=sqlc.narg(runtime_reasoning_effort)::text,
@@ -314,9 +317,82 @@ SET description=sqlc.arg(description)::text,runtime_model=sqlc.arg(runtime_model
     runtime_configuration_revision=sqlc.arg(next_revision)::bigint,
     instructions=sqlc.arg(instructions)::text,
     follows_another_me_runtime=sqlc.arg(follows_another_me_runtime)::boolean,
+    pending_runtime_type=NULL,
+    pending_runtime_model=NULL,
+    pending_runtime_reasoning_effort=NULL,
     updated_at=now()
 WHERE actor_id=sqlc.arg(actor_id)::text AND tenant_id=sqlc.arg(tenant_id)::text AND status='active'
   AND configuration_revision=sqlc.arg(expected_revision)::bigint;
+
+-- name: SetAgentPendingRuntimeSwitch :execrows
+UPDATE agent_registrations
+SET pending_runtime_type=sqlc.arg(pending_runtime_type)::text,
+    pending_runtime_model=sqlc.arg(pending_runtime_model)::text,
+    pending_runtime_reasoning_effort=sqlc.narg(pending_runtime_reasoning_effort)::text,
+    updated_at=now()
+WHERE actor_id=sqlc.arg(actor_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND status='active';
+
+-- name: ClearAgentPendingRuntimeSwitch :execrows
+UPDATE agent_registrations
+SET pending_runtime_type=NULL,
+    pending_runtime_model=NULL,
+    pending_runtime_reasoning_effort=NULL,
+    updated_at=now()
+WHERE actor_id=sqlc.arg(actor_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND status='active'
+  AND pending_runtime_type IS NOT NULL;
+
+-- name: HasPendingAgentRuntimeSwitch :one
+SELECT EXISTS (
+  SELECT 1 FROM agent_registrations
+  WHERE tenant_id=sqlc.arg(tenant_id)::text
+    AND actor_id=sqlc.arg(actor_id)::text
+    AND status='active'
+    AND pending_runtime_type IS NOT NULL
+)::boolean;
+
+-- name: ListAgentsWithPendingRuntimeSwitch :many
+SELECT tenant_id, actor_id
+FROM agent_registrations
+WHERE status='active'
+  AND pending_runtime_type IS NOT NULL
+ORDER BY tenant_id, actor_id;
+
+-- name: ListComputerAgentModelStatuses :many
+SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_id,
+       registration.actor_id,
+       actor.display_name,
+       registration.agent_type,
+       COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
+       registration.runtime_model,
+       registration.runtime_reasoning_effort,
+       registration.follows_another_me_runtime,
+       registration.pending_runtime_type,
+       registration.pending_runtime_model,
+       registration.pending_runtime_reasoning_effort,
+       EXISTS (
+         SELECT 1 FROM agent_execution_contexts context
+         WHERE context.tenant_id=registration.tenant_id
+           AND context.agent_actor_id=registration.actor_id
+           AND (EXISTS (SELECT 1 FROM agent_local_runs run
+                        WHERE run.context_key=context.context_key AND run.status='running')
+             OR EXISTS (SELECT 1 FROM agent_runtime_inputs input
+                        WHERE input.context_key=context.context_key AND input.status='steering'))
+       )::boolean AS busy
+FROM agent_registrations registration
+JOIN actors actor
+  ON actor.id=registration.actor_id
+ AND actor.tenant_id=registration.tenant_id
+WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
+  AND registration.created_by_actor_id=sqlc.arg(owner_actor_id)::text
+  AND registration.computer_id=sqlc.arg(computer_id)::text
+  AND registration.status='active'
+ORDER BY CASE WHEN registration.agent_type='anotherme' THEN 0 ELSE 1 END,
+         lower(actor.display_name),
+         registration.actor_id;
 
 -- name: UpdateAgentRegistrationAvatarKey :exec
 UPDATE agent_registrations

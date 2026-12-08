@@ -913,3 +913,100 @@ func TestW1AExecutorFailClosedAndRoutingDowngradeHardening(t *testing.T) {
 		t.Fatalf("expected canonical gateway_port diff key, got %+v", mpView.FrozenDiff)
 	}
 }
+
+func TestW1AModelsSwitchBulkModelEffortAndOnBusyPolicies(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	diagnostics := json.RawMessage(`[
+		{"type":"antigravity","status":"ready","protocol":"acp","checked_at":"2026-12-08T00:00:00Z","models":[
+			{"id":"gemini-4-neon","label":"Gemini 4 Neon","allowed_reasoning_effort":["low","medium","high","xhigh"],"default_reasoning_effort":"medium","is_default":true}
+		]}
+	]`)
+	computers := &fakeW1AComputers{
+		modelSourceStatus: nodeservicesinternal.ModelSourceStatus{
+			Mode:         nodeservicesinternal.ModelSourceModeSubscription,
+			Runtime:      nodeservicesinternal.ModelSourceRuntimeAntigravity,
+			RuntimeModel: "antigravity-default",
+		},
+	}
+	app, cards := newW1ATestApp(t, computers, nil)
+	onlineComp := agentruntimestate.LocalComputer{
+		ComputerID:         "lc_test_1",
+		DisplayName:        "Mac Studio",
+		Status:             "online",
+		LastSeenAt:         &now,
+		RuntimeDiagnostics: diagnostics,
+		Owner: agentruntimestate.LocalComputerOwner{
+			TenantID:     "tenant_1",
+			OwnerActorID: "actor_sponsor_1",
+		},
+	}
+	app.localComputerGetter = func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+		return onlineComp, nil
+	}
+
+	// 1. Valid Antigravity + Gemini 4 Neon + XHigh + defer produces rich confirmation card without Irreversible flag.
+	rec := invokeAgentJSON(app.switchAgentModelSource, http.MethodPost, "/api/agent/v1/models/switch", map[string]any{
+		"mode":             "subscription",
+		"runtime":          "antigravity",
+		"model":            "gemini-4-neon",
+		"reasoning_effort": "xhigh",
+		"on_busy":          "defer",
+	})
+	if rec.Code != http.StatusOK || len(*cards) != 1 {
+		t.Fatalf("antigravity defer switch failed: code=%d cards=%d body=%s", rec.Code, len(*cards), rec.Body.String())
+	}
+	card := (*cards)[0].CliActionConfirmation
+	wantPreview := "teamhub models switch --mode subscription --runtime antigravity --model gemini-4-neon --effort xhigh --on-busy defer"
+	if card.View.CommandPreview != wantPreview {
+		t.Fatalf("CommandPreview = %q, want %q", card.View.CommandPreview, wantPreview)
+	}
+	for _, flag := range card.View.RiskFlags {
+		if flag == typedcard.CliActionRiskFlagIrreversible {
+			t.Fatalf("defer policy must not mark Irreversible risk flag: %+v", card.View.RiskFlags)
+		}
+	}
+
+	// 2. Invalid effort or conflicting force_terminate + defer fail fast with 400.
+	badEffortRec := invokeAgentJSON(app.switchAgentModelSource, http.MethodPost, "/api/agent/v1/models/switch", map[string]any{
+		"mode":             "subscription",
+		"runtime":          "antigravity",
+		"model":            "gemini-4-neon",
+		"reasoning_effort": "ultra",
+	})
+	if badEffortRec.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported effort code=%d body=%s, want 400", badEffortRec.Code, badEffortRec.Body.String())
+	}
+	conflictRec := invokeAgentJSON(app.switchAgentModelSource, http.MethodPost, "/api/agent/v1/models/switch", map[string]any{
+		"mode":            "subscription",
+		"runtime":         "antigravity",
+		"on_busy":         "defer",
+		"force_terminate": true,
+	})
+	if conflictRec.Code != http.StatusBadRequest {
+		t.Fatalf("conflicting force_terminate+defer code=%d body=%s, want 400", conflictRec.Code, conflictRec.Body.String())
+	}
+
+	// 3. Executor passes explicit Model, ReasoningEffort, BusyPolicy=defer and returns deferred summary.
+	var captured agentregistry.ComputerRuntimeSwitch
+	app.cliComputerRuntimeSwitcher = func(_ context.Context, input agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error) {
+		captured = input
+		return agentregistry.ComputerRuntimeSwitchResult{
+			UpdatedAgents: 3,
+			DeferredAgents: []agentregistry.AffectedComputerAgent{
+				{ActorID: "actor_busy", AgentID: "agent_busy", Name: "Coder"},
+			},
+		}, nil
+	}
+	execRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, card.Request)
+	if err != nil || execRes.Status != "succeeded" {
+		t.Fatalf("executor defer failed: status=%q outcome=%q err=%v", execRes.Status, execRes.Outcome, err)
+	}
+	if captured.RuntimeType != "antigravity" || captured.Model != "gemini-4-neon" || captured.ReasoningEffort != "xhigh" || captured.BusyPolicy != agentregistry.BusyAgentPolicyDefer {
+		t.Fatalf("unexpected SwitchComputerRuntime input: %+v", captured)
+	}
+	dataMap, ok := execRes.Data.(map[string]any)
+	if !ok || dataMap["deferred_agent_count"] != 1 || dataMap["updated_agent_count"] != 3 || dataMap["reasoning_effort"] != "xhigh" {
+		t.Fatalf("unexpected executor result data: %+v", execRes.Data)
+	}
+}
