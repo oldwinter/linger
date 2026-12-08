@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import dns from "node:dns";
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
@@ -11,7 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_UPDATE_IDLE_TIMEOUT_MS,
+  createSafeDirectLookup,
   createUpdateTransportFetch,
+  isRestrictedResolvedIp,
   updateFetch,
   type UpdateFetchResponseInfo,
 } from "./update-fetch.js";
@@ -612,5 +615,391 @@ describe("updateFetch", () => {
       status: 200,
       redirectCount: 0,
     });
+  });
+
+  it("verifies HTTPS proxy TLS identity against proxy host (not target headers.host) and verifies IP-literal proxy/tunnel targets against their IP", async () => {
+    const fakeCert = {} as tls.DetailedPeerCertificate;
+
+    // 1. Domain HTTPS proxy for CONNECT uses proxy host as TLS servername, not target host.
+    const connectOptsSeen: https.RequestOptions[] = [];
+    const httpsRequestSpy = vi.spyOn(https, "request").mockImplementation(((
+      options: https.RequestOptions,
+    ) => {
+      connectOptsSeen.push(options);
+      const req = Object.assign(new EventEmitter(), {
+        setTimeout: vi.fn(),
+        destroy: vi.fn(),
+        end: () => {
+          queueMicrotask(() => {
+            req.emit("error", new Error("stop-after-inspect"));
+          });
+        },
+      });
+      return req;
+    }) as never);
+    try {
+      await expect(
+        updateFetch(new URL("https://releases.example.com/pkg"), {
+          env: { HTTPS_PROXY: "https://proxy.corp.example:8443" },
+        }),
+      ).rejects.toThrow("stop-after-inspect");
+      expect(connectOptsSeen).toHaveLength(1);
+      expect(connectOptsSeen[0]).toMatchObject({
+        host: "proxy.corp.example",
+        port: 8443,
+        method: "CONNECT",
+        path: "releases.example.com:443",
+        servername: "proxy.corp.example",
+        rejectUnauthorized: true,
+      });
+      expect(
+        (connectOptsSeen[0]?.headers as Record<string, string>)?.host,
+      ).toBe("releases.example.com:443");
+
+      // 2. IP-literal HTTPS proxy for CONNECT suppresses target SNI and checks proxy IP identity.
+      connectOptsSeen.length = 0;
+      await expect(
+        updateFetch(new URL("https://releases.example.com/pkg"), {
+          env: { HTTPS_PROXY: "https://198.51.100.10:8443" },
+        }),
+      ).rejects.toThrow("stop-after-inspect");
+      expect(connectOptsSeen).toHaveLength(1);
+      expect(connectOptsSeen[0]?.servername).toBe("");
+      expect(typeof connectOptsSeen[0]?.checkServerIdentity).toBe("function");
+      const checkIdentitySpy = vi
+        .spyOn(tls, "checkServerIdentity")
+        .mockReturnValue(undefined);
+      try {
+        connectOptsSeen[0]!.checkServerIdentity!("localhost", fakeCert);
+        expect(checkIdentitySpy).toHaveBeenCalledWith(
+          "198.51.100.10",
+          fakeCert,
+        );
+      } finally {
+        checkIdentitySpy.mockRestore();
+      }
+    } finally {
+      httpsRequestSpy.mockRestore();
+    }
+
+    // 3. HTTP target forwarded over HTTPS proxy uses proxy host as TLS servername
+    // and checks proxy IP literal identity when proxy host is an IP.
+    const getOptsSeen: https.RequestOptions[] = [];
+    const httpsGetSpy = vi.spyOn(https, "get").mockImplementation(((
+      options: https.RequestOptions,
+      cb: (res: http.IncomingMessage) => void,
+    ) => {
+      getOptsSeen.push(options);
+      const req = Object.assign(new EventEmitter(), {
+        setTimeout: vi.fn(),
+        destroy: vi.fn(),
+      });
+      const res = Object.assign(Readable.from([Buffer.from("proxied-http")]), {
+        statusCode: 200,
+        statusMessage: "OK",
+        headers: { "content-type": "text/plain" },
+      }) as unknown as http.IncomingMessage;
+      queueMicrotask(() => cb(res));
+      return req;
+    }) as never);
+    try {
+      const domainProxyRes = await updateFetch(
+        new URL("http://downloads.example.com/pkg"),
+        {
+          env: { HTTP_PROXY: "https://proxy.corp.example:8443" },
+        },
+      );
+      expect(await domainProxyRes.text()).toBe("proxied-http");
+      expect(getOptsSeen[0]).toMatchObject({
+        host: "proxy.corp.example",
+        port: 8443,
+        path: "http://downloads.example.com/pkg",
+        servername: "proxy.corp.example",
+        rejectUnauthorized: true,
+      });
+      expect((getOptsSeen[0]?.headers as Record<string, string>)?.host).toBe(
+        "downloads.example.com",
+      );
+
+      getOptsSeen.length = 0;
+      const ipv6ProxyRes = await updateFetch(
+        new URL("http://downloads.example.com/pkg"),
+        {
+          env: { HTTP_PROXY: "https://[2001:db8::10]:8443" },
+        },
+      );
+      expect(await ipv6ProxyRes.text()).toBe("proxied-http");
+      expect(getOptsSeen[0]?.servername).toBe("");
+      expect(typeof getOptsSeen[0]?.checkServerIdentity).toBe("function");
+      const checkIdentitySpy = vi
+        .spyOn(tls, "checkServerIdentity")
+        .mockReturnValue(undefined);
+      try {
+        getOptsSeen[0]!.checkServerIdentity!("localhost", fakeCert);
+        expect(checkIdentitySpy).toHaveBeenCalledWith("2001:db8::10", fakeCert);
+      } finally {
+        checkIdentitySpy.mockRestore();
+      }
+    } finally {
+      httpsGetSpy.mockRestore();
+    }
+
+    // 4. Tunneled IP-literal HTTPS targets verify certificate against target IP, not "localhost".
+    const ipTunnelProxy = http.createServer();
+    ipTunnelProxy.on("connect", (_req, clientSocket) => {
+      const sock = clientSocket as net.Socket;
+      openSockets.add(sock);
+      sock.once("close", () => openSockets.delete(sock));
+      sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      sock.once("data", () => {
+        sock.end(
+          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+      });
+    });
+    servers.push(ipTunnelProxy);
+    await new Promise<void>((resolve) =>
+      ipTunnelProxy.listen(0, "127.0.0.1", resolve),
+    );
+    const ipProxyPort = (ipTunnelProxy.address() as AddressInfo).port;
+
+    for (const [targetUrl, expectedIdentity] of [
+      ["https://93.184.216.34/pkg", "93.184.216.34"],
+      ["https://[2001:db8::20]/pkg", "2001:db8::20"],
+    ] as const) {
+      const tlsOptsSeen: tls.ConnectionOptions[] = [];
+      const tlsSpy = vi.spyOn(tls, "connect").mockImplementation(((
+        options: tls.ConnectionOptions,
+      ) => {
+        tlsOptsSeen.push(options);
+        return options.socket as tls.TLSSocket;
+      }) as never);
+      const checkIdentitySpy = vi
+        .spyOn(tls, "checkServerIdentity")
+        .mockReturnValue(undefined);
+      try {
+        const res = await updateFetch(new URL(targetUrl), {
+          env: { HTTPS_PROXY: `http://127.0.0.1:${ipProxyPort}` },
+        });
+        expect(await res.text()).toBe("ok");
+        expect(tlsOptsSeen).toHaveLength(1);
+        expect(tlsOptsSeen[0]?.servername).toBeUndefined();
+        expect(tlsOptsSeen[0]?.rejectUnauthorized).toBe(true);
+        expect(typeof tlsOptsSeen[0]?.checkServerIdentity).toBe("function");
+        tlsOptsSeen[0]!.checkServerIdentity!("localhost", fakeCert);
+        expect(checkIdentitySpy).toHaveBeenCalledWith(
+          expectedIdentity,
+          fakeCert,
+        );
+      } finally {
+        checkIdentitySpy.mockRestore();
+        tlsSpy.mockRestore();
+      }
+    }
+  });
+
+  it("blocks direct connections whose DNS resolves to private/loopback/metadata IPs while allowing public IPs and explicit local sources", async () => {
+    // 1. Restricted IP classification covers IPv4, IPv6, and IPv4-mapped/NAT64 forms.
+    for (const restrictedIp of [
+      "127.0.0.1",
+      "10.0.0.1",
+      "172.16.0.1",
+      "192.168.1.1",
+      "169.254.169.254",
+      "100.64.0.1",
+      "::1",
+      "fe80::1",
+      "fc00::1",
+      "::ffff:127.0.0.1",
+      "::ffff:10.0.0.1",
+      "0:0:0:0:0:ffff:7f00:1",
+      "64:ff9b::127.0.0.1",
+    ]) {
+      expect(isRestrictedResolvedIp(restrictedIp)).toBe(true);
+    }
+    for (const publicIp of [
+      "93.184.216.34",
+      "1.1.1.1",
+      "2606:4700:4700::1111",
+    ]) {
+      expect(isRestrictedResolvedIp(publicIp)).toBe(false);
+    }
+
+    // 2. Custom safe lookup rejects restricted addresses (including mixed lists) and supports both all:true and single-address callbacks.
+    for (const blockedIp of [
+      "127.0.0.1",
+      "10.0.0.1",
+      "169.254.169.254",
+      "::ffff:127.0.0.1",
+    ]) {
+      const family = blockedIp.includes(":") ? 6 : 4;
+      const safeLookup = createSafeDirectLookup(((_host, _opts, cb) => {
+        (
+          cb as (
+            err: NodeJS.ErrnoException | null,
+            res: dns.LookupAddress[],
+          ) => void
+        )(null, [
+          { address: "93.184.216.34", family: 4 },
+          { address: blockedIp, family },
+        ]);
+      }) as typeof dns.lookup);
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup("rebind.example.test", { all: true }, (err, res) => {
+            if (err) reject(err);
+            else resolve(res);
+          });
+        }),
+      ).rejects.toThrow(
+        "Refusing direct update connection to restricted IP address",
+      );
+    }
+
+    const publicLookup = createSafeDirectLookup(((_host, _opts, cb) => {
+      (
+        cb as (
+          err: NodeJS.ErrnoException | null,
+          res: dns.LookupAddress[],
+        ) => void
+      )(null, [{ address: "93.184.216.34", family: 4 }]);
+    }) as typeof dns.lookup);
+    const allResult = await new Promise<unknown>((resolve, reject) => {
+      publicLookup("releases.example.com", { all: true }, (err, res) => {
+        if (err) reject(err);
+        else resolve(res);
+      });
+    });
+    expect(allResult).toEqual([{ address: "93.184.216.34", family: 4 }]);
+    const singleResult = await new Promise<[unknown, unknown]>(
+      (resolve, reject) => {
+        publicLookup("releases.example.com", {}, (err, address, family) => {
+          if (err) reject(err);
+          else resolve([address, family]);
+        });
+      },
+    );
+    expect(singleResult).toEqual(["93.184.216.34", 4]);
+
+    // 3. End-to-end direct updateFetch rejects DNS rebinding to private/loopback/metadata IPs.
+    for (const [blockedIp, family] of [
+      ["127.0.0.1", 4],
+      ["10.0.0.1", 4],
+      ["169.254.169.254", 4],
+      ["::ffff:127.0.0.1", 6],
+    ] as const) {
+      const dnsSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+        _host: string,
+        _opts: unknown,
+        cb: unknown,
+      ) => {
+        const callback = (typeof _opts === "function" ? _opts : cb) as (
+          err: NodeJS.ErrnoException | null,
+          res: dns.LookupAddress[],
+        ) => void;
+        queueMicrotask(() => callback(null, [{ address: blockedIp, family }]));
+      }) as never);
+      try {
+        await expect(
+          updateFetch(new URL("https://rebind.example.test/manifest.json")),
+        ).rejects.toThrow(
+          "Refusing direct update connection to restricted IP address",
+        );
+      } finally {
+        dnsSpy.mockRestore();
+      }
+    }
+
+    // 4. Redirect from public HTTPS origin to an attacker domain resolving to
+    // cloud metadata IP is blocked by the injected direct lookup.
+    const originalHttpsGet = https.get.bind(https);
+    let redirectHopCalls = 0;
+    const redirectHttpsSpy = vi.spyOn(https, "get").mockImplementation(((
+      first: unknown,
+      second: unknown,
+      third: unknown,
+    ) => {
+      redirectHopCalls += 1;
+      if (redirectHopCalls === 1) {
+        const req = Object.assign(new EventEmitter(), {
+          setTimeout: vi.fn(),
+          destroy: vi.fn(),
+        });
+        const res = Object.assign(new EventEmitter(), {
+          statusCode: 302,
+          headers: { location: "https://rebind-redirect.example.test/meta" },
+          destroy: vi.fn(),
+        });
+        queueMicrotask(() => (third as (r: unknown) => void)(res));
+        return req;
+      }
+      return originalHttpsGet(first as never, second as never, third as never);
+    }) as never);
+    const redirectDnsSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+      _host: string,
+      _opts: unknown,
+      cb: unknown,
+    ) => {
+      const callback = (typeof _opts === "function" ? _opts : cb) as (
+        err: NodeJS.ErrnoException | null,
+        res: dns.LookupAddress[],
+      ) => void;
+      queueMicrotask(() =>
+        callback(null, [{ address: "169.254.169.254", family: 4 }]),
+      );
+    }) as never);
+    try {
+      await expect(
+        updateFetch(new URL("https://releases.example.com/start")),
+      ).rejects.toThrow(
+        "Refusing direct update connection to restricted IP address",
+      );
+      expect(redirectHopCalls).toBe(2);
+    } finally {
+      redirectDnsSpy.mockRestore();
+      redirectHttpsSpy.mockRestore();
+    }
+
+    // 5. Explicit allowLocal: true still permits a domain resolving to the local test server.
+    const localServer = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("local-ok");
+    });
+    const localPort = new URL(localServer).port;
+    const localDnsSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+      _host: string,
+      opts: unknown,
+      cb: unknown,
+    ) => {
+      const callback = (typeof opts === "function" ? opts : cb) as (
+        err: NodeJS.ErrnoException | null,
+        res: string | dns.LookupAddress[],
+        family?: number,
+      ) => void;
+      const wantAll =
+        typeof opts === "object" && opts !== null && "all" in opts && opts.all;
+      queueMicrotask(() => {
+        if (wantAll) {
+          callback(null, [{ address: "127.0.0.1", family: 4 }]);
+        } else {
+          callback(null, "127.0.0.1", 4);
+        }
+      });
+    }) as never);
+    try {
+      await expect(
+        updateFetch(new URL(`http://dev-feed.example.test:${localPort}/pkg`)),
+      ).rejects.toThrow(
+        "Refusing direct update connection to restricted IP address",
+      );
+      const allowed = await updateFetch(
+        new URL(`http://dev-feed.example.test:${localPort}/pkg`),
+        { allowLocal: true },
+      );
+      expect(allowed.status).toBe(200);
+      expect(await allowed.text()).toBe("local-ok");
+    } finally {
+      localDnsSpy.mockRestore();
+    }
   });
 });
