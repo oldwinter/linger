@@ -27,30 +27,38 @@ export function AgentChangeFields({
   changes: readonly AgentFieldChange[];
 }) {
   const t = useT();
+  const safeChanges = Array.isArray(changes) ? changes : [];
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-lg border border-app-border bg-app-surface px-3 py-2 text-xs leading-5">
-      {changes.map((change) => (
-        <Fragment key={change.field}>
-          <dt className="text-app-muted">{t(fieldLabel[change.field])}</dt>
-          <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-app-ink">
-            {change.before === undefined ? null : (
-              <>
-                <del className="whitespace-pre-wrap [overflow-wrap:anywhere] text-app-muted">
-                  {change.before || t(cardsMessages.none)}
-                </del>
-                <Icon
-                  className="shrink-0 text-app-muted"
-                  icon={ArrowRight01Icon}
-                  size={12}
-                />
-              </>
-            )}
-            <ins className="whitespace-pre-wrap no-underline [overflow-wrap:anywhere]">
-              {change.after}
-            </ins>
-          </dd>
-        </Fragment>
-      ))}
+      {safeChanges.map((change, index) => {
+        const label = (fieldLabel as Partial<Record<string, Message<string>>>)[
+          change.field
+        ];
+        return (
+          <Fragment key={`${index}:${change.field}`}>
+            <dt className="text-app-muted">
+              {label ? t(label) : String(change.field)}
+            </dt>
+            <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-app-ink">
+              {change.before === undefined ? null : (
+                <>
+                  <del className="whitespace-pre-wrap [overflow-wrap:anywhere] text-app-muted">
+                    {change.before || t(cardsMessages.none)}
+                  </del>
+                  <Icon
+                    className="shrink-0 text-app-muted"
+                    icon={ArrowRight01Icon}
+                    size={12}
+                  />
+                </>
+              )}
+              <ins className="whitespace-pre-wrap no-underline [overflow-wrap:anywhere]">
+                {change.after}
+              </ins>
+            </dd>
+          </Fragment>
+        );
+      })}
     </dl>
   );
 }

@@ -51,12 +51,12 @@ export function anotherMeArrival(
     return;
   }
   if (latest.id === input.seenId || latest.id === input.dismissedId) return;
-  const text = markdownPlainText(latest.raw).trim();
+  const text = markdownPlainText(latest.raw ?? "").trim();
   if (!text) return;
   return {
     actorId: agentActorId,
     messageId: latest.id,
-    name: latest.authorName.trim() || "Another Me",
+    name: (latest.authorName ?? "").trim() || "Another Me",
     text: text.length > BODY_LIMIT ? `${text.slice(0, BODY_LIMIT)}…` : text,
   };
 }
@@ -101,10 +101,10 @@ export function useAnotherMeArrival({
     here,
     latest: latest
       ? {
-          authorId: latest.author.id,
-          authorName: latest.author.display_name,
+          authorId: latest.author?.id ?? "",
+          authorName: latest.author?.display_name ?? "",
           id: latest.id,
-          raw: latest.raw_message,
+          raw: latest.raw_message ?? "",
         }
       : undefined,
     seenId,

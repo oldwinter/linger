@@ -160,6 +160,7 @@ export function CollaborationPanel({
   const patternIcon = query.data
     ? patternIcons[query.data.collaborate_pattern]
     : null;
+  const members = Array.isArray(query.data?.members) ? query.data.members : [];
   return (
     <section
       aria-label={t(m.roomCollaboration)}
@@ -181,9 +182,7 @@ export function CollaborationPanel({
               aria-hidden
               className="size-[3px] rounded-full bg-app-border-strong"
             />
-            <span>
-              {t(m.agentCount, { count: query.data.members.length + 1 })}
-            </span>
+            <span>{t(m.agentCount, { count: members.length + 1 })}</span>
           </>
         ) : null}
         <Button
@@ -619,7 +618,11 @@ export function CollaborationGraph({
       <details className="group mx-4 text-[12px]">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 py-3 text-app-subtle [&::-webkit-details-marker]:hidden">
           <Icon icon={File01Icon} size={12} />
-          {t(m.sourceRevision, { revision: document.revision })}
+          {document.revision !== undefined &&
+          document.revision !== null &&
+          String(document.revision).trim() !== ""
+            ? t(m.sourceRevision, { revision: document.revision })
+            : "team.md"}
           <span className="ml-auto text-app-muted hover:text-app-ink group-open:hidden">
             {t(m.viewSource)}
           </span>

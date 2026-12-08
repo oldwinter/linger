@@ -17,8 +17,9 @@ type AgentChange = AgentChangeView["changes"][number];
  * new value.
  */
 export function AgentChangeDecisionView({ view }: { view: AgentChangeView }) {
-  const fields = view.changes.filter((change) => change.field !== "prompt");
-  const prompt = view.changes.find((change) => change.field === "prompt");
+  const changes = Array.isArray(view.changes) ? view.changes : [];
+  const fields = changes.filter((change) => change.field !== "prompt");
+  const prompt = changes.find((change) => change.field === "prompt");
   return (
     <>
       {fields.length ? <AgentChangeFields changes={fields} /> : null}
@@ -35,11 +36,10 @@ export function AgentChangeDecisionView({ view }: { view: AgentChangeView }) {
 function InstructionsChange({ change }: { change: AgentChange }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const after = typeof change.after === "string" ? change.after : "";
   const replacing = change.before !== undefined;
   const expandable =
-    replacing ||
-    change.after.length > 240 ||
-    change.after.split("\n").length > 4;
+    replacing || after.length > 240 || after.split("\n").length > 4;
   return (
     <>
       <InstructionsText
@@ -49,7 +49,7 @@ function InstructionsChange({ change }: { change: AgentChange }) {
             : cardsMessages.instructions,
         )}
         open={open}
-        text={change.after}
+        text={after}
       />
       {open && replacing ? (
         <InstructionsText

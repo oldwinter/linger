@@ -374,7 +374,7 @@ export function orderRoomMessages(
   return pages
     .slice()
     .reverse()
-    .flatMap((page) => page.items)
+    .flatMap((page) => (Array.isArray(page.items) ? page.items : []))
     .sort(compareRoomMessages);
 }
 
@@ -410,7 +410,7 @@ export function pendingDecisionsByRequester(
   let nextExpiry: number | undefined;
   if (!ownerId) return { since };
   for (const { card, created_at } of messages) {
-    if (card?.status !== "pending" || card.decision_owner.id !== ownerId)
+    if (card?.status !== "pending" || card.decision_owner?.id !== ownerId)
       continue;
     const expiry = card.expires_at ? Date.parse(card.expires_at) : undefined;
     if (expiry !== undefined && expiry <= now) continue;
@@ -419,9 +419,11 @@ export function pendingDecisionsByRequester(
       (nextExpiry === undefined || expiry < nextExpiry)
     )
       nextExpiry = expiry;
-    const newest = since.get(card.requester.id);
+    const requesterId = card.requester?.id;
+    if (!requesterId) continue;
+    const newest = since.get(requesterId);
     if (!newest || Date.parse(newest) < Date.parse(created_at))
-      since.set(card.requester.id, created_at);
+      since.set(requesterId, created_at);
   }
   return nextExpiry === undefined ? { since } : { since, nextExpiry };
 }

@@ -67,7 +67,7 @@ export function SidebarSortMenu({
           "border-0",
           isCustomSort ? "bg-app-hover text-app-ink" : "text-app-muted",
         ),
-        size: "compactIcon",
+        size: "icon",
         tone: "ghost",
       })}
       items={items}

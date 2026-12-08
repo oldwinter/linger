@@ -77,7 +77,7 @@ export function PermissionScreenshot({
 
 /** How many lines a patch adds and removes. */
 export function diffStats(patch: string) {
-  const lines = patch.split("\n");
+  const lines = (typeof patch === "string" ? patch : "").split("\n");
   return {
     added: lines.filter(
       (line) => line.startsWith("+") && !line.startsWith("+++"),
@@ -136,7 +136,8 @@ function ScriptBlock({
   script: NonNullable<RuntimePermissionView["script"]>;
 }) {
   const t = useT();
-  const lines = script.body.split("\n");
+  const body = typeof script.body === "string" ? script.body : "";
+  const lines = body.split("\n");
   return (
     <DetailBlock
       label={

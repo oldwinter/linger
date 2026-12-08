@@ -37,7 +37,8 @@ export function MessageReactionBar({
 }) {
   const { language, t } = useTranslation();
   const catalog = useReactionCatalog();
-  const reactions = catalog ? (message.reactions ?? []) : [];
+  const reactions =
+    catalog && Array.isArray(message.reactions) ? message.reactions : [];
   const tooltipBaseId = useId();
   const rowRef = useRef<HTMLDivElement>(null);
   // Reactions already shown; null until the first render with the catalog.
@@ -105,10 +106,13 @@ export function MessageReactionBar({
           {reactions.map((reaction) => {
             const entry = catalog?.byId.get(reaction.reaction_id);
             if (!entry) return null;
+            const actorIds = Array.isArray(reaction.actor_ids)
+              ? reaction.actor_ids
+              : [];
             const own = Boolean(
-              currentActorId && reaction.actor_ids.includes(currentActorId),
+              currentActorId && actorIds.includes(currentActorId),
             );
-            const reactors = reaction.actor_ids
+            const reactors = actorIds
               .map((actorId) => {
                 const name =
                   actorId === currentActorId
@@ -120,7 +124,7 @@ export function MessageReactionBar({
                   : name;
               })
               .join(t(chatMessages.listSeparator));
-            const count = reaction.actor_ids.length;
+            const count = actorIds.length;
             const tooltipId = `${tooltipBaseId}-${reaction.reaction_id}`;
             return (
               <span

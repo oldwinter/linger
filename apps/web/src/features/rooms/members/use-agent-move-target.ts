@@ -35,8 +35,19 @@ export function useAgentMoveTarget(
       registration.runtime.reasoning_effort ?? "",
     );
 
+  const computerList: readonly LocalComputer[] | undefined = Array.isArray(
+    computers,
+  )
+    ? computers
+    : undefined;
   const moving = computerId !== currentComputerId;
-  const computer = computers?.find((item) => item.computer_id === computerId);
+  const computer = computerList?.find(
+    (item) => item.computer_id === computerId,
+  );
+  const grants = Array.isArray(computer?.workspace_grants)
+    ? computer.workspace_grants
+    : [];
+  const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
   // Keep the Agent's current writable workspace on its Computer; if that
   // grant was removed or downgraded, fall back to a writable workspace on the
   // same Computer because Runtime settings does not offer a workspace picker.
@@ -44,13 +55,16 @@ export function useAgentMoveTarget(
     ? undefined
     : moving
       ? findWritableGrant(computer)
-      : (computer.workspace_grants.find(
+      : (grants.find(
           (item) =>
             item.grant_id === current?.workspace_grant_id &&
             item.mode === "workspace-write",
         ) ?? findWritableGrant(computer));
-  const runtime = computer?.runtimes.find((item) => item.type === runtimeType);
-  const modelOptions = runtime?.status === "ready" ? runtime.models : [];
+  const runtime = runtimes.find((item) => item.type === runtimeType);
+  const modelOptions =
+    runtime?.status === "ready" && Array.isArray(runtime.models)
+      ? runtime.models
+      : [];
   // A Runtime chosen before it was ready has no model yet; once the Computer
   // reports it ready, it gets the model it would have had if chosen then.
   const rawModel =
@@ -70,7 +84,9 @@ export function useAgentMoveTarget(
       ? registration.runtime.reasoning_effort
       : undefined;
   const reasoningEffort = (() => {
-    const allowed = selectedModel?.allowed_reasoning_effort ?? [];
+    const allowed = Array.isArray(selectedModel?.allowed_reasoning_effort)
+      ? selectedModel.allowed_reasoning_effort
+      : [];
     if (allowed.includes(requestedReasoningEffort)) {
       return requestedReasoningEffort;
     }
@@ -115,7 +131,7 @@ export function useAgentMoveTarget(
       setRequestedReasoningEffort(registration.runtime.reasoning_effort ?? "");
       return;
     }
-    const target = computers?.find(
+    const target = computerList?.find(
       (item) => item.computer_id === nextComputerId,
     );
     const ready = target
@@ -135,7 +151,7 @@ export function useAgentMoveTarget(
 
   function selectRuntime(next: TeamHubLocalRuntimeType) {
     if (next === runtimeType) return;
-    const nextRuntime = computer?.runtimes.find((item) => item.type === next);
+    const nextRuntime = runtimes.find((item) => item.type === next);
     setRuntimeType(next);
     if (nextRuntime?.status === "ready") {
       const selection = resolveModelOnRuntime(registration, nextRuntime);

@@ -188,9 +188,10 @@ export function tenantRoomsQueryOptions(
             }),
           ),
         );
+        const items = Array.isArray(rooms.items) ? rooms.items : [];
         return requireScope(
-          rooms.items.every((room) => room.tenant_id === tenantId),
-          rooms,
+          items.every((room) => room.tenant_id === tenantId),
+          items === rooms.items ? rooms : { ...rooms, items },
         );
       }),
     queryKey: tenantRoomsQueryKey(tenantId),
@@ -329,12 +330,13 @@ function requireMemberPageScope(
   tenantId: string,
   roomId: string,
 ) {
+  const items = Array.isArray(page.items) ? page.items : [];
   return requireScope(
-    page.items.every(
+    items.every(
       (member) =>
-        member.room_id === roomId && member.actor.tenant_id === tenantId,
+        member.room_id === roomId && member.actor?.tenant_id === tenantId,
     ),
-    page,
+    items === page.items ? page : { ...page, items },
   );
 }
 
@@ -342,13 +344,14 @@ function requireTenantAgentPageScope(
   page: TeamHubTenantAgentPage,
   tenantId: string,
 ) {
+  const items = Array.isArray(page.items) ? page.items : [];
   return requireScope(
-    page.items.every(
+    items.every(
       (agent) =>
-        agent.actor.tenant_id === tenantId &&
-        agent.created_by.tenant_id === tenantId,
+        agent.actor?.tenant_id === tenantId &&
+        agent.created_by?.tenant_id === tenantId,
     ),
-    page,
+    items === page.items ? page : { ...page, items },
   );
 }
 
@@ -357,14 +360,15 @@ function requireMessagePageScope(
   tenantId: string,
   roomId: string,
 ) {
+  const items = Array.isArray(page.items) ? page.items : [];
   return requireScope(
-    page.items.every(
+    items.every(
       (message) =>
         message.room_id === roomId &&
         message.tenant_id === tenantId &&
-        message.author.tenant_id === tenantId,
+        message.author?.tenant_id === tenantId,
     ),
-    page,
+    items === page.items ? page : { ...page, items },
   );
 }
 
@@ -445,7 +449,8 @@ function resolveNextMessagePageParam(
   allPageParams: Array<string | undefined>,
 ) {
   const messageCount = allPages.reduce(
-    (total, page) => total + page.items.length,
+    (total, page) =>
+      total + (Array.isArray(page.items) ? page.items.length : 0),
     0,
   );
   if (

@@ -115,7 +115,9 @@ export function QuickCreateLocalAgentDialog({
   const templatesQuery = useQuery(
     tenantAgentTemplatesQueryOptions(client, tenantId),
   );
-  const templates = templatesQuery.data?.items ?? [];
+  const templates = Array.isArray(templatesQuery.data?.items)
+    ? templatesQuery.data.items
+    : [];
   const desktop = useDesktopComputer();
   const cliInstallAvailable = useCliInstallAvailable();
   const desktopComputerId = desktop?.status?.computerId;
@@ -153,10 +155,22 @@ export function QuickCreateLocalAgentDialog({
   });
   // A Computer is always chosen, as in the desktop app, so the Agent's
   // settings show at once; the one the desktop app runs on comes first.
-  const placement = chooseLocalAgentPlacement(
-    computers.isFetchedAfterMount && !computers.error
-      ? (computers.data?.items ?? [])
+  const computerItems = (
+    Array.isArray(computers.data?.items) ? computers.data.items : []
+  ).map((computer) => ({
+    ...computer,
+    workspace_grants: Array.isArray(computer.workspace_grants)
+      ? computer.workspace_grants
       : [],
+    runtimes: (Array.isArray(computer.runtimes) ? computer.runtimes : []).map(
+      (runtime) => ({
+        ...runtime,
+        models: Array.isArray(runtime.models) ? runtime.models : [],
+      }),
+    ),
+  }));
+  const placement = chooseLocalAgentPlacement(
+    computers.isFetchedAfterMount && !computers.error ? computerItems : [],
     {
       computerId,
       preferredComputerId: desktopComputerId,
@@ -202,8 +216,20 @@ export function QuickCreateLocalAgentDialog({
       )
     : false;
   const loginComputer = setupOpen ? connectedComputer : selectedComputer;
+  const loginRuntimes = Array.isArray(loginComputer?.runtimes)
+    ? loginComputer.runtimes
+    : [];
+  const selectedRuntimes = Array.isArray(selectedComputer?.runtimes)
+    ? selectedComputer.runtimes
+    : [];
+  const selectedGrants = Array.isArray(selectedComputer?.workspace_grants)
+    ? selectedComputer.workspace_grants
+    : [];
+  const connectedGrants = Array.isArray(connectedComputer?.workspace_grants)
+    ? connectedComputer.workspace_grants
+    : [];
   const loginRuntime = setupOpen
-    ? loginComputer?.runtimes.find(
+    ? loginRuntimes.find(
         (runtime) => runtime.status === "authentication_required",
       )
     : selectedRuntime?.status === "authentication_required"
@@ -217,7 +243,7 @@ export function QuickCreateLocalAgentDialog({
       !setupOpen &&
       selectedComputerId &&
       (selectedRuntime?.type === "pi" ||
-        selectedComputer?.runtimes.some(
+        selectedRuntimes.some(
           (runtime) =>
             runtime.type === "pi" &&
             runtime.status === "authentication_required",
@@ -271,8 +297,7 @@ export function QuickCreateLocalAgentDialog({
               selectedComputer && selectedRuntime && selectedModel
                 ? {
                     computerId: selectedComputer.computer_id,
-                    workspaceGrantId:
-                      selectedComputer.workspace_grants[0]?.grant_id,
+                    workspaceGrantId: selectedGrants[0]?.grant_id,
                     runtimeType: selectedRuntime.type,
                     model: selectedModel.id,
                     reasoningEffort: selectedEffort,
@@ -337,15 +362,23 @@ export function QuickCreateLocalAgentDialog({
               <Button
                 tone="primary"
                 disabled={
-                  !selectedComputer || !selectedRuntime || !selectedModel
+                  !selectedComputer ||
+                  !selectedRuntime ||
+                  !selectedModel ||
+                  !selectedGrants[0]
                 }
                 onClick={() => {
-                  if (!selectedComputer || !selectedRuntime || !selectedModel)
+                  const firstGrant = selectedGrants[0];
+                  if (
+                    !selectedComputer ||
+                    !selectedRuntime ||
+                    !selectedModel ||
+                    !firstGrant
+                  )
                     return;
                   setTarget({
                     computerId: selectedComputer.computer_id,
-                    workspaceGrantId:
-                      selectedComputer.workspace_grants[0]!.grant_id,
+                    workspaceGrantId: firstGrant.grant_id,
                     runtimeType: selectedRuntime.type,
                     model: selectedModel.id,
                     reasoningEffort: selectedEffort,
@@ -416,7 +449,7 @@ export function QuickCreateLocalAgentDialog({
                 })}
               </p>
             ) : null}
-            {connectedComputer && !connectedComputer.workspace_grants.length ? (
+            {connectedComputer && !connectedGrants.length ? (
               <p className="text-xs text-app-muted" role="status">
                 {t(createAgentMessages.authorizeWorkspace)}
               </p>
@@ -490,9 +523,7 @@ export function QuickCreateLocalAgentDialog({
                   onClick={() =>
                     setConnection({
                       knownIds: new Set(
-                        computers.data?.items.map(
-                          (computer) => computer.computer_id,
-                        ),
+                        computerItems.map((computer) => computer.computer_id),
                       ),
                     })
                   }
@@ -507,7 +538,7 @@ export function QuickCreateLocalAgentDialog({
               <>
                 <SettingSelect
                   aria-label={t(createAgentMessages.runtime)}
-                  disabled={!selectedComputer.runtimes.length}
+                  disabled={!selectedRuntimes.length}
                   label={t(createAgentMessages.runtime)}
                   onValueChange={(value) => {
                     setRuntimeType(value as TeamHubLocalRuntimeType);
@@ -517,7 +548,7 @@ export function QuickCreateLocalAgentDialog({
                   placeholder={t(createAgentMessages.noRuntimes)}
                   value={selectedRuntime?.type ?? ""}
                 >
-                  {selectedComputer.runtimes.map((runtime) => (
+                  {selectedRuntimes.map((runtime) => (
                     <SelectItem
                       key={runtime.type}
                       triggerLabel={
@@ -704,18 +735,20 @@ function hasReadyLocalModel(
   computerId: string,
   runtimeType?: TeamHubLocalRuntimeType,
 ) {
-  return (
-    page?.items.some(
-      (computer) =>
-        (!computerId || computer.computer_id === computerId) &&
-        computer.status === "online" &&
-        computer.workspace_grants.length > 0 &&
-        computer.runtimes.some(
-          (runtime) =>
-            (!runtimeType || runtime.type === runtimeType) &&
-            runtime.status === "ready" &&
-            runtime.models.length > 0,
-        ),
-    ) ?? false
+  const items = Array.isArray(page?.items) ? page.items : [];
+  return items.some(
+    (computer) =>
+      (!computerId || computer.computer_id === computerId) &&
+      computer.status === "online" &&
+      Array.isArray(computer.workspace_grants) &&
+      computer.workspace_grants.length > 0 &&
+      Array.isArray(computer.runtimes) &&
+      computer.runtimes.some(
+        (runtime) =>
+          (!runtimeType || runtime.type === runtimeType) &&
+          runtime.status === "ready" &&
+          Array.isArray(runtime.models) &&
+          runtime.models.length > 0,
+      ),
   );
 }

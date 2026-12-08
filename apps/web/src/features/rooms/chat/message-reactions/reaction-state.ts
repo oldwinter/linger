@@ -17,13 +17,21 @@ export function toggleMessageReaction(
 ): TeamHubMessageReaction[] | undefined {
   const next: TeamHubMessageReaction[] = [];
   let found = false;
-  for (const reaction of reactions ?? []) {
+  const safeReactions: readonly TeamHubMessageReaction[] = Array.isArray(
+    reactions,
+  )
+    ? reactions
+    : [];
+  for (const reaction of safeReactions) {
     if (reaction.reaction_id !== reactionId) {
       next.push(reaction);
       continue;
     }
     found = true;
-    const others = reaction.actor_ids.filter((id) => id !== actorId);
+    const existingIds: readonly string[] = Array.isArray(reaction.actor_ids)
+      ? reaction.actor_ids
+      : [];
+    const others = existingIds.filter((id) => id !== actorId);
     const actorIds = active ? [...others, actorId] : others;
     if (actorIds.length) next.push({ ...reaction, actor_ids: actorIds });
   }
@@ -39,9 +47,11 @@ export function hasOwnReaction(
 ): boolean {
   return Boolean(
     actorId &&
-    message.reactions?.some(
+    Array.isArray(message.reactions) &&
+    message.reactions.some(
       (reaction) =>
         reaction.reaction_id === reactionId &&
+        Array.isArray(reaction.actor_ids) &&
         reaction.actor_ids.includes(actorId),
     ),
   );

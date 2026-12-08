@@ -81,39 +81,47 @@ export function MessageMeetingNotes({
       </section>
     );
   }
+  const noteSections = Array.isArray(notes?.sections) ? notes.sections : null;
   return (
     <section
       aria-label={t(chatMessages.meetingSummary)}
       className="w-[var(--chat-card-width)] max-w-full overflow-hidden rounded-xl border border-app-border bg-app-surface shadow-[var(--chat-card-shadow)]"
     >
-      {notes?.state === "ready" && notes.title && notes.sections ? (
+      {notes?.state === "ready" && notes.title && noteSections ? (
         <div className="px-4 pt-3 pb-1">
           <h3 className="text-[16px] font-semibold leading-6 text-app-ink [overflow-wrap:anywhere]">
             {notes.title}
           </h3>
-          {notes.sections.map((section, index) => (
-            <div key={`${index}:${section.heading}`}>
-              <p className="mt-3 mb-1 flex gap-1.5 text-[13.5px] font-semibold text-app-ink">
-                <span
-                  aria-hidden="true"
-                  className="font-medium text-app-border-strong"
-                >
-                  #
-                </span>
-                {section.heading}
-              </p>
-              <ul className="list-disc space-y-0.5 pl-[18px] text-[15px] leading-[22px] text-app-ink marker:text-app-border-strong">
-                {section.bullets.map((bullet, bulletIndex) => (
-                  <li
-                    className="[overflow-wrap:anywhere]"
-                    key={`${bulletIndex}:${bullet}`}
+          {noteSections.map((section, index) => {
+            const bullets = Array.isArray(section?.bullets)
+              ? section.bullets
+              : [];
+            return (
+              <div key={`${index}:${section?.heading ?? ""}`}>
+                <p className="mt-3 mb-1 flex gap-1.5 text-[13.5px] font-semibold text-app-ink">
+                  <span
+                    aria-hidden="true"
+                    className="font-medium text-app-border-strong"
                   >
-                    {bullet}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ))}
+                    #
+                  </span>
+                  {section?.heading}
+                </p>
+                {bullets.length > 0 ? (
+                  <ul className="list-disc space-y-0.5 pl-[18px] text-[15px] leading-[22px] text-app-ink marker:text-app-border-strong">
+                    {bullets.map((bullet, bulletIndex) => (
+                      <li
+                        className="[overflow-wrap:anywhere]"
+                        key={`${bulletIndex}:${bullet}`}
+                      >
+                        {bullet}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       ) : (
         <div className="px-4 pt-3 pb-2" role="status">
@@ -200,5 +208,7 @@ function FullNotesStatus({
 }
 
 function findMeeting(entries: TeamHubMemoryEntry[], captureId: string) {
-  return entries.find((entry) => entry.meeting?.capture_id === captureId);
+  return Array.isArray(entries)
+    ? entries.find((entry) => entry.meeting?.capture_id === captureId)
+    : undefined;
 }

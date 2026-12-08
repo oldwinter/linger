@@ -170,8 +170,9 @@ function NoticeLine({
         </Pill>
       );
     case "agent_profile_changed": {
+      const changes = Array.isArray(notice.changes) ? notice.changes : [];
       const before =
-        notice.changes.find((change) => change.field === "name")?.before ??
+        changes.find((change) => change.field === "name")?.before ??
         notice.agent.display_name;
       const agentName = () => <ActorName actor={notice.agent} />;
       if (notice.initialized) {
@@ -199,9 +200,11 @@ function NoticeLine({
         );
       }
       const fields = [
-        ...notice.changes.map((change) => change.field),
+        ...changes.map((change) => change.field),
         ...(notice.instructions_changed ? ["instructions"] : []),
       ];
+      const hasDetails =
+        changes.length > 0 || Boolean(notice.instructions_changed);
       return (
         <>
           <Pill icon={UserEdit01Icon}>
@@ -213,36 +216,42 @@ function NoticeLine({
                 author: author.display_name,
               }}
             />
-            <Separator />
-            <Words>
-              {fields
-                .map((field) => {
-                  const name = fieldNames[field];
-                  return name ? t(name) : field;
-                })
-                .join(t(chatMessages.listSeparator))}
-            </Words>
-            <Separator />
-            <button
-              aria-controls={detailsId}
-              aria-expanded={expanded}
-              className={linkClass}
-              onClick={() => setExpanded((open) => !open)}
-              type="button"
-            >
-              {expanded
-                ? t(chatMessages.hideChanges)
-                : t(chatMessages.showChanges)}
-            </button>
+            {fields.length > 0 ? (
+              <>
+                <Separator />
+                <Words>
+                  {fields
+                    .map((field) => {
+                      const name = fieldNames[field];
+                      return name ? t(name) : field;
+                    })
+                    .join(t(chatMessages.listSeparator))}
+                </Words>
+              </>
+            ) : null}
+            {hasDetails ? (
+              <>
+                <Separator />
+                <button
+                  aria-controls={detailsId}
+                  aria-expanded={expanded}
+                  className={linkClass}
+                  onClick={() => setExpanded((open) => !open)}
+                  type="button"
+                >
+                  {expanded
+                    ? t(chatMessages.hideChanges)
+                    : t(chatMessages.showChanges)}
+                </button>
+              </>
+            ) : null}
           </Pill>
-          {expanded ? (
+          {expanded && hasDetails ? (
             <div
               className="grid w-full max-w-[440px] gap-2 rounded-xl bg-card px-3.5 py-2.5 text-xs shadow-outline"
               id={detailsId}
             >
-              {notice.changes.length ? (
-                <AgentChangeFields changes={notice.changes} />
-              ) : null}
+              {changes.length ? <AgentChangeFields changes={changes} /> : null}
               {notice.instructions_changed ? (
                 <p className="m-0 text-app-muted">
                   {t(chatMessages.instructionsUpdated)}

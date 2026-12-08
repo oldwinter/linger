@@ -294,7 +294,9 @@ export function localPiModelMap(
   localModels: LocalModelsView | undefined,
 ): ReadonlyMap<string, LocalModel> {
   const byId = new Map<string, LocalModel>();
-  if (!localModels?.available) return byId;
+  if (!localModels?.available || !Array.isArray(localModels.models)) {
+    return byId;
+  }
   for (const entry of localModels.models) {
     if (entry.model.pi_model) {
       byId.set(normalizeLocalPiModel(entry.model.pi_model), entry.model);
