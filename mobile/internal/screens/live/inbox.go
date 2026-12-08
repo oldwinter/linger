@@ -131,6 +131,9 @@ func (ctl *Controller) viewNeedsYouBucket(
 		OnOpenCompute:     ctl.OpenComputeSection,
 		OnZoomImage:       ctl.openZoom,
 		OnJumpToRoom:      ctl.nav.OnOpenRoom,
+		CurrentActorID:    currentActorIDForTenant(snap),
+		Now:               ctl.nav.Now,
+		OnExpireNotify:    ctl.store.Notify,
 	}
 	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
 		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
@@ -28,6 +29,13 @@ type DecisionCardCallbacks struct {
 	OnJumpToRoom       func(roomID string)
 	TriageCard         func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult
 	ShowSourceRoomChip bool
+	// CurrentActorID identifies the active Human actor in the current tenant;
+	// required (fail-closed) to approve/deny cli_action_confirmation cards.
+	CurrentActorID string
+	// Now optionally overrides wall-clock time for deterministic expiration checks.
+	Now func() time.Time
+	// OnExpireNotify triggers a UI refresh when a pending card's expiration timer fires.
+	OnExpireNotify func()
 }
 
 // DecisionCardState holds per-decision interactive form & busy state across frames.
@@ -51,8 +59,16 @@ type DecisionCardState struct {
 	triageKey    string
 	triageResult *edgemodel.DecisionTriageResult
 	// Two-step confirmation arming for High-Risk decisions inside DecisionCardView.
-	highRiskArmedAction string
-	highRiskArmedReq    api.DecisionRequest
+	highRiskArmedAction       string
+	highRiskArmedReq          api.DecisionRequest
+	highRiskArmedTitle        string
+	highRiskArmedConfirmLabel string
+	// Layer 3 untrusted agent rationale disclosure (collapsed by default).
+	rationaleExpanded bool
+	// Precision expiration timer for pending cards carrying expires_at.
+	expireTimer       *time.Timer
+	expireTarget      time.Time
+	expireScheduledAt time.Time
 }
 
 // SetBusy marks a decision action in flight (or clears it when empty) to prevent duplicate taps.
@@ -63,7 +79,110 @@ func (s *DecisionCardState) SetBusy(action string) {
 		s.errorMsg = ""
 		s.highRiskArmedAction = ""
 		s.highRiskArmedReq = api.DecisionRequest{}
+		s.highRiskArmedTitle = ""
+		s.highRiskArmedConfirmLabel = ""
 	}
+	s.mu.Unlock()
+}
+
+// StopTimers cancels any pending expiration timer held by this card state.
+func (s *DecisionCardState) StopTimers() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.expireTimer != nil {
+		s.expireTimer.Stop()
+		s.expireTimer = nil
+		s.expireTarget = time.Time{}
+		s.expireScheduledAt = time.Time{}
+	}
+	s.mu.Unlock()
+}
+
+func (s *DecisionCardState) clearHighRiskArm() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.highRiskArmedAction = ""
+	s.highRiskArmedReq = api.DecisionRequest{}
+	s.highRiskArmedTitle = ""
+	s.highRiskArmedConfirmLabel = ""
+	s.mu.Unlock()
+}
+
+func (s *DecisionCardState) armHighRisk(action string, req api.DecisionRequest, title, confirmLabel string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.highRiskArmedAction = action
+	s.highRiskArmedReq = req
+	s.highRiskArmedTitle = title
+	s.highRiskArmedConfirmLabel = confirmLabel
+	s.mu.Unlock()
+}
+
+func (s *DecisionCardState) isRationaleExpanded() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rationaleExpanded
+}
+
+func (s *DecisionCardState) toggleRationaleExpanded() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.rationaleExpanded = !s.rationaleExpanded
+	s.mu.Unlock()
+}
+
+func (s *DecisionCardState) syncExpirationTimer(card api.DecisionRequestedMessageCard, now time.Time, notify func()) {
+	if s == nil {
+		return
+	}
+	if notify == nil || !isPendingDecision(card.Status) || card.ExpiresAt == nil || card.ExpiresAt.IsZero() {
+		s.StopTimers()
+		return
+	}
+	delay, ok := NextExpirationTickDelay(card.ExpiresAt, now)
+	if !ok {
+		s.StopTimers()
+		return
+	}
+	target := *card.ExpiresAt
+	scheduledAt := now.Add(delay)
+
+	s.mu.Lock()
+	if s.expireTimer != nil && s.expireTarget.Equal(target) && now.Before(s.expireScheduledAt) {
+		s.mu.Unlock()
+		return
+	}
+	if s.expireTimer != nil {
+		s.expireTimer.Stop()
+		s.expireTimer = nil
+	}
+	s.expireTarget = target
+	s.expireScheduledAt = scheduledAt
+	var created *time.Timer
+	created = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		active := s.expireTimer == created
+		if active {
+			s.expireTimer = nil
+			s.expireScheduledAt = time.Time{}
+		}
+		s.mu.Unlock()
+		if active {
+			notify()
+		}
+	})
+	s.expireTimer = created
 	s.mu.Unlock()
 }
 
@@ -176,6 +295,10 @@ func (s *DecisionCardState) isHighRiskArmed() bool {
 }
 
 func isDecisionHighRisk(card api.DecisionRequestedMessageCard, st *DecisionCardState) bool {
+	if card.Kind == "cli_action_confirmation" {
+		resolved, _ := ParseCliActionConfirmation(card)
+		return resolved.RequiresTwoStep
+	}
 	if st != nil {
 		key := fmt.Sprintf("%s:%d:%s", card.DecisionID, card.Version, card.Status)
 		st.mu.Lock()
@@ -200,12 +323,24 @@ func triggerCardApprove(
 	if cb.OnDecide == nil {
 		return
 	}
+	nowFn := cb.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if IsDecisionExpired(card, nowFn()) {
+		st.clearHighRiskArm()
+		return
+	}
+	if card.Kind == "cli_action_confirmation" {
+		if !CanDecideCliAction(card, cb.CurrentActorID) {
+			return
+		}
+		req.Remember = false
+		req.ApprovalScope = ""
+	}
 	if isDecisionHighRisk(card, st) {
 		HapticWarning()
-		st.mu.Lock()
-		st.highRiskArmedAction = actionKey
-		st.highRiskArmedReq = req
-		st.mu.Unlock()
+		st.armHighRisk(actionKey, req, "", "")
 		return
 	}
 	HapticSuccess()
@@ -219,6 +354,7 @@ func renderHighRiskConfirmBox(
 	card api.DecisionRequestedMessageCard,
 	st *DecisionCardState,
 	pending, busy bool,
+	nowFn func() time.Time,
 	cb DecisionCardCallbacks,
 ) {
 	if !pending || st == nil {
@@ -227,31 +363,54 @@ func renderHighRiskConfirmBox(
 	st.mu.Lock()
 	armedAction := st.highRiskArmedAction
 	armedReq := st.highRiskArmedReq
+	armedTitle := st.highRiskArmedTitle
+	armedConfirmLabel := st.highRiskArmedConfirmLabel
 	st.mu.Unlock()
 	if armedAction == "" {
 		return
 	}
+	if card.Kind == "cli_action_confirmation" && !CanDecideCliAction(card, cb.CurrentActorID) {
+		st.clearHighRiskArm()
+		return
+	}
 	t := c.Theme()
 	ex := theme.Extra(t)
+	note := i18n.T("decision.high_risk_confirm_note")
+	if armedTitle != "" {
+		note = i18n.Tf("decision.cli_action.arm_confirm_note", map[string]any{"title": armedTitle})
+	}
+	confirmLabel := i18n.T("decision.high_risk_confirm_btn")
+	if armedConfirmLabel != "" {
+		confirmLabel = armedConfirmLabel
+	}
 	ui.Column(c.Key("hr_confirm_"+card.DecisionID)).FillWidth().Padding(11, 13).Radius(14).
 		Background(ex.DangerTint).Border(1, t.Danger.Alpha(0.42)).Gap(8).
 		Role(ui.RoleAlert).Children(func() {
-		ui.Text(c, i18n.T("decision.high_risk_confirm_note")).FontSize(12.5).FontWeight(600).LineHeight(1.38).TextColor(t.Text)
+		ui.Text(c, note).FontSize(12.5).FontWeight(600).LineHeight(1.38).TextColor(t.Text)
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			confirmBtn := DangerTouchButton(c, i18n.T("decision.high_risk_confirm_btn"), busy)
-			confirmBtn.Grow(1).Basis(0)
-			if confirmBtn.Clicked() && cb.OnDecide != nil {
-				HapticWarning()
-				st.SetBusy(armedAction)
-				cb.OnDecide(roomID, card.DecisionID, armedReq)
-			}
 			cancelBtn := SecondaryTouchButton(c, i18n.T("common.cancel"), busy)
 			if cancelBtn.Clicked() {
 				HapticLight()
-				st.mu.Lock()
-				st.highRiskArmedAction = ""
-				st.highRiskArmedReq = api.DecisionRequest{}
-				st.mu.Unlock()
+				st.clearHighRiskArm()
+			}
+			confirmBtn := DangerTouchButton(c, confirmLabel, busy)
+			confirmBtn.Grow(1).Basis(0)
+			if confirmBtn.Clicked() && cb.OnDecide != nil {
+				if IsDecisionExpired(card, nowFn()) {
+					st.clearHighRiskArm()
+					return
+				}
+				if card.Kind == "cli_action_confirmation" {
+					if !CanDecideCliAction(card, cb.CurrentActorID) {
+						st.clearHighRiskArm()
+						return
+					}
+					armedReq.Remember = false
+					armedReq.ApprovalScope = ""
+				}
+				HapticWarning()
+				st.SetBusy(armedAction)
+				cb.OnDecide(roomID, card.DecisionID, armedReq)
 			}
 		})
 	})
@@ -295,7 +454,7 @@ func EdgeTriageStrip(c *ui.Context, res edgemodel.DecisionTriageResult) {
 	})
 }
 
-// DecisionCardView renders any of Linger's 13 typed DecisionRequestedMessageCard kinds
+// DecisionCardView renders any of Linger's 14 typed DecisionRequestedMessageCard kinds
 // with an editorial left-accent rail and refined action hierarchy.
 func DecisionCardView(
 	c *ui.Context,
@@ -309,14 +468,35 @@ func DecisionCardView(
 	}
 	st.ensureMaps()
 
+	nowFn := cb.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
 	t := c.Theme()
 	ex := theme.Extra(t)
-	pending := isPendingDecision(card.Status)
+	effectiveStatus := EffectiveDecisionStatus(card, now)
+	pending := isPendingDecision(effectiveStatus)
+	expiredByClock := isPendingDecision(card.Status) && !pending
+	st.syncExpirationTimer(card, now, cb.OnExpireNotify)
+	if !pending {
+		st.clearHighRiskArm()
+	}
+
 	busyAction := st.BusyAction()
 	busy := busyAction != ""
 
+	isCliAction := card.Kind == "cli_action_confirmation"
+	var cliResolved CliActionResolved
+	displayTitle := card.Title
+	if isCliAction {
+		cliResolved, _ = ParseCliActionConfirmation(card)
+		displayTitle = cliResolved.Title
+	}
+
 	statusTone := ToneNeutral
-	switch strings.ToLower(card.Status) {
+	switch strings.ToLower(effectiveStatus) {
 	case "pending", "open", "waiting", "requested":
 		statusTone = ToneBrand
 	case "approved", "succeeded", "answered", "consumed", "connected", "configured", "granted":
@@ -335,7 +515,7 @@ func DecisionCardView(
 
 	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(16).Clip().
 		Padding(topPad, 16, 16, 16).Gap(11).
-		Role(ui.RoleGroup).Label(i18n.Tf("decision.a11y_header", map[string]any{"kind": i18n.DecisionKindLabel(card.Kind), "title": card.Title}))
+		Role(ui.RoleGroup).Label(i18n.Tf("decision.a11y_header", map[string]any{"kind": i18n.DecisionKindLabel(card.Kind), "title": displayTitle}))
 	ApplyCardElevation(outer, t)
 
 	return outer.Children(func() {
@@ -343,11 +523,17 @@ func DecisionCardView(
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Row(c).Wrap().AlignItems(ui.Center).Gap(7).Grow(1).Basis(0).Children(func() {
 				if card.Requester.DisplayName != "" {
-					AvatarBadge(c, card.Requester.DisplayName, 22)
+					avatarName := card.Requester.DisplayName
+					if isCliAction {
+						avatarName = sanitizeCliActionSingleLine(avatarName, 80)
+					}
+					if avatarName != "" {
+						AvatarBadge(c, avatarName, 22)
+					}
 				}
 				ui.Text(c, i18n.DecisionKindLabel(card.Kind)).FontSize(12).FontWeight(600).
 					LetterSpacing(0.15).TextColor(ex.TextSubtle).NoWrap()
-				StatusDotPill(c, i18n.StatusLabel(card.Status), statusTone)
+				StatusDotPill(c, i18n.StatusLabel(effectiveStatus), statusTone)
 			})
 			if showSourceRoomChip {
 				jump := ui.Row(c).MinHeight(theme.TouchTarget + 0.5).MinWidth(theme.TouchTarget).
@@ -371,27 +557,42 @@ func DecisionCardView(
 			}
 		})
 
-		// Card title & requester intent
+		// Card title & requester intent (cli_action_confirmation uses Layer 1 authoritative
+		// localized title strictly from action_code and never displays untrusted intent/rationale).
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, card.Title).FontSize(16).FontWeight(600).LetterSpacing(-0.22).LineHeight(1.3).TextColor(t.Text)
+			ui.Text(c, displayTitle).FontSize(16).FontWeight(600).LetterSpacing(-0.22).LineHeight(1.3).TextColor(t.Text)
 			if card.Requester.DisplayName != "" {
-				meta := i18n.Tf("decision.requested_by", map[string]any{"actor": card.Requester.DisplayName})
-				if card.Intent != "" && card.Intent != card.Title {
-					meta += " · " + card.Intent
+				if isCliAction {
+					actorName := sanitizeCliActionSingleLine(card.Requester.DisplayName, 80)
+					reqKey := "decision.requested_by"
+					if strings.EqualFold(card.Requester.Kind, "agent") {
+						reqKey = "decision.cli_action.requested_by_agent"
+					}
+					ui.Text(c, i18n.Tf(reqKey, map[string]any{"actor": actorName})).
+						FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+				} else {
+					meta := i18n.Tf("decision.requested_by", map[string]any{"actor": card.Requester.DisplayName})
+					if card.Intent != "" && card.Intent != card.Title {
+						meta += " · " + card.Intent
+					}
+					ui.Text(c, meta).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
 				}
-				ui.Text(c, meta).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
 			}
 		})
 
 		// Scenario C: On-device commute risk triage badge + 1-to-3 bullet summary.
-		if pending && cb.TriageCard != nil {
+		// Tier C cli_action_confirmation cards read server-frozen risk fields directly
+		// in Layer 1 instead of running client heuristics.
+		if pending && !isCliAction && cb.TriageCard != nil {
 			if triage := st.triageForCard(card, cb.TriageCard); triage != nil {
 				EdgeTriageStrip(c, *triage)
 			}
 		}
 
-		// Kind-specific rich body & actions (all 13 real TeamHub decision kinds).
+		// Kind-specific rich body & actions (all 14 real TeamHub decision kinds).
 		switch card.Kind {
+		case "cli_action_confirmation":
+			renderCliActionConfirmationCard(c, roomID, card, cliResolved, st, pending, busy, busyAction, now, nowFn, cb)
 		case "runtime_permission":
 			renderRuntimePermissionCard(c, roomID, card, st, pending, busy, busyAction, cb)
 		case "connector_write":
@@ -422,8 +623,17 @@ func DecisionCardView(
 			renderApproveDenyBar(c, roomID, card, st, pending, busy, busyAction, i18n.T("decision.approve"), i18n.T("decision.deny"), false, cb)
 		}
 
+		if !isCliAction && expiredByClock {
+			errBg, errFg := toneColors(t, ToneDanger)
+			ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(errBg).
+				Role(ui.RoleStatus).Children(func() {
+				ui.Text(c, i18n.T("decision.cli_action.expired_notice")).
+					FontSize(12.5).FontWeight(500).LineHeight(1.38).TextColor(errFg)
+			})
+		}
+
 		// High-risk 2-step confirmation bar (armed on 1st approve tap for High-Risk decisions).
-		renderHighRiskConfirmBox(c, roomID, card, st, pending, busy, cb)
+		renderHighRiskConfirmBox(c, roomID, card, st, pending, busy, nowFn, cb)
 
 		// Inline submission error feedback (never swallows submit errors).
 		if errMsg := st.Error(); errMsg != "" {
@@ -1300,7 +1510,7 @@ func safeHTTPExternalURL(raw string) string {
 }
 
 func isBidiControlRune(r rune) bool {
-	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F
+	return r == 0x061C || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F
 }
 
 func truncateEllipsis(raw string, maxRunes int) string {

@@ -445,15 +445,69 @@ func (m *EdgeModel) TriageDecisionCard(ctx context.Context, in DecisionTriageInp
 // zero UI-thread blocking while preserving the high-risk safety floor.
 func TriageTeamHubDecisionFast(card api.DecisionRequestedMessageCard) DecisionTriageResult {
 	start := time.Now()
+	if card.Kind == "cli_action_confirmation" {
+		res := triageCliActionConfirmation(card)
+		res.LatencyMs = time.Since(start).Milliseconds()
+		return res
+	}
 	res := triageDecisionDeterministic(teamHubDecisionInput(card))
 	res.LatencyMs = time.Since(start).Milliseconds()
 	return res
 }
 
-// TriageTeamHubDecision adapts any of TeamHub's 12 DecisionRequestedMessageCard
+// TriageTeamHubDecision adapts any of TeamHub's 14 DecisionRequestedMessageCard
 // payloads into DecisionTriageInput and runs on-device risk triage.
 func (m *EdgeModel) TriageTeamHubDecision(ctx context.Context, card api.DecisionRequestedMessageCard) (DecisionTriageResult, error) {
+	if card.Kind == "cli_action_confirmation" {
+		// Server-frozen Tier C actions bypass both heuristic guessing and
+		// external local-LLM enrichment so untrusted agent_rationale never
+		// influences risk classification.
+		return TriageTeamHubDecisionFast(card), nil
+	}
 	return m.TriageDecisionCard(ctx, teamHubDecisionInput(card))
+}
+
+func triageCliActionConfirmation(card api.DecisionRequestedMessageCard) DecisionTriageResult {
+	var v api.CliActionConfirmationDecisionView
+	parseErr := json.Unmarshal(card.CliActionConfirmation, &v)
+	pres := i18n.CliActionPresentationForCode(v.ActionCode)
+	secDowngrade := v.RiskFlags.SecurityDowngrade || pres.SecurityDowngrade
+	irreversible := v.RiskFlags.Irreversible || pres.Irreversible
+	critical := parseErr != nil ||
+		strings.TrimSpace(v.ActionCode) == "" ||
+		strings.EqualFold(strings.TrimSpace(v.RiskLevel), "critical") ||
+		secDowngrade ||
+		irreversible ||
+		pres.DefaultCritical
+
+	score := 78
+	flags := []string{"cli_action_confirmation"}
+	var bullets []string
+	if critical {
+		score = 92
+		flags = append(flags, "critical_risk")
+		bullets = append(bullets, i18n.T("decision.cli_action.triage_server_critical"))
+	} else {
+		bullets = append(bullets, i18n.T("decision.cli_action.triage_server_high"))
+	}
+	if secDowngrade {
+		flags = append(flags, "security_downgrade")
+		bullets = append(bullets, i18n.T("decision.cli_action.triage_flag_downgrade"))
+	}
+	if irreversible {
+		flags = append(flags, "irreversible")
+		bullets = append(bullets, i18n.T("decision.cli_action.triage_flag_irreversible"))
+	}
+	if len(bullets) < 3 {
+		bullets = append(bullets, i18n.T("decision.cli_action.no_remember_note"))
+	}
+	return DecisionTriageResult{
+		Risk:    RiskHigh,
+		Score:   score,
+		Bullets: bullets,
+		Flags:   flags,
+		Backend: BackendBuiltin,
+	}
 }
 
 func teamHubDecisionInput(card api.DecisionRequestedMessageCard) DecisionTriageInput {

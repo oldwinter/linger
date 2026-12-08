@@ -265,7 +265,14 @@ func (ctl *Controller) Close() {
 	ctl.destroyHTMLWebView()
 	ctl.mu.Lock()
 	ctl.jury.resetLocked()
+	states := make([]*components.DecisionCardState, 0, len(ctl.decisionStates))
+	for _, st := range ctl.decisionStates {
+		states = append(states, st)
+	}
 	ctl.mu.Unlock()
+	for _, st := range states {
+		st.StopTimers()
+	}
 }
 
 // SetFilter selects one of the 5 Room list filters (0=All,1=Unread,2=Working,3=Direct,4=Rooms).
