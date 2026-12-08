@@ -507,3 +507,218 @@ func TestSteerAuthorizationCrossThreadIsolationAndSingleMessageGuard(t *testing.
 		t.Fatalf("agent sponsor Bob failed to steer sponsored Agent's active Run: %+v", bobSponsorSteerIn)
 	}
 }
+
+// TestSteerHardening664TargetRunTOCTOUAgentRuntimeAndSymmetricLinkTaint verifies
+// issue #664 items 4, 5, and 6 end-to-end against PostgreSQL:
+//   - #664-4: AssignSteerRun enforces both pinned target_run_id and live
+//     agent_actor_can_steer_run authorization (closing cross-user TOCTOU).
+//   - #664-5: non-humanWaiting agent_runtime wakes queue beside an active Run
+//     rather than steering it, matching node-services allowsSteerDelivery.
+//   - #664-6: AssignSteerRun enforces symmetric link_id taint isolation when
+//     the running Run has empty link_id while the Room holds an active link.
+func TestSteerHardening664TargetRunTOCTOUAgentRuntimeAndSymmetricLinkTaint(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice := newAgentRunEnv(t, "http://agent-service.invalid")
+	ctx := t.Context()
+	if _, err := env.pool.Exec(ctx, `UPDATE agent_registrations SET agent_type='anotherme',receives_all_messages=true,represented_human_actor_id=created_by_actor_id WHERE actor_id='actor_acme_official'`); err != nil {
+		t.Fatal(err)
+	}
+	runtime := agentruntimestate.New(env.pool)
+	const epoch = "steer-664-hardening-epoch"
+	startRuntimeEpoch(t, runtime, epoch)
+	bob := seedPeerHuman(t, env)
+
+	roomID := createPrivateRoom(t, env, alice, "Hardening 664 Room", "hardening-664-room")
+	for _, memberID := range []string{"actor_acme_official", "actor_acme_bob"} {
+		if status, body := putRoomMember(t, env, alice, roomID, memberID, "member"); status != http.StatusOK {
+			t.Fatalf("add %s %d %s", memberID, status, body)
+		}
+	}
+	roomCtx, err := runtime.EnsureContext(ctx, agentruntimestate.EnsureContextInput{
+		Ref:             agentruntimestate.ContextRef{Kind: "meta", AgentID: acmeOfficialAgentManagementID, RoomID: roomID},
+		TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roomKey := roomCtx.Context.ContextKey
+
+	postMention := func(client *http.Client, bodyText, deliveryMode, key string) string {
+		t.Helper()
+		payload := map[string]any{
+			"raw_message": "@official " + bodyText,
+			"segments": []map[string]any{
+				{"type": "reference", "content": "@official", "target": "actor_acme_official", "target_type": "agent"},
+				{"type": "text", "content": " " + bodyText},
+			},
+		}
+		if deliveryMode != "" {
+			payload["delivery_mode"] = deliveryMode
+		}
+		st, _, resp := env.request(client, http.MethodPost, "/v0/rooms/"+roomID+"/messages", payload, key)
+		if st != http.StatusCreated {
+			t.Fatalf("post %s status=%d body=%s", key, st, resp)
+		}
+		var out struct {
+			ID string `json:"id"`
+		}
+		decode(t, resp, &out)
+		return out.ID
+	}
+
+	// #664-4: Bob starts Run R1 and submits a valid steer targeting R1.
+	bobRootID := postMention(bob, "bob initial run", "", "h664-bob-r1")
+	bobR1In := queuedRuntimeInbox(t, env.pool, roomKey, bobRootID)
+	if claimed, err := runtime.ClaimLocalRun(ctx, agentruntimestate.ClaimLocalRunInput{
+		ClaimID: "claim-h664-bob-r1", ContextKey: roomKey, Epoch: epoch,
+	}); err != nil || claimed.Run == nil || claimed.Run.RunID != bobR1In.RunID {
+		t.Fatalf("claim bob R1: %+v err=%v", claimed, err)
+	}
+	bobSteerID := postMention(bob, "bob steer targeting r1", "steer", "h664-bob-steer-r1")
+	bobSteerIn := queuedRuntimeInbox(t, env.pool, roomKey, bobSteerID)
+	if bobSteerIn.Status != "steering" || bobSteerIn.SteerGroupID == "" {
+		t.Fatalf("expected bob steer on own R1 to enter steering: %+v", bobSteerIn)
+	}
+	var selTargetRun, selSteerActor string
+	if err := env.pool.QueryRow(ctx, `
+		SELECT COALESCE(selection_result->>'target_run_id',''), COALESCE(selection_result->>'steer_actor_id','')
+		FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`,
+		roomKey, bobSteerIn.InputID).Scan(&selTargetRun, &selSteerActor); err != nil {
+		t.Fatal(err)
+	}
+	if selTargetRun != bobR1In.RunID || selSteerActor != "actor_acme_bob" {
+		t.Fatalf("place_agent_inbox_input did not pin target_run_id/steer_actor_id: target=%q actor=%q want (%q, actor_acme_bob)", selTargetRun, selSteerActor, bobR1In.RunID)
+	}
+
+	// Before Bob's steer is assigned, R1 finishes and Alice starts R2 on the SAME Room.
+	if _, err := runtime.FinishLocalRun(ctx, agentruntimestate.FinishLocalRunInput{
+		ContextKey: roomKey, Epoch: epoch, RunID: bobR1In.RunID, Terminal: json.RawMessage(`{"type":"succeeded"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aliceRootID := postMention(alice, "alice privileged run", "", "h664-alice-r2")
+	aliceR2In := queuedRuntimeInbox(t, env.pool, roomKey, aliceRootID)
+	if claimed, err := runtime.ClaimLocalRun(ctx, agentruntimestate.ClaimLocalRunInput{
+		ClaimID: "claim-h664-alice-r2", ContextKey: roomKey, Epoch: epoch,
+	}); err != nil || claimed.Run == nil || claimed.Run.RunID != aliceR2In.RunID {
+		t.Fatalf("claim alice R2: %+v err=%v", claimed, err)
+	}
+
+	// Defense layer 1: AssignSteerRun rejects cross-run TOCTOU via target_run_id mismatch.
+	if err := runtime.AssignSteerRun(ctx, agentruntimestate.AssignSteerRunInput{
+		ContextKey: roomKey, Epoch: epoch, GroupID: bobSteerIn.SteerGroupID, RunID: aliceR2In.RunID,
+	}); !errors.Is(err, agentruntimestate.ErrConflict) {
+		t.Fatalf("#664-4 REGRESSION: AssignSteerRun allowed Bob's R1 steer onto Alice's R2: err=%v, want ErrConflict", err)
+	}
+	// Defense layer 2: even without target_run_id (e.g., pre-00955 in-flight row),
+	// live CanAgentActorSteerRun still blocks Bob's steer against Alice's R2.
+	if _, err := env.pool.Exec(ctx, `
+		UPDATE agent_runtime_inputs
+		SET selection_result='{"selected":"trusted_inbox_notification"}'::jsonb
+		WHERE context_key=$1 AND input_id=$2`, roomKey, bobSteerIn.InputID); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.AssignSteerRun(ctx, agentruntimestate.AssignSteerRunInput{
+		ContextKey: roomKey, Epoch: epoch, GroupID: bobSteerIn.SteerGroupID, RunID: aliceR2In.RunID,
+	}); !errors.Is(err, agentruntimestate.ErrConflict) {
+		t.Fatalf("#664-4 REGRESSION: live CanAgentActorSteerRun failed to block Bob's steer onto Alice's R2: err=%v, want ErrConflict", err)
+	}
+	if _, err := env.pool.Exec(ctx, `DELETE FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`, roomKey, bobSteerIn.InputID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify PromoteQueuedRoomMessageToSteer pins target_run_id and steer_actor_id.
+	aliceQueuedID := postMention(alice, "alice queued msg", "", "h664-alice-queued")
+	aliceQueuedIn := queuedRuntimeInbox(t, env.pool, roomKey, aliceQueuedID)
+	promoted, err := runtime.PromoteQueuedRoomMessageToSteer(ctx, acmeTenant, roomID, "actor_acme_alice", aliceQueuedID)
+	if err != nil || promoted.Status != "steered" || promoted.SteeredCount != 1 {
+		t.Fatalf("promote alice queued msg: res=%+v err=%v", promoted, err)
+	}
+	if err := env.pool.QueryRow(ctx, `
+		SELECT COALESCE(selection_result->>'target_run_id',''), COALESCE(selection_result->>'steer_actor_id','')
+		FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`,
+		roomKey, aliceQueuedIn.InputID).Scan(&selTargetRun, &selSteerActor); err != nil {
+		t.Fatal(err)
+	}
+	if selTargetRun != aliceR2In.RunID || selSteerActor != "actor_acme_alice" {
+		t.Fatalf("PromoteQueuedInboxInputToSteer missing pin: target=%q actor=%q want (%q, actor_acme_alice)", selTargetRun, selSteerActor, aliceR2In.RunID)
+	}
+	if _, err := env.pool.Exec(ctx, `DELETE FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`, roomKey, aliceQueuedIn.InputID); err != nil {
+		t.Fatal(err)
+	}
+
+	// #664-5: non-humanWaiting agent_runtime wake queues beside active R2 instead of steering.
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind,human_waiting)
+		VALUES('h664-routine-wake',$1,$2,'actor_acme_alice','routine check','[{"type":"text","content":"routine check"}]'::jsonb,'agent_runtime',false)`,
+		acmeTenant, roomID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(ctx, `SELECT queue_agent_inbox_notification($1,$2,$3,'h664-routine-wake',201,true)`,
+		roomKey, "room:"+roomID, acmeTenant); err != nil {
+		t.Fatal(err)
+	}
+	routineWakeIn := queuedRuntimeInbox(t, env.pool, roomKey, "h664-routine-wake")
+	if routineWakeIn.Status != "handled" || routineWakeIn.SteerGroupID != "" || routineWakeIn.RunID == "" || routineWakeIn.RunID == aliceR2In.RunID {
+		t.Fatalf("#664-5 REGRESSION: non-humanWaiting agent_runtime steered active Run: %+v", routineWakeIn)
+	}
+	// Cancel queued routine run to keep queue clean for #664-6.
+	if _, err := runtime.CancelLocalRun(ctx, agentruntimestate.CancelLocalRunInput{
+		ContextKey: roomKey, Epoch: epoch, RunID: routineWakeIn.RunID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// #664-6: Symmetric link_id isolation in verifySteerAssignmentBoundary.
+	// Mark active Run R2 as tainted with empty link_id ({"tainted":true}), while
+	// the Room holds an active non-Owner external_conversation_links row with link_id L2.
+	if _, err := env.pool.Exec(ctx, `UPDATE agent_local_runs SET external_taint='{"tainted":true}'::jsonb WHERE run_id=$1`, aliceR2In.RunID); err != nil {
+		t.Fatal(err)
+	}
+	queries := store.New(env.pool)
+	const linkBindingID = "echb_00000000000000000000000000000664"
+	if _, err := queries.InsertExternalChannelBinding(ctx, store.InsertExternalChannelBindingParams{
+		ID:                     linkBindingID,
+		TenantID:               acmeTenant,
+		AgentActorID:           "actor_acme_official",
+		Provider:               "slack",
+		WorkspaceID:            "T_SEC664",
+		WorkspaceName:          "Acme Slack 664",
+		ExternalBotID:          "UBOT664",
+		ExternalBotHandle:      "official",
+		OwnerExternalUserID:    "U_OWNER_ALICE",
+		DefaultRoomID:          pgtype.Text{String: roomID, Valid: true},
+		RelayRouteID:           "ecrt_00000000000000000000000000000664",
+		CredentialMetadataJson: []byte(`{}`),
+		MirrorOwnerReplies:     true,
+		Enabled:                true,
+		CreatedByActorID:       "actor_acme_alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO external_conversation_links(
+			id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
+			channel_id, thread_id, room_id,
+			trigger_external_user_id, trigger_display_name, triggered_by_owner
+		) VALUES (
+			'ecl_00000000000000000000000000000664', $1, $2, 'actor_acme_official', 'slack', 'T_SEC664',
+			'C_SEC664', '1750000664.000100', $3,
+			'U_EXT_EVE_2', 'External Eve 2', false
+		)`, acmeTenant, linkBindingID, roomID); err != nil {
+		t.Fatal(err)
+	}
+	const symGroup = "steer-h664-sym-link"
+	symPayload := `{"messageId":"sym-link-input","sourceInboxIds":["room:` + roomID + `"],"acceptedNotification":{"inboxId":"room:` + roomID + `","messages":[{"id":"m-sym","messageKind":"conversation","deliveryMode":"steer","authorActorId":"actor_acme_alice"}]}}`
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO agent_runtime_inputs(context_key,input_id,payload,payload_hash,source_kind,source_inbox_id,status,selection_result,steer_group_id)
+		VALUES($1,'sym-link-input',$2::jsonb,sha256(convert_to($2::text,'UTF8')),'inbox',$3,'steering',jsonb_build_object('selected','trusted_inbox_notification','target_run_id',$4,'steer_actor_id','actor_acme_alice'),$5)`,
+		roomKey, symPayload, "room:"+roomID, aliceR2In.RunID, symGroup); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.AssignSteerRun(ctx, agentruntimestate.AssignSteerRunInput{
+		ContextKey: roomKey, Epoch: epoch, GroupID: symGroup, RunID: aliceR2In.RunID,
+	}); !errors.Is(err, agentruntimestate.ErrConflict) {
+		t.Fatalf("#664-6 REGRESSION: AssignSteerRun allowed empty runTaint.LinkID against active contextTaint.LinkID: err=%v, want ErrConflict", err)
+	}
+}
