@@ -42,20 +42,23 @@ func (s *Service) ListAgentConnectionAccess(ctx context.Context, accountID, conn
 	if accountID == "" || connectionID == "" {
 		return nil, ErrInvalid
 	}
-	var provider string
+	var provider, defaultWritePolicy string
 	if err := s.pool.QueryRow(ctx, `
-		SELECT provider FROM external_connections
-		WHERE id=$1 AND account_id=$2`, connectionID, accountID).Scan(&provider); errors.Is(err, pgx.ErrNoRows) {
+		SELECT provider,default_write_policy FROM external_connections
+		WHERE id=$1 AND account_id=$2`, connectionID, accountID).Scan(&provider, &defaultWritePolicy); errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
+	}
+	if !validWritePolicy(defaultWritePolicy) {
+		defaultWritePolicy = WritePolicyAuto
 	}
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT registration.actor_id,registration.agent_management_id,
 		       registration.tenant_id,agent.display_name,
 		       coalesce(delegation.status='active',false),
-		       coalesce(delegation.write_policy,'auto'),
+		       CASE WHEN delegation.status='active' THEN delegation.write_policy ELSE $3 END,
 		       coalesce(delegation.revision,0)
 		FROM agent_registrations registration
 		JOIN actors grantor
@@ -77,7 +80,7 @@ func (s *Service) ListAgentConnectionAccess(ctx context.Context, accountID, conn
 		  AND registration.status='active'
 		  AND registration.agent_management_id IS NOT NULL
 		ORDER BY agent.display_name COLLATE "C",registration.actor_id`,
-		accountID, connectionID,
+		accountID, connectionID, defaultWritePolicy,
 	)
 	if err != nil {
 		return nil, err
@@ -107,7 +110,8 @@ func (s *Service) SetAgentConnectionAccess(
 
 // SetAgentConnectionAccessWithPolicy grants or revokes an Agent's access to a
 // Connection and optionally sets its write policy. An empty writePolicy keeps
-// the current policy when active or defaults to "auto"; revoking always resets
+// the current policy when active or inherits the connection's
+// default_write_policy when granting or re-granting; revoking always resets
 // write_policy to "auto". When requireActive is true with granted=true, an
 // absent or revoked grant fails with ErrNotActive instead of re-granting.
 func (s *Service) SetAgentConnectionAccessWithPolicy(
@@ -137,6 +141,67 @@ func (s *Service) SetAgentConnectionAccessWithPolicy(
 		return AgentConnectionAccess{}, err
 	}
 	return access, nil
+}
+
+// SetDefaultWritePolicy updates the connection-level default write policy for
+// an active Account-owned Connection and, when applyToExisting is true,
+// applies it to all currently active Agent grants on that Connection without
+// changing their grant revisions.
+func (s *Service) SetDefaultWritePolicy(
+	ctx context.Context,
+	accountID, connectionID, policy string,
+	applyToExisting bool,
+) (Connection, error) {
+	if accountID == "" || connectionID == "" || !validWritePolicy(policy) {
+		return Connection{}, ErrInvalid
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Connection{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var provider, status string
+	err = tx.QueryRow(ctx, `
+		SELECT provider,status FROM external_connections
+		WHERE id=$1 AND account_id=$2
+		FOR UPDATE`, connectionID, accountID).Scan(&provider, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Connection{}, ErrNotFound
+	}
+	if err != nil {
+		return Connection{}, err
+	}
+	if _, supported := s.agentToolsApp(provider); !supported {
+		return Connection{}, ErrInvalid
+	}
+	if status != "active" {
+		return Connection{}, ErrNotActive
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE external_connections
+		SET default_write_policy=$2,updated_at=now()
+		WHERE id=$1 AND default_write_policy<>$2`,
+		connectionID, policy,
+	); err != nil {
+		return Connection{}, mapDatabaseError(err)
+	}
+	if applyToExisting {
+		// Policy-only updates keep grant revision stable so queued proactive
+		// events and listener cursors tied to GrantReference are not dropped.
+		if _, err := tx.Exec(ctx, `
+			UPDATE external_connection_agent_grants
+			SET write_policy=$2,updated_at=now()
+			WHERE connection_id=$1 AND status='active' AND write_policy<>$2`,
+			connectionID, policy,
+		); err != nil {
+			return Connection{}, mapDatabaseError(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Connection{}, err
+	}
+	return s.loadConnection(ctx, accountID, connectionID)
 }
 
 // SetAgentConnectionWritePolicyInTx updates write_policy on an active Agent
@@ -290,14 +355,17 @@ func (s *Service) setAgentConnectionAccessInTx(ctx context.Context, tx pgx.Tx, a
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "connection-grant:"+connectionID+":"+agentActorID); err != nil {
 		return AgentConnectionAccess{}, err
 	}
-	var connectionStatus, provider string
+	var connectionStatus, provider, defaultWritePolicy string
 	if err := tx.QueryRow(ctx, `
-		SELECT status,provider FROM external_connections
+		SELECT status,provider,default_write_policy FROM external_connections
 		WHERE id=$1 AND account_id=$2
-		FOR SHARE`, connectionID, accountID).Scan(&connectionStatus, &provider); errors.Is(err, pgx.ErrNoRows) {
+		FOR SHARE`, connectionID, accountID).Scan(&connectionStatus, &provider, &defaultWritePolicy); errors.Is(err, pgx.ErrNoRows) {
 		return AgentConnectionAccess{}, ErrNotFound
 	} else if err != nil {
 		return AgentConnectionAccess{}, err
+	}
+	if !validWritePolicy(defaultWritePolicy) {
+		defaultWritePolicy = WritePolicyAuto
 	}
 	if _, supported := s.agentToolsApp(provider); granted && !supported {
 		return AgentConnectionAccess{}, ErrInvalid
@@ -350,13 +418,13 @@ func (s *Service) setAgentConnectionAccessInTx(ctx context.Context, tx pgx.Tx, a
 	if errors.Is(err, pgx.ErrNoRows) {
 		if !granted {
 			access.Granted = false
-			access.WritePolicy = WritePolicyAuto
+			access.WritePolicy = defaultWritePolicy
 			return access, nil
 		}
 		if requireActive {
 			return AgentConnectionAccess{}, ErrNotActive
 		}
-		targetPolicy := WritePolicyAuto
+		targetPolicy := defaultWritePolicy
 		if writePolicy != "" {
 			targetPolicy = writePolicy
 		}
@@ -380,7 +448,7 @@ func (s *Service) setAgentConnectionAccessInTx(ctx context.Context, tx pgx.Tx, a
 		} else if writePolicy != "" {
 			targetPolicy = writePolicy
 		} else if !access.Granted {
-			targetPolicy = WritePolicyAuto
+			targetPolicy = defaultWritePolicy
 		}
 		if access.Granted != granted {
 			access.Revision++

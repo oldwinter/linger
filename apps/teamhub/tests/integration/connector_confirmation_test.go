@@ -507,6 +507,190 @@ VALUES('grant_remember_linear','connection_remember_linear','tenant_acme','actor
 	}
 }
 
+// Connection-level default_write_policy is inherited by newly granted and
+// re-granted Agents, supports atomic batch-apply to active grants without
+// bumping grant revisions, preserves individual Agent overrides afterward, and
+// lets safe GITHUB_CREATE_A_REFERENCE calls run directly while keeping strict
+// tools locked.
+func TestExternalConnectionDefaultWritePolicyInheritanceAndBatchApply(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	composioFake := newFakeComposio(t)
+	env, alice := newAgentRunEnvWithConfig(t, "http://127.0.0.1:1", composioFake.configure)
+	roomID := createPrivateRoom(t, env, alice, "Default write policy", "default-write-policy")
+	if code, body := putRoomMember(t, env, alice, roomID, "actor_acme_official", "member"); code != http.StatusOK {
+		t.Fatalf("add Agent: %d %s", code, body)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+INSERT INTO external_connections(id,account_id,provider,upstream_connection_id,status,identity_label,toolkit_slug)
+VALUES('connection_gh_default','account_alice','github','upstream_gh_default','active','@alice','github'),
+      ('connection_gh_pending','account_alice','github','upstream_gh_pending','pending','@alice-pending','github')`); err != nil {
+		t.Fatal(err)
+	}
+	seedPersonalKnowledgeAgent(t, env.pool, "gh_policy_anotherme", acmeTenant, "actor_acme_alice", "anotherme")
+	anothermeActorID := "actor_pk_gh_policy_anotherme"
+
+	// Non-owner cannot modify another Account's connection default write policy.
+	bob := seedPeerHuman(t, env)
+	if code, _, body := env.request(bob, http.MethodPut, "/v0/external-connections/connection_gh_default/default-write-policy", map[string]any{
+		"default_write_policy": "always_allow",
+		"apply_to_existing":    true,
+	}, ""); code != http.StatusNotFound {
+		t.Fatalf("non-owner default write policy: %d %s", code, body)
+	}
+
+	// Non-active connection refuses default write policy updates with 409.
+	if code, _, body := env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_pending/default-write-policy", map[string]any{
+		"default_write_policy": "always_allow",
+	}, ""); code != http.StatusConflict {
+		t.Fatalf("pending connection default write policy: %d %s", code, body)
+	}
+
+	// Grant an Agent while default is still "auto", then update connection default
+	// to "always_allow" WITHOUT apply_to_existing: existing grant stays "auto".
+	if code, _, body := env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_default/agent-grants/"+anothermeActorID, map[string]any{
+		"granted": true,
+	}, ""); code != http.StatusOK {
+		t.Fatalf("grant anotherme: %d %s", code, body)
+	}
+	code, _, body := env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_default/default-write-policy", map[string]any{
+		"default_write_policy": "always_allow",
+	}, "")
+	if code != http.StatusOK {
+		t.Fatalf("set default_write_policy: %d %s", code, body)
+	}
+	var updatedConn struct {
+		ID                 string `json:"id"`
+		DefaultWritePolicy string `json:"default_write_policy"`
+	}
+	decode(t, body, &updatedConn)
+	if updatedConn.DefaultWritePolicy != "always_allow" {
+		t.Fatalf("default_write_policy=%q want always_allow", updatedConn.DefaultWritePolicy)
+	}
+
+	var anothermePolicy string
+	var anothermeRevBefore int
+	if err := env.pool.QueryRow(t.Context(), `SELECT write_policy, revision FROM external_connection_agent_grants WHERE connection_id='connection_gh_default' AND agent_actor_id=$1`, anothermeActorID).Scan(&anothermePolicy, &anothermeRevBefore); err != nil {
+		t.Fatal(err)
+	}
+	if anothermePolicy != "auto" {
+		t.Fatalf("existing grant policy changed without apply_to_existing: got %q want auto", anothermePolicy)
+	}
+
+	// A newly granted Agent inherits the connection's default_write_policy ("always_allow").
+	code, _, body = env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_default/agent-grants/actor_acme_official", map[string]any{
+		"granted": true,
+	}, "")
+	if code != http.StatusOK {
+		t.Fatalf("grant general Agent: %d %s", code, body)
+	}
+	var officialGrant struct {
+		Granted     bool   `json:"granted"`
+		WritePolicy string `json:"write_policy"`
+	}
+	decode(t, body, &officialGrant)
+	if !officialGrant.Granted || officialGrant.WritePolicy != "always_allow" {
+		t.Fatalf("newly granted Agent did not inherit default_write_policy: %+v", officialGrant)
+	}
+
+	// Revoking and re-granting without an explicit override inherits default_write_policy again.
+	if code, _, body := env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_default/agent-grants/actor_acme_official", map[string]any{
+		"granted": false,
+	}, ""); code != http.StatusOK {
+		t.Fatalf("revoke general Agent: %d %s", code, body)
+	}
+	code, _, body = env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_default/agent-grants/actor_acme_official", map[string]any{
+		"granted": true,
+	}, "")
+	if code != http.StatusOK {
+		t.Fatalf("re-grant general Agent: %d %s", code, body)
+	}
+	decode(t, body, &officialGrant)
+	if !officialGrant.Granted || officialGrant.WritePolicy != "always_allow" {
+		t.Fatalf("re-granted Agent did not inherit default_write_policy: %+v", officialGrant)
+	}
+
+	// Batch-apply updates all currently active grants to "always_allow" without bumping revision.
+	if code, _, body := env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_default/default-write-policy", map[string]any{
+		"default_write_policy": "always_allow",
+		"apply_to_existing":    true,
+	}, ""); code != http.StatusOK {
+		t.Fatalf("batch apply default_write_policy: %d %s", code, body)
+	}
+	var anothermeRevAfter int
+	if err := env.pool.QueryRow(t.Context(), `SELECT write_policy, revision FROM external_connection_agent_grants WHERE connection_id='connection_gh_default' AND agent_actor_id=$1`, anothermeActorID).Scan(&anothermePolicy, &anothermeRevAfter); err != nil {
+		t.Fatal(err)
+	}
+	if anothermePolicy != "always_allow" {
+		t.Fatalf("anotherme policy after batch apply=%q want always_allow", anothermePolicy)
+	}
+	if anothermeRevAfter != anothermeRevBefore {
+		t.Fatalf("batch apply unexpectedly bumped grant revision from %d to %d", anothermeRevBefore, anothermeRevAfter)
+	}
+
+	// Individual per-Agent override afterward is preserved (e.g., keeping anotherme on always_ask).
+	if code, _, body := env.request(alice, http.MethodPut, "/v0/external-connections/connection_gh_default/agent-grants/"+anothermeActorID, map[string]any{
+		"granted":        true,
+		"write_policy":   "always_ask",
+		"require_active": true,
+	}, ""); code != http.StatusOK {
+		t.Fatalf("override anotherme to always_ask: %d %s", code, body)
+	}
+	if err := env.pool.QueryRow(t.Context(), `SELECT write_policy FROM external_connection_agent_grants WHERE connection_id='connection_gh_default' AND agent_actor_id=$1`, anothermeActorID).Scan(&anothermePolicy); err != nil {
+		t.Fatal(err)
+	}
+	if anothermePolicy != "always_ask" {
+		t.Fatalf("anotherme override=%q want always_ask", anothermePolicy)
+	}
+
+	// End-to-end execution check: actor_acme_official inherited always_allow, so
+	// a safe GITHUB_CREATE_A_REFERENCE runs immediately while destructive tools remain held.
+	issued, err := agentcredential.New(env.pool).IssueManaged(t.Context(), acmeOfficialAgentManagementID, "GitHub ref test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &confirmationToolProvider{}
+	externalSources := composioFake.externalSources(t, env.pool, nil)
+	service := agentconnectedapps.New(env.pool, agentauth.New(env.pool), externalSources, provider)
+	ctx := agentauth.WithTarget(t.Context(), "room", roomID)
+	validSHA := "0123456789abcdef0123456789abcdef01234567"
+
+	direct, err := service.Execute(ctx, issued.AccessToken, agentconnectedapps.ExecuteInput{
+		ConnectionID: "connection_gh_default",
+		ToolSlug:     "GITHUB_CREATE_A_REFERENCE",
+		ToolVersion:  "20261015_00",
+		Arguments: map[string]any{
+			"owner": "oldwinter",
+			"repo":  "linger",
+			"ref":   "refs/heads/feat/inherited-allow",
+			"sha":   validSHA,
+		},
+	})
+	if err != nil || direct.Confirmation != nil || provider.sends != 1 {
+		t.Fatalf("safe GITHUB_CREATE_A_REFERENCE under inherited always_allow: result=%+v err=%v sends=%d", direct, err, provider.sends)
+	}
+
+	// Protected ref and merge remain strictly confirmed even under inherited always_allow.
+	for _, input := range []agentconnectedapps.ExecuteInput{
+		{
+			ConnectionID: "connection_gh_default",
+			ToolSlug:     "GITHUB_CREATE_A_REFERENCE",
+			ToolVersion:  "20261015_00",
+			Arguments:    map[string]any{"owner": "oldwinter", "repo": "linger", "ref": "refs/heads/main", "sha": validSHA},
+		},
+		{
+			ConnectionID: "connection_gh_default",
+			ToolSlug:     "GITHUB_MERGE_A_PULL_REQUEST",
+			ToolVersion:  "20261015_00",
+			Arguments:    map[string]any{"owner": "oldwinter", "repo": "linger", "pull_number": 681},
+		},
+	} {
+		strict, err := service.Execute(ctx, issued.AccessToken, input)
+		if err != nil || strict.Confirmation == nil || strict.Confirmation.Card.CanRemember || provider.sends != 1 {
+			t.Fatalf("%s under inherited always_allow must stay strict: result=%+v err=%v sends=%d", input.ToolSlug, strict, err, provider.sends)
+		}
+	}
+}
+
 // confirmationToolProvider counts sends and serves one Gmail draft.
 type confirmationToolProvider struct {
 	sends     int

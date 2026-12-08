@@ -38,6 +38,11 @@ const linearGraphQLTool = "LINEAR_RUN_QUERY_OR_MUTATION"
 // DELETE requests, so its arguments determine whether confirmation is strict.
 const googleCalendarBatchTool = "GOOGLECALENDAR_BATCH_EVENTS"
 
+// githubCreateReferenceTool creates a new Git reference in a GitHub repository.
+// Only well-formed new refs under refs/heads/* (excluding main/master) or
+// refs/tags/* without force/delete flags qualify as tierWorkspaceWrite.
+const githubCreateReferenceTool = "GITHUB_CREATE_A_REFERENCE"
+
 // classifyTool assigns a provider tool call to its risk tier using explicit
 // allowlists, Composio annotations/tags, and fail-closed destructive verb
 // checks. Unlisted tools without an explicit readOnlyHint fail closed to
@@ -63,6 +68,11 @@ func classifyTool(tool composio.Tool, arguments map[string]any) toolTier {
 		}
 		return tierConfirmStrict
 	case tool.IsDestructiveHint() || hasDestructiveVerb(tool):
+		return tierConfirmStrict
+	case slug == githubCreateReferenceTool:
+		if githubCreateReferenceIsSafe(arguments) {
+			return tierWorkspaceWrite
+		}
 		return tierConfirmStrict
 	case workspaceWriteTools[slug]:
 		return tierWorkspaceWrite
@@ -191,6 +201,122 @@ func calendarBatchHasOnlyNonDeleteOps(arguments map[string]any) bool {
 		method, ok := item["method"].(string)
 		method = strings.ToUpper(strings.TrimSpace(method))
 		if !ok || method == "" || method == "DELETE" {
+			return false
+		}
+	}
+	return true
+}
+
+// githubCreateReferenceIsSafe reports whether a GITHUB_CREATE_A_REFERENCE call
+// creates a well-formed new branch or tag under refs/heads/* (excluding
+// main/master) or refs/tags/* without force/delete parameters. Any malformed,
+// missing, or suspicious input fails closed to tierConfirmStrict.
+func githubCreateReferenceIsSafe(arguments map[string]any) bool {
+	if len(arguments) == 0 {
+		return false
+	}
+	if hasUnsafeBoolFlag(arguments, "force") || hasUnsafeBoolFlag(arguments, "delete") {
+		return false
+	}
+	owner, ok := arguments["owner"].(string)
+	if !ok || !isSafeGitHubIdentifier(owner) {
+		return false
+	}
+	repo, ok := arguments["repo"].(string)
+	if !ok || !isSafeGitHubIdentifier(repo) {
+		return false
+	}
+	sha, ok := arguments["sha"].(string)
+	if !ok || !isValidGitSHA(sha) {
+		return false
+	}
+	ref, ok := arguments["ref"].(string)
+	if !ok {
+		return false
+	}
+	return isSafeNewGitRef(ref)
+}
+
+func hasUnsafeBoolFlag(arguments map[string]any, key string) bool {
+	value, exists := arguments[key]
+	if !exists || value == nil {
+		return false
+	}
+	flag, ok := value.(bool)
+	if !ok {
+		return true
+	}
+	return flag
+}
+
+func isSafeGitHubIdentifier(value string) bool {
+	if value == "" || len(value) > 100 || value != strings.TrimSpace(value) {
+		return false
+	}
+	if strings.Contains(value, "..") {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitSHA(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeNewGitRef(ref string) bool {
+	if ref == "" || ref != strings.TrimSpace(ref) {
+		return false
+	}
+	var name string
+	switch {
+	case strings.HasPrefix(ref, "refs/heads/"):
+		name = strings.TrimPrefix(ref, "refs/heads/")
+		if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") {
+			return false
+		}
+	case strings.HasPrefix(ref, "refs/tags/"):
+		name = strings.TrimPrefix(ref, "refs/tags/")
+	default:
+		return false
+	}
+	if len(name) == 0 || len(name) > 255 {
+		return false
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
+		strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	if strings.Contains(name, "//") || strings.Contains(name, "..") || strings.Contains(name, "@{") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+		switch c {
+		case '~', '^', ':', '?', '*', '[', '\\':
 			return false
 		}
 	}
@@ -343,8 +469,11 @@ var workspaceWriteTools = map[string]bool{
 	"FAL_AI_SUBMIT_ASYNC_JOB":                           true,
 	"FIGMA_ADD_A_COMMENT_TO_A_FILE":                     true,
 	"GITHUB_ADD_LABELS_TO_AN_ISSUE":                     true,
+	"GITHUB_CREATE_A_BLOB":                              true,
+	"GITHUB_CREATE_A_COMMIT":                            true,
 	"GITHUB_CREATE_A_PULL_REQUEST":                      true,
 	"GITHUB_CREATE_A_REVIEW_COMMENT_FOR_A_PULL_REQUEST": true,
+	"GITHUB_CREATE_A_TREE":                              true,
 	"GITHUB_CREATE_AN_ISSUE":                            true,
 	"GITHUB_CREATE_AN_ISSUE_COMMENT":                    true,
 	"GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS":             true,

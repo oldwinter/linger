@@ -579,6 +579,146 @@ describe("Connected apps", () => {
     expect(within(dialog).queryByText("Agent access")).toBeNull();
   });
 
+  it("sets connection-level default write policy, batch-applies to all authorized Agents, and keeps per-Agent overrides", async () => {
+    const runtime = await testRuntime();
+    const initial = (await runtime.client.listExternalConnections())
+      .connections[0]!;
+    let currentConnection: typeof initial = {
+      ...initial,
+      default_write_policy: "auto",
+    };
+    let currentAgents: {
+      agent_actor_id: string;
+      agent_display_name: string;
+      agent_management_id: string;
+      granted: boolean;
+      revision: number;
+      tenant_id: string;
+      write_policy: "auto" | "always_allow" | "always_ask";
+    }[] = [
+      {
+        agent_actor_id: "actor-anotherme-jenny",
+        agent_display_name: "Jenny's AnotherMe",
+        agent_management_id: "anotherme-jenny",
+        granted: true,
+        revision: 1,
+        tenant_id: "tenant-northstar",
+        write_policy: "auto",
+      },
+      {
+        agent_actor_id: "actor-scout",
+        agent_display_name: "Scout",
+        agent_management_id: "scout",
+        granted: true,
+        revision: 1,
+        tenant_id: "tenant-northstar",
+        write_policy: "auto",
+      },
+    ];
+    vi.spyOn(runtime.client, "listExternalConnections").mockImplementation(
+      async () => ({ connections: [currentConnection] }),
+    );
+    vi.spyOn(
+      runtime.client,
+      "listExternalConnectionAgentAccess",
+    ).mockImplementation(async () => ({ agents: currentAgents }));
+    const setDefaultPolicy = vi
+      .spyOn(runtime.client, "setExternalConnectionDefaultWritePolicy")
+      .mockImplementation(async (_id, policy, options) => {
+        currentConnection = {
+          ...currentConnection,
+          default_write_policy: policy,
+        };
+        if (options?.applyToExisting) {
+          currentAgents = currentAgents.map((agent) => ({
+            ...agent,
+            write_policy: policy,
+          }));
+        }
+        return currentConnection;
+      });
+    const setAgentAccess = vi
+      .spyOn(runtime.client, "setExternalConnectionAgentAccess")
+      .mockImplementation(async (_id, agentActorId, granted, writePolicy) => {
+        currentAgents = currentAgents.map((agent) =>
+          agent.agent_actor_id === agentActorId
+            ? {
+                ...agent,
+                granted,
+                write_policy: writePolicy ?? agent.write_policy,
+              }
+            : agent,
+        );
+        return currentAgents.find(
+          (agent) => agent.agent_actor_id === agentActorId,
+        )!;
+      });
+
+    renderPage(runtime, "/apps?app=gmail");
+
+    const dialog = await screen.findByRole("dialog", { name: "Gmail" });
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: "Write permissions" }),
+    );
+
+    const defaultSelect = await within(dialog).findByRole("combobox", {
+      name: "Default write policy for jenny@linger.test",
+    });
+    expect(defaultSelect).toHaveValue("auto");
+    expect(
+      within(dialog).getByText(
+        /Applies only to routine workspace writes; destructive, outbound, and external non-owner actions still require confirmation\./,
+      ),
+    ).toBeVisible();
+
+    const scoutSelect = await within(dialog).findByRole("combobox", {
+      name: "Write policy for Scout",
+    });
+    expect(scoutSelect).toHaveValue("auto");
+
+    // Changing connection default saves default without mutating existing Agent grants.
+    fireEvent.change(defaultSelect, { target: { value: "always_allow" } });
+    const applyButton = within(dialog).getByRole("button", {
+      name: "Apply to all authorized Agents",
+    });
+    await waitFor(() => {
+      expect(defaultSelect).toHaveValue("always_allow");
+      expect(applyButton).toBeEnabled();
+    });
+    expect(setDefaultPolicy).toHaveBeenCalledWith(
+      "external-connection-gmail",
+      "always_allow",
+      { applyToExisting: false },
+    );
+    expect(scoutSelect).toHaveValue("auto");
+
+    // Batch-applying syncs all currently authorized Agents to the default policy.
+    fireEvent.click(applyButton);
+    await waitFor(() => {
+      expect(scoutSelect).toHaveValue("always_allow");
+      expect(scoutSelect).toBeEnabled();
+    });
+    expect(setDefaultPolicy).toHaveBeenLastCalledWith(
+      "external-connection-gmail",
+      "always_allow",
+      { applyToExisting: true },
+    );
+    expect(
+      await within(dialog).findByText("Applied to all authorized Agents."),
+    ).toBeVisible();
+
+    // Individual Agent override can still be changed back to always_ask afterward.
+    fireEvent.change(scoutSelect, { target: { value: "always_ask" } });
+    await waitFor(() => expect(scoutSelect).toHaveValue("always_ask"));
+    expect(setAgentAccess).toHaveBeenCalledWith(
+      "external-connection-gmail",
+      "actor-scout",
+      true,
+      "always_ask",
+      { requireActive: true },
+    );
+  });
+
   it("starts a connection through the generic app endpoint", async () => {
     const runtime = await testRuntime();
     const pending = {

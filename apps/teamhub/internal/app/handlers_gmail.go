@@ -21,10 +21,15 @@ func (a *App) getExternalConnection(c *gin.Context) {
 }
 
 func externalConnectionModel(connection externalsource.Connection, includeConnectURL bool) httpapi.ExternalConnection {
+	defaultWritePolicy := connection.DefaultWritePolicy
+	if defaultWritePolicy == "" {
+		defaultWritePolicy = externalsource.WritePolicyAuto
+	}
+	policy := httpapi.ExternalConnectionWritePolicy(defaultWritePolicy)
 	model := httpapi.ExternalConnection{
 		Id: connection.ID, Provider: connection.Provider,
 		Status: httpapi.ExternalConnectionStatus(connection.Status), Revision: connection.Revision,
-		AutoReminders: connection.AutoReminders, CreatedAt: connection.CreatedAt, UpdatedAt: connection.UpdatedAt,
+		AutoReminders: connection.AutoReminders, DefaultWritePolicy: &policy, CreatedAt: connection.CreatedAt, UpdatedAt: connection.UpdatedAt,
 	}
 	if connection.IdentityLabel != "" {
 		model.IdentityLabel = &connection.IdentityLabel

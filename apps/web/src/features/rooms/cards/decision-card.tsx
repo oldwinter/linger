@@ -456,6 +456,21 @@ function ApprovalDecision({
         {state === "pending" && screenshot ? (
           <div className="pb-2">{screenshot}</div>
         ) : null}
+        {canDecide && !isCliAction && write?.can_remember ? (
+          <p
+            className="pb-1.5 text-xs text-app-muted [overflow-wrap:anywhere]"
+            data-testid="connector-remember-scope-hint"
+          >
+            {card.requester?.display_name?.trim()
+              ? t(cardsMessages.connectorRememberScopeForAgent, {
+                  agent: card.requester.display_name.trim(),
+                  app: connectedAppDisplayName(write.app),
+                })
+              : t(cardsMessages.connectorRememberScope, {
+                  app: connectedAppDisplayName(write.app),
+                })}
+          </p>
+        ) : null}
         {canDecide ? (
           <ApprovalDecisionActions
             cliActionPresentation={cliActionPresentation}

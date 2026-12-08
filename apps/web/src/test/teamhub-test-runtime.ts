@@ -2436,6 +2436,35 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
           : notFound("EXTERNAL_CONNECTION_NOT_FOUND"),
     )
     .on(
+      "PUT",
+      "/v0/external-connections/{externalConnectionId}/default-write-policy",
+      ({ body, params }) => {
+        const connection = externalConnection(
+          seed,
+          params.externalConnectionId!,
+        );
+        if (!connection) return notFound("EXTERNAL_CONNECTION_NOT_FOUND");
+        const payload = body as {
+          apply_to_existing?: boolean;
+          default_write_policy: "auto" | "always_allow" | "always_ask";
+        };
+        const nextPolicy = payload.default_write_policy;
+        connection.default_write_policy = nextPolicy;
+        if (payload.apply_to_existing) {
+          const agents =
+            seed.externalSources.agentAccess.get(
+              params.externalConnectionId!,
+            ) ?? [];
+          for (const agent of agents) {
+            if (agent.granted) {
+              agent.write_policy = nextPolicy;
+            }
+          }
+        }
+        return connection;
+      },
+    )
+    .on(
       "GET",
       "/v0/external-connections/{externalConnectionId}/slack/conversations",
       ({ params, query }) =>

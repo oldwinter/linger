@@ -962,6 +962,7 @@ type ExternalConnection struct {
 	MailImportRead                  pgtype.Int4        `json:"mail_import_read"`
 	MailImportProviderCalls         pgtype.Int4        `json:"mail_import_provider_calls"`
 	MailSyncedUntil                 pgtype.Timestamptz `json:"mail_synced_until"`
+	DefaultWritePolicy              string             `json:"default_write_policy"`
 }
 
 type ExternalConnectionAgentGrant struct {

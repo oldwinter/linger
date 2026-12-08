@@ -86,6 +86,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/agent-grants", nil, session, a.listExternalConnectionAgentAccess),
 		route(http.MethodPut, "/v0/external-connections/:externalConnectionId/agent-grants/:agentActorId", nil, session, a.setExternalConnectionAgentAccess),
 		route(http.MethodPut, "/v0/external-connections/:externalConnectionId/auto-reminders", nil, session, a.setExternalConnectionAutoReminders),
+		route(http.MethodPut, "/v0/external-connections/:externalConnectionId/default-write-policy", nil, session, a.setExternalConnectionDefaultWritePolicy),
 		route(http.MethodPost, "/v0/external-connections/:externalConnectionId/disconnects", nil, session, a.disconnectExternalConnection),
 		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/discord/channels", nil, session, a.listDiscordChannels),
 		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/github/repositories", httpapi.ListGitHubRepositoriesParams{}, session, a.listGitHubRepositories),

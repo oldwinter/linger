@@ -3221,6 +3221,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/external-connections/{externalConnectionId}/default-write-policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        externalConnectionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Set the connection-level default write policy and optionally apply it to all currently authorized Agents. */
+    put: operations["setExternalConnectionDefaultWritePolicy"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/external-connections/{externalConnectionId}/disconnects": {
     parameters: {
       query?: never;
@@ -12970,6 +12989,11 @@ export interface components {
       | "disconnecting"
       | "revoke_pending"
       | "revoked";
+    /**
+     * @description Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
+     * @enum {string}
+     */
+    ExternalConnectionWritePolicy: "auto" | "always_allow" | "always_ask";
     ExternalConnection: {
       id: components["schemas"]["Id"];
       provider: components["schemas"]["ExternalAppKey"];
@@ -12980,6 +13004,8 @@ export interface components {
       revision: number;
       /** @description Whether AnotherMe watches this connection for things that need the Human's attention. Only apps with the proactive_reminders capability are watched. */
       auto_reminders: boolean;
+      /** @description Connection-level default write policy inherited by newly granted Agents. */
+      default_write_policy?: components["schemas"]["ExternalConnectionWritePolicy"];
       status_checked_at?: components["schemas"]["Timestamp"];
       status_error_code?: string;
       /** @description Set while a status check the Human asked for waits for its result. */
@@ -13029,11 +13055,6 @@ export interface components {
     SetExternalConnectionAutoRemindersRequest: {
       enabled: boolean;
     };
-    /**
-     * @description Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
-     * @enum {string}
-     */
-    ExternalConnectionWritePolicy: "auto" | "always_allow" | "always_ask";
     ExternalConnectionAgentAccess: {
       agent_actor_id: components["schemas"]["Id"];
       agent_management_id: string;
@@ -13052,6 +13073,11 @@ export interface components {
       write_policy?: components["schemas"]["ExternalConnectionWritePolicy"];
       /** @description When true with granted=true, requires an existing active grant and returns 409 instead of activating a missing or revoked grant. */
       require_active?: boolean;
+    };
+    SetExternalConnectionDefaultWritePolicyRequest: {
+      default_write_policy: components["schemas"]["ExternalConnectionWritePolicy"];
+      /** @description When true, also updates every active Agent grant on this connection to default_write_policy. */
+      apply_to_existing?: boolean;
     };
     DisconnectExternalConnectionRequest: {
       /** Format: int64 */
@@ -22131,6 +22157,36 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["ExternalConnectionAgentAccess"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  setExternalConnectionDefaultWritePolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        externalConnectionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetExternalConnectionDefaultWritePolicyRequest"];
+      };
+    };
+    responses: {
+      /** @description Connection after the idempotent update. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConnection"];
         };
       };
       400: components["responses"]["BadRequest"];

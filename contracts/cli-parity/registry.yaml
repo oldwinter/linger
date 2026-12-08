@@ -722,6 +722,14 @@ operations:
       - auto-reminders
       - set
     server_action: manage_auto_reminders
+  - method: PUT
+    path: /v0/external-connections/{externalConnectionId}/default-write-policy
+    operation_id: setExternalConnectionDefaultWritePolicy
+    domain: apps
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    hard_deny: true
+    notes: "Hard DENY: Human connection-level default write policy and batch Agent policy escalation must never be self-administered by Agents."
   - method: POST
     path: /v0/external-connections/{externalConnectionId}/disconnects
     operation_id: disconnectExternalConnection
