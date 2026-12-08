@@ -3,6 +3,8 @@ package live_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -221,5 +223,196 @@ func TestApprovalFocusCliActionOwnerLockTriLayerAndExpiration(t *testing.T) {
 	}
 	if tt.HasText("Lower protection") || tt.HasText("Keep routing") || authCalls != 0 {
 		t.Fatalf("expired Approval Focus must hide action buttons and skip biometrics; authCalls=%d texts=%v", authCalls, tt.Texts())
+	}
+}
+
+func TestApprovalFocusCliActionMalformedPayloadFailsClosed(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	srv.SeedAllFixtures()
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)
+	exp := now.Add(8 * time.Minute)
+	ownerActorID := "act_human_1"
+	agentCard := api.MessageCardActorRef{ID: "ag_ops", Kind: "agent", DisplayName: "Ops Bot"}
+	author := api.ActorRef{ID: "ag_ops", TenantID: srv.TenantID, Kind: "agent", DisplayName: "Ops Bot"}
+
+	seqBroken, seqNoDigest := int64(311), int64(312)
+	srv.MessagesByRoom["room_general"] = append(srv.MessagesByRoom["room_general"],
+		api.Message{
+			ID: "msg_cli_broken", TenantID: srv.TenantID, RoomID: "room_general", RoomSeq: &seqBroken,
+			Author: author, MessageKind: "conversation", RawMessage: "Broken payload",
+			Card: &api.DecisionRequestedMessageCard{
+				CardType: "decision_requested", DecisionID: "dec_cli_broken", Kind: "cli_action_confirmation",
+				Status: "pending", Title: "SPOOFED BROKEN", Version: 1,
+				ExpiresAt:             &exp,
+				Requester:             agentCard,
+				DecisionOwner:         api.MessageCardActorRef{ID: ownerActorID, Kind: "human", DisplayName: "Owner"},
+				CliActionConfirmation: json.RawMessage(`"not-an-object"`),
+			},
+		},
+		api.Message{
+			ID: "msg_cli_nodigest", TenantID: srv.TenantID, RoomID: "room_general", RoomSeq: &seqNoDigest,
+			Author: author, MessageKind: "conversation", RawMessage: "Missing digest",
+			Card: &api.DecisionRequestedMessageCard{
+				CardType: "decision_requested", DecisionID: "dec_cli_nodigest", Kind: "cli_action_confirmation",
+				Status: "pending", Title: "SPOOFED NO DIGEST", Version: 1,
+				ExpiresAt:             &exp,
+				Requester:             agentCard,
+				DecisionOwner:         api.MessageCardActorRef{ID: ownerActorID, Kind: "human", DisplayName: "Owner"},
+				CliActionConfirmation: json.RawMessage(`{"action_code":"models.download","domain":"models","risk_level":"high"}`),
+			},
+		},
+	)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	var authCalls int
+	ctl := live.NewController(store, live.NavigationHooks{
+		Now: func() time.Time { return now },
+		OnAuthenticate: func(context.Context, string) error {
+			authCalls++
+			return nil
+		},
+	})
+	defer ctl.Close()
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ctl.View(c, store.Snapshot())
+	}, testutil.StandardMobileViewports[1])
+
+	for _, tc := range []struct {
+		decID      string
+		forbidBtn  string
+		spoofTitle string
+	}{
+		{"dec_cli_broken", "Confirm action", "SPOOFED BROKEN"},
+		{"dec_cli_nodigest", "Download", "SPOOFED NO DIGEST"},
+	} {
+		ctl.OpenApprovalFocus(tc.decID, "room_general")
+		for range 5 {
+			tt.Frame()
+			tt.Advance(150 * time.Millisecond)
+		}
+		if !tt.HasText(i18n.T("decision.cli_action.invalid_payload")) {
+			t.Fatalf("%s: expected invalid payload banner, texts=%v", tc.decID, tt.Texts())
+		}
+		if tt.HasText(tc.spoofTitle) || tt.HasText("Inspect full details") {
+			t.Fatalf("%s: malformed payload must hide inspect CTA and spoofed title, texts=%v", tc.decID, tt.Texts())
+		}
+		if _, hasForbid := tt.Find(tc.forbidBtn); hasForbid {
+			t.Fatalf("%s: malformed payload must hide approve button %q, texts=%v", tc.decID, tc.forbidBtn, tt.Texts())
+		}
+		if authCalls != 0 {
+			t.Fatalf("%s: malformed payload must never invoke biometrics", tc.decID)
+		}
+	}
+}
+
+func TestApprovalFocusBiometricFallbackRaceGuardedOnClose(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	srv.SeedAllFixtures()
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)
+	exp := now.Add(8 * time.Minute)
+	cliRaw, _ := json.Marshal(api.CliActionConfirmationDecisionView{
+		ActionCode:   "privacy.vault.clear",
+		Domain:       "privacy",
+		RiskLevel:    "critical",
+		RiskFlags:    api.CliActionRiskFlags{Irreversible: true},
+		ActionDigest: strings.Repeat("f", 64),
+	})
+	seq := int64(321)
+	srv.MessagesByRoom["room_general"] = append(srv.MessagesByRoom["room_general"], api.Message{
+		ID: "msg_cli_bio_race", TenantID: srv.TenantID, RoomID: "room_general", RoomSeq: &seq,
+		Author: api.ActorRef{ID: "ag_ops", TenantID: srv.TenantID, Kind: "agent", DisplayName: "Ops Bot"},
+		Card: &api.DecisionRequestedMessageCard{
+			CardType: "decision_requested", DecisionID: "dec_cli_bio_race", Kind: "cli_action_confirmation",
+			Status: "pending", Title: "SPOOFED", Version: 1,
+			ExpiresAt:             &exp,
+			Requester:             api.MessageCardActorRef{ID: "ag_ops", Kind: "agent", DisplayName: "Ops Bot"},
+			DecisionOwner:         api.MessageCardActorRef{ID: "act_human_1", Kind: "human", DisplayName: "Owner"},
+			CliActionConfirmation: cliRaw,
+		},
+	})
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	authStarted := make(chan struct{})
+	releaseAuth := make(chan struct{})
+	ctl := live.NewController(store, live.NavigationHooks{
+		Now: func() time.Time { return now },
+		OnAuthenticate: func(context.Context, string) error {
+			close(authStarted)
+			<-releaseAuth
+			return errors.ErrUnsupported
+		},
+	})
+	defer ctl.Close()
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ctl.View(c, store.Snapshot())
+	}, testutil.StandardMobileViewports[1])
+
+	ctl.OpenApprovalFocus("dec_cli_bio_race", "room_general")
+	for range 5 {
+		tt.Frame()
+		tt.Advance(150 * time.Millisecond)
+	}
+	if err := tt.Click("Inspect full details"); err != nil {
+		t.Fatalf("click Inspect full details: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Clear vault"); err != nil {
+		t.Fatalf("click Clear vault: %v", err)
+	}
+	select {
+	case <-authStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnAuthenticate to start")
+	}
+
+	// Close Approval Focus before biometric fallback resolves.
+	ctl.CloseApprovalFocus()
+	tt.Frame()
+	close(releaseAuth)
+	time.Sleep(50 * time.Millisecond)
+	for range 3 {
+		tt.Frame()
+		tt.Advance(100 * time.Millisecond)
+	}
+	if tt.HasText(i18n.T("handoff.approval.confirm_title")) {
+		t.Fatalf("stale fallback confirm sheet opened after Approval Focus closed, texts=%v", tt.Texts())
 	}
 }

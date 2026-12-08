@@ -262,20 +262,22 @@ func (ctl *Controller) Close() {
 	ctl.mu.Lock()
 	ctl.closed = true
 	cancel := ctl.bgCancel
-	if ctl.focusExpireTimer != nil {
-		ctl.focusExpireTimer.Stop()
-		ctl.focusExpireTimer = nil
-		ctl.focusExpireTarget = time.Time{}
-		ctl.focusExpireScheduledAt = time.Time{}
-	}
+	focusTimer := ctl.focusExpireTimer
+	ctl.focusExpireTimer = nil
+	ctl.focusExpireTarget = time.Time{}
+	ctl.focusExpireScheduledAt = time.Time{}
 	states := make([]*components.DecisionCardState, 0, len(ctl.decisionStates))
 	for _, st := range ctl.decisionStates {
 		states = append(states, st)
 	}
+	ctl.decisionStates = map[string]*components.DecisionCardState{}
 	ctl.pkgTrial.resetLocked()
 	ctl.pkgTrial.openReq = false
 	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
+	if focusTimer != nil {
+		focusTimer.Stop()
+	}
 	for _, st := range states {
 		st.StopTimers()
 	}
@@ -334,15 +336,15 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.focusTriageCancel = nil
 	ctl.focusDetailsInspected = false
 	ctl.focusRationaleExpanded = false
-	if ctl.focusExpireTimer != nil {
-		ctl.focusExpireTimer.Stop()
-		ctl.focusExpireTimer = nil
-		ctl.focusExpireTarget = time.Time{}
-		ctl.focusExpireScheduledAt = time.Time{}
-	}
+	focusTimer := ctl.focusExpireTimer
+	ctl.focusExpireTimer = nil
+	ctl.focusExpireTarget = time.Time{}
+	ctl.focusExpireScheduledAt = time.Time{}
+	states := make([]*components.DecisionCardState, 0, len(ctl.decisionStates))
 	for _, st := range ctl.decisionStates {
-		st.StopTimers()
+		states = append(states, st)
 	}
+	ctl.decisionStates = map[string]*components.DecisionCardState{}
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	ctl.focusErr = ""
@@ -367,6 +369,12 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.pkgTrial.openReq = false
 	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
+	if focusTimer != nil {
+		focusTimer.Stop()
+	}
+	for _, st := range states {
+		st.StopTimers()
+	}
 	if triageCancel != nil {
 		triageCancel()
 	}
@@ -438,15 +446,15 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.focusTriageCancel = nil
 	ctl.focusDetailsInspected = false
 	ctl.focusRationaleExpanded = false
-	if ctl.focusExpireTimer != nil {
-		ctl.focusExpireTimer.Stop()
-		ctl.focusExpireTimer = nil
-		ctl.focusExpireTarget = time.Time{}
-		ctl.focusExpireScheduledAt = time.Time{}
-	}
+	focusTimer := ctl.focusExpireTimer
+	ctl.focusExpireTimer = nil
+	ctl.focusExpireTarget = time.Time{}
+	ctl.focusExpireScheduledAt = time.Time{}
+	states := make([]*components.DecisionCardState, 0, len(ctl.decisionStates))
 	for _, st := range ctl.decisionStates {
-		st.StopTimers()
+		states = append(states, st)
 	}
+	ctl.decisionStates = map[string]*components.DecisionCardState{}
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	ctl.focusErr = ""
@@ -471,6 +479,12 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.pkgTrial.openReq = false
 	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
+	if focusTimer != nil {
+		focusTimer.Stop()
+	}
+	for _, st := range states {
+		st.StopTimers()
+	}
 	if cancel != nil {
 		cancel()
 	}

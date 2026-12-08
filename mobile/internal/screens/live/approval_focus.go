@@ -119,10 +119,13 @@ func currentActorIDForTenant(snap state.Snapshot) string {
 	if snap.Identity == nil || len(snap.Identity.Actors) == 0 {
 		return ""
 	}
-	for _, a := range snap.Identity.Actors {
-		if snap.TenantID != "" && a.TenantID == snap.TenantID {
-			return a.ID
+	if snap.TenantID != "" {
+		for _, a := range snap.Identity.Actors {
+			if a.TenantID == snap.TenantID {
+				return a.ID
+			}
 		}
+		return ""
 	}
 	return snap.Identity.Actors[0].ID
 }
@@ -942,6 +945,10 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 		box := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(12, 14).Gap(8).Clip()
 		components.ApplyCardElevation(box, t)
 		box.Children(func() {
+			if !resolved.ParseValid {
+				components.StatusBanner(c, components.ToneDanger, i18n.T("decision.cli_action.invalid_payload"), "", nil)
+				return
+			}
 			if resolved.TargetSummary != "" || len(resolved.FrozenDiff) > 0 || resolved.CommandPreview != "" {
 				ui.Text(c, i18n.T("decision.cli_action.verified_details")).
 					FontSize(11).FontWeight(700).TextColor(ex.TextSubtle)
@@ -1082,7 +1089,14 @@ func (ctl *Controller) viewApprovalFocusDock(
 	}
 
 	isCliAction := item.Card.Kind == "cli_action_confirmation"
+	var cliResolved components.CliActionResolved
+	if isCliAction {
+		cliResolved, _ = components.ParseCliActionConfirmation(item.Card)
+	}
 	if isCliAction && !components.CanDecideCliAction(item.Card, currentActorIDForTenant(snap)) {
+		if !cliResolved.ParseValid {
+			components.StatusBanner(c, components.ToneDanger, i18n.T("decision.cli_action.invalid_payload"), "", nil)
+		}
 		ownerMsg := i18n.T("decision.cli_action.owner_only_generic")
 		if ownerName := components.SanitizeCliActionLabel(item.Card.DecisionOwner.DisplayName, 80); ownerName != "" {
 			ownerMsg = i18n.Tf("decision.cli_action.owner_only", map[string]any{"owner": ownerName})
@@ -1092,11 +1106,32 @@ func (ctl *Controller) viewApprovalFocusDock(
 	}
 
 	busy := authBusy || busyAction != ""
-	stackHighRisk := triage.Risk == edgemodel.RiskHigh && viewportW > 0 && viewportW < 370
-	var cliResolved components.CliActionResolved
-	if isCliAction {
-		cliResolved, _ = components.ParseCliActionConfirmation(item.Card)
+	if isCliAction && !cliResolved.ParseValid {
+		components.StatusBanner(c, components.ToneDanger, i18n.T("decision.cli_action.invalid_payload"), "", nil)
+		denyLbl := cliResolved.DenyLabel
+		if denyLbl == "" {
+			denyLbl = i18n.T("decision.deny")
+		}
+		if busyAction == "deny" {
+			denyLbl = i18n.T("decision.denying")
+		}
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			closeBtn := components.SecondaryTouchButton(c, i18n.T("common.close"), busy)
+			closeBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+			if closeBtn.Clicked() && !busy {
+				components.HapticLight()
+				ctl.CloseApprovalFocus()
+			}
+			denyBtn := components.DangerTouchButton(c, denyLbl, busy)
+			denyBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+			if denyBtn.Clicked() && !busy {
+				components.HapticWarning()
+				ctl.submitFocusedDecision(item, "deny")
+			}
+		})
+		return
 	}
+	stackHighRisk := triage.Risk == edgemodel.RiskHigh && viewportW > 0 && viewportW < 370
 
 	renderButtons := func() {
 		if triage.Risk == edgemodel.RiskHigh {
@@ -1190,9 +1225,12 @@ func (ctl *Controller) triggerHighRiskBiometricApprove(item state.PendingDecisio
 		ctl.store.Notify()
 		return
 	}
-	if item.Card.Kind == "cli_action_confirmation" && !components.CanDecideCliAction(item.Card, currentActorIDForTenant(ctl.store.Snapshot())) {
-		ctl.store.Notify()
-		return
+	if item.Card.Kind == "cli_action_confirmation" {
+		resolved, ok := components.ParseCliActionConfirmation(item.Card)
+		if !ok || !resolved.ParseValid || !components.CanDecideCliAction(item.Card, currentActorIDForTenant(ctl.store.Snapshot())) {
+			ctl.store.Notify()
+			return
+		}
 	}
 	ctl.mu.Lock()
 	if ctl.focusAuthBusy || ctl.focusBusyAction != "" || !ctl.focusDetailsInspected {
@@ -1231,6 +1269,18 @@ func (ctl *Controller) triggerHighRiskBiometricApprove(item state.PendingDecisio
 			ctl.focusErr = ""
 			ctl.mu.Unlock()
 			ctl.store.EnqueueUI(func() {
+				ctl.mu.Lock()
+				stillFocused := !ctl.closed && ctl.approvalFocusOpen && ctl.focusDecisionID == item.Card.DecisionID
+				ctl.mu.Unlock()
+				if !stillFocused || components.IsDecisionExpired(item.Card, ctl.now()) {
+					return
+				}
+				if item.Card.Kind == "cli_action_confirmation" {
+					resolved, ok := components.ParseCliActionConfirmation(item.Card)
+					if !ok || !resolved.ParseValid || !components.CanDecideCliAction(item.Card, currentActorIDForTenant(ctl.store.Snapshot())) {
+						return
+					}
+				}
 				ctl.focusHighRiskConfirmOpen = true
 			})
 			ctl.store.Notify()
@@ -1245,7 +1295,7 @@ func (ctl *Controller) triggerHighRiskBiometricApprove(item state.PendingDecisio
 	})
 }
 
-func (ctl *Controller) viewHighRiskFallbackConfirm(c *ui.Context, _ state.Snapshot) {
+func (ctl *Controller) viewHighRiskFallbackConfirm(c *ui.Context, snap state.Snapshot) {
 	ctl.mu.Lock()
 	target := ctl.focusHighRiskTarget
 	ctl.mu.Unlock()
@@ -1255,7 +1305,11 @@ func (ctl *Controller) viewHighRiskFallbackConfirm(c *ui.Context, _ state.Snapsh
 	}
 	confirmTitle := target.Card.Title
 	if target.Card.Kind == "cli_action_confirmation" {
-		resolved, _ := components.ParseCliActionConfirmation(target.Card)
+		resolved, ok := components.ParseCliActionConfirmation(target.Card)
+		if !ok || !resolved.ParseValid || !components.CanDecideCliAction(target.Card, currentActorIDForTenant(snap)) {
+			ctl.focusHighRiskConfirmOpen = false
+			return
+		}
 		confirmTitle = resolved.Title
 	}
 	components.ActionSheet(c, &ctl.focusHighRiskConfirmOpen, mobile.ActionSheetOptions{
@@ -1280,9 +1334,21 @@ func (ctl *Controller) submitFocusedDecision(item state.PendingDecisionItem, dec
 		ctl.store.Notify()
 		return
 	}
-	if item.Card.Kind == "cli_action_confirmation" && !components.CanDecideCliAction(item.Card, currentActorIDForTenant(ctl.store.Snapshot())) {
-		ctl.store.Notify()
-		return
+	if item.Card.Kind == "cli_action_confirmation" {
+		if !components.CanDecideCliAction(item.Card, currentActorIDForTenant(ctl.store.Snapshot())) {
+			ctl.store.Notify()
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(decision), "approve") {
+			resolved, ok := components.ParseCliActionConfirmation(item.Card)
+			if !ok || !resolved.ParseValid {
+				ctl.mu.Lock()
+				ctl.focusErr = i18n.T("decision.cli_action.invalid_payload")
+				ctl.mu.Unlock()
+				ctl.store.Notify()
+				return
+			}
+		}
 	}
 	ctl.mu.Lock()
 	if ctl.focusBusyAction != "" {

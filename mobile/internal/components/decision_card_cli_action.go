@@ -130,12 +130,14 @@ func ParseCliActionConfirmation(card api.DecisionRequestedMessageCard) (CliActio
 
 	actionCode := sanitizeCliActionSingleLine(v.ActionCode, maxCliActionCodeRunes)
 	domain := sanitizeCliActionSingleLine(v.Domain, maxCliActionDomainRunes)
+	actionDigest := strings.TrimSpace(v.ActionDigest)
+	valid := parseOK && actionCode != "" && domain != "" && actionDigest != ""
 	pres := i18n.CliActionPresentationForCode(actionCode)
 
 	secDowngrade := v.RiskFlags.SecurityDowngrade || pres.SecurityDowngrade
 	irreversible := v.RiskFlags.Irreversible || pres.Irreversible
-	critical := !parseOK ||
-		actionCode == "" ||
+	critical := !valid ||
+		!pres.Known ||
 		strings.EqualFold(strings.TrimSpace(v.RiskLevel), "critical") ||
 		secDowngrade ||
 		irreversible ||
@@ -181,8 +183,8 @@ func ParseCliActionConfirmation(card api.DecisionRequestedMessageCard) (CliActio
 		CommandPreview:    sanitizeCliActionSingleLine(v.CommandPreview, maxCliActionSummaryRunes),
 		FrozenDiff:        diffs,
 		AgentRationale:    sanitizeCliActionRationale(v.AgentRationale, maxCliActionRationaleRunes),
-		ParseValid:        parseOK,
-	}, parseOK
+		ParseValid:        valid,
+	}, valid
 }
 
 func renderCliActionConfirmationCard(
@@ -222,6 +224,61 @@ func renderCliActionConfirmationCard(
 			}
 		}
 	})
+
+	// Fail-closed when the server-frozen payload is missing, malformed, or lacks
+	// required identity/digest fields: never display unverified details or permit approval.
+	if !resolved.ParseValid {
+		st.clearHighRiskArm()
+		errBg, errFg := toneColors(t, ToneDanger)
+		ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(errBg).
+			Role(ui.RoleAlert).Children(func() {
+			ui.Text(c, i18n.T("decision.cli_action.invalid_payload")).
+				FontSize(12.5).FontWeight(500).LineHeight(1.38).TextColor(errFg)
+		})
+		if !pending {
+			if IsDecisionExpired(card, now) {
+				ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(errBg).
+					Role(ui.RoleStatus).Children(func() {
+					ui.Text(c, i18n.T("decision.cli_action.expired_notice")).
+						FontSize(12.5).FontWeight(500).LineHeight(1.38).TextColor(errFg)
+				})
+			}
+			return
+		}
+		if !CanDecideCliAction(card, cb.CurrentActorID) {
+			ownerMsg := i18n.T("decision.cli_action.owner_only_generic")
+			if ownerName := sanitizeCliActionSingleLine(card.DecisionOwner.DisplayName, 80); ownerName != "" {
+				ownerMsg = i18n.Tf("decision.cli_action.owner_only", map[string]any{"owner": ownerName})
+			}
+			ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).
+				Border(0.75, ex.SubtleBorder).Role(ui.RoleStatus).Children(func() {
+				ui.Text(c, ownerMsg).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+			})
+			return
+		}
+		denyTxt := resolved.DenyLabel
+		if busyAction == "deny" {
+			denyTxt = i18n.T("decision.denying")
+		}
+		denyBtn := SecondaryTouchButton(c, denyTxt, busy)
+		denyBtn.FillWidth()
+		if denyBtn.Clicked() && !busy && cb.OnDecide != nil {
+			if IsDecisionExpired(card, nowFn()) || !CanDecideCliAction(card, cb.CurrentActorID) {
+				st.clearHighRiskArm()
+				return
+			}
+			st.clearHighRiskArm()
+			HapticWarning()
+			st.SetBusy("deny")
+			cb.OnDecide(roomID, card.DecisionID, api.DecisionRequest{
+				Decision:        "deny",
+				ExpectedVersion: card.Version,
+				Remember:        false,
+				ApprovalScope:   "",
+			})
+		}
+		return
+	}
 
 	// Layer 2: Server-frozen facts (target summary, localized diff, redacted command preview).
 	if resolved.TargetSummary != "" || len(resolved.FrozenDiff) > 0 || resolved.CommandPreview != "" {
@@ -343,7 +400,7 @@ func renderCliActionConfirmationCard(
 		}
 		denyBtn := SecondaryTouchButton(c, denyTxt, busy)
 		denyBtn.Grow(1).Basis(0)
-		if denyBtn.Clicked() && cb.OnDecide != nil {
+		if denyBtn.Clicked() && !busy && cb.OnDecide != nil {
 			if IsDecisionExpired(card, nowFn()) || !CanDecideCliAction(card, cb.CurrentActorID) {
 				st.clearHighRiskArm()
 				return
@@ -370,8 +427,8 @@ func renderCliActionConfirmationCard(
 			appBtn = PrimaryTouchButton(c, appTxt, busy)
 		}
 		appBtn.Grow(1).Basis(0)
-		if appBtn.Clicked() && cb.OnDecide != nil {
-			if IsDecisionExpired(card, nowFn()) || !CanDecideCliAction(card, cb.CurrentActorID) {
+		if appBtn.Clicked() && !busy && cb.OnDecide != nil {
+			if !resolved.ParseValid || IsDecisionExpired(card, nowFn()) || !CanDecideCliAction(card, cb.CurrentActorID) {
 				st.clearHighRiskArm()
 				return
 			}
@@ -387,7 +444,7 @@ func renderCliActionConfirmationCard(
 					"approve",
 					req,
 					resolved.Title,
-					i18n.Tf("decision.cli_action.arm_confirm_btn", map[string]any{"action": resolved.ApproveLabel}),
+					i18n.T("decision.cli_action.arm_confirm_btn"),
 				)
 				return
 			}

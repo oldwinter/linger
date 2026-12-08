@@ -170,6 +170,7 @@ func TestCliActionThreeLayerPromptInjectionIsolation(t *testing.T) {
 			RiskFlags:      api.CliActionRiskFlags{Irreversible: true},
 			FrozenDiff:     []api.CliActionDiffItem{{Field: "vault_entries", Before: "42", After: "0"}},
 			AgentRationale: longInjection,
+			ActionDigest:   strings.Repeat("b", 64),
 			CanRemember:    true,
 		}),
 	}
@@ -326,7 +327,7 @@ func TestCliActionTwoStepArmingOneStepAndDynamicEscalation(t *testing.T) {
 		if len(calls) != 0 {
 			t.Fatalf("1st tap on critical action must only arm, got %d dispatches", len(calls))
 		}
-		if !tt.HasText("Confirm: Switch source") {
+		if !tt.HasText("Confirm action") {
 			t.Fatalf("expected armed 2nd-step confirm button, texts=%v", tt.Texts())
 		}
 
@@ -344,11 +345,46 @@ func TestCliActionTwoStepArmingOneStepAndDynamicEscalation(t *testing.T) {
 			t.Fatalf("re-arm Switch source: %v", err)
 		}
 		tt.Frame()
-		if err := tt.Click("Confirm: Switch source"); err != nil {
-			t.Fatalf("2nd tap Confirm: %v", err)
+		if err := tt.Click("Confirm action"); err != nil {
+			t.Fatalf("2nd tap Confirm action: %v", err)
 		}
 		if len(calls) != 1 || calls[0].Decision != "approve" || calls[0].Remember || calls[0].ApprovalScope != "" {
 			t.Fatalf("unexpected confirmed DecisionRequest: %+v", calls)
+		}
+	})
+
+	// 1b. zh-Hans critical action (ambient.recall.delete_recent) must never produce duplicated confirmation copy.
+	t.Run("zh_hans_two_step_no_duplicate_confirm_prefix", func(t *testing.T) {
+		i18n.SetPreference(config.LanguageZhHans)
+		t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+		card := sampleCliActionCard(t, "ambient.recall.delete_recent", "critical", api.CliActionRiskFlags{Irreversible: true}, &exp)
+		var calls int
+		st := &components.DecisionCardState{}
+		view := func(c *ui.Context) {
+			c.SetTheme(theme.TownLight())
+			ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+				ui.Column(c).FillWidth().Padding(8, 8).Children(func() {
+					components.DecisionCardView(c, "room_1", "Recall", card, st, components.DecisionCardCallbacks{
+						CurrentActorID: "hu_owner",
+						OnDecide:       func(string, string, api.DecisionRequest) { calls++ },
+						Now:            func() time.Time { return now },
+					})
+				})
+			})
+		}
+		tt := testutil.NewPhoneTester(view, testutil.StandardMobileViewports[1])
+		tt.Frame()
+
+		if err := tt.Click("\u786e\u8ba4\u5220\u9664"); err != nil {
+			t.Fatalf("1st tap delete_recent: %v", err)
+		}
+		tt.Frame()
+		if calls != 0 {
+			t.Fatalf("1st tap must arm only, got %d dispatches", calls)
+		}
+		if !tt.HasText("\u786e\u8ba4\u6267\u884c") || tt.HasText("\u786e\u8ba4\u786e\u8ba4\u5220\u9664") {
+			t.Fatalf("unexpected zh-Hans armed confirm text (must not duplicate prefix), texts=%v", tt.Texts())
 		}
 	})
 
@@ -376,12 +412,35 @@ func TestCliActionTwoStepArmingOneStepAndDynamicEscalation(t *testing.T) {
 			t.Fatalf("click Apply update: %v", err)
 		}
 		tt.Frame()
-		if calls != 0 || !tt.HasText("Confirm: Apply update") {
+		if calls != 0 || !tt.HasText("Confirm action") {
 			t.Fatalf("flagged high action must escalate to 2-step arming; calls=%d texts=%v", calls, tt.Texts())
 		}
 	})
 
-	// 3. Unknown future action_code with object-encoded risk_flags escalates to 2-step and renders fallback title.
+	// 3. Unknown future action_code with high risk and empty risk_flags must still fail-closed to 2-step.
+	t.Run("unknown_code_high_empty_flags_fails_closed_two_step", func(t *testing.T) {
+		card := api.DecisionRequestedMessageCard{
+			DecisionID:    "dec_future_empty_flags",
+			Kind:          "cli_action_confirmation",
+			Status:        "pending",
+			Title:         "Ignored",
+			Version:       1,
+			ExpiresAt:     &exp,
+			DecisionOwner: api.MessageCardActorRef{ID: "hu_owner", Kind: "human", DisplayName: "Alex"},
+			CliActionConfirmation: json.RawMessage(`{
+				"action_code": "studio.export.purge",
+				"domain": "studio",
+				"risk_level": "high",
+				"action_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+			}`),
+		}
+		resolved, ok := components.ParseCliActionConfirmation(card)
+		if !ok || !resolved.ParseValid || !resolved.Critical || !resolved.RequiresTwoStep || resolved.Title != "Confirm high-risk CLI action (studio.export.purge)" {
+			t.Fatalf("unknown high action with empty flags must fail-closed 2-step: ok=%v resolved=%+v", ok, resolved)
+		}
+	})
+
+	// 4. Unknown future action_code with object-encoded risk_flags escalates to 2-step and renders fallback title.
 	t.Run("unknown_code_object_flags_escalation", func(t *testing.T) {
 		card := api.DecisionRequestedMessageCard{
 			DecisionID:    "dec_future",
@@ -395,12 +454,30 @@ func TestCliActionTwoStepArmingOneStepAndDynamicEscalation(t *testing.T) {
 				"action_code": "studio.export.purge",
 				"domain": "studio",
 				"risk_level": "high",
-				"risk_flags": {"irreversible": true}
+				"risk_flags": {"irreversible": true},
+				"action_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 			}`),
 		}
 		resolved, ok := components.ParseCliActionConfirmation(card)
-		if !ok || !resolved.RequiresTwoStep || !resolved.Irreversible || resolved.Title != "Confirm high-risk CLI action (studio.export.purge)" {
+		if !ok || !resolved.ParseValid || !resolved.RequiresTwoStep || !resolved.Irreversible || resolved.Title != "Confirm high-risk CLI action (studio.export.purge)" {
 			t.Fatalf("unexpected unknown action resolution: ok=%v resolved=%+v", ok, resolved)
+		}
+	})
+
+	// 5. Canonical aliases under risk_level=high with empty risk_flags resolve to critical 2-step with canonical titles.
+	t.Run("canonical_aliases_two_step_critical", func(t *testing.T) {
+		for _, tc := range []struct {
+			code      string
+			wantTitle string
+		}{
+			{"privacy.mode.downgrade", "Lower Privacy Airlock protection"},
+			{"privacy.vault.purge", "Clear session privacy vault"},
+		} {
+			card := sampleCliActionCard(t, tc.code, "high", api.CliActionRiskFlags{}, &exp)
+			resolved, ok := components.ParseCliActionConfirmation(card)
+			if !ok || !resolved.ParseValid || !resolved.Critical || !resolved.RequiresTwoStep || resolved.Title != tc.wantTitle {
+				t.Fatalf("alias %s resolution failed: ok=%v resolved=%+v", tc.code, ok, resolved)
+			}
 		}
 	})
 }
@@ -456,7 +533,7 @@ func TestCliActionExpirationStateMachineDisarmsAndNotifies(t *testing.T) {
 		t.Fatalf("arm Delete model: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("Confirm: Delete model") {
+	if !tt.HasText("Confirm action") {
 		t.Fatalf("expected armed confirm button before expiry, texts=%v", tt.Texts())
 	}
 
@@ -479,10 +556,97 @@ func TestCliActionExpirationStateMachineDisarmsAndNotifies(t *testing.T) {
 	if !tt.HasText(i18n.T("decision.cli_action.expired_notice")) {
 		t.Fatalf("expected expired notice banner, texts=%v", tt.Texts())
 	}
-	if tt.HasText("Delete model") || tt.HasText("Confirm: Delete model") || tt.HasText("Keep model") {
+	if tt.HasText("Delete model") || tt.HasText("Confirm action") || tt.HasText("Keep model") {
 		t.Fatalf("expired card must hide all interactive action buttons, texts=%v", tt.Texts())
 	}
 	if decided.Load() != 0 {
 		t.Fatalf("expired card must never dispatch OnDecide, got %d", decided.Load())
+	}
+}
+
+func TestCliActionMalformedOrIncompletePayloadFailsClosed(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	now := time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)
+	exp := now.Add(6 * time.Minute)
+	invalidMsg := i18n.T("decision.cli_action.invalid_payload")
+
+	cases := []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"empty_payload", nil},
+		{"malformed_json", json.RawMessage(`{corrupt`)},
+		{"missing_action_code", json.RawMessage(`{"domain":"privacy","risk_level":"high","action_digest":"` + strings.Repeat("a", 64) + `"}`)},
+		{"missing_domain", json.RawMessage(`{"action_code":"models.download","risk_level":"high","action_digest":"` + strings.Repeat("a", 64) + `"}`)},
+		{"missing_action_digest", json.RawMessage(`{"action_code":"models.download","domain":"models","risk_level":"high"}`)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			card := api.DecisionRequestedMessageCard{
+				CardType:              "decision_requested",
+				DecisionID:            "dec_invalid_" + tc.name,
+				Kind:                  "cli_action_confirmation",
+				Status:                "pending",
+				Title:                 "SPOOFED INVALID TITLE",
+				Version:               1,
+				ExpiresAt:             &exp,
+				Requester:             api.MessageCardActorRef{ID: "ag_1", Kind: "agent", DisplayName: "Ops"},
+				DecisionOwner:         api.MessageCardActorRef{ID: "hu_owner", Kind: "human", DisplayName: "Alex"},
+				CliActionConfirmation: tc.raw,
+			}
+
+			resolved, ok := components.ParseCliActionConfirmation(card)
+			if ok || resolved.ParseValid || !resolved.Critical || !resolved.RequiresTwoStep {
+				t.Fatalf("invalid payload must fail-closed: ok=%v resolved=%+v", ok, resolved)
+			}
+
+			var calls []api.DecisionRequest
+			st := &components.DecisionCardState{}
+			defer st.StopTimers()
+			view := func(c *ui.Context) {
+				c.SetTheme(theme.TownLight())
+				ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+					ui.Column(c).FillWidth().Padding(8, 8).Children(func() {
+						components.DecisionCardView(c, "room_1", "Ops", card, st, components.DecisionCardCallbacks{
+							CurrentActorID: "hu_owner",
+							OnDecide: func(_ string, _ string, req api.DecisionRequest) {
+								calls = append(calls, req)
+							},
+							Now: func() time.Time { return now },
+						})
+					})
+				})
+			}
+
+			tt := testutil.NewPhoneTester(view, testutil.StandardMobileViewports[1])
+			tt.Frame()
+
+			if !tt.HasText(invalidMsg) {
+				t.Fatalf("expected invalid payload notice %q, texts=%v", invalidMsg, tt.Texts())
+			}
+			if tt.HasText("SPOOFED INVALID TITLE") {
+				t.Fatal("spoofed title leaked on invalid payload")
+			}
+			if _, hasApproveBtn := tt.Find(resolved.ApproveLabel); hasApproveBtn {
+				t.Fatalf("invalid payload must hide approve CTA %q completely, texts=%v", resolved.ApproveLabel, tt.Texts())
+			}
+			if _, hasConfirmBtn := tt.Find("Confirm action"); hasConfirmBtn {
+				t.Fatalf("invalid payload must hide Confirm action CTA completely, texts=%v", tt.Texts())
+			}
+
+			// Owner may still reject/deny the malformed request once (and busy guard blocks re-entry).
+			if err := tt.Click(resolved.DenyLabel); err != nil {
+				t.Fatalf("click deny %q: %v", resolved.DenyLabel, err)
+			}
+			tt.Frame()
+			_ = tt.Click(i18n.T("decision.denying"))
+			tt.Frame()
+			if len(calls) != 1 || calls[0].Decision != "deny" || calls[0].Remember || calls[0].ApprovalScope != "" {
+				t.Fatalf("expected single safe deny dispatch, got %+v", calls)
+			}
+		})
 	}
 }
