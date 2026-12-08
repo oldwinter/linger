@@ -777,7 +777,10 @@ export function MagpieGatewayCard({
                 />
                 {badgeText}
               </span>
-              {status?.airlock_active ? (
+              {status?.airlock_active &&
+              (cardState === "ready" ||
+                cardState === "taken_over" ||
+                cardState === "offline") ? (
                 <span className="inline-flex items-center gap-1 rounded-full border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-card-info-text)]">
                   <Icon icon={Shield01Icon} size={12} />
                   {t(m.badgeAirlock)}
@@ -801,7 +804,14 @@ export function MagpieGatewayCard({
             </h2>
 
             {description ? (
-              <p className="mt-1 text-sm text-muted-foreground">
+              <p
+                className={cn(
+                  "mt-1 text-sm",
+                  isWarningSurface
+                    ? "text-foreground/85"
+                    : "text-muted-foreground",
+                )}
+              >
                 {description}
               </p>
             ) : null}
@@ -1062,9 +1072,9 @@ export function MagpieGatewayCard({
                   />
                   <span>
                     <span className="font-medium">
-                      {runtimeLabel(item.runtime)}:
+                      {runtimeLabel(item.runtime)}
                     </span>{" "}
-                    {reason}
+                    · {reason}
                   </span>
                 </div>
               );
