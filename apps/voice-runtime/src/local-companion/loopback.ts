@@ -259,6 +259,27 @@ export function normalizeLoopbackChatCompletionsUrl(
 }
 
 /**
+ * Validates that an OpenAI-compatible local LLM endpoint targets loopback and
+ * derives its sibling `/v1/models` discovery URL from a base URL, `/v1` path,
+ * or `/v1/chat/completions` endpoint.
+ */
+export function normalizeLoopbackModelsUrl(
+  endpointUrl: string,
+  options: LoopbackValidationOptions = {},
+): string {
+  const validated = assertLoopbackEndpoint(endpointUrl, options);
+  const trimmedPath = validated.pathname.replace(/\/+$/u, "");
+  const normalizedPath = trimmedPath.endsWith("/chat/completions")
+    ? `${trimmedPath.slice(0, -"/chat/completions".length)}/models`
+    : trimmedPath.endsWith("/models")
+      ? trimmedPath
+      : trimmedPath.endsWith("/v1")
+        ? `${trimmedPath}/models`
+        : `${trimmedPath}/v1/models`;
+  return `${validated.origin}${normalizedPath}`;
+}
+
+/**
  * Validates an incoming HTTP `Host` header against strict loopback hostnames
  * (`localhost`, `127.0.0.0/8`, or `[::1]`) with an optional valid port to
  * block browser DNS rebinding attacks.

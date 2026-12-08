@@ -229,4 +229,60 @@ describe("MeetingCoachEngine", () => {
       }),
     ).rejects.toThrowError(expect.objectContaining({ code: "invalid_input" }));
   });
+
+  it("skips local LLM enrichment while quiet mode is enabled and resumes with rolling context once unmuted", async () => {
+    const completeJson = vi.fn(async ({ userPrompt }: { userPrompt: string }) =>
+      JSON.stringify({
+        cards: [
+          {
+            category: "commitment_or_risk",
+            title: "Clarify rollout deadline",
+            summary: userPrompt.includes("beta")
+              ? "Speaker shifted beta launch scope after earlier commitment."
+              : "Speaker mentioned rollout deadline.",
+            dedupeKey: "rollout_deadline",
+            confidence: 0.9,
+          },
+        ],
+      }),
+    );
+    const llmClient: LocalJsonLlmClient = {
+      endpointUrl: "http://127.0.0.1:8000",
+      completeJson,
+    };
+
+    const engine = new MeetingCoachEngine({
+      asrEndpointUrl: "http://127.0.0.1:8765/asr",
+      llmClient,
+      initialQuietMode: true,
+    });
+
+    const mutedResult = await engine.ingestChunk({
+      speaker: "Alex",
+      text: "We promised beta access for $50k before Q3.",
+      timestampMs: 1_000,
+    });
+    expect(mutedResult.emittedCards).toHaveLength(0);
+    expect(mutedResult.suppressedByQuietMode).toBeGreaterThanOrEqual(1);
+    expect(mutedResult.windowSize).toBe(1);
+    expect(completeJson).not.toHaveBeenCalled();
+
+    engine.setQuietMode(false);
+    const activeResult = await engine.ingestChunk({
+      speaker: "Alex",
+      text: "Actually let us push the rollout to next month.",
+      timestampMs: 6_000,
+    });
+    expect(completeJson).toHaveBeenCalledTimes(1);
+    expect(activeResult.emittedCards).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          origin: "local_llm",
+          title: "Clarify rollout deadline",
+          summary:
+            "Speaker shifted beta launch scope after earlier commitment.",
+        }),
+      ]),
+    );
+  });
 });

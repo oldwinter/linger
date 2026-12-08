@@ -52,6 +52,8 @@ export function latestBriefingQueryOptions(
   });
 }
 
+export const MEETING_COACH_POLL_INTERVAL_MS = 3_000;
+
 export function meetingCoachQueryOptions(
   client: VoiceCompanionClient,
   scope = "local",
@@ -61,6 +63,11 @@ export function meetingCoachQueryOptions(
     queryFn: ({ signal }) => client.getMeetingCoachState(undefined, signal),
     refetchOnWindowFocus: false,
     retry: false,
+    refetchInterval: (query) =>
+      query.state.status === "error" || query.state.data?.quietMode === true
+        ? false
+        : MEETING_COACH_POLL_INTERVAL_MS,
+    refetchIntervalInBackground: false,
   });
 }
 

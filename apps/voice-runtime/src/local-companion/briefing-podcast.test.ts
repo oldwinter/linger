@@ -435,6 +435,112 @@ describe("BriefingPodcastProducer", () => {
       VoiceCompanionError,
     );
   });
+
+  it("auto-discovers the loaded chat model from loopback /v1/models for default/auto model sentinels and refreshes after model swaps", async () => {
+    let nowMs = 10_000;
+    let activeModel = "Qwen3.5-9B-MLX-4bit";
+    let modelsCalls = 0;
+    const seenCompletionModels: string[] = [];
+
+    const client = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:8000/v1/chat/completions",
+      model: "default",
+      modelsCacheTtlMs: 30_000,
+      now: () => nowMs,
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url === "http://127.0.0.1:8000/v1/models") {
+          modelsCalls += 1;
+          return Response.json({
+            data: [
+              { id: "bge-m3-embeddings" },
+              { id: "sensevoice-small-asr" },
+              { id: activeModel },
+            ],
+          });
+        }
+        const payload = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as {
+          model: string;
+        };
+        seenCompletionModels.push(payload.model);
+        if (payload.model !== activeModel) {
+          return new Response("model not found", { status: 404 });
+        }
+        return Response.json({
+          choices: [{ message: { content: '{"ok":true}' } }],
+        });
+      },
+    });
+
+    // First call queries /v1/models, skips embeddings/ASR, and picks Qwen3.5-9B-MLX-4bit.
+    await expect(
+      client.completeJson({ systemPrompt: "sys", userPrompt: "one" }),
+    ).resolves.toBe('{"ok":true}');
+    // Second call within TTL reuses cached model ID without hitting /v1/models again.
+    nowMs += 5_000;
+    await expect(
+      client.completeJson({ systemPrompt: "sys", userPrompt: "two" }),
+    ).resolves.toBe('{"ok":true}');
+    expect(modelsCalls).toBe(1);
+    expect(seenCompletionModels).toEqual([
+      "Qwen3.5-9B-MLX-4bit",
+      "Qwen3.5-9B-MLX-4bit",
+    ]);
+
+    // Simulate user swapping active model in oMLX before cache TTL expires:
+    // 404 invalidates the cached ID so the next request immediately re-discovers.
+    activeModel = "Gemma-3-12B-MLX-4bit";
+    await expect(
+      client.completeJson({ systemPrompt: "sys", userPrompt: "three" }),
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: "local_llm_failed" }),
+    );
+    await expect(
+      client.completeJson({ systemPrompt: "sys", userPrompt: "four" }),
+    ).resolves.toBe('{"ok":true}');
+    expect(modelsCalls).toBe(2);
+    expect(seenCompletionModels.at(-1)).toBe("Gemma-3-12B-MLX-4bit");
+  });
+
+  it("falls back cleanly to default model when /v1/models is unavailable", async () => {
+    const seenModels: string[] = [];
+    const client = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:8000",
+      model: "default",
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/models")) {
+          return new Response("not found", { status: 404 });
+        }
+        const payload = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as {
+          model: string;
+        };
+        seenModels.push(payload.model);
+        return Response.json({
+          choices: [{ message: { content: '{"ok":true}' } }],
+        });
+      },
+    });
+
+    await expect(
+      client.completeJson({ systemPrompt: "sys", userPrompt: "usr" }),
+    ).resolves.toBe('{"ok":true}');
+    expect(seenModels).toEqual(["default"]);
+  });
 });
 
 describe("CommutePlaybackController", () => {
