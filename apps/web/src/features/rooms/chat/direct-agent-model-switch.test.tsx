@@ -1203,6 +1203,49 @@ describe("Direct Agent runtime settings", () => {
     fireEvent.focus(byokTrigger);
     expect(localModelsFetch).not.toHaveBeenCalled();
   });
+
+  it("survives null created_by, null runtime, and omitted Pi runtime.model on hover/focus (#631)", () => {
+    const nullCreatedBy = {
+      ...localAgent(),
+      created_by: null,
+    } as unknown as TeamHubTenantAgent;
+    const { container, unmount } = renderSwitch({
+      registration: nullCreatedBy,
+    });
+    expect(container).toBeEmptyDOMElement();
+    unmount();
+
+    const nullRuntime = {
+      ...localAgent(),
+      runtime: null,
+    } as unknown as TeamHubTenantAgent;
+    const nullRuntimeRender = renderSwitch({ registration: nullRuntime });
+    const nullRuntimeBtn = screen.getByRole("button");
+    expect(() => {
+      fireEvent.pointerEnter(nullRuntimeBtn);
+      fireEvent.focus(nullRuntimeBtn);
+    }).not.toThrow();
+    nullRuntimeRender.unmount();
+
+    const piMissingModel = {
+      ...localAgent(),
+      runtime: {
+        model: undefined,
+        placement: {
+          type: "local",
+          computer_id: "computer-1",
+          workspace_grant_id: "grant-1",
+          runtime_type: "pi",
+        },
+      },
+    } as unknown as TeamHubTenantAgent;
+    renderSwitch({ registration: piMissingModel });
+    const piBtn = screen.getByRole("button");
+    expect(() => {
+      fireEvent.pointerEnter(piBtn);
+      fireEvent.focus(piBtn);
+    }).not.toThrow();
+  });
 });
 
 function renderSwitch({

@@ -410,7 +410,10 @@ function RoomHeader({
           className={`mt-2.5 text-center text-[15px] font-semibold leading-5 text-foreground ${inlineNameInputClassName}`}
           disabled={rename.isPending}
           maxLength={120}
-          onBlur={save}
+          onBlur={() => {
+            if (composingRef.current) return;
+            save();
+          }}
           onChange={(event) => setDraft(event.target.value)}
           onCompositionEnd={() => {
             composingRef.current = false;
@@ -422,6 +425,8 @@ function RoomHeader({
             if (composingRef.current || isImeComposition(event)) return;
             if (event.key === "Enter") event.currentTarget.blur();
             if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
               rename.reset();
               setDraft(room.name);
               setRenaming(false);

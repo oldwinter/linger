@@ -20,8 +20,10 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   ComposerAirlockDraftBar,
+  ComposerLiveAirlockBar,
   ComposerPrivacyShield,
   MessageAirlockDualViewBadge,
+  recordSentAirlockPreview,
 } from "./composer-privacy-shield";
 import {
   LocalJuryApiError,
@@ -680,6 +682,47 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
         "No metered local or cloud calls recorded yet this month.",
       ),
     ).toHaveLength(1);
+  });
+
+  it("survives overview responses omitting policy across ComposerPrivacyShield, ComposerLiveAirlockBar, and recordSentAirlockPreview (#631)", async () => {
+    const baseOverview = makeOverview();
+    const overviewWithoutPolicy = {
+      ...baseOverview,
+      policy: undefined,
+    } as unknown as PrivacyRouterOverview;
+    const client = makePrivacyClient(overviewWithoutPolicy);
+
+    render(
+      wrap(
+        <>
+          <ComposerPrivacyShield
+            client={client}
+            computerId="comp_1"
+            draftBody="Ping alice@example.com"
+            onOpenJury={vi.fn()}
+            roomId="room_no_policy"
+            tenantId="tenant_1"
+          />
+          <ComposerLiveAirlockBar
+            draftBody="Ping alice@example.com"
+            overview={overviewWithoutPolicy}
+          />
+        </>,
+      ),
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: /Privacy Airlock and savings controls/i,
+    });
+    expect(trigger).toBeVisible();
+    expect(() =>
+      recordSentAirlockPreview({
+        messageId: "msg_no_policy",
+        roomId: "room_no_policy",
+        originalText: "Ping alice@example.com",
+        overview: overviewWithoutPolicy,
+      }),
+    ).not.toThrow();
   });
 });
 

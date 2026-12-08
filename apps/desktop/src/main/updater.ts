@@ -2182,6 +2182,8 @@ export class UpdaterModule implements Module {
       current_version: this.#options.version,
     });
     let priorStaged = this.#state.kind === "ready" ? this.#staged : undefined;
+    const priorAvailable =
+      background && this.#state.kind === "available" ? this.#state : undefined;
     const installTookOver = (): boolean =>
       priorStaged !== undefined &&
       (this.#state.kind !== "ready" || this.#staged !== priorStaged);
@@ -2189,9 +2191,11 @@ export class UpdaterModule implements Module {
       priorStaged !== undefined &&
       this.#state.kind === "ready" &&
       this.#staged === priorStaged;
+    const keepPriorAvailable = (): boolean =>
+      priorAvailable !== undefined && this.#state === priorAvailable;
     // Periodic polls keep an available shell update steady instead of
     // flickering through transient `checking` while refreshing the manifest.
-    if (!priorStaged && !(background && this.#state.kind === "available")) {
+    if (!priorStaged && !priorAvailable) {
       this.#setState({ kind: "checking" });
     }
     let manifestTargetUrl: URL | undefined;
@@ -2213,6 +2217,9 @@ export class UpdaterModule implements Module {
         this.#clearCheckFailures();
         ctx.log.info("update.no_manifest", { feed });
         if (keepPriorReady() && (await this.#stagedExists(priorStaged!))) {
+          return;
+        }
+        if (keepPriorAvailable()) {
           return;
         }
         if (!isCurrent() || installTookOver()) return;
@@ -2507,7 +2514,11 @@ export class UpdaterModule implements Module {
         }
         return;
       }
-      this.#failCheck(error, manifestTargetUrl, keepPriorReady());
+      this.#failCheck(
+        error,
+        manifestTargetUrl,
+        keepPriorReady() || keepPriorAvailable(),
+      );
     } finally {
       parentSignal?.removeEventListener("abort", forwardParentAbort);
       if (this.#activeCheckAbort === runAbort) {

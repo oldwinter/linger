@@ -365,7 +365,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
     background: background || needsSetup,
-    localServerResumable: (url) => localServer.isStarting(url),
+    localServerResumable: async (url) =>
+      Boolean(config.get().computerId) && (await localServer.isStarting(url)),
     hideOnClose: () =>
       process.platform !== "linux" || setup.visible()
         ? true

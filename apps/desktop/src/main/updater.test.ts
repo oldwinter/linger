@@ -5739,6 +5739,57 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       await host.stop("quit");
     }
   });
+
+  it("preserves available state during periodic background polls on transient 503 and 404 (#628)", async () => {
+    const feed = release("0.17.0");
+    let feedMode: "ok" | "503" | "404" = "ok";
+    const transitions: string[] = [];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { updater, host } = await setup(feed, {
+        install: { kind: "download" },
+        checkDelayMs: 20,
+        retryDelayMs: 30,
+        checkIntervalMs: 40,
+        fetch: async (url) => {
+          if (feedMode === "503") {
+            return new Response("down", { status: 503 });
+          }
+          if (feedMode === "404") {
+            return new Response("missing", { status: 404 });
+          }
+          return feed.fetch(url);
+        },
+      });
+      host.ctx.bus.on("update.changed", (kind) => transitions.push(kind));
+      try {
+        await vi.advanceTimersByTimeAsync(20);
+        expect(updater.state()).toMatchObject({
+          kind: "available",
+          version: "0.17.0",
+        });
+
+        feedMode = "503";
+        await vi.advanceTimersByTimeAsync(40);
+        expect(updater.state()).toMatchObject({
+          kind: "available",
+          version: "0.17.0",
+        });
+
+        feedMode = "404";
+        await vi.advanceTimersByTimeAsync(30);
+        expect(updater.state()).toMatchObject({
+          kind: "available",
+          version: "0.17.0",
+        });
+        expect(transitions).toEqual(["checking", "available"]);
+      } finally {
+        await host.stop("quit");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 const waitFor = async (condition: () => boolean): Promise<void> => {

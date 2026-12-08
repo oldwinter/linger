@@ -2833,11 +2833,14 @@
     "useThisComputer": "使用这台电脑"
   },
   "desktopUpdate": {
+    "cancelDownload": "取消下载",
+    "cancelWaiting": "取消等待",
     "checkForUpdates": "检查更新",
     "checkingCta": "正在检查…",
     "close": "关闭",
     "currentVersion": "当前版本 {version}",
     "download": "下载更新",
+    "downloadInBrowser": "在浏览器中下载",
     "downloadingLabel": "正在下载 LingerX {version}",
     "downloadingPreparing": "准备中…",
     "downloadingProgress": "{percent}% — {downloaded} / {total}",
@@ -2849,6 +2852,7 @@
     "notesLoading": "正在加载更新说明…",
     "notesUpToDate": "当前已运行最新可用版本的 LingerX。",
     "rollbackBanner": "模块校验未通过，可随时点击重试更新。",
+    "stopTasksAndUpdateNow": "停止任务并立即更新",
     "subAvailableShell": "需要下载新版安装包完成更新",
     "subChecking": "正在检查是否有新版本…",
     "subDownloading": "正在后台下载更新包，完成后自动提示",

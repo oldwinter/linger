@@ -1263,7 +1263,7 @@ function RoomHeader({
             <LazyAnotherMeBackgroundFailureBanner
               client={client}
               roomId={roomId}
-              runtimeType={directAgent?.runtime.placement?.runtime_type}
+              runtimeType={directAgent?.runtime?.placement?.runtime_type}
               tenantId={tenantId}
             />
           </Suspense>

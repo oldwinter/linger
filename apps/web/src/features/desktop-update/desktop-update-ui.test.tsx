@@ -19,7 +19,10 @@ import type {
 import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
-import { DesktopUpdateEntry } from "./desktop-update-entry";
+import {
+  DesktopUpdateEntry,
+  DesktopUpdateErrorBoundary,
+} from "./desktop-update-entry";
 import {
   DESKTOP_UPDATE_PANEL_OPEN_EVENT,
   openDesktopUpdatePanel,
@@ -82,6 +85,10 @@ function installMockUpdater(options: {
   info?: Partial<DesktopVersionInfo>;
   changelog?: DesktopChangelogFeed | null;
   getChangelog?: () => Promise<DesktopChangelogFeed | null>;
+  installNow?: () => Promise<void>;
+  cancelWait?: () => Promise<void>;
+  cancelDownload?: () => Promise<void>;
+  openDownloadPage?: () => Promise<void>;
 }) {
   let listener: ((next: DesktopUpdateState) => void) | undefined;
   let currentInfo: DesktopVersionInfo = {
@@ -115,6 +122,14 @@ function installMockUpdater(options: {
       getInfo,
       onState,
       install,
+      ...(options.installNow ? { installNow: options.installNow } : {}),
+      ...(options.cancelWait ? { cancelWait: options.cancelWait } : {}),
+      ...(options.cancelDownload
+        ? { cancelDownload: options.cancelDownload }
+        : {}),
+      ...(options.openDownloadPage
+        ? { openDownloadPage: options.openDownloadPage }
+        : {}),
       check,
       dismissRollbackNotice,
       getChangelog,
@@ -560,5 +575,247 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       /\.linger-upd-err-footnote\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s,
     );
     expect(updateCss).toMatch(/\.linger-upd-close::before\s*\{/);
+  });
+
+  it("survives malformed IPC state missing version, null onState payloads, and partial remote changelog blocks (#628)", async () => {
+    const partialFeed = {
+      schema: 1,
+      generatedAt: "2026-12-08T00:00:00Z",
+      releases: [
+        null,
+        { version: undefined, publishedAt: "2026-12-08", en: {}, zh: {} },
+        {
+          version: "0.1.16",
+          publishedAt: "2026-12-08",
+          en: {
+            headline: "Headline without arrays",
+          },
+          zh: {
+            highlights: [
+              null,
+              { summary: "Summary without title" },
+              { title: "Title without summary" },
+            ],
+            fixes: [null, "Valid fix item"],
+          },
+        },
+      ],
+    } as unknown as DesktopChangelogFeed;
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "ready",
+        scope: "shell",
+      } as unknown as DesktopUpdateState,
+      changelog: partialFeed,
+    });
+    const { unmount } = render(<DesktopUpdateEntry />);
+
+    // Missing state.version falls back cleanly to currentVersion without throwing.
+    const orb = await screen.findByTestId("desktop-update-orb");
+    expect(orb).toHaveAttribute("data-state", "ready");
+    expect(orb).toHaveAccessibleName("LingerX 0.1.16 available");
+
+    // Null onState payloads are ignored safely.
+    mock.push(null as unknown as DesktopUpdateState);
+    expect(screen.getByTestId("desktop-update-orb")).toBeVisible();
+
+    // Opening the sheet with partial English block (missing highlights/fixes) renders headline cleanly.
+    fireEvent.click(orb);
+    const enDialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.1.16",
+    });
+    expect(
+      await within(enDialog).findByText("Headline without arrays"),
+    ).toBeVisible();
+    unmount();
+
+    // Chinese block missing headline and containing null/incomplete highlight items also renders cleanly.
+    await setLanguage("zh-CN");
+    installMockUpdater({
+      initialState: {
+        kind: "ready",
+        version: "0.1.16",
+        scope: "shell",
+      },
+      changelog: partialFeed,
+    });
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const zhDialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.1.16",
+    });
+    expect(
+      await within(zhDialog).findByText("Summary without title"),
+    ).toBeVisible();
+    expect(within(zhDialog).getByText("Valid fix item")).toBeVisible();
+  });
+
+  it("never renders NaN%, width: NaN%, aria-valuenow=NaN, or strokeDashoffset=NaN for malformed progress (#628)", async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    try {
+      const mock = installMockUpdater({
+        initialState: {
+          kind: "downloading",
+          version: "0.4.0",
+          progress: {
+            bytesTotal: 52_428_800,
+          } as unknown as NonNullable<
+            Extract<DesktopUpdateState, { kind: "downloading" }>["progress"]
+          >,
+        },
+        changelog: SAMPLE_FEED,
+      });
+      const { container } = render(<DesktopUpdateEntry />);
+
+      const orb = await screen.findByTestId("desktop-update-orb");
+      expect(orb).toHaveAccessibleName("Downloading 0.4.0");
+      expect(orb.getAttribute("aria-label")).not.toContain("NaN");
+      const arc = container.querySelector(".linger-upd-orb-ring-arc");
+      expect(arc?.getAttribute("stroke-dashoffset")).not.toContain("NaN");
+
+      fireEvent.click(orb);
+      const dialog = await screen.findByRole("dialog", {
+        name: "LingerX 0.4.0",
+      });
+      expect(dialog.textContent).not.toContain("NaN");
+      expect(within(dialog).getByText("Preparing…")).toBeVisible();
+      const bar = within(dialog).getByRole("progressbar");
+      expect(bar.getAttribute("aria-valuenow")).toBeNull();
+      const fill = dialog.querySelector<HTMLElement>(".linger-upd-fill");
+      expect(fill?.getAttribute("data-indeterminate")).toBe("true");
+      expect(fill?.style.width).toBe("");
+
+      // Out-of-range progress clamps cleanly to [0, 100].
+      mock.push({
+        kind: "downloading",
+        version: "0.4.0",
+        progress: {
+          bytesDownloaded: 150 * 1024 * 1024,
+          bytesTotal: 100 * 1024 * 1024,
+        },
+      });
+      expect(within(dialog).getByRole("progressbar")).toHaveAttribute(
+        "aria-valuenow",
+        "100",
+      );
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("wires waiting installNow/cancelWait, shell downloading cancelDownload, and failed openDownloadPage actions (#628)", async () => {
+    const installNow = vi.fn(async () => {});
+    const cancelWait = vi.fn(async () => {});
+    const cancelDownload = vi.fn(async () => {});
+    const openDownloadPage = vi.fn(async () => {});
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "waiting",
+        version: "0.4.0",
+        scope: "backend",
+      },
+      changelog: SAMPLE_FEED,
+      installNow,
+      cancelWait,
+      cancelDownload,
+      openDownloadPage,
+    });
+    render(<DesktopUpdateEntry />);
+
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+
+    const stopAndUpdateBtn = within(dialog).getByRole("button", {
+      name: "Stop Tasks & Update Now",
+    });
+    const cancelWaitBtn = within(dialog).getByRole("button", {
+      name: "Cancel Waiting",
+    });
+    expect(stopAndUpdateBtn).toBeEnabled();
+    expect(cancelWaitBtn).toBeEnabled();
+    fireEvent.click(stopAndUpdateBtn);
+    fireEvent.click(cancelWaitBtn);
+    expect(installNow).toHaveBeenCalledOnce();
+    expect(cancelWait).toHaveBeenCalledOnce();
+
+    // Shell downloading exposes Cancel Download alongside Hide.
+    mock.push({
+      kind: "downloading",
+      version: "0.4.0",
+      scope: "shell",
+      progress: {
+        bytesDownloaded: 25 * 1024 * 1024,
+        bytesTotal: 100 * 1024 * 1024,
+      },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Cancel Download" }),
+    );
+    expect(cancelDownload).toHaveBeenCalledOnce();
+
+    // Service downloading (web/backend) hides shell-only Cancel Download.
+    mock.push({
+      kind: "downloading",
+      version: "0.4.0",
+      scope: "web",
+      progress: {
+        bytesDownloaded: 5 * 1024 * 1024,
+        bytesTotal: 10 * 1024 * 1024,
+      },
+    });
+    expect(
+      within(dialog).queryByRole("button", { name: "Cancel Download" }),
+    ).toBeNull();
+
+    // Failed state wires Download in Browser alongside Try Again.
+    mock.push({ kind: "failed", error: "network timeout" });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Download in Browser" }),
+    );
+    expect(openDownloadPage).toHaveBeenCalledOnce();
+
+    // Verify zh-CN translations render cleanly for waiting actions.
+    await setLanguage("zh-CN");
+    mock.push({ kind: "waiting", version: "0.4.0", scope: "backend" });
+    expect(
+      within(dialog).getByRole("button", {
+        name: zhCN.desktopUpdate.stopTasksAndUpdateNow,
+      }),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", {
+        name: zhCN.desktopUpdate.cancelWaiting,
+      }),
+    ).toBeVisible();
+  });
+
+  it("isolates unexpected render throws inside DesktopUpdateErrorBoundary without crashing the host shell (#628)", () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    try {
+      function ExplodingChild(): never {
+        throw new Error("boom from malformed updater payload");
+      }
+      render(
+        <div data-testid="host-shell">
+          <span>Workspace stays mounted</span>
+          <DesktopUpdateErrorBoundary>
+            <ExplodingChild />
+          </DesktopUpdateErrorBoundary>
+        </div>,
+      );
+      expect(screen.getByTestId("host-shell")).toBeVisible();
+      expect(screen.getByText("Workspace stays mounted")).toBeVisible();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

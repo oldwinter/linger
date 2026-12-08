@@ -335,23 +335,84 @@ export async function invalidateAgentProfileQueries(
 export function useAgentRename(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const latestRevisionsRef = useRef(new Map<string, number>());
+
+  const resolveExpectedRevision = (
+    agentId: string,
+    fallbackRevision: number,
+  ): number => {
+    let revision = fallbackRevision;
+    const cachedAgents = queryClient.getQueryData<{
+      items?: readonly TeamHubTenantAgent[];
+    }>(tenantAgentsQueryKey(tenantId));
+    const cachedRevision = Array.isArray(cachedAgents?.items)
+      ? cachedAgents.items.find((agent) => agent?.actor?.id === agentId)
+          ?.configuration_revision
+      : undefined;
+    if (typeof cachedRevision === "number" && cachedRevision > revision) {
+      revision = cachedRevision;
+    }
+    const refreshedRevision = latestRevisionsRef.current.get(
+      `${tenantId}:${agentId}`,
+    );
+    if (typeof refreshedRevision === "number" && refreshedRevision > revision) {
+      revision = refreshedRevision;
+    }
+    return revision;
+  };
+
   return useMutation({
-    mutationFn: (intent: {
+    mutationFn: async (intent: {
       agentId: string;
       expectedConfigurationRevision: number;
       name: string;
-    }) =>
-      teamHubData(
-        client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {
-          params: { path: { tenantId, agentId: intent.agentId } },
-          body: {
-            expected_configuration_revision:
-              intent.expectedConfigurationRevision,
-            name: intent.name,
-          },
-        }),
-      ),
-    onSuccess: async (_updated, intent) => {
+    }) => {
+      const expectedRevision = resolveExpectedRevision(
+        intent.agentId,
+        intent.expectedConfigurationRevision,
+      );
+      try {
+        return await teamHubData(
+          client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {
+            params: { path: { tenantId, agentId: intent.agentId } },
+            body: {
+              expected_configuration_revision: expectedRevision,
+              name: intent.name,
+            },
+          }),
+        );
+      } catch (error) {
+        if (error instanceof TeamHubError && error.status === 409) {
+          try {
+            const refreshed = await queryClient.fetchQuery({
+              ...tenantAgentsQueryOptions(client, tenantId),
+              staleTime: 0,
+            });
+            const freshRevision = Array.isArray(refreshed?.items)
+              ? refreshed.items.find(
+                  (agent) => agent?.actor?.id === intent.agentId,
+                )?.configuration_revision
+              : undefined;
+            if (typeof freshRevision === "number") {
+              latestRevisionsRef.current.set(
+                `${tenantId}:${intent.agentId}`,
+                freshRevision,
+              );
+            }
+          } catch {
+            // Best-effort refresh so retrying in place uses the latest revision.
+          }
+        }
+        throw error;
+      }
+    },
+    onSuccess: async (updated, intent) => {
+      if (typeof updated?.configuration_revision === "number") {
+        latestRevisionsRef.current.set(
+          `${tenantId}:${intent.agentId}`,
+          updated.configuration_revision,
+        );
+      }
       queryClient.setQueryData<TeamHubRoomPage>(
         tenantRoomsQueryKey(tenantId),
         (current) =>
@@ -825,8 +886,8 @@ export function AgentRowMenu({
   const canDelete = canDeleteTenantAgent(registration, currentActorId);
   const canRename =
     Boolean(onStartRename) &&
-    registration !== undefined &&
-    registration.created_by?.id === currentActorId &&
+    currentActorId !== undefined &&
+    registration?.created_by?.id === currentActorId &&
     !working;
   const link = useRoomClipboardCopy(() => roomChatPath(tenantId, roomId));
   const markRead = useRoomMarkRead(tenantId);
@@ -1002,6 +1063,7 @@ export function NavRowInlineRename({
       className="room-nav-row-renaming flex min-h-14 items-center gap-2 rounded-lg px-2 py-2"
       data-renaming="true"
       onBlur={(event) => {
+        if (composingRef.current) return;
         if (!event.currentTarget.contains(event.relatedTarget)) {
           void commit("blur");
         }
@@ -1032,6 +1094,7 @@ export function NavRowInlineRename({
                 void commit("explicit");
               } else if (event.key === "Escape") {
                 event.preventDefault();
+                event.stopPropagation();
                 cancel();
               }
             }}

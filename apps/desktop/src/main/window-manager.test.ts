@@ -392,35 +392,116 @@ describe("WindowManagerModule", () => {
     await host.stop("quit");
   });
 
-  it("shows starting instead of offline on cold resume failure and reloads once ready", async () => {
+  it("shows starting on cold boot without ERR_CONNECTION_REFUSED flash and loads server once ready (#654)", async () => {
     const local = "http://localhost:3000";
-    const { manager, host } = setup(
+    const { manager, host, logs } = setup(
       { serverUrl: local },
       { localServerResumable: async () => true },
     );
     await host.start();
+    await flush();
+
+    const content = contentView().webContents;
+    // Proactively shows the local Starting shell instead of hitting localhost
+    // before LocalServer is ready.
+    expect(content.loadURL).toHaveBeenCalledTimes(1);
+    expect(content.loadURL).toHaveBeenLastCalledWith(
+      "app://offline/?starting=1",
+    );
+    expect(logs.some((entry) => entry.event === "window.load_failed")).toBe(
+      false,
+    );
+
+    // Duplicate showStarting() from LocalServer.#resume() is idempotent and
+    // does not reload or flicker the loading shell.
+    manager.showStarting();
+    expect(content.loadURL).toHaveBeenCalledTimes(1);
+
+    manager.setServer(local, local, { reason: "resume_revived" });
+    await flush();
+    expect(content.loadURL).toHaveBeenCalledTimes(2);
+    expect(content.loadURL).toHaveBeenLastCalledWith(local);
+    expect(logs.some((entry) => entry.event === "window.load_failed")).toBe(
+      false,
+    );
+    await host.stop("quit");
+  });
+
+  it("surfaces one clear start-failed error from boot loading shell when LocalServer fails to start (#654)", async () => {
+    const local = "http://localhost:3000";
+    const { manager, host, logs } = setup(
+      { serverUrl: local },
+      { localServerResumable: async () => true },
+    );
+    await host.start();
+    await flush();
 
     const content = contentView().webContents;
     expect(content.loadURL).toHaveBeenCalledTimes(1);
+    expect(content.loadURL).toHaveBeenLastCalledWith(
+      "app://offline/?starting=1",
+    );
 
+    manager.showStartFailed("postgres failed to start");
+    expect(content.loadURL).toHaveBeenCalledTimes(2);
+    expect(content.loadURL).toHaveBeenLastCalledWith(
+      "app://offline/?failed=postgres+failed+to+start",
+    );
+    expect(logs.some((entry) => entry.event === "window.load_failed")).toBe(
+      false,
+    );
+    await host.stop("quit");
+  });
+
+  it("ignores Chromium synthetic did-finish-load after did-fail-load while localServerResumable is pending (#654)", async () => {
+    const local = "http://localhost:3000";
+    let resolveFailureCheck!: (value: boolean) => void;
+    let bootChecked = false;
+    const { host, logs } = setup(
+      { serverUrl: local },
+      {
+        localServerResumable: () => {
+          if (!bootChecked) {
+            bootChecked = true;
+            return Promise.resolve(false);
+          }
+          return new Promise<boolean>((resolve) => {
+            resolveFailureCheck = resolve;
+          });
+        },
+      },
+    );
+    await host.start();
+    await flush();
+
+    const content = contentView().webContents;
+    expect(content.loadURL).toHaveBeenLastCalledWith(local);
+
+    // Simulate Chromium firing did-fail-load followed immediately by
+    // did-finish-load for its internal error page (getURL() still reports local).
     content.emit(
       "did-fail-load",
       {},
       -102,
       "ERR_CONNECTION_REFUSED",
-      local,
+      `${local}/`,
       true,
     );
+    content.url = `${local}/`;
+    content.loading = false;
+    content.emit("did-finish-load");
+
+    // Must not log a bogus window.did_finish_load for the error page.
+    expect(logs.some((entry) => entry.event === "window.did_finish_load")).toBe(
+      false,
+    );
+
+    // Once the resumable check settles, the fallback still applies cleanly.
+    resolveFailureCheck(true);
     await flush();
-    expect(content.loadURL).toHaveBeenCalledTimes(2);
     expect(content.loadURL).toHaveBeenLastCalledWith(
       "app://offline/?starting=1",
     );
-
-    manager.setServer(local, local, { reason: "resume_ready" });
-    await flush();
-    expect(content.loadURL).toHaveBeenCalledTimes(3);
-    expect(content.loadURL).toHaveBeenLastCalledWith(local);
     await host.stop("quit");
   });
 
@@ -482,16 +563,23 @@ describe("WindowManagerModule", () => {
   it("ignores stale localServerResumable checks from an earlier did-fail-load on the same origin", async () => {
     const local = "http://localhost:3000";
     const resolvers: Array<(value: boolean) => void> = [];
+    let bootChecked = false;
     const { manager, host } = setup(
       { serverUrl: local },
       {
-        localServerResumable: () =>
-          new Promise<boolean>((resolve) => {
+        localServerResumable: () => {
+          if (!bootChecked) {
+            bootChecked = true;
+            return Promise.resolve(false);
+          }
+          return new Promise<boolean>((resolve) => {
             resolvers.push(resolve);
-          }),
+          });
+        },
       },
     );
     await host.start();
+    await flush();
 
     const content = contentView().webContents;
     // First load fails while localServerResumable is still pending.

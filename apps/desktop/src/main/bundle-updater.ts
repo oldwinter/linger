@@ -268,7 +268,7 @@ export class BundleUpdaterModule implements Module {
       if (this.#started && this.#generation === generation) {
         this.#schedule(
           generation,
-          this.#state.kind === "failed"
+          this.#state.kind === "failed" || this.#consecutiveFailures > 0
             ? this.#nextRetryDelayMs()
             : (this.#options.checkIntervalMs ?? CHECK_INTERVAL_MS),
         );
@@ -311,12 +311,23 @@ export class BundleUpdaterModule implements Module {
     const publicKey = this.#options.publicKey ?? UPDATE_PUBLIC_KEY;
 
     const previousState = this.#state;
+    const priorStaged =
+      previousState.kind === "staged" ? this.#staged : undefined;
+    const priorShellRequired =
+      previousState.kind === "shell-required" ? previousState : undefined;
     // Periodic polls keep an already-actionable update visible instead of
     // flickering through transient `checking` while refreshing the manifest.
     const preserveDuringPoll =
       background &&
-      (previousState.kind === "staged" ||
-        previousState.kind === "shell-required");
+      (priorStaged !== undefined || priorShellRequired !== undefined);
+    const keepPriorStaged = async (): Promise<boolean> => {
+      if (!priorStaged || this.#staged !== priorStaged) return false;
+      const present =
+        (await store.readRelease(priorStaged.version)) !== undefined;
+      return present && this.#staged === priorStaged;
+    };
+    const keepPriorShellRequired = (): boolean =>
+      priorShellRequired !== undefined && this.#state === priorShellRequired;
     if (!preserveDuringPoll) {
       this.#setState({ kind: "checking" });
     }
@@ -336,6 +347,25 @@ export class BundleUpdaterModule implements Module {
       }
       if (!manifest) {
         this.#recordCheckSuccess(ctx, channel);
+        if (preserveDuringPoll) {
+          if (await keepPriorStaged()) {
+            if (stopSignal.aborted || this.#generation !== generation) {
+              this.#setState({ kind: "idle" });
+              return;
+            }
+            if (this.#state !== priorStaged) {
+              this.#setState(priorStaged!);
+            }
+            return;
+          }
+          if (stopSignal.aborted || this.#generation !== generation) {
+            this.#setState({ kind: "idle" });
+            return;
+          }
+          if (keepPriorShellRequired()) {
+            return;
+          }
+        }
         this.#staged = undefined;
         this.#setState({ kind: "idle" });
         return;
@@ -409,15 +439,18 @@ export class BundleUpdaterModule implements Module {
         return;
       }
 
+      const reusableStaged = this.#staged;
       if (
-        previousState.kind === "staged" &&
-        previousState.version === resolved.appVersion &&
-        this.#staged?.version === resolved.appVersion &&
+        reusableStaged?.version === resolved.appVersion &&
         (await store.readRelease(resolved.appVersion)) !== undefined
       ) {
+        if (stopSignal.aborted || this.#generation !== generation) {
+          this.#setState({ kind: "idle" });
+          return;
+        }
         this.#recordCheckSuccess(ctx, channel);
-        if (this.#state !== previousState) {
-          this.#setState(previousState);
+        if (this.#state !== reusableStaged) {
+          this.#setState(reusableStaged);
         }
         return;
       }
@@ -451,7 +484,31 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
-      this.#recordCheckFailure(ctx, error, manifestTargetUrl, channel);
+      let preserveState = false;
+      if (preserveDuringPoll) {
+        if (await keepPriorStaged()) {
+          if (stopSignal.aborted || this.#generation !== generation) {
+            this.#setState({ kind: "idle" });
+            return;
+          }
+          if (this.#state !== priorStaged) {
+            this.#setState(priorStaged!);
+          }
+          preserveState = true;
+        } else if (stopSignal.aborted || this.#generation !== generation) {
+          this.#setState({ kind: "idle" });
+          return;
+        } else if (keepPriorShellRequired()) {
+          preserveState = true;
+        }
+      }
+      this.#recordCheckFailure(
+        ctx,
+        error,
+        manifestTargetUrl,
+        channel,
+        preserveState,
+      );
     }
   }
 
@@ -1155,6 +1212,7 @@ export class BundleUpdaterModule implements Module {
     error: unknown,
     fallbackUrl: URL | undefined,
     channel: UpdateChannel,
+    preserveState = false,
   ): void {
     this.#consecutiveFailures += 1;
     this.#lastCheckSucceeded = false;
@@ -1222,7 +1280,9 @@ export class BundleUpdaterModule implements Module {
         : {}),
       ...(diagnosticSummary ? { lastDiagnostic: diagnosticSummary } : {}),
     };
-    this.#setState({ kind: "failed", error: diag.message });
+    if (!preserveState) {
+      this.#setState({ kind: "failed", error: diag.message });
+    }
   }
 
   #nextRetryDelayMs(): number {

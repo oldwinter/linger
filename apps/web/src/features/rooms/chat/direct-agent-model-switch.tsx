@@ -42,7 +42,7 @@ interface Props {
 
 export function DirectAgentModelSwitch(props: Props) {
   const { currentActorId, registration } = props;
-  if (!currentActorId || registration.created_by.id !== currentActorId)
+  if (!currentActorId || registration?.created_by?.id !== currentActorId)
     return null;
   return <RuntimeSettingsEntry {...props} />;
 }
@@ -51,7 +51,7 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
   const t = useT();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
-  const effort = registration.runtime.reasoning_effort;
+  const effort = registration.runtime?.reasoning_effort;
   const { engineBadge, label, tooltip } = useResolvedAgentModelDisplay(
     client,
     tenantId,
@@ -78,12 +78,13 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
       ...localComputersQueryOptions(client, tenantId),
       staleTime: 30_000,
     });
-    const placement = registration.runtime.placement;
-    const modelId = registration.runtime.model;
+    const placement = registration.runtime?.placement;
+    const modelId = registration.runtime?.model;
     const isLocalLibraryPi =
       placement?.type === "local" &&
       placement.runtime_type === "pi" &&
       Boolean(placement.computer_id) &&
+      typeof modelId === "string" &&
       (modelId.startsWith("localmodels-lib-") ||
         modelId.startsWith("localmodels-library/") ||
         modelId === "pi-default" ||

@@ -323,19 +323,17 @@ export function ComposerLiveAirlockBar({
   readonly draftBody: string;
   readonly overview: PrivacyRouterOverview;
 }) {
+  const policyMode = overview?.policy?.mode ?? "off";
+  const blockCategories = overview?.policy?.block_categories;
+  const glossary = overview?.glossary;
   const preview = useMemo(
     () =>
       previewAirlockRedaction(draftBody, {
-        policyMode: overview.policy.mode,
-        glossary: overview.glossary,
-        blockCategories: overview.policy.block_categories,
+        policyMode,
+        glossary,
+        blockCategories,
       }),
-    [
-      draftBody,
-      overview.glossary,
-      overview.policy.block_categories,
-      overview.policy.mode,
-    ],
+    [blockCategories, draftBody, glossary, policyMode],
   );
   return <ComposerAirlockDraftBar preview={preview} />;
 }
@@ -350,11 +348,12 @@ export function recordSentAirlockPreview(input: {
   readonly originalText: string;
   readonly overview: PrivacyRouterOverview;
 }): void {
-  if (input.overview.policy.mode === "off" || !input.originalText) return;
+  const policyMode = input.overview?.policy?.mode ?? "off";
+  if (policyMode === "off" || !input.originalText) return;
   const preview = previewAirlockRedaction(input.originalText, {
-    policyMode: input.overview.policy.mode,
-    glossary: input.overview.glossary,
-    blockCategories: input.overview.policy.block_categories,
+    policyMode,
+    glossary: input.overview?.glossary,
+    blockCategories: input.overview?.policy?.block_categories,
   });
   recordVolatileAirlockMessage({
     messageId: input.messageId,
@@ -447,19 +446,16 @@ export function ComposerPrivacyShield({
 
   const recentSent = useRoomVolatileAirlockMessages(roomId);
 
+  const draftPolicyMode = overview?.policy?.mode ?? "off";
+  const draftBlockCategories = overview?.policy?.block_categories;
   const draftPreview = useMemo(
     () =>
       previewAirlockRedaction(draftBody, {
-        policyMode: overview?.policy.mode ?? "off",
+        policyMode: draftPolicyMode,
         glossary: overview?.glossary,
-        blockCategories: overview?.policy.block_categories,
+        blockCategories: draftBlockCategories,
       }),
-    [
-      draftBody,
-      overview?.glossary,
-      overview?.policy.block_categories,
-      overview?.policy.mode,
-    ],
+    [draftBlockCategories, draftBody, draftPolicyMode, overview?.glossary],
   );
 
   useEffect(() => {

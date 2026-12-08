@@ -49,6 +49,10 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   // Footer action buttons
   notNow: "Not Now",
   hide: "Hide",
+  cancelDownload: "Cancel Download",
+  cancelWaiting: "Cancel Waiting",
+  downloadInBrowser: "Download in Browser",
+  stopTasksAndUpdateNow: "Stop Tasks & Update Now",
   updateNow: "Update Now",
   download: "Download",
   waitingCta: "Waiting…",

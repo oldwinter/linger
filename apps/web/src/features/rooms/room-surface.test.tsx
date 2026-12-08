@@ -1878,6 +1878,26 @@ describe("RoomSurface command availability", () => {
     expect(document.querySelectorAll("main")).toHaveLength(1);
     expect(document.querySelectorAll("main main")).toHaveLength(0);
   });
+
+  it("renders a direct Room safely when the direct Agent registration has null runtime (#631)", async () => {
+    const runtime = surfaceRuntime();
+    const originalAgents = await teamHubData(
+      runtime.client.api.GET("/v0/tenants/{tenantId}/agents", {
+        params: { path: { tenantId: "tenant-northstar" } },
+      }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      ...originalAgents,
+      items: originalAgents.items.map((agent) => ({
+        ...agent,
+        runtime: null,
+      })),
+    }));
+
+    await renderRoomSurface("room-dm-codex", "", runtime);
+
+    expect(await screen.findByRole("main")).toBeVisible();
+  });
 });
 
 function mockRoomHeaderWidth(width: number) {

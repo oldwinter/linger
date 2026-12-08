@@ -30,8 +30,13 @@ import {
 } from "@/test/teamhub-test-server";
 
 import { RoomHeaderMenu } from "./room-header-menu";
-import { AgentRowMenu, RoomMentionMenu } from "./room-nav-actions";
-import { tenantRoomsQueryKey } from "./room-queries";
+import {
+  AgentRowMenu,
+  NavRowInlineRename,
+  RoomMentionMenu,
+  useAgentRename,
+} from "./room-nav-actions";
+import { tenantAgentsQueryKey, tenantRoomsQueryKey } from "./room-queries";
 
 vi.mock("@/lib/clipboard", () => ({ writeClipboardText: vi.fn() }));
 
@@ -263,6 +268,205 @@ describe("Mark as read", () => {
         queryClient.getQueryData<TeamHubRoomPage>(roomsKey)?.items[0],
       ).toMatchObject({ read_through_room_seq: 12 }),
     );
+  });
+});
+
+describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
+  it("disables Agent rename when created_by is null or currentActorId is undefined", async () => {
+    const server = new TeamHubTestServer().allowUnhandledRoutes();
+    server.on("GET", "/v0/me", () => ({
+      account: { id: "account-1", email: "jenny@example.com" },
+      actors: [],
+    }));
+    server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          actor: {
+            display_name: "Codex",
+            id: "actor-codex",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          agent_management_id: "agent-codex",
+          configuration_revision: 1,
+          created_by: null,
+          runtime: { model: "gpt-5.4", placement: { type: "cloud" } },
+          skill_bindings: [],
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
+          <AgentRowMenu
+            agentId="actor-codex"
+            name="Codex"
+            onStartRename={vi.fn()}
+            onTogglePin={() => undefined}
+            pinned={false}
+            roomId="room-direct"
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Codex" }),
+      }),
+    );
+    const renameItem = await screen.findByRole("menuitem", {
+      name: translate(roomListMessages.rename),
+    });
+    expect(renameItem).toBeDisabled();
+  });
+
+  it("ignores blur while IME composition is active and stops Escape propagation in NavRowInlineRename", () => {
+    const onCommit = vi.fn(async () => {});
+    const onCancel = vi.fn();
+    const parentKeyDown = vi.fn();
+    document.addEventListener("keydown", parentKeyDown);
+
+    try {
+      render(
+        <NavRowInlineRename
+          avatar={<span />}
+          initialName="Codex"
+          onCancel={onCancel}
+          onCommit={onCommit}
+        />,
+      );
+
+      const input = screen.getByRole("textbox");
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "ceshi_pinyin" } });
+      fireEvent.blur(input);
+
+      expect(onCommit).not.toHaveBeenCalled();
+      expect(onCancel).not.toHaveBeenCalled();
+
+      fireEvent.compositionEnd(input);
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(parentKeyDown).not.toHaveBeenCalled();
+      expect(onCancel).toHaveBeenCalledOnce();
+    } finally {
+      document.removeEventListener("keydown", parentKeyDown);
+    }
+  });
+
+  it("refreshes configuration_revision after a 409 Conflict so retrying in place succeeds", async () => {
+    const server = new TeamHubTestServer().allowUnhandledRoutes();
+    const sentRevisions: number[] = [];
+    server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          actor: {
+            display_name: "Codex",
+            id: "actor-codex",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          agent_management_id: "agent-codex",
+          configuration_revision: 7,
+          created_by: {
+            display_name: "Jenny",
+            id: "actor-jenny",
+            kind: "human",
+            tenant_id: tenantId,
+          },
+          runtime: { model: "gpt-5.4", placement: { type: "cloud" } },
+          skill_bindings: [],
+        },
+      ],
+      page: { has_more: false },
+    }));
+    server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body }) => {
+        const rev = (body as { expected_configuration_revision: number })
+          .expected_configuration_revision;
+        sentRevisions.push(rev);
+        if (rev < 7) {
+          return teamHubErrorResponse(409, "CONFLICT", "Stale revision");
+        }
+        return {
+          actor: {
+            display_name: (body as { name: string }).name,
+            id: "actor-codex",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          configuration_revision: 8,
+        };
+      },
+    );
+
+    const queryClient = seededRooms();
+    queryClient.setQueryData(tenantAgentsQueryKey(tenantId), {
+      items: [
+        {
+          actor: {
+            display_name: "Codex",
+            id: "actor-codex",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          configuration_revision: 4,
+        },
+      ],
+      page: { has_more: false },
+    });
+
+    const onCancel = vi.fn();
+    function RenameHarness() {
+      const agentRename = useAgentRename(tenantId);
+      return (
+        <NavRowInlineRename
+          avatar={<span />}
+          initialName="Codex"
+          onCancel={onCancel}
+          onCommit={(nextName) =>
+            agentRename.mutateAsync({
+              agentId: "actor-codex",
+              expectedConfigurationRevision: 4,
+              name: nextName,
+            })
+          }
+        />
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
+          <RenameHarness />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Codex v2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // First attempt hits 409 with stale revision 4 and surfaces error while refreshing revision 7.
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Stale revision",
+    );
+    expect(sentRevisions).toEqual([4]);
+    expect(onCancel).not.toHaveBeenCalled();
+
+    // Retrying Enter inside the same input now sends refreshed revision 7 and succeeds.
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onCancel).toHaveBeenCalledOnce());
+    expect(sentRevisions).toEqual([4, 7]);
   });
 });
 
