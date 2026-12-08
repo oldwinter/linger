@@ -117,7 +117,7 @@ describe("SavingsCockpitCard", () => {
     expect(onSelectReferenceModel).toHaveBeenCalledWith("claude-opus-4-1");
   });
 
-  it("shows empty breakdown state when no calls exist yet", () => {
+  it("shows empty breakdown state and 0%/0% offload split when no calls exist yet", () => {
     render(
       <SavingsCockpitCard
         pricingModels={pricingModels}
@@ -128,6 +128,7 @@ describe("SavingsCockpitCard", () => {
           local_offload_ratio_pct: 0,
           total_local_calls: 0,
           total_cloud_calls: 0,
+          total_escalated_calls: 0,
           per_task: [],
         }}
       />,
@@ -136,5 +137,8 @@ describe("SavingsCockpitCard", () => {
     expect(
       screen.getByText(/No model calls recorded yet for this month/i),
     ).toBeInTheDocument();
+    expect(screen.getByText("Local 0%")).toBeInTheDocument();
+    expect(screen.getByText("Cloud 0%")).toBeInTheDocument();
+    expect(screen.queryByText("Cloud 100%")).toBeNull();
   });
 });

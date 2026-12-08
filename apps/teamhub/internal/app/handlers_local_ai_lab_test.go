@@ -186,6 +186,12 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 				"pricing_models": []any{
 					map[string]any{"modelId": "gpt-5", "displayName": "GPT-5", "inputUsdPerMillion": 2.5, "outputUsdPerMillion": 10.0},
 				},
+				"runtime_availability": map[string]any{
+					"local_available":     true,
+					"cloud_available":     true,
+					"airlock_operational": true,
+					"local_engine":        "mlx",
+				},
 			})
 		case "/internal/v1/hybrid-router/savings/reference-model":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -289,6 +295,12 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 			ReferenceModelID string  `json:"referenceModelId"`
 			MonthSavedUSD    float64 `json:"month_saved_usd"`
 		} `json:"savings"`
+		RuntimeAvailability struct {
+			LocalAvailable     bool   `json:"local_available"`
+			CloudAvailable     bool   `json:"cloud_available"`
+			AirlockOperational bool   `json:"airlock_operational"`
+			LocalEngine        string `json:"local_engine"`
+		} `json:"runtime_availability"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &overview); err != nil {
 		t.Fatalf("decode overview: %v", err)
@@ -298,6 +310,9 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 	}
 	if overview.Savings.ReferenceModelID != "gpt-5" || overview.Savings.MonthSavedUSD != 18.42 {
 		t.Fatalf("expected live hybrid-router savings, got %+v", overview.Savings)
+	}
+	if !overview.RuntimeAvailability.LocalAvailable || !overview.RuntimeAvailability.AirlockOperational || overview.RuntimeAvailability.LocalEngine != "mlx" {
+		t.Fatalf("expected forwarded runtime_availability, got %+v", overview.RuntimeAvailability)
 	}
 	if seenAuth != "Bearer secret-token" {
 		t.Fatalf("expected bearer token forwarded to node-services, got %q", seenAuth)

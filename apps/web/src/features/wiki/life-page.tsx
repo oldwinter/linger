@@ -25,7 +25,7 @@ export function LifePage() {
   return (
     <LibrarySubpageShell
       backLabel={t(m.backToProfile)}
-      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki`}
+      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=profile`}
       subtitle={t(m.lifeSubtitle)}
       title={t(m.lifeTitle)}
     >

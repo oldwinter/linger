@@ -198,8 +198,13 @@ describe("PrivacyShieldPopover", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
+    const trigger = screen.getByRole("button", { name: /Privacy Shield/i });
+    expect(trigger).toHaveTextContent("1 pending");
+    fireEvent.click(trigger);
     expect(screen.getByText("Decision required")).toBeInTheDocument();
+    expect(
+      screen.getByText("blocked_category:PRIVATE_KEY"),
+    ).toBeInTheDocument();
 
     fireEvent.click(
       screen.getByRole("button", { name: "Pseudonymize & send" }),

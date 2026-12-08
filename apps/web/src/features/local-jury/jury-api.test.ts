@@ -91,6 +91,20 @@ describe("normalizeVerdictCardForRoom", () => {
     expect(normalized.details_collapsed_by_default).toBe(true);
     expect(normalized.airlock_redacted_count).toBe(3);
   });
+
+  it("preserves per-debate airlock_redacted_count instead of overwriting with cumulative session count", () => {
+    const withZero = normalizeVerdictCardForRoom(
+      makeCard({ airlock_redacted_count: 0 }),
+      27,
+    );
+    expect(withZero.airlock_redacted_count).toBe(0);
+
+    const withTwo = normalizeVerdictCardForRoom(
+      makeCard({ airlock_redacted_count: 2 }),
+      27,
+    );
+    expect(withTwo.airlock_redacted_count).toBe(2);
+  });
 });
 
 describe("createLocalJuryClient", () => {

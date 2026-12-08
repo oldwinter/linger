@@ -48,13 +48,21 @@ describe("surprise me", () => {
     },
   ];
 
-  it("lands on a room and leaves threads out", () => {
-    expect(roomsToSpin(rooms).map(surpriseRoomTitle)).toEqual([
+  it("lands on a room and leaves threads, archived rooms, and left rooms out", () => {
+    const withInactive = [
+      ...rooms,
+      {
+        ...room("archived", "Archived room"),
+        archived_at: "2026-11-02T00:00:00Z",
+      },
+      { ...room("left", "Left room"), participation: "left" as const },
+    ];
+    expect(roomsToSpin(withInactive).map(surpriseRoomTitle)).toEqual([
       "Codex",
       "zeta",
     ]);
-    expect(chooseSurprise(rooms, () => 0)?.id).toBe("codex");
-    expect(chooseSurprise(rooms, () => 0.99)?.id).toBe("zeta");
+    expect(chooseSurprise(withInactive, () => 0)?.id).toBe("codex");
+    expect(chooseSurprise(withInactive, () => 0.99)?.id).toBe("zeta");
     expect(
       chooseSurprise([room("only", "Only thread", "thread")], () => 0),
     ).toBeUndefined();

@@ -34,7 +34,7 @@ export function RememberedPage() {
   return (
     <LibrarySubpageShell
       backLabel={t(m.backToProfile)}
-      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki`}
+      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=profile`}
       subtitle={t(m.rememberedSubtitle)}
       title={t(m.rememberedTitle)}
     >

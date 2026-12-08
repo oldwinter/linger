@@ -159,4 +159,29 @@ describe("MeetingCoachSidebar", () => {
     expect(screen.getByText("Empty category card")).toBeVisible();
     expect(screen.getByText("Hint")).toBeVisible();
   });
+
+  it("formats Unix epoch createdAtMs as wall-clock time while preserving relative mm:ss offsets", () => {
+    const epochMs = Date.UTC(2026, 11, 8, 10, 30, 5);
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={vi.fn()}
+        onToggleQuietMode={vi.fn()}
+        state={{
+          ...sampleCoachState,
+          cards: [
+            sampleCoachState.cards[0]!,
+            {
+              ...sampleCoachState.cards[1]!,
+              id: "card-epoch",
+              createdAtMs: epochMs,
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText("0:12")).toBeVisible();
+    expect(screen.queryByText(/299\d+:\d{2}/)).toBeNull();
+    expect(screen.getByText(/^\d{2}:\d{2}:05$/)).toBeVisible();
+  });
 });

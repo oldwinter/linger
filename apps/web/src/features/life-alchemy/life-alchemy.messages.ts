@@ -99,6 +99,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   distanceOneMonth: "One month ago",
   distanceTwoWeeks: "Two weeks ago",
   distanceEarlier: "{days} days ago",
+  distanceEarlierFallback: "Earlier",
   flashbackSaveToPocket: "Save to Pocket Notes",
   flashbackSaving: "Saving…",
   flashbackSavedToast: "Saved one scrubbed line to today's Pocket Note.",

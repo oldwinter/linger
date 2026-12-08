@@ -51,16 +51,23 @@ export function SavingsCockpitCard({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const tokenUnit = t(m.tokenUnit);
-  const localPct = Math.min(
-    100,
-    Math.max(
-      0,
-      Number.isFinite(snapshot.local_offload_ratio_pct)
-        ? snapshot.local_offload_ratio_pct
-        : 0,
-    ),
-  );
-  const cloudPct = Math.round((100 - localPct) * 10) / 10;
+  const hasTrackedCalls =
+    snapshot.total_local_calls +
+      snapshot.total_cloud_calls +
+      snapshot.total_escalated_calls >
+    0;
+  const localPct = hasTrackedCalls
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          Number.isFinite(snapshot.local_offload_ratio_pct)
+            ? snapshot.local_offload_ratio_pct
+            : 0,
+        ),
+      )
+    : 0;
+  const cloudPct = hasTrackedCalls ? Math.round((100 - localPct) * 10) / 10 : 0;
 
   const activeRows = [...snapshot.per_task]
     .filter((row) => row.localCalls > 0 || row.cloudCalls > 0)
@@ -207,7 +214,7 @@ export function SavingsCockpitCard({
         ) : (
           <div className="overflow-x-auto rounded-xl border border-border">
             <table
-              className="w-full text-left text-xs"
+              className="w-full min-w-[420px] text-left text-xs"
               data-savings-breakdown-table="true"
             >
               <thead className="bg-muted/50 text-[11px] text-app-muted">
@@ -232,7 +239,7 @@ export function SavingsCockpitCard({
                     row.localInputTokens + row.localOutputTokens;
                   return (
                     <tr key={row.taskKind}>
-                      <td className="px-2 py-2 font-medium text-app-ink sm:px-3">
+                      <td className="whitespace-nowrap px-2 py-2 font-medium text-app-ink sm:px-3">
                         {t(workloadLabelMessage(row.taskKind))}
                       </td>
                       <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-app-muted sm:px-3">

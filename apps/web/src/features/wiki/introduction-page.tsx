@@ -162,7 +162,7 @@ export function IntroductionPage() {
   return (
     <LibrarySubpageShell
       backLabel={t(m.backToProfile)}
-      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki`}
+      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=profile`}
       subtitle={t(m.introSubtitle)}
       title={t(m.introTitle)}
     >

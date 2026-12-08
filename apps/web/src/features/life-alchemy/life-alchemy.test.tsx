@@ -578,6 +578,16 @@ describe("LifeAlchemyPage (#05 light)", () => {
       () => ({
         redacted: true,
         sample_preview: false,
+        slow_flashback: {
+          days_ago: Number.NaN,
+          distance_kind: "earlier",
+          excerpt: "Survived missing flashback days",
+          redacted: true,
+          redaction_count: 0,
+          source_date: "2026-10-01",
+          source_kind: "pocket_note",
+          source_ref: "pocket_note:2026-10-01",
+        },
         tickets: [
           {
             id: "t_malformed",
@@ -590,7 +600,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
             stats_json: null,
             highlights: [
               {
-                id: "h1",
+                id: "",
                 source_date: "2026-12-01",
                 source_kind: "future_source",
                 text: "Survived null stats",
@@ -624,5 +634,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
     renderLifeAlchemy(runtime);
     expect(await screen.findByText("Malformed stub")).toBeVisible();
     expect(screen.getByText("Survived null stats")).toBeVisible();
+    expect(screen.getByText("Earlier")).toBeVisible();
+    expect(screen.queryByText(/\{days\}/)).toBeNull();
   });
 });

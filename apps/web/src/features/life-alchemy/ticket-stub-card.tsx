@@ -384,8 +384,14 @@ export function TicketStubCard({
               </p>
             ) : (
               <ul className="mt-2.5 space-y-2.5">
-                {displayHighlights.slice(0, 6).map((item) => (
-                  <li className="life-alchemy-highlight-row" key={item.id}>
+                {displayHighlights.slice(0, 6).map((item, index) => (
+                  <li
+                    className="life-alchemy-highlight-row"
+                    key={
+                      item.id ||
+                      `${item.source_kind}-${item.source_date}-${String(index)}`
+                    }
+                  >
                     <div className="life-alchemy-highlight-meta tabular-nums">
                       <time dateTime={item.source_date}>
                         {item.source_date}

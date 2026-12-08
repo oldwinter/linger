@@ -71,6 +71,9 @@ describe("RememberedPage", () => {
     ).toBeVisible();
     expect(screen.getByText("Now: Prefers a written decision.")).toBeVisible();
     expect(screen.getByText("Before: Prefers async updates.")).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to Profile" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library/wiki?tab=profile");
   });
 
   it("says when this is the first profile", async () => {

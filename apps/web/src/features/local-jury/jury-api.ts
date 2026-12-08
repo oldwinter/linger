@@ -242,9 +242,13 @@ export function normalizeVerdictCardForRoom(
     .filter((div) => div.topic.length > 0);
 
   const redacted =
-    airlockRedactedCount !== undefined
-      ? Math.max(0, Math.round(airlockRedactedCount))
-      : card.airlock_redacted_count;
+    card.airlock_redacted_count !== undefined &&
+    Number.isFinite(card.airlock_redacted_count)
+      ? Math.max(0, Math.round(card.airlock_redacted_count))
+      : airlockRedactedCount !== undefined &&
+          Number.isFinite(airlockRedactedCount)
+        ? Math.max(0, Math.round(airlockRedactedCount))
+        : undefined;
 
   const estimatedKv = Number.isFinite(card.memory_guard.estimated_kv_delta_mib)
     ? Math.max(0, card.memory_guard.estimated_kv_delta_mib)

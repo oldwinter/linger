@@ -73,6 +73,7 @@ export function PrivacyRouterPage({
     null,
   );
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [decisionNotice, setDecisionNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (focusAirlockTick === 0 || activeTab !== "privacy") return;
@@ -157,12 +158,19 @@ export function PrivacyRouterPage({
     queryComputerScope,
   );
 
+  const overview = overviewQuery.data;
+  const pendingDecisionCount = overview?.pending_decisions.length ?? 0;
   const tabs: readonly SegmentedTab<PrivacyRouterTab>[] = [
     { id: "routing", label: t(m.tabRouting) },
-    { id: "privacy", label: t(m.tabPrivacy) },
+    {
+      id: "privacy",
+      label:
+        pendingDecisionCount > 0
+          ? t(m.tabPrivacyPending, { count: pendingDecisionCount })
+          : t(m.tabPrivacy),
+    },
   ];
 
-  const overview = overviewQuery.data;
   const computersHref = activeComputer.tenantId
     ? `/t/${activeComputer.tenantId}/settings/computers`
     : "/settings/computers";
@@ -183,9 +191,13 @@ export function PrivacyRouterPage({
 
   function handleSubmitDecision(decisionId: string, choice: DecisionChoice) {
     setMutationError(null);
+    setDecisionNotice(null);
     submitDecision.mutate(
       { decisionId, choice },
-      { onError: reportMutationError },
+      {
+        onError: reportMutationError,
+        onSuccess: () => setDecisionNotice(t(m.decisionRecordedNotice)),
+      },
     );
   }
 
@@ -232,6 +244,7 @@ export function PrivacyRouterPage({
             <ComputerPicker
               onSelect={(nextId) => {
                 setMutationError(null);
+                setDecisionNotice(null);
                 activeComputer.selectComputer(nextId);
               }}
               options={activeComputer.pickerOptions}
@@ -268,11 +281,15 @@ export function PrivacyRouterPage({
                 />
                 <span>{t(m.shieldBadgeLabel)}</span>
                 <span className="font-mono tabular-nums">
-                  {overview.session_audit.total_masked > 0
-                    ? t(m.shieldActiveCount, {
-                        count: overview.session_audit.total_masked,
+                  {overview.pending_decisions.length > 0
+                    ? t(m.shieldPendingCount, {
+                        count: overview.pending_decisions.length,
                       })
-                    : t(m.shieldClean)}
+                    : overview.session_audit.total_masked > 0
+                      ? t(m.shieldActiveCount, {
+                          count: overview.session_audit.total_masked,
+                        })
+                      : t(m.shieldClean)}
                 </span>
               </StatusPill>
             </button>
@@ -283,6 +300,7 @@ export function PrivacyRouterPage({
             loading={overviewQuery.isFetching}
             onClick={() => {
               setMutationError(null);
+              setDecisionNotice(null);
               void overviewQuery.refetch();
             }}
             size="compact"
@@ -418,6 +436,7 @@ export function PrivacyRouterPage({
                   tabIndex={-1}
                 >
                   <PrivacyAirlockSettingsPanel
+                    decisionNotice={decisionNotice}
                     glossary={overview.glossary}
                     isPurging={purgeSession.isPending}
                     isSubmittingDecision={submitDecision.isPending}

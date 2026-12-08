@@ -679,9 +679,13 @@ export function VoiceFocusSurface({
         >
           <div className="flex w-full flex-col items-center gap-4 px-5 py-3">
             <NameTheVoicesLink
+              onOpen={pip ? focusMainWindowFromVoicePip : undefined}
               show={!idle && voicesInTranscript(visibleItems).length > 0}
             />
-            <SeeItLargeLink show={!idle} />
+            <SeeItLargeLink
+              onOpen={pip ? focusMainWindowFromVoicePip : undefined}
+              show={!idle}
+            />
             <div
               aria-label={t(m.transcript)}
               aria-live="polite"
@@ -1116,19 +1120,26 @@ const speakerColors = [
   "text-lichen-700",
 ];
 
-function NameTheVoicesLink({ show }: { show: boolean }) {
+function NameTheVoicesLink({
+  onOpen,
+  show,
+}: {
+  onOpen?: () => void;
+  show: boolean;
+}) {
   const inside = useInRouterContext();
   if (!show || !inside) return null;
-  return <NameTheVoicesRouteLink />;
+  return <NameTheVoicesRouteLink onOpen={onOpen} />;
 }
 
-function NameTheVoicesRouteLink() {
+function NameTheVoicesRouteLink({ onOpen }: { onOpen?: () => void }) {
   const t = useT();
   const tenantId = useParams().tenantId;
   if (!tenantId) return null;
   return (
     <Link
       className="self-start text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+      onClick={onOpen}
       to={`/t/${encodeURIComponent(tenantId)}/voices`}
     >
       {t(m.nameTheVoices)}
@@ -1136,19 +1147,26 @@ function NameTheVoicesRouteLink() {
   );
 }
 
-function SeeItLargeLink({ show }: { show: boolean }) {
+function SeeItLargeLink({
+  onOpen,
+  show,
+}: {
+  onOpen?: () => void;
+  show: boolean;
+}) {
   const inside = useInRouterContext();
   if (!show || !inside) return null;
-  return <SeeItLargeRouteLink />;
+  return <SeeItLargeRouteLink onOpen={onOpen} />;
 }
 
-function SeeItLargeRouteLink() {
+function SeeItLargeRouteLink({ onOpen }: { onOpen?: () => void }) {
   const t = useT();
   const tenantId = useParams().tenantId;
   if (!tenantId) return null;
   return (
     <Link
       className="self-start text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+      onClick={onOpen}
       to={hearingPath(tenantId)}
     >
       {t(m.seeItLarge)}
