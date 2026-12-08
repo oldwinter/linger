@@ -5,6 +5,7 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,11 +20,22 @@ import (
 )
 
 const (
-	antigravitySeedFileLimit  = 4 << 20
-	antigravityAuthSourceFile = ".linger-auth-source.sha256"
-	antigravityOAuthTokenFile = "antigravity-oauth-token" //nolint:gosec // filename constant, not a credential
-	antigravitySettingsFile   = "settings.json"
+	antigravitySeedFileLimit      = 4 << 20
+	antigravityAuthSourceFile     = ".linger-auth-source.sha256"
+	antigravityOAuthTokenFile     = "antigravity-oauth-token" //nolint:gosec // filename constant, not a credential
+	antigravitySettingsFile       = "settings.json"
+	antigravityInstallationIDFile = "installation_id"
+
+	// FailureCodeRuntimeHomeUnwritable classifies failures where an isolated
+	// Runtime home directory or required startup file (such as installation_id)
+	// cannot be created or verified due to permissions or unsafe path types.
+	FailureCodeRuntimeHomeUnwritable = "runtime_home_unwritable"
 )
+
+// ErrRuntimeHomeUnwritable indicates that an isolated Runtime home could not
+// be prepared for launch because a required directory or file is unwritable or
+// unsafe (for example a symlink or EPERM under sandbox restrictions).
+var ErrRuntimeHomeUnwritable = errors.New(FailureCodeRuntimeHomeUnwritable)
 
 var antigravitySeedFiles = []string{
 	antigravityOAuthTokenFile,
@@ -138,7 +150,7 @@ func PrepareAntigravityRuntimeHome(
 	appDataDir := AntigravityAppDataDir(home.Path)
 	for _, dir := range []string{home.Path, geminiDir, appDataDir} {
 		if err := privatefs.EnsureDir(dir); err != nil {
-			return nil, err
+			return nil, wrapRuntimeHomeUnwritable("prepare Antigravity directory", err)
 		}
 	}
 
@@ -203,6 +215,9 @@ func PrepareAntigravityRuntimeHome(
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
 		return nil, err
 	}
+	if err := ensureAntigravityInstallationID(homeRoot, appDataRel); err != nil {
+		return nil, err
+	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -253,10 +268,10 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 			data = sanitizeAntigravitySettings(data)
 		}
 		if err := privatefs.WriteFile(filepath.Join(appDataDir, name), data, true); err != nil {
-			return err
+			return wrapRuntimeHomeUnwritable("write Antigravity seed file "+name, err)
 		}
 	}
-	return nil
+	return ensureAntigravityInstallationIDAtDir(appDataDir)
 }
 
 // AntigravityAuthFingerprint hashes the presence and content of the user's
@@ -429,4 +444,83 @@ func reconcileAntigravitySettings(homeRoot *os.Root, appDataRel string, source [
 		return err
 	}
 	return replaceProjectionFile(homeRoot, settingsRel, sanitized)
+}
+
+func wrapRuntimeHomeUnwritable(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrRuntimeHomeUnwritable) {
+		return err
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Errorf("%w: %s: %w", ErrRuntimeHomeUnwritable, action, err)
+	}
+	return err
+}
+
+func newAntigravityInstallationID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate Antigravity installation_id: %w", err)
+	}
+	// RFC 4122 version 4, variant 10xx.
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16]), nil
+}
+
+// ensureAntigravityInstallationID pre-creates gemini/antigravity-cli/installation_id
+// inside the isolated Runtime home before launching `agy acp`. Read-only sweep
+// runs execute under a strict OS sandbox where runtimeHome is read-only; if
+// installation_id is missing, the Antigravity language server fails with EPERM.
+// An existing non-empty regular file is preserved untouched without retiring
+// any parked resident.
+func ensureAntigravityInstallationID(homeRoot *os.Root, appDataRel string) error {
+	rel := filepath.Join(appDataRel, antigravityInstallationIDFile)
+	info, err := homeRoot.Lstat(rel)
+	switch {
+	case err == nil:
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: Antigravity %s must be a regular file", ErrRuntimeHomeUnwritable, antigravityInstallationIDFile)
+		}
+		if info.Size() > 0 {
+			return nil
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%w: stat Antigravity %s: %w", ErrRuntimeHomeUnwritable, antigravityInstallationIDFile, err)
+	}
+	id, err := newAntigravityInstallationID()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRuntimeHomeUnwritable, err)
+	}
+	if err := replaceProjectionFile(homeRoot, rel, []byte(id)); err != nil {
+		return fmt.Errorf("%w: write Antigravity %s: %w", ErrRuntimeHomeUnwritable, antigravityInstallationIDFile, err)
+	}
+	return nil
+}
+
+func ensureAntigravityInstallationIDAtDir(appDataDir string) error {
+	target := filepath.Join(appDataDir, antigravityInstallationIDFile)
+	info, err := os.Lstat(target)
+	switch {
+	case err == nil:
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: Antigravity %s must be a regular file", ErrRuntimeHomeUnwritable, antigravityInstallationIDFile)
+		}
+		if info.Size() > 0 {
+			return nil
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%w: stat Antigravity %s: %w", ErrRuntimeHomeUnwritable, antigravityInstallationIDFile, err)
+	}
+	id, err := newAntigravityInstallationID()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRuntimeHomeUnwritable, err)
+	}
+	if err := privatefs.WriteFile(target, []byte(id), false); err != nil {
+		return fmt.Errorf("%w: write Antigravity %s: %w", ErrRuntimeHomeUnwritable, antigravityInstallationIDFile, err)
+	}
+	return nil
 }
