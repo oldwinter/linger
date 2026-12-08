@@ -816,11 +816,13 @@ func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, delivery
 		return "", err
 	}
 	created, err := messagecreation.Create(ctx, queries, messagecreation.Draft{
-		TenantID: ep.TenantID,
-		RoomID:   *ep.TargetRoomID,
-		Author:   author,
-		Content:  content,
-		Kind:     kind,
+		TenantID:        ep.TenantID,
+		RoomID:          *ep.TargetRoomID,
+		Author:          author,
+		Content:         content,
+		Kind:            kind,
+		DeliveryMode:    "queue",
+		ExternalTrigger: true,
 	})
 	if err != nil {
 		return "", err
