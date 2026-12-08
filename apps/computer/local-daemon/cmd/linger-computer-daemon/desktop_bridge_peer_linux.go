@@ -32,7 +32,8 @@ func verifyDesktopPeerUID(conn net.Conn) error {
 	if sockErr != nil {
 		return fmt.Errorf("read desktop bridge SO_PEERCRED: %w", sockErr)
 	}
-	if cred == nil || int(cred.Uid) != os.Geteuid() {
+	expectedEUID := os.Geteuid()
+	if cred == nil || expectedEUID < 0 || uint64(cred.Uid) != uint64(expectedEUID) {
 		return errors.New("desktop bridge peer UID does not match current user")
 	}
 	return nil
