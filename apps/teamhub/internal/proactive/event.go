@@ -205,12 +205,13 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 	if reminders := s.reminderService(); reminders != nil {
 		if key, ok := matchableSubscriptionKey(event); ok {
 			triggered, err := reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
-				TenantID:     owner.TenantID,
-				OwnerActorID: owner.ActorID,
-				Source:       string(key.SourceType),
-				Key:          key.NormalizedKey,
-				EventKind:    event.Kind,
-				Summary:      event.Summary,
+				TenantID:          owner.TenantID,
+				OwnerActorID:      owner.ActorID,
+				Source:            string(key.SourceType),
+				Key:               key.NormalizedKey,
+				EventKind:         event.Kind,
+				Summary:           event.Summary,
+				WebhookEndpointID: event.WebhookEndpointID,
 			})
 			if err != nil {
 				return FastRouteOutcome{}, err
@@ -267,12 +268,13 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	if reminders := s.reminderService(); reminders != nil {
 		if key, ok := matchableSubscriptionKey(event); ok {
 			triggered, waitErr := reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
-				TenantID:     owner.TenantID,
-				OwnerActorID: owner.ActorID,
-				Source:       string(key.SourceType),
-				Key:          key.NormalizedKey,
-				EventKind:    event.Kind,
-				Summary:      event.Summary,
+				TenantID:          owner.TenantID,
+				OwnerActorID:      owner.ActorID,
+				Source:            string(key.SourceType),
+				Key:               key.NormalizedKey,
+				EventKind:         event.Kind,
+				Summary:           event.Summary,
+				WebhookEndpointID: event.WebhookEndpointID,
 			})
 			if waitErr != nil {
 				return Outcome{}, waitErr
@@ -439,7 +441,7 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 	}
 	if err := reminder.EnqueueTx(ctx, tx, reminder.Wake{
 		Grant: event.Grant, ComputerID: event.ComputerID, WebhookEndpointID: event.WebhookEndpointID, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String,
-		Author: human, Agent: agent, Body: body, DeliverAt: deliverAt, Urgent: urgent,
+		Author: human, Agent: agent, Body: body, DeliverAt: deliverAt, Urgent: urgent, ExternalTrigger: true,
 	}); err != nil {
 		return err
 	}
