@@ -173,8 +173,78 @@ type Policy struct {
 	// OperationTemp, and in default mode Workspace / isolated RuntimeHome).
 	WritablePaths []string
 	// DeniedPaths are host credential files or directories completely blocked
-	// from both read and write access (e.g., ~/.ssh, ~/.aws, ~/.gnupg).
+	// from both read and write access (e.g., ~/.ssh, ~/.aws, ~/.gnupg,
+	// desktop-bridge.token).
 	DeniedPaths []string
+	// DeniedUnixSockets are Unix domain socket paths (such as the Desktop <->
+	// Daemon desktop-bridge.sock) that sandboxed child processes must never
+	// connect to, bind, read, or write.
+	DeniedUnixSockets []string
+}
+
+const (
+	desktopBridgeSocketFileName = "desktop-bridge.sock"
+	desktopBridgeTokenFileName  = "desktop-bridge.token"
+)
+
+// DesktopBridgeDeniedPaths returns the filesystem paths and Unix domain socket
+// paths that must be blocked in a sandbox Policy so Runtime subprocesses
+// cannot read desktop-bridge.token or connect to desktop-bridge.sock.
+func DesktopBridgeDeniedPaths(stateDir, socketPath string) (deniedPaths []string, deniedUnixSockets []string) {
+	addUnique := func(dst *[]string, raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") || !filepath.IsAbs(trimmed) {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if clean == filepath.Dir(clean) {
+			return
+		}
+		if !slices.Contains(*dst, clean) {
+			*dst = append(*dst, clean)
+		}
+	}
+
+	if cleanSock, ok := sanitizeSensitiveBaseDir(socketPath); ok {
+		addUnique(&deniedUnixSockets, cleanSock)
+		addUnique(&deniedPaths, cleanSock)
+		sockDir := filepath.Dir(cleanSock)
+		addUnique(&deniedPaths, filepath.Join(sockDir, desktopBridgeTokenFileName))
+		base := filepath.Base(sockDir)
+		if strings.HasPrefix(base, "lx-db-") || strings.HasPrefix(base, ".lx-db-") {
+			addUnique(&deniedPaths, sockDir)
+		}
+	}
+
+	if cleanState, ok := sanitizeSensitiveBaseDir(stateDir); ok {
+		colocatedSock := filepath.Join(cleanState, desktopBridgeSocketFileName)
+		addUnique(&deniedUnixSockets, colocatedSock)
+		addUnique(&deniedPaths, colocatedSock)
+		addUnique(&deniedPaths, filepath.Join(cleanState, desktopBridgeTokenFileName))
+	}
+
+	return deniedPaths, deniedUnixSockets
+}
+
+// WithDesktopBridgeIsolation returns a copy of Policy with Desktop control
+// bridge socket and handshake token paths added to DeniedPaths and
+// DeniedUnixSockets.
+func (p Policy) WithDesktopBridgeIsolation(stateDir, socketPath string) Policy {
+	bridgeDeniedPaths, bridgeDeniedSockets := DesktopBridgeDeniedPaths(stateDir, socketPath)
+	out := p
+	out.DeniedPaths = slices.Clone(p.DeniedPaths)
+	out.DeniedUnixSockets = slices.Clone(p.DeniedUnixSockets)
+	for _, path := range bridgeDeniedPaths {
+		if !slices.Contains(out.DeniedPaths, path) {
+			out.DeniedPaths = append(out.DeniedPaths, path)
+		}
+	}
+	for _, sock := range bridgeDeniedSockets {
+		if !slices.Contains(out.DeniedUnixSockets, sock) {
+			out.DeniedUnixSockets = append(out.DeniedUnixSockets, sock)
+		}
+	}
+	return out
 }
 
 // DefaultSensitivePaths returns the standard host credential directories and
@@ -334,6 +404,9 @@ func (p Policy) Validate() error {
 		return err
 	}
 	if err := checkList("denied_paths", p.DeniedPaths); err != nil {
+		return err
+	}
+	if err := checkList("denied_unix_sockets", p.DeniedUnixSockets); err != nil {
 		return err
 	}
 	return nil
