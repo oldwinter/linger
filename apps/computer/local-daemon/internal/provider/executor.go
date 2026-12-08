@@ -777,7 +777,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if environment == nil {
 			environment = make(map[string]string)
 		}
-		for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		// Route GOTMPDIR into OperationTemp too so killed Go build/test
+		// subprocesses cannot leak go-build* trees in shared /tmp.
+		for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
 			environment[key] = operationTemp.Path
 		}
 	}

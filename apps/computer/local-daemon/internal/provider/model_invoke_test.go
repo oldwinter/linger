@@ -256,7 +256,7 @@ func TestModelInvokerRunsCodexInATemporaryDirectoryWithPromptOnStdin(t *testing.
 				return fmt.Errorf("environment leaks %s", key)
 			}
 		}
-		for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
 			if environment[key] != scratchDir || filepath.Base(scratchDir) != "tmp" {
 				return fmt.Errorf("%s = %s", key, environment[key])
 			}

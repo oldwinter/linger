@@ -303,7 +303,7 @@ func TestExecutorOwnsOperationTempDirectoryUntilProviderCleanup(t *testing.T) {
 		TempBase: base,
 		NewBackend: func(_ string, config native.Profile) (native.Runtime, error) {
 			temp := config.Env["TMPDIR"]
-			if temp == "" || config.Env["TMP"] != temp || config.Env["TEMP"] != temp {
+			if temp == "" || config.Env["TMP"] != temp || config.Env["TEMP"] != temp || config.Env["GOTMPDIR"] != temp {
 				return nil, errors.New("Operation temp environment is inconsistent")
 			}
 			configured <- temp
