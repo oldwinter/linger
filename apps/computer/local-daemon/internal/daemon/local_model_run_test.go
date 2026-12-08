@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -835,4 +836,272 @@ func TestApplyLocalModelPiProfileResolvesQwen4ThinkingLevel(t *testing.T) {
 			t.Fatalf("resolveLocalPiThinkingLevel(%q) = %q, want %q", requested, got, want)
 		}
 	}
+}
+
+type disconnectBlockingLocalModels struct {
+	*fakeLocalModels
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (b *disconnectBlockingLocalModels) EnsureLoaded(ctx context.Context, piModel string) error {
+	if b.entered != nil {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+	}
+	if b.release != nil {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return b.fakeLocalModels.EnsureLoaded(ctx, piModel)
+}
+
+func TestPiRunPreservesLocalModelFeaturesAcrossTransientDisconnect(t *testing.T) {
+	newStartStream := func(features []string, opID string) *fakeStream {
+		payload := mustJSON(map[string]any{
+			"kind": "run.start", "runtime": map[string]any{"type": "pi"},
+			"input": map[string]any{"type": "text", "text": "hello"},
+		})
+		return &fakeStream{commands: []protocol.Command{
+			{Type: "runner.welcome", ConnectionEpoch: 9, ServiceFeatures: features},
+			{Type: protocol.CommandRegistrationSnapshot, CommandID: "registration-snapshot-1", ConnectionEpoch: 9,
+				Payload: mustJSON([]transport.RuntimeRegistration{{
+					RegistrationID: "reg-1",
+					Observation: transport.RegistrationObservation{
+						TenantID: "tenant-1", OwnerActorID: "owner-1", ProviderType: "pi",
+						Status: "online", Revision: 1, Capabilities: []string{"turn"},
+					},
+				}})},
+			{Type: protocol.CommandOperationStart, CommandID: "cmd-" + opID,
+				ProtocolVersion: "1.2", TenantID: "tenant-1", RunnerID: "computer-1", RegistrationID: "reg-1", AssignmentRevision: 1,
+				AgentID: "agent-1", OperationID: opID, ConnectionEpoch: 9, Payload: payload,
+				RunnerRevision: 1, Generation: 1, ExecutionLeaseID: "lease-1", WorkspaceGrantID: "grant-1", RuntimeType: "pi",
+				ExecutionContextKey: "context-1", RuntimeInstanceID: "runtime-1", ContextViewRef: testContextViewRef,
+			},
+		}}
+	}
+
+	countEvents := func(events []protocol.Event) (loadingCount int, terminal protocol.Event) {
+		for _, ev := range events {
+			if ev.Type == protocol.EventOperationFailed || ev.Type == protocol.EventOperationCompleted {
+				terminal = ev
+			}
+			if isLoadingLocalModelStatusEvent(ev) {
+				loadingCount++
+			}
+		}
+		return loadingCount, terminal
+	}
+
+	waitForTerminal := func(t *testing.T, stream *fakeStream) (int, protocol.Event) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			loadingCount, terminal := countEvents(stream.snapshotEvents())
+			if terminal.Type != "" {
+				return loadingCount, terminal
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for terminal event; events=%+v", stream.snapshotEvents())
+		return 0, protocol.Event{}
+	}
+
+	allFeatures := []string{
+		serviceFeatureLocalModels,
+		serviceFeatureLocalModelUnavailable,
+		serviceFeatureLocalModelLoadingStatus,
+	}
+
+	t.Run("disconnect_before_local_model_prepare_keeps_loading_and_unavailable", func(t *testing.T) {
+		device, err := transport.GenerateIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := newStartStream(allFeatures, "op-race-before-prepare")
+		bindRelease := make(chan struct{})
+		binder := newBlockingBinder("op-race-before-prepare", bindRelease)
+		library := &fakeLocalModels{
+			standby:   map[string]bool{localRunModel: true},
+			ensureErr: &localmodels.LocalModelLoadError{Code: "LOAD_NO_ROOM", ModelID: "qwen3-4b:Q4_K_M"},
+		}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-1",
+			OperationResolver: localModelOperationResolver{},
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{value: device},
+			LocalModels:       library,
+			Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+				return nil, errors.New("the Runtime must not start")
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.daemonID = device.DaemonID
+		d.localTools = binder
+		d.openMCPProxies = func(context.Context, json.RawMessage, mcpproxy.OperationIdentity) (*mcpproxy.Set, error) {
+			return &mcpproxy.Set{}, nil
+		}
+
+		// runConnection finishes with io.EOF and clearDiagnosticsStream resets
+		// both atomic flags to false while startAcceptedOperation is still
+		// blocked inside MCP preparation.
+		if err := d.runConnection(context.Background(), device); !errors.Is(err, io.EOF) {
+			t.Fatalf("runConnection error = %v, want EOF", err)
+		}
+		awaitBound(t, binder)
+		if d.localModelLoadingStatus.Load() || d.localModelUnavailable.Load() {
+			t.Fatalf("expected clearDiagnosticsStream to clear flags: loading=%v unavailable=%v",
+				d.localModelLoadingStatus.Load(), d.localModelUnavailable.Load())
+		}
+		// Keep stream attached so post-EOF emitted events are observable.
+		d.connectionMu.Lock()
+		d.operationStream = stream
+		d.connectionMu.Unlock()
+		close(bindRelease)
+
+		loadingCount, terminal := waitForTerminal(t, stream)
+		d.WaitForOperations()
+		if loadingCount != 1 {
+			t.Fatalf("loading_local_model event count = %d, want 1", loadingCount)
+		}
+		var failed struct {
+			Failure provider.RuntimeExecutionFailure `json:"failure"`
+		}
+		if err := json.Unmarshal(terminal.Payload, &failed); err != nil {
+			t.Fatal(err)
+		}
+		if failed.Failure.Code != "local_model_unavailable" {
+			t.Fatalf("failure.code = %q, want local_model_unavailable", failed.Failure.Code)
+		}
+	})
+
+	t.Run("disconnect_during_ensure_loaded_preserves_local_model_unavailable_without_duplicate_loading", func(t *testing.T) {
+		device, err := transport.GenerateIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := newStartStream(allFeatures, "op-race-during-load")
+		loadEntered := make(chan struct{}, 1)
+		loadRelease := make(chan struct{})
+		library := &disconnectBlockingLocalModels{
+			fakeLocalModels: &fakeLocalModels{
+				standby:   map[string]bool{localRunModel: true},
+				ensureErr: &localmodels.LocalModelLoadError{Code: "LOAD_NO_ROOM", ModelID: "qwen3-4b:Q4_K_M"},
+			},
+			entered: loadEntered,
+			release: loadRelease,
+		}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-1",
+			OperationResolver: localModelOperationResolver{},
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{value: device},
+			LocalModels:       library,
+			Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+				return nil, errors.New("the Runtime must not start")
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.daemonID = device.DaemonID
+
+		if err := d.runConnection(context.Background(), device); !errors.Is(err, io.EOF) {
+			t.Fatalf("runConnection error = %v, want EOF", err)
+		}
+		select {
+		case <-loadEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("EnsureLoaded was not reached")
+		}
+		if d.localModelLoadingStatus.Load() || d.localModelUnavailable.Load() {
+			t.Fatalf("expected clearDiagnosticsStream to clear flags: loading=%v unavailable=%v",
+				d.localModelLoadingStatus.Load(), d.localModelUnavailable.Load())
+		}
+		d.connectionMu.Lock()
+		d.operationStream = stream
+		d.connectionMu.Unlock()
+		close(loadRelease)
+
+		loadingCount, terminal := waitForTerminal(t, stream)
+		d.WaitForOperations()
+		if loadingCount != 1 {
+			t.Fatalf("loading_local_model event count = %d, want 1", loadingCount)
+		}
+		var failed struct {
+			Failure provider.RuntimeExecutionFailure `json:"failure"`
+		}
+		if err := json.Unmarshal(terminal.Payload, &failed); err != nil {
+			t.Fatal(err)
+		}
+		if failed.Failure.Code != "local_model_unavailable" {
+			t.Fatalf("failure.code = %q, want local_model_unavailable", failed.Failure.Code)
+		}
+	})
+
+	t.Run("accept_time_false_flags_not_upgraded_mid_operation", func(t *testing.T) {
+		device, err := transport.GenerateIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := newStartStream([]string{serviceFeatureLocalModels}, "op-race-false-snap")
+		bindRelease := make(chan struct{})
+		binder := newBlockingBinder("op-race-false-snap", bindRelease)
+		library := &fakeLocalModels{
+			standby:   map[string]bool{localRunModel: true},
+			ensureErr: &localmodels.LocalModelLoadError{Code: "LOAD_NO_ROOM", ModelID: "qwen3-4b:Q4_K_M"},
+		}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-1",
+			OperationResolver: localModelOperationResolver{},
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{value: device},
+			LocalModels:       library,
+			Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+				return nil, errors.New("the Runtime must not start")
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.daemonID = device.DaemonID
+		d.localTools = binder
+		d.openMCPProxies = func(context.Context, json.RawMessage, mcpproxy.OperationIdentity) (*mcpproxy.Set, error) {
+			return &mcpproxy.Set{}, nil
+		}
+
+		if err := d.runConnection(context.Background(), device); !errors.Is(err, io.EOF) {
+			t.Fatalf("runConnection error = %v, want EOF", err)
+		}
+		awaitBound(t, binder)
+		// Simulate a later reconnect advertising both flags after acceptance.
+		d.localModelLoadingStatus.Store(true)
+		d.localModelUnavailable.Store(true)
+		d.connectionMu.Lock()
+		d.operationStream = stream
+		d.connectionMu.Unlock()
+		close(bindRelease)
+
+		loadingCount, terminal := waitForTerminal(t, stream)
+		d.WaitForOperations()
+		if loadingCount != 0 {
+			t.Fatalf("loading_local_model event count = %d, want 0", loadingCount)
+		}
+		var failed struct {
+			Failure provider.RuntimeExecutionFailure `json:"failure"`
+		}
+		if err := json.Unmarshal(terminal.Payload, &failed); err != nil {
+			t.Fatal(err)
+		}
+		if failed.Failure.Code != "model_unavailable" {
+			t.Fatalf("failure.code = %q, want model_unavailable", failed.Failure.Code)
+		}
+	})
 }

@@ -266,6 +266,16 @@ func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string
 	if d.localModels == nil || runtimeType != "pi" || model == "" {
 		return "", nil
 	}
+	snap, hasSnap := acceptedLocalModelFeaturesFromContext(ctx)
+	if hasSnap && snap.loadingStatus && snap.emit != nil && snap.loadingEmitted != nil &&
+		!snap.loadingEmitted.Load() && d.willLoadLocalModel(runtimeType, model) &&
+		snap.loadingEmitted.CompareAndSwap(false, true) {
+		_ = snap.emit(ctx, protocol.Event{
+			Type:    protocol.EventOperationEvent,
+			SentAt:  time.Now().UTC(),
+			Payload: mustJSON(map[string]any{"type": "status.changed", "status": "queued", "stage": "loading_local_model"}),
+		})
+	}
 	err := d.localModels.EnsureLoaded(ctx, model)
 	if err == nil || ctx.Err() != nil {
 		return "", err
@@ -275,7 +285,11 @@ func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string
 		return "", err
 	}
 	slog.Warn("runner.local_model.unavailable", "runtime_type", runtimeType, "model", loadErr.ModelID, "code", loadErr.Code)
-	if d.localModelUnavailable.Load() {
+	unavailableSupported := d.localModelUnavailable.Load()
+	if hasSnap {
+		unavailableSupported = snap.unavailable
+	}
+	if unavailableSupported {
 		return "local_model_unavailable", err
 	}
 	return "model_unavailable", err
