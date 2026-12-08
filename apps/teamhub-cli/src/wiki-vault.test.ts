@@ -167,14 +167,19 @@ describe("wiki-vault Obsidian & frontmatter helpers", () => {
     const fakeKey = "sk" + "-proj-" + "Ab3d9Z".repeat(5);
     const fakeCtx = "cli" + "_ctx_" + "xY9z0A".repeat(7);
     const fakeGh = "ghp" + "_" + "aB1cD2eF3gH4iJ5kL6mN7oP8";
+    const fakeAgent = "th" + "_agent_" + "K9mN8pQ7rS6tU5vW4xY3";
+    const fakeDbUrl =
+      "postgres://" + "admin:" + "syntheticPass99" + "@10.0.1.5:5432/prod";
     const findings = scanTextForPotentialSecrets(
       "topics/notes.md",
-      `# Notes\nkey=${fakeKey}\nctx=${fakeCtx}\ngh=${fakeGh}\n`,
+      `# Notes\nkey=${fakeKey}\nctx=${fakeCtx}\ngh=${fakeGh}\nagent=${fakeAgent}\ndb=${fakeDbUrl}\n`,
     );
-    expect(findings.length).toBeGreaterThanOrEqual(3);
+    expect(findings.length).toBeGreaterThanOrEqual(5);
     const serialized = JSON.stringify(findings);
     expect(serialized).not.toContain(fakeKey);
     expect(serialized).not.toContain(fakeCtx);
     expect(serialized).not.toContain(fakeGh);
+    expect(serialized).not.toContain(fakeAgent);
+    expect(serialized).not.toContain("syntheticPass99");
   });
 });

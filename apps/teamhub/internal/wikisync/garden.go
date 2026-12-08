@@ -1,3 +1,6 @@
+// Package wikisync handles Personal Wiki vault synchronization (Git/Obsidian
+// frontmatter and link conversion) and sanitized public Knowledge Garden
+// export with fail-closed secret scanning.
 package wikisync
 
 import (
@@ -18,7 +21,9 @@ type SecretFinding = agentpackage.SecretFinding
 type GardenLinkFormat string
 
 const (
+	// GardenLinkFormatMarkdown rewrites internal links as standard relative Markdown links.
 	GardenLinkFormatMarkdown GardenLinkFormat = "markdown"
+	// GardenLinkFormatObsidian rewrites internal links as Obsidian [[slug|alias]] wikilinks.
 	GardenLinkFormatObsidian GardenLinkFormat = "obsidian"
 )
 
@@ -114,15 +119,28 @@ var (
 	// Internal LingerX/TeamHub entity IDs.
 	internalIDPattern = regexp.MustCompile(`\b(?:room|actor_anotherme|actor|document_version|document_revision|document|workitem|tenant|thread|message|wiki|capture_session)_[a-f0-9]{12,}\b|\braw_[a-f0-9]{16}_[a-f0-9]{16}\b`)
 
+	// Private intranet URLs (loopback, RFC1918, CGNAT/Tailscale, link-local, or private intranet TLDs).
+	privateIntranetURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|ssh|ftps?|sftp|redis|rediss|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|amqps?)://(?:(?:localhost|\[::1\]|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intranet|home\.arpa))(?::\d{1,5})?(?:/[^\s<>)\]"'` + "`" + `]*)?`)
+
+	// Bare private IPv4 addresses (RFC1918, CGNAT/Tailscale, link-local) with optional :port.
+	barePrivateIPv4Pattern = regexp.MustCompile(`(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})(?::\d{1,5})?`)
+
 	// Personal email addresses.
 	emailPattern = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
 
 	// International or formatted phone numbers (guards against ISO dates & versions).
 	phonePattern = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}|\(\d{3}\)\s*\d{3}[\s.-]\d{4})`)
 
-	// Private contact links (Markdown and Obsidian WikiLink forms).
-	mdContactLinkPattern       = regexp.MustCompile(`\[([^\]]+)\]\((?:\.\./|\./|/)?contacts/[a-z0-9._/-]+\.md(?:#[^)\s]+)?\)`)
-	obsidianContactLinkPattern = regexp.MustCompile(`\[\[(?:contacts/)([a-z0-9._/-]+)(?:#[^|\]]+)?(?:\|([^\]]+))?\]\]`)
+	// Mainland China 11-digit mobile numbers (plain or grouped with spaces/dashes).
+	cnMobilePhonePattern = regexp.MustCompile(`1[3-9]\d(?:[\s-]\d{4}[\s-]\d{4}|\d{8})`)
+
+	// Private contact and client links (Markdown and Obsidian WikiLink forms).
+	mdContactLinkPattern       = regexp.MustCompile(`\[([^\]]+)\]\((?:\.\./|\./|/)?(?:contacts|clients)/[a-z0-9._/-]+\.md(?:#[^)\s]+)?\)`)
+	obsidianContactLinkPattern = regexp.MustCompile(`\[\[(?:contacts|clients)/([a-z0-9._/-]+)(?:#[^|\]]+)?(?:\|([^\]]+))?\]\]`)
+
+	// Private session/chat transcript links (Markdown and Obsidian WikiLink forms).
+	mdSessionLinkPattern       = regexp.MustCompile(`\[([^\]]+)\]\((?:\.\./|\./|/)?sessions/[a-z0-9._/-]+\.md(?:#[^)\s]+)?\)`)
+	obsidianSessionLinkPattern = regexp.MustCompile(`\[\[sessions/([a-z0-9._/-]+)(?:#[^|\]]+)?(?:\|([^\]]+))?\]\]`)
 
 	// Internal non-contact relative Wiki links.
 	mdRelativeWikiLinkPattern = regexp.MustCompile(`\[([^\]]+)\]\(((?:\.\./|\./)?(?:[a-z0-9._-]+/)*[a-z0-9._-]+\.md(?:#[^)\s]+)?)\)`)
@@ -256,7 +274,7 @@ func SanitizeForGarden(input GardenExportInput) GardenExportResult {
 		return segment
 	})
 
-	// 3. Redact private emails, phone numbers, and internal entity IDs everywhere.
+	// 3. Redact private emails, phone numbers, internal entity IDs, and intranet addresses everywhere.
 	body = emailPattern.ReplaceAllStringFunc(body, func(match string) string {
 		lower := strings.ToLower(match)
 		if strings.HasSuffix(lower, "@example.com") ||
@@ -273,13 +291,20 @@ func SanitizeForGarden(input GardenExportInput) GardenExportResult {
 		counts["phone_numbers"]++
 		return "[redacted-phone]"
 	})
+	body = redactChineseMobileNumbers(body, counts)
 
 	body = internalIDPattern.ReplaceAllStringFunc(body, func(_ string) string {
 		counts["internal_ids"]++
 		return "[redacted-id]"
 	})
 
-	// 4. Anonymize or delink private contact references.
+	body = privateIntranetURLPattern.ReplaceAllStringFunc(body, func(_ string) string {
+		counts["internal_addresses"]++
+		return "[redacted-internal-address]"
+	})
+	body = redactBarePrivateIPv4(body, counts)
+
+	// 4. Anonymize or delink private contact, client, and session references.
 	body = replaceOutsideCodeFences(body, func(segment string) string {
 		segment = mdContactLinkPattern.ReplaceAllStringFunc(segment, func(match string) string {
 			counts["private_contacts"]++
@@ -302,6 +327,14 @@ func SanitizeForGarden(input GardenExportInput) GardenExportResult {
 				return strings.TrimSpace(sub[2])
 			}
 			return "[redacted-contact]"
+		})
+		segment = mdSessionLinkPattern.ReplaceAllStringFunc(segment, func(_ string) string {
+			counts["internal_citations"]++
+			return "[redacted-internal-link]"
+		})
+		segment = obsidianSessionLinkPattern.ReplaceAllStringFunc(segment, func(_ string) string {
+			counts["internal_citations"]++
+			return "[redacted-internal-link]"
 		})
 		return segment
 	})
@@ -482,11 +515,7 @@ func prunePrivateSourceBullets(markdown string) (string, int) {
 		isBullet := strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ")
 		if isBullet {
 			bodyText := strings.TrimSpace(trimmed[2:])
-			if bodyText == "" ||
-				strings.Contains(bodyText, "[redacted-id]") ||
-				strings.Contains(bodyText, "[redacted-internal-link]") ||
-				strings.Contains(bodyText, "[redacted-email]") ||
-				strings.Contains(bodyText, "[redacted-contact]") {
+			if isPrivateSourceBullet(bodyText) {
 				pruned++
 				continue
 			}
@@ -529,6 +558,7 @@ func buildRedactionSummary(counts map[string]int) []GardenRedaction {
 		{"personal_emails", "Redacted personal email addresses"},
 		{"phone_numbers", "Redacted phone numbers"},
 		{"internal_ids", "Redacted internal room, actor, document, and work-item IDs"},
+		{"internal_addresses", "Redacted private intranet URLs and internal IP addresses"},
 		{"private_contacts", "Anonymized private contact references"},
 		{"private_source_entries", "Removed private conversation and email source bullets"},
 	}
@@ -543,4 +573,146 @@ func buildRedactionSummary(counts map[string]int) []GardenRedaction {
 		}
 	}
 	return out
+}
+
+func redactChineseMobileNumbers(text string, counts map[string]int) string {
+	locs := cnMobilePhonePattern.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return text
+	}
+	var out strings.Builder
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start > 0 && isAlphaNumByte(text[start-1]) {
+			continue
+		}
+		if end < len(text) && isAlphaNumByte(text[end]) {
+			continue
+		}
+		out.WriteString(text[last:start])
+		out.WriteString("[redacted-phone]")
+		counts["phone_numbers"]++
+		last = end
+	}
+	if last == 0 {
+		return text
+	}
+	out.WriteString(text[last:])
+	return out.String()
+}
+
+func redactBarePrivateIPv4(text string, counts map[string]int) string {
+	locs := barePrivateIPv4Pattern.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return text
+	}
+	var out strings.Builder
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start > 0 {
+			prev := text[start-1]
+			if isAlphaNumByte(prev) || prev == '.' {
+				continue
+			}
+		}
+		if end < len(text) {
+			next := text[end]
+			if isAlphaNumByte(next) || (next == '.' && end+1 < len(text) && isAlphaNumByte(text[end+1])) {
+				continue
+			}
+		}
+		if !isValidIPv4WithOptionalPort(text[start:end]) {
+			continue
+		}
+		out.WriteString(text[last:start])
+		out.WriteString("[redacted-internal-address]")
+		counts["internal_addresses"]++
+		last = end
+	}
+	if last == 0 {
+		return text
+	}
+	out.WriteString(text[last:])
+	return out.String()
+}
+
+func isValidIPv4WithOptionalPort(raw string) bool {
+	host := raw
+	if colon := strings.IndexByte(raw, ':'); colon >= 0 {
+		host = raw[:colon]
+		port := raw[colon+1:]
+		if len(port) == 0 || len(port) > 5 {
+			return false
+		}
+		p := 0
+		for i := range len(port) {
+			ch := port[i]
+			if ch < '0' || ch > '9' {
+				return false
+			}
+			p = p*10 + int(ch-'0')
+		}
+		if p < 1 || p > 65535 {
+			return false
+		}
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) == 0 || len(part) > 3 {
+			return false
+		}
+		v := 0
+		for i := range len(part) {
+			ch := part[i]
+			if ch < '0' || ch > '9' {
+				return false
+			}
+			v = v*10 + int(ch-'0')
+		}
+		if v > 255 {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlphaNumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isPrivateSourceBullet(bodyText string) bool {
+	if bodyText == "" ||
+		strings.Contains(bodyText, "[redacted-id]") ||
+		strings.Contains(bodyText, "[redacted-internal-link]") ||
+		strings.Contains(bodyText, "[redacted-email]") ||
+		strings.Contains(bodyText, "[redacted-phone]") ||
+		strings.Contains(bodyText, "[redacted-contact]") ||
+		strings.Contains(bodyText, "[redacted-internal-address]") {
+		return true
+	}
+	lower := strings.ToLower(bodyText)
+	for _, marker := range []string{
+		"gmail:",
+		"email:",
+		"mail:",
+		"dm:",
+		"direct message",
+		"private chat",
+		"slack dm",
+		"room transcript",
+		"room message",
+		// Localized CJK private-chat and email source prefixes.
+		"\u79c1\u804a",
+		"\u90ae\u4ef6",
+	} {
+		if strings.HasPrefix(lower, marker) || strings.Contains(lower, " "+marker) {
+			return true
+		}
+	}
+	return false
 }

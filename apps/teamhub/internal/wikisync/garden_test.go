@@ -46,6 +46,31 @@ func TestSanitizeForGardenBlocksRealSecrets(t *testing.T) {
 			markdown: "# DB\n\npostgres://admin:supersecretpass@db.internal:5432/app\n",
 			wantRule: "url_credentials",
 		},
+		{
+			name:     "intranet url with credentials",
+			markdown: "# Admin\n\nhttp://ops:" + "topsecret99" + "@192.168.1.50:8080/admin\n",
+			wantRule: "url_credentials",
+		},
+		{
+			name:     "jwt token",
+			markdown: "# Auth\n\n" + "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiJ0ZXN0In0" + "." + "syntheticSigPart12345\n",
+			wantRule: "jwt_token",
+		},
+		{
+			name:     "aws access key",
+			markdown: "# Cloud\n\nAWS_ACCESS_KEY_ID=" + "AKIA" + "IOSFODNN7EXAMPLE\n",
+			wantRule: "aws_access_key",
+		},
+		{
+			name:     "bearer header",
+			markdown: "# API\n\nAuthorization: Bearer " + "syntheticBearerValue123456\n",
+			wantRule: "bearer_token",
+		},
+		{
+			name:     "cookie header",
+			markdown: "# Session\n\nCookie: session_id=" + "syntheticCookieValue12345\n",
+			wantRule: "http_cookie_header",
+		},
 	}
 
 	for _, tc := range cases {
@@ -174,5 +199,79 @@ func TestSanitizeForGardenObsidianFormatRewritesTopicLinks(t *testing.T) {
 	}
 	if !strings.Contains(res.SanitizedMarkdown, "[[vault-sync#overview|Vault Sync]]") {
 		t.Fatalf("expected Obsidian wikilink rewrite, got:\n%s", res.SanitizedMarkdown)
+	}
+}
+
+func TestSanitizeForGardenRedactsIntranetAddressesChinesePhonesAndPrivateLinks(t *testing.T) {
+	raw := strings.Join([]string{
+		"# Deployment Notes",
+		"",
+		"Reviewed with [Acme Corp](../clients/acme.md) in [Kickoff](../sessions/2026-12-01-kickoff.md) and [[sessions/2026-12-02|Followup]].",
+		"Staging panel: http://192.168.1.50:8080/admin and https://git.corp.internal/org/repo and http://localhost:3000/debug and http://nas.local:5000.",
+		"Internal nodes: 10.20.30.40:5432, 172.16.5.9, and 100.64.10.2.",
+		"Keep release version v10.0.0.1 and RFC5737 doc IP 203.0.113.10 intact.",
+		"On-call mobile: 13812345678 or 139-8765-4321.",
+		"",
+		"## Sources",
+		"- Gmail: Q4 infrastructure thread",
+		"- \u79c1\u804a: internal roadmap discussion",
+		"- Internal dashboard http://192.168.1.50:8080/status",
+		"- [Public Docs](https://docs.example.org/guide)",
+		"",
+	}, "\n")
+
+	res := SanitizeForGarden(GardenExportInput{
+		PageKey:    "topics/deployment.md",
+		Title:      "Deployment Notes",
+		Collection: "topics",
+		Markdown:   raw,
+		Options:    DefaultGardenExportOptions(),
+	})
+
+	if res.Blocked {
+		t.Fatalf("expected clean page with no secrets to pass secret scan, got findings: %+v", res.Findings)
+	}
+	out := res.SanitizedMarkdown
+	for _, forbidden := range []string{
+		"192.168.1.50",
+		"git.corp.internal",
+		"localhost:3000",
+		"nas.local",
+		"10.20.30.40",
+		"172.16.5.9",
+		"100.64.10.2",
+		"13812345678",
+		"139-8765-4321",
+		"clients/acme.md",
+		"sessions/2026-12-01-kickoff",
+		"sessions/2026-12-02",
+		"Gmail: Q4",
+		"internal roadmap discussion",
+	} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("sanitized garden output still contains %q:\n%s", forbidden, out)
+		}
+	}
+	for _, required := range []string{
+		"[redacted-internal-address]",
+		"[redacted-phone]",
+		"[redacted-contact]",
+		"[redacted-internal-link]",
+		"v10.0.0.1",
+		"203.0.113.10",
+		"https://docs.example.org/guide",
+	} {
+		if !strings.Contains(out, required) {
+			t.Errorf("expected sanitized garden output to contain %q:\n%s", required, out)
+		}
+	}
+	foundIntranetRedaction := false
+	for _, r := range res.Redactions {
+		if r.Kind == "internal_addresses" && r.Count >= 7 {
+			foundIntranetRedaction = true
+		}
+	}
+	if !foundIntranetRedaction {
+		t.Errorf("expected internal_addresses redaction count >= 7, got %+v", res.Redactions)
 	}
 }

@@ -105,6 +105,23 @@ const CLIENT_SECRET_RULES: readonly {
     pattern: /\bAIza[0-9A-Za-z_-]{35}\b/gu,
   },
   {
+    name: "linger_credential",
+    severity: "critical",
+    pattern: /\b(?:th_agent_|th_run_|th_sess_|th_svc_)[A-Za-z0-9._-]{16,}\b/gu,
+  },
+  {
+    name: "jwt_token",
+    severity: "critical",
+    pattern:
+      /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/gu,
+  },
+  {
+    name: "url_credentials",
+    severity: "critical",
+    pattern:
+      /\b(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|sftp|ssh):\/\/[^/\s:@"'`]+:[^/\s@"'`]+@/giu,
+  },
+  {
     name: "linger_context_token",
     severity: "critical",
     pattern: /\b(?:mcp|cli)_ctx_[A-Za-z0-9_-]{32,}\b/gu,

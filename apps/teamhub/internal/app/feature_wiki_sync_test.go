@@ -556,6 +556,53 @@ func TestWikiGardenExportSanitizesAndHardBlocksSecrets(t *testing.T) {
 			t.Fatalf("status=%d body=%s, want 404", rec.Code, rec.Body.String())
 		}
 	})
+
+	t.Run("unfiltered batch export defaults to public collections and excludes private collections and index", func(t *testing.T) {
+		publicTopic := "# Public Topic\n\nSafe engineering note.\n"
+		privateContact := "# Alice\n\nPersonal dossier.\n"
+		privateSession := "# 1:1 Chat\n\nPrivate transcript.\n"
+		rootIndex := "# Index\n\nLists private contacts.\n"
+		filteredApp := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: wikiSyncTestAuth()},
+			externalAttribution: stubExternalAttribution{},
+			wikiSyncStoreOverride: &stubWikiSyncStore{
+				revision: document.WikiDocumentRevision{
+					ID:          "rev_100",
+					PublishedAt: now,
+					Pages: []document.WikiDocumentPage{
+						{PageKey: "index.md", DocumentID: "doc_idx", DocumentVersionID: "v_idx", SHA256: shaHex(rootIndex)},
+						{PageKey: "topics/public.md", DocumentID: "doc_pub", DocumentVersionID: "v_pub", SHA256: shaHex(publicTopic)},
+						{PageKey: "contacts/alice.md", DocumentID: "doc_cnt", DocumentVersionID: "v_cnt", SHA256: shaHex(privateContact)},
+						{PageKey: "sessions/chat-1.md", DocumentID: "doc_ses", DocumentVersionID: "v_ses", SHA256: shaHex(privateSession)},
+					},
+				},
+				bodies: map[string]string{
+					"doc_idx:v_idx": rootIndex,
+					"doc_pub:v_pub": publicTopic,
+					"doc_cnt:v_cnt": privateContact,
+					"doc_ses:v_ses": privateSession,
+				},
+			},
+		}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/wiki/garden/export", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer th_agent_test")
+		c.Request = req
+
+		filteredApp.exportAgentWikiGarden(c)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s, want 200", rec.Code, rec.Body.String())
+		}
+		var resp api.WikiGardenExportResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(resp.Pages) != 1 || resp.Pages[0].PageKey != "topics/public.md" {
+			t.Fatalf("expected only topics/public.md in unfiltered batch export, got %+v", resp.Pages)
+		}
+	})
 }
 
 func TestFormatVaultCorrectionAnnotationBoundsLength(t *testing.T) {

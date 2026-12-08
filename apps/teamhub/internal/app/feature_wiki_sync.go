@@ -830,6 +830,7 @@ func runWikiGardenExport(
 	}
 	updatedAtText := updatedAt.Format(time.RFC3339)
 
+	unfiltered := params.DocumentID == "" && params.PageKey == "" && params.Collection == ""
 	var matched []document.WikiDocumentPage
 	for _, page := range rev.Pages {
 		if params.DocumentID != "" && page.DocumentID != params.DocumentID {
@@ -838,7 +839,11 @@ func runWikiGardenExport(
 		if params.PageKey != "" && page.PageKey != params.PageKey {
 			continue
 		}
-		if params.Collection != "" && !strings.EqualFold(wikisync.CollectionFromPageKey(page.PageKey), params.Collection) {
+		collection := wikisync.CollectionFromPageKey(page.PageKey)
+		if params.Collection != "" && !strings.EqualFold(collection, params.Collection) {
+			continue
+		}
+		if unfiltered && isPrivateGardenPage(page.PageKey, collection) {
 			continue
 		}
 		matched = append(matched, page)
@@ -1033,6 +1038,18 @@ func shaPtrIfValid(value string) *string {
 	}
 	v := value
 	return &v
+}
+
+func isPrivateGardenPage(pageKey, collection string) bool {
+	if pageKey == "index.md" || strings.HasSuffix(pageKey, "/index.md") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(collection)) {
+	case "contacts", "clients", "sessions", "timeline", "daily", "private":
+		return true
+	default:
+		return false
+	}
 }
 
 func fallbackPageKeyLabel(raw string) string {
