@@ -190,6 +190,13 @@ func TestSecurityContractMatrixEightRuntimesByPolicyMode(t *testing.T) {
 					"OPENAI_API_KEY":        "fake-openai-key",
 					"ANTHROPIC_API_KEY":     "fake-anthropic-key",
 				}
+				if caps.RuntimeType == "pi" {
+					managedPiDir := filepath.Join(hostHome, "pi-home", ".pi", "agent")
+					if err := os.MkdirAll(managedPiDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					envMap["PI_CODING_AGENT_DIR"] = managedPiDir
+				}
 				if mode == permission.PolicyModeReadOnlySweep {
 					envMap[permission.EnvPolicyMode] = string(permission.PolicyModeReadOnlySweep)
 				}

@@ -5,27 +5,27 @@ import (
 	"testing"
 )
 
-func TestStopParkedPiResidentsForManagedDirOnlyStopsLocalAndManagedResidents(t *testing.T) {
+func TestStopParkedPiResidentsForManagedDirOnlyStopsMatchingAgentDir(t *testing.T) {
 	managedDir := filepath.Join(t.TempDir(), "pi-home", ".pi", "agent")
-	personalDir := filepath.Join(t.TempDir(), "personal", ".pi", "agent")
+	gatewayOverlayDir := filepath.Join(t.TempDir(), "airlock-overlay", ".pi", "agent")
 	piWriteAgentSettings(t, managedDir, "{}\n")
-	piWriteAgentSettings(t, personalDir, "{}\n")
+	piWriteAgentSettings(t, gatewayOverlayDir, "{}\n")
 
 	managedHome := piNewResidentHome(t, map[string]string{
 		"PI_CODING_AGENT_DIR": managedDir,
 	})
-	personalHome := piNewResidentHome(t, map[string]string{
-		"PI_CODING_AGENT_DIR": personalDir,
+	gatewayHome := piNewResidentHome(t, map[string]string{
+		"PI_CODING_AGENT_DIR": gatewayOverlayDir,
 	})
 
 	managedHome.createParked("managed-local-session", RunSpec{
 		Model: "localmodels-lib-inkling/inkling",
 	})
-	personalHome.createParked("personal-remote-session", RunSpec{
-		Model: "magpie/cursor/grok-4.7@500k",
+	gatewayHome.createParked("gateway-overlay-session", RunSpec{
+		Model: "extgw-magpie/cursor/grok-4.7@500k",
 	})
-	if managedHome.lines("spawn") != 1 || personalHome.lines("spawn") != 1 {
-		t.Fatalf("initial spawns: managed=%d personal=%d", managedHome.lines("spawn"), personalHome.lines("spawn"))
+	if managedHome.lines("spawn") != 1 || gatewayHome.lines("spawn") != 1 {
+		t.Fatalf("initial spawns: managed=%d gateway=%d", managedHome.lines("spawn"), gatewayHome.lines("spawn"))
 	}
 
 	stopped, err := StopParkedPiResidentsForManagedDir(managedDir, "local_model_unloaded")
@@ -47,14 +47,14 @@ func TestStopParkedPiResidentsForManagedDirOnlyStopsLocalAndManagedResidents(t *
 		t.Fatalf("managed spawns after unload = %d, want 2", managedHome.lines("spawn"))
 	}
 
-	// Personal remote session must remain warm and avoid respawning.
-	if _, outcome := personalHome.turn("remote stays warm", RunSpec{
-		ResumeID: "personal-remote-session",
-		Model:    "magpie/cursor/grok-4.7@500k",
+	// Isolated extgw-magpie overlay session must remain warm and avoid respawning.
+	if _, outcome := gatewayHome.turn("gateway stays warm", RunSpec{
+		ResumeID: "gateway-overlay-session",
+		Model:    "extgw-magpie/cursor/grok-4.7@500k",
 	}); outcome.Status != statusCompleted {
-		t.Fatalf("personal follow-up outcome = %+v", outcome)
+		t.Fatalf("gateway follow-up outcome = %+v", outcome)
 	}
-	if personalHome.lines("spawn") != 1 {
-		t.Fatalf("personal spawns after local unload = %d, want 1 (stayed warm)", personalHome.lines("spawn"))
+	if gatewayHome.lines("spawn") != 1 {
+		t.Fatalf("gateway spawns after local unload = %d, want 1 (stayed warm)", gatewayHome.lines("spawn"))
 	}
 }

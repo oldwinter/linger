@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
@@ -10,10 +9,9 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
 
-func TestReconcilePiProviderAfterUnloadClearsManagedDirAndLocalDefault(t *testing.T) {
+func TestReconcilePiProviderAfterUnloadKeepsManagedDirAndClearsUnloadedDefault(t *testing.T) {
 	stateDir := t.TempDir()
 	managedDir := localmodels.ManagedPiDir(stateDir)
-	personalDir := filepath.Join(t.TempDir(), ".pi", "agent")
 
 	catalog := lingercontext.NewProviderCatalog(map[string]lingercontext.ProviderInstallation{
 		"pi": {
@@ -24,31 +22,28 @@ func TestReconcilePiProviderAfterUnloadClearsManagedDirAndLocalDefault(t *testin
 				"PI_CODING_AGENT_DIR": managedDir,
 			},
 			Models: []provider.RuntimeModel{
-				{ID: "magpie/cursor/grok-4.7@500k", Label: "Grok 4.7", IsDefault: true, Link: "api"},
+				{ID: "extgw-magpie/cursor/grok-4.7@500k", Label: "Grok 4.7", IsDefault: true, Link: "api"},
 				{ID: "localmodels-lib-inkling/inkling", Label: "Inkling", Link: "api"},
 			},
 		},
 	})
 
 	reconcilePiProviderAfterUnload(catalog, map[string]string{
-		"PI_CODING_AGENT_DIR": personalDir,
+		"PI_CODING_AGENT_DIR": managedDir,
 	}, stateDir, "inkling")
 
 	got, ok, err := catalog.Lookup(context.Background(), "pi")
 	if err != nil || !ok {
 		t.Fatalf("catalog.Lookup(pi) ok=%v err=%v", ok, err)
 	}
-	if got.ModelGateway {
-		t.Fatal("ModelGateway remained true after local model unload")
+	if dir := got.Environment["PI_CODING_AGENT_DIR"]; dir != managedDir {
+		t.Fatalf("PI_CODING_AGENT_DIR = %q, want %q", dir, managedDir)
 	}
-	if dir := got.Environment["PI_CODING_AGENT_DIR"]; dir != personalDir {
-		t.Fatalf("PI_CODING_AGENT_DIR = %q, want %q", dir, personalDir)
-	}
-	if got.DefaultModel != "magpie/cursor/grok-4.7@500k" {
-		t.Fatalf("DefaultModel = %q, want magpie/cursor/grok-4.7@500k", got.DefaultModel)
+	if got.DefaultModel != "extgw-magpie/cursor/grok-4.7@500k" {
+		t.Fatalf("DefaultModel = %q, want extgw-magpie/cursor/grok-4.7@500k", got.DefaultModel)
 	}
 
-	// Also verify nil/empty nextPiDir deletes stale managed PI_CODING_AGENT_DIR completely.
+	// Even if empty env is passed, reconcile keeps PI_CODING_AGENT_DIR pinned to managed pi-home.
 	catalog.Update("pi", func(install *lingercontext.ProviderInstallation) {
 		install.Environment["PI_CODING_AGENT_DIR"] = managedDir
 		install.ModelGateway = true
@@ -59,8 +54,8 @@ func TestReconcilePiProviderAfterUnloadClearsManagedDirAndLocalDefault(t *testin
 	if err != nil || !ok {
 		t.Fatalf("catalog.Lookup(pi) second check ok=%v err=%v", ok, err)
 	}
-	if _, exists := got.Environment["PI_CODING_AGENT_DIR"]; exists {
-		t.Fatalf("expected stale managed PI_CODING_AGENT_DIR to be removed, got %q", got.Environment["PI_CODING_AGENT_DIR"])
+	if dir := got.Environment["PI_CODING_AGENT_DIR"]; dir != managedDir {
+		t.Fatalf("expected PI_CODING_AGENT_DIR to stay pinned to managed dir %q, got %q", managedDir, dir)
 	}
 }
 
@@ -90,7 +85,7 @@ func TestReconcilePiProviderAfterUnloadClearsUnloadedDefaultWhenGatewayStaysActi
 				"PI_CODING_AGENT_DIR": managedDir,
 			},
 			Models: []provider.RuntimeModel{
-				{ID: "magpie/cursor/grok-4.7@500k", Label: "Grok 4.7", IsDefault: true, Link: "api"},
+				{ID: "extgw-magpie/cursor/grok-4.7@500k", Label: "Grok 4.7", IsDefault: true, Link: "api"},
 				{ID: unloadedModel, Label: "Inkling", Link: "api"},
 				{ID: remainingSpec.PiModel, Label: "Qwen", Link: "api"},
 			},
@@ -108,7 +103,7 @@ func TestReconcilePiProviderAfterUnloadClearsUnloadedDefaultWhenGatewayStaysActi
 	if !got.ModelGateway {
 		t.Fatal("ModelGateway should stay true while another managed local model remains loaded")
 	}
-	if got.DefaultModel != "magpie/cursor/grok-4.7@500k" {
-		t.Fatalf("DefaultModel = %q, want personal default magpie/cursor/grok-4.7@500k after default local model unloaded", got.DefaultModel)
+	if got.DefaultModel != "extgw-magpie/cursor/grok-4.7@500k" {
+		t.Fatalf("DefaultModel = %q, want managed default extgw-magpie/cursor/grok-4.7@500k after default local model unloaded", got.DefaultModel)
 	}
 }

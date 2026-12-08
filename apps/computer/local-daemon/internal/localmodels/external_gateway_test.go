@@ -544,8 +544,7 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	defer slog.SetDefault(prevLogger)
 
-	// 1. Before user models are merged into pi-home, OverlayEnvironment must NOT
-	//    shadow ~/.pi/agent when overlay == nil (Issue #497).
+	// 1. OverlayEnvironment always pins managed pi-home and never reads personal ~/.pi/agent.
 	if _, _, err := SyncLocalPiProfile(stateDir, []DirectPiModelSpec{{
 		Provider:      "localmodels-lib-omlx-qwen35-9b",
 		Model:         "Qwen3.5-9B",
@@ -555,12 +554,12 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 	}}, ""); err != nil {
 		t.Fatal(err)
 	}
-	unmergedEnv := OverlayEnvironment(map[string]string{"HOME": userHome}, stateDir)
-	if _, shadowed := unmergedEnv["PI_CODING_AGENT_DIR"]; shadowed {
-		t.Fatalf("Issue #497 regression: unmerged pi-home shadowed ~/.pi/agent: %v", unmergedEnv)
+	pinnedEnv := OverlayEnvironment(map[string]string{"HOME": userHome}, stateDir)
+	if pinnedEnv["PI_CODING_AGENT_DIR"] != ManagedPiDir(stateDir) {
+		t.Fatalf("expected managed pi-home in OverlayEnvironment, got %v", pinnedEnv)
 	}
 
-	// 2. SyncLocalPiProfileWithUserHome merges user providers read-only and keeps extgw-magpie + BYOK.
+	// 2. SyncLocalPiProfileWithUserHome keeps extgw-magpie + BYOK + local and does NOT import personal sub2api.
 	if _, _, err := WriteByokPiProfile(stateDir, ByokCredentials{
 		Protocol: "openai-chat", BaseURL: "https://api.example.com", Path: "/v1", Endpoint: "/chat/completions",
 		APIKey: "sk-byok-secret-value", ModelID: "gpt-4o", ContextWindow: 128000,
@@ -579,20 +578,18 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	providers := readManagedPiModels(ManagedPiDir(stateDir))
-	for _, wantKey := range []string{"sub2api", byokPiProviderID, ExternalGatewayProviderMagpie, "localmodels-lib-omlx-qwen35-9b"} {
+	for _, wantKey := range []string{byokPiProviderID, ExternalGatewayProviderMagpie, "localmodels-lib-omlx-qwen35-9b"} {
 		if _, ok := providers[wantKey]; !ok {
-			t.Fatalf("missing merged provider %q in pi-home/models.json: %v", wantKey, providers)
+			t.Fatalf("missing managed provider %q in pi-home/models.json: %v", wantKey, providers)
 		}
+	}
+	if _, leaked := providers["sub2api"]; leaked {
+		t.Fatalf("personal ~/.pi/agent provider sub2api should not be imported into managed pi-home: %v", providers)
 	}
 	// Verify ~/.pi/agent/models.json stayed completely unmodified.
 	afterUserBytes, _ := os.ReadFile(userModelsPath)
 	if !bytes.Equal(userModelsBytes, afterUserBytes) {
 		t.Fatal("user ~/.pi/agent/models.json must never be modified")
-	}
-	// Now that user providers ARE merged into pi-home, OverlayEnvironment safely exposes pi-home.
-	mergedEnv := OverlayEnvironment(map[string]string{"HOME": userHome}, stateDir)
-	if mergedEnv["PI_CODING_AGENT_DIR"] != ManagedPiDir(stateDir) {
-		t.Fatalf("expected merged pi-home in OverlayEnvironment, got %v", mergedEnv)
 	}
 
 	// Verify local_models.catalog_written emitted with ZERO secrets or capability tokens.
@@ -606,7 +603,7 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 		}
 	}
 
-	// 3. Unloading local model drops only localmodels-lib-*, keeping extgw-magpie, BYOK, and sub2api.
+	// 3. Unloading local model drops only localmodels-lib-*, keeping extgw-magpie and BYOK.
 	if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, userHome, nil, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -614,13 +611,13 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 	if _, stillLoaded := afterUnload["localmodels-lib-omlx-qwen35-9b"]; stillLoaded {
 		t.Fatal("unloaded local model should be removed from models.json")
 	}
-	for _, wantKey := range []string{"sub2api", byokPiProviderID, ExternalGatewayProviderMagpie} {
+	for _, wantKey := range []string{byokPiProviderID, ExternalGatewayProviderMagpie} {
 		if _, ok := afterUnload[wantKey]; !ok {
 			t.Fatalf("provider %q lost on local model unload", wantKey)
 		}
 	}
 
-	// 4. WriteByokPiProfile also preserves extgw-magpie and user providers.
+	// 4. WriteByokPiProfile also preserves extgw-magpie.
 	if _, _, err := WriteByokPiProfile(stateDir, ByokCredentials{
 		Protocol: "openai-chat", BaseURL: "https://api.example.com", Path: "/v1", Endpoint: "/chat/completions",
 		APIKey: "sk-byok-2", ModelID: "gpt-4.1", ContextWindow: 128000,
@@ -630,9 +627,6 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 	afterByok := readManagedPiModels(ManagedPiDir(stateDir))
 	if _, ok := afterByok[ExternalGatewayProviderMagpie]; !ok {
 		t.Fatal("WriteByokPiProfile wiped extgw-magpie")
-	}
-	if _, ok := afterByok["sub2api"]; !ok {
-		t.Fatal("WriteByokPiProfile wiped user sub2api provider")
 	}
 
 	// 5. 512 KiB size cap enforcement with huge Magpie catalog.

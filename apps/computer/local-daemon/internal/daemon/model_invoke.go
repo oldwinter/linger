@@ -238,8 +238,6 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, command protocol.Comm
 	var envOverrides map[string]string
 	if piDir != "" {
 		envOverrides = map[string]string{"PI_CODING_AGENT_DIR": piDir}
-	} else if command.RuntimeType == "pi" && d.shouldStripManagedPiDirForModel(model) {
-		envOverrides = map[string]string{"PI_CODING_AGENT_DIR": d.basePiAgentDir}
 	}
 	reasoningEffort := d.resolveLocalPiThinkingLevel(command.RuntimeType, model, request.ReasoningEffort)
 	result := d.modelInvoker.Invoke(ctx, provider.ModelInvokeRequest{

@@ -63,7 +63,7 @@ func writePersonalPiModelsJSON(t *testing.T, home string) string {
 	return piDir
 }
 
-func TestPiCatalogPreservesPersonalModelsWhenLocalModelLoaded(t *testing.T) {
+func TestPiCatalogIsolatesManagedPiFromPersonalProfile(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
 	writePersonalPiModelsJSON(t, home)
@@ -85,10 +85,10 @@ func TestPiCatalogPreservesPersonalModelsWhenLocalModelLoaded(t *testing.T) {
 		t.Fatalf("SyncLocalPiProfile: %v", err)
 	}
 
-	// OverlayEnvironment must not shadow personal ~/.pi/agent in nil or subscription mode.
+	// OverlayEnvironment always pins PI_CODING_AGENT_DIR to Linger-managed pi-home.
 	overlayEnv := OverlayEnvironment(baseEnv, stateDir)
-	if got := overlayEnv["PI_CODING_AGENT_DIR"]; got != "" {
-		t.Fatalf("OverlayEnvironment shadowed personal Pi dir with %q", got)
+	if got := overlayEnv["PI_CODING_AGENT_DIR"]; got != ManagedPiDir(stateDir) {
+		t.Fatalf("OverlayEnvironment PI_CODING_AGENT_DIR = %q, want %q", got, ManagedPiDir(stateDir))
 	}
 
 	snap := &wire.LocalModelsSnapshot{
@@ -104,28 +104,6 @@ func TestPiCatalogPreservesPersonalModelsWhenLocalModelLoaded(t *testing.T) {
 	}
 
 	catalog := NewPiCatalog(t.TempDir())
-	personalModels := []provider.RuntimeModel{
-		{ID: "magpie/cursor/grok-4.7@500k", Label: "Grok 4.7", AllowedReasoningEffort: []string{"low", "medium", "high"}, DefaultReasoningEffort: "high", IsDefault: true},
-		{ID: "sub2api/gpt-5.4", Label: "GPT 5.4", AllowedReasoningEffort: []string{"low", "medium", "high"}},
-	}
-
-	// Non-managed probe (user personal ~/.pi/agent) merges managed loaded local model alongside personal remote models.
-	nonManagedMerged := catalog.MergeWithContext(
-		[]provider.RuntimeDiagnostic{{Type: "pi", Status: "ready", Models: personalModels}},
-		nil,
-		snap,
-		stateDir,
-		baseEnv,
-		false,
-	)
-	ids := modelIDs(nonManagedMerged[0])
-	for _, want := range []string{"magpie/cursor/grok-4.7@500k", "sub2api/gpt-5.4", localQualified} {
-		if !slices.Contains(ids, want) {
-			t.Fatalf("non-managed merged Pi models = %v, missing %q", ids, want)
-		}
-	}
-
-	// Managed probe in local mode must still keep personal remote models offered (never collapse to 1).
 	localOnlyDiag := []provider.RuntimeDiagnostic{{
 		Type:   "pi",
 		Status: "ready",
@@ -146,50 +124,8 @@ func TestPiCatalogPreservesPersonalModelsWhenLocalModelLoaded(t *testing.T) {
 		true,
 	)
 	managedIDs := modelIDs(managedMerged[0])
-	if len(managedIDs) < 3 {
-		t.Fatalf("managed local mode collapsed Pi catalog to %v, want >= 3 models", managedIDs)
-	}
-	for _, want := range []string{localQualified, "magpie/cursor/grok-4.7@500k", "sub2api/gpt-5.4"} {
-		if !slices.Contains(managedIDs, want) {
-			t.Fatalf("managed local mode Pi models = %v, missing %q", managedIDs, want)
-		}
-	}
-
-	// Even when personal models.json is absent (OAuth/env-key models), cached lastPersonal keeps them offered.
-	emptyHomeEnv := map[string]string{"HOME": t.TempDir()}
-	cachedMerged := catalog.MergeWithContext(
-		localOnlyDiag,
-		&OverlayState{Mode: "local", Runtime: "pi", RuntimeModel: localQualified},
-		snap,
-		stateDir,
-		emptyHomeEnv,
-		true,
-	)
-	cachedIDs := modelIDs(cachedMerged[0])
-	if !slices.Contains(cachedIDs, "magpie/cursor/grok-4.7@500k") {
-		t.Fatalf("managed local mode lost cached personal OAuth/env model: %v", cachedIDs)
-	}
-}
-
-func TestHasPersonalPiProfileDetectsNonEmptyAuthJSON(t *testing.T) {
-	home := t.TempDir()
-	stateDir := t.TempDir()
-	piDir := filepath.Join(home, ".pi", "agent")
-	if err := os.MkdirAll(piDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	baseEnv := map[string]string{"HOME": home}
-	if err := os.WriteFile(filepath.Join(piDir, "auth.json"), []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if HasPersonalPiProfile(baseEnv, stateDir) {
-		t.Fatal("empty {} auth.json should not mark personal Pi profile present")
-	}
-	if err := os.WriteFile(filepath.Join(piDir, "auth.json"), []byte(`{"anthropic":{"type":"oauth"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !HasPersonalPiProfile(baseEnv, stateDir) {
-		t.Fatal("non-empty auth.json should mark personal Pi profile present")
+	if !slices.Equal(managedIDs, []string{localQualified}) {
+		t.Fatalf("managed local mode Pi models = %v, want [%s] without personal models", managedIDs, localQualified)
 	}
 }
 
@@ -406,15 +342,23 @@ func TestModelSourceApplyLocalPreservesUserPiProvidersFromHome(t *testing.T) {
 	if !ManagedPiHasModel(stateDir, backend.piModel) {
 		t.Fatalf("expected local model %q in managed pi-home after Apply(local)", backend.piModel)
 	}
-	if !ManagedPiHasModel(stateDir, "magpie/cursor/grok-4.7@500k") {
-		t.Fatal("expected personal ~/.pi/agent/models.json provider to survive ModelSource.Apply(local)")
+	if ManagedPiHasModel(stateDir, "magpie/cursor/grok-4.7@500k") {
+		t.Fatal("personal ~/.pi/agent/models.json provider must not be merged into Linger-managed pi-home")
 	}
 }
 
-func TestResetStateAfterStopPreservesUserPiProvidersAndFiresOnModelUnloaded(t *testing.T) {
+func TestResetStateAfterStopPreservesManagedGatewayAndFiresOnModelUnloaded(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
 	writePersonalPiModelsJSON(t, home)
+
+	if _, _, err := SyncExternalGatewayPiProfile(stateDir, home, []ExternalGatewayModel{{
+		ID:            "cursor/grok-4.7@500k",
+		DisplayName:   "Grok 4.7",
+		ContextWindow: 200000,
+	}}, "http://127.0.0.1:50000/v1", "", false, ""); err != nil {
+		t.Fatalf("SyncExternalGatewayPiProfile: %v", err)
+	}
 
 	backend := &stubUnloadableBackend{
 		loaded:  true,
@@ -445,8 +389,8 @@ func TestResetStateAfterStopPreservesUserPiProvidersAndFiresOnModelUnloaded(t *t
 	t.Cleanup(lib.Close)
 
 	lib.Refresh(context.Background())
-	if !ManagedPiHasModel(stateDir, backend.piModel) || !ManagedPiHasModel(stateDir, "magpie/cursor/grok-4.7@500k") {
-		t.Fatal("expected both local and personal providers in managed pi-home before stop")
+	if !ManagedPiHasModel(stateDir, backend.piModel) || !ManagedPiHasModel(stateDir, "extgw-magpie/cursor/grok-4.7@500k") {
+		t.Fatal("expected both local and extgw-magpie providers in managed pi-home before stop")
 	}
 
 	lib.resetStateAfterStop(stateDir)
@@ -460,7 +404,7 @@ func TestResetStateAfterStopPreservesUserPiProvidersAndFiresOnModelUnloaded(t *t
 	if ManagedPiHasModel(stateDir, backend.piModel) {
 		t.Fatalf("expected unloaded local model %q removed after resetStateAfterStop", backend.piModel)
 	}
-	if !ManagedPiHasModel(stateDir, "magpie/cursor/grok-4.7@500k") {
-		t.Fatal("expected personal ~/.pi/agent/models.json provider preserved after resetStateAfterStop")
+	if !ManagedPiHasModel(stateDir, "extgw-magpie/cursor/grok-4.7@500k") {
+		t.Fatal("expected extgw-magpie provider preserved after resetStateAfterStop")
 	}
 }

@@ -103,19 +103,20 @@ Options:
 `,
 	"runtime": `Usage:
   linger-computer runtime check [codex|claude|pi|antigravity|gemini|cursor|opencode|hermes] [options]
-  linger-computer runtime login <codex|claude|pi|antigravity|gemini|cursor|opencode|hermes> [options]
+  linger-computer runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes> [options]
 
 Commands:
   check                        Check Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor CLI, OpenCode, and Hermes on this computer
-  login                        Open one of them here so you can sign in to it
+  login                        Open a subscription runtime here so you can sign in to it
 `,
 	"runtime login": `Usage:
-  linger-computer runtime login <codex|claude|pi|antigravity|gemini|cursor|opencode|hermes> [options]
+  linger-computer runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes> [options]
 
-Open a runtime on this terminal so you can sign in to it, for example enter
-/login in Pi. The runtime starts the way the daemon starts it: its native entry
-point and, on Windows, the Node runtime this Computer ships rather than the
-Node on your PATH. When the runtime exits, this command checks it again.
+Open a subscription runtime on this terminal so you can sign in to it. The
+runtime starts the way the daemon starts it: its native entry point and, on
+Windows, the Node runtime this Computer ships rather than the Node on your
+PATH. When the runtime exits, this command checks it again. Pi is managed by
+Linger for local models and BYOK (configure it in Settings > Models).
 
 Options:
 ` + runtimePathOptions + "\n" + configOption + "\n",

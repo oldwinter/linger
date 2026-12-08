@@ -73,7 +73,11 @@ import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 import { selectArtifactRenderer } from "../files/artifact-renderer-policy";
 import { chatImageSize, useDecodedImage } from "../files/local-message-images";
 import { FolderFanCard } from "../files/folder-fan-card";
-import { fileItemDetail, MessageFileItem } from "../files/message-file-item";
+import {
+  MessageFileItemSkeleton,
+  fileItemDetail,
+  MessageFileItem,
+} from "../files/message-file-item";
 import { ActorAvatar } from "../members/actor-avatar";
 import { AgentStatusAvatar } from "../members/agent-status-avatar";
 import { saveMessageToPocketNote } from "../pocket-notes/save-message-to-pocket-note";
@@ -134,6 +138,7 @@ import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 const SENDING_NOTICE_DELAY_MS = 1000;
 const SETTLED_CARD_TRANSITION_MS = 180;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
+const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
 
 const MessageMailCanvas = lazy(async () => ({
   default: (await import("./message-mail-canvas")).MessageMailCanvas,
@@ -172,6 +177,8 @@ interface MessageRowProps {
   isAuthorMember?: boolean;
   documentTitles: Readonly<Record<string, string>>;
   documentMetadata: Readonly<Record<string, DocumentCardMetadata>>;
+  /** Documents whose metadata is still loading; their cards hold a placeholder. */
+  loadingDocumentIds?: ReadonlySet<string>;
   message: TeamHubMessage;
   messageFilePreview?: "enabled" | "disabled";
   onCardDecision: (decision: RoomCardDecision) => Promise<void> | void;
@@ -370,6 +377,7 @@ function ConversationMessageRow({
   showAuthor = true,
   documentTitles,
   documentMetadata,
+  loadingDocumentIds = EMPTY_DOCUMENT_IDS,
   message,
   messageFilePreview = "enabled",
   onCardDecision,
@@ -642,25 +650,33 @@ function ConversationMessageRow({
       // An attached file already knows its type and version, so it shows as
       // what it is before the Document metadata arrives.
       const attachment = attachmentByDocument.get(block.segment.document_id);
-      const file = (
-        <MessageFileAttachment
-          {...documentFile(block.segment.document_id, block.segment.content)}
-          // A live Document opens in its editor rather than previewing.
-          actionLabel={metadata?.format === "blocknote" ? "Open" : undefined}
-          key={block.segment.document_id}
-          mediaType={metadata?.version?.media_type ?? attachment?.mediaType}
-          onOpen={() => onOpenMessageFile(block.segment)}
-          sourceFilename={
-            metadata?.version?.filename ??
-            attachment?.filename ??
-            `document.${metadata?.representation_format}`
-          }
-          versionId={
-            metadata?.current_version?.id ??
-            attachment?.document.current_version?.id
-          }
-        />
-      );
+      // Until its metadata arrives the card cannot tell a Markdown file from
+      // an Online Document, so it shows no guessed type to change later.
+      const file =
+        !metadata && loadingDocumentIds.has(block.segment.document_id) ? (
+          <MessageFileItemSkeleton
+            key={block.segment.document_id}
+            name={block.segment.content}
+          />
+        ) : (
+          <MessageFileAttachment
+            {...documentFile(block.segment.document_id, block.segment.content)}
+            // A live Document opens in its editor rather than previewing.
+            actionLabel={metadata?.format === "blocknote" ? "Open" : undefined}
+            key={block.segment.document_id}
+            mediaType={metadata?.version?.media_type ?? attachment?.mediaType}
+            onOpen={() => onOpenMessageFile(block.segment)}
+            sourceFilename={
+              metadata?.version?.filename ??
+              attachment?.filename ??
+              `document.${metadata?.representation_format}`
+            }
+            versionId={
+              metadata?.current_version?.id ??
+              attachment?.document.current_version?.id
+            }
+          />
+        );
       // A gmail canvas shows as the email itself; other canvases as files.
       return block.segment.presentation === "canvas" ? (
         <Suspense fallback={file} key={block.segment.document_id}>

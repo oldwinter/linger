@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
-	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
@@ -424,72 +423,24 @@ func (d *Daemon) InvalidateManagedPiResidents(agentDir, reason string) {
 	}
 }
 
-func (d *Daemon) clearManagedPiAgentDir(env map[string]string) (map[string]string, bool) {
-	if len(env) == 0 {
-		return env, false
-	}
-	var current string
-	for key, value := range env {
-		if strings.EqualFold(key, "PI_CODING_AGENT_DIR") {
-			current = strings.TrimSpace(value)
-			break
-		}
-	}
-	if current == "" || !localmodels.IsManagedPiDir(d.localModelsStateDir, current) {
-		return env, false
-	}
-	cloned := maps.Clone(env)
-	for key := range cloned {
-		if strings.EqualFold(key, "PI_CODING_AGENT_DIR") {
-			delete(cloned, key)
-		}
-	}
-	if d.basePiAgentDir != "" {
-		cloned["PI_CODING_AGENT_DIR"] = d.basePiAgentDir
-	}
-	return cloned, true
-}
-
-func (d *Daemon) shouldStripManagedPiDirForModel(model string) bool {
-	if d == nil || d.localModelsStateDir == "" {
-		return false
-	}
-	trimmed := strings.TrimSpace(model)
-	if trimmed == "" || trimmed == "default" || trimmed == "pi-default" {
-		overlay := localmodels.ReadOverlay(d.localModelsStateDir)
-		return (overlay == nil || overlay.Mode == "subscription") &&
-			!localmodels.ManagedPiProfileHasActiveProviders(d.localModelsStateDir, overlay)
-	}
-	normalized := localmodels.NormalizeLocalPiModel(trimmed)
-	if localmodels.IsLocalRuntimeModel(normalized) ||
-		localmodels.IsByokRuntimeModel(normalized) ||
-		localmodels.IsExternalGatewayRuntimeModel(normalized) {
-		return false
-	}
-	return !localmodels.ManagedPiHasModel(d.localModelsStateDir, normalized)
-}
-
-// applyLocalModelPiProfile ensures a Pi Run targeting a local library or BYOK
-// model inherits the managed pi-home profile even when the Run was admitted
-// before EnsureLoaded materialized that provider into pi-home/.pi/agent/models.json,
-// strips stale or overriding managed PI_CODING_AGENT_DIR for explicit personal
-// remote models (or unnamed default calls after the last local model unloads),
-// rewrites legacy Bifrost localmodels-library/ selectors to direct form, and
-// aligns omitted or unsupported thinking levels with the loaded model's spec.
+// applyLocalModelPiProfile ensures a Pi Run targeting a local library, BYOK,
+// or Linger-managed external gateway model inherits the managed pi-home
+// profile even when the Run was admitted before EnsureLoaded materialized that
+// provider into pi-home/.pi/agent/models.json, clears a stale unloaded local
+// DefaultModel, rewrites legacy Bifrost localmodels-library/ selectors to
+// direct form, and aligns omitted or unsupported thinking levels with the
+// loaded model's spec.
 func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
 	if spec == nil || spec.Provider != "pi" {
 		return
 	}
 	if spec.Model == "" || spec.Model == "default" || spec.Model == "pi-default" {
-		if d.shouldStripManagedPiDirForModel(spec.Model) {
-			if cleaned, changed := d.clearManagedPiAgentDir(spec.Environment); changed {
-				spec.Environment = cleaned
-				if localmodels.IsLocalRuntimeModel(spec.DefaultModel) {
-					spec.DefaultModel = ""
-				}
-				spec.LocalEngine = ""
-				spec.WithoutNativeWebTools = false
-			}
+		if d.localModelsStateDir != "" &&
+			localmodels.IsLocalRuntimeModel(spec.DefaultModel) &&
+			!localmodels.ManagedPiHasModel(d.localModelsStateDir, spec.DefaultModel) {
+			spec.DefaultModel = ""
+			spec.LocalEngine = ""
+			spec.WithoutNativeWebTools = false
 		}
 		if spec.DefaultModel != "" {
 			spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.DefaultModel)
@@ -503,15 +454,6 @@ func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
 	spec.ThinkingLevel = d.resolveLocalPiThinkingLevel(spec.Provider, spec.Model, spec.ThinkingLevel)
 	spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.Model)
 	if piDir == "" {
-		if !localmodels.IsLocalRuntimeModel(spec.Model) &&
-			!localmodels.IsByokRuntimeModel(spec.Model) &&
-			!localmodels.IsExternalGatewayRuntimeModel(spec.Model) &&
-			!localmodels.ManagedPiHasModel(d.localModelsStateDir, spec.Model) {
-			if cleaned, changed := d.clearManagedPiAgentDir(spec.Environment); changed {
-				spec.Environment = cleaned
-				spec.WithoutNativeWebTools = false
-			}
-		}
 		return
 	}
 	if spec.Environment["PI_CODING_AGENT_DIR"] == piDir {

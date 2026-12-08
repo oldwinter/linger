@@ -64,11 +64,11 @@ import {
 import {
   appDescriptions,
   appNames,
-  appOrder,
   appStatus,
   appSupported,
   computerReadiness,
   preferredComputerRuntime,
+  subscriptionAppOrder,
   type ComputerReadiness,
 } from "./computer-readiness";
 import { relativeTime } from "./computer-relative-time";
@@ -274,7 +274,7 @@ export function ComputerDetail({
 
       <HorizontalRailSection
         hint={t(computersMessages.aiAppsHint)}
-        itemCount={appOrder.length}
+        itemCount={subscriptionAppOrder.length}
         title={t(computersMessages.aiApps)}
       >
         <HarnessRailItems
@@ -1117,7 +1117,7 @@ function HarnessRailItems({
   onSetUp: (app: TeamHubLocalRuntimeType) => void;
   online: boolean;
 }) {
-  const ordered = [...appOrder].sort((left, right) => {
+  const ordered = [...subscriptionAppOrder].sort((left, right) => {
     const rank = (app: TeamHubLocalRuntimeType) => {
       if (!appSupported(computer, app)) return 4;
       const status = appStatus(computer, app);

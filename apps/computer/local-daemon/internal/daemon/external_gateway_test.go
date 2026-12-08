@@ -351,11 +351,11 @@ func TestExternalGatewayServiceSecondaryTakeoverRemovesPiProvider(t *testing.T) 
 	if err := os.MkdirAll(piDir, 0o700); err != nil {
 		t.Fatalf("MkdirAll(piDir): %v", err)
 	}
-	seedModels := `{"providers":{"custom-user":{"baseUrl":"http://127.0.0.1:11434/v1","api":"openai-completions","apiKey":"none","models":[{"id":"seed-model"}]}}}`
+	seedModels := `{"providers":{"localmodels-byok":{"baseUrl":"http://127.0.0.1:11434/v1","api":"openai-completions","apiKey":"none","models":[{"id":"seed-model"}]}}}`
 	if err := os.WriteFile(filepath.Join(piDir, "models.json"), []byte(seedModels), 0o600); err != nil {
 		t.Fatalf("WriteFile(models.json): %v", err)
 	}
-	seedSettings := `{"defaultProvider":"custom-user","defaultModel":"seed-model"}`
+	seedSettings := `{"defaultProvider":"localmodels-byok","defaultModel":"seed-model"}`
 	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(seedSettings), 0o600); err != nil {
 		t.Fatalf("WriteFile(settings.json): %v", err)
 	}
@@ -395,14 +395,14 @@ func TestExternalGatewayServiceSecondaryTakeoverRemovesPiProvider(t *testing.T) 
 	if strings.Contains(string(modelsAfterSecond), localmodels.ExternalGatewayProviderMagpie) {
 		t.Fatalf("expected %s to be removed from models.json when pi is dropped: %s", localmodels.ExternalGatewayProviderMagpie, modelsAfterSecond)
 	}
-	if !strings.Contains(string(modelsAfterSecond), "custom-user") {
-		t.Fatalf("expected existing user provider to remain in models.json: %s", modelsAfterSecond)
+	if !strings.Contains(string(modelsAfterSecond), "localmodels-byok") {
+		t.Fatalf("expected existing managed provider to remain in models.json: %s", modelsAfterSecond)
 	}
 	settingsAfterSecond, err := os.ReadFile(filepath.Join(piDir, "settings.json"))
 	if err != nil {
 		t.Fatalf("read settings.json after second takeover: %v", err)
 	}
-	if !strings.Contains(string(settingsAfterSecond), `"custom-user"`) {
+	if !strings.Contains(string(settingsAfterSecond), `"localmodels-byok"`) {
 		t.Fatalf("expected pre-takeover defaultProvider restored in settings.json, got %s", settingsAfterSecond)
 	}
 }

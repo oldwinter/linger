@@ -148,15 +148,12 @@ func (c *PiCatalog) MergeWithContext(
 	}
 	var managedLocal []provider.RuntimeModel
 	var managedByok []provider.RuntimeModel
-	if !managedProbe {
-		c.recordPersonalModels(pi)
-		if stateDir != "" {
-			for _, model := range ManagedPiCatalogModels(stateDir, source) {
-				if IsByokRuntimeModel(model.ID) {
-					managedByok = append(managedByok, model)
-				} else if IsLocalRuntimeModel(model.ID) {
-					managedLocal = append(managedLocal, model)
-				}
+	if !managedProbe && stateDir != "" {
+		for _, model := range ManagedPiCatalogModels(stateDir, source) {
+			if IsByokRuntimeModel(model.ID) {
+				managedByok = append(managedByok, model)
+			} else if IsLocalRuntimeModel(model.ID) {
+				managedLocal = append(managedLocal, model)
 			}
 		}
 	}
@@ -325,13 +322,7 @@ func (c *PiCatalog) MergeWithContext(
 	}
 	supplementary := make([]provider.RuntimeModel, 0, len(managedByok))
 	supplementary = append(supplementary, managedByok...)
-	if managedProbe && (source == nil || source.Mode != "byok") {
-		personal := PersonalPiCatalogModels(baseEnv, stateDir)
-		if len(personal) == 0 {
-			personal = c.personalModelsSnapshot()
-		}
-		supplementary = append(supplementary, personal...)
-	}
+	_ = baseEnv
 	for _, entry := range supplementary {
 		if entry.ID == "" || len([]rune(entry.ID)) > provider.MaxRuntimeModelTextRunes ||
 			slices.ContainsFunc(models, func(model provider.RuntimeModel) bool { return sameLocalPiModel(model.ID, entry.ID) }) {
