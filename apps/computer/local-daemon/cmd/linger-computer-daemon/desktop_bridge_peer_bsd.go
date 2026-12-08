@@ -32,7 +32,22 @@ func verifyDesktopPeerUID(conn net.Conn) error {
 	if sockErr != nil {
 		return fmt.Errorf("read desktop bridge LOCAL_PEERCRED: %w", sockErr)
 	}
-	if cred == nil || int(cred.Uid) != os.Geteuid() {
+	return validateDesktopPeerXucred(cred, os.Geteuid())
+}
+
+// desktopBridgeXucredVersion matches XUCRED_VERSION (0) from <sys/ucred.h> on
+// Darwin, FreeBSD, and DragonFly BSD (golang.org/x/sys/unix does not export the
+// constant).
+const desktopBridgeXucredVersion uint32 = 0
+
+func validateDesktopPeerXucred(cred *unix.Xucred, expectedEUID int) error {
+	if cred == nil {
+		return errors.New("desktop bridge peer credentials are missing")
+	}
+	if cred.Version != desktopBridgeXucredVersion {
+		return fmt.Errorf("desktop bridge peer credential version %d does not match expected %d", cred.Version, desktopBridgeXucredVersion)
+	}
+	if expectedEUID < 0 || uint64(cred.Uid) != uint64(expectedEUID) {
 		return errors.New("desktop bridge peer UID does not match current user")
 	}
 	return nil

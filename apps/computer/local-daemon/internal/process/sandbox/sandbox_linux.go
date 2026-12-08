@@ -156,7 +156,7 @@ func ApplyCurrentProcess(policy Policy) error {
 	fd := int(rulesetFD)
 	defer func() { _ = unix.Close(fd) }()
 
-	denied := canonicalList(policy.DeniedPaths)
+	denied := canonicalList(slices.Concat(policy.DeniedPaths, policy.DeniedUnixSockets))
 	readOnly := canonicalList(policy.ReadOnlyPaths)
 	readable := canonicalList(policy.ReadablePaths)
 	writable := canonicalList(policy.WritablePaths)
@@ -280,7 +280,7 @@ func buildBwrapArgs(policy Policy, resolvedBin string, targetArgs []string) []st
 			bwrapArgs = append(bwrapArgs, "--ro-bind", p, p)
 		}
 	}
-	for _, p := range canonicalList(policy.DeniedPaths) {
+	for _, p := range canonicalList(slices.Concat(policy.DeniedPaths, policy.DeniedUnixSockets)) {
 		info, statErr := os.Stat(p)
 		if statErr != nil {
 			continue
@@ -305,7 +305,7 @@ func hasActiveBwrapRules(policy Policy) bool {
 			return true
 		}
 	}
-	for _, p := range canonicalList(policy.DeniedPaths) {
+	for _, p := range canonicalList(slices.Concat(policy.DeniedPaths, policy.DeniedUnixSockets)) {
 		if _, err := os.Stat(p); err == nil {
 			return true
 		}

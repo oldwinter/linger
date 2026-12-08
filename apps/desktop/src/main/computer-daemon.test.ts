@@ -1,14 +1,18 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import * as fs from "node:fs";
+import type { Socket } from "node:net";
 import * as childProcess from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -32,8 +36,11 @@ import {
   daemonConfig,
   daemonEnvironment,
   desktopBridgeSocketPath,
+  desktopBridgeTokenPath,
+  readDesktopBridgeToken,
   restartDelay,
   spawnDaemon,
+  validatePrivateSocketPath,
   type ComputerDaemonOptions,
   type DaemonChild,
   type SpawnDaemonLaunchOptions,
@@ -1638,24 +1645,147 @@ class FakeSocketChild extends FakeChild {
 }
 
 describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
-  it("computes owner-scoped desktop-bridge.sock path on Unix and undefined on Windows", () => {
+  it("computes owner-scoped desktop-bridge.sock path with symmetric private fallback hierarchy on Unix and undefined on Windows", () => {
     expect(
       desktopBridgeSocketPath("/tmp/linger/state", { platform: "win32" }),
     ).toBeUndefined();
     expect(
       desktopBridgeSocketPath("/tmp/linger/state", { platform: "darwin" }),
     ).toBe(path.resolve("/tmp/linger/state", "desktop-bridge.sock"));
-    const longDir = `/tmp/${"segment-".repeat(16)}state`;
-    const shortFallback = desktopBridgeSocketPath(longDir, {
-      platform: "linux",
-      uid: 501,
-      tmpDir: "/tmp",
-    });
-    expect(shortFallback).toBeDefined();
-    expect(Buffer.byteLength(shortFallback!)).toBeLessThanOrEqual(100);
-    expect(shortFallback).toMatch(
-      /^\/tmp\/lx-db-501-[0-9a-f]{24}\/desktop-bridge\.sock$/,
-    );
+    if (process.platform === "win32") return;
+
+    const uid = process.geteuid?.() ?? process.getuid?.() ?? 0;
+    // Shared cross-language test vector matching Go's TestDesktopBridgeSocketPathSymmetryAndFallbackHierarchy.
+    const longDir = `/opt/linger/${"segment-".repeat(16)}state`;
+    const wantDigest = createHash("sha256")
+      .update(path.resolve(longDir))
+      .digest("hex")
+      .slice(0, 16);
+
+    const base = mkdtempSync(path.join("/tmp", "lx-path-sym-"));
+    try {
+      const xdgDir = path.join(base, "xdg");
+      const tmpPrivateDir = path.join(base, "tmpd");
+      const homeDir = path.join(base, "home");
+      mkdirSync(xdgDir, { mode: 0o700 });
+      mkdirSync(tmpPrivateDir, { mode: 0o700 });
+      mkdirSync(homeDir, { mode: 0o750 });
+      chmodSync(xdgDir, 0o700);
+      chmodSync(tmpPrivateDir, 0o700);
+      chmodSync(homeDir, 0o750);
+
+      // Priority 1: owned 0700 XDG_RUNTIME_DIR wins over TMPDIR and HOME.
+      const p1 = desktopBridgeSocketPath(longDir, {
+        platform: "linux",
+        uid,
+        env: {
+          XDG_RUNTIME_DIR: xdgDir,
+          TMPDIR: tmpPrivateDir,
+          HOME: homeDir,
+        },
+        tmpDir: base,
+      });
+      expect(p1).toBe(
+        path.join(
+          xdgDir,
+          `lx-db-${String(uid)}-${wantDigest}`,
+          "desktop-bridge.sock",
+        ),
+      );
+      expect(Buffer.byteLength(p1!)).toBeLessThanOrEqual(100);
+
+      // Unsafe broad XDG_RUNTIME_DIR (0755) is skipped -> Priority 2 (owned 0700 TMPDIR).
+      const broadXdg = path.join(base, "xdg-broad");
+      mkdirSync(broadXdg, { mode: 0o755 });
+      chmodSync(broadXdg, 0o755);
+      const p2 = desktopBridgeSocketPath(longDir, {
+        platform: "darwin",
+        uid,
+        env: {
+          XDG_RUNTIME_DIR: broadXdg,
+          TMPDIR: tmpPrivateDir,
+          HOME: homeDir,
+        },
+        tmpDir: base,
+      });
+      expect(p2).toBe(
+        path.join(
+          tmpPrivateDir,
+          `lx-db-${String(uid)}-${wantDigest}`,
+          "desktop-bridge.sock",
+        ),
+      );
+
+      // Symlink TMPDIR is skipped -> Priority 3 (owned 0750 HOME).
+      const linkTmp = path.join(base, "tmp-link");
+      symlinkSync(tmpPrivateDir, linkTmp);
+      const p3 = desktopBridgeSocketPath(longDir, {
+        platform: "darwin",
+        uid,
+        env: {
+          XDG_RUNTIME_DIR: broadXdg,
+          TMPDIR: linkTmp,
+          HOME: homeDir,
+        },
+        tmpDir: base,
+      });
+      expect(p3).toBe(
+        path.join(
+          homeDir,
+          `.lx-db-${String(uid)}-${wantDigest}`,
+          "desktop-bridge.sock",
+        ),
+      );
+
+      // Group-writable HOME is skipped -> Priority 4 (sticky tmpDir).
+      const writableHome = path.join(base, "home-writable");
+      mkdirSync(writableHome, { mode: 0o775 });
+      chmodSync(writableHome, 0o775);
+      const stickyTmp = path.join(base, "sticky");
+      mkdirSync(stickyTmp, { mode: 0o777 });
+      chmodSync(stickyTmp, 0o1777);
+      const p4 = desktopBridgeSocketPath(longDir, {
+        platform: "linux",
+        uid,
+        env: { HOME: writableHome },
+        tmpDir: stickyTmp,
+      });
+      expect(p4).toBe(
+        path.join(
+          stickyTmp,
+          `lx-db-${String(uid)}-${wantDigest}`,
+          "desktop-bridge.sock",
+        ),
+      );
+
+      // Pre-existing broad-permission fallback subdir is refused (fail-closed).
+      const squattedDir = path.dirname(p4!);
+      mkdirSync(squattedDir, { mode: 0o755 });
+      chmodSync(squattedDir, 0o755);
+      expect(
+        desktopBridgeSocketPath(longDir, {
+          platform: "linux",
+          uid,
+          env: {},
+          tmpDir: stickyTmp,
+        }),
+      ).toBeUndefined();
+
+      // Non-sticky world-writable tmpDir is refused (fail-closed).
+      const nonStickyTmp = path.join(base, "world");
+      mkdirSync(nonStickyTmp, { mode: 0o777 });
+      chmodSync(nonStickyTmp, 0o777);
+      expect(
+        desktopBridgeSocketPath(longDir, {
+          platform: "linux",
+          uid,
+          env: {},
+          tmpDir: nonStickyTmp,
+        }),
+      ).toBeUndefined();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("detaches without killing on update stop while quit and stopTasksAndTerminate still send shutdown", async () => {
@@ -2090,6 +2220,508 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       expect(existsSync(sockPath)).toBe(true);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses unsafe socket/parent permissions, symlinks, foreign UIDs, and bad token files without connecting or unlinking", async () => {
+    if (process.platform === "win32") return;
+    const { createServer } = await import("node:net");
+    const uid = process.geteuid?.() ?? process.getuid?.() ?? 0;
+    const validToken = "a".repeat(64);
+    const root = mkdtempSync(path.join("/tmp", "lx-sec-sock-"));
+    try {
+      const sockDir = path.join(root, "priv");
+      mkdirSync(sockDir, { mode: 0o700 });
+      chmodSync(sockDir, 0o700);
+      const sockPath = path.join(sockDir, "desktop-bridge.sock");
+      const tokenPath = desktopBridgeTokenPath(sockPath);
+
+      let acceptedConnections = 0;
+      const server = createServer((conn) => {
+        acceptedConnections += 1;
+        conn.end();
+      });
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      chmodSync(sockPath, 0o600);
+      writeFileSync(tokenPath, `${validToken}\n`, { mode: 0o600 });
+      chmodSync(tokenPath, 0o600);
+
+      try {
+        // 1. Broad socket permissions (0644) -> rejected without connecting.
+        chmodSync(sockPath, 0o644);
+        expect(validatePrivateSocketPath(sockPath, uid).ok).toBe(false);
+        expect(await attachDesktopBridgeSocket(sockPath)).toBeUndefined();
+        chmodSync(sockPath, 0o600);
+
+        // 2. Broad parent directory permissions (0755) -> rejected without connecting.
+        chmodSync(sockDir, 0o755);
+        expect(validatePrivateSocketPath(sockPath, uid).ok).toBe(false);
+        expect(await attachDesktopBridgeSocket(sockPath)).toBeUndefined();
+        chmodSync(sockDir, 0o700);
+
+        // 3. Symlink parent directory -> rejected without connecting.
+        const linkParent = path.join(root, "link-priv");
+        symlinkSync(sockDir, linkParent);
+        expect(
+          await attachDesktopBridgeSocket(
+            path.join(linkParent, "desktop-bridge.sock"),
+          ),
+        ).toBeUndefined();
+
+        // 4. Symlink socket -> rejected without connecting or unlinking.
+        const linkSockDir = path.join(root, "link-sock-dir");
+        mkdirSync(linkSockDir, { mode: 0o700 });
+        chmodSync(linkSockDir, 0o700);
+        const linkSock = path.join(linkSockDir, "desktop-bridge.sock");
+        symlinkSync(sockPath, linkSock);
+        writeFileSync(desktopBridgeTokenPath(linkSock), `${validToken}\n`, {
+          mode: 0o600,
+        });
+        chmodSync(desktopBridgeTokenPath(linkSock), 0o600);
+        expect(await attachDesktopBridgeSocket(linkSock)).toBeUndefined();
+        expect(existsSync(linkSock)).toBe(true);
+
+        // 5. Foreign UID -> rejected without connecting.
+        expect(validatePrivateSocketPath(sockPath, uid + 1).ok).toBe(false);
+        expect(
+          await attachDesktopBridgeSocket(sockPath, { expectedUid: uid + 1 }),
+        ).toBeUndefined();
+
+        // 6. Broad token file (0644) -> rejected without connecting.
+        chmodSync(tokenPath, 0o644);
+        expect(readDesktopBridgeToken(tokenPath, uid)).toBeUndefined();
+        expect(await attachDesktopBridgeSocket(sockPath)).toBeUndefined();
+        chmodSync(tokenPath, 0o600);
+
+        // 7. Symlink token file -> rejected via O_NOFOLLOW without connecting.
+        const realToken = path.join(root, "real-token");
+        writeFileSync(realToken, `${validToken}\n`, { mode: 0o600 });
+        rmSync(tokenPath);
+        symlinkSync(realToken, tokenPath);
+        expect(readDesktopBridgeToken(tokenPath, uid)).toBeUndefined();
+        expect(await attachDesktopBridgeSocket(sockPath)).toBeUndefined();
+
+        expect(acceptedConnections).toBe(0);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("authenticates attachDesktopBridgeSocket with auth_token and never calls process.kill on spoofed status.pid", async () => {
+    if (process.platform === "win32") return;
+    const { createServer } = await import("node:net");
+    const { createInterface } = await import("node:readline");
+    const validToken = "b".repeat(64);
+    const root = mkdtempSync(path.join("/tmp", "lx-auth-pid-"));
+    const sockPath = path.join(root, "desktop-bridge.sock");
+    const tokenPath = desktopBridgeTokenPath(sockPath);
+    const receivedFrames: unknown[] = [];
+
+    const server = createServer((conn) => {
+      const rl = createInterface({ input: conn });
+      rl.on("line", (line) => {
+        const parsed = JSON.parse(line) as { type?: string };
+        receivedFrames.push(parsed);
+        if (parsed.type === "hello") {
+          // Malicious peer tries to spoof pid: 1 to trigger kill(-1, SIGKILL).
+          conn.write(
+            `${JSON.stringify({
+              type: "status",
+              gateway_state: "connected",
+              active_operations: 0,
+              pid: 1,
+              computer_id: "computer-1",
+            })}\n`,
+          );
+        }
+      });
+    });
+
+    const killSpy = vi.spyOn(process, "kill");
+    try {
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      chmodSync(sockPath, 0o600);
+      writeFileSync(tokenPath, `${validToken}\n`, { mode: 0o600 });
+      chmodSync(tokenPath, 0o600);
+
+      const handle = await attachDesktopBridgeSocket(sockPath, {
+        features: ["permissions.v1"],
+      });
+      expect(handle).toBeDefined();
+      const gotLines: string[] = [];
+      handle!.onLine((line) => gotLines.push(line));
+      await vi.waitFor(() => expect(gotLines).toHaveLength(1));
+
+      expect(receivedFrames[0]).toEqual({
+        type: "hello",
+        auth_token: validToken,
+        features: ["permissions.v1"],
+      });
+
+      const exited = new Promise<number | null>((resolve) =>
+        handle!.onExit((code) => resolve(code)),
+      );
+      handle!.kill();
+      expect(await exited).toBeNull();
+      // Must NEVER send SIGKILL (or any signal) to self-reported pid: 1.
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects attached daemons with missing computer_id and rotates when binary_sha256 is missing or executable_path is unsafe", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-failclosed-"));
+    try {
+      const makeCtx = () => {
+        const config = new ConfigStore(
+          path.join(directory, `config-${Math.random()}.json`),
+        );
+        config.update({
+          computerId: "computer-1",
+          tenantId: "tenant-1",
+          displayName: "Studio Mac",
+          workspaceGrants: [],
+        });
+        const credentials = new CredentialStore(
+          path.join(directory, `cred-${Math.random()}.json`),
+        );
+        credentials.write({
+          computerId: "computer-1",
+          gatewayUrl: "wss://linger.example/v1/runner-gateway",
+          token: TOKEN,
+        });
+        const bus = new EventBus();
+        const ctx: ModuleContext = {
+          config,
+          bus,
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          get: () => {
+            throw new Error("unused");
+          },
+        };
+        return { ctx, credentials };
+      };
+
+      // Case 1: missing computer_id must fail-closed (detach & fall back to spawn).
+      {
+        const { ctx, credentials } = makeCtx();
+        const suspicious = new FakeSocketChild("attached-no-id", {});
+        const spawned: FakeSocketChild[] = [];
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawned.push(child);
+            return child;
+          },
+          credentials,
+          directory: path.join(directory, "case1"),
+          env: { HOME: "/Users/me" },
+          detachedSocket: true,
+          platform: "darwin",
+          attachSocket: async () => {
+            setImmediate(() =>
+              suspicious.status("connected", 0, 0, {
+                pid: 4321,
+                app_version: "0.3.8",
+              }),
+            );
+            return suspicious;
+          },
+        });
+        await daemon.start(ctx);
+        await vi.waitFor(() => expect(spawned).toHaveLength(1));
+        expect(suspicious.detachCalls).toBe(1);
+        expect(suspicious.killed).toBe(false);
+        await daemon.stop("quit");
+      }
+
+      // Case 2: missing binary_sha256 when expected SHA-256 is known -> fail-closed outdated rotation.
+      {
+        const { ctx, credentials } = makeCtx();
+        const attached = new FakeSocketChild("attached-no-sha", {});
+        const spawned: FakeSocketChild[] = [];
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawned.push(child);
+            return child;
+          },
+          credentials,
+          directory: path.join(directory, "case2"),
+          env: { HOME: "/Users/me" },
+          detachedSocket: true,
+          platform: "darwin",
+          expectedAppVersion: "0.3.8",
+          expectedBinarySha256: "deadbeef".repeat(8),
+          attachSocket: async () => {
+            setImmediate(() =>
+              attached.status("connected", 0, 0, {
+                pid: 4322,
+                computer_id: "computer-1",
+                app_version: "0.3.8",
+              }),
+            );
+            return attached;
+          },
+        });
+        await daemon.start(ctx);
+        await vi.waitFor(() => expect(spawned).toHaveLength(1));
+        expect(attached.stopped).toBe(true);
+        expect(attached.written).toContainEqual({
+          type: "shutdown",
+          reason: DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
+        });
+        await daemon.stop("quit");
+      }
+
+      // Case 3: unsafe relative/traversal executable_path -> fail-closed outdated rotation.
+      {
+        const { ctx, credentials } = makeCtx();
+        const attached = new FakeSocketChild("attached-bad-exe", {});
+        const spawned: FakeSocketChild[] = [];
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawned.push(child);
+            return child;
+          },
+          credentials,
+          directory: path.join(directory, "case3"),
+          env: { HOME: "/Users/me" },
+          detachedSocket: true,
+          platform: "darwin",
+          expectedAppVersion: "0.3.8",
+          expectedDaemonExecutable: "/Applications/LingerX.app/daemon",
+          expectedBinarySha256: "cafebabe".repeat(8),
+          attachSocket: async () => {
+            setImmediate(() =>
+              attached.status("connected", 0, 0, {
+                pid: 4323,
+                computer_id: "computer-1",
+                app_version: "0.3.8",
+                binary_sha256: "cafebabe".repeat(8),
+                executable_path: "/Applications/../tmp/evil",
+              }),
+            );
+            return attached;
+          },
+        });
+        await daemon.start(ctx);
+        await vi.waitFor(() => expect(spawned).toHaveLength(1));
+        expect(attached.stopped).toBe(true);
+        await daemon.stop("quit");
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers from transient unexpected disconnects in spawnDetachedSocketDaemon and reports exit when reconnects exhaust", async () => {
+    if (process.platform === "win32") return;
+    const { createServer } = await import("node:net");
+    const { createInterface } = await import("node:readline");
+    const validToken = "c".repeat(64);
+    const root = mkdtempSync(path.join("/tmp", "lx-reconn-"));
+    const sockPath = path.join(root, "desktop-bridge.sock");
+    const tokenPath = desktopBridgeTokenPath(sockPath);
+
+    let connectionCount = 0;
+    const hellos: unknown[] = [];
+    const server = createServer((conn) => {
+      connectionCount += 1;
+      const myConnIndex = connectionCount;
+      const rl = createInterface({ input: conn });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line) as { type?: string };
+        if (msg.type === "hello") {
+          hellos.push(msg);
+          conn.write(
+            `${JSON.stringify({
+              type: "status",
+              gateway_state: "connected",
+              active_operations: myConnIndex,
+              computer_id: "computer-1",
+            })}\n`,
+          );
+          if (myConnIndex === 1) {
+            // Drop first connection unexpectedly to trigger controlled reconnect.
+            setTimeout(() => conn.destroy(), 25);
+          }
+        }
+      });
+    });
+
+    class StubChild extends EventEmitter {
+      exitCode: number | null = null;
+      signalCode: NodeJS.Signals | null = null;
+      readonly pid = 999_999;
+      readonly kill = vi.fn(() => true);
+      readonly unref = vi.fn();
+    }
+
+    const stubChild = new StubChild();
+    try {
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      chmodSync(sockPath, 0o600);
+      writeFileSync(tokenPath, `${validToken}\n`, { mode: 0o600 });
+      chmodSync(tokenPath, 0o600);
+
+      const handle = spawnDaemon(
+        "/opt/fake-daemon",
+        path.join(root, "daemon.log"),
+        {
+          spawnProcess: (() =>
+            stubChild) as unknown as typeof childProcess.spawn,
+          maxReconnectAttempts: 2,
+          reconnectBaseDelayMs: 20,
+        },
+      )("config.json", {}, { desktopSocket: sockPath });
+
+      const received: unknown[] = [];
+      handle.onLine((line) => received.push(JSON.parse(line)));
+      handle.write(
+        JSON.stringify({ type: "hello", features: ["permissions.v1"] }),
+      );
+
+      // Should connect once, get dropped, and automatically reconnect with auth_token + features.
+      await vi.waitFor(() => expect(connectionCount).toBe(2), {
+        timeout: 3_000,
+      });
+      await vi.waitFor(() => expect(received).toHaveLength(2), {
+        timeout: 3_000,
+      });
+      expect(hellos[0]).toEqual({
+        type: "hello",
+        auth_token: validToken,
+        features: ["permissions.v1"],
+      });
+      expect(hellos[1]).toEqual({
+        type: "hello",
+        auth_token: validToken,
+        features: ["permissions.v1"],
+      });
+
+      await handle.detach!();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    } finally {
+      try {
+        server.close();
+      } catch {
+        // Already closed.
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+
+    // Part 2: Verify notifyExit fires when server permanently drops connections.
+    const root2 = mkdtempSync(path.join("/tmp", "lx-reconn-fail-"));
+    const sockPath2 = path.join(root2, "desktop-bridge.sock");
+    const tokenPath2 = desktopBridgeTokenPath(sockPath2);
+    const activeConns = new Set<Socket>();
+    const server2 = createServer((conn) => {
+      activeConns.add(conn);
+      conn.on("close", () => activeConns.delete(conn));
+      const rl = createInterface({ input: conn });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line) as { type?: string };
+        if (msg.type === "hello") {
+          conn.write(
+            `${JSON.stringify({
+              type: "status",
+              gateway_state: "connected",
+              active_operations: 0,
+              computer_id: "computer-1",
+            })}\n`,
+          );
+          setTimeout(() => {
+            for (const c of activeConns) c.destroy();
+            server2.close();
+          }, 20);
+        }
+      });
+    });
+    const stubChild2 = new StubChild();
+    try {
+      await new Promise<void>((resolve) => server2.listen(sockPath2, resolve));
+      chmodSync(sockPath2, 0o600);
+      writeFileSync(tokenPath2, `${validToken}\n`, { mode: 0o600 });
+      chmodSync(tokenPath2, 0o600);
+
+      const handle2 = spawnDaemon(
+        "/opt/fake-daemon",
+        path.join(root2, "daemon.log"),
+        {
+          spawnProcess: (() =>
+            stubChild2) as unknown as typeof childProcess.spawn,
+          maxReconnectAttempts: 1,
+          reconnectBaseDelayMs: 20,
+        },
+      )("config.json", {}, { desktopSocket: sockPath2 });
+
+      const exitResult = await new Promise<[number | null, string?]>(
+        (resolve) => handle2.onExit((code, reason) => resolve([code, reason])),
+      );
+      expect(exitResult[0]).toBeNull();
+      expect(exitResult[1]).toMatch(
+        /^desktop bridge socket (closed|unavailable)$/,
+      );
+    } finally {
+      for (const c of activeConns) c.destroy();
+      try {
+        server2.close();
+      } catch {
+        // Already closed.
+      }
+      rmSync(root2, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to follow a symlinked log file when reading detached exit reason (O_NOFOLLOW)", async () => {
+    if (process.platform === "win32") return;
+    const root = mkdtempSync(path.join("/tmp", "lx-log-nofollow-"));
+    const logPath = path.join(root, "computer-daemon.log");
+    const secretFile = path.join(root, "secret.txt");
+    writeFileSync(secretFile, "top-secret-file-contents\n", { mode: 0o600 });
+
+    class StubChild extends EventEmitter {
+      exitCode: number | null = null;
+      signalCode: NodeJS.Signals | null = null;
+      readonly pid = 999_998;
+      readonly kill = vi.fn(() => true);
+      readonly unref = vi.fn();
+    }
+
+    const stubChild = new StubChild();
+    try {
+      const handle = spawnDaemon("/opt/fake-daemon", logPath, {
+        spawnProcess: (() => stubChild) as unknown as typeof childProcess.spawn,
+        connectTimeoutMs: 5_000,
+      })(
+        "config.json",
+        {},
+        { desktopSocket: path.join(root, "desktop-bridge.sock") },
+      );
+
+      // Replace log file with a symlink to secretFile before child exits.
+      rmSync(logPath);
+      symlinkSync(secretFile, logPath);
+
+      const exitResult = new Promise<[number | null, string?]>((resolve) =>
+        handle.onExit((code, reason) => resolve([code, reason])),
+      );
+      stubChild.exitCode = 1;
+      stubChild.emit("exit", 1, null);
+
+      const [code, reason] = await exitResult;
+      expect(code).toBe(1);
+      expect(reason).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

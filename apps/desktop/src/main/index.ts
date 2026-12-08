@@ -769,6 +769,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
               shellDaemonPath,
               path.join(userData, "logs", "computer-daemon.log"),
             ),
+            executablePath: shellDaemonPath,
+            appVersion: isValidSemver(release.appVersion)
+              ? release.appVersion
+              : shellVersion,
             teamhubCliDirectory: path.join(here, "../teamhub-cli"),
             extraEnv: {
               ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
@@ -806,6 +810,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
                 daemonExe,
                 path.join(userData, "logs", "computer-daemon.log"),
               ),
+              executablePath: daemonExe,
+              appVersion: isValidSemver(release.appVersion)
+                ? release.appVersion
+                : shellVersion,
               teamhubCliDirectory: path.join(daemonDir, "teamhub-cli"),
               extraEnv: {
                 ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
@@ -858,6 +866,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             shellDaemonPath,
             path.join(userData, "logs", "computer-daemon.log"),
           ),
+          executablePath: shellDaemonPath,
+          appVersion: shellVersion,
           teamhubCliDirectory: path.join(here, "../teamhub-cli"),
           extraEnv: {
             ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),

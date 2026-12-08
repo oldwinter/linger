@@ -139,7 +139,7 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			Provider:         prov,
 			WorkingDirectory: workDir,
 		}
-		policy, opts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, nil)
+		policy, opts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, "", "", nil)
 
 		if opKind != "run.start" {
 			if policy != nil {

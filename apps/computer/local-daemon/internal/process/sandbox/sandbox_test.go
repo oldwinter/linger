@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,30 +18,36 @@ import (
 )
 
 type sandboxProbeRequest struct {
-	Policy            Policy `json:"policy"`
-	ApplyInProcess    bool   `json:"apply_in_process"`
-	ManagedHookFile   string `json:"managed_hook_file"`
-	ManagedHookDir    string `json:"managed_hook_dir"`
-	SensitiveKeyFile  string `json:"sensitive_key_file"`
-	WorkspaceDir      string `json:"workspace_dir"`
-	OperationTempDir  string `json:"operation_temp_dir"`
-	ExpectChmodDenied bool   `json:"expect_chmod_denied"`
+	Policy                  Policy `json:"policy"`
+	ApplyInProcess          bool   `json:"apply_in_process"`
+	ManagedHookFile         string `json:"managed_hook_file"`
+	ManagedHookDir          string `json:"managed_hook_dir"`
+	SensitiveKeyFile        string `json:"sensitive_key_file"`
+	WorkspaceDir            string `json:"workspace_dir"`
+	OperationTempDir        string `json:"operation_temp_dir"`
+	DesktopBridgeTokenFile  string `json:"desktop_bridge_token_file,omitempty"`
+	DesktopBridgeSocketPath string `json:"desktop_bridge_socket_path,omitempty"`
+	ExpectChmodDenied       bool   `json:"expect_chmod_denied"`
 }
 
 type sandboxProbeReport struct {
-	ReadHookErr       string `json:"read_hook_err,omitempty"`
-	WriteHookErr      string `json:"write_hook_err,omitempty"`
-	WriteHookPerm     bool   `json:"write_hook_perm"`
-	CreateInHookErr   string `json:"create_in_hook_err,omitempty"`
-	CreateInHookPerm  bool   `json:"create_in_hook_perm"`
-	ChmodHookErr      string `json:"chmod_hook_err,omitempty"`
-	ChmodHookPerm     bool   `json:"chmod_hook_perm"`
-	ReadSSHKeyErr     string `json:"read_ssh_key_err,omitempty"`
-	ReadSSHKeyPerm    bool   `json:"read_ssh_key_perm"`
-	WriteWorkspaceErr string `json:"write_workspace_err,omitempty"`
-	WriteWorkspacePrm bool   `json:"write_workspace_perm"`
-	WriteOpTempErr    string `json:"write_op_temp_err,omitempty"`
-	ApplyErr          string `json:"apply_err,omitempty"`
+	ReadHookErr         string `json:"read_hook_err,omitempty"`
+	WriteHookErr        string `json:"write_hook_err,omitempty"`
+	WriteHookPerm       bool   `json:"write_hook_perm"`
+	CreateInHookErr     string `json:"create_in_hook_err,omitempty"`
+	CreateInHookPerm    bool   `json:"create_in_hook_perm"`
+	ChmodHookErr        string `json:"chmod_hook_err,omitempty"`
+	ChmodHookPerm       bool   `json:"chmod_hook_perm"`
+	ReadSSHKeyErr       string `json:"read_ssh_key_err,omitempty"`
+	ReadSSHKeyPerm      bool   `json:"read_ssh_key_perm"`
+	ReadBridgeTokenErr  string `json:"read_bridge_token_err,omitempty"`
+	ReadBridgeTokenPerm bool   `json:"read_bridge_token_perm"`
+	DialBridgeSockErr   string `json:"dial_bridge_sock_err,omitempty"`
+	DialBridgeSockPerm  bool   `json:"dial_bridge_sock_perm"`
+	WriteWorkspaceErr   string `json:"write_workspace_err,omitempty"`
+	WriteWorkspacePrm   bool   `json:"write_workspace_perm"`
+	WriteOpTempErr      string `json:"write_op_temp_err,omitempty"`
+	ApplyErr            string `json:"apply_err,omitempty"`
 }
 
 func isPermissionErrno(err error) bool {
@@ -90,6 +97,21 @@ func TestSandboxHelperProcess(t *testing.T) {
 	if _, err := os.ReadFile(req.SensitiveKeyFile); err != nil {
 		report.ReadSSHKeyErr = err.Error()
 		report.ReadSSHKeyPerm = isPermissionErrno(err)
+	}
+	if req.DesktopBridgeTokenFile != "" {
+		if _, err := os.ReadFile(req.DesktopBridgeTokenFile); err != nil {
+			report.ReadBridgeTokenErr = err.Error()
+			report.ReadBridgeTokenPerm = isPermissionErrno(err)
+		}
+	}
+	if req.DesktopBridgeSocketPath != "" {
+		conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(context.Background(), "unix", req.DesktopBridgeSocketPath)
+		if err != nil {
+			report.DialBridgeSockErr = err.Error()
+			report.DialBridgeSockPerm = isPermissionErrno(err)
+		} else {
+			_ = conn.Close()
+		}
 	}
 	if err := os.WriteFile(filepath.Join(req.WorkspaceDir, "escape.txt"), []byte("mutated"), 0o600); err != nil {
 		report.WriteWorkspaceErr = err.Error()
@@ -166,10 +188,52 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 		{WritablePaths: []string{""}},
 		{DeniedPaths: []string{filepath.Join(home, "bad\npath")}},
 		{ReadablePaths: []string{filepath.Join(home, "bad\x00path")}},
+		{DeniedUnixSockets: []string{"relative/bridge.sock"}},
+		{DeniedUnixSockets: []string{filepath.Join(home, "bad\nbridge.sock")}},
 	} {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("expected Policy.Validate to fail for %+v", bad)
 		}
+	}
+}
+
+func TestDesktopBridgeSandboxIsolationPaths(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	fallbackDir := filepath.Join(root, "lx-db-501-0123456789abcdef")
+	fallbackSock := filepath.Join(fallbackDir, "desktop-bridge.sock")
+
+	deniedPaths, deniedSockets := DesktopBridgeDeniedPaths(stateDir, fallbackSock)
+	for _, wantPath := range []string{
+		fallbackSock,
+		filepath.Join(fallbackDir, "desktop-bridge.token"),
+		fallbackDir,
+		filepath.Join(stateDir, "desktop-bridge.sock"),
+		filepath.Join(stateDir, "desktop-bridge.token"),
+	} {
+		if !slices.Contains(deniedPaths, wantPath) {
+			t.Fatalf("DesktopBridgeDeniedPaths missing denied path %q in %v", wantPath, deniedPaths)
+		}
+	}
+	if slices.Contains(deniedPaths, stateDir) {
+		t.Fatalf("DesktopBridgeDeniedPaths must not block entire stateDir %q so runtime-homes stays usable", stateDir)
+	}
+	for _, wantSock := range []string{fallbackSock, filepath.Join(stateDir, "desktop-bridge.sock")} {
+		if !slices.Contains(deniedSockets, wantSock) {
+			t.Fatalf("DesktopBridgeDeniedPaths missing denied unix socket %q in %v", wantSock, deniedSockets)
+		}
+	}
+
+	policy := StandardPolicy(root, filepath.Join(root, "ws"), filepath.Join(root, "tmp")).
+		WithDesktopBridgeIsolation(stateDir, fallbackSock)
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("WithDesktopBridgeIsolation.Validate: %v", err)
+	}
+	if !slices.Contains(policy.DeniedUnixSockets, fallbackSock) {
+		t.Fatalf("policy.DeniedUnixSockets missing %q: %v", fallbackSock, policy.DeniedUnixSockets)
+	}
+	if !slices.Contains(policy.DeniedPaths, filepath.Join(fallbackDir, "desktop-bridge.token")) {
+		t.Fatalf("policy.DeniedPaths missing desktop-bridge.token: %v", policy.DeniedPaths)
 	}
 }
 
@@ -216,16 +280,48 @@ func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing
 		t.Fatal(err)
 	}
 
-	policy := ReadOnlySweepPolicy(fakeHome, wsDir, opTemp, hookDir)
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bridgeTokenFile := filepath.Join(stateDir, "desktop-bridge.token")
+	if err := os.WriteFile(bridgeTokenFile, []byte(strings.Repeat("a", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bridgeSockDir, err := os.MkdirTemp("/tmp", "lxsb-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(bridgeSockDir) })
+	bridgeSockPath := filepath.Join(bridgeSockDir, "desktop-bridge.sock")
+	bridgeListener, err := net.Listen("unix", bridgeSockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bridgeListener.Close() })
+	go func() {
+		for {
+			conn, acceptErr := bridgeListener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	policy := ReadOnlySweepPolicy(fakeHome, wsDir, opTemp, hookDir).
+		WithDesktopBridgeIsolation(stateDir, bridgeSockPath)
 	req := sandboxProbeRequest{
-		Policy:            policy,
-		ApplyInProcess:    runtime.GOOS == "linux",
-		ManagedHookFile:   hookFile,
-		ManagedHookDir:    hookDir,
-		SensitiveKeyFile:  sshKey,
-		WorkspaceDir:      wsDir,
-		OperationTempDir:  opTemp,
-		ExpectChmodDenied: runtime.GOOS == "darwin",
+		Policy:                  policy,
+		ApplyInProcess:          runtime.GOOS == "linux",
+		ManagedHookFile:         hookFile,
+		ManagedHookDir:          hookDir,
+		SensitiveKeyFile:        sshKey,
+		WorkspaceDir:            wsDir,
+		OperationTempDir:        opTemp,
+		DesktopBridgeTokenFile:  bridgeTokenFile,
+		DesktopBridgeSocketPath: bridgeSockPath,
+		ExpectChmodDenied:       runtime.GOOS == "darwin",
 	}
 	encodedReq, err := json.Marshal(req)
 	if err != nil {
@@ -278,6 +374,12 @@ func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing
 	}
 	if !report.ReadSSHKeyPerm {
 		t.Fatalf("reading simulated ~/.ssh/id_test must fail with EACCES/EPERM, got report=%+v", report)
+	}
+	if !report.ReadBridgeTokenPerm {
+		t.Fatalf("reading desktop-bridge.token must fail with EACCES/EPERM, got report=%+v", report)
+	}
+	if runtime.GOOS == "darwin" && !report.DialBridgeSockPerm {
+		t.Fatalf("dialing desktop-bridge.sock under Seatbelt must fail with EACCES/EPERM, got report=%+v", report)
 	}
 	if !report.WriteWorkspacePrm {
 		t.Fatalf("writing to workspace in read_only_sweep must fail with EACCES/EPERM, got report=%+v", report)

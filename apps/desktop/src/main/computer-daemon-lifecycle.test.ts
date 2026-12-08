@@ -251,32 +251,56 @@ describe.skipIf(process.platform === "win32")(
       const socketDaemonPath = path.join(sockDir, "socket-daemon.mjs");
       const SOCKET_DAEMON = `#!${process.execPath}
 import { spawn } from "node:child_process";
-import { renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import path from "node:path";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
 const sockIndex = args.indexOf("--desktop-socket");
 const sockPath = sockIndex >= 0 ? args[sockIndex + 1] : "";
+const tokenPath = path.join(path.dirname(sockPath), "desktop-bridge.token");
+const expectedToken = randomBytes(32).toString("hex");
 const dir = process.env.FAKE_DAEMON_DIR;
 const runtime = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
   stdio: "ignore",
 });
 let activeClient = null;
 const server = createServer((socket) => {
-  if (activeClient && activeClient !== socket) activeClient.destroy();
-  activeClient = socket;
-  socket.write(JSON.stringify({
-    type: "status",
-    gateway_state: "connected",
-    active_operations: 1,
-    pid: process.pid,
-    app_version: "0.3.7",
-    computer_id: "computer-1",
-  }) + "\\n");
+  let authenticated = false;
   const rl = createInterface({ input: socket });
   rl.on("line", (line) => {
-    const msg = JSON.parse(line);
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (!authenticated) {
+      const provided = typeof msg.auth_token === "string" ? msg.auth_token : "";
+      const valid =
+        msg.type === "hello" &&
+        provided.length === expectedToken.length &&
+        timingSafeEqual(Buffer.from(provided), Buffer.from(expectedToken));
+      if (!valid) {
+        socket.destroy();
+        return;
+      }
+      authenticated = true;
+      if (activeClient && activeClient !== socket) activeClient.destroy();
+      activeClient = socket;
+      socket.write(JSON.stringify({
+        type: "status",
+        gateway_state: "connected",
+        active_operations: 1,
+        pid: process.pid,
+        app_version: "0.3.7",
+        computer_id: "computer-1",
+      }) + "\\n");
+      return;
+    }
     if (msg.type === "detach") {
       socket.end();
       return;
@@ -289,6 +313,7 @@ const server = createServer((socket) => {
       runtime.kill("SIGTERM");
       writeFileSync(dir + "/shutdown", msg.reason || "shutdown");
       server.close(() => {
+        try { unlinkSync(tokenPath); } catch {}
         try { unlinkSync(sockPath); } catch {}
         process.exit(0);
       });
@@ -297,6 +322,9 @@ const server = createServer((socket) => {
   });
 });
 server.listen(sockPath, () => {
+  chmodSync(sockPath, 0o600);
+  writeFileSync(tokenPath, expectedToken + "\\n", { mode: 0o600 });
+  chmodSync(tokenPath, 0o600);
   writeFileSync(
     dir + "/pids.json.tmp",
     JSON.stringify({ daemon: process.pid, runtime: runtime.pid }),
