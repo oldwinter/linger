@@ -47,17 +47,21 @@ export function resolveSubscriptionStatus(
   if (status.mode !== "subscription") {
     return { activeRuntime: undefined, activeRuntimeReady: true, status };
   }
-  if (!computer || computer.runtimes.length === 0) {
+  const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
+  if (!computer || runtimes.length === 0) {
     return { activeRuntime: status.runtime, activeRuntimeReady: true, status };
   }
+  const safeComputer =
+    computer.runtimes === runtimes ? computer : { ...computer, runtimes };
   const reportedReady =
-    status.runtime !== "pi" && appStatus(computer, status.runtime) === "ready";
+    status.runtime !== "pi" &&
+    appStatus(safeComputer, status.runtime) === "ready";
   if (reportedReady) {
     return { activeRuntime: status.runtime, activeRuntimeReady: true, status };
   }
   if (!(status.runtime_model ?? "").trim()) {
     const readyFallback = SUBSCRIPTION_RUNTIMES.find(
-      (runtimeType) => appStatus(computer, runtimeType) === "ready",
+      (runtimeType) => appStatus(safeComputer, runtimeType) === "ready",
     );
     if (readyFallback) {
       return {
@@ -105,7 +109,13 @@ export function SubscriptionPanel({
 }) {
   const t = useT();
   const computersHref = `/t/${encodeURIComponent(tenantId)}/settings/computers`;
-  const resolved = resolveSubscriptionStatus(status, computer);
+  const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
+  const safeComputer = computer
+    ? computer.runtimes === runtimes
+      ? computer
+      : { ...computer, runtimes }
+    : undefined;
+  const resolved = resolveSubscriptionStatus(status, safeComputer);
   const effectiveStatus = resolved.status;
 
   // Always show Claude Code and Codex, plus any other subscription-capable
@@ -115,15 +125,20 @@ export function SubscriptionPanel({
     if (resolved.activeRuntime === runtimeType) {
       return true;
     }
-    if (!computer) return false;
-    const entry = computer.runtimes.find((item) => item.type === runtimeType);
+    if (!safeComputer) return false;
+    const entry = runtimes.find((item) => item.type === runtimeType);
     return Boolean(entry && entry.status !== "not_installed");
   });
 
-  const activeRuntimeLabel = modelSourceRuntimeLabels[effectiveStatus.runtime];
-  const readySubscriptionRuntime = computer
+  const activeRuntimeLabel = Object.hasOwn(
+    modelSourceRuntimeLabels,
+    effectiveStatus.runtime,
+  )
+    ? modelSourceRuntimeLabels[effectiveStatus.runtime]
+    : String(effectiveStatus.runtime ?? "");
+  const readySubscriptionRuntime = safeComputer
     ? SUBSCRIPTION_RUNTIMES.find(
-        (runtimeType) => appStatus(computer, runtimeType) === "ready",
+        (runtimeType) => appStatus(safeComputer, runtimeType) === "ready",
       )
     : undefined;
   const defaultPoolRuntime: SubscriptionAccountRuntime =
@@ -157,11 +172,9 @@ export function SubscriptionPanel({
 
         <div className="mt-4 divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
           {visibleRuntimes.map((runtimeType) => {
-            const entry = computer?.runtimes.find(
-              (item) => item.type === runtimeType,
-            );
-            const runtimeStatus = computer
-              ? appStatus(computer, runtimeType)
+            const entry = runtimes.find((item) => item.type === runtimeType);
+            const runtimeStatus = safeComputer
+              ? appStatus(safeComputer, runtimeType)
               : "ready";
             const isReady = runtimeStatus === "ready";
             const isCurrent = isReady && resolved.activeRuntime === runtimeType;
@@ -196,7 +209,9 @@ export function SubscriptionPanel({
                             statusBadgeTone(runtimeStatus),
                           )}
                         >
-                          {t(runtimeStatusLabels[runtimeStatus])}
+                          {Object.hasOwn(runtimeStatusLabels, runtimeStatus)
+                            ? t(runtimeStatusLabels[runtimeStatus])
+                            : String(runtimeStatus ?? "")}
                         </span>
                       </div>
                     </div>

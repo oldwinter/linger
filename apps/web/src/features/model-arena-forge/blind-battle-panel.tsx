@@ -78,6 +78,12 @@ export function BlindBattlePanel({
   const startBattleMutation = useStartBattleMutation(client);
   const voteBattleMutation = useVoteBattleMutation(client);
   const scoreboardQuery = useScoreboardQuery(client, boardCategory);
+  const scoreboardRatings = Array.isArray(scoreboardQuery.data?.ratings)
+    ? scoreboardQuery.data.ratings
+    : [];
+  const scoreboardHeadToHead = Array.isArray(scoreboardQuery.data?.headToHead)
+    ? scoreboardQuery.data.headToHead
+    : [];
 
   function categoryLabel(cat: BattleCategory | "overall"): string {
     switch (cat) {
@@ -91,6 +97,8 @@ export function BlindBattlePanel({
         return t(m.battleCategoryReasoning);
       case "general":
         return t(m.battleCategoryGeneral);
+      default:
+        return String(cat ?? "");
     }
   }
 
@@ -442,7 +450,7 @@ export function BlindBattlePanel({
               {t(m.retryAction)}
             </Button>
           </div>
-        ) : scoreboardQuery.data && scoreboardQuery.data.ratings.length > 0 ? (
+        ) : scoreboardRatings.length > 0 ? (
           <div className="mt-3">
             <div className="overflow-x-auto">
               <table className="w-full min-w-[380px] text-left text-xs">
@@ -466,7 +474,7 @@ export function BlindBattlePanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {scoreboardQuery.data.ratings.map((row, index) => (
+                  {scoreboardRatings.map((row, index) => (
                     <tr
                       className="border-b border-border/60 last:border-b-0"
                       key={row.modelId}
@@ -495,13 +503,13 @@ export function BlindBattlePanel({
               </table>
             </div>
 
-            {scoreboardQuery.data.headToHead.length > 0 ? (
+            {scoreboardHeadToHead.length > 0 ? (
               <div className="mt-4 border-t border-border pt-3">
                 <h4 className="text-xs font-medium text-app-muted">
                   {t(m.battleHeadToHeadHeading)}
                 </h4>
                 <div className="mt-2 flex flex-wrap gap-2">
-                  {scoreboardQuery.data.headToHead.map((pair) => (
+                  {scoreboardHeadToHead.map((pair) => (
                     <div
                       className="max-w-full break-words rounded-lg border border-border bg-card px-3 py-1.5 text-xs"
                       key={`${pair.modelA}:${pair.modelB}`}

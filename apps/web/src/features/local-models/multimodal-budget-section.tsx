@@ -25,6 +25,8 @@ function strategyBadgeTone(strategy: MultimodalSchedulingStrategy): string {
     case "exclusive_lease":
     case "over_budget":
       return "bg-(--app-status-danger-surface) text-(--app-status-danger-text)";
+    default:
+      return "bg-muted text-muted-foreground";
   }
 }
 
@@ -41,6 +43,8 @@ function strategyLabel(
       return t(m.multimodalStrategyExclusive);
     case "over_budget":
       return t(m.multimodalStrategyOverBudget);
+    default:
+      return String(strategy ?? "");
   }
 }
 

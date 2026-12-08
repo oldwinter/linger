@@ -69,18 +69,25 @@ export function WorkItemStoryPage() {
     queryFn: () => loadNoteFromThatDay(client, tenantId, openedDay ?? ""),
     queryKey: ["teamhub", tenantId, "pocket-note-for-work", openedDay],
   });
+  const assignees = Array.isArray(item?.assignees) ? item.assignees : [];
+  const timelineItems = Array.isArray(timelineQuery.data?.items)
+    ? timelineQuery.data.items
+    : [];
   const members = useQuery({
     ...roomMembersQueryOptions(client, tenantId, item?.work_room_id ?? ""),
-    enabled: Boolean(item?.work_room_id && item.assignees.length > 0),
+    enabled: Boolean(item?.work_room_id && assignees.length > 0),
   });
+  const memberItems = Array.isArray(members.data?.items)
+    ? members.data.items
+    : [];
   const missingAssignees =
     item && members.data
       ? assigneesMissingFromRoom(
-          item.assignees.map((assignee) => ({
+          assignees.map((assignee) => ({
             id: assignee.actor.id,
             name: assignee.actor.display_name,
           })),
-          new Set(members.data.items.map((member) => member.actor.id)),
+          new Set(memberItems.map((member) => member.actor.id)),
         )
       : [];
   const missingAssigneeText = assigneesMissingFromRoomText(
@@ -89,7 +96,7 @@ export function WorkItemStoryPage() {
   );
   const roomId =
     item?.work_room_id ??
-    timelineQuery.data?.items.reduce<string | undefined>(
+    timelineItems.reduce<string | undefined>(
       (found, entry) =>
         found ??
         (entry.type === "activity" ? entry.activity.room_id : undefined),
@@ -153,7 +160,7 @@ export function WorkItemStoryPage() {
                 </p>
               ) : null}
               <p className="mt-3 whitespace-pre-wrap text-sm text-foreground [overflow-wrap:anywhere]">
-                {item.description.trim()
+                {typeof item.description === "string" && item.description.trim()
                   ? item.description
                   : t(m.noDescriptionYet)}
               </p>
@@ -201,9 +208,9 @@ export function WorkItemStoryPage() {
                 >
                   {t(m.whatHappened)}
                 </h2>
-                {timelineQuery.data?.items.length ? (
+                {timelineItems.length ? (
                   <ol className="mt-3 flex flex-col gap-3">
-                    {timelineQuery.data.items.map((entry) =>
+                    {timelineItems.map((entry) =>
                       entry.type === "comment" ? (
                         <li
                           className="rounded-2xl border border-border px-4 py-3"
@@ -213,7 +220,8 @@ export function WorkItemStoryPage() {
                             {entry.comment.author.display_name}
                           </p>
                           <p className="mt-1 whitespace-pre-wrap text-sm text-foreground [overflow-wrap:anywhere]">
-                            {entry.comment.body.trim()
+                            {typeof entry.comment.body === "string" &&
+                            entry.comment.body.trim()
                               ? entry.comment.body
                               : t(m.commentWasRemoved)}
                           </p>

@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { DecisionCard } from "@/features/rooms/cards/decision-card";
 import type { DecisionMessageCard } from "@/features/rooms/cards/room-message-card-contract";
 
+import { ExternalAccessRequestDecisionView } from "./external-access-request-view";
+
 function buildAccessRequestCard(): DecisionMessageCard {
   return {
     card_type: "personal_notice",
@@ -96,5 +98,15 @@ describe("external_access_request DecisionCard", () => {
 
     expect(screen.queryByRole("button", { name: "Grant access" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
+  });
+
+  it("falls back to the raw provider string for unknown providers", () => {
+    const view = {
+      ...buildAccessRequestCard().external_access_request!,
+      provider: "discord" as never,
+    };
+    render(<ExternalAccessRequestDecisionView view={view} />);
+
+    expect(screen.getByText("discord")).toBeVisible();
   });
 });

@@ -68,7 +68,8 @@ export function formatIdleGateCheckDetail(
   check: IdleGateCheckView,
   t: Translate,
 ): string {
-  const detail = check.detail.trim();
+  const rawDetail = typeof check.detail === "string" ? check.detail : "";
+  const detail = rawDetail.trim();
 
   switch (check.id) {
     case "power": {
@@ -159,7 +160,10 @@ export function formatIdleGateCheckDetail(
           required: lowMatch[2],
         });
       }
-      return check.detail;
+      return rawDetail;
     }
+
+    default:
+      return rawDetail;
   }
 }

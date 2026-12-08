@@ -186,7 +186,7 @@ function createInitialEditDraft(item: TeamHubWorkItem): WorkItemEditDraftState {
   const externalLinks = editableExternalLinksFrom(item.external_links);
   return {
     baseline: item,
-    description: item.description,
+    description: typeof item.description === "string" ? item.description : "",
     externalLinks,
     nextLinkId: externalLinks.length + 1,
     priority: item.priority,
@@ -467,7 +467,8 @@ export function WorkItemDetailDrawer({
               <h2 className="text-base font-semibold leading-6 text-foreground [overflow-wrap:anywhere]">
                 {item.title}
               </h2>
-              {item.description.trim() ? (
+              {typeof item.description === "string" &&
+              item.description.trim() ? (
                 <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-app-body [overflow-wrap:anywhere]">
                   {item.description}
                 </p>
@@ -1418,6 +1419,8 @@ function formatResolution(
       return t(m.resolutionNotPlanned);
     case "duplicate":
       return t(m.resolutionDuplicate);
+    default:
+      return String(resolution);
   }
 }
 
@@ -1439,5 +1442,7 @@ function formatExecutionStatus(
       return t(m.executionFailed);
     case "canceled":
       return t(m.executionCanceled);
+    default:
+      return String(status);
   }
 }

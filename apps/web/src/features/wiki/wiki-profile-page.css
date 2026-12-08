@@ -80,8 +80,8 @@
 
 .wiki-profile-source-chip {
   display: grid;
-  width: 26px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
   place-items: center;
   overflow: hidden;
   border-radius: 9999px;
@@ -90,6 +90,17 @@
     0 0 0 2px var(--app-surface),
     inset 0 0 0 1px hsl(var(--town-border));
   transition: transform 150ms ease;
+}
+
+@media (pointer: coarse) {
+  .wiki-profile-source {
+    margin-left: 0;
+  }
+
+  .wiki-profile-source-chip {
+    width: 40px;
+    height: 40px;
+  }
 }
 
 .wiki-profile-source:is(:hover, :focus-within) .wiki-profile-source-chip {
