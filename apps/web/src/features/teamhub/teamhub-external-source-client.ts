@@ -83,6 +83,11 @@ export interface TeamHubExternalSourceClient {
     connectionId: string,
     enabled: boolean,
   ): Promise<TeamHubExternalConnection>;
+  setExternalConnectionDefaultWritePolicy(
+    connectionId: string,
+    defaultWritePolicy: TeamHubExternalConnectionWritePolicy,
+    options?: { applyToExisting?: boolean },
+  ): Promise<TeamHubExternalConnection>;
 }
 
 export function createHttpTeamHubExternalSourceClient(
@@ -239,6 +244,23 @@ export function createHttpTeamHubExternalSourceClient(
           {
             params: connection(externalConnectionId),
             body: { enabled },
+          },
+        ),
+      ),
+    setExternalConnectionDefaultWritePolicy: (
+      externalConnectionId,
+      defaultWritePolicy,
+      options,
+    ) =>
+      data(
+        api.PUT(
+          "/v0/external-connections/{externalConnectionId}/default-write-policy",
+          {
+            params: connection(externalConnectionId),
+            body: {
+              default_write_policy: defaultWritePolicy,
+              ...(options?.applyToExisting ? { apply_to_existing: true } : {}),
+            },
           },
         ),
       ),

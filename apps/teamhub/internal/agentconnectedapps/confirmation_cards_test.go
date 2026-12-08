@@ -62,3 +62,125 @@ func TestGmailDraftMessagePrefersHTMLAndListsAttachments(t *testing.T) {
 		t.Fatalf("draft %+v err=%v", message, err)
 	}
 }
+
+func TestDescribeConfirmationGitHubWorkspaceAndStrictWrites(t *testing.T) {
+	t.Parallel()
+	github := externalsource.AgentToolConnection{AppKey: "github", IdentityLabel: "@oldwinter"}
+	sha := "0123456789abcdef0123456789abcdef01234567"
+
+	branchCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_CREATE_A_REFERENCE",
+		Arguments: map[string]any{
+			"owner": "oldwinter",
+			"repo":  "linger",
+			"ref":   "refs/heads/feat/policy-681",
+			"sha":   sha,
+		},
+	})
+	if branchCard.Kind != "change" || branchCard.Title != "Create branch feat/policy-681 in oldwinter/linger" {
+		t.Fatalf("branch card=%+v", branchCard)
+	}
+	if len(branchCard.Fields) != 3 ||
+		branchCard.Fields[0].Label != "Repository" || branchCard.Fields[0].Value != "oldwinter/linger" ||
+		branchCard.Fields[1].Label != "Reference" || branchCard.Fields[1].Value != "refs/heads/feat/policy-681" ||
+		branchCard.Fields[2].Label != "Commit" || branchCard.Fields[2].Value != sha {
+		t.Fatalf("branch card fields=%+v", branchCard.Fields)
+	}
+
+	tagCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_CREATE_A_REFERENCE",
+		Arguments: map[string]any{
+			"owner": "oldwinter",
+			"repo":  "linger",
+			"ref":   "refs/tags/v1.4.0",
+			"sha":   sha,
+		},
+	})
+	if tagCard.Title != "Create tag v1.4.0 in oldwinter/linger" {
+		t.Fatalf("tag card title=%q", tagCard.Title)
+	}
+
+	prCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_CREATE_A_PULL_REQUEST",
+		Arguments: map[string]any{
+			"owner": "oldwinter",
+			"repo":  "linger",
+			"title": "Add global default write policy",
+			"head":  "feat/policy-681",
+			"base":  "main",
+			"body":  "Closes #681",
+		},
+	})
+	if prCard.Kind != "change" || prCard.Title != "Create pull request in oldwinter/linger: Add global default write policy" {
+		t.Fatalf("PR card=%+v", prCard)
+	}
+	if len(prCard.Fields) != 4 || prCard.Fields[2].Label != "Branches" || prCard.Fields[2].Value != "feat/policy-681 → main" {
+		t.Fatalf("PR card fields=%+v", prCard.Fields)
+	}
+
+	fileCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS",
+		Arguments: map[string]any{
+			"owner":   "oldwinter",
+			"repo":    "linger",
+			"path":    "README.md",
+			"branch":  "feat/policy-681",
+			"message": "docs: update readme",
+		},
+	})
+	if fileCard.Title != "Update README.md in oldwinter/linger" || len(fileCard.Fields) != 4 {
+		t.Fatalf("file card=%+v", fileCard)
+	}
+
+	mergeCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_MERGE_A_PULL_REQUEST",
+		Arguments: map[string]any{
+			"owner":        "oldwinter",
+			"repo":         "linger",
+			"pull_number":  float64(681),
+			"merge_method": "squash",
+		},
+	})
+	if mergeCard.Title != "Merge pull request oldwinter/linger#681" || len(mergeCard.Fields) != 3 {
+		t.Fatalf("merge card=%+v", mergeCard)
+	}
+
+	deleteRefCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_DELETE_A_REFERENCE",
+		Arguments: map[string]any{
+			"owner": "oldwinter",
+			"repo":  "linger",
+			"ref":   "heads/old-branch",
+		},
+	})
+	if deleteRefCard.Title != "Delete branch old-branch in oldwinter/linger" || len(deleteRefCard.Fields) != 2 {
+		t.Fatalf("delete ref card=%+v", deleteRefCard)
+	}
+
+	commitCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_CREATE_A_COMMIT",
+		Arguments: map[string]any{
+			"owner":   "oldwinter",
+			"repo":    "linger",
+			"message": "feat: add policy\n\ndetails",
+			"tree":    sha,
+			"parents": []any{sha},
+		},
+	})
+	if commitCard.Title != "Create git commit in oldwinter/linger: feat: add policy" || len(commitCard.Fields) != 4 {
+		t.Fatalf("commit card=%+v", commitCard)
+	}
+
+	labelsCard := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_ADD_LABELS_TO_AN_ISSUE",
+		Arguments: map[string]any{
+			"owner":        "oldwinter",
+			"repo":         "linger",
+			"issue_number": float64(681),
+			"labels":       []any{"enhancement", "severity:p1"},
+		},
+	})
+	if labelsCard.Title != "Add labels to oldwinter/linger#681" || len(labelsCard.Fields) != 3 {
+		t.Fatalf("labels card=%+v", labelsCard)
+	}
+}

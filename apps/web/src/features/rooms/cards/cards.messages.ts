@@ -28,6 +28,10 @@ export const cardsMessages = defineMessages("cards", {
   // Approve or deny, with a reason.
   approve: "Approve",
   alwaysAllowApp: "Always allow {app}",
+  connectorRememberScopeForAgent:
+    "Always allow applies to routine {app} workspace writes for {agent}. Set a connection default for all Agents in Connectors.",
+  connectorRememberScope:
+    "Always allow applies to routine {app} workspace writes for this Agent. Set a connection default for all Agents in Connectors.",
   deny: "Deny",
   approvalActions: "Approval actions",
   closeReason: "Close the reason",

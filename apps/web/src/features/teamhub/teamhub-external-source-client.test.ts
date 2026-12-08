@@ -353,6 +353,54 @@ describe("TeamHub External Source client", () => {
     ]);
   });
 
+  it("maps connection-level default write policy and batch-apply routes", async () => {
+    const connection = {
+      ...connectionFixture(),
+      default_write_policy: "always_allow" as const,
+      status: "active" as const,
+    };
+    const fetchRequest = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(connection))
+      .mockResolvedValueOnce(jsonResponse(connection));
+    const client = createHttpTeamHubClient({
+      baseUrl: "https://teamhub.example.test",
+      fetchRequest,
+    });
+
+    await client.setExternalConnectionDefaultWritePolicy(
+      "connection/a",
+      "always_allow",
+    );
+    await client.setExternalConnectionDefaultWritePolicy(
+      "connection/a",
+      "always_allow",
+      { applyToExisting: true },
+    );
+
+    expect(
+      (await sentRequests(fetchRequest)).map(([url, init]) => ({
+        body: init?.body ? JSON.parse(requestBodyText(init.body)) : undefined,
+        method: init?.method,
+        url: requestUrlText(url),
+      })),
+    ).toEqual([
+      {
+        body: { default_write_policy: "always_allow" },
+        method: "PUT",
+        url: "https://teamhub.example.test/v0/external-connections/connection%2Fa/default-write-policy",
+      },
+      {
+        body: {
+          apply_to_existing: true,
+          default_write_policy: "always_allow",
+        },
+        method: "PUT",
+        url: "https://teamhub.example.test/v0/external-connections/connection%2Fa/default-write-policy",
+      },
+    ]);
+  });
+
   it("reports a finished OAuth popup with or without its upstream account", async () => {
     const fetchRequest = vi
       .fn<typeof fetch>()

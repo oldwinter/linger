@@ -134,6 +134,9 @@ components:
         auto_reminders:
           type: boolean
           description: Whether AnotherMe watches this connection for things that need the Human's attention. Only apps with the proactive_reminders capability are watched.
+        default_write_policy:
+          $ref: "#/components/schemas/ExternalConnectionWritePolicy"
+          description: Connection-level default write policy inherited by newly granted Agents.
         status_checked_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         status_error_code:
@@ -228,6 +231,16 @@ components:
       properties:
         enabled:
           type: boolean
+    SetExternalConnectionDefaultWritePolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [default_write_policy]
+      properties:
+        default_write_policy:
+          $ref: "#/components/schemas/ExternalConnectionWritePolicy"
+        apply_to_existing:
+          type: boolean
+          description: When true, also updates every active Agent grant on this connection to default_write_policy.
     SetExternalConnectionAgentAccessRequest:
       type: object
       additionalProperties: false

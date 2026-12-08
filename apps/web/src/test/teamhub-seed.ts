@@ -1600,6 +1600,7 @@ export function createExternalSourceSeed() {
     {
       auto_reminders: true,
       created_at: now,
+      default_write_policy: "auto",
       id: "external-connection-gmail",
       identity_label: "jenny@linger.test",
       provider: "gmail",

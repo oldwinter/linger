@@ -338,9 +338,42 @@ function ConnectionWritePolicies({
   const queryClient = useQueryClient();
   const t = useT();
   const [expanded, setExpanded] = useState(false);
+  const [appliedToAll, setAppliedToAll] = useState(false);
   const access = useQuery({
     ...externalConnectionAgentAccessQueryOptions(client, connection.id),
     enabled: expanded,
+  });
+  const updateDefault = useMutation({
+    mutationFn: ({
+      applyToExisting,
+      policy,
+    }: {
+      applyToExisting: boolean;
+      policy: TeamHubExternalConnectionWritePolicy;
+    }) =>
+      client.setExternalConnectionDefaultWritePolicy(connection.id, policy, {
+        applyToExisting,
+      }),
+    onMutate: () => {
+      setAppliedToAll(false);
+    },
+    onSuccess: async (_data, variables) => {
+      if (variables.applyToExisting) {
+        setAppliedToAll(true);
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: externalConnectionsQueryKey(),
+        }),
+        ...(variables.applyToExisting
+          ? [
+              queryClient.invalidateQueries({
+                queryKey: externalConnectionAgentAccessQueryKey(connection.id),
+              }),
+            ]
+          : []),
+      ]);
+    },
   });
   const update = useMutation({
     mutationFn: ({
@@ -357,6 +390,9 @@ function ConnectionWritePolicies({
         writePolicy,
         { requireActive: true },
       ),
+    onMutate: () => {
+      setAppliedToAll(false);
+    },
     onSettled: async () => {
       await queryClient.invalidateQueries({
         queryKey: externalConnectionAgentAccessQueryKey(connection.id),
@@ -366,6 +402,12 @@ function ConnectionWritePolicies({
   const grantedAgents = (access.data?.agents ?? []).filter(
     (item) => item.granted,
   );
+  const defaultPolicy: TeamHubExternalConnectionWritePolicy =
+    updateDefault.isPending
+      ? updateDefault.variables.policy
+      : (connection.default_write_policy ?? "auto");
+  const isMutating = updateDefault.isPending || update.isPending;
+  const account = connection.identity_label ?? connection.provider;
 
   return (
     <div className="basis-full pt-2">
@@ -378,64 +420,132 @@ function ConnectionWritePolicies({
         {t(m.writePermissions)}
       </button>
       {expanded ? (
-        <div className="mt-2 flex flex-col gap-2 rounded-lg border border-border/70 p-2.5">
-          {access.isPending ? (
-            <p className="text-xs text-muted-foreground" role="status">
-              {t(m.loadingAccess)}
-            </p>
-          ) : access.error ? (
+        <div className="mt-2 flex flex-col gap-2.5 rounded-lg border border-border/70 p-2.5">
+          <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-xs text-app-danger" role="alert">
-                {errorMessage(access.error, t(m.connectionActionFailed))}
-              </p>
-              <Button size="compact" onClick={() => void access.refetch()}>
-                {t(m.retryAccess)}
-              </Button>
-            </div>
-          ) : grantedAgents.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              {t(m.noAgentsWithAccess)}
-            </p>
-          ) : (
-            grantedAgents.map((agent) => (
-              <div
-                className="flex items-center justify-between gap-2"
-                key={agent.agent_actor_id}
+              <span className="text-xs font-medium text-foreground">
+                {t(m.defaultWritePolicy)}
+              </span>
+              <select
+                aria-label={t(m.defaultWritePolicyFor, { account })}
+                className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
+                disabled={isMutating}
+                onChange={(event) =>
+                  updateDefault.mutate({
+                    applyToExisting: false,
+                    policy: event.target
+                      .value as TeamHubExternalConnectionWritePolicy,
+                  })
+                }
+                value={defaultPolicy}
               >
-                <span className="truncate text-xs font-medium text-foreground">
-                  {agent.agent_display_name}
-                </span>
-                <select
-                  aria-label={t(m.writePolicyForAgent, {
-                    agent: agent.agent_display_name,
-                  })}
-                  className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
-                  disabled={update.isPending}
-                  onChange={(event) =>
-                    update.mutate({
-                      agentActorId: agent.agent_actor_id,
-                      writePolicy: event.target
-                        .value as TeamHubExternalConnectionWritePolicy,
+                <option value="auto">{t(m.writePolicyAuto)}</option>
+                <option value="always_allow">
+                  {t(m.writePolicyAlwaysAllow)}
+                </option>
+                <option value="always_ask">{t(m.writePolicyAlwaysAsk)}</option>
+              </select>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t(m.defaultWritePolicyHint)}
+            </p>
+            {!access.isPending && !access.error && grantedAgents.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button
+                  disabled={isMutating}
+                  onClick={() =>
+                    updateDefault.mutate({
+                      applyToExisting: true,
+                      policy: defaultPolicy,
                     })
                   }
-                  value={agent.write_policy ?? "auto"}
+                  size="compact"
+                  tone="secondary"
                 >
-                  <option value="auto">{t(m.writePolicyAuto)}</option>
-                  <option value="always_allow">
-                    {t(m.writePolicyAlwaysAllow)}
-                  </option>
-                  <option value="always_ask">
-                    {t(m.writePolicyAlwaysAsk)}
-                  </option>
-                </select>
+                  {t(
+                    updateDefault.isPending &&
+                      updateDefault.variables?.applyToExisting
+                      ? m.applyingPolicyToAllAgents
+                      : m.applyPolicyToAllAgents,
+                  )}
+                </Button>
+                {appliedToAll ? (
+                  <span className="text-xs text-muted-foreground" role="status">
+                    {t(m.policyAppliedToAllAgents)}
+                  </span>
+                ) : null}
               </div>
-            ))
-          )}
-          {update.error ? (
-            <p className="text-xs text-app-danger" role="alert">
-              {errorMessage(update.error, t(m.connectionActionFailed))}
-            </p>
-          ) : null}
+            ) : null}
+            {updateDefault.error ? (
+              <p className="text-xs text-app-danger" role="alert">
+                {errorMessage(updateDefault.error, t(m.connectionActionFailed))}
+              </p>
+            ) : null}
+          </div>
+          <div className="flex flex-col gap-2 border-t border-border/60 pt-2">
+            {access.isPending ? (
+              <p className="text-xs text-muted-foreground" role="status">
+                {t(m.loadingAccess)}
+              </p>
+            ) : access.error ? (
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-app-danger" role="alert">
+                  {errorMessage(access.error, t(m.connectionActionFailed))}
+                </p>
+                <Button size="compact" onClick={() => void access.refetch()}>
+                  {t(m.retryAccess)}
+                </Button>
+              </div>
+            ) : grantedAgents.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {t(m.noAgentsWithAccess)}
+              </p>
+            ) : (
+              <>
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  {t(m.authorizedAgents)}
+                </span>
+                {grantedAgents.map((agent) => (
+                  <div
+                    className="flex items-center justify-between gap-2"
+                    key={agent.agent_actor_id}
+                  >
+                    <span className="truncate text-xs font-medium text-foreground">
+                      {agent.agent_display_name}
+                    </span>
+                    <select
+                      aria-label={t(m.writePolicyForAgent, {
+                        agent: agent.agent_display_name,
+                      })}
+                      className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
+                      disabled={isMutating}
+                      onChange={(event) =>
+                        update.mutate({
+                          agentActorId: agent.agent_actor_id,
+                          writePolicy: event.target
+                            .value as TeamHubExternalConnectionWritePolicy,
+                        })
+                      }
+                      value={agent.write_policy ?? "auto"}
+                    >
+                      <option value="auto">{t(m.writePolicyAuto)}</option>
+                      <option value="always_allow">
+                        {t(m.writePolicyAlwaysAllow)}
+                      </option>
+                      <option value="always_ask">
+                        {t(m.writePolicyAlwaysAsk)}
+                      </option>
+                    </select>
+                  </div>
+                ))}
+              </>
+            )}
+            {update.error ? (
+              <p className="text-xs text-app-danger" role="alert">
+                {errorMessage(update.error, t(m.connectionActionFailed))}
+              </p>
+            ) : null}
+          </div>
         </div>
       ) : null}
     </div>

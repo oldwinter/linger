@@ -802,6 +802,11 @@ describe("DecisionCard", () => {
     expect(approveButton).toHaveClass("w-full");
     expect(alwaysButton).toBeVisible();
     expect(alwaysButton).toHaveClass("w-full");
+    expect(
+      screen.getByTestId("connector-remember-scope-hint"),
+    ).toHaveTextContent(
+      "Always allow applies to routine Linear workspace writes for Nova. Set a connection default for all Agents in Connectors.",
+    );
     fireEvent.click(alwaysButton);
     expect(onDecision).toHaveBeenCalledWith({
       decision: "approve",
@@ -828,6 +833,54 @@ describe("DecisionCard", () => {
     expect(
       screen.queryByRole("button", { name: "Always allow Linear" }),
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("connector-remember-scope-hint"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders a readable GitHub reference creation card with key fields and Always allow GitHub", () => {
+    renderCard(
+      connectorCard({
+        account: "@oldwinter",
+        app: "github",
+        can_remember: true,
+        fields: [
+          { label: "Repository", value: "oldwinter/linger" },
+          { label: "Reference", value: "refs/heads/feat/policy-681" },
+          {
+            label: "Commit",
+            value: "0123456789abcdef0123456789abcdef01234567",
+          },
+        ],
+        input: '{"owner":"oldwinter","repo":"linger"}',
+        kind: "change",
+        title: "Create branch feat/policy-681 in oldwinter/linger",
+        tool: "GITHUB_CREATE_A_REFERENCE",
+      }),
+    );
+
+    expect(
+      screen.getByRole("heading", {
+        level: 3,
+        name: "Create branch feat/policy-681 in oldwinter/linger",
+      }),
+    ).toBeVisible();
+    expect(screen.queryByText("Run GITHUB_CREATE_A_REFERENCE")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Always allow GitHub" }),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("connector-remember-scope-hint"),
+    ).toHaveTextContent(
+      "Always allow applies to routine GitHub workspace writes for Nova. Set a connection default for all Agents in Connectors.",
+    );
+
+    openSummary();
+    expect(screen.getByText("Repository")).toBeInTheDocument();
+    expect(screen.getByText("oldwinter/linger")).toBeInTheDocument();
+    expect(screen.getByText("Reference")).toBeInTheDocument();
+    expect(screen.getByText("refs/heads/feat/policy-681")).toBeInTheDocument();
+    expect(screen.queryByText(/Full call/)).toBeNull();
   });
 
   it("renders a 3-button per-app desktop approval card with Window-only capture badge", () => {

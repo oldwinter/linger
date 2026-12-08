@@ -146,6 +146,7 @@ const externalSourceClientMethods = [
   "listSlackConversations",
   "setExternalConnectionAgentAccess",
   "setExternalConnectionAutoReminders",
+  "setExternalConnectionDefaultWritePolicy",
 ] as const satisfies ReadonlyArray<keyof TeamHubExternalSourceClient>;
 
 const personalProfileClientMethods = [

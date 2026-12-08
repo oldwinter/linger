@@ -3881,6 +3881,33 @@ paths:
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+  /v0/external-connections/{externalConnectionId}/default-write-policy:
+    parameters:
+      - name: externalConnectionId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    put:
+      tags: [External Sources, Agents]
+      operationId: setExternalConnectionDefaultWritePolicy
+      summary: Set the connection-level default write policy and optionally apply it to all currently authorized Agents.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/external-sources.yaml#/components/schemas/SetExternalConnectionDefaultWritePolicyRequest'
+      responses:
+        '200':
+          description: Connection after the idempotent update.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/external-sources.yaml#/components/schemas/ExternalConnection'
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
   /v0/external-connections/{externalConnectionId}/disconnects:
     parameters:
       - name: externalConnectionId

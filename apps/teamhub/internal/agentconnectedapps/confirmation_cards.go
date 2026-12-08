@@ -132,6 +132,243 @@ func describeConfirmation(connection externalsource.AgentToolConnection, action 
 			Destination: "GitHub " + repository, Subject: str(args, "title"),
 			Body: truncate(str(args, "body"), maxCardBody), Format: "markdown",
 		}
+	case "GITHUB_CREATE_A_REFERENCE":
+		repository := githubRepo(args)
+		ref := strings.TrimSpace(str(args, "ref"))
+		kind, shortName := githubRefLabel(ref)
+		switch {
+		case shortName != "" && repository != "":
+			card.Title = fmt.Sprintf("Create %s %s in %s", kind, shortName, repository)
+		case shortName != "":
+			card.Title = fmt.Sprintf("Create %s %s", kind, shortName)
+		case repository != "":
+			card.Title = "Create a GitHub reference in " + repository
+		default:
+			card.Title = "Create a GitHub reference"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Reference", ref,
+			"Commit", str(args, "sha"),
+		)
+	case "GITHUB_UPDATE_A_REFERENCE":
+		repository := githubRepo(args)
+		ref := strings.TrimSpace(str(args, "ref"))
+		kind, shortName := githubRefLabel(ref)
+		switch {
+		case shortName != "" && repository != "":
+			card.Title = fmt.Sprintf("Update %s %s in %s", kind, shortName, repository)
+		case shortName != "":
+			card.Title = fmt.Sprintf("Update %s %s", kind, shortName)
+		case repository != "":
+			card.Title = "Update a GitHub reference in " + repository
+		default:
+			card.Title = "Update a GitHub reference"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Reference", ref,
+			"Commit", str(args, "sha"),
+			"Force", str(args, "force"),
+		)
+	case "GITHUB_DELETE_A_REFERENCE":
+		repository := githubRepo(args)
+		ref := strings.TrimSpace(str(args, "ref"))
+		kind, shortName := githubRefLabel(ref)
+		switch {
+		case shortName != "" && repository != "":
+			card.Title = fmt.Sprintf("Delete %s %s in %s", kind, shortName, repository)
+		case shortName != "":
+			card.Title = fmt.Sprintf("Delete %s %s", kind, shortName)
+		case repository != "":
+			card.Title = "Delete a GitHub reference in " + repository
+		default:
+			card.Title = "Delete a GitHub reference"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Reference", ref,
+		)
+	case "GITHUB_CREATE_A_PULL_REQUEST":
+		repository := githubRepo(args)
+		prTitle := strings.TrimSpace(str(args, "title"))
+		head := strings.TrimSpace(str(args, "head"))
+		base := strings.TrimSpace(str(args, "base"))
+		branches := ""
+		if head != "" && base != "" {
+			branches = head + " → " + base
+		} else if head != "" {
+			branches = head
+		} else if base != "" {
+			branches = base
+		}
+		switch {
+		case prTitle != "" && repository != "":
+			card.Title = fmt.Sprintf("Create pull request in %s: %s", repository, prTitle)
+		case prTitle != "":
+			card.Title = "Create pull request: " + prTitle
+		case repository != "":
+			card.Title = "Create a pull request in " + repository
+		default:
+			card.Title = "Create a pull request"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Title", prTitle,
+			"Branches", branches,
+			"Description", str(args, "body"),
+		)
+	case "GITHUB_UPDATE_A_PULL_REQUEST":
+		repository := githubRepo(args)
+		prNumber := firstString(args, "pull_number", "issue_number")
+		target := githubTarget(repository, prNumber)
+		if target != "" {
+			card.Title = "Update pull request " + target
+		} else {
+			card.Title = "Update a pull request"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Pull request", prNumber,
+			"Title", str(args, "title"),
+			"State", str(args, "state"),
+			"Base", str(args, "base"),
+			"Description", str(args, "body"),
+		)
+	case "GITHUB_MERGE_A_PULL_REQUEST":
+		repository := githubRepo(args)
+		prNumber := firstString(args, "pull_number", "issue_number")
+		target := githubTarget(repository, prNumber)
+		if target != "" {
+			card.Title = "Merge pull request " + target
+		} else {
+			card.Title = "Merge a pull request"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Pull request", prNumber,
+			"Method", str(args, "merge_method"),
+			"Commit title", str(args, "commit_title"),
+		)
+	case "GITHUB_CREATE_A_REVIEW_COMMENT_FOR_A_PULL_REQUEST":
+		repository := githubRepo(args)
+		prNumber := firstString(args, "pull_number", "issue_number")
+		target := githubTarget(repository, prNumber)
+		if target != "" {
+			card.Title = "Review comment on " + target
+		} else {
+			card.Title = "Add a pull request review comment"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Pull request", prNumber,
+			"File", str(args, "path"),
+			"Line", str(args, "line"),
+			"Comment", str(args, "body"),
+		)
+	case "GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS":
+		repository := githubRepo(args)
+		filePath := strings.TrimSpace(str(args, "path"))
+		switch {
+		case filePath != "" && repository != "":
+			card.Title = fmt.Sprintf("Update %s in %s", filePath, repository)
+		case filePath != "":
+			card.Title = "Update file " + filePath
+		case repository != "":
+			card.Title = "Update a file in " + repository
+		default:
+			card.Title = "Update a GitHub file"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Path", filePath,
+			"Branch", str(args, "branch"),
+			"Commit message", str(args, "message"),
+		)
+	case "GITHUB_ADD_LABELS_TO_AN_ISSUE":
+		repository := githubRepo(args)
+		issueNumber := firstString(args, "issue_number", "pull_number")
+		target := githubTarget(repository, issueNumber)
+		if target != "" {
+			card.Title = "Add labels to " + target
+		} else {
+			card.Title = "Add labels to a GitHub issue"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Issue", issueNumber,
+			"Labels", strings.Join(strs(args, "labels"), ", "),
+		)
+	case "GITHUB_UPDATE_AN_ISSUE":
+		repository := githubRepo(args)
+		issueNumber := str(args, "issue_number")
+		target := githubTarget(repository, issueNumber)
+		if target != "" {
+			card.Title = "Update issue " + target
+		} else {
+			card.Title = "Update a GitHub issue"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Issue", issueNumber,
+			"Title", str(args, "title"),
+			"State", str(args, "state"),
+			"Description", str(args, "body"),
+		)
+	case "GITHUB_UPDATE_AN_ISSUE_COMMENT":
+		repository := githubRepo(args)
+		if repository != "" {
+			card.Title = "Edit comment in " + repository
+		} else {
+			card.Title = "Edit a GitHub comment"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Comment", str(args, "comment_id"),
+			"Body", str(args, "body"),
+		)
+	case "GITHUB_CREATE_A_BLOB":
+		repository := githubRepo(args)
+		if repository != "" {
+			card.Title = "Create git blob in " + repository
+		} else {
+			card.Title = "Create a git blob"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Encoding", str(args, "encoding"),
+			"Content", str(args, "content"),
+		)
+	case "GITHUB_CREATE_A_TREE":
+		repository := githubRepo(args)
+		if repository != "" {
+			card.Title = "Create git tree in " + repository
+		} else {
+			card.Title = "Create a git tree"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Base tree", str(args, "base_tree"),
+			"Entries", jsonValue(args["tree"]),
+		)
+	case "GITHUB_CREATE_A_COMMIT":
+		repository := githubRepo(args)
+		msg := strings.TrimSpace(str(args, "message"))
+		firstLine, _, _ := strings.Cut(msg, "\n")
+		switch {
+		case firstLine != "" && repository != "":
+			card.Title = fmt.Sprintf("Create git commit in %s: %s", repository, firstLine)
+		case repository != "":
+			card.Title = "Create git commit in " + repository
+		default:
+			card.Title = "Create a git commit"
+		}
+		card.Fields = fields(
+			"Repository", repository,
+			"Message", msg,
+			"Tree", str(args, "tree"),
+			"Parents", strings.Join(strs(args, "parents"), ", "),
+		)
 	case "NOTION_CREATE_NOTION_PAGE":
 		card.Title = "Create Notion page: " + str(args, "title")
 		card.Fields = fields("Parent", str(args, "parent_id"), "Title", str(args, "title"), "Content", str(args, "markdown"))
@@ -355,6 +592,46 @@ func slackDestination(channel, thread string) string {
 		destination += ", thread " + thread
 	}
 	return destination
+}
+
+func githubRepo(args map[string]any) string {
+	owner := strings.TrimSpace(str(args, "owner"))
+	repo := strings.TrimSpace(str(args, "repo"))
+	switch {
+	case owner != "" && repo != "":
+		return owner + "/" + repo
+	case repo != "":
+		return repo
+	default:
+		return owner
+	}
+}
+
+func githubTarget(repository, number string) string {
+	number = strings.TrimSpace(number)
+	switch {
+	case repository != "" && number != "":
+		return repository + "#" + number
+	case number != "":
+		return "#" + number
+	default:
+		return repository
+	}
+}
+
+func githubRefLabel(ref string) (kind, name string) {
+	switch {
+	case strings.HasPrefix(ref, "refs/heads/"):
+		return "branch", strings.TrimPrefix(ref, "refs/heads/")
+	case strings.HasPrefix(ref, "refs/tags/"):
+		return "tag", strings.TrimPrefix(ref, "refs/tags/")
+	case strings.HasPrefix(ref, "heads/"):
+		return "branch", strings.TrimPrefix(ref, "heads/")
+	case strings.HasPrefix(ref, "tags/"):
+		return "tag", strings.TrimPrefix(ref, "tags/")
+	default:
+		return "reference", ref
+	}
 }
 
 // str reads an argument as display text; numbers keep their JSON form.

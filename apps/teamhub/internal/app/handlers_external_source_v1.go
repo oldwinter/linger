@@ -206,6 +206,29 @@ func (a *App) setExternalConnectionAutoReminders(c *gin.Context) {
 	c.JSON(http.StatusOK, externalConnectionModel(connection, false))
 }
 
+// setExternalConnectionDefaultWritePolicy updates the connection-level default
+// write policy and optionally applies it to all currently active Agent grants.
+func (a *App) setExternalConnectionDefaultWritePolicy(c *gin.Context) {
+	var request httpapi.SetExternalConnectionDefaultWritePolicyRequest
+	if decodeJSON(c, &request) != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "External connection default write policy request is invalid")
+		return
+	}
+	if !request.DefaultWritePolicy.Valid() {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "External connection default write policy is invalid")
+		return
+	}
+	applyToExisting := request.ApplyToExisting != nil && *request.ApplyToExisting
+	connection, err := a.externalSources.SetDefaultWritePolicy(
+		c.Request.Context(), currentPrincipal(c).Session.AccountID,
+		c.Param("externalConnectionId"), string(request.DefaultWritePolicy), applyToExisting,
+	)
+	if a.writeExternalSourceError(c, "set external connection default write policy", err) {
+		return
+	}
+	c.JSON(http.StatusOK, externalConnectionModel(connection, false))
+}
+
 func externalConnectionAgentAccessModel(access externalsource.AgentConnectionAccess) httpapi.ExternalConnectionAgentAccess {
 	policy := access.WritePolicy
 	if policy == "" {

@@ -104,6 +104,9 @@ type Connection struct {
 	StatusCheckedAt      *time.Time
 	StatusErrorCode      string
 	AutoReminders        bool
+	// DefaultWritePolicy is the connection-level write policy inherited by
+	// newly granted Agents ("auto", "always_allow", or "always_ask").
+	DefaultWritePolicy string
 	// StatusCheckRequestedAt is set while a check the user asked for waits
 	// for the reconcile to write its result.
 	StatusCheckRequestedAt *time.Time
@@ -252,7 +255,8 @@ func (s *Service) commitNewConnection(ctx context.Context, accountID, appKey, to
 	connection := Connection{
 		ID: idgen.New("external_connection"), AccountID: accountID, Provider: appKey,
 		UpstreamConnectionID: link.ConnectedAccountID, Status: "pending",
-		ConnectURL: link.RedirectURL, ConnectExpiresAt: &link.ExpiresAt, IdentityLabel: displayName + " account", Revision: 1,
+		ConnectURL: link.RedirectURL, ConnectExpiresAt: &link.ExpiresAt, IdentityLabel: displayName + " account",
+		DefaultWritePolicy: WritePolicyAuto, Revision: 1,
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -339,13 +343,13 @@ func (s *Service) loadConnection(ctx context.Context, accountID, connectionID st
 		SELECT id,account_id,provider,upstream_connection_id,status,
 		       connect_expires_at,coalesce(connect_url,''),created_at,updated_at,coalesce(remote_team_id,''),
 		       coalesce(remote_team_name,''),coalesce(remote_user_id,''),coalesce(remote_principal_key,''),coalesce(identity_label,''),
-		       revision,status_checked_at,coalesce(status_error_code,''),auto_reminders,status_check_requested_at,
+		       revision,status_checked_at,coalesce(status_error_code,''),auto_reminders,default_write_policy,status_check_requested_at,
 		       coalesce(reauthorization_upstream_id,''),coalesce(reauthorization_connect_url,''),reauthorization_connect_expires_at,coalesce(reauthorization_error_code,'')
 		FROM external_connections
 		WHERE id=$1 AND account_id=$2`, connectionID, accountID).Scan(
 		&connection.ID, &connection.AccountID, &connection.Provider, &connection.UpstreamConnectionID,
 		&connection.Status, &connection.ConnectExpiresAt, &connection.ConnectURL, &connection.CreatedAt, &connection.UpdatedAt, &connection.RemoteTeamID, &connection.RemoteTeamName, &connection.RemoteUserID, &connection.RemotePrincipalKey,
-		&connection.IdentityLabel, &connection.Revision, &connection.StatusCheckedAt, &connection.StatusErrorCode, &connection.AutoReminders, &connection.StatusCheckRequestedAt,
+		&connection.IdentityLabel, &connection.Revision, &connection.StatusCheckedAt, &connection.StatusErrorCode, &connection.AutoReminders, &connection.DefaultWritePolicy, &connection.StatusCheckRequestedAt,
 		&connection.ReauthorizationUpstreamID, &connection.ReauthorizationConnectURL, &connection.ReauthorizationConnectExpiresAt, &connection.ReauthorizationErrorCode,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -370,7 +374,7 @@ func (s *Service) loadAuthorizedConnection(ctx context.Context, accountID, tenan
 	err := s.pool.QueryRow(ctx, `
 		SELECT connection.id,connection.account_id,connection.provider,connection.upstream_connection_id,
 		       connection.status,connection.connect_expires_at,connection.created_at,connection.updated_at,coalesce(connection.remote_team_id,''),coalesce(connection.remote_team_name,''),coalesce(connection.remote_user_id,''),
-		       coalesce(connection.identity_label,''),connection.revision,connection.status_checked_at,coalesce(connection.status_error_code,'')
+		       coalesce(connection.identity_label,''),connection.revision,connection.status_checked_at,coalesce(connection.status_error_code,''),connection.default_write_policy
 		FROM external_connections connection
 		JOIN actors owner ON owner.account_id=connection.account_id
 		  AND owner.tenant_id=$3 AND owner.kind='human'
@@ -378,7 +382,7 @@ func (s *Service) loadAuthorizedConnection(ctx context.Context, accountID, tenan
 		connectionID, accountID, tenantID).Scan(
 		&connection.ID, &connection.AccountID, &connection.Provider, &connection.UpstreamConnectionID,
 		&connection.Status, &connection.ConnectExpiresAt, &connection.CreatedAt, &connection.UpdatedAt, &connection.RemoteTeamID, &connection.RemoteTeamName, &connection.RemoteUserID,
-		&connection.IdentityLabel, &connection.Revision, &connection.StatusCheckedAt, &connection.StatusErrorCode,
+		&connection.IdentityLabel, &connection.Revision, &connection.StatusCheckedAt, &connection.StatusErrorCode, &connection.DefaultWritePolicy,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Connection{}, ErrNotFound

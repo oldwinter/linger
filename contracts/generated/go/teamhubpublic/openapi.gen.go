@@ -12058,6 +12058,9 @@ type ExternalConnection struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
 
+	// DefaultWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
+	DefaultWritePolicy *ExternalConnectionWritePolicy `json:"default_write_policy,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
 
@@ -17436,6 +17439,15 @@ type SetExternalConnectionAutoRemindersRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
+// SetExternalConnectionDefaultWritePolicyRequest defines model for SetExternalConnectionDefaultWritePolicyRequest.
+type SetExternalConnectionDefaultWritePolicyRequest struct {
+	// ApplyToExisting When true, also updates every active Agent grant on this connection to default_write_policy.
+	ApplyToExisting *bool `json:"apply_to_existing,omitempty"`
+
+	// DefaultWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
+	DefaultWritePolicy ExternalConnectionWritePolicy `json:"default_write_policy"`
+}
+
 // SetWebSearchDefaultRequest defines model for SetWebSearchDefaultRequest.
 type SetWebSearchDefaultRequest struct {
 	// Backend A backend that runs searches.
@@ -20880,6 +20892,9 @@ type SetExternalConnectionAgentAccessJSONRequestBody = SetExternalConnectionAgen
 
 // SetExternalConnectionAutoRemindersJSONRequestBody defines body for SetExternalConnectionAutoReminders for application/json ContentType.
 type SetExternalConnectionAutoRemindersJSONRequestBody = SetExternalConnectionAutoRemindersRequest
+
+// SetExternalConnectionDefaultWritePolicyJSONRequestBody defines body for SetExternalConnectionDefaultWritePolicy for application/json ContentType.
+type SetExternalConnectionDefaultWritePolicyJSONRequestBody = SetExternalConnectionDefaultWritePolicyRequest
 
 // DisconnectExternalConnectionJSONRequestBody defines body for DisconnectExternalConnection for application/json ContentType.
 type DisconnectExternalConnectionJSONRequestBody = DisconnectExternalConnectionRequest
