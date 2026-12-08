@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1078,5 +1080,201 @@ func TestCodexMismatchDetectsEnvDigestChangeIgnoringTempVars(t *testing.T) {
 	}
 	if fields := codexMismatch(Profile{Env: rotatedBot}, RunSpec{}, "")(proc); !slices.Contains(fields, "env") {
 		t.Fatalf("gateway attribution key rotation must trigger env mismatch: %v", fields)
+	}
+}
+
+// codexDelayedFirstWriteStdin delays returning from the first Write call until
+// release closes, modeling a completed kernel write whose writer goroutine is
+// preempted briefly while ctx cancels.
+type codexDelayedFirstWriteStdin struct {
+	mu           sync.Mutex
+	writes       []string
+	firstStarted chan struct{}
+	release      chan struct{}
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	closed       atomic.Bool
+	writeCalls   atomic.Int32
+	onWrite      chan string
+}
+
+func (s *codexDelayedFirstWriteStdin) Write(p []byte) (int, error) {
+	if s.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	line := string(p)
+	if s.writeCalls.Add(1) == 1 {
+		close(s.firstStarted)
+		select {
+		case <-s.release:
+		case <-s.closedCh:
+			return 0, os.ErrClosed
+		}
+		if s.closed.Load() {
+			return 0, os.ErrClosed
+		}
+	}
+	s.mu.Lock()
+	s.writes = append(s.writes, line)
+	s.mu.Unlock()
+	select {
+	case s.onWrite <- line:
+	default:
+	}
+	return len(p), nil
+}
+
+func (s *codexDelayedFirstWriteStdin) Close() error {
+	s.closed.Store(true)
+	s.closeOnce.Do(func() { close(s.closedCh) })
+	return nil
+}
+
+func TestCodexWriteCancelGraceKeepsStdinOpenForCleanup(t *testing.T) {
+	stdin := &codexDelayedFirstWriteStdin{
+		firstStarted: make(chan struct{}),
+		release:      make(chan struct{}),
+		closedCh:     make(chan struct{}),
+		onWrite:      make(chan string, 4),
+	}
+	repliesR, repliesW := io.Pipe()
+	transport := newCodexTransport(stdin)
+	go transport.readLoop(repliesR)
+	t.Cleanup(func() {
+		_ = repliesW.Close()
+		_ = stdin.Close()
+	})
+	proc := &codexProcess{transport: transport}
+	proc.trackTurnStart("thread-1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	callErrs := make(chan error, 1)
+	go func() {
+		_, _, err := transport.call(ctx, "turn/start", map[string]any{}, 0, &codexCallHooks{observe: proc.trackTurnAck})
+		callErrs <- err
+	}()
+
+	select {
+	case <-stdin.firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first write did not start")
+	}
+	// Cancel while the writer goroutine has not yet reported completion.
+	cancel()
+	time.Sleep(15 * time.Millisecond)
+	close(stdin.release)
+
+	select {
+	case err := <-callErrs:
+		if !errors.Is(err, context.Canceled) || codexUnsent(err) {
+			t.Fatalf("turn/start err = %v (unsent=%v), want sent context.Canceled", err, codexUnsent(err))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("turn/start call did not return")
+	}
+	if stdin.closed.Load() {
+		t.Fatal("write closed stdin while a non-blocked write settled within grace")
+	}
+	var startReq struct {
+		ID int `json:"id"`
+	}
+	select {
+	case line := <-stdin.onWrite:
+		if err := json.Unmarshal([]byte(line), &startReq); err != nil {
+			t.Fatalf("decode turn/start: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("turn/start line not recorded")
+	}
+	_, _ = io.WriteString(repliesW, `{"id":`+jsonNumber(startReq.ID)+`,"result":{"turn":{"id":"turn-1"}}}`+"\n")
+	for deadline := time.Now().Add(time.Second); proc.trackerSnapshot().turnID != "turn-1"; time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("late turn/start ack not recorded")
+		}
+	}
+
+	cleanupErrs := make(chan error, 1)
+	go func() { cleanupErrs <- proc.cleanupTurn() }()
+
+	var interruptReq struct {
+		ID     int            `json:"id"`
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	select {
+	case line := <-stdin.onWrite:
+		if err := json.Unmarshal([]byte(line), &interruptReq); err != nil {
+			t.Fatalf("decode turn/interrupt: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanup did not send turn/interrupt on open stdin")
+	}
+	if interruptReq.Method != "turn/interrupt" || interruptReq.Params["turnId"] != "turn-1" {
+		t.Fatalf("unexpected interrupt request: %+v", interruptReq)
+	}
+	_, _ = io.WriteString(repliesW, `{"id":`+jsonNumber(interruptReq.ID)+`,"result":{}}`+"\n")
+	proc.trackNotification("turn/completed", "thread-1", "turn-1", codexItem{})
+
+	select {
+	case err := <-cleanupErrs:
+		if err != nil {
+			t.Fatalf("cleanupTurn = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanupTurn did not complete")
+	}
+}
+
+func TestCodexWritePreCanceledContextIsUnsentWithoutClosingStdin(t *testing.T) {
+	stdin := &codexDelayedFirstWriteStdin{
+		firstStarted: make(chan struct{}),
+		release:      make(chan struct{}),
+		closedCh:     make(chan struct{}),
+		onWrite:      make(chan string, 1),
+	}
+	repliesR, repliesW := io.Pipe()
+	transport := newCodexTransport(stdin)
+	go transport.readLoop(repliesR)
+	t.Cleanup(func() {
+		_ = repliesW.Close()
+		_ = stdin.Close()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := transport.call(ctx, "turn/start", map[string]any{}, 0, &codexCallHooks{observe: func(codexReply) {}})
+	if !codexUnsent(err) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v (unsent=%v), want unsent context.Canceled", err, codexUnsent(err))
+	}
+	if stdin.writeCalls.Load() != 0 || stdin.closed.Load() || transport.inflight() != 0 {
+		t.Fatalf("writes=%d closed=%v inflight=%d", stdin.writeCalls.Load(), stdin.closed.Load(), transport.inflight())
+	}
+}
+
+type codexBrokenPipeStdin struct {
+	writeErr error
+}
+
+func (s *codexBrokenPipeStdin) Write([]byte) (int, error) { return 0, s.writeErr }
+func (s *codexBrokenPipeStdin) Close() error              { return nil }
+
+func TestCodexCleanupInterruptWriteErrorPreservesChildGone(t *testing.T) {
+	repliesR, repliesW := io.Pipe()
+	transport := newCodexTransport(&codexBrokenPipeStdin{writeErr: errors.New("broken pipe")})
+	go transport.readLoop(repliesR)
+	proc := &codexProcess{transport: transport}
+	proc.trackTurnStart("thread-1")
+	proc.trackTurnAck(codexReply{result: json.RawMessage(`{"turn":{"id":"turn-1"}}`)})
+
+	// Simulate the child process exiting right as turn/interrupt hits a broken pipe.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = repliesW.Close()
+	}()
+
+	err := proc.cleanupTurn()
+	if err == nil || !errors.Is(err, errCodexChildGone) || !codexCleanupExcused(err) {
+		t.Fatalf("cleanupTurn = %v (childGone=%v excused=%v), want excused errCodexChildGone",
+			err, errors.Is(err, errCodexChildGone), codexCleanupExcused(err))
 	}
 }

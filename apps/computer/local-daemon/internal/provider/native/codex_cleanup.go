@@ -135,6 +135,9 @@ func (p *codexProcess) cleanupTurn() error {
 		_, _, interruptErr := p.transport.call(ctx, "turn/interrupt", map[string]any{"threadId": thread, "turnId": turn}, 0, nil)
 		if err := p.waitInterruptedTurn(ctx, thread, interruptErr); err != nil {
 			if interruptErr != nil {
+				if errors.Is(err, errCodexChildGone) && !errors.Is(interruptErr, errCodexChildGone) {
+					return fmt.Errorf("interrupt Codex turn: %w: %w", interruptErr, err)
+				}
 				return fmt.Errorf("interrupt Codex turn: %w", interruptErr)
 			}
 			return fmt.Errorf("interrupted turn did not settle: %w", err)
