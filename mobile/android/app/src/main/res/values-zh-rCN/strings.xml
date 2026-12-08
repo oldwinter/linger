@@ -110,6 +110,8 @@
     <string name="connect_language_label">语言</string>
     <string name="connect_camera_tap_prompt">点击开启相机</string>
     <string name="connect_camera_active_hint">对准桌面端二维码</string>
+    <string name="connect_qr_detected">已识别二维码，正在配对…</string>
+    <string name="connect_qr_unrecognized">非 LingerX 配对二维码</string>
     <string name="connect_demo_mode">体验演示模式</string>
     <string name="connect_demo_badge">离线</string>
     <string name="connect_pin_url_label">桌面端地址</string>

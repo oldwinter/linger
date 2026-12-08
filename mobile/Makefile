@@ -4,16 +4,16 @@ export GOTOOLCHAIN
 BIN_DIR := .bin
 APP_PKG := ./cmd/linger-mobile
 
-.PHONY: tidy fmt fmt-check vet test golden update-golden build build-e2e build-release build-android-arm64 build-android-amd64 test-android-e2e preview check clean
+.PHONY: tidy fmt fmt-check vet test golden update-golden build build-e2e build-release build-android-arm64 build-android-amd64 test-android-e2e check-hybrid-v2 preview check clean
 
 tidy:
 	go mod tidy
 
 fmt:
-	gofmt -w cmd internal
+	gofmt -w cmd corebridge internal
 
 fmt-check:
-	@unformatted="$$(gofmt -l cmd internal)"; \
+	@unformatted="$$(gofmt -l cmd corebridge internal)"; \
 	if [ -n "$$unformatted" ]; then \
 		echo "The following Mobile Go files are not gofmt-formatted:"; \
 		printf '%s\n' "$$unformatted"; \
@@ -64,6 +64,9 @@ test-android-e2e:
 		$(if $(APK),--apk "$(APK)" --skip-build) \
 		$(if $(ARTIFACTS_DIR),--artifacts-dir "$(ARTIFACTS_DIR)") \
 		$(ARGS)
+
+check-hybrid-v2:
+	./scripts/check-hybrid-v2.sh
 
 preview:
 	go run $(APP_PKG) $(ARGS)

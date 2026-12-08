@@ -1,3 +1,5 @@
+//go:build !corebridge
+
 package qrscan
 
 import (

@@ -493,6 +493,9 @@ private fun LingerRootRouter(
                     onSelectLanguage = { viewModel.setLanguagePreference(it) },
                     onEnterDemo = { viewModel.enableDemoAndEnter() },
                     onRequestCameraPermission = onRequestCameraPermission,
+                    onDecodeQrFrame = { width, height, luma ->
+                        viewModel.decodeQrFrame(width, height, luma)
+                    },
                 )
             }
 

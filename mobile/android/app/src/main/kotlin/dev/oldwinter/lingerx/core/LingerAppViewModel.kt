@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.oldwinter.lingerx.BuildConfig
@@ -1159,6 +1160,29 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
         }
+    }
+
+    /**
+     * Decodes a packed 8-bit grayscale luminance frame via the shared Go corebridge
+     * (`qr.decodeGray`, pure-Go gozxing with MultiQR fallback, zero GMS).
+     * Intended to be invoked from a background CameraX analyzer thread.
+     */
+    fun decodeQrFrame(width: Int, height: Int, luma: ByteArray): QrDecodeResultDto? {
+        if (!_uiState.value.nativeCoreActive) return null
+        if (width <= 0 || height <= 0 || luma.size.toLong() < width.toLong() * height.toLong()) return null
+        val encoded = Base64.encodeToString(luma, Base64.NO_WRAP)
+        val resp = CoreBridge.dispatch(
+            type = "qr.decodeGray",
+            payload = buildJsonObject {
+                put("width", width)
+                put("height", height)
+                put("luma_base64", encoded)
+            },
+        )
+        if (!resp.ok || resp.data == null) return null
+        return runCatching {
+            CoreBridgeJson.decodeFromJsonElement<QrDecodeResultDto>(resp.data)
+        }.getOrNull()
     }
 
     fun pairWithUri(uri: String, allowPlainHttp: Boolean = false) {

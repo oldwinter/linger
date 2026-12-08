@@ -551,3 +551,14 @@ data class VoicePreparedSessionDto(
     @SerialName("data_topic") val dataTopic: String = "",
     val demo: Boolean = false,
 )
+
+@Serializable
+data class QrDecodeResultDto(
+    val found: Boolean = false,
+    val text: String = "",
+    @SerialName("is_pairing_uri") val isPairingUri: Boolean = false,
+    val mode: String? = null,
+    val kind: String? = null,
+    @SerialName("host_name") val hostName: String? = null,
+    val error: String? = null,
+)

@@ -110,6 +110,8 @@
     <string name="connect_language_label">Language</string>
     <string name="connect_camera_tap_prompt">Tap to enable camera</string>
     <string name="connect_camera_active_hint">Point at desktop QR code</string>
+    <string name="connect_qr_detected">QR code detected, pairing…</string>
+    <string name="connect_qr_unrecognized">Not a LingerX pairing QR code</string>
     <string name="connect_demo_mode">Preview demo</string>
     <string name="connect_demo_badge">Offline</string>
     <string name="connect_pin_url_label">Desktop address</string>

@@ -1,8 +1,12 @@
 package corebridge
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +16,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/qrscan"
 )
 
 type fakeHostBridge struct {
@@ -314,5 +319,158 @@ func TestUnknownActionAndStoppedRuntime(t *testing.T) {
 	resp, dErr = rt.Dispatch([]byte(`{"type":"lifecycle.clearError"}`))
 	if dErr == nil || !strings.Contains(string(resp), `"code":"STOPPED"`) {
 		t.Fatalf("expected STOPPED after Stop, got %s (%v)", string(resp), dErr)
+	}
+}
+
+func encodeGrayLumaForTest(img image.Image) (int, int, string) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	luma := make([]byte, w*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			luma[y*w+x] = color.GrayModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.Gray).Y
+		}
+	}
+	return w, h, base64.StdEncoding.EncodeToString(luma)
+}
+
+func TestQRDecodeGrayAndImageActions(t *testing.T) {
+	rt, err := Start(nil, nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	decodeGray := func(w, h int, b64 string) (QRDecodeResultDTO, ActionResponse, error) {
+		req, _ := json.Marshal(ActionRequest{
+			ID:   "qr1",
+			Type: "qr.decodeGray",
+			Payload: func() json.RawMessage {
+				raw, _ := json.Marshal(map[string]any{
+					"width":       w,
+					"height":      h,
+					"luma_base64": b64,
+				})
+				return raw
+			}(),
+		})
+		rawResp, dErr := rt.Dispatch(req)
+		var env struct {
+			ActionResponse
+			Data QRDecodeResultDTO `json:"data"`
+		}
+		_ = json.Unmarshal(rawResp, &env)
+		return env.Data, env.ActionResponse, dErr
+	}
+
+	// 1. Valid LAN Companion pairing URI (grayscale Y-plane; 43-char base64url SPKI fingerprint).
+	validFP := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 32))
+	companionURI := "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=1&fp=" + validFP + "&code=123456&name=Studio+Mac"
+	companionImg, err := qrscan.EncodeQRImage(companionURI, 360)
+	if err != nil {
+		t.Fatalf("EncodeQRImage companion: %v", err)
+	}
+	w, h, b64 := encodeGrayLumaForTest(companionImg)
+	got, env, dErr := decodeGray(w, h, b64)
+	if dErr != nil || !env.OK || !got.Found || !got.IsPairingURI || got.Mode != "companion" || got.Kind != "pair" || got.HostName != "Studio Mac" || got.Text != companionURI {
+		t.Fatalf("companion decodeGray unexpected: dto=%+v env=%+v err=%v", got, env, dErr)
+	}
+
+	// Malformed pairing URI (bad fingerprint length) must report found=true, is_pairing_uri=false.
+	badPair := classifyQRPayload("lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=1&fp=too_short&code=123456")
+	if !badPair.Found || badPair.IsPairingURI || badPair.Error == "" {
+		t.Fatalf("expected malformed pairing URI rejected, got %+v", badPair)
+	}
+
+	// 2. Valid Noise_XK Relay pairing URI.
+	hostKey := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x2a}, 32))
+	relayJSON, _ := json.Marshal(map[string]any{
+		"v":        1,
+		"name":     "Office Mac",
+		"host_key": hostKey,
+		"invite":   "inv_demo_token_1234567890",
+		"relay":    "wss://relay.example.com/ws",
+	})
+	relayURI := "lingerx://pair?d=" + base64.RawURLEncoding.EncodeToString(relayJSON)
+	relayImg, err := qrscan.EncodeQRImage(relayURI, 400)
+	if err != nil {
+		t.Fatalf("EncodeQRImage relay: %v", err)
+	}
+	rw, rh, rb64 := encodeGrayLumaForTest(relayImg)
+	gotRelay, envRelay, dErr := decodeGray(rw, rh, rb64)
+	if dErr != nil || !envRelay.OK || !gotRelay.Found || !gotRelay.IsPairingURI || gotRelay.Mode != "relay" || gotRelay.HostName != "Office Mac" {
+		t.Fatalf("relay decodeGray unexpected: dto=%+v env=%+v err=%v", gotRelay, envRelay, dErr)
+	}
+
+	// 3. Valid QR that is NOT a pairing URI returns found=true, is_pairing_uri=false.
+	otherImg, err := qrscan.EncodeQRImage("https://example.com/hello", 240)
+	if err != nil {
+		t.Fatalf("EncodeQRImage other: %v", err)
+	}
+	ow, oh, ob64 := encodeGrayLumaForTest(otherImg)
+	gotOther, envOther, dErr := decodeGray(ow, oh, ob64)
+	if dErr != nil || !envOther.OK || !gotOther.Found || gotOther.IsPairingURI || gotOther.Text != "https://example.com/hello" || gotOther.Error == "" {
+		t.Fatalf("non-pairing decodeGray unexpected: dto=%+v env=%+v err=%v", gotOther, envOther, dErr)
+	}
+
+	// 4. Non-pair deep link reports kind without error.
+	deepImg, err := qrscan.EncodeQRImage("lingerx://room/room_acme", 240)
+	if err != nil {
+		t.Fatalf("EncodeQRImage deeplink: %v", err)
+	}
+	dw, dh, db64 := encodeGrayLumaForTest(deepImg)
+	gotDeep, envDeep, dErr := decodeGray(dw, dh, db64)
+	if dErr != nil || !envDeep.OK || !gotDeep.Found || gotDeep.IsPairingURI || gotDeep.Kind != "room" || gotDeep.Error != "" {
+		t.Fatalf("deeplink decodeGray unexpected: dto=%+v env=%+v err=%v", gotDeep, envDeep, dErr)
+	}
+
+	// 5. Blank frame returns ok=true, found=false (not an error).
+	blank := bytes.Repeat([]byte{245}, 128*128)
+	gotBlank, envBlank, dErr := decodeGray(128, 128, base64.StdEncoding.EncodeToString(blank))
+	if dErr != nil || !envBlank.OK || gotBlank.Found {
+		t.Fatalf("blank decodeGray unexpected: dto=%+v env=%+v err=%v", gotBlank, envBlank, dErr)
+	}
+
+	// 6. Bounds & invalid input errors return structured codes.
+	_, envDim, dErr := decodeGray(5000, 100, "AAAA")
+	if dErr == nil || envDim.Code != "FRAME_TOO_LARGE" {
+		t.Fatalf("expected FRAME_TOO_LARGE, got env=%+v err=%v", envDim, dErr)
+	}
+	_, envShort, dErr := decodeGray(64, 64, base64.StdEncoding.EncodeToString([]byte{1, 2, 3}))
+	if dErr == nil || envShort.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for short luma, got env=%+v err=%v", envShort, dErr)
+	}
+	_, envBadB64, dErr := decodeGray(4, 4, "%%%not-base64%%%")
+	if dErr == nil || envBadB64.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for bad base64, got env=%+v err=%v", envBadB64, dErr)
+	}
+
+	// 7. qr.decodeImage decodes PNG bytes and rejects corrupt image data.
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, companionImg); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	imgPayload, _ := json.Marshal(map[string]string{
+		"image_base64": base64.StdEncoding.EncodeToString(pngBuf.Bytes()),
+	})
+	imgReq, _ := json.Marshal(ActionRequest{ID: "img1", Type: "qr.decodeImage", Payload: imgPayload})
+	imgRespRaw, dErr := rt.Dispatch(imgReq)
+	if dErr != nil || !strings.Contains(string(imgRespRaw), `"is_pairing_uri":true`) || !strings.Contains(string(imgRespRaw), `"mode":"companion"`) {
+		t.Fatalf("qr.decodeImage unexpected: %s (%v)", string(imgRespRaw), dErr)
+	}
+
+	badPayload, _ := json.Marshal(map[string]string{
+		"image_base64": base64.StdEncoding.EncodeToString([]byte("not a png")),
+	})
+	badReq, _ := json.Marshal(ActionRequest{ID: "img2", Type: "qr.decodeImage", Payload: badPayload})
+	badRespRaw, dErr := rt.Dispatch(badReq)
+	if dErr == nil || !strings.Contains(string(badRespRaw), `"code":"INVALID_IMAGE"`) {
+		t.Fatalf("expected INVALID_IMAGE, got %s (%v)", string(badRespRaw), dErr)
+	}
+
+	// 8. Control characters in decoded text are rejected without echoing raw text.
+	ctrl := classifyQRPayload("lingerx://pair?code=123456\ninjected")
+	if !ctrl.Found || ctrl.IsPairingURI || ctrl.Text != "" || ctrl.Error == "" {
+		t.Fatalf("expected control-char payload sanitized, got %+v", ctrl)
 	}
 }

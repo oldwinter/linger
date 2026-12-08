@@ -54,7 +54,7 @@ object CoreBridge {
         val req = ActionRequestDto(id = id, type = type, payload = payload)
         val bytes = CoreBridgeJson.encodeToString(req).toByteArray(StandardCharsets.UTF_8)
         val rawResp = nativeDispatch(bytes)
-        if (rawResp.isEmpty()) {
+        if (rawResp == null || rawResp.isEmpty()) {
             return ActionResponseDto(ok = false, id = id, code = "EMPTY_RESPONSE", message = "Empty response")
         }
         return runCatching {
@@ -85,7 +85,7 @@ object CoreBridge {
         )
         val bytes = CoreBridgeJson.encodeToString(req).toByteArray(StandardCharsets.UTF_8)
         val rawResp = nativeSnapshot(bytes)
-        if (rawResp.isEmpty()) {
+        if (rawResp == null || rawResp.isEmpty()) {
             return SnapshotResponseDto(ok = false, code = "EMPTY_RESPONSE", message = "Empty snapshot")
         }
         return runCatching {
@@ -102,7 +102,7 @@ object CoreBridge {
     }
 
     private external fun nativeStart(cfgJson: ByteArray, hostBridge: HostBridge): ByteArray?
-    private external fun nativeDispatch(actionJson: ByteArray): ByteArray
-    private external fun nativeSnapshot(scopeJson: ByteArray): ByteArray
+    private external fun nativeDispatch(actionJson: ByteArray): ByteArray?
+    private external fun nativeSnapshot(scopeJson: ByteArray): ByteArray?
     private external fun nativeStop(): Int
 }
