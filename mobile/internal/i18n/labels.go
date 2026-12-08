@@ -1070,6 +1070,12 @@ func sanitizeCliActionCode(raw string) string {
 // Untrusted text is never mixed into the title; unknown codes fall back cleanly.
 func CliActionPresentationForCode(actionCode string) CliActionPresentation {
 	code := sanitizeCliActionCode(actionCode)
+	switch code {
+	case "privacy.mode.downgrade":
+		code = "privacy.policy.downgrade"
+	case "privacy.vault.purge":
+		code = "privacy.vault.clear"
+	}
 	if meta, ok := canonicalCliActionCatalog[code]; ok {
 		return CliActionPresentation{
 			Known:             true,
@@ -1090,7 +1096,7 @@ func CliActionPresentationForCode(actionCode string) CliActionPresentation {
 		Title:           title,
 		ApproveLabel:    T("decision.cli_action.fallback_approve"),
 		DenyLabel:       T("decision.cli_action.fallback_deny"),
-		DefaultCritical: false,
+		DefaultCritical: true,
 	}
 }
 
@@ -1108,26 +1114,32 @@ func CliActionDiffFieldLabel(field string) string {
 	switch norm {
 	case "privacy_mode":
 		return T("decision.cli_action.diff_field.privacy_mode")
+	case "mode":
+		return T("decision.cli_action.diff_field.mode")
 	case "task_kind":
 		return T("decision.cli_action.diff_field.task_kind")
-	case "routing_tier":
+	case "routing_tier", "tier":
 		return T("decision.cli_action.diff_field.routing_tier")
-	case "require_airlock":
+	case "require_airlock", "require_privacy_airlock_on_cloud":
 		return T("decision.cli_action.diff_field.require_airlock")
 	case "glossary_count":
 		return T("decision.cli_action.diff_field.glossary_count")
 	case "vault_entries":
 		return T("decision.cli_action.diff_field.vault_entries")
-	case "model_id":
+	case "model_id", "model":
 		return T("decision.cli_action.diff_field.model_id")
 	case "disk_size":
 		return T("decision.cli_action.diff_field.disk_size")
-	case "memory_guard":
+	case "memory_guard", "memory_guard_override":
 		return T("decision.cli_action.diff_field.memory_guard")
 	case "gateway_target":
 		return T("decision.cli_action.diff_field.gateway_target")
-	case "gateway_port":
+	case "gateway_port", "port":
 		return T("decision.cli_action.diff_field.gateway_port")
+	case "magpie_takeover":
+		return T("decision.cli_action.diff_field.magpie_takeover")
+	case "runtime":
+		return T("decision.cli_action.diff_field.runtime")
 	case "screen_recall":
 		return T("decision.cli_action.diff_field.screen_recall")
 	case "time_window":
@@ -1176,12 +1188,14 @@ func CliActionDiffValueLabel(field, raw string) string {
 		return T("decision.cli_action.val.balanced")
 	case "standard":
 		return T("decision.cli_action.val.standard")
+	case "permissive":
+		return T("decision.cli_action.val.permissive")
 	case "off", "false", "disabled":
-		if normField == "privacy_mode" || normField == "require_airlock" || normField == "memory_guard" || normField == "screen_recall" || normField == "desktop_pinned" {
+		if normField == "privacy_mode" || normField == "mode" || normField == "require_airlock" || normField == "require_privacy_airlock_on_cloud" || normField == "memory_guard" || normField == "memory_guard_override" || normField == "magpie_takeover" || normField == "screen_recall" || normField == "desktop_pinned" {
 			return T("decision.cli_action.val.off")
 		}
 	case "on", "true", "enabled":
-		if normField == "privacy_mode" || normField == "require_airlock" || normField == "memory_guard" || normField == "screen_recall" || normField == "desktop_pinned" {
+		if normField == "privacy_mode" || normField == "mode" || normField == "require_airlock" || normField == "require_privacy_airlock_on_cloud" || normField == "memory_guard" || normField == "memory_guard_override" || normField == "magpie_takeover" || normField == "screen_recall" || normField == "desktop_pinned" {
 			return T("decision.cli_action.val.on")
 		}
 	case "local_only":

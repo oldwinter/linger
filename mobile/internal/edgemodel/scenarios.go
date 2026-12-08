@@ -469,12 +469,16 @@ func (m *EdgeModel) TriageTeamHubDecision(ctx context.Context, card api.Decision
 
 func triageCliActionConfirmation(card api.DecisionRequestedMessageCard) DecisionTriageResult {
 	var v api.CliActionConfirmationDecisionView
-	parseErr := json.Unmarshal(card.CliActionConfirmation, &v)
-	pres := i18n.CliActionPresentationForCode(v.ActionCode)
+	parseOK := len(card.CliActionConfirmation) > 0 && json.Unmarshal(card.CliActionConfirmation, &v) == nil
+	actionCode := strings.TrimSpace(v.ActionCode)
+	domain := strings.TrimSpace(v.Domain)
+	actionDigest := strings.TrimSpace(v.ActionDigest)
+	valid := parseOK && actionCode != "" && domain != "" && actionDigest != ""
+	pres := i18n.CliActionPresentationForCode(actionCode)
 	secDowngrade := v.RiskFlags.SecurityDowngrade || pres.SecurityDowngrade
 	irreversible := v.RiskFlags.Irreversible || pres.Irreversible
-	critical := parseErr != nil ||
-		strings.TrimSpace(v.ActionCode) == "" ||
+	critical := !valid ||
+		!pres.Known ||
 		strings.EqualFold(strings.TrimSpace(v.RiskLevel), "critical") ||
 		secDowngrade ||
 		irreversible ||

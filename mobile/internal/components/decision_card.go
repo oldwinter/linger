@@ -332,7 +332,9 @@ func triggerCardApprove(
 		return
 	}
 	if card.Kind == "cli_action_confirmation" {
-		if !CanDecideCliAction(card, cb.CurrentActorID) {
+		resolved, ok := ParseCliActionConfirmation(card)
+		if !ok || !resolved.ParseValid || !CanDecideCliAction(card, cb.CurrentActorID) {
+			st.clearHighRiskArm()
 			return
 		}
 		req.Remember = false
@@ -369,9 +371,12 @@ func renderHighRiskConfirmBox(
 	if armedAction == "" {
 		return
 	}
-	if card.Kind == "cli_action_confirmation" && !CanDecideCliAction(card, cb.CurrentActorID) {
-		st.clearHighRiskArm()
-		return
+	if card.Kind == "cli_action_confirmation" {
+		resolved, ok := ParseCliActionConfirmation(card)
+		if !ok || !resolved.ParseValid || !CanDecideCliAction(card, cb.CurrentActorID) {
+			st.clearHighRiskArm()
+			return
+		}
 	}
 	t := c.Theme()
 	ex := theme.Extra(t)
@@ -395,13 +400,14 @@ func renderHighRiskConfirmBox(
 			}
 			confirmBtn := DangerTouchButton(c, confirmLabel, busy)
 			confirmBtn.Grow(1).Basis(0)
-			if confirmBtn.Clicked() && cb.OnDecide != nil {
+			if confirmBtn.Clicked() && !busy && cb.OnDecide != nil {
 				if IsDecisionExpired(card, nowFn()) {
 					st.clearHighRiskArm()
 					return
 				}
 				if card.Kind == "cli_action_confirmation" {
-					if !CanDecideCliAction(card, cb.CurrentActorID) {
+					resolved, ok := ParseCliActionConfirmation(card)
+					if !ok || !resolved.ParseValid || !CanDecideCliAction(card, cb.CurrentActorID) {
 						st.clearHighRiskArm()
 						return
 					}

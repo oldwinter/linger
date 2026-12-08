@@ -360,6 +360,10 @@ func (ctl *Controller) viewSnoozedBucket(c *ui.Context, snap state.Snapshot) {
 
 	for _, item := range snap.SnoozedDecisions {
 		title := item.Card.Title
+		if item.Card.Kind == "cli_action_confirmation" {
+			resolved, _ := components.ParseCliActionConfirmation(item.Card)
+			title = resolved.Title
+		}
 		if strings.TrimSpace(title) == "" {
 			title = i18n.DecisionKindLabel(item.Card.Kind)
 		}

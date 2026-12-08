@@ -269,6 +269,7 @@ func (ctl *Controller) Close() {
 	for _, st := range ctl.decisionStates {
 		states = append(states, st)
 	}
+	ctl.decisionStates = map[string]*components.DecisionCardState{}
 	ctl.mu.Unlock()
 	for _, st := range states {
 		st.StopTimers()
@@ -316,12 +317,21 @@ func (ctl *Controller) FocusedMessageID(roomID string) string {
 	return ctl.focusedMessageIDByRoom[strings.TrimSpace(roomID)]
 }
 
-// ResetForHostChange clears host-scoped focus markers when switching paired hosts.
+// ResetForHostChange clears host-scoped focus markers and stops decision card
+// expiration timers when switching paired hosts.
 func (ctl *Controller) ResetForHostChange() {
 	ctl.mu.Lock()
 	ctl.focusedPinByRoom = map[string]*api.Message{}
 	ctl.focusedMessageIDByRoom = map[string]string{}
+	states := make([]*components.DecisionCardState, 0, len(ctl.decisionStates))
+	for _, st := range ctl.decisionStates {
+		states = append(states, st)
+	}
+	ctl.decisionStates = map[string]*components.DecisionCardState{}
 	ctl.mu.Unlock()
+	for _, st := range states {
+		st.StopTimers()
+	}
 }
 
 func (ctl *Controller) selectRoom(roomID string, inSplitPane bool) {
@@ -1118,10 +1128,13 @@ func currentActorIDForTenant(snap state.Snapshot) string {
 	if snap.Identity == nil || len(snap.Identity.Actors) == 0 {
 		return ""
 	}
-	for _, a := range snap.Identity.Actors {
-		if snap.TenantID != "" && a.TenantID == snap.TenantID {
-			return a.ID
+	if snap.TenantID != "" {
+		for _, a := range snap.Identity.Actors {
+			if a.TenantID == snap.TenantID {
+				return a.ID
+			}
 		}
+		return ""
 	}
 	return snap.Identity.Actors[0].ID
 }
