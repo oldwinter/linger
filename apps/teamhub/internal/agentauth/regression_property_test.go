@@ -280,17 +280,17 @@ func TestPropertyExternalNonOwnerAndStage1ActionPolicy(t *testing.T) {
 		rawTool := padL + genTool.Draw(t, "tool") + padR
 		ctx := WithHerdrCoreTool(context.Background(), rawTool)
 
-		// Every externalChannelWriteAction must be blocked for external non-owners,
+		// Every policy with ExternalChannelWrite must be blocked for external non-owners,
 		// blocked in task context, and gated under Stage 1 legacy tokens.
-		if externalChannelWriteAction(action) {
+		if policy, ok := LookupActionPolicy(action); ok && policy.ExternalChannelWrite {
 			if !externalNonOwnerBlockedAction(action) {
-				t.Fatalf("externalChannelWriteAction(%q)=true but externalNonOwnerBlockedAction=false", action)
+				t.Fatalf("policy(%q).ExternalChannelWrite=true but externalNonOwnerBlockedAction=false", action)
 			}
 			if !taskContextBlocked(action) {
-				t.Fatalf("externalChannelWriteAction(%q)=true but taskContextBlocked=false", action)
+				t.Fatalf("policy(%q).ExternalChannelWrite=true but taskContextBlocked=false", action)
 			}
 			if !stage1SensitiveWriteAction(ctx, action) {
-				t.Fatalf("externalChannelWriteAction(%q)=true but stage1SensitiveWriteAction=false", action)
+				t.Fatalf("policy(%q).ExternalChannelWrite=true but stage1SensitiveWriteAction=false", action)
 			}
 		}
 
