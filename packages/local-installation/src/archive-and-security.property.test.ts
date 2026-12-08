@@ -1447,11 +1447,7 @@ describe("downloadVerified Content-Length and resumable partial bounds (b152feae
           const fetcher: typeof fetch = async (_input, init) => {
             fetchCalls += 1;
             const rangeHeader =
-              init?.headers &&
-              typeof init.headers === "object" &&
-              "range" in init.headers
-                ? String((init.headers as Record<string, string>).range)
-                : undefined;
+              new Headers(init?.headers).get("range") ?? undefined;
             const start = rangeHeader?.startsWith("bytes=")
               ? Number(rangeHeader.slice("bytes=".length, -1))
               : 0;
