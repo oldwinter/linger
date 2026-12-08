@@ -1033,7 +1033,7 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 		if !stillCurrent {
 			return
 		}
-		if _, _, err := upsertLocalPiModelSpecsWithUserHome(stateDir, l.environment["HOME"], []DirectPiModelSpec{targetSpec}, ""); err != nil {
+		if _, _, err := upsertLocalPiModelSpecsWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), []DirectPiModelSpec{targetSpec}, ""); err != nil {
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}
@@ -1612,7 +1612,7 @@ func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec)
 		return
 	}
 	syncProfile := func() {
-		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, l.environment["HOME"], specs, ""); err != nil {
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, resolveUserHomeFromEnv(l.environment), specs, ""); err != nil {
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}

@@ -93,10 +93,10 @@ func hideValue(value any) any {
 func credentialName(name string) bool {
 	name = strings.ToLower(strings.NewReplacer("-", "_", ".", "_").Replace(name))
 	switch name {
-	case "auth", "authorization", "proxy_authorization", "cookie", "set_cookie", "password", "passwd", "secret", "token", "credentials", "credential", "database_url", "db_url", "redis_url", "private_key", "gateway_key", "magpie_key":
+	case "auth", "authorization", "proxy_authorization", "cookie", "set_cookie", "password", "passwd", "secret", "token", "credentials", "credential", "database_url", "db_url", "redis_url", "private_key", "gateway_key", "magpie_key", "caller_key", "callerkey":
 		return true
 	}
-	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_password", "_private_key", "_gateway_key", "_magpie_key"} {
+	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_password", "_private_key", "_gateway_key", "_magpie_key", "_caller_key", "_callerkey"} {
 		if strings.HasSuffix("_"+name, suffix) {
 			return true
 		}
@@ -234,9 +234,14 @@ func isHexByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
+func isCapabilityTokenContByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
 // matchCapabilityPrefixHex matches a hex capability token immediately after
-// "/p/" with at least 16 contiguous hex characters terminated by '/', end of
-// input, or a common URL/log delimiter. Idempotent once replaced with "[REDACTED]".
+// "/p/" with at least 16 contiguous hex characters not followed by [A-Za-z0-9_-]
+// (so escaped quotes '\\', backticks '`', '&', '.', '/', EOF, etc. all terminate
+// the token cleanly). Idempotent once replaced with "[REDACTED]".
 func matchCapabilityPrefixHex(s string, start int) (int, int, bool) {
 	end := start
 	for end < len(s) && isHexByte(s[end]) {
@@ -245,7 +250,7 @@ func matchCapabilityPrefixHex(s string, start int) (int, int, bool) {
 	if end-start < 16 {
 		return 0, 0, false
 	}
-	if end < len(s) && !strings.ContainsRune("/?# \t\r\n,;\"'<>)}]", rune(s[end])) {
+	if end < len(s) && isCapabilityTokenContByte(s[end]) {
 		return 0, 0, false
 	}
 	return start, end, true

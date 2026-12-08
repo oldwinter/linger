@@ -3549,7 +3549,11 @@ export interface components {
         | "update_policy"
         | "update_glossary"
         | "purge_vault"
-        | "submit_decision";
+        | "submit_decision"
+        | "local_gateway_status"
+        | "local_gateway_models"
+        | "local_gateway_takeover"
+        | "local_gateway_restore";
       payload?: {
         [key: string]: unknown;
       };

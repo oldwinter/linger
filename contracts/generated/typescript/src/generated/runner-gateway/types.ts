@@ -86,7 +86,8 @@ export type ServiceFeature =
   | "local_models_kit_update"
   | "local_models_kit_current_engines"
   | "local_models_engine_upgrade"
-  | "byok_concurrency";
+  | "byok_concurrency"
+  | "local_gateway_v1";
 export type JsonValue =
   | null
   | boolean
@@ -351,7 +352,11 @@ export type LocalAiControlAction =
   | "update_policy"
   | "update_glossary"
   | "purge_vault"
-  | "submit_decision";
+  | "submit_decision"
+  | "local_gateway_status"
+  | "local_gateway_models"
+  | "local_gateway_takeover"
+  | "local_gateway_restore";
 /**
  * Pushes TeamHub's authoritative subscription account profile configuration to the Local Computer Daemon for atomic reconciliation.
  */

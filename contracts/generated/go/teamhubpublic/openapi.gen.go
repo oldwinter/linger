@@ -3155,6 +3155,153 @@ func (e LocalComputerWorkspaceGrantMode) Valid() bool {
 	}
 }
 
+// Defines values for LocalGatewayFallbackPolicy.
+const (
+	LocalGatewayFallbackPolicyDirect    LocalGatewayFallbackPolicy = "direct"
+	LocalGatewayFallbackPolicyFailFast  LocalGatewayFallbackPolicy = "fail_fast"
+	LocalGatewayFallbackPolicyLocalOmlx LocalGatewayFallbackPolicy = "local_omlx"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayFallbackPolicy enum.
+func (e LocalGatewayFallbackPolicy) Valid() bool {
+	switch e {
+	case LocalGatewayFallbackPolicyDirect:
+		return true
+	case LocalGatewayFallbackPolicyFailFast:
+		return true
+	case LocalGatewayFallbackPolicyLocalOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayInstallDisclosureId.
+const (
+	LocalGatewayInstallDisclosureIdAutoUpdate             LocalGatewayInstallDisclosureId = "auto_update"
+	LocalGatewayInstallDisclosureIdMacosKeychainDiscovery LocalGatewayInstallDisclosureId = "macos_keychain_discovery"
+	LocalGatewayInstallDisclosureIdPosthogTelemetry       LocalGatewayInstallDisclosureId = "posthog_telemetry"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayInstallDisclosureId enum.
+func (e LocalGatewayInstallDisclosureId) Valid() bool {
+	switch e {
+	case LocalGatewayInstallDisclosureIdAutoUpdate:
+		return true
+	case LocalGatewayInstallDisclosureIdMacosKeychainDiscovery:
+		return true
+	case LocalGatewayInstallDisclosureIdPosthogTelemetry:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayPortSource.
+const (
+	LocalGatewayPortSourceDefault  LocalGatewayPortSource = "default"
+	LocalGatewayPortSourceOverride LocalGatewayPortSource = "override"
+	LocalGatewayPortSourceSettings LocalGatewayPortSource = "settings"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayPortSource enum.
+func (e LocalGatewayPortSource) Valid() bool {
+	switch e {
+	case LocalGatewayPortSourceDefault:
+		return true
+	case LocalGatewayPortSourceOverride:
+		return true
+	case LocalGatewayPortSourceSettings:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayProbeCode.
+const (
+	LocalGatewayProbeCodeNotInstalled LocalGatewayProbeCode = "not_installed"
+	LocalGatewayProbeCodePortMismatch LocalGatewayProbeCode = "port_mismatch"
+	LocalGatewayProbeCodeReady        LocalGatewayProbeCode = "ready"
+	LocalGatewayProbeCodeStopped      LocalGatewayProbeCode = "stopped"
+	LocalGatewayProbeCodeTimeout      LocalGatewayProbeCode = "timeout"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayProbeCode enum.
+func (e LocalGatewayProbeCode) Valid() bool {
+	switch e {
+	case LocalGatewayProbeCodeNotInstalled:
+		return true
+	case LocalGatewayProbeCodePortMismatch:
+		return true
+	case LocalGatewayProbeCodeReady:
+		return true
+	case LocalGatewayProbeCodeStopped:
+		return true
+	case LocalGatewayProbeCodeTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayProvider.
+const (
+	LocalGatewayProviderExtgwMagpie LocalGatewayProvider = "extgw-magpie"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayProvider enum.
+func (e LocalGatewayProvider) Valid() bool {
+	switch e {
+	case LocalGatewayProviderExtgwMagpie:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayRuntimeStatus.
+const (
+	LocalGatewayRuntimeStatusAvailable                 LocalGatewayRuntimeStatus = "available"
+	LocalGatewayRuntimeStatusDirectOnly                LocalGatewayRuntimeStatus = "direct_only"
+	LocalGatewayRuntimeStatusPausedUnsupportedProtocol LocalGatewayRuntimeStatus = "paused_unsupported_protocol"
+	LocalGatewayRuntimeStatusTakenOver                 LocalGatewayRuntimeStatus = "taken_over"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayRuntimeStatus enum.
+func (e LocalGatewayRuntimeStatus) Valid() bool {
+	switch e {
+	case LocalGatewayRuntimeStatusAvailable:
+		return true
+	case LocalGatewayRuntimeStatusDirectOnly:
+		return true
+	case LocalGatewayRuntimeStatusPausedUnsupportedProtocol:
+		return true
+	case LocalGatewayRuntimeStatusTakenOver:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalGatewayRuntimeTier.
+const (
+	LocalGatewayRuntimeTierTier1 LocalGatewayRuntimeTier = "tier1"
+	LocalGatewayRuntimeTierTier2 LocalGatewayRuntimeTier = "tier2"
+)
+
+// Valid indicates whether the value is a known member of the LocalGatewayRuntimeTier enum.
+func (e LocalGatewayRuntimeTier) Valid() bool {
+	switch e {
+	case LocalGatewayRuntimeTierTier1:
+		return true
+	case LocalGatewayRuntimeTierTier2:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelActionAcceptedAction.
 const (
 	LocalModelActionAcceptedCancel        LocalModelActionAcceptedAction = "cancel"
@@ -13219,6 +13366,187 @@ type LocalComputerWorkspaceGrant struct {
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
 
+// LocalGatewayFallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+type LocalGatewayFallbackPolicy string
+
+// LocalGatewayInstallDisclosure Mandatory pre-install privacy, Keychain, or auto-update disclosure that the local Sponsor must acknowledge before installing Magpie.
+type LocalGatewayInstallDisclosure struct {
+	Id      LocalGatewayInstallDisclosureId `json:"id"`
+	Summary string                          `json:"summary"`
+	Title   string                          `json:"title"`
+}
+
+// LocalGatewayInstallDisclosureId defines model for LocalGatewayInstallDisclosure.Id.
+type LocalGatewayInstallDisclosureId string
+
+// LocalGatewayInstallSpec Hardcoded, shell-pipe-free Magpie installation metadata gated behind explicit local Sponsor confirmation.
+type LocalGatewayInstallSpec struct {
+	Disclosures                 []LocalGatewayInstallDisclosure `json:"disclosures"`
+	HomebrewCask                string                          `json:"homebrew_cask"`
+	HomebrewCommand             []string                        `json:"homebrew_command"`
+	ReleasesUrl                 string                          `json:"releases_url"`
+	ShellPipeAllowed            bool                            `json:"shell_pipe_allowed"`
+	SponsorConfirmationRequired bool                            `json:"sponsor_confirmation_required"`
+}
+
+// LocalGatewayModel Validated chat model entry returned by Magpie GET /v1/models (without ?kind=all).
+type LocalGatewayModel struct {
+	ContextWindow   *int      `json:"context_window,omitempty"`
+	DisplayName     *string   `json:"display_name,omitempty"`
+	Id              string    `json:"id"`
+	IsLocalHint     *bool     `json:"is_local_hint,omitempty"`
+	LocalBackend    *string   `json:"local_backend,omitempty"`
+	MaxOutputTokens *int      `json:"max_output_tokens,omitempty"`
+	Modalities      *[]string `json:"modalities,omitempty"`
+	OwnedBy         *string   `json:"owned_by,omitempty"`
+	Reasoning       bool      `json:"reasoning"`
+	ReasoningLevels *[]string `json:"reasoning_levels,omitempty"`
+}
+
+// LocalGatewayModelList Chat-only model catalog retrieved from the Local Computer's Magpie gateway (capped at 1000).
+type LocalGatewayModelList struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id                  `json:"computer_id"`
+	Models     []LocalGatewayModel `json:"models"`
+	Port       int                 `json:"port"`
+
+	// PortSource Origin of the loopback TCP port used for Magpie probing.
+	PortSource LocalGatewayPortSource `json:"port_source"`
+
+	// Provider Isolated external local gateway provider identifier (never bare "magpie").
+	Provider LocalGatewayProvider `json:"provider"`
+	Total    int                  `json:"total"`
+	Version  *string              `json:"version,omitempty"`
+}
+
+// LocalGatewayPortSource Origin of the loopback TCP port used for Magpie probing.
+type LocalGatewayPortSource string
+
+// LocalGatewayProbe Outcome of one strict loopback GET /api/hello check on 127.0.0.1.
+type LocalGatewayProbe struct {
+	Attempt int   `json:"attempt"`
+	Cached  *bool `json:"cached,omitempty"`
+
+	// Code Structured loopback health probe verdict for Magpie. Timeouts are kept distinct and never mapped to authentication_required.
+	Code        LocalGatewayProbeCode `json:"code"`
+	DurationMs  int                   `json:"duration_ms"`
+	Message     *string               `json:"message,omitempty"`
+	NextRetryAt *time.Time            `json:"next_retry_at,omitempty"`
+	ObservedAt  time.Time             `json:"observed_at"`
+	Port        int                   `json:"port"`
+
+	// PortSource Origin of the loopback TCP port used for Magpie probing.
+	PortSource LocalGatewayPortSource `json:"port_source"`
+	Ready      bool                   `json:"ready"`
+	TimeoutMs  int                    `json:"timeout_ms"`
+	Version    *string                `json:"version,omitempty"`
+}
+
+// LocalGatewayProbeCode Structured loopback health probe verdict for Magpie. Timeouts are kept distinct and never mapped to authentication_required.
+type LocalGatewayProbeCode string
+
+// LocalGatewayProvider Isolated external local gateway provider identifier (never bare "magpie").
+type LocalGatewayProvider string
+
+// LocalGatewayRuntimeCapability Dynamic per-runtime eligibility entry returned by the Local Computer so clients never hardcode a static 6+2 runtime split.
+type LocalGatewayRuntimeCapability struct {
+	Protocol   string  `json:"protocol"`
+	Reason     *string `json:"reason,omitempty"`
+	ReasonCode *string `json:"reason_code,omitempty"`
+
+	// Runtime Agent runtime harness driving turns on the Computer.
+	Runtime ModelSourceRuntime `json:"runtime"`
+
+	// Status Current per-runtime local gateway takeover status.
+	Status           LocalGatewayRuntimeStatus `json:"status"`
+	TakenOver        bool                      `json:"taken_over"`
+	TakeoverEligible bool                      `json:"takeover_eligible"`
+
+	// Tier Runtime harness integration tier.
+	Tier LocalGatewayRuntimeTier `json:"tier"`
+}
+
+// LocalGatewayRuntimeStatus Current per-runtime local gateway takeover status.
+type LocalGatewayRuntimeStatus string
+
+// LocalGatewayRuntimeTier Runtime harness integration tier.
+type LocalGatewayRuntimeTier string
+
+// LocalGatewaySnapshot Pre-takeover model source and Pi defaults captured for one-click restore.
+type LocalGatewaySnapshot struct {
+	CapturedAt             *time.Time `json:"captured_at,omitempty"`
+	ModelSourceMode        *string    `json:"model_source_mode,omitempty"`
+	PiDefaultModel         *string    `json:"pi_default_model,omitempty"`
+	PiDefaultProvider      *string    `json:"pi_default_provider,omitempty"`
+	PiDefaultThinkingLevel *string    `json:"pi_default_thinking_level,omitempty"`
+	Runtime                *string    `json:"runtime,omitempty"`
+	RuntimeModel           *string    `json:"runtime_model,omitempty"`
+}
+
+// LocalGatewayStatus Live status of the orthogonal local Magpie gateway overlay.
+type LocalGatewayStatus struct {
+	ActiveLeases  int                             `json:"active_leases"`
+	AirlockActive bool                            `json:"airlock_active"`
+	Capabilities  []LocalGatewayRuntimeCapability `json:"capabilities"`
+	Enabled       bool                            `json:"enabled"`
+
+	// FallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+	FallbackPolicy         LocalGatewayFallbackPolicy `json:"fallback_policy"`
+	HasPreTakeoverSnapshot bool                       `json:"has_pre_takeover_snapshot"`
+
+	// Install Hardcoded, shell-pipe-free Magpie installation metadata gated behind explicit local Sponsor confirmation.
+	Install        LocalGatewayInstallSpec `json:"install"`
+	ModelCount     int                     `json:"model_count"`
+	PiSyncedModels *int                    `json:"pi_synced_models,omitempty"`
+	Port           int                     `json:"port"`
+
+	// PortSource Origin of the loopback TCP port used for Magpie probing.
+	PortSource LocalGatewayPortSource `json:"port_source"`
+
+	// Probe Outcome of one strict loopback GET /api/hello check on 127.0.0.1.
+	Probe LocalGatewayProbe `json:"probe"`
+
+	// Provider Isolated external local gateway provider identifier (never bare "magpie").
+	Provider          LocalGatewayProvider `json:"provider"`
+	ProxyRunning      bool                 `json:"proxy_running"`
+	RecycledResidents *int                 `json:"recycled_residents,omitempty"`
+
+	// RestoredSnapshot Pre-takeover model source and Pi defaults captured for one-click restore.
+	RestoredSnapshot  *LocalGatewaySnapshot `json:"restored_snapshot,omitempty"`
+	TakenOverRuntimes []ModelSourceRuntime  `json:"taken_over_runtimes"`
+	UpdatedAt         *time.Time            `json:"updated_at,omitempty"`
+}
+
+// LocalGatewayTakeoverRequest Request to enable or update isolated child_env Magpie takeover for eligible Tier 1 runtimes. Never executes package installation or writes to ~/.config/magpie/settings.json.
+type LocalGatewayTakeoverRequest struct {
+	// DefaultModelId Optional Magpie catalog model ID preferred when set_pi_default is true.
+	DefaultModelId *string `json:"default_model_id,omitempty"`
+
+	// FallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+	FallbackPolicy *LocalGatewayFallbackPolicy `json:"fallback_policy,omitempty"`
+
+	// Port Optional explicit loopback port override in [1, 65535].
+	Port *int `json:"port,omitempty"`
+
+	// Runtimes Eligible Tier 1 runtime IDs to route through the local gateway proxy. When omitted, defaults to every runtime currently marked takeover_eligible.
+	Runtimes     *[]ModelSourceRuntime `json:"runtimes,omitempty"`
+	SetPiDefault *bool                 `json:"set_pi_default,omitempty"`
+}
+
+// LocalGatewayView Settings view of one Local Computer's orthogonal Magpie gateway overlay.
+type LocalGatewayView struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id   `json:"computer_id"`
+	Online     bool `json:"online"`
+
+	// Status Live status of the orthogonal local Magpie gateway overlay.
+	Status *LocalGatewayStatus `json:"status,omitempty"`
+
+	// Supported True when the connected Local Computer supports local_gateway_v1 actions.
+	Supported     *bool `json:"supported,omitempty"`
+	ViewerIsOwner bool  `json:"viewer_is_owner"`
+}
+
 // LocalIdentityChallenge defines model for LocalIdentityChallenge.
 type LocalIdentityChallenge struct {
 	// Nonce 32 fresh random bytes in unpadded base64url.
@@ -20048,6 +20376,12 @@ type GetLifeAlchemyOverviewParams struct {
 	Day    *string `form:"day,omitempty" json:"day,omitempty"`
 }
 
+// GetLocalComputerLocalGatewayParams defines parameters for GetLocalComputerLocalGateway.
+type GetLocalComputerLocalGatewayParams struct {
+	// Force Bypass the negative backoff cache for an explicit owner-initiated refresh.
+	Force *bool `form:"force,omitempty" json:"force,omitempty"`
+}
+
 // ListLocalComputerSubscriptionAccountsParams defines parameters for ListLocalComputerSubscriptionAccounts.
 type ListLocalComputerSubscriptionAccountsParams struct {
 	Runtime *SubscriptionAccountRuntime `form:"runtime,omitempty" json:"runtime,omitempty"`
@@ -20674,6 +21008,9 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
+
+// TakeoverLocalComputerLocalGatewayJSONRequestBody defines body for TakeoverLocalComputerLocalGateway for application/json ContentType.
+type TakeoverLocalComputerLocalGatewayJSONRequestBody = LocalGatewayTakeoverRequest
 
 // SetLocalComputerDownloadSourceJSONRequestBody defines body for SetLocalComputerDownloadSource for application/json ContentType.
 type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceRequest

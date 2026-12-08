@@ -184,10 +184,12 @@ info:
     sends it only to Computer 0.67.0 and later so older Computers never close
     their connection on an unknown execute kind.
     execute with kind local_ai_control manages local Compute Mesh status, game
-    mode yield, and volatile Privacy Airlock policy, glossary, vault purge, and
-    pending decisions on the Local Computer Daemon. The service sends it only to
-    Computer 0.74.0 and later after advertising local_ai_control in
-    runner.welcome's service_features.
+    mode yield, volatile Privacy Airlock policy, glossary, vault purge, pending
+    decisions, and (when local_gateway_v1 is advertised in runner.welcome's
+    service_features) orthogonal external local gateway status, chat model
+    listing, takeover, and restore on the Local Computer Daemon. The service
+    sends it only to Computer 0.74.0 and later after advertising
+    local_ai_control in runner.welcome's service_features.
     Antigravity RunUsage entries report provider "antigravity" (instead of
     "unknown") only after a runner.welcome whose service_features names
     antigravity_usage_provider, and Pi RunUsage entries report provider "pi"

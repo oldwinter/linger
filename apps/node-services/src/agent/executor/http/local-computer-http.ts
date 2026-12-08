@@ -1364,6 +1364,10 @@ const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
   "update_glossary",
   "purge_vault",
   "submit_decision",
+  "local_gateway_status",
+  "local_gateway_models",
+  "local_gateway_takeover",
+  "local_gateway_restore",
 ]);
 
 function isLocalAiControlAction(
@@ -1408,8 +1412,22 @@ const localAiControlRequestError = (error: unknown): Error => {
     ) {
       return new LocalComputerHttpError(504, error.code, error.message);
     }
-    if (error.code === "LOCAL_AI_CONTROL_INVALID") {
+    if (
+      error.code === "LOCAL_AI_CONTROL_INVALID" ||
+      error.code === "EXTGW_INVALID_REQUEST" ||
+      error.code === "EXTGW_INVALID_PORT" ||
+      error.code === "EXTGW_INVALID_RUNTIME"
+    ) {
       return new LocalComputerHttpError(400, error.code, error.message);
+    }
+    if (
+      error.code === "EXTGW_UNSUPPORTED_PROTOCOL" ||
+      error.code === "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL" ||
+      error.code === "EXTGW_HERMES_IGNORE_USER_CONFIG" ||
+      error.code === "EXTGW_UPSTREAM_UNAVAILABLE" ||
+      error.code === "EXTGW_AIRLOCK_PROXY_REQUIRED"
+    ) {
+      return new LocalComputerHttpError(409, error.code, error.message);
     }
     return new LocalComputerHttpError(502, error.code, error.message);
   }

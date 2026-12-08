@@ -370,6 +370,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_kit_current_engines",
         "local_models_engine_upgrade",
         "byok_concurrency",
+        "local_gateway_v1",
       ],
     },
     ReasoningEffort: {
@@ -3143,6 +3144,10 @@ export const runnerGatewayEnvelopeSchema = {
         "update_glossary",
         "purge_vault",
         "submit_decision",
+        "local_gateway_status",
+        "local_gateway_models",
+        "local_gateway_takeover",
+        "local_gateway_restore",
       ],
     },
     CapabilityLocalAiControl: {

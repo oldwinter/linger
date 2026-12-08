@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -77,6 +78,63 @@ func IsBYORProviderType(providerType string) bool {
 	}
 }
 
+// BYOROpenCodeGatewayConfig describes an isolated external-gateway provider
+// block merged into OpenCode's managed lockdown config (OPENCODE_CONFIG_CONTENT
+// and opencode.json) without touching the user's host OpenCode config files.
+type BYOROpenCodeGatewayConfig struct {
+	ProviderID string
+	BaseURL    string
+	APIKeyEnv  string
+}
+
+// BYORHomeOptions customizes isolated BYOR RuntimeHome preparation.
+type BYORHomeOptions struct {
+	// SkipNativeOAuth suppresses copying host OAuth credential files (e.g.
+	// Gemini CLI oauth_creds.json / google_accounts.json) into the isolated home
+	// so explicit API-key / gateway authentication is selected cleanly.
+	SkipNativeOAuth bool
+	// OpenCodeGateway merges an isolated OpenAI-compatible provider entry into
+	// OpenCode's managed lockdown configuration while keeping autoshare/mcp/
+	// permission restrictions intact.
+	OpenCodeGateway *BYOROpenCodeGatewayConfig
+}
+
+// BuildOpenCodeManagedConfigJSON returns OpenCode's lockdown JSON config,
+// optionally merging an isolated external-gateway provider entry while
+// preserving autoshare=false, mcp={}, and ask-all permission rules.
+func BuildOpenCodeManagedConfigJSON(gw *BYOROpenCodeGatewayConfig) (string, error) {
+	if gw == nil || strings.TrimSpace(gw.BaseURL) == "" {
+		return byorOpenCodeManagedConfig, nil
+	}
+	providerID := strings.TrimSpace(gw.ProviderID)
+	if providerID == "" {
+		providerID = "extgw-magpie"
+	}
+	apiKeyEnv := strings.TrimSpace(gw.APIKeyEnv)
+	if apiKeyEnv == "" {
+		apiKeyEnv = "LINGER_GATEWAY_API_KEY"
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(byorOpenCodeManagedConfig), &doc); err != nil {
+		return "", err
+	}
+	doc["provider"] = map[string]any{
+		providerID: map[string]any{
+			"npm":  "@ai-sdk/openai-compatible",
+			"name": "Magpie",
+			"options": map[string]any{
+				"baseURL": strings.TrimRight(strings.TrimSpace(gw.BaseURL), "/"),
+				"apiKey":  "{env:" + apiKeyEnv + "}",
+			},
+		},
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
 // PrepareBYORRuntimeHome claims an owner- and Context-scoped isolated
 // RuntimeHome for a BYOR ACP runtime (gemini, cursor, opencode, or hermes),
 // seeds only minimal auth credential files without copying host settings,
@@ -88,6 +146,18 @@ func PrepareBYORRuntimeHome(
 	root string,
 	sourceVars map[string]string,
 	identity RuntimeHomeIdentity,
+) (*RuntimeHome, map[string]string, error) {
+	return PrepareBYORRuntimeHomeWithOptions(ctx, root, sourceVars, identity, BYORHomeOptions{})
+}
+
+// PrepareBYORRuntimeHomeWithOptions behaves like PrepareBYORRuntimeHome with
+// optional per-Operation external gateway config merging and OAuth seeding control.
+func PrepareBYORRuntimeHomeWithOptions(
+	ctx context.Context,
+	root string,
+	sourceVars map[string]string,
+	identity RuntimeHomeIdentity,
+	opts BYORHomeOptions,
 ) (*RuntimeHome, map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -167,7 +237,7 @@ func PrepareBYORRuntimeHome(
 
 	switch identity.ProviderType {
 	case "gemini":
-		if err := prepareGeminiBYORHome(homeRoot, sourceVars, hostHome); err != nil {
+		if err := prepareGeminiBYORHome(homeRoot, sourceVars, hostHome, opts.SkipNativeOAuth); err != nil {
 			return nil, nil, err
 		}
 		overrides["GEMINI_CLI_HOME"] = providerDir
@@ -179,12 +249,16 @@ func PrepareBYORRuntimeHome(
 		overrides["CURSOR_CONFIG_DIR"] = providerDir
 
 	case "opencode":
-		if err := prepareOpenCodeBYORHome(homeRoot, sourceVars, hostHome); err != nil {
+		managedConfig, err := BuildOpenCodeManagedConfigJSON(opts.OpenCodeGateway)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := prepareOpenCodeBYORHome(homeRoot, sourceVars, hostHome, managedConfig); err != nil {
 			return nil, nil, err
 		}
 		overrides["OPENCODE_CONFIG_DIR"] = providerDir
 		overrides["OPENCODE_CONFIG"] = filepath.Join(providerDir, "opencode.json")
-		overrides["OPENCODE_CONFIG_CONTENT"] = byorOpenCodeManagedConfig
+		overrides["OPENCODE_CONFIG_CONTENT"] = managedConfig
 		overrides["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "true"
 
 	case "hermes":
@@ -221,7 +295,7 @@ func ApplyIsolatedVars(target, overrides map[string]string) map[string]string {
 	return out
 }
 
-func prepareGeminiBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome string) error {
+func prepareGeminiBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome string, skipNativeOAuth bool) error {
 	sourceDir := ""
 	if explicit := lookupVarCaseInsensitive(sourceVars, "GEMINI_CLI_HOME"); explicit != "" {
 		sourceDir = filepath.Join(explicit, ".gemini")
@@ -230,7 +304,12 @@ func prepareGeminiBYORHome(homeRoot *os.Root, sourceVars map[string]string, host
 	}
 	for _, targetRel := range []string{filepath.Join("gemini", ".gemini"), filepath.Join("home", ".gemini")} {
 		for _, authFile := range []string{"oauth_creds.json", "google_accounts.json"} {
-			if err := seedOptionalBYORAuthFile(homeRoot, sourceDir, authFile, filepath.Join(targetRel, authFile)); err != nil {
+			destRel := filepath.Join(targetRel, authFile)
+			if skipNativeOAuth {
+				_ = homeRoot.Remove(destRel)
+				continue
+			}
+			if err := seedOptionalBYORAuthFile(homeRoot, sourceDir, authFile, destRel); err != nil {
 				return err
 			}
 		}
@@ -260,7 +339,7 @@ func prepareCursorBYORHome(homeRoot *os.Root, sourceVars map[string]string, host
 	return nil
 }
 
-func prepareOpenCodeBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome string) error {
+func prepareOpenCodeBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome, managedConfig string) error {
 	sourceDataDir := lookupVarCaseInsensitive(sourceVars, "XDG_DATA_HOME")
 	if sourceDataDir != "" {
 		sourceDataDir = filepath.Join(sourceDataDir, "opencode")
@@ -270,7 +349,10 @@ func prepareOpenCodeBYORHome(homeRoot *os.Root, sourceVars map[string]string, ho
 	if err := seedOptionalBYORAuthFile(homeRoot, sourceDataDir, "auth.json", filepath.Join("xdg-data", "opencode", "auth.json")); err != nil {
 		return err
 	}
-	managed := []byte(byorOpenCodeManagedConfig + "\n")
+	if strings.TrimSpace(managedConfig) == "" {
+		managedConfig = byorOpenCodeManagedConfig
+	}
+	managed := []byte(managedConfig + "\n")
 	for _, targetRel := range []string{"opencode", filepath.Join("xdg-config", "opencode")} {
 		if err := replaceProjectionFile(homeRoot, filepath.Join(targetRel, "opencode.json"), managed); err != nil {
 			return err

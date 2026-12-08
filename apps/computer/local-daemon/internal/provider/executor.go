@@ -109,6 +109,28 @@ type OperationSpec struct {
 	// SharedTask names the real shared Task directories the Context's
 	// managed links reach; the Runtime is granted exactly these.
 	SharedTask SharedTaskAccess
+	// ExternalGateway optionally binds this Operation to an isolated,
+	// capability-scoped loopback external-gateway proxy lease (never exposing
+	// the upstream gateway's real port to child_env).
+	ExternalGateway *ExternalGatewayBinding
+}
+
+// ExternalGatewayBinding holds the capability-scoped loopback proxy endpoints
+// minted by the Daemon for a single Tier 1 Harness Operation.
+type ExternalGatewayBinding struct {
+	ProviderID       string
+	CodexProviderKey string
+	OpenAIBaseURL    string
+	AnthropicBaseURL string
+	GeminiBaseURL    string
+	AttributionKey   string
+	AirlockActive    bool
+	// SkipNativeOAuth suppresses copying host OAuth credentials into an isolated
+	// BYOR runtime home (e.g. Gemini oauth_creds.json) so API-key auth wins.
+	SkipNativeOAuth bool
+	// Release revokes the per-Operation capability lease and purges its Privacy
+	// Airlock Vault session when the Operation terminates or fails to start.
+	Release func()
 }
 
 // SharedTaskAccess is a Context's shared Task access. Both roles read their
@@ -397,6 +419,22 @@ func (e *Execution) Input(ctx context.Context, request native.SteerRequest) (nat
 }
 
 func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
+	releaseExternalGateway := func() {}
+	if spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
+		origRelease := spec.ExternalGateway.Release
+		var once sync.Once
+		safeRelease := func() { once.Do(origRelease) }
+		bound := *spec.ExternalGateway
+		bound.Release = safeRelease
+		spec.ExternalGateway = &bound
+		releaseExternalGateway = safeRelease
+	}
+	started := false
+	defer func() {
+		if !started {
+			releaseExternalGateway()
+		}
+	}()
 	if emit == nil {
 		return nil, errors.New("provider executor requires an event emitter")
 	}
@@ -411,10 +449,14 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return nil, err
 		}
 	}
-	if spec.OperationKind == "run.start" && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
-		return e.startWithSubscriptionPool(ctx, spec, emit)
+	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
+		exec, err := e.startWithSubscriptionPool(ctx, spec, emit)
+		if err == nil {
+			started = true
+		}
+		return exec, err
 	}
-	if spec.OperationKind == "run.start" && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
+	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
 		scopeKey := quotaCooldownScopeKey(spec)
 		if active, cooling := e.QuotaCooldown.Active(scopeKey); cooling {
 			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
@@ -453,7 +495,11 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return execution, nil
 		}
 	}
-	return e.startSingle(ctx, spec, emit)
+	exec, err := e.startSingle(ctx, spec, emit)
+	if err == nil {
+		started = true
+	}
+	return exec, err
 }
 
 func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
@@ -629,6 +675,26 @@ func isAssistantResponseEvent(event protocol.Event) bool {
 }
 
 func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
+	var ownedPiOverlayDir string
+	var piExtGwOverlayDir string
+	var releaseGatewayOnce sync.Once
+	releaseGateway := func() {
+		releaseGatewayOnce.Do(func() {
+			if spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
+				spec.ExternalGateway.Release()
+			}
+			if ownedPiOverlayDir != "" {
+				_ = os.RemoveAll(ownedPiOverlayDir)
+			}
+		})
+	}
+	startedSuccessfully := false
+	defer func() {
+		if !startedSuccessfully {
+			releaseGateway()
+		}
+	}()
+
 	newBackend := e.NewBackend
 	logger := e.Logger
 	if logger == nil {
@@ -694,6 +760,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if newBackend == nil {
 		newBackend = native.Open
 	}
+
 	environment := cloneEnvironment(spec.Environment)
 	hostHome := localworkspace.EnvLookup(environment, "HOME")
 	if hostHome == "" {
@@ -760,6 +827,34 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if spec.Provider == "pi" {
 		var err error
 		environment, err = localworkspace.PiSourceEnvironment(environment)
+		if err == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "" {
+			var overlayBase string
+			if operationTemp != nil && operationTemp.Path != "" {
+				overlayBase = filepath.Join(operationTemp.Path, "pi-extgw-agent")
+			} else {
+				overlayBase, err = os.MkdirTemp("", "linger-pi-extgw-*")
+				if err == nil {
+					ownedPiOverlayDir = overlayBase
+				}
+			}
+			if err == nil {
+				providerID := strings.TrimSpace(spec.ExternalGateway.ProviderID)
+				if providerID == "" {
+					providerID = "extgw-magpie"
+				}
+				err = localworkspace.PreparePiExternalGatewayOverlay(
+					overlayBase,
+					environment["PI_CODING_AGENT_DIR"],
+					providerID,
+					spec.ExternalGateway.OpenAIBaseURL,
+					"magpie-lingerx-proxy",
+				)
+				if err == nil {
+					environment["PI_CODING_AGENT_DIR"] = overlayBase
+					piExtGwOverlayDir = overlayBase
+				}
+			}
+		}
 		if err == nil {
 			piConfigDigest, err = localworkspace.PiConfigDigest(environment)
 		}
@@ -791,10 +886,25 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		runtimeHome = antigravityHome
 	}
 	if e.RuntimeHomeRoot != "" && native.IsBYORACPRuntime(spec.Provider) {
-		byorHome, byorOverrides, byorErr := localworkspace.PrepareBYORRuntimeHome(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
+		var byorOpts localworkspace.BYORHomeOptions
+		if spec.ExternalGateway != nil {
+			switch spec.Provider {
+			case "opencode":
+				if strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "" {
+					byorOpts.OpenCodeGateway = &localworkspace.BYOROpenCodeGatewayConfig{
+						ProviderID: spec.ExternalGateway.ProviderID,
+						BaseURL:    spec.ExternalGateway.OpenAIBaseURL,
+						APIKeyEnv:  "LINGER_GATEWAY_API_KEY",
+					}
+				}
+			case "gemini":
+				byorOpts.SkipNativeOAuth = spec.ExternalGateway.SkipNativeOAuth
+			}
+		}
+		byorHome, byorOverrides, byorErr := localworkspace.PrepareBYORRuntimeHomeWithOptions(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
 			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
 			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
-		})
+		}, byorOpts)
 		if byorErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -806,6 +916,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	if native.IsBYORACPRuntime(spec.Provider) {
 		environment = scrubBYORUnrelatedSecrets(spec.Provider, environment)
+		environment = applyBYORExternalGatewayEnv(spec.Provider, environment, spec.ExternalGateway)
+	}
+	if spec.Provider == "claude" && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.AnthropicBaseURL) != "" {
+		environment = applyClaudeExternalGatewayEnv(environment, spec.ExternalGateway)
 	}
 	var codexConfigArgs []string
 	var codexConfigDigest string
@@ -820,6 +934,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		case "codex":
 			codexConfigArgs = slices.Clone(runtimeHome.ConfigArgs)
 			codexConfigArgs = append(codexConfigArgs, localworkspace.CodexContextCLIArgs(environment)...)
+			if spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "" {
+				environment, codexConfigArgs = applyCodexExternalGatewayConfig(environment, codexConfigArgs, spec.ExternalGateway)
+			}
 			codexConfigDigest = runtimeHome.ConfigDigest
 			codexModelProvider = runtimeHome.ModelProvider
 			skills := sha256.Sum256([]byte(runtimeHome.SkillDigest + "\x00" + spec.ContextSkillDigest))
@@ -837,6 +954,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(runtimeHome.Path, spec.WorkingDirectory, environment, func() error {
 				return retireClaudeResident(runtimeHome.Path)
 			})
+			if capabilityErr == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.AnthropicBaseURL) != "" {
+				// Re-scrub any ambient host OAuth/auth token that inheritClaudeAuthEnvironment
+				// may have merged from ~/.claude/settings.json so only the capability-scoped
+				// loopback proxy endpoint and attribution key reach the child process.
+				environment = applyClaudeExternalGatewayEnv(environment, spec.ExternalGateway)
+			}
 			// The Skill tool is authorized by name. Inherited Skills are
 			// discovered here, after the Context's authorized Snapshot has
 			// already filled the policy, so they are added from the projection
@@ -854,6 +977,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			return nil, capabilityErr
 		}
+	}
+	if runtimeHome == nil && spec.Provider == "codex" && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "" {
+		environment, codexConfigArgs = applyCodexExternalGatewayConfig(environment, codexConfigArgs, spec.ExternalGateway)
 	}
 	if runtimeHome != nil {
 		logger = localDiagnosticLogger(runtimeHome.Path, spec, environment)
@@ -889,6 +1015,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, logger)
+	if piExtGwOverlayDir != "" && sandboxPolicy != nil {
+		sandboxPolicy.ReadOnlyPaths = append(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayDir)
+	}
 	backend, err := newBackend(spec.Provider, native.Profile{
 		Program:             spec.ExecutablePath,
 		ManagedMCPExtension: e.PiMCPExtension,
@@ -922,14 +1051,17 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 		return nil, fmt.Errorf("create %s provider: %w", spec.Provider, err)
 	}
+	startedSuccessfully = true
 	resultCh := make(chan Result, 1)
 	execution := &Execution{Result: resultCh, ready: make(chan struct{})}
 	readiness := &native.ReadinessCounters{}
 	go func() {
 		defer close(resultCh)
+		defer releaseGateway()
 		executionCtx, cancelExecution := context.WithCancel(ctx)
 		defer cancelExecution()
 		finish := func(result Result) {
+			releaseGateway()
 			runSandboxCleanups()
 			logger.Info("runtime.readiness", append([]any{"kind", spec.OperationKind}, readiness.LogAttrs()...)...)
 			if result.Error != "" {
@@ -1240,7 +1372,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			PreparedParked:     providerResult.Parked,
 		}
 		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
-			useSingleAccountCooldown := e.QuotaCooldown != nil && (e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider))
+			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil && (e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider))
 			if result.Status == "completed" {
 				if useSingleAccountCooldown {
 					e.QuotaCooldown.Clear(quotaCooldownScopeKey(spec))
@@ -1546,7 +1678,7 @@ func buildOperationSandboxPolicy(
 		ReadOnlySweep: readOnlySweep,
 		ReadOnlyPaths: readOnlyPaths,
 		WritablePaths: writablePaths,
-		DeniedPaths:   sandbox.DefaultSensitivePaths(hostHome),
+		DeniedPaths:   sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment),
 	}
 	opts := sandbox.ApplyOptions{
 		HelperExecutable:  sandboxHelper,
@@ -1554,6 +1686,90 @@ func buildOperationSandboxPolicy(
 		Logger:            logger,
 	}
 	return policy, opts
+}
+
+func deleteCaseInsensitiveKeys(values map[string]string, names ...string) {
+	for key := range values {
+		for _, target := range names {
+			if strings.EqualFold(key, target) {
+				delete(values, key)
+				break
+			}
+		}
+	}
+}
+
+func applyClaudeExternalGatewayEnv(env map[string]string, gw *ExternalGatewayBinding) map[string]string {
+	if gw == nil || strings.TrimSpace(gw.AnthropicBaseURL) == "" {
+		return env
+	}
+	out := cloneEnvironment(env)
+	if out == nil {
+		out = make(map[string]string, 2)
+	}
+	deleteCaseInsensitiveKeys(out, "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+	out["ANTHROPIC_BASE_URL"] = strings.TrimRight(strings.TrimSpace(gw.AnthropicBaseURL), "/")
+	out["ANTHROPIC_API_KEY"] = strings.TrimSpace(gw.AttributionKey)
+	return out
+}
+
+func applyCodexExternalGatewayConfig(env map[string]string, configArgs []string, gw *ExternalGatewayBinding) (map[string]string, []string) {
+	if gw == nil || strings.TrimSpace(gw.OpenAIBaseURL) == "" {
+		return env, configArgs
+	}
+	providerKey := strings.TrimSpace(gw.CodexProviderKey)
+	if providerKey == "" {
+		providerKey = "extgw_magpie"
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(gw.OpenAIBaseURL), "/")
+	outEnv := cloneEnvironment(env)
+	if outEnv == nil {
+		outEnv = make(map[string]string, 1)
+	}
+	deleteCaseInsensitiveKeys(outEnv, "OPENAI_BASE_URL", "OPENAI_API_KEY", "LINGER_GATEWAY_API_KEY")
+	outEnv["LINGER_GATEWAY_API_KEY"] = strings.TrimSpace(gw.AttributionKey)
+	outArgs := append(slices.Clone(configArgs),
+		"--config", fmt.Sprintf("model_provider=%q", providerKey),
+		"--config", fmt.Sprintf("model_providers.%s.name=%q", providerKey, "Magpie"),
+		"--config", fmt.Sprintf("model_providers.%s.base_url=%q", providerKey, baseURL),
+		"--config", fmt.Sprintf("model_providers.%s.wire_api=%q", providerKey, "responses"),
+		"--config", fmt.Sprintf("model_providers.%s.env_key=%q", providerKey, "LINGER_GATEWAY_API_KEY"),
+	)
+	return outEnv, outArgs
+}
+
+func applyBYORExternalGatewayEnv(providerType string, env map[string]string, gw *ExternalGatewayBinding) map[string]string {
+	if gw == nil {
+		return env
+	}
+	switch providerType {
+	case "opencode":
+		if strings.TrimSpace(gw.OpenAIBaseURL) == "" {
+			return env
+		}
+		out := cloneEnvironment(env)
+		if out == nil {
+			out = make(map[string]string, 1)
+		}
+		deleteCaseInsensitiveKeys(out, "OPENCODE_API_KEY", "LINGER_GATEWAY_API_KEY")
+		out["LINGER_GATEWAY_API_KEY"] = strings.TrimSpace(gw.AttributionKey)
+		return out
+	case "gemini":
+		if strings.TrimSpace(gw.GeminiBaseURL) == "" {
+			return env
+		}
+		out := cloneEnvironment(env)
+		if out == nil {
+			out = make(map[string]string, 2)
+		}
+		deleteCaseInsensitiveKeys(out, "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY")
+		out["GOOGLE_GEMINI_BASE_URL"] = strings.TrimRight(strings.TrimSpace(gw.GeminiBaseURL), "/")
+		out["GEMINI_API_KEY"] = strings.TrimSpace(gw.AttributionKey)
+		return out
+	default:
+		// Tier 2 / direct-only runtimes (hermes, cursor) are never mutated.
+		return env
+	}
 }
 
 func pathExists(path string) bool {

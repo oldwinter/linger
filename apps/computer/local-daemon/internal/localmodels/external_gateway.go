@@ -49,6 +49,10 @@ const (
 	ExternalGatewayMaxHelloBytes = 16 << 10
 	// ExternalGatewayMaxModelsBytes bounds GET /v1/models response reads.
 	ExternalGatewayMaxModelsBytes = 2 << 20
+	// ExternalGatewayMaxListedModels caps validated chat model entries (aligned with byok_probe.go).
+	ExternalGatewayMaxListedModels = 1000
+	// ExternalGatewayMaxVersionBytes caps sanitized GET /api/hello version strings.
+	ExternalGatewayMaxVersionBytes = 64
 	// ExternalGatewayMaxModelIDLen caps validated upstream model IDs.
 	ExternalGatewayMaxModelIDLen = 200
 
@@ -93,8 +97,11 @@ const (
 )
 
 var (
-	externalGatewayTier1Runtimes = []string{"claude", "codex", "pi", "gemini", "opencode", "hermes"}
-	externalGatewayTier2Runtimes = []string{"antigravity", "cursor"}
+	externalGatewayTier1Runtimes = []string{"claude", "codex", "pi", "gemini", "opencode"}
+	// Hermes v0.23.6 with --ignore-user-config --ignore-rules skips isolated
+	// HERMES_HOME/config.yaml and requires per-home runtime bootstrap + gateway daemon,
+	// so it stays direct-only in MVP-1's dynamic capability matrix.
+	externalGatewayTier2Runtimes = []string{"hermes", "antigravity", "cursor"}
 
 	// externalGatewayShortAgentIDPattern enforces a compact, PII-free attribution ID.
 	externalGatewayShortAgentIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,48}$`)
@@ -151,9 +158,144 @@ type ExternalGatewayState struct {
 	UpdatedAt         string                   `json:"updated_at,omitempty"`
 }
 
+// ExternalGatewayRuntimeCapability describes one runtime harness's live
+// external-gateway eligibility inside the dynamic capability matrix (never a
+// hardcoded 6+2 assumption).
+type ExternalGatewayRuntimeCapability struct {
+	Runtime          string `json:"runtime"`
+	Tier             string `json:"tier"`
+	Protocol         string `json:"protocol"`
+	TakeoverEligible bool   `json:"takeover_eligible"`
+	TakenOver        bool   `json:"taken_over"`
+	Status           string `json:"status"` // "taken_over", "available", "paused_unsupported_protocol", "direct_only"
+	ReasonCode       string `json:"reason_code,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+}
+
+// ExternalGatewayInstallDisclosure describes a single mandatory pre-install
+// notice that the local Sponsor must acknowledge before installing Magpie.
+type ExternalGatewayInstallDisclosure struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Summary string `json:"summary"`
+}
+
+// ExternalGatewayInstallSpec exposes the hardcoded, shell-free installation
+// paths and mandatory privacy/Keychain disclosures for local Sponsor approval.
+type ExternalGatewayInstallSpec struct {
+	SponsorConfirmationRequired bool                               `json:"sponsor_confirmation_required"`
+	HomebrewCask                string                             `json:"homebrew_cask"`
+	HomebrewCommand             []string                           `json:"homebrew_command"`
+	ReleasesURL                 string                             `json:"releases_url"`
+	ShellPipeAllowed            bool                               `json:"shell_pipe_allowed"`
+	Disclosures                 []ExternalGatewayInstallDisclosure `json:"disclosures"`
+}
+
+// RequiredMagpieInstallDisclosureIDs returns the canonical disclosure IDs that
+// must all be acknowledged by the local Sponsor prior to Homebrew installation.
+func RequiredMagpieInstallDisclosureIDs() []string {
+	return []string{
+		"posthog_telemetry",
+		"macos_keychain_discovery",
+		"auto_update",
+	}
+}
+
+// DefaultMagpieInstallSpec returns the hardcoded Magpie installation descriptor
+// with zero curl|sh support and explicit privacy/Keychain/update disclosures.
+func DefaultMagpieInstallSpec() ExternalGatewayInstallSpec {
+	return ExternalGatewayInstallSpec{
+		SponsorConfirmationRequired: true,
+		HomebrewCask:                "homebrew/cask/magpie",
+		HomebrewCommand:             []string{"brew", "install", "--cask", "homebrew/cask/magpie"},
+		ReleasesURL:                 "https://github.com/yetone/magpie-releases",
+		ShellPipeAllowed:            false,
+		Disclosures: []ExternalGatewayInstallDisclosure{
+			{
+				ID:      "posthog_telemetry",
+				Title:   "Default anonymous telemetry",
+				Summary: "Magpie enables anonymous PostHog usage telemetry by default; you can disable it in Magpie settings.",
+			},
+			{
+				ID:      "macos_keychain_discovery",
+				Title:   "macOS Keychain subscription discovery",
+				Summary: "Magpie may request macOS Keychain access to detect existing local CLI subscription credentials.",
+			},
+			{
+				ID:      "auto_update",
+				Title:   "Automatic application updates",
+				Summary: "Magpie includes automatic update checks and downloads for new releases.",
+			},
+		},
+	}
+}
+
+// ExternalGatewayRuntimeCapabilities builds the dynamic per-runtime capability
+// matrix for all 8 LingerX harnesses given the current overlay and Airlock state.
+func ExternalGatewayRuntimeCapabilities(state *ExternalGatewayState, airlockActive bool) []ExternalGatewayRuntimeCapability {
+	ordered := []struct {
+		runtime  string
+		tier     string
+		protocol string
+	}{
+		{"claude", ExternalGatewayTier1, "anthropic"},
+		{"codex", ExternalGatewayTier1, "openai-responses"},
+		{"pi", ExternalGatewayTier1, "openai-chat"},
+		{"opencode", ExternalGatewayTier1, "openai-chat"},
+		{"gemini", ExternalGatewayTier1, "gemini"},
+		{"hermes", ExternalGatewayTier2, "acp"},
+		{"antigravity", ExternalGatewayTier2, "acp"},
+		{"cursor", ExternalGatewayTier2, "acp"},
+	}
+	out := make([]ExternalGatewayRuntimeCapability, 0, len(ordered))
+	for _, item := range ordered {
+		capability := ExternalGatewayRuntimeCapability{
+			Runtime:  item.runtime,
+			Tier:     item.tier,
+			Protocol: item.protocol,
+		}
+		taken := ExternalGatewayTakesOverRuntime(state, item.runtime)
+		switch item.runtime {
+		case "claude", "codex", "pi", "opencode":
+			capability.TakeoverEligible = true
+			capability.TakenOver = taken
+			if taken {
+				capability.Status = "taken_over"
+			} else {
+				capability.Status = "available"
+			}
+		case "gemini":
+			capability.TakeoverEligible = false
+			capability.TakenOver = false
+			capability.Status = "paused_unsupported_protocol"
+			if airlockActive {
+				capability.ReasonCode = ExternalGatewayErrAirlockUnsupportedProtocol
+				capability.Reason = "Privacy Airlock does not yet inspect the Gemini wire protocol; kept direct fail-closed."
+			} else {
+				capability.ReasonCode = ExternalGatewayErrUnsupportedProtocol
+				capability.Reason = "The Gemini wire protocol is not yet enabled on the local gateway proxy; kept direct."
+			}
+		case "hermes":
+			capability.TakeoverEligible = false
+			capability.TakenOver = false
+			capability.Status = "direct_only"
+			capability.ReasonCode = "EXTGW_HERMES_IGNORE_USER_CONFIG"
+			capability.Reason = "Hermes ACP under --ignore-user-config skips isolated config.yaml and requires per-home bootstrap; kept direct."
+		default:
+			capability.TakeoverEligible = false
+			capability.TakenOver = false
+			capability.Status = "direct_only"
+			capability.ReasonCode = "EXTGW_PROPRIETARY_AUTH"
+			capability.Reason = "Uses native vendor authentication and stays connected directly."
+		}
+		out = append(out, capability)
+	}
+	return out
+}
+
 // ExternalGatewayTierForRuntime returns "tier1" for standard HTTP harnesses
-// eligible for isolated takeover, "tier2" for proprietary-auth direct harnesses,
-// or "" for unrecognized runtime names.
+// modeled as HTTP-routable, "tier2" for direct-only harnesses, or "" for
+// unrecognized runtime names.
 func ExternalGatewayTierForRuntime(runtimeName string) string {
 	normalized := strings.ToLower(strings.TrimSpace(runtimeName))
 	if slices.Contains(externalGatewayTier1Runtimes, normalized) {
@@ -246,12 +388,11 @@ func FormatExternalGatewayAttributionKey(shortAgentID string) (string, error) {
 }
 
 // IsExternalGatewayRuntimeModel reports whether id targets the isolated
-// extgw-magpie provider (either bare provider ID or qualified selector).
+// extgw-magpie provider (aligned with native.IsExternalGatewayPiModel).
 func IsExternalGatewayRuntimeModel(id string) bool {
 	lower := strings.ToLower(strings.TrimSpace(id))
 	return lower == ExternalGatewayProviderMagpie ||
-		strings.HasPrefix(lower, ExternalGatewayProviderMagpie+"/") ||
-		strings.HasSuffix(lower, "/"+ExternalGatewayProviderMagpie)
+		strings.HasPrefix(lower, ExternalGatewayProviderMagpie+"/")
 }
 
 // IsLocalModelBehindExternalGateway reports whether an extgw-magpie model ID
@@ -481,7 +622,13 @@ func TakeoverExternalGateway(stateDir string, port int, runtimes []string, fallb
 		return ExternalGatewayState{}, err
 	}
 	if len(normalizedRuntimes) == 0 {
-		return ExternalGatewayState{}, fmt.Errorf("%w: at least one tier1 runtime is required", ErrExternalGatewayInvalidRuntime)
+		return ExternalGatewayState{}, fmt.Errorf("%w: at least one eligible tier1 runtime is required", ErrExternalGatewayInvalidRuntime)
+	}
+	if slices.Contains(normalizedRuntimes, "gemini") {
+		return ExternalGatewayState{}, &ModelSourceError{
+			Code:    ExternalGatewayErrUnsupportedProtocol,
+			Message: "Gemini CLI cannot be taken over until Gemini wire protocol inspection is enabled on the local gateway proxy.",
+		}
 	}
 	policy := normalizeFallbackPolicy(fallbackPolicy)
 	if policy == "" {
@@ -609,6 +756,43 @@ func lookupGatewayEnvCaseInsensitive(env map[string]string, target string) (stri
 		}
 	}
 	return "", false
+}
+
+// resolveUserHomeFromEnv reads HOME with a case-insensitive fallback to
+// USERPROFILE for Windows callers.
+func resolveUserHomeFromEnv(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	if home, ok := lookupGatewayEnvCaseInsensitive(env, "HOME"); ok && strings.TrimSpace(home) != "" {
+		return strings.TrimSpace(home)
+	}
+	if profile, ok := lookupGatewayEnvCaseInsensitive(env, "USERPROFILE"); ok && strings.TrimSpace(profile) != "" {
+		return strings.TrimSpace(profile)
+	}
+	return ""
+}
+
+// sanitizeExternalGatewayVersion strips ASCII control characters and clips
+// hello.Version to ExternalGatewayMaxVersionBytes.
+func sanitizeExternalGatewayVersion(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), ExternalGatewayMaxVersionBytes))
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		if b.Len() >= ExternalGatewayMaxVersionBytes {
+			break
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(clipUTF8Bytes(b.String(), ExternalGatewayMaxVersionBytes))
 }
 
 // MagpiePortResult describes the read-only port lookup from Magpie settings.json.
@@ -1118,7 +1302,7 @@ func (p *ExternalGatewayProber) executeProbe(ctx context.Context) ExternalGatewa
 	}
 	res.Ready = true
 	res.Code = ExternalGatewayStatusReady
-	res.Version = strings.TrimSpace(hello.Version)
+	res.Version = sanitizeExternalGatewayVersion(hello.Version)
 	return res
 }
 
@@ -1234,9 +1418,12 @@ func ParseExternalGatewayModels(body []byte) ([]ExternalGatewayModel, error) {
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, errors.New("magpie /v1/models payload is invalid JSON")
 	}
-	out := make([]ExternalGatewayModel, 0, len(doc.Data))
-	seen := make(map[string]struct{}, len(doc.Data))
+	out := make([]ExternalGatewayModel, 0, min(len(doc.Data), ExternalGatewayMaxListedModels))
+	seen := make(map[string]struct{}, min(len(doc.Data), ExternalGatewayMaxListedModels))
 	for _, entry := range doc.Data {
+		if len(out) >= ExternalGatewayMaxListedModels {
+			break
+		}
 		if kind := strings.ToLower(strings.TrimSpace(entry.Kind)); kind != "" && kind != "chat" {
 			continue
 		}

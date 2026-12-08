@@ -2,6 +2,7 @@ package native
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"log/slog"
@@ -32,6 +33,27 @@ func (p *codexProcess) residentAttrs() []any {
 	return []any{"pid", p.pid, "thread_id", p.boundThread(), "codex_home", p.home}
 }
 
+// codexEnvDigest hashes the filtered child environment (excluding transient
+// temp directory vars TMPDIR/TMP/TEMP) with SHA-256 so external gateway toggles,
+// capability token rotations, or per-Bot attribution key changes never reuse a
+// stale parked codex app-server. Values are never logged.
+func codexEnvDigest(env map[string]string) string {
+	entries := childEnvironment(env)
+	sum := sha256.New()
+	var size [8]byte
+	for _, entry := range entries {
+		name, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(name) {
+		case "TMPDIR", "TMP", "TEMP":
+			continue
+		}
+		binary.BigEndian.PutUint64(size[:], uint64(len(entry)))
+		_, _ = sum.Write(size[:])
+		_, _ = sum.Write([]byte(entry))
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
 // codexMismatch names, in reporting order, what keeps a parked process from
 // serving an Operation. A change of MCP servers alone stays compatible.
 // Skills count only as the Daemon delivered them, never as Codex or an Agent
@@ -39,6 +61,7 @@ func (p *codexProcess) residentAttrs() []any {
 func codexMismatch(profile Profile, spec RunSpec, executable string) func(*codexProcess) []string {
 	home := strings.TrimSpace(profile.Env["CODEX_HOME"])
 	launchConfigArgs := codexLaunchConfigArgs(profile, spec, home, slog.New(slog.DiscardHandler))
+	wantEnvDigest := codexEnvDigest(profile.Env)
 	return func(p *codexProcess) []string {
 		var fields []string
 		add := func(differs bool, name string) {
@@ -52,6 +75,7 @@ func codexMismatch(profile Profile, spec RunSpec, executable string) func(*codex
 		add(p.effort != spec.Effort, "thinking")
 		add(p.executable != executable, "exec_path")
 		add(p.pathEnv != profile.Env["PATH"], "path")
+		add(p.envDigest != wantEnvDigest, "env")
 		add(p.authPrint != codexAuthFingerprint(home), "auth")
 		add(p.skillPrint != profile.ResidentSkillDigest, "skills")
 		add(p.withoutWebTools != spec.WithoutNativeWebTools, "web_tools")

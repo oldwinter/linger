@@ -1,0 +1,415 @@
+components:
+  schemas:
+    LocalGatewayProvider:
+      description: Isolated external local gateway provider identifier (never bare "magpie").
+      type: string
+      enum: [extgw-magpie]
+      x-enum-varnames: [LocalGatewayProviderExtgwMagpie]
+
+    LocalGatewayProbeCode:
+      description: >-
+        Structured loopback health probe verdict for Magpie. Timeouts are kept
+        distinct and never mapped to authentication_required.
+      type: string
+      enum: [ready, not_installed, stopped, port_mismatch, timeout]
+      x-enum-varnames:
+        - LocalGatewayProbeCodeReady
+        - LocalGatewayProbeCodeNotInstalled
+        - LocalGatewayProbeCodeStopped
+        - LocalGatewayProbeCodePortMismatch
+        - LocalGatewayProbeCodeTimeout
+
+    LocalGatewayPortSource:
+      description: Origin of the loopback TCP port used for Magpie probing.
+      type: string
+      enum: [default, settings, override]
+      x-enum-varnames:
+        - LocalGatewayPortSourceDefault
+        - LocalGatewayPortSourceSettings
+        - LocalGatewayPortSourceOverride
+
+    LocalGatewayFallbackPolicy:
+      description: >-
+        Offline fallback behavior when the local Magpie gateway is unreachable.
+        When Privacy Airlock is active, silent fallback to direct unproxied
+        cloud endpoints is always blocked fail-closed.
+      type: string
+      enum: [fail_fast, local_omlx, direct]
+      x-enum-varnames:
+        - LocalGatewayFallbackPolicyFailFast
+        - LocalGatewayFallbackPolicyLocalOmlx
+        - LocalGatewayFallbackPolicyDirect
+
+    LocalGatewayRuntimeTier:
+      description: Runtime harness integration tier.
+      type: string
+      enum: [tier1, tier2]
+      x-enum-varnames:
+        - LocalGatewayRuntimeTierTier1
+        - LocalGatewayRuntimeTierTier2
+
+    LocalGatewayRuntimeStatus:
+      description: Current per-runtime local gateway takeover status.
+      type: string
+      enum:
+        - taken_over
+        - available
+        - paused_unsupported_protocol
+        - direct_only
+      x-enum-varnames:
+        - LocalGatewayRuntimeStatusTakenOver
+        - LocalGatewayRuntimeStatusAvailable
+        - LocalGatewayRuntimeStatusPausedUnsupportedProtocol
+        - LocalGatewayRuntimeStatusDirectOnly
+
+    LocalGatewayProbe:
+      description: Outcome of one strict loopback GET /api/hello check on 127.0.0.1.
+      type: object
+      additionalProperties: false
+      required:
+        - ready
+        - code
+        - port
+        - port_source
+        - attempt
+        - duration_ms
+        - timeout_ms
+        - observed_at
+      properties:
+        ready:
+          type: boolean
+        code:
+          $ref: "#/components/schemas/LocalGatewayProbeCode"
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        port_source:
+          $ref: "#/components/schemas/LocalGatewayPortSource"
+        version:
+          type: string
+          maxLength: 64
+        message:
+          type: string
+          maxLength: 512
+        cached:
+          type: boolean
+        attempt:
+          type: integer
+          minimum: 0
+        duration_ms:
+          type: integer
+          minimum: 0
+        timeout_ms:
+          type: integer
+          minimum: 1
+        observed_at:
+          type: string
+          format: date-time
+        next_retry_at:
+          type: string
+          format: date-time
+
+    LocalGatewayRuntimeCapability:
+      description: >-
+        Dynamic per-runtime eligibility entry returned by the Local Computer so
+        clients never hardcode a static 6+2 runtime split.
+      type: object
+      additionalProperties: false
+      required:
+        - runtime
+        - tier
+        - protocol
+        - takeover_eligible
+        - taken_over
+        - status
+      properties:
+        runtime:
+          $ref: "./model-source.yaml#/components/schemas/ModelSourceRuntime"
+        tier:
+          $ref: "#/components/schemas/LocalGatewayRuntimeTier"
+        protocol:
+          type: string
+          maxLength: 64
+        takeover_eligible:
+          type: boolean
+        taken_over:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/LocalGatewayRuntimeStatus"
+        reason_code:
+          type: string
+          maxLength: 128
+        reason:
+          type: string
+          maxLength: 512
+
+    LocalGatewayInstallDisclosure:
+      description: >-
+        Mandatory pre-install privacy, Keychain, or auto-update disclosure that
+        the local Sponsor must acknowledge before installing Magpie.
+      type: object
+      additionalProperties: false
+      required: [id, title, summary]
+      properties:
+        id:
+          type: string
+          enum:
+            - posthog_telemetry
+            - macos_keychain_discovery
+            - auto_update
+          x-enum-varnames:
+            - LocalGatewayInstallDisclosureIdPosthogTelemetry
+            - LocalGatewayInstallDisclosureIdMacosKeychainDiscovery
+            - LocalGatewayInstallDisclosureIdAutoUpdate
+        title:
+          type: string
+          maxLength: 128
+        summary:
+          type: string
+          maxLength: 512
+
+    LocalGatewayInstallSpec:
+      description: >-
+        Hardcoded, shell-pipe-free Magpie installation metadata gated behind
+        explicit local Sponsor confirmation.
+      type: object
+      additionalProperties: false
+      required:
+        - sponsor_confirmation_required
+        - homebrew_cask
+        - homebrew_command
+        - releases_url
+        - shell_pipe_allowed
+        - disclosures
+      properties:
+        sponsor_confirmation_required:
+          type: boolean
+        homebrew_cask:
+          type: string
+          maxLength: 128
+        homebrew_command:
+          type: array
+          items:
+            type: string
+        releases_url:
+          type: string
+          format: uri
+          maxLength: 512
+        shell_pipe_allowed:
+          type: boolean
+        disclosures:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalGatewayInstallDisclosure"
+
+    LocalGatewaySnapshot:
+      description: Pre-takeover model source and Pi defaults captured for one-click restore.
+      type: object
+      additionalProperties: false
+      properties:
+        model_source_mode:
+          type: string
+          maxLength: 64
+        runtime:
+          type: string
+          maxLength: 64
+        runtime_model:
+          type: string
+          maxLength: 256
+        pi_default_provider:
+          type: string
+          maxLength: 128
+        pi_default_model:
+          type: string
+          maxLength: 256
+        pi_default_thinking_level:
+          type: string
+          maxLength: 32
+        captured_at:
+          type: string
+          format: date-time
+
+    LocalGatewayStatus:
+      description: Live status of the orthogonal local Magpie gateway overlay.
+      type: object
+      additionalProperties: false
+      required:
+        - provider
+        - enabled
+        - port
+        - port_source
+        - taken_over_runtimes
+        - fallback_policy
+        - airlock_active
+        - proxy_running
+        - active_leases
+        - model_count
+        - has_pre_takeover_snapshot
+        - probe
+        - capabilities
+        - install
+      properties:
+        provider:
+          $ref: "#/components/schemas/LocalGatewayProvider"
+        enabled:
+          type: boolean
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        port_source:
+          $ref: "#/components/schemas/LocalGatewayPortSource"
+        taken_over_runtimes:
+          type: array
+          items:
+            $ref: "./model-source.yaml#/components/schemas/ModelSourceRuntime"
+        fallback_policy:
+          $ref: "#/components/schemas/LocalGatewayFallbackPolicy"
+        airlock_active:
+          type: boolean
+        proxy_running:
+          type: boolean
+        active_leases:
+          type: integer
+          minimum: 0
+        model_count:
+          type: integer
+          minimum: 0
+        has_pre_takeover_snapshot:
+          type: boolean
+        updated_at:
+          type: string
+          format: date-time
+        recycled_residents:
+          type: integer
+          minimum: 0
+        pi_synced_models:
+          type: integer
+          minimum: 0
+        restored_snapshot:
+          $ref: "#/components/schemas/LocalGatewaySnapshot"
+        probe:
+          $ref: "#/components/schemas/LocalGatewayProbe"
+        capabilities:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalGatewayRuntimeCapability"
+        install:
+          $ref: "#/components/schemas/LocalGatewayInstallSpec"
+
+    LocalGatewayView:
+      description: Settings view of one Local Computer's orthogonal Magpie gateway overlay.
+      type: object
+      additionalProperties: false
+      required: [computer_id, viewer_is_owner, online]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        viewer_is_owner:
+          type: boolean
+        online:
+          type: boolean
+        supported:
+          description: True when the connected Local Computer supports local_gateway_v1 actions.
+          type: boolean
+        status:
+          $ref: "#/components/schemas/LocalGatewayStatus"
+
+    LocalGatewayModel:
+      description: Validated chat model entry returned by Magpie GET /v1/models (without ?kind=all).
+      type: object
+      additionalProperties: false
+      required: [id, reasoning]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        display_name:
+          type: string
+          maxLength: 120
+        owned_by:
+          type: string
+          maxLength: 120
+        reasoning:
+          type: boolean
+        reasoning_levels:
+          type: array
+          items:
+            type: string
+            maxLength: 20
+        context_window:
+          type: integer
+          minimum: 0
+        max_output_tokens:
+          type: integer
+          minimum: 0
+        modalities:
+          type: array
+          items:
+            type: string
+            maxLength: 32
+        is_local_hint:
+          type: boolean
+        local_backend:
+          type: string
+          maxLength: 32
+
+    LocalGatewayModelList:
+      description: Chat-only model catalog retrieved from the Local Computer's Magpie gateway (capped at 1000).
+      type: object
+      additionalProperties: false
+      required: [computer_id, provider, port, port_source, models, total]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        provider:
+          $ref: "#/components/schemas/LocalGatewayProvider"
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        port_source:
+          $ref: "#/components/schemas/LocalGatewayPortSource"
+        version:
+          type: string
+          maxLength: 64
+        models:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/LocalGatewayModel"
+        total:
+          type: integer
+          minimum: 0
+          maximum: 1000
+
+    LocalGatewayTakeoverRequest:
+      description: >-
+        Request to enable or update isolated child_env Magpie takeover for
+        eligible Tier 1 runtimes. Never executes package installation or writes
+        to ~/.config/magpie/settings.json.
+      type: object
+      additionalProperties: false
+      properties:
+        runtimes:
+          description: >-
+            Eligible Tier 1 runtime IDs to route through the local gateway proxy.
+            When omitted, defaults to every runtime currently marked takeover_eligible.
+          type: array
+          items:
+            $ref: "./model-source.yaml#/components/schemas/ModelSourceRuntime"
+        port:
+          description: Optional explicit loopback port override in [1, 65535].
+          type: integer
+          minimum: 1
+          maximum: 65535
+        fallback_policy:
+          $ref: "#/components/schemas/LocalGatewayFallbackPolicy"
+        default_model_id:
+          description: Optional Magpie catalog model ID preferred when set_pi_default is true.
+          type: string
+          maxLength: 200
+        set_pi_default:
+          type: boolean

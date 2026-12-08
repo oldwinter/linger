@@ -219,6 +219,9 @@ type Daemon struct {
 	// directPiModelSource holds whether the current Agent Service declared
 	// serviceFeatureDirectPiModelSource in its welcome.
 	directPiModelSource atomic.Bool
+	// localGatewayV1 holds whether the current Agent Service declared
+	// serviceFeatureLocalGatewayV1 in its welcome.
+	localGatewayV1 atomic.Bool
 	// localModelsDiagnostics holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsDiagnostics in its welcome.
 	localModelsDiagnostics atomic.Bool
@@ -364,6 +367,7 @@ type Daemon struct {
 	localSpeech         LocalSpeechLibrary
 	localTts            LocalTtsLibrary
 	localMedia          *LocalMediaService
+	externalGateway     *ExternalGatewayService
 	modelSource         ModelSourceManager
 	systemTelemetry     SystemTelemetryProvider
 	localAiControl      *LocalAiController
@@ -595,6 +599,14 @@ func New(options Options) (*Daemon, error) {
 		if d.localMedia != nil {
 			d.localAiControl.SetLocalMedia(d.localMedia)
 		}
+		if d.stateDirectory != "" {
+			d.externalGateway = NewExternalGatewayService(ExternalGatewayServiceOptions{
+				StateDir: d.stateDirectory,
+				Env:      options.DownloadSourceEnv,
+				Airlock:  d.localAiControl,
+			})
+			d.localAiControl.SetExternalGateway(d.externalGateway)
+		}
 		if snapshotter, ok := d.localModels.(localModelSnapshotProvider); ok {
 			d.localAiControl.SetLocalModelsSnapshotter(snapshotter.Snapshot)
 		}
@@ -710,6 +722,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	defer func() {
+		if d.externalGateway != nil {
+			d.externalGateway.Close()
+		}
 		if d.localMedia != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = d.localMedia.Close(closeCtx)

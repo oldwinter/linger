@@ -1236,6 +1236,86 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** Probe loopback Magpie status, dynamic runtime capability matrix, and explicit install disclosures on a Local Computer. */
+    get: operations["getLocalComputerLocalGateway"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/models": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** List validated chat models offered by the Local Computer's loopback Magpie gateway (without ?kind=all). */
+    get: operations["listLocalComputerLocalGatewayModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/takeover": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Enable or update isolated child_env Magpie gateway takeover for eligible Tier 1 runtimes on a Local Computer. */
+    post: operations["takeoverLocalComputerLocalGateway"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Disable Magpie gateway takeover, remove extgw-magpie from managed Pi profile, restore prior defaults, and recycle parked residents. */
+    post: operations["restoreLocalComputerLocalGateway"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry": {
     parameters: {
       query?: never;
@@ -9623,6 +9703,166 @@ export interface components {
       url: string;
       model_id: string;
       context_window: number;
+    };
+    /**
+     * @description Isolated external local gateway provider identifier (never bare "magpie").
+     * @enum {string}
+     */
+    LocalGatewayProvider: "extgw-magpie";
+    /**
+     * @description Origin of the loopback TCP port used for Magpie probing.
+     * @enum {string}
+     */
+    LocalGatewayPortSource: "default" | "settings" | "override";
+    /**
+     * @description Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
+     * @enum {string}
+     */
+    LocalGatewayFallbackPolicy: "fail_fast" | "local_omlx" | "direct";
+    /** @description Pre-takeover model source and Pi defaults captured for one-click restore. */
+    LocalGatewaySnapshot: {
+      model_source_mode?: string;
+      runtime?: string;
+      runtime_model?: string;
+      pi_default_provider?: string;
+      pi_default_model?: string;
+      pi_default_thinking_level?: string;
+      /** Format: date-time */
+      captured_at?: string;
+    };
+    /**
+     * @description Structured loopback health probe verdict for Magpie. Timeouts are kept distinct and never mapped to authentication_required.
+     * @enum {string}
+     */
+    LocalGatewayProbeCode:
+      | "ready"
+      | "not_installed"
+      | "stopped"
+      | "port_mismatch"
+      | "timeout";
+    /** @description Outcome of one strict loopback GET /api/hello check on 127.0.0.1. */
+    LocalGatewayProbe: {
+      ready: boolean;
+      code: components["schemas"]["LocalGatewayProbeCode"];
+      port: number;
+      port_source: components["schemas"]["LocalGatewayPortSource"];
+      version?: string;
+      message?: string;
+      cached?: boolean;
+      attempt: number;
+      duration_ms: number;
+      timeout_ms: number;
+      /** Format: date-time */
+      observed_at: string;
+      /** Format: date-time */
+      next_retry_at?: string;
+    };
+    /**
+     * @description Runtime harness integration tier.
+     * @enum {string}
+     */
+    LocalGatewayRuntimeTier: "tier1" | "tier2";
+    /**
+     * @description Current per-runtime local gateway takeover status.
+     * @enum {string}
+     */
+    LocalGatewayRuntimeStatus:
+      | "taken_over"
+      | "available"
+      | "paused_unsupported_protocol"
+      | "direct_only";
+    /** @description Dynamic per-runtime eligibility entry returned by the Local Computer so clients never hardcode a static 6+2 runtime split. */
+    LocalGatewayRuntimeCapability: {
+      runtime: components["schemas"]["ModelSourceRuntime"];
+      tier: components["schemas"]["LocalGatewayRuntimeTier"];
+      protocol: string;
+      takeover_eligible: boolean;
+      taken_over: boolean;
+      status: components["schemas"]["LocalGatewayRuntimeStatus"];
+      reason_code?: string;
+      reason?: string;
+    };
+    /** @description Mandatory pre-install privacy, Keychain, or auto-update disclosure that the local Sponsor must acknowledge before installing Magpie. */
+    LocalGatewayInstallDisclosure: {
+      /** @enum {string} */
+      id: "posthog_telemetry" | "macos_keychain_discovery" | "auto_update";
+      title: string;
+      summary: string;
+    };
+    /** @description Hardcoded, shell-pipe-free Magpie installation metadata gated behind explicit local Sponsor confirmation. */
+    LocalGatewayInstallSpec: {
+      sponsor_confirmation_required: boolean;
+      homebrew_cask: string;
+      homebrew_command: string[];
+      /** Format: uri */
+      releases_url: string;
+      shell_pipe_allowed: boolean;
+      disclosures: components["schemas"]["LocalGatewayInstallDisclosure"][];
+    };
+    /** @description Live status of the orthogonal local Magpie gateway overlay. */
+    LocalGatewayStatus: {
+      provider: components["schemas"]["LocalGatewayProvider"];
+      enabled: boolean;
+      port: number;
+      port_source: components["schemas"]["LocalGatewayPortSource"];
+      taken_over_runtimes: components["schemas"]["ModelSourceRuntime"][];
+      fallback_policy: components["schemas"]["LocalGatewayFallbackPolicy"];
+      airlock_active: boolean;
+      proxy_running: boolean;
+      active_leases: number;
+      model_count: number;
+      has_pre_takeover_snapshot: boolean;
+      /** Format: date-time */
+      updated_at?: string;
+      recycled_residents?: number;
+      pi_synced_models?: number;
+      restored_snapshot?: components["schemas"]["LocalGatewaySnapshot"];
+      probe: components["schemas"]["LocalGatewayProbe"];
+      capabilities: components["schemas"]["LocalGatewayRuntimeCapability"][];
+      install: components["schemas"]["LocalGatewayInstallSpec"];
+    };
+    /** @description Settings view of one Local Computer's orthogonal Magpie gateway overlay. */
+    LocalGatewayView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      /** @description True when the connected Local Computer supports local_gateway_v1 actions. */
+      supported?: boolean;
+      status?: components["schemas"]["LocalGatewayStatus"];
+    };
+    /** @description Validated chat model entry returned by Magpie GET /v1/models (without ?kind=all). */
+    LocalGatewayModel: {
+      id: string;
+      display_name?: string;
+      owned_by?: string;
+      reasoning: boolean;
+      reasoning_levels?: string[];
+      context_window?: number;
+      max_output_tokens?: number;
+      modalities?: string[];
+      is_local_hint?: boolean;
+      local_backend?: string;
+    };
+    /** @description Chat-only model catalog retrieved from the Local Computer's Magpie gateway (capped at 1000). */
+    LocalGatewayModelList: {
+      computer_id: components["schemas"]["Id"];
+      provider: components["schemas"]["LocalGatewayProvider"];
+      port: number;
+      port_source: components["schemas"]["LocalGatewayPortSource"];
+      version?: string;
+      models: components["schemas"]["LocalGatewayModel"][];
+      total: number;
+    };
+    /** @description Request to enable or update isolated child_env Magpie takeover for eligible Tier 1 runtimes. Never executes package installation or writes to ~/.config/magpie/settings.json. */
+    LocalGatewayTakeoverRequest: {
+      /** @description Eligible Tier 1 runtime IDs to route through the local gateway proxy. When omitted, defaults to every runtime currently marked takeover_eligible. */
+      runtimes?: components["schemas"]["ModelSourceRuntime"][];
+      /** @description Optional explicit loopback port override in [1, 65535]. */
+      port?: number;
+      fallback_policy?: components["schemas"]["LocalGatewayFallbackPolicy"];
+      /** @description Optional Magpie catalog model ID preferred when set_pi_default is true. */
+      default_model_id?: string;
+      set_pi_default?: boolean;
     };
     /**
      * @description Host memory architecture class. uma is verified unified memory (e.g. Apple Silicon); discrete has dedicated GPU VRAM separate from host RAM; host is standard system RAM without verified UMA or discrete VRAM telemetry.
@@ -18567,6 +18807,132 @@ export interface operations {
       502: components["responses"]["ModelSourceRefused"];
       503: components["responses"]["ModelSourceRefused"];
       504: components["responses"]["ModelSourceRefused"];
+    };
+  };
+  getLocalComputerLocalGateway: {
+    parameters: {
+      query?: {
+        /** @description Bypass the negative backoff cache for an explicit owner-initiated refresh. */
+        force?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current orthogonal local gateway view for the Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listLocalComputerLocalGatewayModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Chat-only model catalog from Magpie (capped at 1000 models). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayModelList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  takeoverLocalComputerLocalGateway: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LocalGatewayTakeoverRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated orthogonal local gateway view after takeover and resident recycling. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  restoreLocalComputerLocalGateway: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Restored orthogonal local gateway view with previous providers preserved. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalGatewayView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getLocalComputerSystemTelemetry: {

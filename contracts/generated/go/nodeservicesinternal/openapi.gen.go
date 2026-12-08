@@ -952,19 +952,31 @@ func (e InternalErrorCode) Valid() bool {
 
 // Defines values for LocalAiControlRequestAction.
 const (
-	AirlockStatus  LocalAiControlRequestAction = "airlock_status"
-	MeshStatus     LocalAiControlRequestAction = "mesh_status"
-	PurgeVault     LocalAiControlRequestAction = "purge_vault"
-	SetGameMode    LocalAiControlRequestAction = "set_game_mode"
-	SubmitDecision LocalAiControlRequestAction = "submit_decision"
-	UpdateGlossary LocalAiControlRequestAction = "update_glossary"
-	UpdatePolicy   LocalAiControlRequestAction = "update_policy"
+	AirlockStatus        LocalAiControlRequestAction = "airlock_status"
+	LocalGatewayModels   LocalAiControlRequestAction = "local_gateway_models"
+	LocalGatewayRestore  LocalAiControlRequestAction = "local_gateway_restore"
+	LocalGatewayStatus   LocalAiControlRequestAction = "local_gateway_status"
+	LocalGatewayTakeover LocalAiControlRequestAction = "local_gateway_takeover"
+	MeshStatus           LocalAiControlRequestAction = "mesh_status"
+	PurgeVault           LocalAiControlRequestAction = "purge_vault"
+	SetGameMode          LocalAiControlRequestAction = "set_game_mode"
+	SubmitDecision       LocalAiControlRequestAction = "submit_decision"
+	UpdateGlossary       LocalAiControlRequestAction = "update_glossary"
+	UpdatePolicy         LocalAiControlRequestAction = "update_policy"
 )
 
 // Valid indicates whether the value is a known member of the LocalAiControlRequestAction enum.
 func (e LocalAiControlRequestAction) Valid() bool {
 	switch e {
 	case AirlockStatus:
+		return true
+	case LocalGatewayModels:
+		return true
+	case LocalGatewayRestore:
+		return true
+	case LocalGatewayStatus:
+		return true
+	case LocalGatewayTakeover:
 		return true
 	case MeshStatus:
 		return true

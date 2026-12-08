@@ -1558,7 +1558,7 @@ func managedPiMissingPersonalProfile(base map[string]string, stateDir string) bo
 	if info, err := os.Stat(filepath.Join(dir, "auth.json")); err == nil && info.Mode().IsRegular() && info.Size() > 4 {
 		return true
 	}
-	if managedPiMissingUserProviders(stateDir, localworkspace.EnvLookup(base, "HOME")) {
+	if managedPiMissingUserProviders(stateDir, resolveUserHomeFromEnv(base)) {
 		return true
 	}
 	personal := readNonSecretPiModelsCatalog(dir, false, nil)

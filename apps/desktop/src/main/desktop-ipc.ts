@@ -1,6 +1,6 @@
 import os from "node:os";
 
-import { app, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { app, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import { LOCAL_MODEL_ID_PATTERN } from "@linger/service-kit/local-model-id";
 import { z } from "zod";
 
@@ -37,6 +37,11 @@ import {
 import type { HerdrCoreBridgeHost } from "./herdr-core/module.js";
 import type { LanguageModule } from "./language.js";
 import type { LocalModelsStorageHost } from "./local-models-storage.js";
+import {
+  executeMagpieInstall,
+  getMagpieInstallSpec,
+  MAGPIE_RELEASES_URL,
+} from "./magpie-install-gate.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
@@ -1058,6 +1063,39 @@ export class DesktopIpcModule implements Module {
         piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
       });
     }
+
+    handleMainFrame(IPC.localGatewayGetInstallSpec, () =>
+      getMagpieInstallSpec(),
+    );
+    handleMainFrame(IPC.localGatewayInstallMagpie, (request) =>
+      executeMagpieInstall(rejectForbiddenKeys(request), {
+        confirmWithSponsor: async (spec) => {
+          const detailLines = [
+            `Command: ${spec.homebrewCommand.join(" ")}`,
+            "",
+            "Before installing, confirm that you accept:",
+            ...spec.disclosures.map((d) => `- ${d.title}: ${d.summary}`),
+          ];
+          const res = await dialog.showMessageBox({
+            type: "question",
+            buttons: ["Cancel", "Install Magpie"],
+            defaultId: 0,
+            cancelId: 0,
+            title: "Install Magpie Local Gateway",
+            message: "Allow LingerX to install Magpie via Homebrew cask?",
+            detail: detailLines.join("\n"),
+            noLink: true,
+          });
+          return res.response === 1;
+        },
+        openReleasesUrl: async (url) => {
+          if (url !== MAGPIE_RELEASES_URL) {
+            throw new Error("Refused non-official Magpie releases URL");
+          }
+          await shell.openExternal(MAGPIE_RELEASES_URL);
+        },
+      }),
+    );
 
     const mobileCompanion = this.#mobileCompanion;
     if (mobileCompanion) {
