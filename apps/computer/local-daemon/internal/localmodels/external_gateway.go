@@ -249,7 +249,7 @@ func ExternalGatewayRuntimeCapabilities(state *ExternalGatewayState, airlockActi
 	}
 	out := make([]ExternalGatewayRuntimeCapability, 0, len(ordered))
 	for _, item := range ordered {
-		cap := ExternalGatewayRuntimeCapability{
+		capability := ExternalGatewayRuntimeCapability{
 			Runtime:  item.runtime,
 			Tier:     item.tier,
 			Protocol: item.protocol,
@@ -257,38 +257,38 @@ func ExternalGatewayRuntimeCapabilities(state *ExternalGatewayState, airlockActi
 		taken := ExternalGatewayTakesOverRuntime(state, item.runtime)
 		switch item.runtime {
 		case "claude", "codex", "pi", "opencode":
-			cap.TakeoverEligible = true
-			cap.TakenOver = taken
+			capability.TakeoverEligible = true
+			capability.TakenOver = taken
 			if taken {
-				cap.Status = "taken_over"
+				capability.Status = "taken_over"
 			} else {
-				cap.Status = "available"
+				capability.Status = "available"
 			}
 		case "gemini":
-			cap.TakeoverEligible = false
-			cap.TakenOver = false
-			cap.Status = "paused_unsupported_protocol"
+			capability.TakeoverEligible = false
+			capability.TakenOver = false
+			capability.Status = "paused_unsupported_protocol"
 			if airlockActive {
-				cap.ReasonCode = ExternalGatewayErrAirlockUnsupportedProtocol
-				cap.Reason = "Privacy Airlock does not yet inspect the Gemini wire protocol; kept direct fail-closed."
+				capability.ReasonCode = ExternalGatewayErrAirlockUnsupportedProtocol
+				capability.Reason = "Privacy Airlock does not yet inspect the Gemini wire protocol; kept direct fail-closed."
 			} else {
-				cap.ReasonCode = ExternalGatewayErrUnsupportedProtocol
-				cap.Reason = "The Gemini wire protocol is not yet enabled on the local gateway proxy; kept direct."
+				capability.ReasonCode = ExternalGatewayErrUnsupportedProtocol
+				capability.Reason = "The Gemini wire protocol is not yet enabled on the local gateway proxy; kept direct."
 			}
 		case "hermes":
-			cap.TakeoverEligible = false
-			cap.TakenOver = false
-			cap.Status = "direct_only"
-			cap.ReasonCode = "EXTGW_HERMES_IGNORE_USER_CONFIG"
-			cap.Reason = "Hermes ACP under --ignore-user-config skips isolated config.yaml and requires per-home bootstrap; kept direct."
+			capability.TakeoverEligible = false
+			capability.TakenOver = false
+			capability.Status = "direct_only"
+			capability.ReasonCode = "EXTGW_HERMES_IGNORE_USER_CONFIG"
+			capability.Reason = "Hermes ACP under --ignore-user-config skips isolated config.yaml and requires per-home bootstrap; kept direct."
 		default:
-			cap.TakeoverEligible = false
-			cap.TakenOver = false
-			cap.Status = "direct_only"
-			cap.ReasonCode = "EXTGW_PROPRIETARY_AUTH"
-			cap.Reason = "Uses native vendor authentication and stays connected directly."
+			capability.TakeoverEligible = false
+			capability.TakenOver = false
+			capability.Status = "direct_only"
+			capability.ReasonCode = "EXTGW_PROPRIETARY_AUTH"
+			capability.Reason = "Uses native vendor authentication and stays connected directly."
 		}
-		out = append(out, cap)
+		out = append(out, capability)
 	}
 	return out
 }

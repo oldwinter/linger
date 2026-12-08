@@ -113,7 +113,7 @@ func PreparePiExternalGatewayOverlay(targetDir, sourcePiDir, providerID, proxyBa
 		return errors.New("Pi gateway overlay requires proxy baseUrl")
 	}
 	if strings.TrimSpace(placeholderAPIKey) == "" {
-		placeholderAPIKey = "magpie-lingerx-proxy"
+		placeholderAPIKey = "magpie-lingerx-proxy" //nolint:gosec // Non-secret sentinel header value for loopback proxy.
 	}
 	if err := privatefs.EnsureDir(cleanTarget); err != nil {
 		return err

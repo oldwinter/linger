@@ -828,7 +828,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		var err error
 		environment, err = localworkspace.PiSourceEnvironment(environment)
 		if err == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "" {
-			overlayBase := ""
+			var overlayBase string
 			if operationTemp != nil && operationTemp.Path != "" {
 				overlayBase = filepath.Join(operationTemp.Path, "pi-extgw-agent")
 			} else {

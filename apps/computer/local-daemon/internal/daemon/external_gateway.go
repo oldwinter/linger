@@ -535,7 +535,10 @@ func (s *ExternalGatewayService) BindOperation(spec *provider.OperationSpec) (fa
 		return "", nil
 	}
 	state, readErr := localmodels.ReadExternalGatewayState(s.stateDir)
-	if readErr != nil || !localmodels.ExternalGatewayTakesOverRuntime(state, spec.Provider) {
+	if readErr != nil {
+		return "", nil //nolint:nilerr // Fall back to direct runtime execution when local-gateway state cannot be read.
+	}
+	if !localmodels.ExternalGatewayTakesOverRuntime(state, spec.Provider) {
 		return "", nil
 	}
 	if spec.Provider == "pi" && spec.Model != "" {
