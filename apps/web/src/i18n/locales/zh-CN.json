@@ -8507,6 +8507,36 @@
     "evolutionTimeline": "版本演变",
     "evolutionTimelineDescription": "查看此 Wiki 页面在历次刷新中的演变与差异。",
     "evolutionTimelineTitle": "事实演变时间轴",
+    "gardenAfterLabel": "脱敏后公开稿",
+    "gardenAnonymizeContacts": "匿名化私密联系人姓名",
+    "gardenBeforeLabel": "原始 Wiki",
+    "gardenBlockedSummary": "公开发布前，请先从 Wiki 源文档中移除以下疑似凭证。密钥原文已隐藏。",
+    "gardenBlockedTitle": "已阻断导出：检测到疑似密钥或凭证",
+    "gardenConfirmHint": "请在复制或下载公开发布前，先核对上方的脱敏预览差异。",
+    "gardenCopied": "已复制脱敏 Markdown",
+    "gardenCopyFailed": "复制失败",
+    "gardenCopySanitized": "复制脱敏 Markdown",
+    "gardenDownloadSanitized": "下载 .md",
+    "gardenExportAction": "脱敏导出到知识花园",
+    "gardenExportDescription": "导出前将强制扫描密钥凭证，并自动剥离内部 teamhub:// 链接、个人邮箱、电话、内部 ID 与私密联系人引用。",
+    "gardenExportTitle": "脱敏导出到公开知识花园",
+    "gardenFindingCount": {
+      "other": "命中 {count} 处风险"
+    },
+    "gardenIncludeFrontmatter": "包含公开 YAML Frontmatter",
+    "gardenLinkFormatLabel": "链接格式",
+    "gardenLinkFormatMarkdown": "Markdown (./slug.md)",
+    "gardenLinkFormatObsidian": "Obsidian ([[slug]])",
+    "gardenNoRedactions": "未检测到需要脱敏的私密链接、邮箱或内部 ID。",
+    "gardenRedactionCount": {
+      "other": "已脱敏 {count} 处私密引用"
+    },
+    "gardenRetryScan": "重新扫描",
+    "gardenSafeBadge": "密钥扫描通过",
+    "gardenScanFailed": "暂时无法生成知识花园脱敏导出预览。",
+    "gardenScanning": "正在扫描密钥并脱敏私密引用…",
+    "gardenTabDiff": "脱敏差异预览",
+    "gardenTabMarkdown": "公开 Markdown",
     "hiddenUnchangedLines": {
       "other": "已折叠 {count} 行未变更内容"
     },

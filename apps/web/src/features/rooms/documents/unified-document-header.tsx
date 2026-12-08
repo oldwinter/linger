@@ -439,6 +439,8 @@ function UnifiedDocumentHeader({
           exportPending={exportPending}
           onExport={onExport}
           onOpenEvolutionTimeline={() => setWikiTimelineOpen(true)}
+          tenantId={tenantId}
+          title={documentLogicalTitle(document)}
         />
       ) : null}
       {shareAction}

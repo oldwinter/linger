@@ -3284,6 +3284,8 @@ paths:
                   type: string
         '401':
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+  /v0/tenants/{tenantId}/personal-wiki/garden-export:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/exportGarden'
   /v0/tenants/{tenantId}/personal-wiki/graph:
     parameters:
       - $ref: '#/components/parameters/TenantId'

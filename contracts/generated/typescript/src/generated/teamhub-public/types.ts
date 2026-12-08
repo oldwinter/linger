@@ -2834,6 +2834,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/garden-export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Scan and sanitize Personal Wiki pages for public Knowledge Garden export.
+     * @description Runs the authoritative TeamHub secret scanner and private-reference sanitizer over the authenticated Human's selected Personal Wiki pages. Hard-blocks with HTTP 422 when any credential or high-entropy secret is detected, or returns sanitized Markdown with itemized redactions for visual preview and user confirmation.
+     */
+    post: operations["exportPersonalWikiGarden"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-wiki/graph": {
     parameters: {
       query?: never;
@@ -12418,6 +12440,67 @@ export interface components {
       refresh_id?: components["schemas"]["Id"];
     };
     /**
+     * @description Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+     * @enum {string}
+     */
+    WikiSyncLinkFormat: "markdown" | "obsidian";
+    WikiGardenExportRequest: {
+      /** @description Optional Wiki page Document ID to sanitize and export. */
+      document_id?: components["schemas"]["Id"];
+      /** @description Optional Wiki page key (for example topics/architecture.md) to sanitize and export. */
+      page_key?: string;
+      /** @description Optional Wiki collection filter when exporting multiple pages. */
+      collection?: string;
+      /** @default markdown */
+      link_format: components["schemas"]["WikiSyncLinkFormat"];
+      /** @default true */
+      include_frontmatter: boolean;
+      /** @default true */
+      anonymize_contacts: boolean;
+    };
+    WikiGardenRedaction: {
+      kind: string;
+      count: number;
+      description: string;
+    };
+    WikiGardenExportPage: {
+      document_id: components["schemas"]["Id"];
+      page_key: string;
+      slug: string;
+      title: string;
+      collection: string;
+      updated_at: components["schemas"]["Timestamp"];
+      original_markdown: string;
+      sanitized_markdown: string;
+      redactions: components["schemas"]["WikiGardenRedaction"][];
+    };
+    WikiGardenExportResponse: {
+      /** @description Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true. */
+      blocked: boolean;
+      pages: components["schemas"]["WikiGardenExportPage"][];
+    };
+    /**
+     * @description Severity classification for a detected secret pattern or high-entropy credential.
+     * @enum {string}
+     */
+    AgentPackageSecretFindingSeverity: "high" | "critical";
+    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
+    AgentPackageSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
+      masked_location: string;
+    };
+    WikiGardenBlockedResponse: {
+      /** @description Always true when secret scanning blocks public Knowledge Garden export. */
+      blocked: boolean;
+      code: string;
+      message: string;
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
+    };
+    /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
      * @enum {string}
      */
@@ -15078,20 +15161,6 @@ export interface components {
       tagline?: string;
       /** @description Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials. */
       demo_prompts?: string[];
-    };
-    /**
-     * @description Severity classification for a detected secret pattern or high-entropy credential.
-     * @enum {string}
-     */
-    AgentPackageSecretFindingSeverity: "high" | "critical";
-    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
-    AgentPackageSecretFinding: {
-      file: string;
-      line: number;
-      column: number;
-      rule: string;
-      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
-      masked_location: string;
     };
     AgentPackageStrippedItem: {
       kind: string;
@@ -21085,6 +21154,45 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  exportPersonalWikiGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WikiGardenExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified sanitized Knowledge Garden export preview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenExportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      /** @description Export hard-blocked because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenBlockedResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalKnowledgeGraphVisualization: {

@@ -1882,16 +1882,16 @@ func (e DocumentContentRoleV2) Valid() bool {
 
 // Defines values for DocumentCreateRequestRepresentationFormat.
 const (
-	Html     DocumentCreateRequestRepresentationFormat = "html"
-	Markdown DocumentCreateRequestRepresentationFormat = "markdown"
+	DocumentCreateRequestRepresentationFormatHtml     DocumentCreateRequestRepresentationFormat = "html"
+	DocumentCreateRequestRepresentationFormatMarkdown DocumentCreateRequestRepresentationFormat = "markdown"
 )
 
 // Valid indicates whether the value is a known member of the DocumentCreateRequestRepresentationFormat enum.
 func (e DocumentCreateRequestRepresentationFormat) Valid() bool {
 	switch e {
-	case Html:
+	case DocumentCreateRequestRepresentationFormatHtml:
 		return true
-	case Markdown:
+	case DocumentCreateRequestRepresentationFormatMarkdown:
 		return true
 	default:
 		return false
@@ -8594,6 +8594,24 @@ func (e WikiPageDisplayState) Valid() bool {
 	case Hidden:
 		return true
 	case Keep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiSyncLinkFormat.
+const (
+	WikiSyncLinkFormatMarkdown WikiSyncLinkFormat = "markdown"
+	WikiSyncLinkFormatObsidian WikiSyncLinkFormat = "obsidian"
+)
+
+// Valid indicates whether the value is a known member of the WikiSyncLinkFormat enum.
+func (e WikiSyncLinkFormat) Valid() bool {
+	switch e {
+	case WikiSyncLinkFormatMarkdown:
+		return true
+	case WikiSyncLinkFormatObsidian:
 		return true
 	default:
 		return false
@@ -19005,6 +19023,64 @@ type WebhookWhereRule struct {
 	Values *[]interface{} `json:"values,omitempty"`
 }
 
+// WikiGardenBlockedResponse defines model for WikiGardenBlockedResponse.
+type WikiGardenBlockedResponse struct {
+	// Blocked Always true when secret scanning blocks public Knowledge Garden export.
+	Blocked  bool                        `json:"blocked"`
+	Code     string                      `json:"code"`
+	Findings []AgentPackageSecretFinding `json:"findings"`
+	Message  string                      `json:"message"`
+}
+
+// WikiGardenExportPage defines model for WikiGardenExportPage.
+type WikiGardenExportPage struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId        Id                    `json:"document_id"`
+	OriginalMarkdown  string                `json:"original_markdown"`
+	PageKey           string                `json:"page_key"`
+	Redactions        []WikiGardenRedaction `json:"redactions"`
+	SanitizedMarkdown string                `json:"sanitized_markdown"`
+	Slug              string                `json:"slug"`
+	Title             string                `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiGardenExportRequest defines model for WikiGardenExportRequest.
+type WikiGardenExportRequest struct {
+	AnonymizeContacts *bool `json:"anonymize_contacts,omitempty"`
+
+	// Collection Optional Wiki collection filter when exporting multiple pages.
+	Collection *string `json:"collection,omitempty"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId         *Id   `json:"document_id,omitempty"`
+	IncludeFrontmatter *bool `json:"include_frontmatter,omitempty"`
+
+	// LinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+	LinkFormat *WikiSyncLinkFormat `json:"link_format,omitempty"`
+
+	// PageKey Optional Wiki page key (for example topics/architecture.md) to sanitize and export.
+	PageKey *string `json:"page_key,omitempty"`
+}
+
+// WikiGardenExportResponse defines model for WikiGardenExportResponse.
+type WikiGardenExportResponse struct {
+	// Blocked Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true.
+	Blocked bool                   `json:"blocked"`
+	Pages   []WikiGardenExportPage `json:"pages"`
+}
+
+// WikiGardenRedaction defines model for WikiGardenRedaction.
+type WikiGardenRedaction struct {
+	Count       int    `json:"count"`
+	Description string `json:"description"`
+	Kind        string `json:"kind"`
+}
+
 // WikiPageAnnotation defines model for WikiPageAnnotation.
 type WikiPageAnnotation struct {
 	Content string `json:"content"`
@@ -19067,6 +19143,9 @@ type WikiPageDisplayStateUpdate struct {
 type WikiPageDisplayStatesResponse struct {
 	States []WikiPageDisplayStateEntry `json:"states"`
 }
+
+// WikiSyncLinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+type WikiSyncLinkFormat string
 
 // WorkItem defines model for WorkItem.
 type WorkItem struct {
@@ -20697,6 +20776,9 @@ type PutPersonalWikiDisplayStatesJSONRequestBody = PutWikiPageDisplayStatesReque
 
 // UploadPersonalWikiDocumentMultipartRequestBody defines body for UploadPersonalWikiDocument for multipart/form-data ContentType.
 type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest
+
+// ExportPersonalWikiGardenJSONRequestBody defines body for ExportPersonalWikiGarden for application/json ContentType.
+type ExportPersonalWikiGardenJSONRequestBody = WikiGardenExportRequest
 
 // RefreshPersonalWikiJSONRequestBody defines body for RefreshPersonalWiki for application/json ContentType.
 type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest

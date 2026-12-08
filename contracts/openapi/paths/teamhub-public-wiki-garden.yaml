@@ -1,0 +1,39 @@
+exportGarden:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Personal Wiki]
+    operationId: exportPersonalWikiGarden
+    summary: Scan and sanitize Personal Wiki pages for public Knowledge Garden export.
+    description: >-
+      Runs the authoritative TeamHub secret scanner and private-reference sanitizer over the
+      authenticated Human's selected Personal Wiki pages. Hard-blocks with HTTP 422 when any
+      credential or high-entropy secret is detected, or returns sanitized Markdown with itemized
+      redactions for visual preview and user confirmation.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenExportRequest"
+    responses:
+      "200":
+        description: Verified sanitized Knowledge Garden export preview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenExportResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "422":
+        description: Export hard-blocked because the secret scanner detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenBlockedResponse"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
