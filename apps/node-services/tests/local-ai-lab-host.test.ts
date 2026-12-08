@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -604,6 +604,143 @@ describe("mountLocalAiLabRoutes", () => {
       await handle2.stop();
       await host2.close();
     } finally {
+      mockLlm.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+    }
+  });
+
+  it("loads local published Wiki pages into Self-Refine passes and personal LoRA SFT dataset builds", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "linger-lab-wiki-"));
+    tempDirs.push(dir);
+
+    const memoryContextRoot = path.join(dir, "context-host");
+    const wikiDir = path.join(
+      memoryContextRoot,
+      "actor_owner",
+      "memory",
+      "knowledge",
+      "projects",
+    );
+    await mkdir(wikiDir, { recursive: true });
+    await writeFile(
+      path.join(wikiDir, "omlx-architecture.md"),
+      [
+        "---",
+        'title: "oMLX Architecture"',
+        "tags: [local-first, inference]",
+        "---",
+        "# oMLX Architecture",
+        "",
+        "Local inference runs on Apple Silicon with 24GB unified memory guardrails.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const mockLlm = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            model: "local-qwen-9b",
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    contradictions: [],
+                    missingLinks: [],
+                    variants: [
+                      {
+                        label: "Tighter opening",
+                        summary: "Clarify 24GB unified memory guardrail.",
+                        rewrittenContent:
+                          "# oMLX Architecture\n\nLocal inference stays within 24GB unified memory guardrails.",
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 40, completion_tokens: 30 },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => {
+      mockLlm.listen(0, "127.0.0.1", resolve);
+    });
+    const llmAddr = mockLlm.address();
+    if (!llmAddr || typeof llmAddr === "string") {
+      throw new Error("Mock LLM did not bind");
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      LINGER_SECRET_SEED: "test-local-ai-lab-wiki-seed-0123456789",
+    };
+    const token = serviceCredential("node-services-internal", env)!;
+
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    const handle = await mountLocalAiLabRoutes({
+      http: httpHost,
+      logger: createJsonLogger({
+        service: "node-services-test",
+        level: "off",
+      }),
+      environment: env,
+      storageRoot: path.join(dir, "lab"),
+      memoryContextRoot,
+      loopbackLlmUrl: `http://127.0.0.1:${llmAddr.port}/v1/chat/completions`,
+    });
+    httpHost.finishStartup();
+
+    try {
+      const refineRes = await fetch(
+        `${httpHost.url}/internal/v1/local-arena/self-refine/run`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ modelId: "local-qwen-9b" }),
+        },
+      );
+      expect(refineRes.status).toBe(200);
+      const refineSummary = (await refineRes.json()) as {
+        reviewedCount: number;
+        proposalsCreated: Array<{ documentTitle: string }>;
+      };
+      expect(refineSummary.reviewedCount).toBe(1);
+      expect(refineSummary.proposalsCreated).toHaveLength(1);
+      expect(refineSummary.proposalsCreated[0]?.documentTitle).toBe(
+        "oMLX Architecture",
+      );
+
+      const datasetRes = await fetch(
+        `${httpHost.url}/internal/v1/lora-forge/datasets/build`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ format: "sft" }),
+        },
+      );
+      expect(datasetRes.status).toBe(201);
+      const dataset = (await datasetRes.json()) as {
+        totalInputRecords: number;
+        trainCount: number;
+        sourceCounts: { wiki: number; blind_battle: number };
+      };
+      expect(dataset.totalInputRecords).toBe(1);
+      expect(dataset.trainCount).toBe(1);
+      expect(dataset.sourceCounts.wiki).toBe(1);
+      expect(dataset.sourceCounts.blind_battle).toBe(0);
+    } finally {
+      await handle.stop();
+      await httpHost.close();
       mockLlm.closeAllConnections?.();
       await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
     }

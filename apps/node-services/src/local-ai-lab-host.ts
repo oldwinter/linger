@@ -38,7 +38,11 @@ import {
   type LocalProcessRunner,
   type TelemetryProvider,
 } from "./lora-forge/index.js";
-import { mirrorHome } from "./paths.js";
+import {
+  loadLocalWikiDocumentsForSelfRefine,
+  loadLocalWikiExcerptsForLoraForge,
+} from "./local-ai-lab-sources.js";
+import { contextHostRoot, mirrorHome } from "./paths.js";
 
 export const LOCAL_ARENA_PREFIX = "/internal/v1/local-arena";
 export const LORA_FORGE_PREFIX = "/internal/v1/lora-forge";
@@ -70,6 +74,8 @@ export interface MountLocalAiLabOptions {
   readonly logger: JsonLogger;
   readonly environment?: NodeJS.ProcessEnv;
   readonly storageRoot?: string;
+  /** Optional read-only Memory context host root for Self-Refine and LoRA Wiki sources. */
+  readonly memoryContextRoot?: string;
   readonly loopbackLlmUrl?: string;
   /** Optional parent shutdown signal (e.g. ProcessControl.signal). */
   readonly signal?: AbortSignal;
@@ -115,6 +121,11 @@ export async function mountLocalAiLabRoutes(
   const credential = serviceCredential("node-services-internal", env);
   const rootDir =
     options.storageRoot ?? path.join(mirrorHome(env), "local-ai-lab");
+  const memoryContextRoot =
+    options.memoryContextRoot ??
+    (options.storageRoot
+      ? path.join(options.storageRoot, "memory-context")
+      : contextHostRoot(env));
   const arenaDir = path.join(rootDir, "local-arena");
   const forgeDir = path.join(rootDir, "lora-forge");
   const routerDir = path.join(rootDir, "hybrid-router");
@@ -237,6 +248,8 @@ export async function mountLocalAiLabRoutes(
       debateOrchestrator,
       blindBattle,
       selfRefine,
+      loadSelfRefineDocuments: () =>
+        loadLocalWikiDocumentsForSelfRefine(memoryContextRoot),
       shutdownSignal: shutdownController.signal,
     },
     LOCAL_ARENA_PREFIX,
@@ -250,8 +263,11 @@ export async function mountLocalAiLabRoutes(
       forgeRootDir: forgeDir,
       shutdownSignal: shutdownController.signal,
       loadPersonalSources: async () => {
-        const pairs = await blindBattle.exportPreferencePairs();
-        return { battlePairs: pairs };
+        const [pairs, wikiExcerpts] = await Promise.all([
+          blindBattle.exportPreferencePairs(),
+          loadLocalWikiExcerptsForLoraForge(memoryContextRoot),
+        ]);
+        return { battlePairs: pairs, wikiExcerpts };
       },
     },
     LORA_FORGE_PREFIX,
