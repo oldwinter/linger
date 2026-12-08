@@ -134,3 +134,28 @@ func TestPlanWakeDeliveryDefersNonUrgentAndPrioritizesUrgent(t *testing.T) {
 		t.Fatalf("morning delivery: deliver=%+v snooze=%v err=%v", deliver, snooze, err)
 	}
 }
+
+func TestWakeExternalTriggerProvenance(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		explicit  bool
+		source    string
+		webhookID string
+		want      bool
+	}{
+		{name: "explicit external_trigger on once_wait routine", explicit: true, source: SourceRoutine, want: true},
+		{name: "event source always external_trigger", source: SourceEvent, want: true},
+		{name: "webhook endpoint always external_trigger", source: SourceScheduled, webhookID: "wh_1", want: true},
+		{name: "plain scheduled routine stays internal", source: SourceScheduled, want: false},
+		{name: "plain tracking routine stays internal", source: SourceRoutine, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := wakeIsExternalTrigger(tc.explicit, tc.source, tc.webhookID); got != tc.want {
+				t.Fatalf("wakeIsExternalTrigger(%v, %q, %q) = %v, want %v", tc.explicit, tc.source, tc.webhookID, got, tc.want)
+			}
+		})
+	}
+}
