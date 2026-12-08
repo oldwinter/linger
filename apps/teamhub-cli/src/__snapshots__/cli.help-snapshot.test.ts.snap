@@ -454,7 +454,7 @@ Arguments:
 Options:
   --domain <value>  Limit matches to one top-level command group (for example docs or image-gen).
   --tier <value>  Limit matches to security tier A, B, or C.
-  --limit <value>  Maximum matches to return, 1-30 (default 8).
+  --limit <value>  Maximum matches to return, 1-30 (default 5).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -466,7 +466,7 @@ teamhub capabilities search "local image" --json
 teamhub capabilities search "docs" --tier A --limit 5 --json
 ",
     "schema": "exit 0
-{"command":["capabilities","search"],"description":"Search available CLI commands offline by English or Chinese intent without credentials.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":200,"description":"Intent, keyword, domain, or command phrase."},"domain":{"type":"string","minLength":1,"maxLength":64,"description":"Optional top-level command group filter."},"tier":{"enum":["A","B","C"],"description":"Optional security tier filter."},"limit":{"type":"integer","minimum":1,"maximum":30,"description":"Maximum number of matching commands to return (default 8)."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["query","total_matches","matches"],"properties":{"query":{"type":"string"},"domain":{"type":"string"},"tier":{"enum":["A","B","C"]},"total_matches":{"type":"integer","minimum":0},"matches":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["command","domain","description","tier","read_only","approval","usage","schema_command","score"],"properties":{"command":{"type":"string"},"domain":{"type":"string"},"description":{"type":"string"},"tier":{"enum":["A","B","C"]},"read_only":{"type":"boolean"},"approval":{"enum":["allow","confirm","judge"]},"usage":{"type":"string"},"recommended_invocation":{"type":"string"},"schema_command":{"type":"string"},"score":{"type":"number","minimum":0},"matched_terms":{"type":"array","items":{"type":"string"}}}}}}},"cli":{"usage":["<query> [flags]"],"arguments":["<query>  Intent, keyword, domain, or command phrase (English or Chinese)."],"options":{"--domain":{"description":"Limit matches to one top-level command group (for example docs or image-gen)."},"--tier":{"description":"Limit matches to security tier A, B, or C."},"--limit":{"description":"Maximum matches to return, 1-30 (default 8)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Runs completely offline before loading TeamHub configuration or credentials.","Inspect any returned command's exact contract with its schema_command."]}}
+{"command":["capabilities","search"],"description":"Search available CLI commands offline by English or Chinese intent without credentials.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["query"],"properties":{"query":{"type":"string","minLength":1,"maxLength":200,"description":"Intent, keyword, domain, or command phrase."},"domain":{"type":"string","minLength":1,"maxLength":64,"description":"Optional top-level command group filter."},"tier":{"enum":["A","B","C"],"description":"Optional security tier filter."},"limit":{"type":"integer","minimum":1,"maximum":30,"description":"Maximum number of matching commands to return (default 5)."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["query","total_matches","matches"],"properties":{"query":{"type":"string"},"domain":{"type":"string"},"tier":{"enum":["A","B","C"]},"total_matches":{"type":"integer","minimum":0},"matches":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["command","domain","description","tier","read_only","approval","usage","schema_command","score"],"properties":{"command":{"type":"string"},"domain":{"type":"string"},"description":{"type":"string"},"tier":{"enum":["A","B","C"]},"read_only":{"type":"boolean"},"approval":{"enum":["allow","confirm","judge"]},"usage":{"type":"string"},"recommended_invocation":{"type":"string"},"schema_command":{"type":"string"},"score":{"type":"number","minimum":0},"matched_terms":{"type":"array","items":{"type":"string"}}}}}}},"cli":{"usage":["<query> [flags]"],"arguments":["<query>  Intent, keyword, domain, or command phrase (English or Chinese)."],"options":{"--domain":{"description":"Limit matches to one top-level command group (for example docs or image-gen)."},"--tier":{"description":"Limit matches to security tier A, B, or C."},"--limit":{"description":"Maximum matches to return, 1-30 (default 5)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Runs completely offline before loading TeamHub configuration or credentials.","Inspect any returned command's exact contract with its schema_command."]}}
 ",
   },
   "channel askers allow": {
@@ -3282,6 +3282,416 @@ Only the current AnotherMe Meta collaboration identity may queue sequences.
 {"command":["message","sequence"],"description":"Queue 2-8 ordered conversational bubbles in a Room.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["inbox_id","messages"],"properties":{"inbox_id":{"type":"string","pattern":"^room[_-][A-Za-z0-9_-]*$","minLength":6,"maxLength":64},"messages":{"type":"array","minItems":2,"maxItems":8,"items":[{"type":"object","additionalProperties":false,"required":["content","pause_before"],"properties":{"content":{"type":"string","minLength":1,"maxLength":50000,"pattern":"\\\\S"},"pause_before":{"const":"none"}}}],"additionalItems":{"type":"object","additionalProperties":false,"required":["content","pause_before"],"properties":{"content":{"type":"string","minLength":1,"maxLength":50000,"pattern":"\\\\S"},"pause_before":{"enum":["none","brief","natural"]}}}},"source_message_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["accepted","inbox_id","sequence_id","duplicate_request"],"properties":{"accepted":{"const":true},"inbox_id":{"type":"string"},"sequence_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"duplicate_request":{"type":"boolean"},"reason":{"type":"string","minLength":1}}},"cli":{"usage":["(--content <text> | --file <path|->) ... --pause <tier>","(--message <JSON> | --message-file <path|->)"],"arguments":[],"options":{"--content":{"description":"Inline body text; never read as a path. Outside code, \\\\n and \\\\t become a line break and a tab, and \\\\\\\\ becomes \\\\ (write \\\\\\\\n for a literal \\\\n; inside shell double quotes type \\\\\\\\\\\\\\\\n). Code and --file bodies are never decoded.","repeatable":true},"--file":{"description":"Read a UTF-8 body file; - consumes stdin. Pass text through a quoted heredoc (<<'EOF'), which keeps $ and backticks literal; shell double quotes expand them.","repeatable":true},"--message":{"description":"One complete JSON object."},"--message-file":{"description":"Read one complete JSON object from a file or stdin."},"--pause":{"description":"Required ordinary-mode rhythm: none, brief or natural."},"--reply-to":{"description":"Shared reply source for the whole sequence."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["First bubble pause_before is always none. Complete input specifies every pause explicitly.","Presentation is queued; accepted does not mean every bubble has been displayed.","Only the current AnotherMe Meta collaboration identity may queue sequences."]}}
 ",
   },
+  "models byok list": {
+    "help": "exit 0
+teamhub models byok list [flags]
+List models served by the Computer's already-saved BYOK endpoint (never accepts plaintext API keys).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key.
+Examples:
+teamhub models byok list --json
+",
+    "schema": "exit 0
+{"command":["models","byok","list"],"description":"List models served by the Computer's already-saved BYOK endpoint (never accepts plaintext API keys).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","url","models"],"properties":{"computer_id":{"type":"string"},"url":{"type":"string"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"context_window":{"type":"integer","minimum":1}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key."]}}
+",
+  },
+  "models byok test": {
+    "help": "exit 0
+teamhub models byok test [--model-id <id>]
+Test connectivity to the Computer's already-saved BYOK endpoint without passing plaintext API keys.
+
+Options:
+  --model-id <value>  Optional model ID to probe against the saved BYOK endpoint.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Probes only the saved BYOK source after SSRF/DNS-rebinding checks; --api-key is strictly prohibited.
+Examples:
+teamhub models byok test --json
+teamhub models byok test --model-id gpt-4.1-mini --json
+",
+    "schema": "exit 0
+{"command":["models","byok","test"],"description":"Test connectivity to the Computer's already-saved BYOK endpoint without passing plaintext API keys.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"model_id":{"type":"string","minLength":1,"maxLength":256}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","ok","protocol","url","model_id","context_window"],"properties":{"computer_id":{"type":"string"},"ok":{"type":"boolean"},"protocol":{"type":"string"},"url":{"type":"string"},"model_id":{"type":"string"},"context_window":{"type":"integer","minimum":0}}},"cli":{"usage":["[--model-id <id>]"],"arguments":[],"options":{"--model-id":{"description":"Optional model ID to probe against the saved BYOK endpoint."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Probes only the saved BYOK source after SSRF/DNS-rebinding checks; --api-key is strictly prohibited."]}}
+",
+  },
+  "models cancel": {
+    "help": "exit 0
+teamhub models cancel <model-id> [flags]
+Cancel an in-progress local model download or load job.
+
+Arguments:
+  <model-id>  Local model ID whose active job to cancel.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models cancel qwen3-4b:Q4_K_M --json
+",
+    "schema": "exit 0
+{"command":["models","cancel"],"description":"Cancel an in-progress local model download or load job.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":1,"maxLength":160}}},"output_schema":{"type":"object","additionalProperties":false,"required":["applied","computer_id","model_id","action"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"model_id":{"type":"string"},"action":{"type":"string"}}},"cli":{"usage":["<model-id> [flags]"],"arguments":["<model-id>  Local model ID whose active job to cancel."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "models download": {
+    "help": "exit 0
+teamhub models download <model-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to download local model weights onto the bound Computer.
+
+Arguments:
+  <model-id>  Local model ID to download.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models download qwen3-4b:Q4_K_M --reason "Needed for offline work" --json
+",
+    "schema": "exit 0
+{"command":["models","download"],"description":"Request Sponsor confirmation (exit 6) to download local model weights onto the bound Computer.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":1,"maxLength":160},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<model-id> [--reason <text>]"],"arguments":["<model-id>  Local model ID to download."],"options":{"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models kit apply": {
+    "help": "exit 0
+teamhub models kit apply [--channel stable|beta] [--force-retry] [--reason <text>]
+Request Sponsor confirmation (exit 6) to apply a decoupled localmodels runtime kit update.
+
+Options:
+  --channel <value>  Optional update channel: stable or beta.
+  --force-retry  Force retrying a previously failed kit update.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models kit apply --channel stable --json
+",
+    "schema": "exit 0
+{"command":["models","kit","apply"],"description":"Request Sponsor confirmation (exit 6) to apply a decoupled localmodels runtime kit update.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"channel":{"enum":["stable","beta"]},"force_retry":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--channel stable|beta] [--force-retry] [--reason <text>]"],"arguments":[],"options":{"--channel":{"description":"Optional update channel: stable or beta."},"--force-retry":{"description":"Force retrying a previously failed kit update.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models kit status": {
+    "help": "exit 0
+teamhub models kit status [flags]
+Read the decoupled localmodels runtime kit update status on your bound Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models kit status --json
+",
+    "schema": "exit 0
+{"command":["models","kit","status"],"description":"Read the decoupled localmodels runtime kit update status on your bound Computer.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","supported"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"supported":{"type":"boolean"},"state":{"type":"string"},"current_version":{"type":"string"},"available_version":{"type":"string"},"channel":{"type":"string"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models list": {
+    "help": "exit 0
+teamhub models list [--state active|loaded|downloaded|available|all] [--limit <n>]
+List local models on your bound Computer (defaults to --state active and a 9-field compact projection <400 tokens).
+
+Options:
+  --state <value>  Filter state: active (default), loaded, downloaded, available, or all.
+  --limit <value>  Maximum models to return, 1-100 (default 20).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models list --json
+teamhub models list --state available --limit 10 --json
+",
+    "schema": "exit 0
+{"command":["models","list"],"description":"List local models on your bound Computer (defaults to --state active and a 9-field compact projection <400 tokens).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"state":{"enum":["active","loaded","downloaded","available","all"]},"limit":{"type":"integer","minimum":1,"maximum":100}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","state_filter","total_count","returned_count","models"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"state_filter":{"enum":["active","loaded","downloaded","available","all"]},"total_count":{"type":"integer","minimum":0},"returned_count":{"type":"integer","minimum":0},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","display_name","state","quantization","size_gb","context_length","fit_status","engine","active_agents_count"],"properties":{"id":{"type":"string"},"display_name":{"type":"string"},"state":{"type":"string"},"quantization":{"type":"string"},"size_gb":{"type":"number","minimum":0},"context_length":{"type":"integer","minimum":0},"fit_status":{"type":"string"},"engine":{"type":"string"},"active_agents_count":{"type":"integer","minimum":0}}}}}},"cli":{"usage":["[--state active|loaded|downloaded|available|all] [--limit <n>]"],"arguments":[],"options":{"--state":{"description":"Filter state: active (default), loaded, downloaded, available, or all."},"--limit":{"description":"Maximum models to return, 1-100 (default 20)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models load": {
+    "help": "exit 0
+teamhub models load <model-id> [--unload-first <id1,id2>] [--force] [--reason <text>]
+Load a downloaded local model; passing --force overrides memory headroom guard and requires Sponsor confirmation (exit 6).
+
+Arguments:
+  <model-id>  Local model ID (for example qwen3-4b:Q4_K_M).
+
+Options:
+  --unload-first <value>  Optional comma-separated model IDs to unload before loading.
+  --force  Override normal memory headroom guard (escalates to Tier C Sponsor confirmation, exit 6).
+  --reason <value>  Optional rationale shown on Sponsor confirmation card when --force is used.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Normal load is Tier B; --force escalates to Tier C models.load.force_memory (exit code 6).
+Examples:
+teamhub models load qwen3-4b:Q4_K_M --json
+teamhub models load qwen3-32b:Q4_K_M --force --reason "Benchmark run" --json
+",
+    "schema": "exit 0
+{"command":["models","load"],"description":"Load a downloaded local model; passing --force overrides memory headroom guard and requires Sponsor confirmation (exit 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":1,"maxLength":160},"unload_first":{"type":"array","items":{"type":"string"}},"force":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["applied","computer_id","model_id","action"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"model_id":{"type":"string"},"action":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}}]},"cli":{"usage":["<model-id> [--unload-first <id1,id2>] [--force] [--reason <text>]"],"arguments":["<model-id>  Local model ID (for example qwen3-4b:Q4_K_M)."],"options":{"--unload-first":{"description":"Optional comma-separated model IDs to unload before loading."},"--force":{"description":"Override normal memory headroom guard (escalates to Tier C Sponsor confirmation, exit 6).","boolean":true},"--reason":{"description":"Optional rationale shown on Sponsor confirmation card when --force is used."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Normal load is Tier B; --force escalates to Tier C models.load.force_memory (exit code 6)."]}}
+",
+  },
+  "models magpie models": {
+    "help": "exit 0
+teamhub models magpie models [flags]
+List models currently served by the Magpie local gateway.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models magpie models --json
+",
+    "schema": "exit 0
+{"command":["models","magpie","models"],"description":"List models currently served by the Magpie local gateway.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","models"],"properties":{"computer_id":{"type":"string"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"provider":{"type":"string"},"ready":{"type":"boolean"}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models magpie restore": {
+    "help": "exit 0
+teamhub models magpie restore [--reason <text>]
+Request Sponsor confirmation (exit 6) to restore runtime configs after Magpie gateway takeover.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models magpie restore --json
+",
+    "schema": "exit 0
+{"command":["models","magpie","restore"],"description":"Request Sponsor confirmation (exit 6) to restore runtime configs after Magpie gateway takeover.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--reason <text>]"],"arguments":[],"options":{"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models magpie status": {
+    "help": "exit 0
+teamhub models magpie status [--force]
+Read sanitized Magpie local gateway status and active takeover state.
+
+Options:
+  --force  Force a fresh gateway probe on the Computer.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models magpie status --json
+",
+    "schema": "exit 0
+{"command":["models","magpie","status"],"description":"Read sanitized Magpie local gateway status and active takeover state.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"force":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","supported","running","active_takeover","runtimes"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"supported":{"type":"boolean"},"running":{"type":"boolean"},"active_takeover":{"type":"boolean"},"port":{"type":"integer","minimum":0,"maximum":65535},"fallback_policy":{"type":"string"},"default_model_id":{"type":"string"},"runtimes":{"type":"array","items":{"type":"string"}}}},"cli":{"usage":["[--force]"],"arguments":[],"options":{"--force":{"description":"Force a fresh gateway probe on the Computer.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models magpie takeover": {
+    "help": "exit 0
+teamhub models magpie takeover [--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy strict_local|escalate_cloud|airlock_cloud] [--default-model-id <id>] [--set-pi-default] [--reason <text>]
+Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.
+
+Options:
+  --runtimes <value>  Comma-separated runtimes to take over.
+  --port <value>  Gateway port (1024-65535).
+  --fallback-policy <value>  Fallback policy: strict_local, escalate_cloud, or airlock_cloud.
+  --default-model-id <value>  Default model ID served by Magpie gateway.
+  --set-pi-default  Also point built-in Pi runtime to Magpie.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models magpie takeover --runtimes claude,codex --fallback-policy airlock_cloud --json
+",
+    "schema": "exit 0
+{"command":["models","magpie","takeover"],"description":"Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"runtimes":{"type":"array","items":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]}},"port":{"type":"integer","minimum":1024,"maximum":65535},"fallback_policy":{"enum":["strict_local","escalate_cloud","airlock_cloud"]},"default_model_id":{"type":"string","minLength":1,"maxLength":256},"set_pi_default":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy strict_local|escalate_cloud|airlock_cloud] [--default-model-id <id>] [--set-pi-default] [--reason <text>]"],"arguments":[],"options":{"--runtimes":{"description":"Comma-separated runtimes to take over."},"--port":{"description":"Gateway port (1024-65535)."},"--fallback-policy":{"description":"Fallback policy: strict_local, escalate_cloud, or airlock_cloud."},"--default-model-id":{"description":"Default model ID served by Magpie gateway."},"--set-pi-default":{"description":"Also point built-in Pi runtime to Magpie.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models mirror get": {
+    "help": "exit 0
+teamhub models mirror get [flags]
+Read the Local Computer's model download mirror preference and detected region.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models mirror get --json
+",
+    "schema": "exit 0
+{"command":["models","mirror","get"],"description":"Read the Local Computer's model download mirror preference and detected region.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","preference","env_forced"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"preference":{"enum":["auto","cn","global"]},"env_forced":{"type":"boolean"},"effective_region":{"type":"string"},"method":{"type":"string"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models mirror redetect": {
+    "help": "exit 0
+teamhub models mirror redetect [flags]
+Clear the automatic download mirror cache and re-probe the fastest region.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models mirror redetect --json
+",
+    "schema": "exit 0
+{"command":["models","mirror","redetect"],"description":"Clear the automatic download mirror cache and re-probe the fastest region.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","preference","env_forced"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"preference":{"enum":["auto","cn","global"]},"env_forced":{"type":"boolean"},"effective_region":{"type":"string"},"method":{"type":"string"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "models mirror set": {
+    "help": "exit 0
+teamhub models mirror set <auto|cn|global> [flags]
+Set the Local Computer's model download mirror preference (auto, cn, or global).
+
+Arguments:
+  <preference>  One of auto, cn, or global.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models mirror set cn --json
+",
+    "schema": "exit 0
+{"command":["models","mirror","set"],"description":"Set the Local Computer's model download mirror preference (auto, cn, or global).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["preference"],"properties":{"preference":{"enum":["auto","cn","global"]}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","preference","env_forced"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"preference":{"enum":["auto","cn","global"]},"env_forced":{"type":"boolean"},"effective_region":{"type":"string"},"method":{"type":"string"}}},"cli":{"usage":["<auto|cn|global> [flags]"],"arguments":["<preference>  One of auto, cn, or global."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "models refresh": {
+    "help": "exit 0
+teamhub models refresh [flags]
+Ask the bound Local Computer to refresh free memory and local model library status.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models refresh --json
+",
+    "schema": "exit 0
+{"command":["models","refresh"],"description":"Ask the bound Local Computer to refresh free memory and local model library status.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","accepted","action"],"properties":{"computer_id":{"type":"string"},"accepted":{"type":"boolean"},"action":{"const":"refresh"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "models remove": {
+    "help": "exit 0
+teamhub models remove <model-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to permanently remove local model weights.
+
+Arguments:
+  <model-id>  Local model ID to remove.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Irreversible deletion; requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models remove qwen3-4b:Q4_K_M --reason "Free disk space" --json
+",
+    "schema": "exit 0
+{"command":["models","remove"],"description":"Request Sponsor confirmation (exit 6) to permanently remove local model weights.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":1,"maxLength":160},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<model-id> [--reason <text>]"],"arguments":["<model-id>  Local model ID to remove."],"options":{"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Irreversible deletion; requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models status": {
+    "help": "exit 0
+teamhub models status [flags]
+Read a compact (<250 token) overview of active inference source, loaded local models, memory headroom, multimodal readiness, and kit status.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Folds model source, loaded local models, multimodal status, and kit state into one <250-token snapshot.
+Examples:
+teamhub models status --json
+",
+    "schema": "exit 0
+{"command":["models","status"],"description":"Read a compact (<250 token) overview of active inference source, loaded local models, memory headroom, multimodal readiness, and kit status.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","available","mode","runtime","runtime_model","byok_configured","byok_key_saved","loaded_models","downloaded_count","free_memory_gb","total_memory_gb","disk_free_gb","multimodal"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"available":{"type":"boolean"},"mode":{"enum":["local","subscription","byok","unknown"]},"runtime":{"type":"string"},"runtime_model":{"type":"string"},"direct_pi":{"type":"boolean"},"byok_configured":{"type":"boolean"},"byok_key_saved":{"type":"boolean"},"loaded_models":{"type":"array","items":{"type":"string"}},"downloaded_count":{"type":"integer","minimum":0},"free_memory_gb":{"type":"number","minimum":0},"total_memory_gb":{"type":"number","minimum":0},"disk_free_gb":{"type":"number","minimum":0},"multimodal":{"type":"object","additionalProperties":false,"required":["image_ready","video_ready","exclusive_active"],"properties":{"image_ready":{"type":"boolean"},"video_ready":{"type":"boolean"},"exclusive_active":{"type":"boolean"}}},"kit_state":{"type":"string"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Folds model source, loaded local models, multimodal status, and kit state into one <250-token snapshot."]}}
+",
+  },
+  "models switch": {
+    "help": "exit 0
+teamhub models switch --mode local|subscription|byok [--runtime <rt>] [--local-model-id <id>] [--model-id <id>] [--force-terminate] [--reason <text>]
+Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).
+
+Options:
+  --mode <value>  Target model source mode: local, subscription, or byok.
+  --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes).
+  --local-model-id <value>  Target local model ID when --mode local.
+  --model-id <value>  Optional model ID override when --mode byok (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
+  --force-terminate  Terminate active Agent runs during the switch.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models switch --mode subscription --runtime claude --json
+teamhub models switch --mode local --local-model-id qwen3-4b:Q4_K_M --json
+",
+    "schema": "exit 0
+{"command":["models","switch"],"description":"Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"enum":["local","subscription","byok"]},"runtime":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]},"local_model_id":{"type":"string","minLength":1,"maxLength":160},"model_id":{"type":"string","minLength":1,"maxLength":256},"force_terminate":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["--mode local|subscription|byok [--runtime <rt>] [--local-model-id <id>] [--model-id <id>] [--force-terminate] [--reason <text>]"],"arguments":[],"options":{"--mode":{"description":"Target model source mode: local, subscription, or byok."},"--runtime":{"description":"Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes)."},"--local-model-id":{"description":"Target local model ID when --mode local."},"--model-id":{"description":"Optional model ID override when --mode byok (reuses saved BYOK key; plaintext API keys are never accepted on CLI)."},"--force-terminate":{"description":"Terminate active Agent runs during the switch.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.","Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models unload": {
+    "help": "exit 0
+teamhub models unload <model-id> [flags]
+Unload a loaded local model to reclaim host memory.
+
+Arguments:
+  <model-id>  Local model ID to unload.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models unload qwen3-4b:Q4_K_M --json
+",
+    "schema": "exit 0
+{"command":["models","unload"],"description":"Unload a loaded local model to reclaim host memory.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":1,"maxLength":160}}},"output_schema":{"type":"object","additionalProperties":false,"required":["applied","computer_id","model_id","action"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"model_id":{"type":"string"},"action":{"type":"string"}}},"cli":{"usage":["<model-id> [flags]"],"arguments":["<model-id>  Local model ID to unload."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
   "notion append": {
     "help": "exit 0
 Append content at the end of the page and keep the existing body.
@@ -4109,6 +4519,221 @@ A profile_revision_conflict means the Profile changed since you read it: show it
 {"command":["personal-profile","write"],"description":"Replace the whole Personal Profile of the Human who owns this Agent with the given JSON document.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["profile"],"properties":{"base_revision_id":{"description":"revision_id from show; omit only when show returned current: null.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"profile":{"type":"object","required":["name","background","communication_style","working_style","preferences","writing_style"],"properties":{"name":{"type":"string","minLength":1,"maxLength":200,"description":"The subject's name."},"background":{"type":"object","required":["overview","points","timeline"],"properties":{"overview":{"type":"string","maxLength":4000,"description":"Module overview paragraph; may be empty."},"points":{"maxItems":20,"type":"array","items":{"type":"object","required":["title","text","items"],"properties":{"title":{"type":"string","minLength":1,"maxLength":200,"description":"Short point title."},"text":{"type":"string","maxLength":4000,"description":"Point paragraph; may be empty when items exist."},"items":{"maxItems":20,"type":"array","items":{"type":"string","minLength":1,"maxLength":1000,"description":"One single-line fact."},"description":"Bullet facts; may be empty when text exists."}},"additionalProperties":false,"description":"One topical point; needs text or at least one item."},"description":"Topical points of the module."},"timeline":{"maxItems":40,"type":"array","items":{"type":"object","required":["period","organization","place","role","description","details"],"properties":{"kind":{"type":"string","enum":["employment","education"],"description":"Entry category: employment (formal work positions: jobs, internships, founding, faculty or research appointments, or ongoing consulting — never standalone papers, projects, or conference reviewing/submissions) or education (school, degree, program)."},"period":{"type":"string","minLength":1,"maxLength":100,"description":"Years only, never months: 2009–2013 when both years are known, 2019 when only the start year is known, –2013 when only the end year is known, ≤2013 when a later year only proves the entry was over by then (never copy one year onto several entries), or Present for every ongoing role."},"organization":{"type":"string","minLength":1,"maxLength":200,"description":"School or organization."},"place":{"type":"string","maxLength":200,"description":"City; empty string when unknown."},"role":{"type":"string","maxLength":200,"description":"Role, degree or program; empty string when unknown."},"description":{"type":"string","maxLength":1000,"description":"One sentence on the work; empty string when unknown."},"details":{"maxItems":3,"type":"array","items":{"type":"string","minLength":1,"maxLength":500,"description":"One supported detail."},"description":"Up to three supported details."}},"additionalProperties":false,"description":"One employment or education entry."},"description":"Employment and education, newest first."}},"additionalProperties":false,"description":"Background; may be empty when another module carries content."},"communication_style":{"type":"object","required":["overview","points"],"properties":{"overview":{"type":"string","maxLength":4000,"description":"Module overview paragraph; may be empty."},"points":{"maxItems":20,"type":"array","items":{"type":"object","required":["title","text","items"],"properties":{"title":{"type":"string","minLength":1,"maxLength":200,"description":"Short point title."},"text":{"type":"string","maxLength":4000,"description":"Point paragraph; may be empty when items exist."},"items":{"maxItems":20,"type":"array","items":{"type":"string","minLength":1,"maxLength":1000,"description":"One single-line fact."},"description":"Bullet facts; may be empty when text exists."}},"additionalProperties":false,"description":"One topical point; needs text or at least one item."},"description":"Topical points of the module."}},"additionalProperties":false,"description":"One module; may be empty when another module carries content."},"working_style":{"type":"object","required":["overview","points"],"properties":{"overview":{"type":"string","maxLength":4000,"description":"Module overview paragraph; may be empty."},"points":{"maxItems":20,"type":"array","items":{"type":"object","required":["title","text","items"],"properties":{"title":{"type":"string","minLength":1,"maxLength":200,"description":"Short point title."},"text":{"type":"string","maxLength":4000,"description":"Point paragraph; may be empty when items exist."},"items":{"maxItems":20,"type":"array","items":{"type":"string","minLength":1,"maxLength":1000,"description":"One single-line fact."},"description":"Bullet facts; may be empty when text exists."}},"additionalProperties":false,"description":"One topical point; needs text or at least one item."},"description":"Topical points of the module."}},"additionalProperties":false,"description":"One module; may be empty when another module carries content."},"preferences":{"type":"object","required":["overview","points"],"properties":{"overview":{"type":"string","maxLength":4000,"description":"Module overview paragraph; may be empty."},"points":{"maxItems":20,"type":"array","items":{"type":"object","required":["title","text","items"],"properties":{"title":{"type":"string","minLength":1,"maxLength":200,"description":"Short point title."},"text":{"type":"string","maxLength":4000,"description":"Point paragraph; may be empty when items exist."},"items":{"maxItems":20,"type":"array","items":{"type":"string","minLength":1,"maxLength":1000,"description":"One single-line fact."},"description":"Bullet facts; may be empty when text exists."}},"additionalProperties":false,"description":"One topical point; needs text or at least one item."},"description":"Topical points of the module."}},"additionalProperties":false,"description":"One module; may be empty when another module carries content."},"writing_style":{"type":"object","required":["overview","points"],"properties":{"overview":{"type":"string","maxLength":4000,"description":"Module overview paragraph; may be empty."},"points":{"maxItems":20,"type":"array","items":{"type":"object","required":["title","text","items"],"properties":{"title":{"type":"string","minLength":1,"maxLength":200,"description":"Short point title."},"text":{"type":"string","maxLength":4000,"description":"Point paragraph; may be empty when items exist."},"items":{"maxItems":20,"type":"array","items":{"type":"string","minLength":1,"maxLength":1000,"description":"One single-line fact."},"description":"Bullet facts; may be empty when text exists."}},"additionalProperties":false,"description":"One topical point; needs text or at least one item."},"description":"Topical points of the module."}},"additionalProperties":false,"description":"One module; may be empty when another module carries content."}},"additionalProperties":false,"description":"The complete structured Personal Profile. Text is plain: no line may start with #, and images and scripts are rejected. Individual modules may be empty, while at least one module must carry content. TeamHub renders the Markdown."},"source_apps":{"description":"All app keys actually used as evidence for the complete Profile; omit when unknown.","maxItems":20,"type":"array","items":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,119}$","description":"Connected app key."}}},"additionalProperties":false,"description":"Replace the owner's whole Personal Profile with this complete document."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["revision_id","created_at"],"properties":{"revision_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Personal Profile revision ID."},"created_at":{"type":"string","format":"date-time","description":"When this revision was created."}},"additionalProperties":false,"description":"The current revision after the write."},"cli":{"usage":["teamhub personal-profile write [flags]"],"arguments":[],"options":{"--base-revision":{"description":"revision_id from personal-profile show; omit only when show returned current: null."},"--source-app":{"description":"An app key actually used as evidence; repeat for each app.","repeatable":true},"--content":{"description":"Inline complete profile JSON document."},"--file":{"description":"Read the profile JSON document from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Acts on the Human who owns this Agent (AnotherMe only), never on another Human.","Run personal-profile show first, edit its profile JSON, write the complete document, and pass its revision_id as --base-revision.","Set kind (\\"employment\\" or \\"education\\") on every background.timeline entry, including entries kept from an older baseline. Keep only formal employment positions and education: fold notable papers or projects into the parent employer details and omit conference reviewing or submissions.","TeamHub validates the document and renders its Markdown; profile_document_invalid and profile_module_empty name the rejected field.","A profile_revision_conflict means the Profile changed since you read it: show it again, merge, and write again."]}}
 ",
   },
+  "privacy glossary add": {
+    "help": "exit 0
+teamhub privacy glossary add <term> --category <category> [--case-sensitive] [--whole-word]
+Add or update one protected term in the Privacy Airlock glossary (never replaces the full glossary).
+
+Arguments:
+  <term>  Protected term to mask before cloud escalation.
+
+Options:
+  --category <value>  Entity category token (for example project_code or pii).
+  --case-sensitive  Match exact letter case.
+  --whole-word  Match whole-word boundaries only.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Appends or updates a single entry; full-array replace is never exposed to the CLI.
+Examples:
+teamhub privacy glossary add "Project-Atlas" --category project_code --json
+",
+    "schema": "exit 0
+{"command":["privacy","glossary","add"],"description":"Add or update one protected term in the Privacy Airlock glossary (never replaces the full glossary).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["term","category"],"properties":{"term":{"type":"string","minLength":1,"maxLength":256},"category":{"type":"string","minLength":1,"maxLength":64},"case_sensitive":{"type":"boolean"},"whole_word":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["added","computer_id","glossary_count"],"properties":{"added":{"type":"boolean"},"computer_id":{"type":"string"},"glossary_count":{"type":"integer","minimum":0}}},"cli":{"usage":["<term> --category <category> [--case-sensitive] [--whole-word]"],"arguments":["<term>  Protected term to mask before cloud escalation."],"options":{"--category":{"description":"Entity category token (for example project_code or pii)."},"--case-sensitive":{"description":"Match exact letter case.","boolean":true},"--whole-word":{"description":"Match whole-word boundaries only.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Appends or updates a single entry; full-array replace is never exposed to the CLI."]}}
+",
+  },
+  "privacy glossary clear": {
+    "help": "exit 0
+teamhub privacy glossary clear [--reason <text>]
+Request Sponsor confirmation (exit 6) to clear all protected Privacy Airlock glossary terms.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub privacy glossary clear --reason "Reset glossary" --json
+",
+    "schema": "exit 0
+{"command":["privacy","glossary","clear"],"description":"Request Sponsor confirmation (exit 6) to clear all protected Privacy Airlock glossary terms.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--reason <text>]"],"arguments":[],"options":{"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "privacy glossary remove": {
+    "help": "exit 0
+teamhub privacy glossary remove <term> [--reason <text>]
+Request Sponsor confirmation (exit 6) to remove one protected term from the Privacy Airlock glossary.
+
+Arguments:
+  <term>  Protected term to remove.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub privacy glossary remove "Project-Atlas" --reason "Project launched" --json
+",
+    "schema": "exit 0
+{"command":["privacy","glossary","remove"],"description":"Request Sponsor confirmation (exit 6) to remove one protected term from the Privacy Airlock glossary.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["term"],"properties":{"term":{"type":"string","minLength":1,"maxLength":256},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<term> [--reason <text>]"],"arguments":["<term>  Protected term to remove."],"options":{"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "privacy policy set": {
+    "help": "exit 0
+teamhub privacy policy set [--mode strict|standard|permissive|off] [--block-categories a,b] [--max-high-risk <n>] [--local-classifier true|false] [--reason <text>]
+Update Privacy Airlock policy; tightening applies immediately while any downgrade requires Sponsor confirmation (exit 6).
+
+Options:
+  --mode <value>  Policy posture: strict, standard, permissive, or off.
+  --block-categories <value>  Comma-separated entity categories to block.
+  --max-high-risk <value>  Maximum high-risk entities allowed before blocking (0-1000).
+  --local-classifier <value>  Enable or disable local classifier: true or false.
+  --reason <value>  Optional short rationale shown on Sponsor confirmation cards if downgraded.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Server compares against the live policy and dynamically escalates any posture downgrade to a Tier C Sponsor confirmation card (exit code 6).
+Examples:
+teamhub privacy policy set --mode strict --json
+teamhub privacy policy set --mode permissive --reason "Local smoke test" --json
+",
+    "schema": "exit 0
+{"command":["privacy","policy","set"],"description":"Update Privacy Airlock policy; tightening applies immediately while any downgrade requires Sponsor confirmation (exit 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["strict","standard","permissive","off"]},"block_categories":{"type":"array","items":{"type":"string"}},"max_high_risk_before_block":{"type":"integer","minimum":0,"maximum":1000},"local_classifier_enabled":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["applied","computer_id","policy"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"policy":{"type":"object","additionalProperties":false,"required":["mode","block_categories","max_high_risk_before_block","local_classifier_enabled"],"properties":{"mode":{"enum":["strict","standard","permissive","off"]},"block_categories":{"type":"array","items":{"type":"string"}},"max_high_risk_before_block":{"type":"integer","minimum":0},"local_classifier_enabled":{"type":"boolean"}}}}},{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}}]},"cli":{"usage":["[--mode strict|standard|permissive|off] [--block-categories a,b] [--max-high-risk <n>] [--local-classifier true|false] [--reason <text>]"],"arguments":[],"options":{"--mode":{"description":"Policy posture: strict, standard, permissive, or off."},"--block-categories":{"description":"Comma-separated entity categories to block."},"--max-high-risk":{"description":"Maximum high-risk entities allowed before blocking (0-1000)."},"--local-classifier":{"description":"Enable or disable local classifier: true or false."},"--reason":{"description":"Optional short rationale shown on Sponsor confirmation cards if downgraded."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Server compares against the live policy and dynamically escalates any posture downgrade to a Tier C Sponsor confirmation card (exit code 6)."]}}
+",
+  },
+  "privacy routing list": {
+    "help": "exit 0
+teamhub privacy routing list [flags]
+List per-task hybrid local/cloud privacy routing policies.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub privacy routing list --json
+",
+    "schema": "exit 0
+{"command":["privacy","routing","list"],"description":"List per-task hybrid local/cloud privacy routing policies.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","routes"],"properties":{"computer_id":{"type":"string"},"routes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["task_kind","tier","latency_budget_ms","min_confidence","max_consecutive_tool_errors","max_schema_retries","require_privacy_airlock_on_cloud"],"properties":{"task_kind":{"enum":["background_memory","wiki_refresh","proactive_shadow","meeting_notes","title_generation","tool_review","interactive_chat","deep_coding","task_delegation"]},"tier":{"enum":["local_only","local_first_escalate","cloud_with_airlock","cloud_direct"]},"latency_budget_ms":{"type":"integer","minimum":0},"min_confidence":{"type":"number","minimum":0,"maximum":1},"max_consecutive_tool_errors":{"type":"integer","minimum":0},"max_schema_retries":{"type":"integer","minimum":0},"require_privacy_airlock_on_cloud":{"type":"boolean"}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "privacy routing set": {
+    "help": "exit 0
+teamhub privacy routing set <task-kind> [--tier local_only|local_first_escalate|cloud_with_airlock|cloud_direct] [--require-airlock true|false] [--reason <text>]
+Update a task kind's hybrid routing tier; any downgrade or disabling cloud airlock requires Sponsor confirmation (exit 6).
+
+Arguments:
+  <task-kind>  One of: background_memory, wiki_refresh, proactive_shadow, meeting_notes, title_generation, tool_review, interactive_chat, deep_coding, task_delegation.
+
+Options:
+  --tier <value>  Routing tier: local_only, local_first_escalate, cloud_with_airlock, or cloud_direct.
+  --require-airlock <value>  Require Privacy Airlock on cloud escalation: true or false.
+  --latency-budget-ms <value>  Optional latency budget in milliseconds (1-3600000).
+  --min-confidence <value>  Optional minimum confidence threshold (0-1).
+  --reason <value>  Optional short rationale shown on Sponsor confirmation cards if downgraded.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires deployment host owner. Tightening toward local with airlock applies immediately; downgrades escalate to Tier C (exit 6).
+Examples:
+teamhub privacy routing set background_memory --tier local_only --json
+",
+    "schema": "exit 0
+{"command":["privacy","routing","set"],"description":"Update a task kind's hybrid routing tier; any downgrade or disabling cloud airlock requires Sponsor confirmation (exit 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["task_kind"],"properties":{"task_kind":{"enum":["background_memory","wiki_refresh","proactive_shadow","meeting_notes","title_generation","tool_review","interactive_chat","deep_coding","task_delegation"]},"tier":{"enum":["local_only","local_first_escalate","cloud_with_airlock","cloud_direct"]},"require_privacy_airlock_on_cloud":{"type":"boolean"},"latency_budget_ms":{"type":"integer","minimum":1,"maximum":3600000},"min_confidence":{"type":"number","minimum":0,"maximum":1},"reason":{"type":"string","maxLength":240}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["applied","computer_id","route"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"route":{"type":"object","additionalProperties":false,"required":["task_kind","tier","latency_budget_ms","min_confidence","max_consecutive_tool_errors","max_schema_retries","require_privacy_airlock_on_cloud"],"properties":{"task_kind":{"enum":["background_memory","wiki_refresh","proactive_shadow","meeting_notes","title_generation","tool_review","interactive_chat","deep_coding","task_delegation"]},"tier":{"enum":["local_only","local_first_escalate","cloud_with_airlock","cloud_direct"]},"latency_budget_ms":{"type":"integer","minimum":0},"min_confidence":{"type":"number","minimum":0,"maximum":1},"max_consecutive_tool_errors":{"type":"integer","minimum":0},"max_schema_retries":{"type":"integer","minimum":0},"require_privacy_airlock_on_cloud":{"type":"boolean"}}}}},{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}}]},"cli":{"usage":["<task-kind> [--tier local_only|local_first_escalate|cloud_with_airlock|cloud_direct] [--require-airlock true|false] [--reason <text>]"],"arguments":["<task-kind>  One of: background_memory, wiki_refresh, proactive_shadow, meeting_notes, title_generation, tool_review, interactive_chat, deep_coding, task_delegation."],"options":{"--tier":{"description":"Routing tier: local_only, local_first_escalate, cloud_with_airlock, or cloud_direct."},"--require-airlock":{"description":"Require Privacy Airlock on cloud escalation: true or false."},"--latency-budget-ms":{"description":"Optional latency budget in milliseconds (1-3600000)."},"--min-confidence":{"description":"Optional minimum confidence threshold (0-1)."},"--reason":{"description":"Optional short rationale shown on Sponsor confirmation cards if downgraded."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires deployment host owner. Tightening toward local with airlock applies immediately; downgrades escalate to Tier C (exit 6)."]}}
+",
+  },
+  "privacy savings get": {
+    "help": "exit 0
+teamhub privacy savings get [flags]
+Read monthly cloud cost savings and local offload ratio from the Privacy Router.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub privacy savings get --json
+",
+    "schema": "exit 0
+{"command":["privacy","savings","get"],"description":"Read monthly cloud cost savings and local offload ratio from the Privacy Router.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","month_key","reference_model_id","month_saved_usd","total_saved_tokens","local_offload_ratio_pct","month_cloud_spent_usd","total_local_calls","total_cloud_calls","total_escalated_calls","pricing_models"],"properties":{"computer_id":{"type":"string"},"month_key":{"type":"string"},"reference_model_id":{"type":"string"},"month_saved_usd":{"type":"number","minimum":0},"total_saved_tokens":{"type":"integer","minimum":0},"local_offload_ratio_pct":{"type":"number","minimum":0,"maximum":100},"month_cloud_spent_usd":{"type":"number","minimum":0},"total_local_calls":{"type":"integer","minimum":0},"total_cloud_calls":{"type":"integer","minimum":0},"total_escalated_calls":{"type":"integer","minimum":0},"pricing_models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["model_id","display_name","input_usd_per_million","output_usd_per_million"],"properties":{"model_id":{"type":"string"},"display_name":{"type":"string"},"input_usd_per_million":{"type":"number","minimum":0},"output_usd_per_million":{"type":"number","minimum":0}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "privacy savings set-reference": {
+    "help": "exit 0
+teamhub privacy savings set-reference <model-id> [flags]
+Set the cloud reference model used to estimate Privacy Router cost savings.
+
+Arguments:
+  <model-id>  Cloud reference model identifier (for example claude-sonnet-4-5).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires AnotherMe running for the deployment host owner.
+Examples:
+teamhub privacy savings set-reference claude-sonnet-4-5 --json
+",
+    "schema": "exit 0
+{"command":["privacy","savings","set-reference"],"description":"Set the cloud reference model used to estimate Privacy Router cost savings.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","month_key","reference_model_id","month_saved_usd","total_saved_tokens","local_offload_ratio_pct","month_cloud_spent_usd","total_local_calls","total_cloud_calls","total_escalated_calls","pricing_models"],"properties":{"computer_id":{"type":"string"},"month_key":{"type":"string"},"reference_model_id":{"type":"string"},"month_saved_usd":{"type":"number","minimum":0},"total_saved_tokens":{"type":"integer","minimum":0},"local_offload_ratio_pct":{"type":"number","minimum":0,"maximum":100},"month_cloud_spent_usd":{"type":"number","minimum":0},"total_local_calls":{"type":"integer","minimum":0},"total_cloud_calls":{"type":"integer","minimum":0},"total_escalated_calls":{"type":"integer","minimum":0},"pricing_models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["model_id","display_name","input_usd_per_million","output_usd_per_million"],"properties":{"model_id":{"type":"string"},"display_name":{"type":"string"},"input_usd_per_million":{"type":"number","minimum":0},"output_usd_per_million":{"type":"number","minimum":0}}}}}},"cli":{"usage":["<model-id> [flags]"],"arguments":["<model-id>  Cloud reference model identifier (for example claude-sonnet-4-5)."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires AnotherMe running for the deployment host owner."]}}
+",
+  },
+  "privacy status": {
+    "help": "exit 0
+teamhub privacy status [flags]
+Read Privacy Airlock status and audit counts without exposing raw protected glossary plaintext.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Never returns raw glossary terms; only reports glossary_count and compact audit totals.
+Examples:
+teamhub privacy status --json
+",
+    "schema": "exit 0
+{"command":["privacy","status"],"description":"Read Privacy Airlock status and audit counts without exposing raw protected glossary plaintext.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","policy","glossary_count","pending_decision_count","session_audit"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"policy":{"type":"object","additionalProperties":false,"required":["mode","block_categories","max_high_risk_before_block","local_classifier_enabled"],"properties":{"mode":{"enum":["strict","standard","permissive","off"]},"block_categories":{"type":"array","items":{"type":"string"}},"max_high_risk_before_block":{"type":"integer","minimum":0},"local_classifier_enabled":{"type":"boolean"}}},"glossary_count":{"type":"integer","minimum":0},"pending_decision_count":{"type":"integer","minimum":0},"session_audit":{"type":"object","additionalProperties":false,"required":["total_requests","pseudonymized_count","blocked_count","allowed_count","total_masked","total_rehydrated"],"properties":{"total_requests":{"type":"integer","minimum":0},"pseudonymized_count":{"type":"integer","minimum":0},"blocked_count":{"type":"integer","minimum":0},"allowed_count":{"type":"integer","minimum":0},"total_masked":{"type":"integer","minimum":0},"total_rehydrated":{"type":"integer","minimum":0}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Never returns raw glossary terms; only reports glossary_count and compact audit totals."]}}
+",
+  },
+  "privacy vault clear": {
+    "help": "exit 0
+teamhub privacy vault clear --session <session-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to purge a session's pseudonym vault.
+
+Options:
+  --session <value>  Session identifier whose pseudonym vault should be purged.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub privacy vault clear --session default --json
+",
+    "schema": "exit 0
+{"command":["privacy","vault","clear"],"description":"Request Sponsor confirmation (exit 6) to purge a session's pseudonym vault.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["session_id"],"properties":{"session_id":{"type":"string","minLength":1,"maxLength":128},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["--session <session-id> [--reason <text>]"],"arguments":[],"options":{"--session":{"description":"Session identifier whose pseudonym vault should be purged."},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
   "proactive act": {
     "help": "exit 0
 teamhub proactive act --rule <rule-id> --source <event-source> --external-id <event-id> [--account <connection-id>] --title "<title>" --brief "<what needs doing>" [--delegate]
@@ -4776,6 +5401,24 @@ LEARN MORE
 {"command":["slack","send"],"description":"Send body text or files to a channel or user, or reply in an existing thread.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"channelName":{"type":"string","minLength":1},"channelId":{"type":"string","minLength":1},"userEmail":{"type":"string","minLength":1},"userId":{"type":"string","minLength":1},"messageUrl":{"type":"string","minLength":1},"threadId":{"type":"string","minLength":1},"content":{"type":"string","minLength":1},"attachments":{"type":"array","items":{"type":"string","minLength":1}},"account":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"anyOf":[{"type":"object","additionalProperties":false,"required":["account","result"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"result":{"type":"object","additionalProperties":true,"required":["action","acknowledged"],"properties":{"action":{"type":"string","minLength":1},"acknowledged":{"const":true}}}}},{"type":"object","additionalProperties":false,"required":["account","result"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"result":{"type":"object","additionalProperties":false,"required":["action","confirmation"],"properties":{"action":{"const":"confirmation_requested"},"confirmation":{"type":"object","additionalProperties":false,"required":["status","interactionId","messageId","roomId"],"properties":{"status":{"const":"pending"},"interactionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1},"roomId":{"type":"string","minLength":1}}}}}}}]},"cli":{"usage":["teamhub slack send [flags]"],"arguments":[],"options":{"--channel-id":{"description":"Conversation ID; skip name discovery."},"--user":{"description":"Full email; read looks up an existing DM, send may create one."},"--user-id":{"description":"User ID; skip email lookup."},"--message-url":{"description":"Slack HTTPS message URL."},"--thread":{"description":"Parent message ID of the thread in that conversation."},"--channel":{"description":"Exact #channel name."},"--content":{"description":"Body text in Markdown."},"--file":{"description":"UTF-8 body file; - reads stdin."},"--attach":{"description":"Local regular file; repeatable; provide a body or at least one attachment.","repeatable":true},"--account":{"description":"Select a connection ID or complete account label; when authorization is missing, an authorization card is shown in the chat."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Body text is sent as Markdown, for example **bold**, _italic_, [link](https://example.com); with --attach it is the files' comment, in Slack mrkdwn.","The external write waits for the sponsor to approve a confirmation card in the chat; TeamHub then runs it and sends you the result, or the denial and its reason.","Help and schema are available offline; TeamHub checks current access at execution time."]}}
 ",
   },
+  "system status": {
+    "help": "exit 0
+teamhub system status [flags]
+Read a single-shot 10-field hardware and local inference telemetry snapshot.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Returns a compact 10-field snapshot (<250 tokens) without opening an SSE stream.
+Examples:
+teamhub system status --json
+",
+    "schema": "exit 0
+{"command":["system","status"],"description":"Read a single-shot 10-field hardware and local inference telemetry snapshot.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","supported","memory_pressure","memory_used_gb","memory_total_gb","disk_free_gb","thermal_state","bottleneck","active_models_count"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"supported":{"type":"boolean"},"memory_pressure":{"enum":["normal","warning","critical","unknown"]},"memory_used_gb":{"type":"number","minimum":0},"memory_total_gb":{"type":"number","minimum":0},"disk_free_gb":{"type":"number","minimum":0},"thermal_state":{"enum":["nominal","fair","serious","critical","unknown"]},"bottleneck":{"enum":["idle","healthy","memory_bw_bound","kv_cache_bound","vram_pressure","thermal_throttled","prefill_compute_bound","unknown"]},"active_models_count":{"type":"integer","minimum":0}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Returns a compact 10-field snapshot (<250 tokens) without opening an SSE stream."]}}
+",
+  },
   "task check": {
     "help": "exit 0
 teamhub task check [flags]
@@ -5339,15 +5982,18 @@ Commands:
   knowledge
   mcp
   message
+  models
   notion
   outlook
   outlook-calendar
   personal-profile
+  privacy
   proactive
   profile
   room
   routine
   slack
+  system
   task
   tracking-items
   video-gen
@@ -5681,7 +6327,7 @@ Arguments:
 Options:
   --domain <value>  Limit matches to one top-level command group (for example docs or image-gen).
   --tier <value>  Limit matches to security tier A, B, or C.
-  --limit <value>  Maximum matches to return, 1-30 (default 8).
+  --limit <value>  Maximum matches to return, 1-30 (default 5).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -6663,6 +7309,297 @@ Each body is one complete message; blank lines do not split messages.
 TeamHub resolves the Sponsor. No recipient lookup or configured Room fallback.
 Bodies do not create structured mentions or upload resources.
 ",
+  "models": "exit 0
+teamhub models status [flags]
+Read a compact (<250 token) overview of active inference source, loaded local models, memory headroom, multimodal readiness, and kit status.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Folds model source, loaded local models, multimodal status, and kit state into one <250-token snapshot.
+Examples:
+teamhub models status --json
+
+teamhub models list [--state active|loaded|downloaded|available|all] [--limit <n>]
+List local models on your bound Computer (defaults to --state active and a 9-field compact projection <400 tokens).
+
+Options:
+  --state <value>  Filter state: active (default), loaded, downloaded, available, or all.
+  --limit <value>  Maximum models to return, 1-100 (default 20).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models list --json
+teamhub models list --state available --limit 10 --json
+
+teamhub models refresh [flags]
+Ask the bound Local Computer to refresh free memory and local model library status.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models refresh --json
+
+teamhub models load <model-id> [--unload-first <id1,id2>] [--force] [--reason <text>]
+Load a downloaded local model; passing --force overrides memory headroom guard and requires Sponsor confirmation (exit 6).
+
+Arguments:
+  <model-id>  Local model ID (for example qwen3-4b:Q4_K_M).
+
+Options:
+  --unload-first <value>  Optional comma-separated model IDs to unload before loading.
+  --force  Override normal memory headroom guard (escalates to Tier C Sponsor confirmation, exit 6).
+  --reason <value>  Optional rationale shown on Sponsor confirmation card when --force is used.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Normal load is Tier B; --force escalates to Tier C models.load.force_memory (exit code 6).
+Examples:
+teamhub models load qwen3-4b:Q4_K_M --json
+teamhub models load qwen3-32b:Q4_K_M --force --reason "Benchmark run" --json
+
+teamhub models unload <model-id> [flags]
+Unload a loaded local model to reclaim host memory.
+
+Arguments:
+  <model-id>  Local model ID to unload.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models unload qwen3-4b:Q4_K_M --json
+
+teamhub models cancel <model-id> [flags]
+Cancel an in-progress local model download or load job.
+
+Arguments:
+  <model-id>  Local model ID whose active job to cancel.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models cancel qwen3-4b:Q4_K_M --json
+
+teamhub models download <model-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to download local model weights onto the bound Computer.
+
+Arguments:
+  <model-id>  Local model ID to download.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models download qwen3-4b:Q4_K_M --reason "Needed for offline work" --json
+
+teamhub models remove <model-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to permanently remove local model weights.
+
+Arguments:
+  <model-id>  Local model ID to remove.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Irreversible deletion; requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models remove qwen3-4b:Q4_K_M --reason "Free disk space" --json
+
+teamhub models mirror get [flags]
+Read the Local Computer's model download mirror preference and detected region.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models mirror get --json
+
+teamhub models mirror set <auto|cn|global> [flags]
+Set the Local Computer's model download mirror preference (auto, cn, or global).
+
+Arguments:
+  <preference>  One of auto, cn, or global.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models mirror set cn --json
+
+teamhub models mirror redetect [flags]
+Clear the automatic download mirror cache and re-probe the fastest region.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models mirror redetect --json
+
+teamhub models kit status [flags]
+Read the decoupled localmodels runtime kit update status on your bound Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models kit status --json
+
+teamhub models kit apply [--channel stable|beta] [--force-retry] [--reason <text>]
+Request Sponsor confirmation (exit 6) to apply a decoupled localmodels runtime kit update.
+
+Options:
+  --channel <value>  Optional update channel: stable or beta.
+  --force-retry  Force retrying a previously failed kit update.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models kit apply --channel stable --json
+
+teamhub models switch --mode local|subscription|byok [--runtime <rt>] [--local-model-id <id>] [--model-id <id>] [--force-terminate] [--reason <text>]
+Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).
+
+Options:
+  --mode <value>  Target model source mode: local, subscription, or byok.
+  --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes).
+  --local-model-id <value>  Target local model ID when --mode local.
+  --model-id <value>  Optional model ID override when --mode byok (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
+  --force-terminate  Terminate active Agent runs during the switch.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models switch --mode subscription --runtime claude --json
+teamhub models switch --mode local --local-model-id qwen3-4b:Q4_K_M --json
+
+teamhub models byok list [flags]
+List models served by the Computer's already-saved BYOK endpoint (never accepts plaintext API keys).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key.
+Examples:
+teamhub models byok list --json
+
+teamhub models byok test [--model-id <id>]
+Test connectivity to the Computer's already-saved BYOK endpoint without passing plaintext API keys.
+
+Options:
+  --model-id <value>  Optional model ID to probe against the saved BYOK endpoint.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Probes only the saved BYOK source after SSRF/DNS-rebinding checks; --api-key is strictly prohibited.
+Examples:
+teamhub models byok test --json
+teamhub models byok test --model-id gpt-4.1-mini --json
+
+teamhub models magpie status [--force]
+Read sanitized Magpie local gateway status and active takeover state.
+
+Options:
+  --force  Force a fresh gateway probe on the Computer.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models magpie status --json
+
+teamhub models magpie models [flags]
+List models currently served by the Magpie local gateway.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models magpie models --json
+
+teamhub models magpie takeover [--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy strict_local|escalate_cloud|airlock_cloud] [--default-model-id <id>] [--set-pi-default] [--reason <text>]
+Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.
+
+Options:
+  --runtimes <value>  Comma-separated runtimes to take over.
+  --port <value>  Gateway port (1024-65535).
+  --fallback-policy <value>  Fallback policy: strict_local, escalate_cloud, or airlock_cloud.
+  --default-model-id <value>  Default model ID served by Magpie gateway.
+  --set-pi-default  Also point built-in Pi runtime to Magpie.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models magpie takeover --runtimes claude,codex --fallback-policy airlock_cloud --json
+
+teamhub models magpie restore [--reason <text>]
+Request Sponsor confirmation (exit 6) to restore runtime configs after Magpie gateway takeover.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models magpie restore --json
+",
   "notion": "exit 0
 notion common operations.
 
@@ -6768,6 +7705,162 @@ Run personal-profile show first, edit its profile JSON, write the complete docum
 Set kind ("employment" or "education") on every background.timeline entry, including entries kept from an older baseline. Keep only formal employment positions and education: fold notable papers or projects into the parent employer details and omit conference reviewing or submissions.
 TeamHub validates the document and renders its Markdown; profile_document_invalid and profile_module_empty name the rejected field.
 A profile_revision_conflict means the Profile changed since you read it: show it again, merge, and write again.
+",
+  "privacy": "exit 0
+teamhub privacy status [flags]
+Read Privacy Airlock status and audit counts without exposing raw protected glossary plaintext.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Never returns raw glossary terms; only reports glossary_count and compact audit totals.
+Examples:
+teamhub privacy status --json
+
+teamhub privacy savings get [flags]
+Read monthly cloud cost savings and local offload ratio from the Privacy Router.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub privacy savings get --json
+
+teamhub privacy savings set-reference <model-id> [flags]
+Set the cloud reference model used to estimate Privacy Router cost savings.
+
+Arguments:
+  <model-id>  Cloud reference model identifier (for example claude-sonnet-4-5).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires AnotherMe running for the deployment host owner.
+Examples:
+teamhub privacy savings set-reference claude-sonnet-4-5 --json
+
+teamhub privacy policy set [--mode strict|standard|permissive|off] [--block-categories a,b] [--max-high-risk <n>] [--local-classifier true|false] [--reason <text>]
+Update Privacy Airlock policy; tightening applies immediately while any downgrade requires Sponsor confirmation (exit 6).
+
+Options:
+  --mode <value>  Policy posture: strict, standard, permissive, or off.
+  --block-categories <value>  Comma-separated entity categories to block.
+  --max-high-risk <value>  Maximum high-risk entities allowed before blocking (0-1000).
+  --local-classifier <value>  Enable or disable local classifier: true or false.
+  --reason <value>  Optional short rationale shown on Sponsor confirmation cards if downgraded.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Server compares against the live policy and dynamically escalates any posture downgrade to a Tier C Sponsor confirmation card (exit code 6).
+Examples:
+teamhub privacy policy set --mode strict --json
+teamhub privacy policy set --mode permissive --reason "Local smoke test" --json
+
+teamhub privacy routing list [flags]
+List per-task hybrid local/cloud privacy routing policies.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub privacy routing list --json
+
+teamhub privacy routing set <task-kind> [--tier local_only|local_first_escalate|cloud_with_airlock|cloud_direct] [--require-airlock true|false] [--reason <text>]
+Update a task kind's hybrid routing tier; any downgrade or disabling cloud airlock requires Sponsor confirmation (exit 6).
+
+Arguments:
+  <task-kind>  One of: background_memory, wiki_refresh, proactive_shadow, meeting_notes, title_generation, tool_review, interactive_chat, deep_coding, task_delegation.
+
+Options:
+  --tier <value>  Routing tier: local_only, local_first_escalate, cloud_with_airlock, or cloud_direct.
+  --require-airlock <value>  Require Privacy Airlock on cloud escalation: true or false.
+  --latency-budget-ms <value>  Optional latency budget in milliseconds (1-3600000).
+  --min-confidence <value>  Optional minimum confidence threshold (0-1).
+  --reason <value>  Optional short rationale shown on Sponsor confirmation cards if downgraded.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires deployment host owner. Tightening toward local with airlock applies immediately; downgrades escalate to Tier C (exit 6).
+Examples:
+teamhub privacy routing set background_memory --tier local_only --json
+
+teamhub privacy glossary add <term> --category <category> [--case-sensitive] [--whole-word]
+Add or update one protected term in the Privacy Airlock glossary (never replaces the full glossary).
+
+Arguments:
+  <term>  Protected term to mask before cloud escalation.
+
+Options:
+  --category <value>  Entity category token (for example project_code or pii).
+  --case-sensitive  Match exact letter case.
+  --whole-word  Match whole-word boundaries only.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Appends or updates a single entry; full-array replace is never exposed to the CLI.
+Examples:
+teamhub privacy glossary add "Project-Atlas" --category project_code --json
+
+teamhub privacy glossary remove <term> [--reason <text>]
+Request Sponsor confirmation (exit 6) to remove one protected term from the Privacy Airlock glossary.
+
+Arguments:
+  <term>  Protected term to remove.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub privacy glossary remove "Project-Atlas" --reason "Project launched" --json
+
+teamhub privacy glossary clear [--reason <text>]
+Request Sponsor confirmation (exit 6) to clear all protected Privacy Airlock glossary terms.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub privacy glossary clear --reason "Reset glossary" --json
+
+teamhub privacy vault clear --session <session-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to purge a session's pseudonym vault.
+
+Options:
+  --session <value>  Session identifier whose pseudonym vault should be purged.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub privacy vault clear --session default --json
 ",
   "proactive": "exit 0
 teamhub proactive shadow-divergence --rule <rule-id> --matter "<matter>" --would <notify|track|silent> --took <notify|track|silent>
@@ -7117,6 +8210,19 @@ INHERITED FLAGS
 
 EXAMPLES
   teamhub slack channels --help
+",
+  "system": "exit 0
+teamhub system status [flags]
+Read a single-shot 10-field hardware and local inference telemetry snapshot.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Returns a compact 10-field snapshot (<250 tokens) without opening an SSE stream.
+Examples:
+teamhub system status --json
 ",
   "task": "exit 0
 teamhub task create [flags]

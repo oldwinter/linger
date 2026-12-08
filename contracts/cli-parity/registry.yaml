@@ -2,7 +2,7 @@
 # Every public OpenAPI operation in contracts/openapi/teamhub-public/teamhub-api.openapi.yaml
 # must be classified here as mapped, planned (ratchet: only decreases), or exempt (closed enum).
 schema_version: 1
-planned_max_count: 63
+planned_max_count: 43
 exemption_reasons:
   - human_decider_only
   - human_auth_or_credentials
@@ -292,7 +292,8 @@ operations:
     domain: auth
     status: exempt
     exemption_reason: human_auth_or_credentials
-    notes: Human authentication, session, or account credential lifecycle.
+    hard_deny: true
+    notes: "Hard DENY: Human account password change must never be exposed to Agent API or CLI."
   - method: POST
     path: /v0/auth/login
     operation_id: login
@@ -686,14 +687,16 @@ operations:
     domain: apps
     status: exempt
     exemption_reason: human_auth_or_credentials
-    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+    hard_deny: true
+    notes: "Hard DENY: Human Agent connector grant inspection must never be self-administered by Agents."
   - method: PUT
     path: /v0/external-connections/{externalConnectionId}/agent-grants/{agentActorId}
     operation_id: setExternalConnectionAgentAccess
     domain: apps
     status: exempt
     exemption_reason: human_auth_or_credentials
-    notes: Human OAuth, API key entry, connection revocation, or Agent access grant administration.
+    hard_deny: true
+    notes: "Hard DENY: Human Agent connector grant mutation must never be self-authorized by Agents."
   - method: PUT
     path: /v0/external-connections/{externalConnectionId}/auto-reminders
     operation_id: setExternalConnectionAutoReminders
@@ -782,21 +785,21 @@ operations:
     operation_id: startLocalArenaBattle
     domain: jury
     status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: "Duplicate local-arena battles surface retired in LF-04 (PR #553)."
+    exemption_reason: ui_workflow_only
+    notes: "Interactive Local Arena side-by-side battle UI workflow; excluded from CLI."
   - method: POST
     path: /v0/local-arena/battles/{battleId}/vote
     operation_id: voteLocalArenaBattle
     domain: jury
     status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: "Duplicate local-arena battle voting retired in LF-04 (PR #553)."
+    exemption_reason: ui_workflow_only
+    notes: "Interactive Local Arena human battle voting UI workflow; excluded from CLI."
   - method: POST
     path: /v0/local-arena/debates
     operation_id: runLocalArenaDebate
     domain: jury
     status: planned
-    wave: wave-1a
+    wave: wave-1b
     tier: B
     planned_cli: jury run
     notes: Defaults to <700-token verdict_card; full transcript requires --include-transcript.
@@ -805,7 +808,7 @@ operations:
     operation_id: getLocalArenaGuard
     domain: jury
     status: planned
-    wave: wave-1a
+    wave: wave-1b
     tier: A
     planned_cli: jury guard
   - method: GET
@@ -813,36 +816,36 @@ operations:
     operation_id: getLocalArenaScoreboard
     domain: jury
     status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: "Duplicate local-arena scoreboard retired in LF-04 (PR #553)."
+    exemption_reason: ui_workflow_only
+    notes: "Interactive Local Arena scoreboard display UI workflow; excluded from CLI."
   - method: GET
     path: /v0/local-arena/self-refine/proposals
     operation_id: listLocalArenaSelfRefineProposals
     domain: jury
     status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: "Duplicate local-arena self-refine surface retired in LF-04 (PR #553)."
+    exemption_reason: ui_workflow_only
+    notes: "Interactive Local Arena self-refine review UI workflow; excluded from CLI."
   - method: POST
     path: /v0/local-arena/self-refine/proposals/{proposalId}/accept
     operation_id: acceptLocalArenaSelfRefineProposal
     domain: jury
     status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: "Duplicate local-arena self-refine accept retired in LF-04 (PR #553)."
+    exemption_reason: ui_workflow_only
+    notes: "Interactive Local Arena self-refine accept UI workflow; excluded from CLI."
   - method: POST
     path: /v0/local-arena/self-refine/proposals/{proposalId}/dismiss
     operation_id: dismissLocalArenaSelfRefineProposal
     domain: jury
     status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: "Duplicate local-arena self-refine dismiss retired in LF-04 (PR #553)."
+    exemption_reason: ui_workflow_only
+    notes: "Interactive Local Arena self-refine dismiss UI workflow; excluded from CLI."
   - method: POST
     path: /v0/local-arena/self-refine/run
     operation_id: runLocalArenaSelfRefine
     domain: jury
     status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: "Duplicate local-arena self-refine run retired in LF-04 (PR #553)."
+    exemption_reason: ui_workflow_only
+    notes: "Interactive Local Arena self-refine run UI workflow; excluded from CLI."
   - method: GET
     path: /v0/local-benchmarks/leaderboard
     operation_id: getLocalBenchmarkLeaderboard
@@ -1031,7 +1034,8 @@ operations:
     domain: mobile
     status: exempt
     exemption_reason: human_device_pairing
-    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+    hard_deny: true
+    notes: "Hard DENY: Human phone pairing approval must never be exposed to Agent API or CLI."
   - method: GET
     path: /v0/mobile/relays
     operation_id: listMobileRelayNodes
@@ -1184,7 +1188,7 @@ operations:
     operation_id: postRoomJuryVerdict
     domain: jury
     status: planned
-    wave: wave-1a
+    wave: wave-1b
     tier: B
     planned_cli: jury post
   - method: GET
@@ -2198,96 +2202,132 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway
     operation_id: getLocalComputerLocalGateway
     domain: models
-    status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - models
+      - magpie
+      - status
+    server_action: models_magpie_status
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/models
     operation_id: listLocalComputerLocalGatewayModels
     domain: models
-    status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - models
+      - magpie
+      - models
+    server_action: models_magpie_models
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/restore
     operation_id: restoreLocalComputerLocalGateway
     domain: models
-    status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - magpie
+      - restore
+    server_action: models_magpie_restore
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway/takeover
     operation_id: takeoverLocalComputerLocalGateway
     domain: models
-    status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes: Magpie M1-B local-gateway backend contract (PR #545); UI/CLI follow in M2.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - magpie
+      - takeover
+    server_action: models_magpie_takeover
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models
     operation_id: getLocalComputerModels
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: models list
+    mapped_cli:
+      - models
+      - list
+    server_action: models_list
     notes: Defaults to --state active and 9-field projection (<400 tokens).
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models
     operation_id: refreshLocalComputerModels
     domain: models
-    status: planned
-    wave: wave-1a
-    tier: A
-    planned_cli: models status
-    notes: Merged <250-token golden overview for 24GB small models.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - models
+      - refresh
+    server_action: models_refresh
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/download-source
     operation_id: getLocalComputerDownloadSource
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: models source get
+    mapped_cli:
+      - models
+      - mirror
+      - get
+    server_action: models_mirror_get
   - method: PUT
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/download-source
     operation_id: setLocalComputerDownloadSource
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: B
-    planned_cli: models source set
+    mapped_cli:
+      - models
+      - mirror
+      - set
+    server_action: models_mirror_set
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/download-source/redetect
     operation_id: redetectLocalComputerDownloadSource
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: B
-    planned_cli: models source redetect
+    mapped_cli:
+      - models
+      - mirror
+      - redetect
+    server_action: models_mirror_redetect
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/kit-update
     operation_id: getLocalComputerModelsKitUpdate
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: models kit status
+    mapped_cli:
+      - models
+      - kit
+      - status
+    server_action: models_kit_status
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/kit-update/actions
     operation_id: actOnLocalComputerModelsKitUpdate
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: C
-    planned_cli: models kit apply
+    mapped_cli:
+      - models
+      - kit
+      - apply
+    server_action: models_kit_apply
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status
     operation_id: getLocalComputerMultimodalStatus
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: models status
+    mapped_cli:
+      - models
+      - status
+    server_action: models_status
     notes:
       Folded into models status summary; local image/video generation reuses image-gen/video-gen
       --provider local.
@@ -2295,11 +2335,15 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions
     operation_id: actOnLocalComputerModel
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: C
-    planned_cli: models action
-    notes: Download/remove and --force memory-guard override require Tier C confirmation card.
+    mapped_cli:
+      - models
+      - download
+    server_action: models_download
+    notes:
+      Flattened into models download|remove (Tier C), models load (Tier B; --force escalates to
+      Tier C models.load.force_memory), and models unload|cancel (Tier B).
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech
     operation_id: getLocalComputerSpeech
@@ -2361,34 +2405,44 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
     operation_id: getLocalComputerModelSource
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: models source status
+    mapped_cli:
+      - models
+      - status
+    server_action: models_status
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
     operation_id: switchLocalComputerModelSource
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: C
-    planned_cli: models source switch
+    mapped_cli:
+      - models
+      - switch
+    server_action: models_source_switch
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source/models
     operation_id: listLocalComputerByokModels
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: models byok list
+    mapped_cli:
+      - models
+      - byok
+      - list
+    server_action: models_byok_list
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source/test
     operation_id: testLocalComputerModelSource
     domain: models
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: models source test
+    mapped_cli:
+      - models
+      - byok
+      - test
+    server_action: models_byok_test
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/permissions
     operation_id: getLocalComputerPermissions
@@ -2415,10 +2469,12 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router
     operation_id: getPrivacyRouterOverview
     domain: privacy
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: privacy status
+    mapped_cli:
+      - privacy
+      - status
+    server_action: privacy_status
     notes: Default suppresses raw glossary plaintext and returns glossary_count only.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}
@@ -2434,30 +2490,39 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary
     operation_id: updatePrivacyRouterGlossary
     domain: privacy
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: C
-    planned_cli: privacy glossary add
+    mapped_cli:
+      - privacy
+      - glossary
+      - remove
+    server_action: privacy_glossary_remove
     notes:
-      Never expose full-array replace to CLI; split into privacy glossary add (Tier B) and
-      remove/clear (Tier C).
+      Never exposes full-array replace to CLI; split into privacy glossary add (Tier B) and
+      privacy glossary remove|clear (Tier C).
   - method: PATCH
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/policy
     operation_id: updatePrivacyRouterPolicy
     domain: privacy
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: C
-    planned_cli: privacy policy set
+    mapped_cli:
+      - privacy
+      - policy
+      - set
+    server_action: privacy_policy_set
     notes: Any posture downgrade requires server-side Tier C cli_action_confirmation card.
   - method: PATCH
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/routing/{taskKind}
     operation_id: updateHybridRoutingPolicy
     domain: privacy
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: C
-    planned_cli: privacy routing set
+    mapped_cli:
+      - privacy
+      - routing
+      - set
+    server_action: privacy_routing_set
     notes:
       Aligns to 4-tier enum; tightening toward local with airlock is Tier B, any downgrade or
       airlock-off dynamically escalates to Tier C.
@@ -2465,18 +2530,24 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model
     operation_id: setSavingsReferenceModel
     domain: privacy
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: B
-    planned_cli: privacy savings set-reference
+    mapped_cli:
+      - privacy
+      - savings
+      - set-reference
+    server_action: privacy_savings_set_reference
   - method: DELETE
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/sessions/{sessionId}/vault
     operation_id: purgePrivacyRouterSessionVault
     domain: privacy
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: C
-    planned_cli: privacy vault clear
+    mapped_cli:
+      - privacy
+      - vault
+      - clear
+    server_action: privacy_vault_clear
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans
     operation_id: scanLocalSkills
@@ -2554,10 +2625,12 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry
     operation_id: getLocalComputerSystemTelemetry
     domain: system
-    status: planned
-    wave: wave-1a
+    status: mapped
     tier: A
-    planned_cli: system status
+    mapped_cli:
+      - system
+      - status
+    server_action: system_status
     notes: Single snapshot 10-field projection (<250 tokens).
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/stream
@@ -2676,7 +2749,8 @@ operations:
     domain: proactive
     status: exempt
     exemption_reason: human_auth_or_credentials
-    notes: Human-governed proactive mandate rules; Agents cannot self-authorize or modify mandates.
+    hard_deny: true
+    notes: "Hard DENY: Human-governed proactive mandate authorization must never be self-modified by Agents."
   - method: PUT
     path: /v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/pin
     operation_id: updateProactiveRulePin

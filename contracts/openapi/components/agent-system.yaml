@@ -1,0 +1,76 @@
+components:
+  schemas:
+    AgentSystemStatusResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Single-shot 10-field hardware and inference snapshot (<250 tokens).
+      required:
+        - computer_id
+        - online
+        - supported
+        - memory_pressure
+        - memory_used_gb
+        - memory_total_gb
+        - disk_free_gb
+        - thermal_state
+        - bottleneck
+        - active_models_count
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        memory_pressure:
+          type: string
+          enum: [normal, warning, critical, unknown]
+          x-enum-varnames:
+            - AgentSystemMemoryPressureNormal
+            - AgentSystemMemoryPressureWarning
+            - AgentSystemMemoryPressureCritical
+            - AgentSystemMemoryPressureUnknown
+        memory_used_gb:
+          type: number
+          minimum: 0
+        memory_total_gb:
+          type: number
+          minimum: 0
+        disk_free_gb:
+          type: number
+          minimum: 0
+        thermal_state:
+          type: string
+          enum: [nominal, fair, serious, critical, unknown]
+          x-enum-varnames:
+            - AgentSystemThermalStateNominal
+            - AgentSystemThermalStateFair
+            - AgentSystemThermalStateSerious
+            - AgentSystemThermalStateCritical
+            - AgentSystemThermalStateUnknown
+        bottleneck:
+          type: string
+          enum:
+            - idle
+            - healthy
+            - memory_bw_bound
+            - kv_cache_bound
+            - vram_pressure
+            - thermal_throttled
+            - prefill_compute_bound
+            - unknown
+          x-enum-varnames:
+            - AgentSystemBottleneckIdle
+            - AgentSystemBottleneckHealthy
+            - AgentSystemBottleneckMemoryBwBound
+            - AgentSystemBottleneckKvCacheBound
+            - AgentSystemBottleneckVramPressure
+            - AgentSystemBottleneckThermalThrottled
+            - AgentSystemBottleneckPrefillComputeBound
+            - AgentSystemBottleneckUnknown
+        active_models_count:
+          type: integer
+          minimum: 0

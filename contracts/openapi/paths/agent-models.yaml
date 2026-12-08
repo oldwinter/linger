@@ -1,0 +1,672 @@
+status:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentModelsStatus
+    summary: Read compact (<250 token) model source, local LLM, multimodal, and kit overview.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Golden model status overview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsStatusResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+list:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentModels
+    summary: List local models with default --state active 9-field compact projection (<400 tokens).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    parameters:
+      - name: state
+        in: query
+        required: false
+        schema:
+          $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsListStateFilter"
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Compact local models list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+refresh:
+  post:
+    tags: [Agent Business API]
+    operationId: refreshAgentModels
+    summary: Ask the bound Local Computer to refresh its local model library snapshot.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsRefreshRequest"
+    responses:
+      "200":
+        description: Refresh accepted by Local Computer.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsRefreshResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+load:
+  post:
+    tags: [Agent Business API]
+    operationId: loadAgentModel
+    summary: Load a downloaded local model; --force memory override requires Sponsor confirmation.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsLoadRequest"
+    responses:
+      "200":
+        description: Load accepted or pending Sponsor confirmation receipt when force=true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsLoadResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+unload:
+  post:
+    tags: [Agent Business API]
+    operationId: unloadAgentModel
+    summary: Unload a loaded local model to reclaim memory.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsSimpleActionRequest"
+    responses:
+      "200":
+        description: Unload accepted.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsActionAppliedResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+cancel:
+  post:
+    tags: [Agent Business API]
+    operationId: cancelAgentModelJob
+    summary: Cancel an in-progress local model download or load job.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsSimpleActionRequest"
+    responses:
+      "200":
+        description: Cancel accepted.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsActionAppliedResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+download:
+  post:
+    tags: [Agent Business API]
+    operationId: downloadAgentModel
+    summary: Request Sponsor confirmation to download local model weights.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsConfirmActionRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+remove:
+  post:
+    tags: [Agent Business API]
+    operationId: removeAgentModel
+    summary: Request Sponsor confirmation to permanently remove local model weights.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsConfirmActionRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+mirror:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentModelsMirror
+    summary: Read the Local Computer's model download mirror preference and detected region.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Model download mirror state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMirrorResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  put:
+    tags: [Agent Business API]
+    operationId: setAgentModelsMirror
+    summary: Set the Local Computer's model download mirror preference (auto, cn, or global).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMirrorSetRequest"
+    responses:
+      "200":
+        description: Updated model download mirror state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMirrorResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+mirrorRedetect:
+  post:
+    tags: [Agent Business API]
+    operationId: redetectAgentModelsMirror
+    summary: Clear the automatic download mirror cache and redetect the best region.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMirrorRedetectRequest"
+    responses:
+      "200":
+        description: Redetected model download mirror state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMirrorResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+kitStatus:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentModelsKitStatus
+    summary: Read the decoupled localmodels runtime kit update status.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Compact kit update status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsKitStatusResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+kitApply:
+  post:
+    tags: [Agent Business API]
+    operationId: applyAgentModelsKitUpdate
+    summary: Request Sponsor confirmation to apply a localmodels runtime kit update.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsKitApplyRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+switch:
+  post:
+    tags: [Agent Business API]
+    operationId: switchAgentModelSource
+    summary: Request Sponsor confirmation to switch the Local Computer's model inference source.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsSwitchRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+byokList:
+  post:
+    tags: [Agent Business API]
+    operationId: listAgentByokModels
+    summary: List models served by the Computer's saved BYOK endpoint after SSRF validation.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsByokListRequest"
+    responses:
+      "200":
+        description: Models reported by the saved BYOK endpoint.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsByokListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+byokTest:
+  post:
+    tags: [Agent Business API]
+    operationId: testAgentByokModelSource
+    summary: Probe the Computer's saved BYOK endpoint after SSRF validation without passing plaintext keys.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsByokTestRequest"
+    responses:
+      "200":
+        description: Probe outcome for the saved BYOK endpoint.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsByokTestResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+magpieStatus:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentMagpieStatus
+    summary: Read compact sanitized Magpie local gateway status.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    parameters:
+      - name: force
+        in: query
+        required: false
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Sanitized Magpie local gateway status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMagpieStatusResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+magpieModels:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentMagpieModels
+    summary: List models exposed by the Magpie local gateway.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Compact Magpie gateway model list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMagpieModelsResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+magpieTakeover:
+  post:
+    tags: [Agent Business API]
+    operationId: takeoverAgentMagpieGateway
+    summary: Request Sponsor confirmation for Magpie local gateway runtime takeover.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMagpieTakeoverRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+magpieRestore:
+  post:
+    tags: [Agent Business API]
+    operationId: restoreAgentMagpieGateway
+    summary: Request Sponsor confirmation to restore runtime configs after Magpie takeover.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMagpieRestoreRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

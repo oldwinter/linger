@@ -16,8 +16,23 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 95 {
-		t.Fatalf("expected all 95 pre-Wave-0 actions in policy table, got %d", len(all))
+	if len(all) != 127 {
+		t.Fatalf("expected 127 actions (95 legacy + 32 Wave 1A) in policy table, got %d", len(all))
+	}
+	for _, w1aByok := range []string{"models_byok_list", "models_byok_test"} {
+		policy, ok := LookupActionPolicy(w1aByok)
+		if !ok {
+			t.Fatalf("missing Wave 1A BYOK action %q", w1aByok)
+		}
+		if policy.Tier != ActionTierA || policy.ExternalNonOwnerAllowed || policy.ReadOnlySweepAllowed ||
+			policy.TaskContextAllowed || policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
+			t.Fatalf("unexpected BYOK action policy for %q: %+v", w1aByok, policy)
+		}
+	}
+	for _, forbidden := range []string{"submit_privacy_router_decision", "answer_decision"} {
+		if _, ok := LookupActionPolicy(forbidden); ok {
+			t.Fatalf("Hard DENY action %q must never exist in actionPolicyTable", forbidden)
+		}
 	}
 	for _, wikiAction := range []string{"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export"} {
 		policy, ok := LookupActionPolicy(wikiAction)

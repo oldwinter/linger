@@ -257,6 +257,21 @@ func (e AgentCLIFileRole) Valid() bool {
 	}
 }
 
+// Defines values for AgentCliPendingConfirmationResponseStatus.
+const (
+	AgentCliPendingConfirmationStatusPendingConfirmation AgentCliPendingConfirmationResponseStatus = "pending_confirmation"
+)
+
+// Valid indicates whether the value is a known member of the AgentCliPendingConfirmationResponseStatus enum.
+func (e AgentCliPendingConfirmationResponseStatus) Valid() bool {
+	switch e {
+	case AgentCliPendingConfirmationStatusPendingConfirmation:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentContextMemberAgentType.
 const (
 	Anotherme AgentContextMemberAgentType = "anotherme"
@@ -719,6 +734,189 @@ func (e AgentMessageTreeResourceStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentModelsKitChannel.
+const (
+	AgentModelsKitChannelBeta   AgentModelsKitChannel = "beta"
+	AgentModelsKitChannelStable AgentModelsKitChannel = "stable"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsKitChannel enum.
+func (e AgentModelsKitChannel) Valid() bool {
+	switch e {
+	case AgentModelsKitChannelBeta:
+		return true
+	case AgentModelsKitChannelStable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsListStateFilter.
+const (
+	AgentModelsListStateFilterActive     AgentModelsListStateFilter = "active"
+	AgentModelsListStateFilterAll        AgentModelsListStateFilter = "all"
+	AgentModelsListStateFilterAvailable  AgentModelsListStateFilter = "available"
+	AgentModelsListStateFilterDownloaded AgentModelsListStateFilter = "downloaded"
+	AgentModelsListStateFilterLoaded     AgentModelsListStateFilter = "loaded"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsListStateFilter enum.
+func (e AgentModelsListStateFilter) Valid() bool {
+	switch e {
+	case AgentModelsListStateFilterActive:
+		return true
+	case AgentModelsListStateFilterAll:
+		return true
+	case AgentModelsListStateFilterAvailable:
+		return true
+	case AgentModelsListStateFilterDownloaded:
+		return true
+	case AgentModelsListStateFilterLoaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsMagpieTakeoverRequestFallbackPolicy.
+const (
+	AgentModelsMagpieFallbackAirlockCloud  AgentModelsMagpieTakeoverRequestFallbackPolicy = "airlock_cloud"
+	AgentModelsMagpieFallbackEscalateCloud AgentModelsMagpieTakeoverRequestFallbackPolicy = "escalate_cloud"
+	AgentModelsMagpieFallbackStrictLocal   AgentModelsMagpieTakeoverRequestFallbackPolicy = "strict_local"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsMagpieTakeoverRequestFallbackPolicy enum.
+func (e AgentModelsMagpieTakeoverRequestFallbackPolicy) Valid() bool {
+	switch e {
+	case AgentModelsMagpieFallbackAirlockCloud:
+		return true
+	case AgentModelsMagpieFallbackEscalateCloud:
+		return true
+	case AgentModelsMagpieFallbackStrictLocal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsMirrorPreference.
+const (
+	AgentModelsMirrorPreferenceAuto   AgentModelsMirrorPreference = "auto"
+	AgentModelsMirrorPreferenceCn     AgentModelsMirrorPreference = "cn"
+	AgentModelsMirrorPreferenceGlobal AgentModelsMirrorPreference = "global"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsMirrorPreference enum.
+func (e AgentModelsMirrorPreference) Valid() bool {
+	switch e {
+	case AgentModelsMirrorPreferenceAuto:
+		return true
+	case AgentModelsMirrorPreferenceCn:
+		return true
+	case AgentModelsMirrorPreferenceGlobal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsRefreshResponseAction.
+const (
+	AgentModelsRefreshActionRefresh AgentModelsRefreshResponseAction = "refresh"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsRefreshResponseAction enum.
+func (e AgentModelsRefreshResponseAction) Valid() bool {
+	switch e {
+	case AgentModelsRefreshActionRefresh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsRuntime.
+const (
+	AgentModelsRuntimeAntigravity AgentModelsRuntime = "antigravity"
+	AgentModelsRuntimeClaude      AgentModelsRuntime = "claude"
+	AgentModelsRuntimeCodex       AgentModelsRuntime = "codex"
+	AgentModelsRuntimeCursor      AgentModelsRuntime = "cursor"
+	AgentModelsRuntimeGemini      AgentModelsRuntime = "gemini"
+	AgentModelsRuntimeHermes      AgentModelsRuntime = "hermes"
+	AgentModelsRuntimeOpencode    AgentModelsRuntime = "opencode"
+	AgentModelsRuntimePi          AgentModelsRuntime = "pi"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsRuntime enum.
+func (e AgentModelsRuntime) Valid() bool {
+	switch e {
+	case AgentModelsRuntimeAntigravity:
+		return true
+	case AgentModelsRuntimeClaude:
+		return true
+	case AgentModelsRuntimeCodex:
+		return true
+	case AgentModelsRuntimeCursor:
+		return true
+	case AgentModelsRuntimeGemini:
+		return true
+	case AgentModelsRuntimeHermes:
+		return true
+	case AgentModelsRuntimeOpencode:
+		return true
+	case AgentModelsRuntimePi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsSourceMode.
+const (
+	AgentModelsSourceModeByok         AgentModelsSourceMode = "byok"
+	AgentModelsSourceModeLocal        AgentModelsSourceMode = "local"
+	AgentModelsSourceModeSubscription AgentModelsSourceMode = "subscription"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsSourceMode enum.
+func (e AgentModelsSourceMode) Valid() bool {
+	switch e {
+	case AgentModelsSourceModeByok:
+		return true
+	case AgentModelsSourceModeLocal:
+		return true
+	case AgentModelsSourceModeSubscription:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsStatusResponseMode.
+const (
+	AgentModelsStatusModeByok         AgentModelsStatusResponseMode = "byok"
+	AgentModelsStatusModeLocal        AgentModelsStatusResponseMode = "local"
+	AgentModelsStatusModeSubscription AgentModelsStatusResponseMode = "subscription"
+	AgentModelsStatusModeUnknown      AgentModelsStatusResponseMode = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsStatusResponseMode enum.
+func (e AgentModelsStatusResponseMode) Valid() bool {
+	switch e {
+	case AgentModelsStatusModeByok:
+		return true
+	case AgentModelsStatusModeLocal:
+		return true
+	case AgentModelsStatusModeSubscription:
+		return true
+	case AgentModelsStatusModeUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentPackagePlanItemKind.
 const (
 	AgentPackagePlanItemKindAgent     AgentPackagePlanItemKind = "agent"
@@ -782,6 +980,93 @@ func (e AgentPresentationSequencePause) Valid() bool {
 	case Natural:
 		return true
 	case None:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPrivacyPolicyMode.
+const (
+	AgentPrivacyPolicyModeOff        AgentPrivacyPolicyMode = "off"
+	AgentPrivacyPolicyModePermissive AgentPrivacyPolicyMode = "permissive"
+	AgentPrivacyPolicyModeStandard   AgentPrivacyPolicyMode = "standard"
+	AgentPrivacyPolicyModeStrict     AgentPrivacyPolicyMode = "strict"
+)
+
+// Valid indicates whether the value is a known member of the AgentPrivacyPolicyMode enum.
+func (e AgentPrivacyPolicyMode) Valid() bool {
+	switch e {
+	case AgentPrivacyPolicyModeOff:
+		return true
+	case AgentPrivacyPolicyModePermissive:
+		return true
+	case AgentPrivacyPolicyModeStandard:
+		return true
+	case AgentPrivacyPolicyModeStrict:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPrivacyRoutingTier.
+const (
+	AgentPrivacyRoutingTierCloudDirect        AgentPrivacyRoutingTier = "cloud_direct"
+	AgentPrivacyRoutingTierCloudWithAirlock   AgentPrivacyRoutingTier = "cloud_with_airlock"
+	AgentPrivacyRoutingTierLocalFirstEscalate AgentPrivacyRoutingTier = "local_first_escalate"
+	AgentPrivacyRoutingTierLocalOnly          AgentPrivacyRoutingTier = "local_only"
+)
+
+// Valid indicates whether the value is a known member of the AgentPrivacyRoutingTier enum.
+func (e AgentPrivacyRoutingTier) Valid() bool {
+	switch e {
+	case AgentPrivacyRoutingTierCloudDirect:
+		return true
+	case AgentPrivacyRoutingTierCloudWithAirlock:
+		return true
+	case AgentPrivacyRoutingTierLocalFirstEscalate:
+		return true
+	case AgentPrivacyRoutingTierLocalOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPrivacyTaskKind.
+const (
+	AgentPrivacyTaskKindBackgroundMemory AgentPrivacyTaskKind = "background_memory"
+	AgentPrivacyTaskKindDeepCoding       AgentPrivacyTaskKind = "deep_coding"
+	AgentPrivacyTaskKindInteractiveChat  AgentPrivacyTaskKind = "interactive_chat"
+	AgentPrivacyTaskKindMeetingNotes     AgentPrivacyTaskKind = "meeting_notes"
+	AgentPrivacyTaskKindProactiveShadow  AgentPrivacyTaskKind = "proactive_shadow"
+	AgentPrivacyTaskKindTaskDelegation   AgentPrivacyTaskKind = "task_delegation"
+	AgentPrivacyTaskKindTitleGeneration  AgentPrivacyTaskKind = "title_generation"
+	AgentPrivacyTaskKindToolReview       AgentPrivacyTaskKind = "tool_review"
+	AgentPrivacyTaskKindWikiRefresh      AgentPrivacyTaskKind = "wiki_refresh"
+)
+
+// Valid indicates whether the value is a known member of the AgentPrivacyTaskKind enum.
+func (e AgentPrivacyTaskKind) Valid() bool {
+	switch e {
+	case AgentPrivacyTaskKindBackgroundMemory:
+		return true
+	case AgentPrivacyTaskKindDeepCoding:
+		return true
+	case AgentPrivacyTaskKindInteractiveChat:
+		return true
+	case AgentPrivacyTaskKindMeetingNotes:
+		return true
+	case AgentPrivacyTaskKindProactiveShadow:
+		return true
+	case AgentPrivacyTaskKindTaskDelegation:
+		return true
+	case AgentPrivacyTaskKindTitleGeneration:
+		return true
+	case AgentPrivacyTaskKindToolReview:
+		return true
+	case AgentPrivacyTaskKindWikiRefresh:
 		return true
 	default:
 		return false
@@ -1034,6 +1319,93 @@ func (e AgentSendTaskResponseDelivery) Valid() bool {
 	case AgentTaskDeliveryStarted:
 		return true
 	case AgentTaskDeliverySteered:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSystemStatusResponseBottleneck.
+const (
+	AgentSystemBottleneckHealthy             AgentSystemStatusResponseBottleneck = "healthy"
+	AgentSystemBottleneckIdle                AgentSystemStatusResponseBottleneck = "idle"
+	AgentSystemBottleneckKvCacheBound        AgentSystemStatusResponseBottleneck = "kv_cache_bound"
+	AgentSystemBottleneckMemoryBwBound       AgentSystemStatusResponseBottleneck = "memory_bw_bound"
+	AgentSystemBottleneckPrefillComputeBound AgentSystemStatusResponseBottleneck = "prefill_compute_bound"
+	AgentSystemBottleneckThermalThrottled    AgentSystemStatusResponseBottleneck = "thermal_throttled"
+	AgentSystemBottleneckUnknown             AgentSystemStatusResponseBottleneck = "unknown"
+	AgentSystemBottleneckVramPressure        AgentSystemStatusResponseBottleneck = "vram_pressure"
+)
+
+// Valid indicates whether the value is a known member of the AgentSystemStatusResponseBottleneck enum.
+func (e AgentSystemStatusResponseBottleneck) Valid() bool {
+	switch e {
+	case AgentSystemBottleneckHealthy:
+		return true
+	case AgentSystemBottleneckIdle:
+		return true
+	case AgentSystemBottleneckKvCacheBound:
+		return true
+	case AgentSystemBottleneckMemoryBwBound:
+		return true
+	case AgentSystemBottleneckPrefillComputeBound:
+		return true
+	case AgentSystemBottleneckThermalThrottled:
+		return true
+	case AgentSystemBottleneckUnknown:
+		return true
+	case AgentSystemBottleneckVramPressure:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSystemStatusResponseMemoryPressure.
+const (
+	AgentSystemMemoryPressureCritical AgentSystemStatusResponseMemoryPressure = "critical"
+	AgentSystemMemoryPressureNormal   AgentSystemStatusResponseMemoryPressure = "normal"
+	AgentSystemMemoryPressureUnknown  AgentSystemStatusResponseMemoryPressure = "unknown"
+	AgentSystemMemoryPressureWarning  AgentSystemStatusResponseMemoryPressure = "warning"
+)
+
+// Valid indicates whether the value is a known member of the AgentSystemStatusResponseMemoryPressure enum.
+func (e AgentSystemStatusResponseMemoryPressure) Valid() bool {
+	switch e {
+	case AgentSystemMemoryPressureCritical:
+		return true
+	case AgentSystemMemoryPressureNormal:
+		return true
+	case AgentSystemMemoryPressureUnknown:
+		return true
+	case AgentSystemMemoryPressureWarning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSystemStatusResponseThermalState.
+const (
+	AgentSystemThermalStateCritical AgentSystemStatusResponseThermalState = "critical"
+	AgentSystemThermalStateFair     AgentSystemStatusResponseThermalState = "fair"
+	AgentSystemThermalStateNominal  AgentSystemStatusResponseThermalState = "nominal"
+	AgentSystemThermalStateSerious  AgentSystemStatusResponseThermalState = "serious"
+	AgentSystemThermalStateUnknown  AgentSystemStatusResponseThermalState = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the AgentSystemStatusResponseThermalState enum.
+func (e AgentSystemStatusResponseThermalState) Valid() bool {
+	switch e {
+	case AgentSystemThermalStateCritical:
+		return true
+	case AgentSystemThermalStateFair:
+		return true
+	case AgentSystemThermalStateNominal:
+		return true
+	case AgentSystemThermalStateSerious:
+		return true
+	case AgentSystemThermalStateUnknown:
 		return true
 	default:
 		return false
@@ -2822,6 +3194,20 @@ type AgentCliMcpServerListResponse struct {
 	Servers           []AgentMcpServer `json:"servers"`
 }
 
+// AgentCliPendingConfirmationResponse Unified 7-field receipt returned when a Tier C Agent CLI action posts or reuses a Sponsor-locked cli_action_confirmation card.
+type AgentCliPendingConfirmationResponse struct {
+	ActionCode        string                                    `json:"action_code"`
+	ActionSummary     string                                    `json:"action_summary"`
+	ApprovalRequestId string                                    `json:"approval_request_id"`
+	ExpiresAt         time.Time                                 `json:"expires_at"`
+	MessageId         string                                    `json:"message_id"`
+	RoomId            string                                    `json:"room_id"`
+	Status            AgentCliPendingConfirmationResponseStatus `json:"status"`
+}
+
+// AgentCliPendingConfirmationResponseStatus defines model for AgentCliPendingConfirmationResponse.Status.
+type AgentCliPendingConfirmationResponseStatus string
+
 // AgentConnectedApp defines model for AgentConnectedApp.
 type AgentConnectedApp struct {
 	AppKey        string `json:"app_key"`
@@ -3776,6 +4162,253 @@ type AgentMessageTreeResource struct {
 // AgentMessageTreeResourceStatus defines model for AgentMessageTreeResource.Status.
 type AgentMessageTreeResourceStatus string
 
+// AgentModelsActionAppliedResponse defines model for AgentModelsActionAppliedResponse.
+type AgentModelsActionAppliedResponse struct {
+	Action     string `json:"action"`
+	Applied    bool   `json:"applied"`
+	ComputerId string `json:"computer_id"`
+	ModelId    string `json:"model_id"`
+}
+
+// AgentModelsByokListRequest Empty request probing only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation.
+type AgentModelsByokListRequest = map[string]interface{}
+
+// AgentModelsByokListResponse defines model for AgentModelsByokListResponse.
+type AgentModelsByokListResponse struct {
+	ComputerId string                     `json:"computer_id"`
+	Models     []AgentModelsByokModelItem `json:"models"`
+	Url        string                     `json:"url"`
+}
+
+// AgentModelsByokModelItem defines model for AgentModelsByokModelItem.
+type AgentModelsByokModelItem struct {
+	ContextWindow *int    `json:"context_window,omitempty"`
+	Id            string  `json:"id"`
+	Name          *string `json:"name,omitempty"`
+}
+
+// AgentModelsByokTestRequest Probe only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation. Plaintext api_key and arbitrary base_url are strictly disallowed.
+type AgentModelsByokTestRequest struct {
+	ModelId *string `json:"model_id,omitempty"`
+}
+
+// AgentModelsByokTestResponse defines model for AgentModelsByokTestResponse.
+type AgentModelsByokTestResponse struct {
+	ComputerId    string `json:"computer_id"`
+	ContextWindow int    `json:"context_window"`
+	ModelId       string `json:"model_id"`
+	Ok            bool   `json:"ok"`
+	Protocol      string `json:"protocol"`
+	Url           string `json:"url"`
+}
+
+// AgentModelsConfirmActionRequest defines model for AgentModelsConfirmActionRequest.
+type AgentModelsConfirmActionRequest struct {
+	ModelId     string  `json:"model_id"`
+	OperationId *string `json:"operation_id,omitempty"`
+	Reason      *string `json:"reason,omitempty"`
+}
+
+// AgentModelsKitApplyRequest defines model for AgentModelsKitApplyRequest.
+type AgentModelsKitApplyRequest struct {
+	Channel     *AgentModelsKitChannel `json:"channel,omitempty"`
+	ForceRetry  *bool                  `json:"force_retry,omitempty"`
+	OperationId *string                `json:"operation_id,omitempty"`
+	Reason      *string                `json:"reason,omitempty"`
+}
+
+// AgentModelsKitChannel defines model for AgentModelsKitChannel.
+type AgentModelsKitChannel string
+
+// AgentModelsKitStatusResponse defines model for AgentModelsKitStatusResponse.
+type AgentModelsKitStatusResponse struct {
+	AvailableVersion *string `json:"available_version,omitempty"`
+	Channel          *string `json:"channel,omitempty"`
+	ComputerId       string  `json:"computer_id"`
+	CurrentVersion   *string `json:"current_version,omitempty"`
+	Online           bool    `json:"online"`
+	State            *string `json:"state,omitempty"`
+	Supported        bool    `json:"supported"`
+}
+
+// AgentModelsListItem Strict 9-field compact local model projection (<400 tokens for active set) with host filesystem paths omitted.
+type AgentModelsListItem struct {
+	ActiveAgentsCount int     `json:"active_agents_count"`
+	ContextLength     int     `json:"context_length"`
+	DisplayName       string  `json:"display_name"`
+	Engine            string  `json:"engine"`
+	FitStatus         string  `json:"fit_status"`
+	Id                string  `json:"id"`
+	Quantization      string  `json:"quantization"`
+	SizeGb            float32 `json:"size_gb"`
+	State             string  `json:"state"`
+}
+
+// AgentModelsListResponse defines model for AgentModelsListResponse.
+type AgentModelsListResponse struct {
+	ComputerId    string                     `json:"computer_id"`
+	Models        []AgentModelsListItem      `json:"models"`
+	Online        bool                       `json:"online"`
+	ReturnedCount int                        `json:"returned_count"`
+	StateFilter   AgentModelsListStateFilter `json:"state_filter"`
+	TotalCount    int                        `json:"total_count"`
+}
+
+// AgentModelsListStateFilter defines model for AgentModelsListStateFilter.
+type AgentModelsListStateFilter string
+
+// AgentModelsLoadRequest defines model for AgentModelsLoadRequest.
+type AgentModelsLoadRequest struct {
+	Force       *bool     `json:"force,omitempty"`
+	ModelId     string    `json:"model_id"`
+	OperationId *string   `json:"operation_id,omitempty"`
+	Reason      *string   `json:"reason,omitempty"`
+	UnloadFirst *[]string `json:"unload_first,omitempty"`
+}
+
+// AgentModelsLoadResponse defines model for AgentModelsLoadResponse.
+type AgentModelsLoadResponse struct {
+	union json.RawMessage
+}
+
+// AgentModelsMagpieModelItem defines model for AgentModelsMagpieModelItem.
+type AgentModelsMagpieModelItem struct {
+	Id       string  `json:"id"`
+	Provider *string `json:"provider,omitempty"`
+	Ready    *bool   `json:"ready,omitempty"`
+}
+
+// AgentModelsMagpieModelsResponse defines model for AgentModelsMagpieModelsResponse.
+type AgentModelsMagpieModelsResponse struct {
+	ComputerId string                       `json:"computer_id"`
+	Models     []AgentModelsMagpieModelItem `json:"models"`
+}
+
+// AgentModelsMagpieRestoreRequest defines model for AgentModelsMagpieRestoreRequest.
+type AgentModelsMagpieRestoreRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+	Reason      *string `json:"reason,omitempty"`
+}
+
+// AgentModelsMagpieStatusResponse defines model for AgentModelsMagpieStatusResponse.
+type AgentModelsMagpieStatusResponse struct {
+	ActiveTakeover bool     `json:"active_takeover"`
+	ComputerId     string   `json:"computer_id"`
+	DefaultModelId *string  `json:"default_model_id,omitempty"`
+	FallbackPolicy *string  `json:"fallback_policy,omitempty"`
+	Online         bool     `json:"online"`
+	Port           *int     `json:"port,omitempty"`
+	Running        bool     `json:"running"`
+	Runtimes       []string `json:"runtimes"`
+	Supported      bool     `json:"supported"`
+}
+
+// AgentModelsMagpieTakeoverRequest defines model for AgentModelsMagpieTakeoverRequest.
+type AgentModelsMagpieTakeoverRequest struct {
+	DefaultModelId *string                                         `json:"default_model_id,omitempty"`
+	FallbackPolicy *AgentModelsMagpieTakeoverRequestFallbackPolicy `json:"fallback_policy,omitempty"`
+	OperationId    *string                                         `json:"operation_id,omitempty"`
+	Port           *int                                            `json:"port,omitempty"`
+	Reason         *string                                         `json:"reason,omitempty"`
+	Runtimes       *[]AgentModelsRuntime                           `json:"runtimes,omitempty"`
+	SetPiDefault   *bool                                           `json:"set_pi_default,omitempty"`
+}
+
+// AgentModelsMagpieTakeoverRequestFallbackPolicy defines model for AgentModelsMagpieTakeoverRequest.FallbackPolicy.
+type AgentModelsMagpieTakeoverRequestFallbackPolicy string
+
+// AgentModelsMirrorPreference defines model for AgentModelsMirrorPreference.
+type AgentModelsMirrorPreference string
+
+// AgentModelsMirrorRedetectRequest defines model for AgentModelsMirrorRedetectRequest.
+type AgentModelsMirrorRedetectRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
+// AgentModelsMirrorResponse defines model for AgentModelsMirrorResponse.
+type AgentModelsMirrorResponse struct {
+	ComputerId      string                      `json:"computer_id"`
+	EffectiveRegion *string                     `json:"effective_region,omitempty"`
+	EnvForced       bool                        `json:"env_forced"`
+	Method          *string                     `json:"method,omitempty"`
+	Online          bool                        `json:"online"`
+	Preference      AgentModelsMirrorPreference `json:"preference"`
+}
+
+// AgentModelsMirrorSetRequest defines model for AgentModelsMirrorSetRequest.
+type AgentModelsMirrorSetRequest struct {
+	OperationId *string                     `json:"operation_id,omitempty"`
+	Preference  AgentModelsMirrorPreference `json:"preference"`
+}
+
+// AgentModelsMultimodalSummary defines model for AgentModelsMultimodalSummary.
+type AgentModelsMultimodalSummary struct {
+	ExclusiveActive bool `json:"exclusive_active"`
+	ImageReady      bool `json:"image_ready"`
+	VideoReady      bool `json:"video_ready"`
+}
+
+// AgentModelsRefreshRequest defines model for AgentModelsRefreshRequest.
+type AgentModelsRefreshRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
+// AgentModelsRefreshResponse defines model for AgentModelsRefreshResponse.
+type AgentModelsRefreshResponse struct {
+	Accepted   bool                             `json:"accepted"`
+	Action     AgentModelsRefreshResponseAction `json:"action"`
+	ComputerId string                           `json:"computer_id"`
+}
+
+// AgentModelsRefreshResponseAction defines model for AgentModelsRefreshResponse.Action.
+type AgentModelsRefreshResponseAction string
+
+// AgentModelsRuntime defines model for AgentModelsRuntime.
+type AgentModelsRuntime string
+
+// AgentModelsSimpleActionRequest defines model for AgentModelsSimpleActionRequest.
+type AgentModelsSimpleActionRequest struct {
+	ModelId     string  `json:"model_id"`
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
+// AgentModelsSourceMode defines model for AgentModelsSourceMode.
+type AgentModelsSourceMode string
+
+// AgentModelsStatusResponse Compact golden overview (<250 tokens) folding active model source, loaded local LLMs, host memory headroom, multimodal readiness, and kit update state without leaking host filesystem paths.
+type AgentModelsStatusResponse struct {
+	Available       bool                          `json:"available"`
+	ByokConfigured  bool                          `json:"byok_configured"`
+	ByokKeySaved    bool                          `json:"byok_key_saved"`
+	ComputerId      string                        `json:"computer_id"`
+	DirectPi        *bool                         `json:"direct_pi,omitempty"`
+	DiskFreeGb      float32                       `json:"disk_free_gb"`
+	DownloadedCount int                           `json:"downloaded_count"`
+	FreeMemoryGb    float32                       `json:"free_memory_gb"`
+	KitState        *string                       `json:"kit_state,omitempty"`
+	LoadedModels    []string                      `json:"loaded_models"`
+	Mode            AgentModelsStatusResponseMode `json:"mode"`
+	Multimodal      AgentModelsMultimodalSummary  `json:"multimodal"`
+	Online          bool                          `json:"online"`
+	Runtime         string                        `json:"runtime"`
+	RuntimeModel    string                        `json:"runtime_model"`
+	TotalMemoryGb   float32                       `json:"total_memory_gb"`
+}
+
+// AgentModelsStatusResponseMode defines model for AgentModelsStatusResponse.Mode.
+type AgentModelsStatusResponseMode string
+
+// AgentModelsSwitchRequest Switch model inference source via Sponsor confirmation. Never accepts plaintext api_key or arbitrary base_url; BYOK mode reuses the saved Computer BYOK endpoint and key.
+type AgentModelsSwitchRequest struct {
+	ForceTerminate *bool                 `json:"force_terminate,omitempty"`
+	LocalModelId   *string               `json:"local_model_id,omitempty"`
+	Mode           AgentModelsSourceMode `json:"mode"`
+	ModelId        *string               `json:"model_id,omitempty"`
+	OperationId    *string               `json:"operation_id,omitempty"`
+	Reason         *string               `json:"reason,omitempty"`
+	Runtime        *AgentModelsRuntime   `json:"runtime,omitempty"`
+}
+
 // AgentPackageBlockedResponse defines model for AgentPackageBlockedResponse.
 type AgentPackageBlockedResponse struct {
 	// Blocked Always true when secret scanning refuses to emit or import a package.
@@ -3968,6 +4601,172 @@ type AgentPresentationSequenceItems = []AgentPresentationSequenceItem
 
 // AgentPresentationSequencePause Delay tier before this bubble is published. The first item must be none.
 type AgentPresentationSequencePause string
+
+// AgentPrivacyGlossaryAddRequest defines model for AgentPrivacyGlossaryAddRequest.
+type AgentPrivacyGlossaryAddRequest struct {
+	CaseSensitive *bool   `json:"case_sensitive,omitempty"`
+	Category      string  `json:"category"`
+	OperationId   *string `json:"operation_id,omitempty"`
+	Term          string  `json:"term"`
+	WholeWord     *bool   `json:"whole_word,omitempty"`
+}
+
+// AgentPrivacyGlossaryAddResponse defines model for AgentPrivacyGlossaryAddResponse.
+type AgentPrivacyGlossaryAddResponse struct {
+	Added         bool   `json:"added"`
+	ComputerId    string `json:"computer_id"`
+	GlossaryCount int    `json:"glossary_count"`
+}
+
+// AgentPrivacyGlossaryClearRequest defines model for AgentPrivacyGlossaryClearRequest.
+type AgentPrivacyGlossaryClearRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+	Reason      *string `json:"reason,omitempty"`
+}
+
+// AgentPrivacyGlossaryRemoveRequest defines model for AgentPrivacyGlossaryRemoveRequest.
+type AgentPrivacyGlossaryRemoveRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+	Reason      *string `json:"reason,omitempty"`
+	Term        string  `json:"term"`
+}
+
+// AgentPrivacyPolicyAppliedResponse defines model for AgentPrivacyPolicyAppliedResponse.
+type AgentPrivacyPolicyAppliedResponse struct {
+	Applied    bool                    `json:"applied"`
+	ComputerId string                  `json:"computer_id"`
+	Policy     AgentPrivacyPolicyState `json:"policy"`
+}
+
+// AgentPrivacyPolicyMode defines model for AgentPrivacyPolicyMode.
+type AgentPrivacyPolicyMode string
+
+// AgentPrivacyPolicySetRequest defines model for AgentPrivacyPolicySetRequest.
+type AgentPrivacyPolicySetRequest struct {
+	BlockCategories        *[]string               `json:"block_categories,omitempty"`
+	LocalClassifierEnabled *bool                   `json:"local_classifier_enabled,omitempty"`
+	MaxHighRiskBeforeBlock *int                    `json:"max_high_risk_before_block,omitempty"`
+	Mode                   *AgentPrivacyPolicyMode `json:"mode,omitempty"`
+	OperationId            *string                 `json:"operation_id,omitempty"`
+	Reason                 *string                 `json:"reason,omitempty"`
+}
+
+// AgentPrivacyPolicySetResponse defines model for AgentPrivacyPolicySetResponse.
+type AgentPrivacyPolicySetResponse struct {
+	union json.RawMessage
+}
+
+// AgentPrivacyPolicyState defines model for AgentPrivacyPolicyState.
+type AgentPrivacyPolicyState struct {
+	BlockCategories        []string               `json:"block_categories"`
+	LocalClassifierEnabled bool                   `json:"local_classifier_enabled"`
+	MaxHighRiskBeforeBlock int                    `json:"max_high_risk_before_block"`
+	Mode                   AgentPrivacyPolicyMode `json:"mode"`
+}
+
+// AgentPrivacyPricingModel defines model for AgentPrivacyPricingModel.
+type AgentPrivacyPricingModel struct {
+	DisplayName         string  `json:"display_name"`
+	InputUsdPerMillion  float32 `json:"input_usd_per_million"`
+	ModelId             string  `json:"model_id"`
+	OutputUsdPerMillion float32 `json:"output_usd_per_million"`
+}
+
+// AgentPrivacyRoutingAppliedResponse defines model for AgentPrivacyRoutingAppliedResponse.
+type AgentPrivacyRoutingAppliedResponse struct {
+	Applied    bool                     `json:"applied"`
+	ComputerId string                   `json:"computer_id"`
+	Route      AgentPrivacyRoutingEntry `json:"route"`
+}
+
+// AgentPrivacyRoutingEntry defines model for AgentPrivacyRoutingEntry.
+type AgentPrivacyRoutingEntry struct {
+	LatencyBudgetMs              int                     `json:"latency_budget_ms"`
+	MaxConsecutiveToolErrors     int                     `json:"max_consecutive_tool_errors"`
+	MaxSchemaRetries             int                     `json:"max_schema_retries"`
+	MinConfidence                float32                 `json:"min_confidence"`
+	RequirePrivacyAirlockOnCloud bool                    `json:"require_privacy_airlock_on_cloud"`
+	TaskKind                     AgentPrivacyTaskKind    `json:"task_kind"`
+	Tier                         AgentPrivacyRoutingTier `json:"tier"`
+}
+
+// AgentPrivacyRoutingListResponse defines model for AgentPrivacyRoutingListResponse.
+type AgentPrivacyRoutingListResponse struct {
+	ComputerId string                     `json:"computer_id"`
+	Routes     []AgentPrivacyRoutingEntry `json:"routes"`
+}
+
+// AgentPrivacyRoutingSetRequest defines model for AgentPrivacyRoutingSetRequest.
+type AgentPrivacyRoutingSetRequest struct {
+	LatencyBudgetMs              *int                     `json:"latency_budget_ms,omitempty"`
+	MaxConsecutiveToolErrors     *int                     `json:"max_consecutive_tool_errors,omitempty"`
+	MaxSchemaRetries             *int                     `json:"max_schema_retries,omitempty"`
+	MinConfidence                *float32                 `json:"min_confidence,omitempty"`
+	OperationId                  *string                  `json:"operation_id,omitempty"`
+	Reason                       *string                  `json:"reason,omitempty"`
+	RequirePrivacyAirlockOnCloud *bool                    `json:"require_privacy_airlock_on_cloud,omitempty"`
+	TaskKind                     AgentPrivacyTaskKind     `json:"task_kind"`
+	Tier                         *AgentPrivacyRoutingTier `json:"tier,omitempty"`
+}
+
+// AgentPrivacyRoutingSetResponse defines model for AgentPrivacyRoutingSetResponse.
+type AgentPrivacyRoutingSetResponse struct {
+	union json.RawMessage
+}
+
+// AgentPrivacyRoutingTier defines model for AgentPrivacyRoutingTier.
+type AgentPrivacyRoutingTier string
+
+// AgentPrivacySavingsReferenceRequest defines model for AgentPrivacySavingsReferenceRequest.
+type AgentPrivacySavingsReferenceRequest struct {
+	ModelId     string  `json:"model_id"`
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
+// AgentPrivacySavingsResponse defines model for AgentPrivacySavingsResponse.
+type AgentPrivacySavingsResponse struct {
+	ComputerId           string                     `json:"computer_id"`
+	LocalOffloadRatioPct float32                    `json:"local_offload_ratio_pct"`
+	MonthCloudSpentUsd   float32                    `json:"month_cloud_spent_usd"`
+	MonthKey             string                     `json:"month_key"`
+	MonthSavedUsd        float32                    `json:"month_saved_usd"`
+	PricingModels        []AgentPrivacyPricingModel `json:"pricing_models"`
+	ReferenceModelId     string                     `json:"reference_model_id"`
+	TotalCloudCalls      int64                      `json:"total_cloud_calls"`
+	TotalEscalatedCalls  int64                      `json:"total_escalated_calls"`
+	TotalLocalCalls      int64                      `json:"total_local_calls"`
+	TotalSavedTokens     int64                      `json:"total_saved_tokens"`
+}
+
+// AgentPrivacySessionAuditSummary defines model for AgentPrivacySessionAuditSummary.
+type AgentPrivacySessionAuditSummary struct {
+	AllowedCount       int `json:"allowed_count"`
+	BlockedCount       int `json:"blocked_count"`
+	PseudonymizedCount int `json:"pseudonymized_count"`
+	TotalMasked        int `json:"total_masked"`
+	TotalRehydrated    int `json:"total_rehydrated"`
+	TotalRequests      int `json:"total_requests"`
+}
+
+// AgentPrivacyStatusResponse Compact privacy status snapshot (<250 tokens). Never exposes raw protected glossary plaintext; only returns glossary_count.
+type AgentPrivacyStatusResponse struct {
+	ComputerId           string                          `json:"computer_id"`
+	GlossaryCount        int                             `json:"glossary_count"`
+	Online               bool                            `json:"online"`
+	PendingDecisionCount int                             `json:"pending_decision_count"`
+	Policy               AgentPrivacyPolicyState         `json:"policy"`
+	SessionAudit         AgentPrivacySessionAuditSummary `json:"session_audit"`
+}
+
+// AgentPrivacyTaskKind defines model for AgentPrivacyTaskKind.
+type AgentPrivacyTaskKind string
+
+// AgentPrivacyVaultClearRequest defines model for AgentPrivacyVaultClearRequest.
+type AgentPrivacyVaultClearRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+	Reason      *string `json:"reason,omitempty"`
+	SessionId   string  `json:"session_id"`
+}
 
 // AgentReadMessage defines model for AgentReadMessage.
 type AgentReadMessage struct {
@@ -4411,6 +5210,29 @@ type AgentStopTaskResponse struct {
 	// TaskId A delegated Task created by this Room's Meta.
 	TaskId AgentTaskId `json:"task_id"`
 }
+
+// AgentSystemStatusResponse Single-shot 10-field hardware and inference snapshot (<250 tokens).
+type AgentSystemStatusResponse struct {
+	ActiveModelsCount int                                     `json:"active_models_count"`
+	Bottleneck        AgentSystemStatusResponseBottleneck     `json:"bottleneck"`
+	ComputerId        string                                  `json:"computer_id"`
+	DiskFreeGb        float32                                 `json:"disk_free_gb"`
+	MemoryPressure    AgentSystemStatusResponseMemoryPressure `json:"memory_pressure"`
+	MemoryTotalGb     float32                                 `json:"memory_total_gb"`
+	MemoryUsedGb      float32                                 `json:"memory_used_gb"`
+	Online            bool                                    `json:"online"`
+	Supported         bool                                    `json:"supported"`
+	ThermalState      AgentSystemStatusResponseThermalState   `json:"thermal_state"`
+}
+
+// AgentSystemStatusResponseBottleneck defines model for AgentSystemStatusResponse.Bottleneck.
+type AgentSystemStatusResponseBottleneck string
+
+// AgentSystemStatusResponseMemoryPressure defines model for AgentSystemStatusResponse.MemoryPressure.
+type AgentSystemStatusResponseMemoryPressure string
+
+// AgentSystemStatusResponseThermalState defines model for AgentSystemStatusResponse.ThermalState.
+type AgentSystemStatusResponseThermalState string
 
 // AgentTaskActivity defines model for AgentTaskActivity.
 type AgentTaskActivity struct {
@@ -6297,6 +7119,17 @@ type ListAgentCliLookAroundSuggestionsParams struct {
 // ListAgentCliLookAroundSuggestionsParamsStatus defines parameters for ListAgentCliLookAroundSuggestions.
 type ListAgentCliLookAroundSuggestionsParamsStatus string
 
+// ListAgentModelsParams defines parameters for ListAgentModels.
+type ListAgentModelsParams struct {
+	State *AgentModelsListStateFilter `form:"state,omitempty" json:"state,omitempty"`
+	Limit *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// GetAgentMagpieStatusParams defines parameters for GetAgentMagpieStatus.
+type GetAgentMagpieStatusParams struct {
+	Force *bool `form:"force,omitempty" json:"force,omitempty"`
+}
+
 // GetAgentAccountProfileJSONRequestBody defines body for GetAgentAccountProfile for application/json ContentType.
 type GetAgentAccountProfileJSONRequestBody = AgentAccountProfileQueryRequest
 
@@ -6465,6 +7298,48 @@ type ReadAgentHistoryMessagesJSONRequestBody = AgentMessageReadRequest
 // SearchAgentHistoryMessagesJSONRequestBody defines body for SearchAgentHistoryMessages for application/json ContentType.
 type SearchAgentHistoryMessagesJSONRequestBody = AgentMessageSearchRequest
 
+// ListAgentByokModelsJSONRequestBody defines body for ListAgentByokModels for application/json ContentType.
+type ListAgentByokModelsJSONRequestBody = AgentModelsByokListRequest
+
+// TestAgentByokModelSourceJSONRequestBody defines body for TestAgentByokModelSource for application/json ContentType.
+type TestAgentByokModelSourceJSONRequestBody = AgentModelsByokTestRequest
+
+// CancelAgentModelJobJSONRequestBody defines body for CancelAgentModelJob for application/json ContentType.
+type CancelAgentModelJobJSONRequestBody = AgentModelsSimpleActionRequest
+
+// DownloadAgentModelJSONRequestBody defines body for DownloadAgentModel for application/json ContentType.
+type DownloadAgentModelJSONRequestBody = AgentModelsConfirmActionRequest
+
+// ApplyAgentModelsKitUpdateJSONRequestBody defines body for ApplyAgentModelsKitUpdate for application/json ContentType.
+type ApplyAgentModelsKitUpdateJSONRequestBody = AgentModelsKitApplyRequest
+
+// LoadAgentModelJSONRequestBody defines body for LoadAgentModel for application/json ContentType.
+type LoadAgentModelJSONRequestBody = AgentModelsLoadRequest
+
+// RestoreAgentMagpieGatewayJSONRequestBody defines body for RestoreAgentMagpieGateway for application/json ContentType.
+type RestoreAgentMagpieGatewayJSONRequestBody = AgentModelsMagpieRestoreRequest
+
+// TakeoverAgentMagpieGatewayJSONRequestBody defines body for TakeoverAgentMagpieGateway for application/json ContentType.
+type TakeoverAgentMagpieGatewayJSONRequestBody = AgentModelsMagpieTakeoverRequest
+
+// SetAgentModelsMirrorJSONRequestBody defines body for SetAgentModelsMirror for application/json ContentType.
+type SetAgentModelsMirrorJSONRequestBody = AgentModelsMirrorSetRequest
+
+// RedetectAgentModelsMirrorJSONRequestBody defines body for RedetectAgentModelsMirror for application/json ContentType.
+type RedetectAgentModelsMirrorJSONRequestBody = AgentModelsMirrorRedetectRequest
+
+// RefreshAgentModelsJSONRequestBody defines body for RefreshAgentModels for application/json ContentType.
+type RefreshAgentModelsJSONRequestBody = AgentModelsRefreshRequest
+
+// RemoveAgentModelJSONRequestBody defines body for RemoveAgentModel for application/json ContentType.
+type RemoveAgentModelJSONRequestBody = AgentModelsConfirmActionRequest
+
+// SwitchAgentModelSourceJSONRequestBody defines body for SwitchAgentModelSource for application/json ContentType.
+type SwitchAgentModelSourceJSONRequestBody = AgentModelsSwitchRequest
+
+// UnloadAgentModelJSONRequestBody defines body for UnloadAgentModel for application/json ContentType.
+type UnloadAgentModelJSONRequestBody = AgentModelsSimpleActionRequest
+
 // StartAgentPersonalProfileBuildJSONRequestBody defines body for StartAgentPersonalProfileBuild for application/json ContentType.
 type StartAgentPersonalProfileBuildJSONRequestBody = AgentPersonalProfileBuildRequest
 
@@ -6476,6 +7351,27 @@ type WriteAgentPersonalProfileJSONRequestBody = AgentPersonalProfileWriteRequest
 
 // SendAgentPresentationSequenceJSONRequestBody defines body for SendAgentPresentationSequence for application/json ContentType.
 type SendAgentPresentationSequenceJSONRequestBody = AgentSendPresentationSequenceRequest
+
+// AddAgentPrivacyGlossaryTermJSONRequestBody defines body for AddAgentPrivacyGlossaryTerm for application/json ContentType.
+type AddAgentPrivacyGlossaryTermJSONRequestBody = AgentPrivacyGlossaryAddRequest
+
+// ClearAgentPrivacyGlossaryJSONRequestBody defines body for ClearAgentPrivacyGlossary for application/json ContentType.
+type ClearAgentPrivacyGlossaryJSONRequestBody = AgentPrivacyGlossaryClearRequest
+
+// RemoveAgentPrivacyGlossaryTermJSONRequestBody defines body for RemoveAgentPrivacyGlossaryTerm for application/json ContentType.
+type RemoveAgentPrivacyGlossaryTermJSONRequestBody = AgentPrivacyGlossaryRemoveRequest
+
+// SetAgentPrivacyPolicyJSONRequestBody defines body for SetAgentPrivacyPolicy for application/json ContentType.
+type SetAgentPrivacyPolicyJSONRequestBody = AgentPrivacyPolicySetRequest
+
+// SetAgentPrivacyRoutingJSONRequestBody defines body for SetAgentPrivacyRouting for application/json ContentType.
+type SetAgentPrivacyRoutingJSONRequestBody = AgentPrivacyRoutingSetRequest
+
+// SetAgentPrivacySavingsReferenceModelJSONRequestBody defines body for SetAgentPrivacySavingsReferenceModel for application/json ContentType.
+type SetAgentPrivacySavingsReferenceModelJSONRequestBody = AgentPrivacySavingsReferenceRequest
+
+// ClearAgentPrivacyVaultJSONRequestBody defines body for ClearAgentPrivacyVault for application/json ContentType.
+type ClearAgentPrivacyVaultJSONRequestBody = AgentPrivacyVaultClearRequest
 
 // ActUnderProactiveMandateJSONRequestBody defines body for ActUnderProactiveMandate for application/json ContentType.
 type ActUnderProactiveMandateJSONRequestBody = ProactiveActRequest
@@ -7263,6 +8159,192 @@ func (t AgentMessageResource) MarshalJSON() ([]byte, error) {
 }
 
 func (t *AgentMessageResource) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentModelsActionAppliedResponse returns the union data inside the AgentModelsLoadResponse as a AgentModelsActionAppliedResponse
+func (t AgentModelsLoadResponse) AsAgentModelsActionAppliedResponse() (AgentModelsActionAppliedResponse, error) {
+	var body AgentModelsActionAppliedResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentModelsActionAppliedResponse overwrites any union data inside the AgentModelsLoadResponse as the provided AgentModelsActionAppliedResponse
+func (t *AgentModelsLoadResponse) FromAgentModelsActionAppliedResponse(v AgentModelsActionAppliedResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentModelsActionAppliedResponse performs a merge with any union data inside the AgentModelsLoadResponse, using the provided AgentModelsActionAppliedResponse
+func (t *AgentModelsLoadResponse) MergeAgentModelsActionAppliedResponse(v AgentModelsActionAppliedResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentModelsLoadResponse as a AgentCliPendingConfirmationResponse
+func (t AgentModelsLoadResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentModelsLoadResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentModelsLoadResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentModelsLoadResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentModelsLoadResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentModelsLoadResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentModelsLoadResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentPrivacyPolicyAppliedResponse returns the union data inside the AgentPrivacyPolicySetResponse as a AgentPrivacyPolicyAppliedResponse
+func (t AgentPrivacyPolicySetResponse) AsAgentPrivacyPolicyAppliedResponse() (AgentPrivacyPolicyAppliedResponse, error) {
+	var body AgentPrivacyPolicyAppliedResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentPrivacyPolicyAppliedResponse overwrites any union data inside the AgentPrivacyPolicySetResponse as the provided AgentPrivacyPolicyAppliedResponse
+func (t *AgentPrivacyPolicySetResponse) FromAgentPrivacyPolicyAppliedResponse(v AgentPrivacyPolicyAppliedResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentPrivacyPolicyAppliedResponse performs a merge with any union data inside the AgentPrivacyPolicySetResponse, using the provided AgentPrivacyPolicyAppliedResponse
+func (t *AgentPrivacyPolicySetResponse) MergeAgentPrivacyPolicyAppliedResponse(v AgentPrivacyPolicyAppliedResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentPrivacyPolicySetResponse as a AgentCliPendingConfirmationResponse
+func (t AgentPrivacyPolicySetResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentPrivacyPolicySetResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentPrivacyPolicySetResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentPrivacyPolicySetResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentPrivacyPolicySetResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentPrivacyPolicySetResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentPrivacyPolicySetResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentPrivacyRoutingAppliedResponse returns the union data inside the AgentPrivacyRoutingSetResponse as a AgentPrivacyRoutingAppliedResponse
+func (t AgentPrivacyRoutingSetResponse) AsAgentPrivacyRoutingAppliedResponse() (AgentPrivacyRoutingAppliedResponse, error) {
+	var body AgentPrivacyRoutingAppliedResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentPrivacyRoutingAppliedResponse overwrites any union data inside the AgentPrivacyRoutingSetResponse as the provided AgentPrivacyRoutingAppliedResponse
+func (t *AgentPrivacyRoutingSetResponse) FromAgentPrivacyRoutingAppliedResponse(v AgentPrivacyRoutingAppliedResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentPrivacyRoutingAppliedResponse performs a merge with any union data inside the AgentPrivacyRoutingSetResponse, using the provided AgentPrivacyRoutingAppliedResponse
+func (t *AgentPrivacyRoutingSetResponse) MergeAgentPrivacyRoutingAppliedResponse(v AgentPrivacyRoutingAppliedResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentPrivacyRoutingSetResponse as a AgentCliPendingConfirmationResponse
+func (t AgentPrivacyRoutingSetResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentPrivacyRoutingSetResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentPrivacyRoutingSetResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentPrivacyRoutingSetResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentPrivacyRoutingSetResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentPrivacyRoutingSetResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentPrivacyRoutingSetResponse) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

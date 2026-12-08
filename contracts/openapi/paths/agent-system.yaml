@@ -1,0 +1,25 @@
+status:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentSystemStatus
+    summary: Read a single-shot 10-field hardware and local inference telemetry snapshot.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Compact 10-field system telemetry snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-system.yaml#/components/schemas/AgentSystemStatusResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

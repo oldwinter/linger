@@ -589,6 +589,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		localAiLab:             localailab.NewService(queries),
 		cliActions:             NewCliActionRegistry(),
 	}
+	application.registerW1ACliActionHandlers()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
 	return application
 }

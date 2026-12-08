@@ -1,0 +1,315 @@
+status:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentPrivacyStatus
+    summary: Read compact Privacy Airlock status without exposing protected glossary plaintext.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Compact privacy airlock status snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyStatusResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+savings:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentPrivacySavings
+    summary: Read Privacy Router local offload savings and reference model pricing.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Privacy router savings snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacySavingsResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+savingsReference:
+  put:
+    tags: [Agent Business API]
+    operationId: setAgentPrivacySavingsReferenceModel
+    summary: Update the savings comparison reference cloud model.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacySavingsReferenceRequest"
+    responses:
+      "200":
+        description: Updated savings snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacySavingsResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+policy:
+  post:
+    tags: [Agent Business API]
+    operationId: setAgentPrivacyPolicy
+    summary: Update Privacy Airlock policy; posture downgrades require Sponsor confirmation.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyPolicySetRequest"
+    responses:
+      "200":
+        description: Applied policy update or pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyPolicySetResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+routingList:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentPrivacyRouting
+    summary: List per-task hybrid local/cloud routing policies.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    responses:
+      "200":
+        description: Per-task hybrid routing policy list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyRoutingListResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+routingSet:
+  post:
+    tags: [Agent Business API]
+    operationId: setAgentPrivacyRouting
+    summary: Update one task kind's hybrid routing tier; downgrades or disabling airlock require Sponsor confirmation.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyRoutingSetRequest"
+    responses:
+      "200":
+        description: Applied routing update or pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyRoutingSetResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+glossaryAdd:
+  post:
+    tags: [Agent Business API]
+    operationId: addAgentPrivacyGlossaryTerm
+    summary: Append or update one protected term in the Privacy Airlock glossary.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyGlossaryAddRequest"
+    responses:
+      "200":
+        description: Updated glossary count without echoing plaintext entries.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyGlossaryAddResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+glossaryRemove:
+  post:
+    tags: [Agent Business API]
+    operationId: removeAgentPrivacyGlossaryTerm
+    summary: Request Sponsor confirmation to remove one protected glossary term.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyGlossaryRemoveRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+glossaryClear:
+  post:
+    tags: [Agent Business API]
+    operationId: clearAgentPrivacyGlossary
+    summary: Request Sponsor confirmation to clear all protected glossary terms.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyGlossaryClearRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+vaultClear:
+  post:
+    tags: [Agent Business API]
+    operationId: clearAgentPrivacyVault
+    summary: Request Sponsor confirmation to purge one session's pseudonym vault.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyVaultClearRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

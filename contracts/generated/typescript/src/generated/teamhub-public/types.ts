@@ -10587,7 +10587,8 @@ export interface components {
       | "room_creation"
       | "computer_permission"
       | "search_key"
-      | "external_access_request";
+      | "external_access_request"
+      | "cli_action_confirmation";
     /**
      * @description For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
      * @enum {string}
@@ -10832,6 +10833,32 @@ export interface components {
       external_url?: string;
       message_preview?: string;
     };
+    /** @description One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization. */
+    CliActionDiffItem: {
+      field: string;
+      before?: string;
+      after?: string;
+    };
+    /**
+     * @description Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
+     * @enum {string}
+     */
+    CliActionRiskFlag: "security_downgrade" | "irreversible";
+    /** @description Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text. */
+    CliActionConfirmationDecisionView: {
+      action_code: string;
+      domain: string;
+      /** @enum {string} */
+      risk_level: "high" | "critical";
+      frozen_diff?: components["schemas"]["CliActionDiffItem"][];
+      agent_rationale?: string;
+      target_summary?: string;
+      action_digest: string;
+      can_remember: boolean;
+      /** @description Sanitized command preview with host paths stripped. */
+      command_preview?: string;
+      risk_flags?: components["schemas"]["CliActionRiskFlag"][];
+    };
     /** @description A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; both AnotherMe setup kinds use profile_setup. */
     DecisionRequestedMessageCard: {
       /** @constant */
@@ -10869,6 +10896,7 @@ export interface components {
       computer_permission?: components["schemas"]["ComputerPermissionDecisionView"];
       search_key?: components["schemas"]["SearchKeyDecisionView"];
       external_access_request?: components["schemas"]["ExternalAccessRequestDecisionView"];
+      cli_action_confirmation?: components["schemas"]["CliActionConfirmationDecisionView"];
     };
     /** @description The Message author, an Agent, created this General Agent. Without approved_by it was created here and joined this Room; with approved_by it was created after that Human approved the confirmation card and joined no Room. */
     AgentCreatedNotice: {

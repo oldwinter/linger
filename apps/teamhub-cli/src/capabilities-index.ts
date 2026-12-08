@@ -202,7 +202,7 @@ export function searchCapabilities(
 ): CapabilitySearchResult {
   const query = rawQuery.trim();
   const normalizedQuery = query.toLowerCase();
-  const limit = Math.max(1, Math.min(30, options.limit ?? 8));
+  const limit = Math.max(1, Math.min(30, options.limit ?? 5));
   const domainFilter = options.domain?.trim().toLowerCase();
   const tierFilter = options.tier;
 
@@ -321,7 +321,7 @@ export function searchCapabilities(
         if (
           normalizedQuery.includes(lower) ||
           queryLatinTokens.includes(lower) ||
-          queryHanRuns.some((run) => run.includes(term) || term.includes(run))
+          queryHanRuns.some((run) => run.includes(term))
         ) {
           bridgeHits += 1;
           matchedTerms.add(term);
@@ -357,6 +357,7 @@ export function searchCapabilities(
   scored.sort(
     (left, right) =>
       right.score - left.score ||
+      left.command.split(" ").length - right.command.split(" ").length ||
       (left.command < right.command
         ? -1
         : left.command > right.command

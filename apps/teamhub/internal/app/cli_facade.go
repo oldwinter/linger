@@ -48,6 +48,8 @@ type CliConfirmationSpec struct {
 	AgentRationale       string
 	TargetSummary        string
 	ActionSummary        string
+	CommandPreview       string
+	RiskFlags            []string
 	OperationID          string
 }
 
@@ -348,6 +350,8 @@ func (a *App) createAndWriteCliConfirmation(
 		TargetSummary:  sanitizedTarget,
 		ActionDigest:   digest,
 		CanRemember:    false,
+		CommandPreview: SanitizeAgentRationale(StripHostPaths(spec.CommandPreview)),
+		RiskFlags:      spec.RiskFlags,
 	}
 
 	var runID string
