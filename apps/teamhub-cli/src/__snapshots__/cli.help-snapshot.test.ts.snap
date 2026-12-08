@@ -3284,10 +3284,11 @@ Only the current AnotherMe Meta collaboration identity may queue sequences.
   },
   "models byok list": {
     "help": "exit 0
-teamhub models byok list [flags]
+teamhub models byok list [--limit <1-100>]
 List models served by the Computer's already-saved BYOK endpoint (never accepts plaintext API keys).
 
 Options:
+  --limit <value>  Maximum models to return, 1-100 (default 20).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -3295,9 +3296,10 @@ Options:
 Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key.
 Examples:
 teamhub models byok list --json
+teamhub models byok list --limit 20 --json
 ",
     "schema": "exit 0
-{"command":["models","byok","list"],"description":"List models served by the Computer's already-saved BYOK endpoint (never accepts plaintext API keys).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","url","models"],"properties":{"computer_id":{"type":"string"},"url":{"type":"string"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"context_window":{"type":"integer","minimum":1}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key."]}}
+{"command":["models","byok","list"],"description":"List models served by the Computer's already-saved BYOK endpoint (never accepts plaintext API keys).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"default":20}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","url","total","truncated","models"],"properties":{"computer_id":{"type":"string"},"url":{"type":"string"},"total":{"type":"integer","minimum":0},"truncated":{"type":"boolean"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"context_window":{"type":"integer","minimum":1}}}}}},"cli":{"usage":["[--limit <1-100>]"],"arguments":[],"options":{"--limit":{"description":"Maximum models to return, 1-100 (default 20)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key."]}}
 ",
   },
   "models byok test": {
@@ -3451,19 +3453,21 @@ teamhub models load qwen3-32b:Q4_K_M --force --reason "Benchmark run" --json
   },
   "models magpie models": {
     "help": "exit 0
-teamhub models magpie models [flags]
+teamhub models magpie models [--limit <1-100>]
 List models currently served by the Magpie local gateway.
 
 Options:
+  --limit <value>  Maximum models to return, 1-100 (default 20).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
 Examples:
 teamhub models magpie models --json
+teamhub models magpie models --limit 20 --json
 ",
     "schema": "exit 0
-{"command":["models","magpie","models"],"description":"List models currently served by the Magpie local gateway.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","models"],"properties":{"computer_id":{"type":"string"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"provider":{"type":"string"},"ready":{"type":"boolean"}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+{"command":["models","magpie","models"],"description":"List models currently served by the Magpie local gateway.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"default":20}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","total","truncated","models"],"properties":{"computer_id":{"type":"string"},"total":{"type":"integer","minimum":0},"truncated":{"type":"boolean"},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","reasoning"],"properties":{"id":{"type":"string"},"display_name":{"type":"string"},"owned_by":{"type":"string"},"reasoning":{"type":"boolean"},"context_window":{"type":"integer","minimum":0},"is_local_hint":{"type":"boolean"},"local_backend":{"type":"string"}}}}}},"cli":{"usage":["[--limit <1-100>]"],"arguments":[],"options":{"--limit":{"description":"Maximum models to return, 1-100 (default 20)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
   "models magpie restore": {
@@ -3501,18 +3505,18 @@ Examples:
 teamhub models magpie status --json
 ",
     "schema": "exit 0
-{"command":["models","magpie","status"],"description":"Read sanitized Magpie local gateway status and active takeover state.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"force":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","supported","running","active_takeover","runtimes"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"supported":{"type":"boolean"},"running":{"type":"boolean"},"active_takeover":{"type":"boolean"},"port":{"type":"integer","minimum":0,"maximum":65535},"fallback_policy":{"type":"string"},"default_model_id":{"type":"string"},"runtimes":{"type":"array","items":{"type":"string"}}}},"cli":{"usage":["[--force]"],"arguments":[],"options":{"--force":{"description":"Force a fresh gateway probe on the Computer.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+{"command":["models","magpie","status"],"description":"Read sanitized Magpie local gateway status and active takeover state.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"force":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","supported","running","active_takeover","runtimes"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"supported":{"type":"boolean"},"running":{"type":"boolean"},"active_takeover":{"type":"boolean"},"port":{"type":"integer","minimum":0,"maximum":65535},"fallback_policy":{"type":"string"},"airlock_active":{"type":"boolean"},"model_count":{"type":"integer","minimum":0},"probe_code":{"type":"string"},"default_model_id":{"type":"string"},"runtimes":{"type":"array","items":{"type":"string"}}}},"cli":{"usage":["[--force]"],"arguments":[],"options":{"--force":{"description":"Force a fresh gateway probe on the Computer.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
   "models magpie takeover": {
     "help": "exit 0
-teamhub models magpie takeover [--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy strict_local|escalate_cloud|airlock_cloud] [--default-model-id <id>] [--set-pi-default] [--reason <text>]
+teamhub models magpie takeover [--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy fail_fast|local_omlx|direct] [--default-model-id <id>] [--set-pi-default] [--reason <text>]
 Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.
 
 Options:
   --runtimes <value>  Comma-separated runtimes to take over.
   --port <value>  Gateway port (1024-65535).
-  --fallback-policy <value>  Fallback policy: strict_local, escalate_cloud, or airlock_cloud.
+  --fallback-policy <value>  Fallback policy: fail_fast, local_omlx, or direct.
   --default-model-id <value>  Default model ID served by Magpie gateway.
   --set-pi-default  Also point built-in Pi runtime to Magpie.
   --reason <value>  Optional rationale shown on the confirmation card.
@@ -3523,10 +3527,10 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Always requires Sponsor approval via cli_action_confirmation (exit code 6).
 Examples:
-teamhub models magpie takeover --runtimes claude,codex --fallback-policy airlock_cloud --json
+teamhub models magpie takeover --runtimes claude,codex --fallback-policy local_omlx --json
 ",
     "schema": "exit 0
-{"command":["models","magpie","takeover"],"description":"Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"runtimes":{"type":"array","items":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]}},"port":{"type":"integer","minimum":1024,"maximum":65535},"fallback_policy":{"enum":["strict_local","escalate_cloud","airlock_cloud"]},"default_model_id":{"type":"string","minLength":1,"maxLength":256},"set_pi_default":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy strict_local|escalate_cloud|airlock_cloud] [--default-model-id <id>] [--set-pi-default] [--reason <text>]"],"arguments":[],"options":{"--runtimes":{"description":"Comma-separated runtimes to take over."},"--port":{"description":"Gateway port (1024-65535)."},"--fallback-policy":{"description":"Fallback policy: strict_local, escalate_cloud, or airlock_cloud."},"--default-model-id":{"description":"Default model ID served by Magpie gateway."},"--set-pi-default":{"description":"Also point built-in Pi runtime to Magpie.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+{"command":["models","magpie","takeover"],"description":"Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"runtimes":{"type":"array","items":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]}},"port":{"type":"integer","minimum":1024,"maximum":65535},"fallback_policy":{"enum":["fail_fast","local_omlx","direct"]},"default_model_id":{"type":"string","minLength":1,"maxLength":256},"set_pi_default":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy fail_fast|local_omlx|direct] [--default-model-id <id>] [--set-pi-default] [--reason <text>]"],"arguments":[],"options":{"--runtimes":{"description":"Comma-separated runtimes to take over."},"--port":{"description":"Gateway port (1024-65535)."},"--fallback-policy":{"description":"Fallback policy: fail_fast, local_omlx, or direct."},"--default-model-id":{"description":"Default model ID served by Magpie gateway."},"--set-pi-default":{"description":"Also point built-in Pi runtime to Magpie.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
 ",
   },
   "models mirror get": {
@@ -7518,10 +7522,11 @@ Examples:
 teamhub models switch --mode subscription --runtime claude --json
 teamhub models switch --mode local --local-model-id qwen3-4b:Q4_K_M --json
 
-teamhub models byok list [flags]
+teamhub models byok list [--limit <1-100>]
 List models served by the Computer's already-saved BYOK endpoint (never accepts plaintext API keys).
 
 Options:
+  --limit <value>  Maximum models to return, 1-100 (default 20).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -7529,6 +7534,7 @@ Options:
 Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key.
 Examples:
 teamhub models byok list --json
+teamhub models byok list --limit 20 --json
 
 teamhub models byok test [--model-id <id>]
 Test connectivity to the Computer's already-saved BYOK endpoint without passing plaintext API keys.
@@ -7556,24 +7562,26 @@ Options:
 Examples:
 teamhub models magpie status --json
 
-teamhub models magpie models [flags]
+teamhub models magpie models [--limit <1-100>]
 List models currently served by the Magpie local gateway.
 
 Options:
+  --limit <value>  Maximum models to return, 1-100 (default 20).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
 Examples:
 teamhub models magpie models --json
+teamhub models magpie models --limit 20 --json
 
-teamhub models magpie takeover [--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy strict_local|escalate_cloud|airlock_cloud] [--default-model-id <id>] [--set-pi-default] [--reason <text>]
+teamhub models magpie takeover [--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy fail_fast|local_omlx|direct] [--default-model-id <id>] [--set-pi-default] [--reason <text>]
 Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.
 
 Options:
   --runtimes <value>  Comma-separated runtimes to take over.
   --port <value>  Gateway port (1024-65535).
-  --fallback-policy <value>  Fallback policy: strict_local, escalate_cloud, or airlock_cloud.
+  --fallback-policy <value>  Fallback policy: fail_fast, local_omlx, or direct.
   --default-model-id <value>  Default model ID served by Magpie gateway.
   --set-pi-default  Also point built-in Pi runtime to Magpie.
   --reason <value>  Optional rationale shown on the confirmation card.
@@ -7584,7 +7592,7 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Always requires Sponsor approval via cli_action_confirmation (exit code 6).
 Examples:
-teamhub models magpie takeover --runtimes claude,codex --fallback-policy airlock_cloud --json
+teamhub models magpie takeover --runtimes claude,codex --fallback-policy local_omlx --json
 
 teamhub models magpie restore [--reason <text>]
 Request Sponsor confirmation (exit 6) to restore runtime configs after Magpie gateway takeover.

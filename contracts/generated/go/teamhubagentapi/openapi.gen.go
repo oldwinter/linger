@@ -781,19 +781,19 @@ func (e AgentModelsListStateFilter) Valid() bool {
 
 // Defines values for AgentModelsMagpieTakeoverRequestFallbackPolicy.
 const (
-	AgentModelsMagpieFallbackAirlockCloud  AgentModelsMagpieTakeoverRequestFallbackPolicy = "airlock_cloud"
-	AgentModelsMagpieFallbackEscalateCloud AgentModelsMagpieTakeoverRequestFallbackPolicy = "escalate_cloud"
-	AgentModelsMagpieFallbackStrictLocal   AgentModelsMagpieTakeoverRequestFallbackPolicy = "strict_local"
+	AgentModelsMagpieFallbackDirect    AgentModelsMagpieTakeoverRequestFallbackPolicy = "direct"
+	AgentModelsMagpieFallbackFailFast  AgentModelsMagpieTakeoverRequestFallbackPolicy = "fail_fast"
+	AgentModelsMagpieFallbackLocalOmlx AgentModelsMagpieTakeoverRequestFallbackPolicy = "local_omlx"
 )
 
 // Valid indicates whether the value is a known member of the AgentModelsMagpieTakeoverRequestFallbackPolicy enum.
 func (e AgentModelsMagpieTakeoverRequestFallbackPolicy) Valid() bool {
 	switch e {
-	case AgentModelsMagpieFallbackAirlockCloud:
+	case AgentModelsMagpieFallbackDirect:
 		return true
-	case AgentModelsMagpieFallbackEscalateCloud:
+	case AgentModelsMagpieFallbackFailFast:
 		return true
-	case AgentModelsMagpieFallbackStrictLocal:
+	case AgentModelsMagpieFallbackLocalOmlx:
 		return true
 	default:
 		return false
@@ -4170,13 +4170,17 @@ type AgentModelsActionAppliedResponse struct {
 	ModelId    string `json:"model_id"`
 }
 
-// AgentModelsByokListRequest Empty request probing only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation.
-type AgentModelsByokListRequest = map[string]interface{}
+// AgentModelsByokListRequest Request probing only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation.
+type AgentModelsByokListRequest struct {
+	Limit *int `json:"limit,omitempty"`
+}
 
 // AgentModelsByokListResponse defines model for AgentModelsByokListResponse.
 type AgentModelsByokListResponse struct {
 	ComputerId string                     `json:"computer_id"`
 	Models     []AgentModelsByokModelItem `json:"models"`
+	Total      int                        `json:"total"`
+	Truncated  bool                       `json:"truncated"`
 	Url        string                     `json:"url"`
 }
 
@@ -4273,15 +4277,21 @@ type AgentModelsLoadResponse struct {
 
 // AgentModelsMagpieModelItem defines model for AgentModelsMagpieModelItem.
 type AgentModelsMagpieModelItem struct {
-	Id       string  `json:"id"`
-	Provider *string `json:"provider,omitempty"`
-	Ready    *bool   `json:"ready,omitempty"`
+	ContextWindow *int    `json:"context_window,omitempty"`
+	DisplayName   *string `json:"display_name,omitempty"`
+	Id            string  `json:"id"`
+	IsLocalHint   *bool   `json:"is_local_hint,omitempty"`
+	LocalBackend  *string `json:"local_backend,omitempty"`
+	OwnedBy       *string `json:"owned_by,omitempty"`
+	Reasoning     bool    `json:"reasoning"`
 }
 
 // AgentModelsMagpieModelsResponse defines model for AgentModelsMagpieModelsResponse.
 type AgentModelsMagpieModelsResponse struct {
 	ComputerId string                       `json:"computer_id"`
 	Models     []AgentModelsMagpieModelItem `json:"models"`
+	Total      int                          `json:"total"`
+	Truncated  bool                         `json:"truncated"`
 }
 
 // AgentModelsMagpieRestoreRequest defines model for AgentModelsMagpieRestoreRequest.
@@ -4293,11 +4303,14 @@ type AgentModelsMagpieRestoreRequest struct {
 // AgentModelsMagpieStatusResponse defines model for AgentModelsMagpieStatusResponse.
 type AgentModelsMagpieStatusResponse struct {
 	ActiveTakeover bool     `json:"active_takeover"`
+	AirlockActive  *bool    `json:"airlock_active,omitempty"`
 	ComputerId     string   `json:"computer_id"`
 	DefaultModelId *string  `json:"default_model_id,omitempty"`
 	FallbackPolicy *string  `json:"fallback_policy,omitempty"`
+	ModelCount     *int     `json:"model_count,omitempty"`
 	Online         bool     `json:"online"`
 	Port           *int     `json:"port,omitempty"`
+	ProbeCode      *string  `json:"probe_code,omitempty"`
 	Running        bool     `json:"running"`
 	Runtimes       []string `json:"runtimes"`
 	Supported      bool     `json:"supported"`
@@ -7123,6 +7136,11 @@ type ListAgentCliLookAroundSuggestionsParamsStatus string
 type ListAgentModelsParams struct {
 	State *AgentModelsListStateFilter `form:"state,omitempty" json:"state,omitempty"`
 	Limit *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListAgentMagpieModelsParams defines parameters for ListAgentMagpieModels.
+type ListAgentMagpieModelsParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // GetAgentMagpieStatusParams defines parameters for GetAgentMagpieStatus.

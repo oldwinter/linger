@@ -418,8 +418,14 @@ components:
       type: object
       additionalProperties: false
       description: >-
-        Empty request probing only the Computer's already-saved BYOK source
+        Request probing only the Computer's already-saved BYOK source
         with reuse_saved_key=true after SSRF validation.
+      properties:
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
     AgentModelsByokModelItem:
       type: object
       additionalProperties: false
@@ -438,7 +444,7 @@ components:
     AgentModelsByokListResponse:
       type: object
       additionalProperties: false
-      required: [computer_id, url, models]
+      required: [computer_id, url, total, truncated, models]
       properties:
         computer_id:
           type: string
@@ -448,9 +454,14 @@ components:
           type: string
           minLength: 1
           maxLength: 2048
+        total:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
         models:
           type: array
-          maxItems: 200
+          maxItems: 100
           items:
             $ref: "#/components/schemas/AgentModelsByokModelItem"
     AgentModelsByokTestRequest:
@@ -516,6 +527,14 @@ components:
         fallback_policy:
           type: string
           maxLength: 64
+        airlock_active:
+          type: boolean
+        model_count:
+          type: integer
+          minimum: 0
+        probe_code:
+          type: string
+          maxLength: 64
         default_model_id:
           type: string
           maxLength: 256
@@ -529,29 +548,45 @@ components:
     AgentModelsMagpieModelItem:
       type: object
       additionalProperties: false
-      required: [id]
+      required: [id, reasoning]
       properties:
         id:
           type: string
           minLength: 1
           maxLength: 256
-        provider:
+        display_name:
           type: string
-          maxLength: 64
-        ready:
+          maxLength: 120
+        owned_by:
+          type: string
+          maxLength: 120
+        reasoning:
           type: boolean
+        context_window:
+          type: integer
+          minimum: 0
+        is_local_hint:
+          type: boolean
+        local_backend:
+          type: string
+          maxLength: 32
     AgentModelsMagpieModelsResponse:
       type: object
       additionalProperties: false
-      required: [computer_id, models]
+      required: [computer_id, total, truncated, models]
       properties:
         computer_id:
           type: string
           minLength: 1
           maxLength: 64
+        total:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
         models:
           type: array
-          maxItems: 200
+          maxItems: 100
           items:
             $ref: "#/components/schemas/AgentModelsMagpieModelItem"
     AgentModelsMagpieTakeoverRequest:
@@ -569,11 +604,11 @@ components:
           maximum: 65535
         fallback_policy:
           type: string
-          enum: [strict_local, escalate_cloud, airlock_cloud]
+          enum: [fail_fast, local_omlx, direct]
           x-enum-varnames:
-            - AgentModelsMagpieFallbackStrictLocal
-            - AgentModelsMagpieFallbackEscalateCloud
-            - AgentModelsMagpieFallbackAirlockCloud
+            - AgentModelsMagpieFallbackFailFast
+            - AgentModelsMagpieFallbackLocalOmlx
+            - AgentModelsMagpieFallbackDirect
         default_model_id:
           type: string
           minLength: 1

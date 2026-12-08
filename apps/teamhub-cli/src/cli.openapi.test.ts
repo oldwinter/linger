@@ -1439,6 +1439,8 @@ async function respond(request: Request): Promise<Response> {
     return Response.json({
       computer_id: "lc_one",
       url: "https://api.openai.com/v1/models",
+      total: 1,
+      truncated: false,
       models: [{ id: "gpt-4.1-mini", context_window: 128000 }],
     });
   }
@@ -1460,7 +1462,10 @@ async function respond(request: Request): Promise<Response> {
       running: true,
       active_takeover: false,
       port: 11435,
-      fallback_policy: "airlock_cloud",
+      fallback_policy: "local_omlx",
+      airlock_active: true,
+      model_count: 1,
+      probe_code: "ready",
       default_model_id: "qwen3-4b:Q4_K_M",
       runtimes: ["claude", "codex"],
     });
@@ -1468,7 +1473,19 @@ async function respond(request: Request): Promise<Response> {
   if (endpoint === "/api/agent/v1/models/magpie/models") {
     return Response.json({
       computer_id: "lc_one",
-      models: [{ id: "qwen3-4b:Q4_K_M", provider: "localmodels", ready: true }],
+      total: 1,
+      truncated: false,
+      models: [
+        {
+          id: "qwen3-4b:Q4_K_M",
+          display_name: "Qwen3 4B",
+          owned_by: "localmodels",
+          reasoning: true,
+          context_window: 32768,
+          is_local_hint: true,
+          local_backend: "omlx",
+        },
+      ],
     });
   }
   if (endpoint === "/api/agent/v1/models/magpie/takeover") {

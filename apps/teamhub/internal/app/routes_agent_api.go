@@ -144,7 +144,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/models/byok/list", nil, a.listAgentByokModels),
 		route(http.MethodPost, "/api/agent/v1/models/byok/test", nil, a.testAgentByokModelSource),
 		route(http.MethodGet, "/api/agent/v1/models/magpie/status", teamhubagentapi.GetAgentMagpieStatusParams{}, a.getAgentMagpieStatus),
-		route(http.MethodGet, "/api/agent/v1/models/magpie/models", nil, a.listAgentMagpieModels),
+		route(http.MethodGet, "/api/agent/v1/models/magpie/models", teamhubagentapi.ListAgentMagpieModelsParams{}, a.listAgentMagpieModels),
 		route(http.MethodPost, "/api/agent/v1/models/magpie/takeover", nil, a.takeoverAgentMagpieGateway),
 		route(http.MethodPost, "/api/agent/v1/models/magpie/restore", nil, a.restoreAgentMagpieGateway),
 		route(http.MethodGet, "/api/agent/v1/system/status", nil, a.getAgentSystemStatus),

@@ -336,7 +336,7 @@ func (a *App) loadAgentModel(c *gin.Context) {
 			Params:     params,
 			FrozenDiff: []typedcard.CliActionDiffItem{
 				{Field: "model_id", After: modelID},
-				{Field: "memory_guard_override", Before: "false", After: "true"},
+				{Field: "memory_guard", Before: "enforced", After: "override"},
 			},
 			AgentRationale: derefString(req.Reason),
 			TargetSummary:  fmt.Sprintf("Force-load model %s overriding memory headroom guard on %s", modelID, computer.DisplayName),
@@ -714,6 +714,9 @@ func (a *App) applyAgentModelsKitUpdate(c *gin.Context) {
 	if channel != "" {
 		cmdPreview += " --channel " + channel
 	}
+	if derefBool(req.ForceRetry) {
+		cmdPreview += " --force-retry"
+	}
 	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 		ActionCode:     cliActionCodeModelsKitApply,
 		Domain:         "models",
@@ -883,9 +886,17 @@ func (a *App) listAgentByokModels(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var emptyReq struct{}
-	if !a.decodeAgentFacadeJSON(c, &emptyReq, true) {
+	var req teamhubagentapi.AgentModelsByokListRequest
+	if !a.decodeAgentFacadeJSON(c, &req, true) {
 		return
+	}
+	limit := 20
+	if req.Limit != nil {
+		if *req.Limit < 1 || *req.Limit > 100 {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "limit must be between 1 and 100")
+			return
+		}
+		limit = *req.Limit
 	}
 	computer, savedByok, management, ok := a.resolveSavedByokForProbe(c, auth)
 	if !ok {
@@ -904,9 +915,10 @@ func (a *App) listAgentByokModels(c *gin.Context) {
 		a.writeAgentModelSourceError(c, err)
 		return
 	}
-	models := make([]teamhubagentapi.AgentModelsByokModelItem, 0, min(len(list.Models), 200))
+	total := len(list.Models)
+	models := make([]teamhubagentapi.AgentModelsByokModelItem, 0, min(total, limit))
 	for _, m := range list.Models {
-		if len(models) >= 200 {
+		if len(models) >= limit {
 			break
 		}
 		models = append(models, teamhubagentapi.AgentModelsByokModelItem{
@@ -919,6 +931,8 @@ func (a *App) listAgentByokModels(c *gin.Context) {
 	c.JSON(http.StatusOK, teamhubagentapi.AgentModelsByokListResponse{
 		ComputerId: computer.ComputerID,
 		Url:        sanitizeByokDisplayURL(list.Url),
+		Total:      total,
+		Truncated:  total > len(models),
 		Models:     models,
 	})
 }
@@ -1058,6 +1072,15 @@ func (a *App) listAgentMagpieModels(c *gin.Context) {
 	if !ok {
 		return
 	}
+	limit := 20
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > 100 {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "limit must be an integer between 1 and 100")
+			return
+		}
+		limit = parsed
+	}
 	computer, err := a.resolveAgentOwnedComputer(c.Request.Context(), auth, false)
 	if err != nil {
 		a.writeCliComputerResolveError(c, err)
@@ -1073,11 +1096,9 @@ func (a *App) listAgentMagpieModels(c *gin.Context) {
 		return
 	}
 	items := []teamhubagentapi.AgentModelsMagpieModelItem{}
+	totalValid := 0
 	if rawModels, ok := result["models"].([]any); ok {
 		for _, entry := range rawModels {
-			if len(items) >= 200 {
-				break
-			}
 			obj, ok := entry.(map[string]any)
 			if !ok {
 				continue
@@ -1086,20 +1107,44 @@ func (a *App) listAgentMagpieModels(c *gin.Context) {
 			if id == "" {
 				continue
 			}
-			item := teamhubagentapi.AgentModelsMagpieModelItem{Id: clampUTF8(id, 256)}
-			if p := strings.TrimSpace(StripHostPaths(localAiString(obj, "provider"))); p != "" {
-				cp := clampUTF8(p, 64)
-				item.Provider = &cp
+			totalValid++
+			if len(items) >= limit {
+				continue
 			}
-			if r, exists := obj["ready"].(bool); exists {
-				item.Ready = &r
+			item := teamhubagentapi.AgentModelsMagpieModelItem{
+				Id:        clampUTF8(id, 256),
+				Reasoning: localAiBool(obj, "reasoning"),
+			}
+			if dn := strings.TrimSpace(StripHostPaths(localAiString(obj, "display_name"))); dn != "" {
+				cdn := clampUTF8(dn, 120)
+				item.DisplayName = &cdn
+			}
+			if ob := strings.TrimSpace(StripHostPaths(localAiString(obj, "owned_by"))); ob != "" {
+				cob := clampUTF8(ob, 120)
+				item.OwnedBy = &cob
+			}
+			if cw, exists := localAiOptNonNegInt(obj, "context_window"); exists {
+				item.ContextWindow = &cw
+			}
+			if lh, exists := obj["is_local_hint"].(bool); exists {
+				item.IsLocalHint = &lh
+			}
+			if lb := strings.TrimSpace(StripHostPaths(localAiString(obj, "local_backend"))); lb != "" {
+				clb := clampUTF8(lb, 32)
+				item.LocalBackend = &clb
 			}
 			items = append(items, item)
 		}
 	}
+	total := totalValid
+	if upstreamTotal, exists := localAiOptNonNegInt(result, "total"); exists && upstreamTotal > total {
+		total = upstreamTotal
+	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubagentapi.AgentModelsMagpieModelsResponse{
 		ComputerId: computer.ComputerID,
+		Total:      total,
+		Truncated:  total > len(items),
 		Models:     items,
 	})
 }
@@ -1131,12 +1176,12 @@ func (a *App) takeoverAgentMagpieGateway(c *gin.Context) {
 	var fallbackPolicy string
 	if req.FallbackPolicy != nil {
 		switch *req.FallbackPolicy {
-		case teamhubagentapi.AgentModelsMagpieFallbackStrictLocal,
-			teamhubagentapi.AgentModelsMagpieFallbackEscalateCloud,
-			teamhubagentapi.AgentModelsMagpieFallbackAirlockCloud:
+		case teamhubagentapi.AgentModelsMagpieFallbackFailFast,
+			teamhubagentapi.AgentModelsMagpieFallbackLocalOmlx,
+			teamhubagentapi.AgentModelsMagpieFallbackDirect:
 			fallbackPolicy = string(*req.FallbackPolicy)
 		default:
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "fallback_policy is invalid")
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "fallback_policy must be fail_fast, local_omlx, or direct")
 			return
 		}
 	}
@@ -1158,17 +1203,27 @@ func (a *App) takeoverAgentMagpieGateway(c *gin.Context) {
 		return
 	}
 	diff := []typedcard.CliActionDiffItem{{Field: "magpie_takeover", Before: "inactive", After: "active"}}
+	cmdParts := []string{"teamhub models magpie takeover"}
 	if len(runtimes) > 0 {
-		diff = append(diff, typedcard.CliActionDiffItem{Field: "runtimes", After: strings.Join(runtimes, ",")})
+		joined := strings.Join(runtimes, ",")
+		diff = append(diff, typedcard.CliActionDiffItem{Field: "runtimes", After: joined})
+		cmdParts = append(cmdParts, "--runtimes "+joined)
 	}
 	if req.Port != nil {
-		diff = append(diff, typedcard.CliActionDiffItem{Field: "port", After: strconv.Itoa(*req.Port)})
+		portStr := strconv.Itoa(*req.Port)
+		diff = append(diff, typedcard.CliActionDiffItem{Field: "gateway_port", After: portStr})
+		cmdParts = append(cmdParts, "--port "+portStr)
 	}
 	if fallbackPolicy != "" {
 		diff = append(diff, typedcard.CliActionDiffItem{Field: "fallback_policy", After: fallbackPolicy})
+		cmdParts = append(cmdParts, "--fallback-policy "+fallbackPolicy)
 	}
 	if paramsObj.DefaultModelID != "" {
 		diff = append(diff, typedcard.CliActionDiffItem{Field: "default_model_id", After: paramsObj.DefaultModelID})
+		cmdParts = append(cmdParts, "--default-model-id "+paramsObj.DefaultModelID)
+	}
+	if req.SetPiDefault != nil && *req.SetPiDefault {
+		cmdParts = append(cmdParts, "--set-pi-default")
 	}
 	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 		ActionCode:     cliActionCodeModelsMagpieTakeover,
@@ -1180,7 +1235,7 @@ func (a *App) takeoverAgentMagpieGateway(c *gin.Context) {
 		AgentRationale: derefString(req.Reason),
 		TargetSummary:  fmt.Sprintf("Enable Magpie local gateway takeover on %s", computer.DisplayName),
 		ActionSummary:  "Enable Magpie local gateway takeover",
-		CommandPreview: "teamhub models magpie takeover",
+		CommandPreview: strings.Join(cmdParts, " "),
 		OperationID:    derefString(req.OperationId),
 	})
 }
@@ -1459,26 +1514,48 @@ func projectAgentModelListItem(row httpapi.LocalModelView) teamhubagentapi.Agent
 }
 
 func projectAgentMagpieStatus(computerID string, raw map[string]any) teamhubagentapi.AgentModelsMagpieStatusResponse {
+	var probeReady bool
+	var probeCode string
+	var probePort int
+	if probeObj, ok := raw["probe"].(map[string]any); ok {
+		probeReady = localAiBool(probeObj, "ready")
+		probeCode = strings.TrimSpace(StripHostPaths(localAiString(probeObj, "code")))
+		if p, ok := localAiOptNonNegInt(probeObj, "port"); ok && p > 0 && p <= 65535 {
+			probePort = p
+		}
+	}
 	resp := teamhubagentapi.AgentModelsMagpieStatusResponse{
 		ComputerId:     computerID,
 		Online:         true,
 		Supported:      true,
-		Running:        localAiBool(raw, "running"),
-		ActiveTakeover: localAiBool(raw, "active_takeover") || localAiBool(raw, "takeover_active"),
+		Running:        localAiBool(raw, "proxy_running") || probeReady,
+		ActiveTakeover: localAiBool(raw, "enabled"),
 		Runtimes:       []string{},
 	}
 	if port, ok := localAiOptNonNegInt(raw, "port"); ok && port > 0 && port <= 65535 {
 		resp.Port = &port
+	} else if probePort > 0 {
+		resp.Port = &probePort
 	}
 	if fp := strings.TrimSpace(StripHostPaths(localAiString(raw, "fallback_policy"))); fp != "" {
 		cfp := clampUTF8(fp, 64)
 		resp.FallbackPolicy = &cfp
 	}
+	if airlock, exists := raw["airlock_active"].(bool); exists {
+		resp.AirlockActive = &airlock
+	}
+	if mc, exists := localAiOptNonNegInt(raw, "model_count"); exists {
+		resp.ModelCount = &mc
+	}
+	if probeCode != "" {
+		cpc := clampUTF8(probeCode, 64)
+		resp.ProbeCode = &cpc
+	}
 	if dm := strings.TrimSpace(StripHostPaths(localAiString(raw, "default_model_id"))); dm != "" {
 		cdm := clampUTF8(dm, 256)
 		resp.DefaultModelId = &cdm
 	}
-	if rts := localAiOptStringSlice(raw, "runtimes", 32, 64); rts != nil {
+	if rts := localAiOptStringSlice(raw, "taken_over_runtimes", 32, 64); rts != nil {
 		cleaned := make([]string, 0, len(*rts))
 		for _, rt := range *rts {
 			cleaned = append(cleaned, StripHostPaths(rt))

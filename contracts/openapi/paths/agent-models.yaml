@@ -583,6 +583,15 @@ magpieModels:
     security:
       - agentBearer: []
     x-deadline-ms: 15000
+    parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
     responses:
       "200":
         description: Compact Magpie gateway model list.
@@ -590,6 +599,8 @@ magpieModels:
           application/json:
             schema:
               $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMagpieModelsResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":
         $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
       "403":

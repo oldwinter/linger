@@ -73,7 +73,15 @@ function parseBoundedInt(
 }
 
 function parseUnitFloat(raw: string, flag: string): number {
-  const value = Number(raw.trim());
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw invalidFlag(
+      flag,
+      "invalid_value",
+      "must be a number between 0 and 1.",
+    );
+  }
+  const value = Number(trimmed);
   if (!Number.isFinite(value) || value < 0 || value > 1) {
     throw invalidFlag(
       flag,

@@ -5732,8 +5732,11 @@ export interface components {
       reason?: string;
       operation_id?: string;
     };
-    /** @description Empty request probing only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation. */
-    AgentModelsByokListRequest: Record<string, never>;
+    /** @description Request probing only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation. */
+    AgentModelsByokListRequest: {
+      /** @default 20 */
+      limit: number;
+    };
     AgentModelsByokModelItem: {
       id: string;
       name?: string;
@@ -5742,6 +5745,8 @@ export interface components {
     AgentModelsByokListResponse: {
       computer_id: string;
       url: string;
+      total: number;
+      truncated: boolean;
       models: components["schemas"]["AgentModelsByokModelItem"][];
     };
     /** @description Probe only the Computer's already-saved BYOK source with reuse_saved_key=true after SSRF validation. Plaintext api_key and arbitrary base_url are strictly disallowed. */
@@ -5764,23 +5769,32 @@ export interface components {
       active_takeover: boolean;
       port?: number;
       fallback_policy?: string;
+      airlock_active?: boolean;
+      model_count?: number;
+      probe_code?: string;
       default_model_id?: string;
       runtimes: string[];
     };
     AgentModelsMagpieModelItem: {
       id: string;
-      provider?: string;
-      ready?: boolean;
+      display_name?: string;
+      owned_by?: string;
+      reasoning: boolean;
+      context_window?: number;
+      is_local_hint?: boolean;
+      local_backend?: string;
     };
     AgentModelsMagpieModelsResponse: {
       computer_id: string;
+      total: number;
+      truncated: boolean;
       models: components["schemas"]["AgentModelsMagpieModelItem"][];
     };
     AgentModelsMagpieTakeoverRequest: {
       runtimes?: components["schemas"]["AgentModelsRuntime"][];
       port?: number;
       /** @enum {string} */
-      fallback_policy?: "strict_local" | "escalate_cloud" | "airlock_cloud";
+      fallback_policy?: "fail_fast" | "local_omlx" | "direct";
       default_model_id?: string;
       set_pi_default?: boolean;
       reason?: string;
@@ -10573,7 +10587,9 @@ export interface operations {
   };
   listAgentMagpieModels: {
     parameters: {
-      query?: never;
+      query?: {
+        limit?: number;
+      };
       header?: never;
       path?: never;
       cookie?: never;
@@ -10589,6 +10605,7 @@ export interface operations {
           "application/json": components["schemas"]["AgentModelsMagpieModelsResponse"];
         };
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];

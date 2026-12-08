@@ -447,12 +447,22 @@ func (a *App) setAgentPrivacyRouting(c *gin.Context) {
 		}
 		diff := []typedcard.CliActionDiffItem{
 			{Field: "task_kind", Before: before.TaskKind, After: next.TaskKind},
-			{Field: "tier", Before: before.Tier, After: next.Tier},
+			{Field: "routing_tier", Before: before.Tier, After: next.Tier},
 			{
-				Field:  "require_privacy_airlock_on_cloud",
+				Field:  "require_airlock",
 				Before: strconv.FormatBool(before.RequirePrivacyAirlockOnCloud),
 				After:  strconv.FormatBool(next.RequirePrivacyAirlockOnCloud),
 			},
+		}
+		cmdParts := []string{fmt.Sprintf("teamhub privacy routing set %s --tier %s", taskKind, next.Tier)}
+		if req.RequirePrivacyAirlockOnCloud != nil {
+			cmdParts = append(cmdParts, fmt.Sprintf("--require-airlock=%t", *req.RequirePrivacyAirlockOnCloud))
+		}
+		if req.MinConfidence != nil {
+			cmdParts = append(cmdParts, fmt.Sprintf("--min-confidence %.2f", float64(*req.MinConfidence)))
+		}
+		if req.LatencyBudgetMs != nil {
+			cmdParts = append(cmdParts, fmt.Sprintf("--latency-budget-ms %d", *req.LatencyBudgetMs))
 		}
 		a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 			ActionCode:           cliActionCodePrivacyRoutingDowngrade,
@@ -466,7 +476,7 @@ func (a *App) setAgentPrivacyRouting(c *gin.Context) {
 			AgentRationale:       derefString(req.Reason),
 			TargetSummary:        fmt.Sprintf("Downgrade privacy routing for %s (%s -> %s)", taskKind, before.Tier, next.Tier),
 			ActionSummary:        fmt.Sprintf("Downgrade routing for %s (%s -> %s)", taskKind, before.Tier, next.Tier),
-			CommandPreview:       fmt.Sprintf("teamhub privacy routing set %s --tier %s", taskKind, next.Tier),
+			CommandPreview:       strings.Join(cmdParts, " "),
 			RiskFlags:            []string{typedcard.CliActionRiskFlagSecurityDowngrade},
 			OperationID:          derefString(req.OperationId),
 		})
@@ -882,10 +892,19 @@ func isPrivacyRoutingDowngrade(before, after localailab.TaskRoutingPolicy, reque
 	if privacyRoutingTierRank[after.Tier] < privacyRoutingTierRank[before.Tier] {
 		return true
 	}
+	if !after.RequirePrivacyAirlockOnCloud && after.Tier != "local_only" {
+		return true
+	}
 	if before.RequirePrivacyAirlockOnCloud && !after.RequirePrivacyAirlockOnCloud {
 		return true
 	}
-	if requestedAirlock != nil && !*requestedAirlock && (after.Tier == "cloud_direct" || after.Tier == "local_first_escalate") {
+	if requestedAirlock != nil && !*requestedAirlock && after.Tier != "local_only" {
+		return true
+	}
+	if after.Tier == "local_first_escalate" && (after.MinConfidence > before.MinConfidence ||
+		(before.LatencyBudgetMs > 0 && after.LatencyBudgetMs > 0 && after.LatencyBudgetMs < before.LatencyBudgetMs) ||
+		after.MaxConsecutiveToolErrors < before.MaxConsecutiveToolErrors ||
+		after.MaxSchemaRetries < before.MaxSchemaRetries) {
 		return true
 	}
 	return false
@@ -899,7 +918,7 @@ func validatePrivacyConfigCandidate(cfg localailab.PrivacyRouterConfig) (localai
 func buildPrivacyPolicyDiff(before, after localailab.PrivacyPolicyState) []typedcard.CliActionDiffItem {
 	var diff []typedcard.CliActionDiffItem
 	if before.Mode != after.Mode {
-		diff = append(diff, typedcard.CliActionDiffItem{Field: "mode", Before: before.Mode, After: after.Mode})
+		diff = append(diff, typedcard.CliActionDiffItem{Field: "privacy_mode", Before: before.Mode, After: after.Mode})
 	}
 	if before.LocalClassifierEnabled != after.LocalClassifierEnabled {
 		diff = append(diff, typedcard.CliActionDiffItem{
@@ -921,7 +940,7 @@ func buildPrivacyPolicyDiff(before, after localailab.PrivacyPolicyState) []typed
 		diff = append(diff, typedcard.CliActionDiffItem{Field: "block_categories", Before: beforeCats, After: afterCats})
 	}
 	if len(diff) == 0 {
-		diff = append(diff, typedcard.CliActionDiffItem{Field: "mode", Before: before.Mode, After: after.Mode})
+		diff = append(diff, typedcard.CliActionDiffItem{Field: "privacy_mode", Before: before.Mode, After: after.Mode})
 	}
 	return diff
 }

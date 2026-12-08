@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -15,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
@@ -31,6 +33,7 @@ type fakeW1AComputers struct {
 	modelSourceStatus nodeservicesinternal.ModelSourceStatus
 	byokListCalls     []nodeservicesinternal.ByokEndpointInput
 	byokTestCalls     []nodeservicesinternal.ByokTestRequest
+	byokModels        []nodeservicesinternal.ByokModel
 	kitCalls          []roomagent.LocalModelsKitActionCommand
 	telemetrySnap     nodeservicesinternal.SystemTelemetrySnapshot
 }
@@ -94,11 +97,13 @@ func (f *fakeW1AComputers) TestLocalComputerByok(_ context.Context, _ roomagent.
 
 func (f *fakeW1AComputers) ListLocalComputerByokModels(_ context.Context, _ roomagent.ModelSourceTarget, ep nodeservicesinternal.ByokEndpointInput) (nodeservicesinternal.ByokModelList, error) {
 	f.byokListCalls = append(f.byokListCalls, ep)
+	models := f.byokModels
+	if len(models) == 0 {
+		models = []nodeservicesinternal.ByokModel{{Id: "gpt-4.1-mini"}}
+	}
 	return nodeservicesinternal.ByokModelList{
-		Url: ep.BaseUrl + ep.Path + "/models?secret=should_strip",
-		Models: []nodeservicesinternal.ByokModel{
-			{Id: "gpt-4.1-mini"},
-		},
+		Url:    ep.BaseUrl + ep.Path + "/models?secret=should_strip",
+		Models: models,
 	}, nil
 }
 
@@ -568,5 +573,343 @@ func TestW1ASystemStatusAndModelsBudgets(t *testing.T) {
 	}
 	if mlResp.StateFilter != teamhubagentapi.AgentModelsListStateFilterActive || mlResp.ReturnedCount != 2 {
 		t.Fatalf("expected default active filter returning 2 models (excluding absent), got %+v", mlResp)
+	}
+}
+
+func TestW1AMagpieRealDaemonContractAndListLimits(t *testing.T) {
+	// Build a realistic LocalGatewayStatus and 30-item LocalGatewayModelList
+	// matching contracts/openapi/components/local-gateway.yaml.
+	rawModels := make([]map[string]any, 0, 30)
+	for i := range 30 {
+		rawModels = append(rawModels, map[string]any{
+			"id":             fmt.Sprintf("magpie/model-%02d", i+1),
+			"display_name":   fmt.Sprintf("Model %02d", i+1),
+			"owned_by":       "omlx",
+			"reasoning":      i%2 == 0,
+			"context_window": 32768,
+			"is_local_hint":  true,
+			"local_backend":  "omlx",
+		})
+	}
+	fakeDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		switch body["action"] {
+		case "local_gateway_status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"provider":                  "extgw-magpie",
+					"enabled":                   true,
+					"port":                      8421,
+					"port_source":               "default",
+					"taken_over_runtimes":       []string{"pi", "claude"},
+					"fallback_policy":           "local_omlx",
+					"airlock_active":            true,
+					"proxy_running":             true,
+					"active_leases":             2,
+					"model_count":               30,
+					"has_pre_takeover_snapshot": true,
+					"probe": map[string]any{
+						"ready":       true,
+						"code":        "ready",
+						"port":        8421,
+						"port_source": "default",
+					},
+				},
+			})
+		case "local_gateway_models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"provider":    "extgw-magpie",
+					"port":        8421,
+					"port_source": "default",
+					"total":       30,
+					"models":      rawModels,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer fakeDaemon.Close()
+
+	baseURL := "https://api.openai.com/v1"
+	protocol := nodeservicesinternal.ByokProtocolOpenaiChat
+	byokModels := make([]nodeservicesinternal.ByokModel, 0, 30)
+	for i := range 30 {
+		byokModels = append(byokModels, nodeservicesinternal.ByokModel{Id: fmt.Sprintf("byok-model-%02d", i+1)})
+	}
+	computers := &fakeW1AComputers{
+		modelSourceStatus: nodeservicesinternal.ModelSourceStatus{
+			Mode:         nodeservicesinternal.ModelSourceModeByok,
+			Runtime:      nodeservicesinternal.ModelSourceRuntimePi,
+			RuntimeModel: "gpt-4.1-mini",
+			Byok: nodeservicesinternal.ByokSummary{
+				Configured: true,
+				KeySaved:   true,
+				BaseUrl:    &baseURL,
+				Protocol:   &protocol,
+			},
+		},
+		byokModels: byokModels,
+	}
+	app, cards := newW1ATestApp(t, computers, nil)
+	app.cfg.NodeServicesURL = fakeDaemon.URL
+	app.cfg.NodeServicesInternalToken = "test-internal-token"
+
+	// 1. Real LocalGatewayStatus projection reads proxy_running/probe.ready, enabled, taken_over_runtimes.
+	statusRec := invokeAgentJSON(app.getAgentMagpieStatus, http.MethodGet, "/api/agent/v1/models/magpie/status", nil)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("magpie status=%d body=%s", statusRec.Code, statusRec.Body.String())
+	}
+	var st teamhubagentapi.AgentModelsMagpieStatusResponse
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Running || !st.ActiveTakeover || st.Port == nil || *st.Port != 8421 ||
+		len(st.Runtimes) != 2 || st.Runtimes[0] != "claude" || st.Runtimes[1] != "pi" ||
+		st.FallbackPolicy == nil || *st.FallbackPolicy != "local_omlx" ||
+		st.AirlockActive == nil || !*st.AirlockActive ||
+		st.ModelCount == nil || *st.ModelCount != 30 ||
+		st.ProbeCode == nil || *st.ProbeCode != "ready" {
+		t.Fatalf("unexpected real Magpie status projection: %+v", st)
+	}
+
+	// Probe-only readiness (proxy_running=false, probe.ready=true) must still report running=true.
+	probeOnly := projectAgentMagpieStatus("lc_test_1", map[string]any{
+		"enabled":       false,
+		"proxy_running": false,
+		"probe":         map[string]any{"ready": true, "code": "ready", "port": 11435},
+	})
+	if !probeOnly.Running || probeOnly.ActiveTakeover || probeOnly.Port == nil || *probeOnly.Port != 11435 {
+		t.Fatalf("unexpected probe-only Magpie projection: %+v", probeOnly)
+	}
+
+	// 2. Real LocalGatewayModel projection + default limit 20 & custom limit 5.
+	modelsRec := invokeAgentJSON(app.listAgentMagpieModels, http.MethodGet, "/api/agent/v1/models/magpie/models", nil)
+	if modelsRec.Code != http.StatusOK {
+		t.Fatalf("magpie models=%d body=%s", modelsRec.Code, modelsRec.Body.String())
+	}
+	var mm teamhubagentapi.AgentModelsMagpieModelsResponse
+	if err := json.Unmarshal(modelsRec.Body.Bytes(), &mm); err != nil {
+		t.Fatal(err)
+	}
+	if len(mm.Models) != 20 || mm.Total != 30 || !mm.Truncated {
+		t.Fatalf("expected default limit=20 of 30 truncated, got len=%d total=%d truncated=%v", len(mm.Models), mm.Total, mm.Truncated)
+	}
+	first := mm.Models[0]
+	if first.OwnedBy == nil || *first.OwnedBy != "omlx" ||
+		first.IsLocalHint == nil || !*first.IsLocalHint ||
+		first.LocalBackend == nil || *first.LocalBackend != "omlx" ||
+		!first.Reasoning || first.ContextWindow == nil || *first.ContextWindow != 32768 {
+		t.Fatalf("real LocalGatewayModel fields lost in projection: %+v", first)
+	}
+	limitRec := invokeAgentJSON(app.listAgentMagpieModels, http.MethodGet, "/api/agent/v1/models/magpie/models?limit=5", nil)
+	if limitRec.Code != http.StatusOK {
+		t.Fatalf("magpie models ?limit=5 failed: %d", limitRec.Code)
+	}
+	var mm5 teamhubagentapi.AgentModelsMagpieModelsResponse
+	_ = json.Unmarshal(limitRec.Body.Bytes(), &mm5)
+	if len(mm5.Models) != 5 || mm5.Total != 30 || !mm5.Truncated {
+		t.Fatalf("expected 5 of 30, got len=%d total=%d truncated=%v", len(mm5.Models), mm5.Total, mm5.Truncated)
+	}
+	badLimitRec := invokeAgentJSON(app.listAgentMagpieModels, http.MethodGet, "/api/agent/v1/models/magpie/models?limit=101", nil)
+	if badLimitRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for limit=101, got %d", badLimitRec.Code)
+	}
+
+	// 3. Real LocalGatewayFallbackPolicy enum (fail_fast | local_omlx | direct); reject invented values.
+	for _, validPolicy := range []string{"fail_fast", "local_omlx", "direct"} {
+		rec := invokeAgentJSON(app.takeoverAgentMagpieGateway, http.MethodPost, "/api/agent/v1/models/magpie/takeover", map[string]any{
+			"runtimes":        []string{"claude"},
+			"fallback_policy": validPolicy,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected valid fallback_policy %q to succeed, got %d: %s", validPolicy, rec.Code, rec.Body.String())
+		}
+	}
+	if len(*cards) != 3 {
+		t.Fatalf("expected 3 takeover confirmation cards, got %d", len(*cards))
+	}
+	badPolicyRec := invokeAgentJSON(app.takeoverAgentMagpieGateway, http.MethodPost, "/api/agent/v1/models/magpie/takeover", map[string]any{
+		"fallback_policy": "strict_local",
+	})
+	if badPolicyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid fallback_policy strict_local, got %d", badPolicyRec.Code)
+	}
+
+	// 4. BYOK list default limit=20 and custom limit=5.
+	origLookup := lookupByokHostIPs
+	lookupByokHostIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	t.Cleanup(func() { lookupByokHostIPs = origLookup })
+
+	byokRec := invokeAgentJSON(app.listAgentByokModels, http.MethodPost, "/api/agent/v1/models/byok/list", map[string]any{})
+	if byokRec.Code != http.StatusOK {
+		t.Fatalf("byok list=%d body=%s", byokRec.Code, byokRec.Body.String())
+	}
+	var bl teamhubagentapi.AgentModelsByokListResponse
+	_ = json.Unmarshal(byokRec.Body.Bytes(), &bl)
+	if len(bl.Models) != 20 || bl.Total != 30 || !bl.Truncated {
+		t.Fatalf("expected default byok limit=20 of 30, got len=%d total=%d truncated=%v", len(bl.Models), bl.Total, bl.Truncated)
+	}
+	byok5Rec := invokeAgentJSON(app.listAgentByokModels, http.MethodPost, "/api/agent/v1/models/byok/list", map[string]any{"limit": 5})
+	if byok5Rec.Code != http.StatusOK {
+		t.Fatalf("byok list limit=5=%d", byok5Rec.Code)
+	}
+	var bl5 teamhubagentapi.AgentModelsByokListResponse
+	_ = json.Unmarshal(byok5Rec.Body.Bytes(), &bl5)
+	if len(bl5.Models) != 5 || bl5.Total != 30 || !bl5.Truncated {
+		t.Fatalf("expected byok limit=5 of 30, got len=%d total=%d truncated=%v", len(bl5.Models), bl5.Total, bl5.Truncated)
+	}
+}
+
+func TestW1AExecutorFailClosedAndRoutingDowngradeHardening(t *testing.T) {
+	t.Parallel()
+
+	// 1. privacyVaultClearExecutor must fail closed when the Local Computer is offline.
+	computers := &fakeW1AComputers{
+		modelSourceStatus: nodeservicesinternal.ModelSourceStatus{
+			Mode:         nodeservicesinternal.ModelSourceModeLocal,
+			Runtime:      nodeservicesinternal.ModelSourceRuntimePi,
+			RuntimeModel: "localmodels/qwen3-4b:Q4_K_M",
+		},
+	}
+	app, cards := newW1ATestApp(t, computers, nil)
+	staleTime := time.Now().UTC().Add(-24 * time.Hour)
+	offlineComp := agentruntimestate.LocalComputer{
+		ComputerID:  "lc_test_1",
+		DisplayName: "Offline Mac",
+		Status:      "offline",
+		LastSeenAt:  &staleTime,
+		Owner: agentruntimestate.LocalComputerOwner{
+			TenantID:     "tenant_1",
+			OwnerActorID: "actor_sponsor_1",
+		},
+	}
+	app.localComputerGetter = func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+		return offlineComp, nil
+	}
+	vaultParams, _ := json.Marshal(privacyVaultClearParams{SessionID: "sess_1"})
+	vaultRes, err := app.privacyVaultClearExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+		ComputerID: "lc_test_1",
+		Params:     vaultParams,
+	})
+	if err != nil || vaultRes.Status != "failed" || vaultRes.Outcome != "local computer is offline" {
+		t.Fatalf("offline vault clear must fail closed, got status=%q outcome=%q err=%v", vaultRes.Status, vaultRes.Outcome, err)
+	}
+
+	// 2. modelsSourceSwitchExecutor must fail on BusyAgents, SwitchComputerRuntime error, or empty/mismatched status.
+	now := time.Now().UTC()
+	onlineComp := agentruntimestate.LocalComputer{
+		ComputerID:  "lc_test_1",
+		DisplayName: "Mac Studio",
+		Status:      "online",
+		LastSeenAt:  &now,
+		Owner: agentruntimestate.LocalComputerOwner{
+			TenantID:     "tenant_1",
+			OwnerActorID: "actor_sponsor_1",
+		},
+	}
+	app.localComputerGetter = func(context.Context, string) (agentruntimestate.LocalComputer, error) {
+		return onlineComp, nil
+	}
+	switchParams, _ := json.Marshal(modelsSourceSwitchParams{
+		Mode:    "subscription",
+		Runtime: "claude",
+	})
+	switchReq := typedcard.CliActionConfirmationRequest{
+		ComputerID:     "lc_test_1",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         switchParams,
+	}
+
+	app.cliComputerRuntimeSwitcher = func(_ context.Context, _ agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error) {
+		return agentregistry.ComputerRuntimeSwitchResult{
+			BusyAgents: []agentregistry.BusyComputerAgent{{AgentID: "actor_busy_1", Name: "Coder"}},
+		}, nil
+	}
+	busyRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, switchReq)
+	if err != nil || busyRes.Status != "failed" || !strings.Contains(busyRes.Outcome, "busy agent") {
+		t.Fatalf("expected busy agents failure, got status=%q outcome=%q err=%v", busyRes.Status, busyRes.Outcome, err)
+	}
+
+	app.cliComputerRuntimeSwitcher = func(_ context.Context, _ agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error) {
+		return agentregistry.ComputerRuntimeSwitchResult{}, errors.New("db unavailable")
+	}
+	errRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, switchReq)
+	if err != nil || errRes.Status != "failed" || !strings.Contains(errRes.Outcome, "switching agent runtimes failed") {
+		t.Fatalf("expected runtime switch error failure, got status=%q outcome=%q err=%v", errRes.Status, errRes.Outcome, err)
+	}
+
+	// Empty RuntimeModel returned from ApplyLocalComputerModelSource must fail closed.
+	computers.modelSourceStatus.RuntimeModel = ""
+	app.cliComputerRuntimeSwitcher = func(_ context.Context, _ agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error) {
+		return agentregistry.ComputerRuntimeSwitchResult{UpdatedAgents: 1}, nil
+	}
+	emptyModelRes, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, switchReq)
+	if err != nil || emptyModelRes.Status != "failed" {
+		t.Fatalf("expected empty runtime_model apply to fail, got status=%q outcome=%q err=%v", emptyModelRes.Status, emptyModelRes.Outcome, err)
+	}
+
+	// 3. Security Low #1: unproxied non-local_only route or escalation loosening must escalate to Tier C.
+	unproxiedBefore := localailab.TaskRoutingPolicy{
+		TaskKind:                     "background_memory",
+		Tier:                         "local_first_escalate",
+		LatencyBudgetMs:              8000,
+		MinConfidence:                0.6,
+		MaxConsecutiveToolErrors:     2,
+		MaxSchemaRetries:             2,
+		RequirePrivacyAirlockOnCloud: false,
+	}
+	unproxiedAfter := unproxiedBefore
+	unproxiedAfter.MinConfidence = 0.9
+	if !isPrivacyRoutingDowngrade(unproxiedBefore, unproxiedAfter, nil) {
+		t.Fatal("expected unproxied local_first_escalate threshold tweak to require Tier C confirmation")
+	}
+	airlockedBefore := unproxiedBefore
+	airlockedBefore.RequirePrivacyAirlockOnCloud = true
+	airlockedTighter := airlockedBefore
+	airlockedTighter.Tier = "local_only"
+	if isPrivacyRoutingDowngrade(airlockedBefore, airlockedTighter, nil) {
+		t.Fatal("tightening to local_only must remain Tier B")
+	}
+
+	// 4. Canonical FrozenDiff keys & enriched CommandPreview on kit apply and magpie takeover.
+	kitRec := invokeAgentJSON(app.applyAgentModelsKitUpdate, http.MethodPost, "/api/agent/v1/models/kit/apply", map[string]any{
+		"channel":     "beta",
+		"force_retry": true,
+	})
+	if kitRec.Code != http.StatusOK || len(*cards) != 1 {
+		t.Fatalf("kit apply failed: code=%d cards=%d", kitRec.Code, len(*cards))
+	}
+	if !strings.Contains((*cards)[0].CliActionConfirmation.View.CommandPreview, "--force-retry") {
+		t.Fatalf("expected --force-retry in kit CommandPreview, got %q", (*cards)[0].CliActionConfirmation.View.CommandPreview)
+	}
+
+	mpRec := invokeAgentJSON(app.takeoverAgentMagpieGateway, http.MethodPost, "/api/agent/v1/models/magpie/takeover", map[string]any{
+		"runtimes":        []string{"claude", "codex"},
+		"port":            8421,
+		"fallback_policy": "local_omlx",
+	})
+	if mpRec.Code != http.StatusOK || len(*cards) != 2 {
+		t.Fatalf("magpie takeover failed: code=%d cards=%d", mpRec.Code, len(*cards))
+	}
+	mpView := (*cards)[1].CliActionConfirmation.View
+	if !strings.Contains(mpView.CommandPreview, "--fallback-policy local_omlx") ||
+		!strings.Contains(mpView.CommandPreview, "--port 8421") ||
+		!strings.Contains(mpView.CommandPreview, "--runtimes claude,codex") {
+		t.Fatalf("expected rich Magpie CommandPreview, got %q", mpView.CommandPreview)
+	}
+	hasGatewayPort := false
+	for _, item := range mpView.FrozenDiff {
+		if item.Field == "gateway_port" && item.After == "8421" {
+			hasGatewayPort = true
+		}
+	}
+	if !hasGatewayPort {
+		t.Fatalf("expected canonical gateway_port diff key, got %+v", mpView.FrozenDiff)
 	}
 }

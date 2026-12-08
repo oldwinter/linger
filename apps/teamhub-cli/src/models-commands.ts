@@ -36,9 +36,9 @@ const RUNTIMES = new Set<AgentRuntime>([
   "hermes",
 ]);
 const FALLBACK_POLICIES = new Set<NonNullable<FallbackPolicy>>([
-  "strict_local",
-  "escalate_cloud",
-  "airlock_cloud",
+  "fail_fast",
+  "local_omlx",
+  "direct",
 ]);
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u;
 
@@ -1065,25 +1065,36 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
     schema: true,
     operationId: false,
     discoveryTags: ["models", "byok", "list", "custom", "endpoint"],
-    usage: ["[flags]"],
+    usage: ["[--limit <1-100>]"],
     arguments: [],
-    options: {},
-    examples: ["teamhub models byok list --json"],
+    options: {
+      "--limit": {
+        description: "Maximum models to return, 1-100 (default 20).",
+      },
+    },
+    examples: [
+      "teamhub models byok list --json",
+      "teamhub models byok list --limit 20 --json",
+    ],
     notes: [
       "Probes only the saved BYOK endpoint with reuse_saved_key=true after SSRF/DNS-rebinding checks; never accepts --api-key.",
     ],
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      properties: {},
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
     },
     outputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["computer_id", "url", "models"],
+      required: ["computer_id", "url", "total", "truncated", "models"],
       properties: {
         computer_id: { type: "string" },
         url: { type: "string" },
+        total: { type: "integer", minimum: 0 },
+        truncated: { type: "boolean" },
         models: {
           type: "array",
           items: {
@@ -1101,11 +1112,22 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
     },
     async normalize(args) {
       assertPositionals(args, 0);
-      return { input: {} };
+      const rawLimit = option(args, "--limit");
+      const limit =
+        rawLimit !== undefined
+          ? parseBoundedInt(rawLimit, "--limit", 1, 100)
+          : undefined;
+      return {
+        input: {
+          ...(limit !== undefined ? { limit } : {}),
+        },
+      };
     },
-    async execute(_input, { client }) {
+    async execute(input, { client }) {
       const response = client.api.POST("/api/agent/v1/models/byok/list", {
-        body: {},
+        body: {
+          limit: typeof input.limit === "number" ? input.limit : 20,
+        },
       });
       return await teamHubData(response);
     },
@@ -1113,8 +1135,10 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
       const models = Array.isArray(result.models)
         ? (result.models as Json[])
         : [];
+      const total =
+        typeof result.total === "number" ? result.total : models.length;
       const lines = [
-        `BYOK models (${line(result.url)}, ${models.length} model(s)):`,
+        `BYOK models (${line(result.url)}, showing ${models.length}/${total}):`,
       ];
       for (const m of models) {
         lines.push(`  ${line(m.id)}`);
@@ -1253,6 +1277,9 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
         active_takeover: { type: "boolean" },
         port: { type: "integer", minimum: 0, maximum: 65535 },
         fallback_policy: { type: "string" },
+        airlock_active: { type: "boolean" },
+        model_count: { type: "integer", minimum: 0 },
+        probe_code: { type: "string" },
         default_model_id: { type: "string" },
         runtimes: { type: "array", items: { type: "string" } },
       },
@@ -1291,32 +1318,47 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
     schema: true,
     operationId: false,
     discoveryTags: ["models", "magpie", "gateway", "models", "list"],
-    usage: ["[flags]"],
+    usage: ["[--limit <1-100>]"],
     arguments: [],
-    options: {},
-    examples: ["teamhub models magpie models --json"],
+    options: {
+      "--limit": {
+        description: "Maximum models to return, 1-100 (default 20).",
+      },
+    },
+    examples: [
+      "teamhub models magpie models --json",
+      "teamhub models magpie models --limit 20 --json",
+    ],
     notes: [],
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      properties: {},
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
     },
     outputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["computer_id", "models"],
+      required: ["computer_id", "total", "truncated", "models"],
       properties: {
         computer_id: { type: "string" },
+        total: { type: "integer", minimum: 0 },
+        truncated: { type: "boolean" },
         models: {
           type: "array",
           items: {
             type: "object",
             additionalProperties: false,
-            required: ["id"],
+            required: ["id", "reasoning"],
             properties: {
               id: { type: "string" },
-              provider: { type: "string" },
-              ready: { type: "boolean" },
+              display_name: { type: "string" },
+              owned_by: { type: "string" },
+              reasoning: { type: "boolean" },
+              context_window: { type: "integer", minimum: 0 },
+              is_local_hint: { type: "boolean" },
+              local_backend: { type: "string" },
             },
           },
         },
@@ -1324,22 +1366,43 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
     },
     async normalize(args) {
       assertPositionals(args, 0);
-      return { input: {} };
+      const rawLimit = option(args, "--limit");
+      const limit =
+        rawLimit !== undefined
+          ? parseBoundedInt(rawLimit, "--limit", 1, 100)
+          : undefined;
+      return {
+        input: {
+          ...(limit !== undefined ? { limit } : {}),
+        },
+      };
     },
-    async execute(_input, { client }) {
-      const response = client.api.GET("/api/agent/v1/models/magpie/models");
+    async execute(input, { client }) {
+      const response = client.api.GET("/api/agent/v1/models/magpie/models", {
+        params: {
+          query: {
+            ...(typeof input.limit === "number" ? { limit: input.limit } : {}),
+          },
+        },
+      });
       return await teamHubData(response);
     },
     render(result) {
       const models = Array.isArray(result.models)
         ? (result.models as Json[])
         : [];
+      const total =
+        typeof result.total === "number" ? result.total : models.length;
       const lines = [
-        `Magpie models (${line(result.computer_id)}, ${models.length} model(s)):`,
+        `Magpie models (${line(result.computer_id)}, showing ${models.length}/${total}):`,
       ];
       for (const m of models) {
+        const meta = [
+          m.owned_by ? line(m.owned_by) : "",
+          m.local_backend ? line(m.local_backend) : "",
+        ].filter(Boolean);
         lines.push(
-          `  ${line(m.id)}${m.provider ? ` (${line(m.provider)})` : ""}`,
+          `  ${line(m.id)}${meta.length ? ` (${meta.join(", ")})` : ""}`,
         );
       }
       return lines.join("\n");
@@ -1356,7 +1419,7 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
     schema: true,
     discoveryTags: ["models", "magpie", "takeover", "gateway", "proxy"],
     usage: [
-      "[--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy strict_local|escalate_cloud|airlock_cloud] [--default-model-id <id>] [--set-pi-default] [--reason <text>]",
+      "[--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy fail_fast|local_omlx|direct] [--default-model-id <id>] [--set-pi-default] [--reason <text>]",
     ],
     arguments: [],
     options: {
@@ -1365,8 +1428,7 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
       },
       "--port": { description: "Gateway port (1024-65535)." },
       "--fallback-policy": {
-        description:
-          "Fallback policy: strict_local, escalate_cloud, or airlock_cloud.",
+        description: "Fallback policy: fail_fast, local_omlx, or direct.",
       },
       "--default-model-id": {
         description: "Default model ID served by Magpie gateway.",
@@ -1380,7 +1442,7 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
       },
     },
     examples: [
-      "teamhub models magpie takeover --runtimes claude,codex --fallback-policy airlock_cloud --json",
+      "teamhub models magpie takeover --runtimes claude,codex --fallback-policy local_omlx --json",
     ],
     notes: [
       "Always requires Sponsor approval via cli_action_confirmation (exit code 6).",
@@ -1428,7 +1490,7 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
           throw invalidFlag(
             "--fallback-policy",
             "invalid_value",
-            "must be strict_local, escalate_cloud, or airlock_cloud.",
+            "must be fail_fast, local_omlx, or direct.",
           );
         }
         input.fallback_policy = rawPolicy;

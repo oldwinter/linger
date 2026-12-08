@@ -495,7 +495,7 @@ export const commandExamples: Record<string, string[]> = {
     "--runtimes",
     "claude,codex",
     "--fallback-policy",
-    "airlock_cloud",
+    "local_omlx",
   ],
   models_magpie_restore: ["--reason", "Restore original configs"],
   system_status: [],

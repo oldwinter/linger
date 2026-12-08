@@ -298,10 +298,11 @@ func (a *App) privacyVaultClearExecutor() CliActionHandler {
 			if err != nil {
 				return cliActionFailed("local computer unavailable")
 			}
-			if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-				if _, err := a.dispatchDaemonLocalAiControl(ctx, computer, "purge_vault", map[string]any{"session_id": params.SessionID}); err != nil {
-					return cliActionFailed("could not purge session vault")
-				}
+			if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
+				return cliActionFailed("local computer is offline")
+			}
+			if _, err := a.dispatchDaemonLocalAiControl(ctx, computer, "purge_vault", map[string]any{"session_id": params.SessionID}); err != nil {
+				return cliActionFailed("could not purge session vault")
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
@@ -503,13 +504,19 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 			if err != nil {
 				return cliActionFailed("model source switch refused or failed")
 			}
-			if a.agents != nil {
+			publicStatus, pubErr := publicModelSourceStatus(status)
+			if pubErr != nil || strings.TrimSpace(status.RuntimeModel) == "" || publicStatus.Mode != switchReq.Mode {
+				return cliActionFailed("model source apply returned an unexpected or incomplete status")
+			}
+			updatedAgents := 0
+			terminatedRuns := 0
+			if a.cliComputerRuntimeSwitcher != nil || a.agents != nil {
 				effort := ""
 				if status.ReasoningEffort != nil {
 					effort = *status.ReasoningEffort
 				}
 				effectiveDirectPi := directPi || (status.DirectPi != nil && *status.DirectPi)
-				result, switchErr := a.agents.SwitchComputerRuntime(applyCtx, agentregistry.ComputerRuntimeSwitch{
+				switchInput := agentregistry.ComputerRuntimeSwitch{
 					TenantID:        computer.Owner.TenantID,
 					OwnerActorID:    req.SponsorActorID,
 					ComputerID:      computer.ComputerID,
@@ -518,18 +525,37 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 					Model:           status.RuntimeModel,
 					ReasoningEffort: effort,
 					TerminateWork:   params.ForceTerminate,
-				})
-				if switchErr == nil && len(result.TerminatedRuns) > 0 {
+				}
+				var (
+					result    agentregistry.ComputerRuntimeSwitchResult
+					switchErr error
+				)
+				if a.cliComputerRuntimeSwitcher != nil {
+					result, switchErr = a.cliComputerRuntimeSwitcher(applyCtx, switchInput)
+				} else {
+					result, switchErr = a.agents.SwitchComputerRuntime(applyCtx, switchInput)
+				}
+				if switchErr != nil {
+					return cliActionFailed("model source applied on host, but switching agent runtimes failed")
+				}
+				if len(result.TerminatedRuns) > 0 {
 					a.stopTerminatedRuns(ctx, result.TerminatedRuns)
 				}
+				if len(result.BusyAgents) > 0 {
+					return cliActionFailed(fmt.Sprintf("model source applied on host, but %d busy agent(s) were not switched; retry with --force-terminate", len(result.BusyAgents)))
+				}
+				updatedAgents = result.UpdatedAgents
+				terminatedRuns = len(result.TerminatedRuns)
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
 				Data: map[string]any{
-					"computer_id":   computer.ComputerID,
-					"mode":          string(status.Mode),
-					"runtime":       string(status.Runtime),
-					"runtime_model": status.RuntimeModel,
+					"computer_id":          computer.ComputerID,
+					"mode":                 string(status.Mode),
+					"runtime":              string(status.Runtime),
+					"runtime_model":        status.RuntimeModel,
+					"updated_agent_count":  updatedAgents,
+					"terminated_run_count": terminatedRuns,
 				},
 			}, nil
 		},
@@ -558,7 +584,14 @@ func (a *App) modelsMagpieTakeoverExecutor() CliActionHandler {
 				payload["port"] = *params.Port
 			}
 			if params.FallbackPolicy != "" {
-				payload["fallback_policy"] = params.FallbackPolicy
+				switch httpapi.LocalGatewayFallbackPolicy(params.FallbackPolicy) {
+				case httpapi.LocalGatewayFallbackPolicyFailFast,
+					httpapi.LocalGatewayFallbackPolicyLocalOmlx,
+					httpapi.LocalGatewayFallbackPolicyDirect:
+					payload["fallback_policy"] = params.FallbackPolicy
+				default:
+					return cliActionFailed("invalid magpie fallback_policy")
+				}
 			}
 			if params.DefaultModelID != "" {
 				payload["default_model_id"] = params.DefaultModelID
@@ -568,7 +601,7 @@ func (a *App) modelsMagpieTakeoverExecutor() CliActionHandler {
 			}
 			status, err := a.dispatchLocalGatewayControl(ctx, computer, "local_gateway_takeover", payload)
 			if err != nil {
-				return cliActionFailed(fmt.Sprintf("magpie takeover failed: %s", err.Error()))
+				return cliActionFailed("magpie takeover failed")
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
@@ -590,7 +623,7 @@ func (a *App) modelsMagpieRestoreExecutor() CliActionHandler {
 			}
 			status, err := a.dispatchLocalGatewayControl(ctx, computer, "local_gateway_restore", nil)
 			if err != nil {
-				return cliActionFailed(fmt.Sprintf("magpie restore failed: %s", err.Error()))
+				return cliActionFailed("magpie restore failed")
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
