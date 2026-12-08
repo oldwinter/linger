@@ -79,7 +79,7 @@ func claudeShapeEnv(env []string) []string {
 	var out []string
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(name, "TMPDIR") || strings.EqualFold(name, "TMP") || strings.EqualFold(name, "TEMP") {
+		if strings.EqualFold(name, "TMPDIR") || strings.EqualFold(name, "TMP") || strings.EqualFold(name, "TEMP") || strings.EqualFold(name, "GOTMPDIR") {
 			continue
 		}
 		out = append(out, entry)

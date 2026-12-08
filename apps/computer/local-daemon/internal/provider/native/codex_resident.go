@@ -34,9 +34,9 @@ func (p *codexProcess) residentAttrs() []any {
 }
 
 // codexEnvDigest hashes the filtered child environment (excluding transient
-// temp directory vars TMPDIR/TMP/TEMP) with SHA-256 so external gateway toggles,
-// capability token rotations, or per-Bot attribution key changes never reuse a
-// stale parked codex app-server. Values are never logged.
+// temp directory vars TMPDIR/TMP/TEMP/GOTMPDIR) with SHA-256 so external
+// gateway toggles, capability token rotations, or per-Bot attribution key
+// changes never reuse a stale parked codex app-server. Values are never logged.
 func codexEnvDigest(env map[string]string) string {
 	entries := childEnvironment(env)
 	sum := sha256.New()
@@ -44,7 +44,7 @@ func codexEnvDigest(env map[string]string) string {
 	for _, entry := range entries {
 		name, _, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(name) {
-		case "TMPDIR", "TMP", "TEMP":
+		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
 			continue
 		}
 		binary.BigEndian.PutUint64(size[:], uint64(len(entry)))

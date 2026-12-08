@@ -457,7 +457,7 @@ All non-chat defect, audit, and proposal reports MUST conform to
   `mobile/internal/i18n/locales/{en,zh-Hans}.json`, and Desktop Companion Gateway
   files.
 - `make -C mobile check` results, theme/i18n unit tests
-  (`cd mobile && go test -count=1 ./internal/i18n/... ./internal/shell/...`),
+  (`cd mobile && CGO_ENABLED=0 go test -count=1 ./internal/i18n/... ./internal/shell/...`),
   and `mobile_e2e_pass_rate`.
 
 ### Allowed Actions
@@ -512,7 +512,7 @@ All non-chat defect, audit, and proposal reports MUST conform to
   in `packages/*`, cross-process contracts in `contracts/openapi/`).
 - Formal verification suites: `.agents/skills/document-durability/` and
   `.agents/skills/runner-operation-lifecycle/`.
-- TeamHub structural layout test (`cd apps/teamhub && go test ./tests/integration/layout -count=1`).
+- TeamHub structural layout test (`cd apps/teamhub && CGO_ENABLED=0 go test -trimpath ./tests/integration/layout -count=1`).
 
 ### Allowed Actions
 

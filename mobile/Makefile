@@ -20,20 +20,22 @@ fmt-check:
 		exit 1; \
 	fi
 
-# Align vet and non-race builds on CGO_ENABLED=0 -trimpath so they share one
-# GOCACHE entry set across commands and worktrees instead of recompiling all
-# dependencies separately.
+# Align non-race commands on CGO_ENABLED=0 so they share one GOCACHE entry set
+# across commands and worktrees instead of recompiling all dependencies
+# separately. Build/vet targets also pass -trimpath; runtime test/run targets
+# must omit -trimpath because mygo's sqlitecore_native.go uses runtime.Caller(0)
+# to locate its prebuilt native library under GOMODCACHE.
 vet:
 	CGO_ENABLED=0 go vet -trimpath ./...
 
 test:
-	go test -race -count=1 ./...
+	CGO_ENABLED=1 go test -race -count=1 ./...
 
 golden:
-	go test -count=1 ./internal/screens/... ./cmd/linger-mobile/...
+	CGO_ENABLED=0 go test -count=1 ./internal/screens/... ./cmd/linger-mobile/...
 
 update-golden:
-	MYGO_UPDATE_GOLDEN=1 go test -count=1 ./internal/screens/... ./cmd/linger-mobile/...
+	MYGO_UPDATE_GOLDEN=1 CGO_ENABLED=0 go test -count=1 ./internal/screens/... ./cmd/linger-mobile/...
 
 build:
 	mkdir -p $(BIN_DIR)
@@ -69,7 +71,7 @@ check-hybrid-v2:
 	./scripts/check-hybrid-v2.sh
 
 preview:
-	go run $(APP_PKG) $(ARGS)
+	CGO_ENABLED=0 go run $(APP_PKG) $(ARGS)
 
 check: fmt-check vet test build-e2e build-release
 

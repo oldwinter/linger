@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,12 +42,12 @@ type standaloneBootstrap struct {
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve caller path")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
 	}
-	// mobile/internal/e2e/companion_gateway_e2e_test.go -> repo root
-	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
+	// mobile/internal/e2e -> repo root
+	return filepath.Clean(filepath.Join(wd, "..", "..", ".."))
 }
 
 func startRealStandaloneGateway(t *testing.T, upstreamURL, dataDir string) (standaloneBootstrap, string) {

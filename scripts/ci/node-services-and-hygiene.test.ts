@@ -177,6 +177,7 @@ describe("CI node-services split and build/test hygiene invariants", () => {
     for (const script of [
       "scripts/smoke-local-runner.sh",
       "scripts/smoke-local-runner-live.sh",
+      "apps/teamhub/scripts/smoke-agent-compose.sh",
     ]) {
       const content = await readRepositoryFile(script);
       const goBuildLines = content
@@ -188,6 +189,35 @@ describe("CI node-services split and build/test hygiene invariants", () => {
         expect(line, `${script}: ${line}`).toContain("-trimpath");
       }
     }
+
+    const rootMakefile = await readRepositoryFile("Makefile");
+    expect(rootMakefile).toContain(
+      "cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./... -run '^$$'",
+    );
+    expect(rootMakefile).toContain(
+      "cd contracts/generated/go && CGO_ENABLED=0 go test -trimpath ./...",
+    );
+    expect(rootMakefile).toContain("prune-go-cache:");
+
+    const airConfig = await readRepositoryFile("apps/teamhub/.air.toml");
+    expect(airConfig).toContain("go build -trimpath -o ./.local/air/teamhub");
+    expect(airConfig).toContain(
+      "go build -trimpath -o ./.local/air/teamhub.exe",
+    );
+
+    const mobileMakefile = await readRepositoryFile("mobile/Makefile");
+    expect(mobileMakefile).toContain(
+      "CGO_ENABLED=1 go test -race -count=1 ./...",
+    );
+    expect(mobileMakefile).toContain(
+      "CGO_ENABLED=0 go test -count=1 ./internal/screens/...",
+    );
+    expect(mobileMakefile).toContain("CGO_ENABLED=0 go vet -trimpath ./...");
+
+    const relayMakefile = await readRepositoryFile("apps/relay/Makefile");
+    expect(relayMakefile).toContain(
+      "CGO_ENABLED=1 go test -trimpath -race -count=1 ./...",
+    );
   });
 
   it("cleans temporary directories in the TS test suites audited in CI-08", async () => {

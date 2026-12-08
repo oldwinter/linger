@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -20,11 +19,11 @@ import (
 // color. This test does not observe a cold start; that remains unverified
 // without a simulator or device.
 func TestLaunchConfigLeavesBackgroundToPlatform(t *testing.T) {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot resolve caller path")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve working directory: %v", err)
 	}
-	raw, err := os.ReadFile(filepath.Join(filepath.Dir(file), "..", "..", "mygo.json"))
+	raw, err := os.ReadFile(filepath.Join(wd, "..", "..", "mygo.json"))
 	if err != nil {
 		t.Fatalf("read mygo.json: %v", err)
 	}

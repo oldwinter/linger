@@ -1,4 +1,4 @@
-.PHONY: contracts-generate contracts-verify computer-release-local source-archive source-dependencies
+.PHONY: contracts-generate contracts-verify computer-release-local source-archive source-dependencies prune-go-cache
 .PHONY: check-teamhub-cli check-installer check-desktop check-chrome-extension
 .PHONY: check check-planned check-heavy-lane check-web check-web-static check-web-tests
 .PHONY: check-computer check-computer-go check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
@@ -11,6 +11,22 @@
 .PHONY: check-e2e-room-document check-e2e check-all
 
 BASE ?=
+# Pin non-mobile Go checks to apps/teamhub/go.mod's Go 1.26 toolchain when a
+# newer host Go (e.g. Go 1.27 for mobile/) is installed and the caller has not
+# explicitly chosen a toolchain. Keeps golangci-lint compatible and avoids
+# compiling duplicate GOCACHE trees across Go minor versions.
+GO_PINNED_TOOLCHAIN := $(shell sed -n 's/^toolchain //p' apps/teamhub/go.mod 2>/dev/null | head -n 1)
+GO_PINNED_MINOR := $(word 1,$(subst ., ,$(GO_PINNED_TOOLCHAIN))).$(word 2,$(subst ., ,$(GO_PINNED_TOOLCHAIN)))
+GO_HOST_VERSION := $(shell go env GOVERSION 2>/dev/null)
+ifeq ($(filter-out auto,$(GOTOOLCHAIN)),)
+ifneq ($(GO_PINNED_TOOLCHAIN),)
+ifeq ($(filter $(GO_PINNED_MINOR).%,$(GO_HOST_VERSION)),)
+GOTOOLCHAIN := $(GO_PINNED_TOOLCHAIN)
+export GOTOOLCHAIN
+endif
+endif
+endif
+PRUNE_GO_CACHE_AUTO = [ "$${CI:-}" = true ] || ! command -v node >/dev/null 2>&1 || node scripts/prune-go-cache.mjs --auto || true
 SCRIPT_TEST_FILTER ?= %
 SCRIPT_PROCESS_TEST_FILTER ?= $(SCRIPT_TEST_FILTER)
 SCRIPT_INSTALLER_TEST := scripts/local-computer-installer.test.ts
@@ -163,6 +179,7 @@ check-installer:
 	pnpm --filter @linger/linger-installer test
 
 check-desktop:
+	@$(PRUNE_GO_CACHE_AUTO)
 	pnpm --filter @linger/desktop typecheck
 	pnpm --filter @linger/desktop lint
 	pnpm --filter @linger/desktop test
@@ -171,11 +188,15 @@ check-desktop:
 	cd apps/desktop && node scripts/build-daemon.mjs --all
 
 # The Go format, lint, race, and unit checks plus Python unit tests of
-# check-computer, which CI runs on its own.
+# check-computer, which CI runs on its own. Align non-race tests on
+# CGO_ENABLED=0 -trimpath with build-daemon.mjs and release builds so test and
+# build invocations share one GOCACHE entry set across worktrees; -race
+# requires CGO_ENABLED=1 and still passes -trimpath.
 COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig
 COMPUTER_GO_LOCALMODELS_RACE_RUN := Test(ProgressPublish|LoadPhaseStarted|KitUpdaterRollbackRefresh|Concurrency|Race|Lock|Lease|Adopt)
 
 check-computer-go:
+	@$(PRUNE_GO_CACHE_AUTO)
 	@unformatted="$$(cd apps/computer/local-daemon && gofmt -l cmd internal)"; \
 	if [ -n "$$unformatted" ]; then \
 		echo "The following Local Computer Daemon Go files are not gofmt-formatted:"; \
@@ -183,12 +204,12 @@ check-computer-go:
 		exit 1; \
 	fi
 	$(MAKE) -C apps/teamhub lint-go-daemon
-	cd apps/computer/local-daemon && go test ./... -run '^$$'
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/platform/...
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test -race $(COMPUTER_GO_RACE_PACKAGES)
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test -race ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/localmodels ./internal/provider/native ./internal/uiruntime
+	cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./... -run '^$$'
+	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/platform/...
+	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath $(COMPUTER_GO_RACE_PACKAGES)
+	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
+	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
+	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/localmodels ./internal/provider/native ./internal/uiruntime
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
 
 check-computer-release:
@@ -198,9 +219,11 @@ check-voice-runtime:
 	pnpm --filter @linger/voice-runtime check
 
 check-teamhub:
+	@$(PRUNE_GO_CACHE_AUTO)
 	$(MAKE) -C apps/teamhub check-code sqlc-verify
 
 check-relay:
+	@$(PRUNE_GO_CACHE_AUTO)
 	$(MAKE) -C apps/relay check
 
 check-teamhub-tooling:
@@ -219,7 +242,7 @@ check-contracts:
 	$(MAKE) contracts-verify
 	pnpm --filter @linger/wire-contracts typecheck
 	pnpm exec vitest run --config contracts/vitest.config.ts --no-file-parallelism
-	cd contracts/generated/go && go test ./...
+	cd contracts/generated/go && CGO_ENABLED=0 go test -trimpath ./...
 
 check-packages:
 	pnpm --filter './packages/*' exec node -e 'const p = require("./package.json"); for (const gate of ["typecheck", "lint", "test"]) { if (!p.scripts?.[gate]) { console.error(`Package $${p.name ?? process.cwd()} must define scripts.$${gate}`); process.exitCode = 1; } }'
@@ -345,3 +368,6 @@ contracts-generate:
 
 contracts-verify:
 	pnpm exec tsx contracts/codegen/contracts.ts verify
+
+prune-go-cache:
+	node scripts/prune-go-cache.mjs

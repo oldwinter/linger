@@ -17,19 +17,24 @@ assert_expands_to() {
 	grep -F -- "$expected" <<<"$output" >/dev/null || fail "make $target did not expand to: $expected"
 }
 
-assert_expands_to dev-migrate "node ../../scripts/with-local-env.mjs -- go run ./cmd/migrate"
+assert_expands_to dev-migrate "CGO_ENABLED=0 node ../../scripts/with-local-env.mjs -- go run -trimpath ./cmd/migrate"
 dev_migrate=$(CI=false make --no-print-directory -n -C "$repo_root" dev-migrate)
 if grep -F -- 'docker compose' <<<"$dev_migrate" >/dev/null; then
 	fail 'make dev-migrate must not start a database'
 fi
-assert_expands_to test-integration "./scripts/with-test-database.sh go test ./tests/integration/... -count=1 -timeout 15m"
-assert_expands_to test-integration-process "go test -tags=integration_process ./tests/integration -count=1 -timeout 15m -run"
-assert_expands_to test-integration-migrations "go test -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run"
+assert_expands_to test-integration "CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath ./tests/integration/... -count=1 -timeout 15m"
+assert_expands_to test-integration-process "CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_process ./tests/integration -count=1 -timeout 15m -run"
+assert_expands_to test-integration-migrations "CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run"
 parallel_output=$(CI=false make --no-print-directory -n -C "$repo_root" PARALLEL=4 test-integration)
 grep -F -- '-parallel 4' <<<"$parallel_output" >/dev/null || fail 'PARALLEL override did not reach go test -parallel'
-assert_expands_to test-integration "go test ./tests/integration/layout -count=1"
-assert_expands_to test "go test -race"
+assert_expands_to test-integration "CGO_ENABLED=0 go test -trimpath ./tests/integration/layout -count=1"
+assert_expands_to test "CGO_ENABLED=1 TEST_DATABASE_URL= go test -race -trimpath"
 assert_expands_to test "./tests/integration/layout"
+assert_expands_to test "CGO_ENABLED=1 go test -race -trimpath ./..."
+assert_expands_to test-race "CGO_ENABLED=1 TEST_DATABASE_URL= go test -race -trimpath ./..."
+assert_expands_to static "CGO_ENABLED=0 go vet -trimpath ./..."
+assert_expands_to lint-go "CGO_ENABLED=0 GOFLAGS="
+assert_expands_to lint-go "-trimpath"
 
 ci_lint=$(CI=true make --no-print-directory -n -C "$repo_root" lint-go)
 grep -F -- "$repo_root/.tools/bin/golangci-lint-" <<<"$ci_lint" >/dev/null || \

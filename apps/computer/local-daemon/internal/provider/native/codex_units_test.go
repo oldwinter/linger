@@ -1054,6 +1054,7 @@ func TestCodexMismatchDetectsEnvDigestChangeIgnoringTempVars(t *testing.T) {
 		"TMPDIR":                 "/tmp/op-1",
 		"TMP":                    "/tmp/op-1",
 		"TEMP":                   "/tmp/op-1",
+		"GOTMPDIR":               "/tmp/op-1",
 	}
 	proc := &codexProcess{
 		pathEnv:   "/usr/bin",
@@ -1065,6 +1066,7 @@ func TestCodexMismatchDetectsEnvDigestChangeIgnoringTempVars(t *testing.T) {
 		"TMPDIR":                 "/tmp/op-2",
 		"TMP":                    "/tmp/op-2",
 		"TEMP":                   "/tmp/op-2",
+		"GOTMPDIR":               "/tmp/op-2",
 	}
 	if fields := codexMismatch(Profile{Env: sameLogical}, RunSpec{}, "")(proc); slices.Contains(fields, "env") {
 		t.Fatalf("transient temp var change should not trigger env mismatch: %v", fields)

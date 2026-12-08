@@ -2,7 +2,7 @@ root = "."
 tmp_dir = ".local/air"
 
 [build]
-cmd = "go build -o ./.local/air/teamhub ./cmd/teamhub"
+cmd = "go build -trimpath -o ./.local/air/teamhub ./cmd/teamhub"
 entrypoint = ["./.local/air/teamhub"]
 delay = 300
 exclude_dir = [".git", ".local", ".tools", "vendor"]
@@ -16,7 +16,7 @@ stop_on_error = true
 # Windows runs only files with an executable extension; native installs on
 # Windows build and run TeamHub through air too.
 [build.windows]
-cmd = "go build -o ./.local/air/teamhub.exe ./cmd/teamhub"
+cmd = "go build -trimpath -o ./.local/air/teamhub.exe ./cmd/teamhub"
 entrypoint = ["./.local/air/teamhub.exe"]
 
 [log]

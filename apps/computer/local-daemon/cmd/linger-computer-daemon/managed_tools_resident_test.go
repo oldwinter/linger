@@ -129,8 +129,11 @@ func TestManagedToolsUpdateKeepsResidentDaemonPID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, testFile, _, _ := runtime.Caller(0)
-	repository := filepath.Clean(filepath.Join(filepath.Dir(testFile), "../../../../.."))
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository := filepath.Clean(filepath.Join(wd, "../../../../.."))
 	root := t.TempDir()
 	source, toolsRoot := filepath.Join(root, "fixture releases"), filepath.Join(root, "managed tools")
 	fixtureURL := "file://" + filepath.ToSlash(filepath.Join(repository, "scripts/test-fixtures/managed-tools-fixture.mjs"))

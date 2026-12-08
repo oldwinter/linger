@@ -116,9 +116,9 @@ func freeLoopbackAddr(t *testing.T) string {
 func buildRepoBinary(t *testing.T, moduleDir, pkgPath, outName string) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), outName)
-	cmd := exec.Command("go", "build", "-o", bin, pkgPath)
+	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, pkgPath)
 	cmd.Dir = moduleDir
-	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("build %s in %s: %v\n%s", pkgPath, moduleDir, err, string(out))

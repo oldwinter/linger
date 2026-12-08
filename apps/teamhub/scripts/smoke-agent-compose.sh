@@ -173,10 +173,10 @@ printf 'Starting Agent smoke with isolated project %s\n' "$project_name"
 cleanup_isolated_compose_project "$project_name" "$compose_file" >/dev/null 2>&1 || true
 "${compose[@]}" up -d --wait postgres
 
-go build -trimpath -o "$work_dir/teamhub" ./cmd/teamhub
-go build -trimpath -o "$work_dir/migrate" ./cmd/migrate
-go build -trimpath -o "$work_dir/demo-seed" ./cmd/demo-seed
-go build -trimpath -o "$work_dir/agent-smoke-stub" ./cmd/agent-smoke-stub
+CGO_ENABLED=0 go build -trimpath -o "$work_dir/teamhub" ./cmd/teamhub
+CGO_ENABLED=0 go build -trimpath -o "$work_dir/migrate" ./cmd/migrate
+CGO_ENABLED=0 go build -trimpath -o "$work_dir/demo-seed" ./cmd/demo-seed
+CGO_ENABLED=0 go build -trimpath -o "$work_dir/agent-smoke-stub" ./cmd/agent-smoke-stub
 
 TEAMHUB_DATABASE_URL="$database_url" "$work_dir/migrate"
 
