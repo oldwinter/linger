@@ -427,4 +427,85 @@ describe("Universal Queue / Steer Composer", () => {
     expect(seenBodies[0]).toMatchObject({ delivery_mode: "steer" });
     expect(seenBodies[1]).not.toHaveProperty("delivery_mode");
   });
+
+  it("survives null target_agents / author in QueuedMessagesBar and ignores stale steer/cancel errors after switching Rooms (#668)", async () => {
+    renderWithQuery(
+      <QueuedMessagesBar
+        canManageAll={false}
+        currentActorId="actor-alice"
+        items={[
+          makeQueuedItem({
+            author: null as never,
+            message_id: "msg-nil-agents",
+            raw_message: "Nil target agents safety check",
+            target_agents: null as never,
+          }),
+        ]}
+        onCancel={vi.fn()}
+        onSteer={vi.fn()}
+        showTargetAgents
+      />,
+    );
+    expect(screen.getByText("Nil target agents safety check")).toBeVisible();
+    expect(
+      screen.queryByTestId("queued-message-steer-msg-nil-agents"),
+    ).toBeNull();
+
+    const runtime = createTestTeamHubRuntime();
+    let rejectSteer: ((error: Error) => void) | undefined;
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/queued-messages",
+      ({ params }) => ({
+        items:
+          params.roomId === "room-old"
+            ? [makeQueuedItem({ message_id: "msg-stale", room_id: "room-old" })]
+            : [],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/steer",
+      () =>
+        new Promise<never>((_resolve, reject) => {
+          rejectSteer = reject;
+        }),
+    );
+
+    function SwitchableRoomHarness({ activeRoomId }: { activeRoomId: string }) {
+      const queued = useRoomQueuedMessages({
+        client: runtime.client,
+        roomId: activeRoomId,
+        runStatuses: [makeRunStatus({ room_id: activeRoomId })],
+        tenantId: TENANT_ID,
+      });
+      return (
+        <QueuedMessagesBar
+          actionError={queued.actionError}
+          currentActorId="actor-alice"
+          items={queued.visibleItems}
+          onCancel={queued.cancelMessage}
+          onDismissError={queued.dismissError}
+          onSteer={queued.steerMessage}
+          pendingActionByMessageId={queued.pendingActionByMessageId}
+          showTargetAgents
+        />
+      );
+    }
+
+    const { rerender } = renderWithQuery(
+      <SwitchableRoomHarness activeRoomId="room-old" />,
+    );
+    const steerButton = await screen.findByTestId(
+      "queued-message-steer-msg-stale",
+    );
+    fireEvent.click(steerButton);
+    await waitFor(() => expect(rejectSteer).toBeDefined());
+
+    rerender(<SwitchableRoomHarness activeRoomId="room-new" />);
+    rejectSteer!(new Error("Stale room steer error"));
+    await waitFor(() => {
+      expect(screen.queryByText("Stale room steer error")).toBeNull();
+    });
+  });
 });

@@ -243,7 +243,7 @@ export function ModelStorageSummaryRow({
   const t = useT();
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<DesktopModelStorageErrorCode | null>(null);
-  const host = view.computer.host;
+  const host = view.computer?.host;
   const storageBridge = isLocalDesktop ? desktopModelStorage() : undefined;
   if (
     !view.viewer_is_owner ||

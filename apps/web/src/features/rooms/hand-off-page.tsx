@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { fieldControlClassName } from "@/components/ui/field";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -10,6 +11,7 @@ import { dashboardWorkItemPath } from "@/features/work-items/work-item-routes";
 import { tenantWorkItemsDashboardQueryPrefix } from "@/features/work-items/work-item-queries";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { handOffCandidates } from "./hand-off";
 import { roomActionsMessages as m } from "./room-actions.messages";
@@ -55,11 +57,14 @@ export function HandOffPage() {
       return created.id;
     },
     onSuccess: async (workItemId, actorId) => {
-      const person = members.data?.items.find(
-        (member) => member.actor.id === actorId,
+      const memberItems = Array.isArray(members.data?.items)
+        ? members.data.items
+        : [];
+      const person = memberItems.find(
+        (member) => member?.actor?.id === actorId,
       );
       setHanded({
-        name: person?.actor.display_name ?? t(m.handOffFallbackAssignee),
+        name: person?.actor?.display_name ?? t(m.handOffFallbackAssignee),
         workItemId,
       });
       await queryClient.invalidateQueries({
@@ -128,18 +133,26 @@ export function HandOffPage() {
     );
   }
 
-  const currentActorId = identity.data?.actors.find(
-    (actor) => actor.tenant_id === tenantId,
+  const identityActors = Array.isArray(identity.data?.actors)
+    ? identity.data.actors
+    : [];
+  const currentActorId = identityActors.find(
+    (actor) => actor?.tenant_id === tenantId,
   )?.id;
+  const memberItems = Array.isArray(members.data?.items)
+    ? members.data.items
+    : [];
   const people = handOffCandidates(
-    members.data?.items.map((member) => member.actor) ?? [],
+    memberItems.flatMap((member) => (member?.actor ? [member.actor] : [])),
     currentActorId,
   );
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-app-surface">
-      <section className="mx-auto w-full max-w-xl px-6 py-10">
-        <p className="text-sm text-muted-foreground">{room.data.name}</p>
+      <section className="mx-auto w-full max-w-xl px-4 py-8 sm:px-6 sm:py-10">
+        <p className="truncate text-sm text-muted-foreground">
+          {room.data.name}
+        </p>
         <h1 className="mt-1 text-2xl text-foreground">{t(m.handOffTitle)}</h1>
         <p className="mt-3 text-sm leading-6 text-muted-foreground">
           {t(m.handOffDescription)}
@@ -156,36 +169,51 @@ export function HandOffPage() {
           </div>
         ) : (
           <div className="mt-8">
-            <label className="block" htmlFor={titleId}>
-              <span className="mb-1.5 block text-sm font-medium">
+            <div className="ui-field">
+              <label
+                className="mb-1.5 block text-sm font-medium text-foreground"
+                htmlFor={titleId}
+              >
                 {t(m.handOffJobLabel)}
-              </span>
-              <input
-                className="ui-field-control w-full"
-                id={titleId}
-                maxLength={240}
-                onChange={(event) => setTitle(event.target.value)}
-                ref={titleRef}
-                value={title}
-              />
-            </label>
+              </label>
+              <div className="ui-field-frame">
+                <input
+                  className={cn(
+                    fieldControlClassName,
+                    "focus:outline-none focus-visible:outline-none",
+                  )}
+                  id={titleId}
+                  maxLength={240}
+                  onChange={(event) => setTitle(event.target.value)}
+                  ref={titleRef}
+                  value={title}
+                />
+              </div>
+            </div>
             {people.length === 0 ? (
               <p className="mt-6 text-sm text-muted-foreground" role="status">
                 {t(m.handOffNoCandidates)}
               </p>
             ) : (
               <ul className="mt-6 flex flex-col gap-2">
-                {people.map((person) => (
-                  <li key={person.id}>
-                    <Button
-                      disabled={!title.trim() || handOff.isPending}
-                      onClick={() => handOff.mutate(person.id)}
-                      type="button"
-                    >
-                      {t(m.handOffToPerson, { name: person.display_name })}
-                    </Button>
-                  </li>
-                ))}
+                {people.map((person) => {
+                  const label = t(m.handOffToPerson, {
+                    name: person.display_name,
+                  });
+                  return (
+                    <li className="min-w-0 max-w-full" key={person.id}>
+                      <Button
+                        className="max-w-full justify-start"
+                        disabled={!title.trim() || handOff.isPending}
+                        onClick={() => handOff.mutate(person.id)}
+                        title={label}
+                        type="button"
+                      >
+                        <span className="min-w-0 truncate">{label}</span>
+                      </Button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
             {handOff.isError ? (
@@ -196,7 +224,7 @@ export function HandOffPage() {
           </div>
         )}
         <Link
-          className="mt-8 inline-block text-sm text-muted-foreground underline"
+          className="mt-8 inline-block max-w-full truncate text-sm text-muted-foreground underline"
           to={chatPath}
         >
           {t(m.backToNamedRoom, { name: room.data.name })}

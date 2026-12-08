@@ -549,15 +549,16 @@ function ComputerModels({
   const query = useQuery({
     ...localModelsQueryOptions(client, tenantId, computerId),
     refetchInterval: (state) =>
-      state.state.data?.computer.status === "offline" || sourceOffline
+      state.state.data?.computer?.status === "offline" || sourceOffline
         ? offlinePollIntervalMs
         : false,
   });
   const view = query.data;
+  const viewComputer = view?.computer;
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
-  const reportedOffline = view
-    ? view.computer.status === "offline"
+  const reportedOffline = viewComputer
+    ? viewComputer.status === "offline"
     : computer?.status === "offline";
   const offline = reportedOffline || sourceOffline;
   const [wasOffline, setWasOffline] = useState(offline);
@@ -682,7 +683,7 @@ function ComputerModels({
     }
   }, [piIntentReason, triggerPiPrewarm]);
   const computerName =
-    displayName ?? view?.computer.display_name ?? t(m.thisComputer);
+    displayName ?? view?.computer?.display_name ?? t(m.thisComputer);
   const { feedback, switcher } = useModelSourceSwitch({
     computerId,
     computerName,
@@ -839,7 +840,7 @@ function ComputerModels({
       ? ownedComputers.length > 1
       : Boolean(view && ownedComputers.length > 0);
   const computerPickerOptions: ComputerPickerOption[] = [
-    ...(displayName === undefined && view
+    ...(displayName === undefined && view?.computer
       ? [
           {
             computerId,
@@ -1129,9 +1130,9 @@ function ComputerModels({
           {offline && view ? (
             <Notice>
               <OfflineMessage
-                lastSeenAt={view.computer.last_seen_at}
+                lastSeenAt={view.computer?.last_seen_at}
                 messages={[m.offlineByok, m.offlineByokLastSeen]}
-                name={view.computer.display_name}
+                name={view.computer?.display_name || computerName}
                 tenantId={tenantId}
               />
             </Notice>
@@ -1160,9 +1161,9 @@ function ComputerModels({
           {shownTab === "byok" && offline && view ? (
             <Notice>
               <OfflineMessage
-                lastSeenAt={view.computer.last_seen_at}
+                lastSeenAt={view.computer?.last_seen_at}
                 messages={[m.offlineByok, m.offlineByokLastSeen]}
-                name={view.computer.display_name}
+                name={view.computer?.display_name || computerName}
                 tenantId={tenantId}
               />
             </Notice>
@@ -1386,9 +1387,10 @@ function Library({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const computerId = view.computer.computer_id;
-  const name = view.computer.display_name;
-  const offline = computerOffline || view.computer.status === "offline";
+  const computerId = view.computer?.computer_id ?? computer?.computer_id ?? "";
+  const name =
+    view.computer?.display_name ?? computer?.display_name ?? t(m.thisComputer);
+  const offline = computerOffline || view.computer?.status === "offline";
   const readOnly = !view.viewer_is_owner;
   const canManageAgents = !readOnly;
   const piReady =
@@ -2116,7 +2118,7 @@ function Library({
       {offline ? (
         <Notice>
           <OfflineMessage
-            lastSeenAt={view.computer.last_seen_at}
+            lastSeenAt={view.computer?.last_seen_at}
             messages={
               readOnly
                 ? [m.offlineReadOnly, m.offlineReadOnlyLastSeen]

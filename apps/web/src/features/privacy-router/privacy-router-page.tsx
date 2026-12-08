@@ -159,7 +159,18 @@ export function PrivacyRouterPage({
   );
 
   const overview = overviewQuery.data;
-  const pendingDecisionCount = overview?.pending_decisions.length ?? 0;
+  const pendingDecisions = Array.isArray(overview?.pending_decisions)
+    ? overview.pending_decisions
+    : [];
+  const pendingDecisionCount = pendingDecisions.length;
+  const policyMode = overview?.policy?.mode;
+  const totalMasked = overview?.session_audit?.total_masked ?? 0;
+  const pricingModels = Array.isArray(overview?.pricing_models)
+    ? overview.pricing_models
+    : [];
+  const glossaryEntries = Array.isArray(overview?.glossary)
+    ? overview.glossary
+    : [];
   const tabs: readonly SegmentedTab<PrivacyRouterTab>[] = [
     { id: "routing", label: t(m.tabRouting) },
     {
@@ -255,25 +266,23 @@ export function PrivacyRouterPage({
           {overview ? (
             <button
               aria-label={t(m.openAirlockTabAria)}
-              className="inline-flex cursor-pointer rounded-full transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex min-h-11 cursor-pointer items-center rounded-full transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 [&>.town-badge]:h-9 [&>.town-badge]:rounded-full [&>.town-badge]:px-3 sm:[&>.town-badge]:h-7"
               data-privacy-status-shortcut="true"
               onClick={handleOpenAirlockTab}
               type="button"
             >
               <StatusPill
                 tone={
-                  overview.pending_decisions.length > 0 ||
-                  overview.policy.mode === "off"
+                  pendingDecisionCount > 0 || policyMode === "off"
                     ? "danger"
-                    : overview.policy.mode === "permissive"
+                    : policyMode === "permissive"
                       ? "warning"
                       : "success"
                 }
               >
                 <Icon
                   icon={
-                    overview.pending_decisions.length > 0 ||
-                    overview.policy.mode === "off"
+                    pendingDecisionCount > 0 || policyMode === "off"
                       ? ShieldAlertIcon
                       : ShieldCheckIcon
                   }
@@ -281,13 +290,13 @@ export function PrivacyRouterPage({
                 />
                 <span>{t(m.shieldBadgeLabel)}</span>
                 <span className="font-mono tabular-nums">
-                  {overview.pending_decisions.length > 0
+                  {pendingDecisionCount > 0
                     ? t(m.shieldPendingCount, {
-                        count: overview.pending_decisions.length,
+                        count: pendingDecisionCount,
                       })
-                    : overview.session_audit.total_masked > 0
+                    : totalMasked > 0
                       ? t(m.shieldActiveCount, {
-                          count: overview.session_audit.total_masked,
+                          count: totalMasked,
                         })
                       : t(m.shieldClean)}
                 </span>
@@ -314,7 +323,7 @@ export function PrivacyRouterPage({
         </div>
       </header>
 
-      {overview?.policy.mode === "off" ? (
+      {policyMode === "off" ? (
         <FormFeedback tone="danger">
           <span
             className="flex flex-wrap items-center gap-x-3 gap-y-2"
@@ -409,7 +418,7 @@ export function PrivacyRouterPage({
           <SavingsCockpitCard
             isUpdatingReferenceModel={setReferenceModel.isPending}
             onSelectReferenceModel={handleSelectReferenceModel}
-            pricingModels={overview.pricing_models}
+            pricingModels={pricingModels}
             snapshot={overview.savings}
           />
 
@@ -437,7 +446,7 @@ export function PrivacyRouterPage({
                 >
                   <PrivacyAirlockSettingsPanel
                     decisionNotice={decisionNotice}
-                    glossary={overview.glossary}
+                    glossary={glossaryEntries}
                     isPurging={purgeSession.isPending}
                     isSubmittingDecision={submitDecision.isPending}
                     isUpdatingGlossary={updateGlossary.isPending}
@@ -446,7 +455,7 @@ export function PrivacyRouterPage({
                     onPurgeSession={handlePurgeSession}
                     onSubmitDecision={handleSubmitDecision}
                     onUpdateGlossary={handleUpdateGlossary}
-                    pendingDecisions={overview.pending_decisions}
+                    pendingDecisions={pendingDecisions}
                     policy={overview.policy}
                     sessionAudit={overview.session_audit}
                   />

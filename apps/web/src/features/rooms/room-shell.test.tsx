@@ -1522,6 +1522,21 @@ describe("Room shell Tenant transition", () => {
       ),
     );
   });
+
+  it("renders RoomShell safely when /v0/me returns actors: null (#668)", async () => {
+    await renderAccountShell({
+      configureRuntime: (runtime) => {
+        runtime.server.on("GET", "/v0/me", () => ({
+          ...runtime.seed.identity,
+          actors: null as never,
+        }));
+      },
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    expect(screen.getByText("Shell content")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Account menu" })).toBeVisible();
+  });
 });
 
 function VoiceTargetProbe() {
