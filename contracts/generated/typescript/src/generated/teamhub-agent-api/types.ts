@@ -5753,12 +5753,24 @@ export interface components {
       | "cursor"
       | "opencode"
       | "hermes";
-    /** @description Switch model inference source via Sponsor confirmation. Never accepts plaintext api_key or arbitrary base_url; BYOK mode reuses the saved Computer BYOK endpoint and key. */
+    /** @enum {string} */
+    AgentModelsSwitchScope: "all" | "follow_default" | "selected";
+    /** @enum {string} */
+    AgentModelsSwitchOnBusy: "defer" | "skip" | "terminate";
+    /** @description Switch model inference source via Sponsor confirmation. Never accepts plaintext api_key or arbitrary base_url; BYOK mode reuses the saved Computer BYOK endpoint and key. Supports explicit model, thinking effort, agent targeting, and graceful busy handling (defer/skip/terminate). */
     AgentModelsSwitchRequest: {
       mode: components["schemas"]["AgentModelsSourceMode"];
       runtime?: components["schemas"]["AgentModelsRuntime"];
       local_model_id?: string;
       model_id?: string;
+      /** @description Optional target model ID override for subscription or BYOK mode. */
+      model?: string;
+      /** @description Optional thinking effort level validated against the Runtime model catalog. */
+      reasoning_effort?: string;
+      agent_scope?: components["schemas"]["AgentModelsSwitchScope"];
+      /** @description Optional list of Agent actor IDs when agent_scope is selected. */
+      agent_ids?: string[];
+      on_busy?: components["schemas"]["AgentModelsSwitchOnBusy"];
       force_terminate?: boolean;
       reason?: string;
       operation_id?: string;

@@ -421,3 +421,122 @@ func TestAcquireModelSourceSwitchLockSerializesSameComputerAndCleansUp(t *testin
 		t.Fatalf("expected lock map to clean up after releases, got %d entries", remaining)
 	}
 }
+
+func TestValidModelSourceSwitchBulkModelEffortScopeAndBusyPolicy(t *testing.T) {
+	antigravity := httpapi.ModelSourceRuntimeAntigravity
+	pi := httpapi.ModelSourceRuntimePi
+	model := "gemini-4-neon"
+	effort := "xhigh"
+	deferPolicy := httpapi.ModelSourceOnBusyDefer
+	skipPolicy := httpapi.ModelSourceOnBusySkip
+	terminatePolicy := httpapi.ModelSourceOnBusyTerminate
+	scopeAll := httpapi.ModelSourceAgentScopeAll
+	scopeFollow := httpapi.ModelSourceAgentScopeFollowDefault
+	scopeSelected := httpapi.ModelSourceAgentScopeSelected
+	agentIDs := []string{"actor_1", "actor_2"}
+	emptyIDs := []string{}
+	forceTrue := true
+
+	cases := []struct {
+		name    string
+		request httpapi.ModelSourceSwitchRequest
+		valid   bool
+	}{
+		{
+			name: "subscription antigravity with model effort defer",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:            httpapi.ModelSourceModeSubscription,
+				Runtime:         &antigravity,
+				Model:           &model,
+				ReasoningEffort: &effort,
+				OnBusy:          &deferPolicy,
+			},
+			valid: true,
+		},
+		{
+			name: "subscription with skip and follow_default",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:       httpapi.ModelSourceModeSubscription,
+				Runtime:    &antigravity,
+				AgentScope: &scopeFollow,
+				OnBusy:     &skipPolicy,
+			},
+			valid: true,
+		},
+		{
+			name: "subscription with selected agent_ids",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:       httpapi.ModelSourceModeSubscription,
+				Runtime:    &antigravity,
+				AgentScope: &scopeSelected,
+				AgentIds:   &agentIDs,
+				OnBusy:     &deferPolicy,
+			},
+			valid: true,
+		},
+		{
+			name: "selected scope without agent_ids rejected",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:       httpapi.ModelSourceModeSubscription,
+				Runtime:    &antigravity,
+				AgentScope: &scopeSelected,
+			},
+			valid: false,
+		},
+		{
+			name: "all scope with agent_ids rejected",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:       httpapi.ModelSourceModeSubscription,
+				Runtime:    &antigravity,
+				AgentScope: &scopeAll,
+				AgentIds:   &agentIDs,
+			},
+			valid: false,
+		},
+		{
+			name: "empty agent_ids rejected",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:       httpapi.ModelSourceModeSubscription,
+				Runtime:    &antigravity,
+				AgentScope: &scopeSelected,
+				AgentIds:   &emptyIDs,
+			},
+			valid: false,
+		},
+		{
+			name: "force_terminate conflicts with defer",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:           httpapi.ModelSourceModeSubscription,
+				Runtime:        &antigravity,
+				ForceTerminate: &forceTrue,
+				OnBusy:         &deferPolicy,
+			},
+			valid: false,
+		},
+		{
+			name: "force_terminate compatible with terminate",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:           httpapi.ModelSourceModeSubscription,
+				Runtime:        &antigravity,
+				ForceTerminate: &forceTrue,
+				OnBusy:         &terminatePolicy,
+			},
+			valid: true,
+		},
+		{
+			name: "model rejected on local mode",
+			request: httpapi.ModelSourceSwitchRequest{
+				Mode:    httpapi.ModelSourceModeLocal,
+				Runtime: &pi,
+				Model:   &model,
+			},
+			valid: false,
+		},
+	}
+
+	for _, tc := range cases {
+		if got := validModelSourceSwitch(tc.request); got != tc.valid {
+			t.Errorf("%s: valid=%v, want %v", tc.name, got, tc.valid)
+		}
+	}
+}

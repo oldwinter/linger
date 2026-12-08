@@ -659,25 +659,24 @@ describe("Models BYOK draft retention & FeaturedModelSpotlight controls", () => 
     const tabs = await screen.findByRole("tablist", { name: "Model source" });
     fireEvent.click(within(tabs).getByRole("tab", { name: /Subscription/u }));
 
-    // Ready runtimes (Claude Code, Gemini CLI) offer switching; signed-out Codex guides sign-in.
+    // Ready runtimes (Claude Code, Gemini CLI) can be selected; signed-out Codex guides sign-in.
     expect(
-      await screen.findByRole("button", { name: "Switch to Claude Code" }),
+      await screen.findByRole("button", { name: "Select Claude Code" }),
     ).toBeEnabled();
     expect(
-      screen.getByRole("button", { name: "Switch to Gemini CLI" }),
+      screen.getByRole("button", { name: "Select Gemini CLI" }),
     ).toBeEnabled();
-    expect(
-      screen.queryByRole("button", { name: "Switch to Codex" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Select Codex" })).toBeNull();
     expect(screen.getByText(/Codex sign-in required/u)).toBeVisible();
 
-    // Painlessly switch back to Subscription (Gemini CLI).
+    // Select Gemini CLI and submit with default defer busy policy.
+    fireEvent.click(screen.getByRole("button", { name: "Select Gemini CLI" }));
     fireEvent.click(
       screen.getByRole("button", { name: "Switch to Gemini CLI" }),
     );
     await waitFor(() =>
       expect(switchPayloads).toEqual([
-        { mode: "subscription", runtime: "gemini" },
+        { mode: "subscription", on_busy: "defer", runtime: "gemini" },
       ]),
     );
     expect(
@@ -779,8 +778,8 @@ describe("Models BYOK draft retention & FeaturedModelSpotlight controls", () => 
       }),
     ).toBeVisible();
 
-    // Codex row shows Ready + In use, without a redundant Switch to Codex button.
-    const codexLabel = within(section).getByText("Codex");
+    // Codex row shows Ready + In use, without a redundant Switch to Codex button inside the row.
+    const codexLabel = within(section).getAllByText("Codex")[0]!;
     const codexRow = codexLabel.closest(".flex.flex-col.gap-2\\.5")!;
     const readyBadge = within(codexRow as HTMLElement).getByText("Ready");
     expect(readyBadge).toBeVisible();

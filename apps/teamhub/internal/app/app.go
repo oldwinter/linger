@@ -767,6 +767,8 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineInterruptResume)
+	runtimeState.OnAgentLocalWorkSettled(a.agents.ApplyPendingRuntimeSwitchIfIdle)
+	runtimeState.OnAgentWorkReconcile(a.agents.ReconcilePendingRuntimeSwitches)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {
 		a.typedCards.SetBrowserConnectionSkipper(localBrowserConnectionSkipper{app: a})

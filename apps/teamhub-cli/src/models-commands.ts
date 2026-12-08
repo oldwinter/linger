@@ -12,6 +12,8 @@ type MirrorPref = components["schemas"]["AgentModelsMirrorPreference"];
 type KitChannel = components["schemas"]["AgentModelsKitChannel"];
 type SourceMode = components["schemas"]["AgentModelsSourceMode"];
 type AgentRuntime = components["schemas"]["AgentModelsRuntime"];
+type SwitchOnBusy = components["schemas"]["AgentModelsSwitchOnBusy"];
+type SwitchScope = components["schemas"]["AgentModelsSwitchScope"];
 type FallbackPolicy =
   components["schemas"]["AgentModelsMagpieTakeoverRequest"]["fallback_policy"];
 
@@ -35,12 +37,19 @@ const RUNTIMES = new Set<AgentRuntime>([
   "opencode",
   "hermes",
 ]);
+const SWITCH_ON_BUSY = new Set<SwitchOnBusy>(["defer", "skip", "terminate"]);
+const SWITCH_SCOPES = new Set<SwitchScope>([
+  "all",
+  "follow_default",
+  "selected",
+]);
 const FALLBACK_POLICIES = new Set<NonNullable<FallbackPolicy>>([
   "fail_fast",
   "local_omlx",
   "direct",
 ]);
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u;
+const REASONING_EFFORT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/u;
 
 const line = (value: unknown) =>
   displayText(value ?? "")
@@ -938,7 +947,7 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
       "byok",
     ],
     usage: [
-      "--mode local|subscription|byok [--runtime <rt>] [--local-model-id <id>] [--model-id <id>] [--force-terminate] [--reason <text>]",
+      "--mode local|subscription|byok [--runtime <rt>] [--model <id>] [--effort <level>] [--on-busy defer|skip|terminate] [--scope all|follow_default|selected] [--agent-ids <id1,id2>] [--local-model-id <id>] [--force-terminate] [--reason <text>]",
     ],
     arguments: [],
     options: {
@@ -948,15 +957,35 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
       "--runtime": {
         description: `Optional runtime harness (${[...RUNTIMES].join(", ")}).`,
       },
+      "--model": {
+        description:
+          "Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI).",
+      },
+      "--effort": {
+        description:
+          "Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh).",
+      },
+      "--on-busy": {
+        description:
+          "How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate.",
+      },
+      "--scope": {
+        description:
+          "Optional Agent target scope: all (default), follow_default, or selected.",
+      },
+      "--agent-ids": {
+        description:
+          "Comma-separated Agent actor IDs to target when --scope selected.",
+      },
       "--local-model-id": {
         description: "Target local model ID when --mode local.",
       },
       "--model-id": {
-        description:
-          "Optional model ID override when --mode byok (reuses saved BYOK key; plaintext API keys are never accepted on CLI).",
+        description: "Backward-compatible alias for --model.",
       },
       "--force-terminate": {
-        description: "Terminate active Agent runs during the switch.",
+        description:
+          "Backward-compatible alias for --on-busy terminate (terminates active Agent runs during the switch).",
         boolean: true,
       },
       "--reason": {
@@ -964,11 +993,13 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
       },
     },
     examples: [
-      "teamhub models switch --mode subscription --runtime claude --json",
+      "teamhub models switch --mode subscription --runtime antigravity --model gemini-4-neon --effort xhigh --on-busy defer --json",
+      "teamhub models switch --mode subscription --runtime claude --on-busy skip --json",
       "teamhub models switch --mode local --local-model-id qwen3-4b:Q4_K_M --json",
     ],
     notes: [
       "Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.",
+      "Defaults to --on-busy defer so active turns are never interrupted unless --on-busy terminate or --force-terminate is explicitly requested.",
       "Always requires Sponsor approval via cli_action_confirmation (exit code 6).",
     ],
     inputSchema: {
@@ -979,7 +1010,22 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
         mode: { enum: ["local", "subscription", "byok"] },
         runtime: { enum: [...RUNTIMES] },
         local_model_id: { type: "string", minLength: 1, maxLength: 160 },
+        model: { type: "string", minLength: 1, maxLength: 256 },
         model_id: { type: "string", minLength: 1, maxLength: 256 },
+        reasoning_effort: {
+          type: "string",
+          minLength: 1,
+          maxLength: 20,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+        },
+        agent_scope: { enum: ["all", "follow_default", "selected"] },
+        agent_ids: {
+          type: "array",
+          minItems: 1,
+          maxItems: 200,
+          items: { type: "string", minLength: 1, maxLength: 128 },
+        },
+        on_busy: { enum: ["defer", "skip", "terminate"] },
         force_terminate: { type: "boolean" },
         reason: { type: "string", maxLength: 240 },
       },
@@ -1018,6 +1064,23 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
         }
         input.local_model_id = rawLocal;
       }
+      const rawModel = option(args, "--model")?.trim();
+      if (rawModel !== undefined) {
+        if (!rawModel || rawModel.length > 256) {
+          throw invalidFlag(
+            "--model",
+            "invalid_value",
+            "must be 1 to 256 characters.",
+          );
+        }
+        if (mode === "subscription" && rawModel.length > 120) {
+          throw invalidFlag(
+            "--model",
+            "invalid_value",
+            "must be at most 120 characters for subscription mode.",
+          );
+        }
+      }
       const rawModelId = option(args, "--model-id")?.trim();
       if (rawModelId !== undefined) {
         if (!rawModelId || rawModelId.length > 256) {
@@ -1027,9 +1090,114 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
             "must be 1 to 256 characters.",
           );
         }
+      }
+      if (
+        rawModel !== undefined &&
+        rawModelId !== undefined &&
+        rawModel !== rawModelId
+      ) {
+        throw invalidFlag(
+          "--model",
+          "conflict",
+          "conflicts with --model-id when both are passed with different values.",
+        );
+      }
+      if (rawModel !== undefined) {
+        input.model = rawModel;
+      } else if (rawModelId !== undefined) {
         input.model_id = rawModelId;
       }
-      if (hasFlag(args, "--force-terminate")) input.force_terminate = true;
+
+      const rawEffort = option(args, "--effort")?.trim();
+      if (rawEffort !== undefined) {
+        if (!REASONING_EFFORT_RE.test(rawEffort)) {
+          throw invalidFlag(
+            "--effort",
+            "invalid_value",
+            "must be a valid thinking effort token (1 to 20 alphanumeric, _ or - characters).",
+          );
+        }
+        input.reasoning_effort = rawEffort;
+      }
+
+      const rawOnBusy = option(args, "--on-busy")?.trim();
+      if (rawOnBusy !== undefined) {
+        if (!SWITCH_ON_BUSY.has(rawOnBusy as SwitchOnBusy)) {
+          throw invalidFlag(
+            "--on-busy",
+            "invalid_value",
+            "must be defer, skip, or terminate.",
+          );
+        }
+      }
+      const forceTerminate = hasFlag(args, "--force-terminate");
+      if (forceTerminate) {
+        if (rawOnBusy !== undefined && rawOnBusy !== "terminate") {
+          throw invalidFlag(
+            "--force-terminate",
+            "conflict",
+            "cannot be combined with --on-busy defer or skip.",
+          );
+        }
+        input.force_terminate = true;
+        input.on_busy = "terminate";
+      } else {
+        input.on_busy = rawOnBusy ?? "defer";
+      }
+
+      const rawScope = option(args, "--scope")?.trim();
+      if (rawScope !== undefined) {
+        if (!SWITCH_SCOPES.has(rawScope as SwitchScope)) {
+          throw invalidFlag(
+            "--scope",
+            "invalid_value",
+            "must be all, follow_default, or selected.",
+          );
+        }
+      }
+      const rawAgentIds = option(args, "--agent-ids");
+      if (rawAgentIds !== undefined) {
+        const parsedIds = [
+          ...new Set(
+            rawAgentIds
+              .split(",")
+              .map((entry) => entry.trim())
+              .filter(Boolean),
+          ),
+        ];
+        if (parsedIds.length === 0 || parsedIds.length > 200) {
+          throw invalidFlag(
+            "--agent-ids",
+            "invalid_value",
+            "must provide 1 to 200 comma-separated Agent actor IDs.",
+          );
+        }
+        if (parsedIds.some((id) => id.length > 128)) {
+          throw invalidFlag(
+            "--agent-ids",
+            "invalid_value",
+            "each Agent actor ID must be at most 128 characters.",
+          );
+        }
+        if (rawScope !== undefined && rawScope !== "selected") {
+          throw invalidFlag(
+            "--agent-ids",
+            "conflict",
+            "requires --scope selected (or omit --scope).",
+          );
+        }
+        input.agent_scope = "selected";
+        input.agent_ids = parsedIds;
+      } else if (rawScope === "selected") {
+        throw invalidFlag(
+          "--agent-ids",
+          "missing",
+          "is required when --scope selected.",
+        );
+      } else if (rawScope !== undefined) {
+        input.agent_scope = rawScope;
+      }
+
       const reason = parseOptionalReason(args);
       if (reason !== undefined) input.reason = reason;
       return { input };
@@ -1044,8 +1212,21 @@ export const modelsCommandDefinitions: readonly CommandDefinition[] = [
           ...(typeof input.local_model_id === "string"
             ? { local_model_id: input.local_model_id }
             : {}),
+          ...(typeof input.model === "string" ? { model: input.model } : {}),
           ...(typeof input.model_id === "string"
             ? { model_id: input.model_id }
+            : {}),
+          ...(typeof input.reasoning_effort === "string"
+            ? { reasoning_effort: input.reasoning_effort }
+            : {}),
+          ...(input.agent_scope !== undefined
+            ? { agent_scope: input.agent_scope as SwitchScope }
+            : {}),
+          ...(Array.isArray(input.agent_ids)
+            ? { agent_ids: input.agent_ids as string[] }
+            : {}),
+          ...(input.on_busy !== undefined
+            ? { on_busy: input.on_busy as SwitchOnBusy }
             : {}),
           ...(input.force_terminate === true ? { force_terminate: true } : {}),
           ...(typeof input.reason === "string" ? { reason: input.reason } : {}),

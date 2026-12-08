@@ -4399,11 +4399,17 @@
     "agentCount": {
       "other": "{count} 个 Agent"
     },
+    "agentsDeferred": {
+      "other": "{count} 位运行中 Agent 已设为本轮结束后自动生效（{names}）。"
+    },
     "agentsMoved": {
       "other": "已移动 {count} 个 Agent。"
     },
     "agentsNowUse": "Pi Agent 现在使用：{source}。",
     "agentsNowUseAll": "Agent 现在使用：{source}。",
+    "agentsSkipped": {
+      "other": "已跳过 {count} 位运行中 Agent（{names}）。"
+    },
     "antigravityVaultActionFailed": "无法更新 Antigravity 原生账号。",
     "antigravityVaultActiveBadge": "当前激活",
     "antigravityVaultActiveRemoveHint": "请先切换至其他账号，再移除当前激活账号。",
@@ -4857,6 +4863,7 @@
     "sourceReadUnconfirmed": "这台电脑没有及时响应。",
     "sourceRuntimeNotEnabled": "这台电脑上还没有设置这个 AI Runtime。",
     "sourceSubscription": "订阅 · {runtime}",
+    "sourceSubscriptionDetail": "订阅 · {runtime} · {model}",
     "sourceSwitchFailed": "这台电脑没能完成切换，请重试。",
     "sourceUnavailable": "这台电脑无法切换模型。请先更新它上面的 LingerX，然后重试。",
     "sourceUnconfirmed": "这台电脑没有及时响应。它可能仍在切换，请一分钟后再查看。",
@@ -4884,11 +4891,48 @@
     "storageUsedByModels": {
       "other": "{count} 个已下载模型占用 {size}"
     },
+    "subscriptionAgentAnotherMeTag": "Another Me",
+    "subscriptionAgentBusyBadge": "运行中",
+    "subscriptionAgentIdleBadge": "空闲",
+    "subscriptionAgentPendingBadge": "待切换 → {target}",
+    "subscriptionAgentSummary": {
+      "other": "将应用于 {computer} 上的 {count} 位 Agent（当前 {idle} 位空闲 · {busy} 位运行中）"
+    },
+    "subscriptionAgentSummaryNone": "{computer} 上暂无已分配 Agent，切换将更新默认订阅运行时。",
+    "subscriptionApplyButton": {
+      "other": "应用到 {count} 位 Agent"
+    },
+    "subscriptionBatchDescription": "在 {computer} 上选择已就绪的订阅运行时、模型与思考深度，批量应用到本机 Agent。",
+    "subscriptionBatchHeading": "批量运行时与模型配置",
     "subscriptionDescription": "在 {computer} 上使用已登录的编程 CLI 订阅运行时。仅已登录且就绪的运行时可切换。",
+    "subscriptionEffortExtraHigh": "超高",
+    "subscriptionEffortHigh": "高",
+    "subscriptionEffortLabel": "思考深度",
+    "subscriptionEffortLow": "低",
+    "subscriptionEffortMaximum": "最高",
+    "subscriptionEffortMedium": "中",
+    "subscriptionEffortMinimal": "极简",
+    "subscriptionEffortNone": "无",
+    "subscriptionEffortOff": "关闭",
+    "subscriptionEffortUltra": "极致",
     "subscriptionHeading": "CLI 订阅运行时",
     "subscriptionManageHint": "可在“电脑”设置中安装、登录或重新检测运行时状态。",
+    "subscriptionModelDefaultOption": "{runtime} 默认模型",
+    "subscriptionModelDefaultTag": "默认",
+    "subscriptionModelLabel": "模型",
+    "subscriptionNoReadyRuntime": "{computer} 上尚无已登录且就绪的订阅运行时。",
     "subscriptionNotice": "这台电脑当前使用订阅模式（{runtime}）。切换后随时可以在“订阅”标签页切回。",
+    "subscriptionOnBusyDeferHint": "正在执行的任务不受打扰，本轮结束后自动切到新运行时与模型。",
+    "subscriptionOnBusyDeferTitle": "空闲立即切换，运行中本轮结束后自动生效",
+    "subscriptionOnBusyLabel": "运行中 Agent 处理策略",
+    "subscriptionOnBusySkipHint": "运行中的 Agent 保持原有运行时与模型不变。",
+    "subscriptionOnBusySkipTitle": "仅切换空闲 Agent",
+    "subscriptionOnBusyTerminateHint": "立即终止目标 Agent 的在途任务，提交前需要二次确认。",
+    "subscriptionOnBusyTerminateTitle": "终止运行中任务并立即全部切换",
     "subscriptionOpenComputers": "打开电脑设置",
+    "subscriptionPendingQueueLabel": {
+      "other": "{count} 位 Agent 已有待生效切换，将在本轮结束后自动应用："
+    },
     "subscriptionPoolActionFailed": "无法更新订阅账号池。",
     "subscriptionPoolAddButton": "添加账号",
     "subscriptionPoolBucketCooling": "{bucket} · 冷却中（{countdown}）",
@@ -4910,7 +4954,7 @@
     "subscriptionPoolFieldLabel": "账号名称",
     "subscriptionPoolFieldLabelPlaceholder": "例如 Claude Max — 工作",
     "subscriptionPoolFieldRuntime": "运行时",
-    "subscriptionPoolHeading": "多订阅账号池",
+    "subscriptionPoolHeading": "多账号故障转移池",
     "subscriptionPoolLoadFailed": "无法加载订阅账号池。",
     "subscriptionPoolLoading": "正在加载订阅账号池…",
     "subscriptionPoolMoveDown": "降低 {label} 的优先级",
@@ -4940,8 +4984,25 @@
     "subscriptionPoolStorageKeychain": "macOS 钥匙串",
     "subscriptionPoolStorageSecretService": "系统密钥环",
     "subscriptionPoolUsageLine": "{requests} 次请求 · 输入 {input} / 输出 {output}",
+    "subscriptionRecommendedBadge": "推荐",
+    "subscriptionRuntimeSectionLabel": "目标订阅运行时",
+    "subscriptionScopeAll": "全部 Agent（{count}）",
+    "subscriptionScopeClearAll": "清空",
+    "subscriptionScopeFollowDefault": "跟随主配置（{count}）",
+    "subscriptionScopeLabel": "作用范围",
+    "subscriptionScopeSelectAll": "全选",
+    "subscriptionScopeSelected": "指定 Agent（{selected}/{total}）",
+    "subscriptionSectionBatchEyebrow": "分区 1 · 运行时与模型",
+    "subscriptionSectionPoolEyebrow": "分区 2 · 多账号故障转移池",
+    "subscriptionSelectRuntime": "选择 {runtime}",
+    "subscriptionSelected": "已选择",
     "subscriptionStandbyHint": "已下载的本地模型文件会保留在磁盘缓存中（仅从内存卸载为待机），切回本地模型无需重新下载。",
     "subscriptionSwitchTo": "切换到 {runtime}",
+    "subscriptionTerminateConfirmAction": "终止并立即切换",
+    "subscriptionTerminateConfirmDescription": {
+      "other": "{computer} 上有 {count} 位 Agent（{names}）正在运行。终止运行中的任务不可恢复，确认继续吗？"
+    },
+    "subscriptionTerminateConfirmTitle": "终止运行中任务并立即切换？",
     "switchModel": "切换",
     "switchToByok": "切换到 BYOK",
     "switched": "已切换。",

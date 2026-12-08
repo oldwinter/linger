@@ -248,13 +248,115 @@ components:
           $ref: "./local-models.yaml#/components/schemas/LocalModelId"
         byok:
           $ref: "#/components/schemas/ByokInput"
+    ModelSourceOnBusy:
+      description: >-
+        How a model-source switch handles targeted Agents that currently have
+        running work. defer switches idle Agents immediately and queues the
+        target on busy Agents to apply automatically once their active turns
+        finish; skip switches idle Agents only and leaves busy Agents untouched;
+        terminate ends active Runs on targeted Agents and switches them
+        immediately.
+      type: string
+      enum: [defer, skip, terminate]
+      x-enum-varnames:
+        - ModelSourceOnBusyDefer
+        - ModelSourceOnBusySkip
+        - ModelSourceOnBusyTerminate
+    ModelSourceAgentScope:
+      description: >-
+        Which owner-placed Agents on the Computer a model-source switch targets.
+        all targets every matching Agent on the Computer; follow_default targets
+        Another Me and General Agents that follow Another Me's runtime; selected
+        targets only the Agents named in agent_ids.
+      type: string
+      enum: [all, follow_default, selected]
+      x-enum-varnames:
+        - ModelSourceAgentScopeAll
+        - ModelSourceAgentScopeFollowDefault
+        - ModelSourceAgentScopeSelected
+    ModelSourcePendingRuntimeTarget:
+      description: >-
+        Deferred runtime, model, and optional thinking effort queued on a busy
+        Agent to take effect automatically after its active turns finish.
+      type: object
+      additionalProperties: false
+      required: [runtime, model]
+      properties:
+        runtime:
+          $ref: "#/components/schemas/ModelSourceRuntime"
+        model:
+          type: string
+          minLength: 1
+          maxLength: 120
+        reasoning_effort:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+    ModelSourceAffectedAgent:
+      description: One Agent deferred or skipped by a model-source switch.
+      type: object
+      additionalProperties: false
+      required: [actor_id, agent_id, name]
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 256
+        pending_switch:
+          $ref: "#/components/schemas/ModelSourcePendingRuntimeTarget"
+    ModelSourceComputerAgent:
+      description: Live runtime, busy state, and pending switch of one owner-placed Agent on the Computer.
+      type: object
+      additionalProperties: false
+      required:
+        - actor_id
+        - agent_id
+        - name
+        - agent_type
+        - runtime
+        - model
+        - follows_another_me_runtime
+        - busy
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 256
+        agent_type:
+          type: string
+          enum: [anotherme, general]
+          x-enum-varnames:
+            - ModelSourceComputerAgentTypeAnotherme
+            - ModelSourceComputerAgentTypeGeneral
+        runtime:
+          $ref: "#/components/schemas/ModelSourceRuntime"
+        model:
+          type: string
+          minLength: 1
+          maxLength: 120
+        reasoning_effort:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+        follows_another_me_runtime:
+          type: boolean
+        busy:
+          type: boolean
+        pending_switch:
+          $ref: "#/components/schemas/ModelSourcePendingRuntimeTarget"
     ModelSourceSwitchRequest:
       description: >-
         Owner request to switch a Computer between local models, native
-        subscriptions, and BYOK. When active Runs exist on the Computer's
-        affected Agents and force_terminate is false, TeamHub refuses with 409
-        AGENT_HAS_ACTIVE_RUNS; retrying with force_terminate true terminates
-        those Runs and applies the switch.
+        subscriptions, and BYOK. In subscription mode, model and
+        reasoning_effort can override the Runtime's default model and thinking
+        effort, and agent_scope / agent_ids narrow which Agents switch.
+        on_busy controls handling of targeted Agents with running work (defer,
+        skip, or terminate); omitting both on_busy and force_terminate keeps
+        the legacy refusal with 409 AGENT_HAS_ACTIVE_RUNS.
       type: object
       additionalProperties: false
       required: [mode]
@@ -263,12 +365,34 @@ components:
           $ref: "#/components/schemas/ModelSourceMode"
         runtime:
           $ref: "#/components/schemas/ModelSourceRuntime"
+        model:
+          description: >-
+            Optional explicit target model ID for subscription mode; omitted
+            uses the Runtime's default model.
+          type: string
+          minLength: 1
+          maxLength: 120
+        reasoning_effort:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
         local_model_id:
           $ref: "./local-models.yaml#/components/schemas/LocalModelId"
         byok:
           $ref: "#/components/schemas/ByokInput"
+        agent_scope:
+          $ref: "#/components/schemas/ModelSourceAgentScope"
+        agent_ids:
+          description: >-
+            Target Agent actor IDs on the Computer when agent_scope is selected
+            (or omitted with agent_ids provided).
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        on_busy:
+          $ref: "#/components/schemas/ModelSourceOnBusy"
         force_terminate:
-          description: True ends running work on the Computer's Agents; absent means false.
+          description: Backward-compatible alias for on_busy=terminate; true ends running work on targeted Agents.
           type: boolean
     ModelSourceView:
       description: Current model source state of one Local Computer as viewed from Settings.
@@ -284,9 +408,30 @@ components:
           type: boolean
         status:
           $ref: "#/components/schemas/ModelSourceStatus"
+        agents:
+          description: >-
+            Owner-visible live status of active Agents placed on this Computer,
+            including busy state and any pending deferred runtime switch.
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelSourceComputerAgent"
         updated_agent_count:
           type: integer
           minimum: 0
+        deferred_agent_count:
+          type: integer
+          minimum: 0
+        deferred_agents:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelSourceAffectedAgent"
+        skipped_agent_count:
+          type: integer
+          minimum: 0
+        skipped_agents:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelSourceAffectedAgent"
         terminated_run_count:
           type: integer
           minimum: 0

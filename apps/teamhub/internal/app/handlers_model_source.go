@@ -132,6 +132,11 @@ func (a *App) getLocalComputerModelSource(c *gin.Context) {
 		public = resolveDefaultSubscriptionRuntime(public, computer)
 		view.Status = &public
 	}
+	if view.Online && a.agents != nil {
+		if agents, err := a.listPublicComputerModelAgents(c.Request.Context(), computer.Owner.TenantID, viewerID, computer.ComputerID); err == nil {
+			view.Agents = &agents
+		}
+	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, view)
 }
@@ -227,10 +232,24 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 		directPi = currentStatus.DirectPi != nil && *currentStatus.DirectPi
 	}
 	onlyRuntime := modelSourceSwitchOnlyRuntime(request.Mode, directPi)
-	terminate := request.ForceTerminate != nil && *request.ForceTerminate
+	policy := modelSourceBusyPolicy(request)
+	agentScope, agentIDs := modelSourceAgentScope(request)
+	requestedModel := strings.TrimSpace(derefString(request.Model))
+	if request.Mode == httpapi.ModelSourceModeSubscription && request.Runtime != nil {
+		if _, _, err := agentregistry.ResolveSubscriptionModelTarget(
+			computer.RuntimeDiagnostics,
+			string(*request.Runtime),
+			requestedModel,
+			"",
+			request.ReasoningEffort,
+		); err != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+			return
+		}
+	}
 	tenantID := computer.Owner.TenantID
-	if !terminate {
-		busy, err := a.agents.BusyComputerAgents(c.Request.Context(), tenantID, viewerID, computer.ComputerID, onlyRuntime)
+	if policy == agentregistry.BusyAgentPolicyReject {
+		busy, err := a.agents.BusyComputerAgentsInScope(c.Request.Context(), tenantID, viewerID, computer.ComputerID, onlyRuntime, agentScope, agentIDs)
 		if err != nil {
 			a.internalError(c, "read busy Agents on a Local Computer", err)
 			return
@@ -261,16 +280,52 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 		a.writeModelSourceError(c, httpapi.ModelSourceErrorCodeModelSourceFailed)
 		return
 	}
+	targetModel := status.RuntimeModel
 	effort := ""
 	if status.ReasoningEffort != nil {
 		effort = *status.ReasoningEffort
+	}
+	if request.Mode == httpapi.ModelSourceModeSubscription {
+		diagnostics := computer.RuntimeDiagnostics
+		if refreshed, getErr := a.agentRuntimeState.GetLocalComputer(applyCtx, computer.ComputerID); getErr == nil && len(refreshed.RuntimeDiagnostics) > 0 {
+			diagnostics = refreshed.RuntimeDiagnostics
+		}
+		resolvedModel, resolvedEffort, resolveErr := agentregistry.ResolveSubscriptionModelTarget(
+			diagnostics,
+			string(status.Runtime),
+			requestedModel,
+			status.RuntimeModel,
+			request.ReasoningEffort,
+		)
+		if resolveErr != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", resolveErr.Error())
+			return
+		}
+		if resolvedModel != "" {
+			targetModel = resolvedModel
+		}
+		if request.ReasoningEffort != nil || resolvedEffort != "" {
+			effort = resolvedEffort
+		}
+		public.RuntimeModel = targetModel
+		if effort != "" {
+			effortCopy := effort
+			public.ReasoningEffort = &effortCopy
+		} else {
+			public.ReasoningEffort = nil
+		}
+	} else if request.ReasoningEffort != nil {
+		effort = strings.TrimSpace(*request.ReasoningEffort)
 	}
 	effectiveDirectPi := directPi || (status.DirectPi != nil && *status.DirectPi)
 	result, err := a.agents.SwitchComputerRuntime(applyCtx, agentregistry.ComputerRuntimeSwitch{
 		TenantID: tenantID, OwnerActorID: viewerID, ComputerID: computer.ComputerID,
 		OnlyRuntimeType: modelSourceSwitchOnlyRuntime(request.Mode, effectiveDirectPi),
-		RuntimeType:     string(status.Runtime), Model: status.RuntimeModel, ReasoningEffort: effort,
-		TerminateWork: terminate,
+		RuntimeType:     string(status.Runtime), Model: targetModel, ReasoningEffort: effort,
+		TerminateWork: policy == agentregistry.BusyAgentPolicyTerminate,
+		BusyPolicy:    policy,
+		Scope:         agentScope,
+		AgentIDs:      agentIDs,
 	})
 	if err != nil {
 		a.internalError(c, "switch Agents to a Local Computer's model source", err)
@@ -284,10 +339,29 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 		return
 	}
 	updated, terminated := result.UpdatedAgents, len(result.TerminatedRuns)
-	c.JSON(http.StatusOK, httpapi.ModelSourceView{
-		ComputerId: computer.ComputerID, ViewerIsOwner: true, Online: true, Status: &public,
-		UpdatedAgentCount: &updated, TerminatedRunCount: &terminated,
-	})
+	deferredCount, skippedCount := len(result.DeferredAgents), len(result.SkippedAgents)
+	deferredAgents := publicAffectedModelAgents(result.DeferredAgents)
+	skippedAgents := publicAffectedModelAgents(result.SkippedAgents)
+	response := httpapi.ModelSourceView{
+		ComputerId:         computer.ComputerID,
+		ViewerIsOwner:      true,
+		Online:             true,
+		Status:             &public,
+		UpdatedAgentCount:  &updated,
+		DeferredAgentCount: &deferredCount,
+		SkippedAgentCount:  &skippedCount,
+		TerminatedRunCount: &terminated,
+	}
+	if len(deferredAgents) > 0 {
+		response.DeferredAgents = &deferredAgents
+	}
+	if len(skippedAgents) > 0 {
+		response.SkippedAgents = &skippedAgents
+	}
+	if agents, listErr := a.listPublicComputerModelAgents(applyCtx, tenantID, viewerID, computer.ComputerID); listErr == nil {
+		response.Agents = &agents
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // testLocalComputerModelSource probes a BYOK endpoint from the owner's
@@ -575,18 +649,170 @@ func modelSourceCommandRuntime(request httpapi.ModelSourceSwitchRequest, directP
 	return request.Runtime
 }
 
+func (a *App) listPublicComputerModelAgents(ctx context.Context, tenantID, ownerActorID, computerID string) ([]httpapi.ModelSourceComputerAgent, error) {
+	items, err := a.agents.ListComputerAgentModelStatuses(ctx, tenantID, ownerActorID, computerID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]httpapi.ModelSourceComputerAgent, 0, len(items))
+	for _, item := range items {
+		runtime := httpapi.ModelSourceRuntime(item.RuntimeType)
+		if !runtime.Valid() {
+			continue
+		}
+		agentType := httpapi.ModelSourceComputerAgentTypeGeneral
+		if item.AgentType == "anotherme" {
+			agentType = httpapi.ModelSourceComputerAgentTypeAnotherme
+		}
+		entry := httpapi.ModelSourceComputerAgent{
+			ActorId:                 item.ActorID,
+			AgentId:                 item.AgentID,
+			Name:                    item.Name,
+			AgentType:               agentType,
+			Runtime:                 runtime,
+			Model:                   item.Model,
+			FollowsAnotherMeRuntime: item.FollowsAnotherMeRuntime,
+			Busy:                    item.Busy,
+		}
+		if item.ReasoningEffort != "" {
+			effort := item.ReasoningEffort
+			entry.ReasoningEffort = &effort
+		}
+		if item.PendingSwitch != nil {
+			pendingRuntime := httpapi.ModelSourceRuntime(item.PendingSwitch.RuntimeType)
+			if pendingRuntime.Valid() {
+				pending := httpapi.ModelSourcePendingRuntimeTarget{
+					Runtime: pendingRuntime,
+					Model:   item.PendingSwitch.Model,
+				}
+				if item.PendingSwitch.ReasoningEffort != "" {
+					effort := item.PendingSwitch.ReasoningEffort
+					pending.ReasoningEffort = &effort
+				}
+				entry.PendingSwitch = &pending
+			}
+		}
+		result = append(result, entry)
+	}
+	return result, nil
+}
+
+func publicAffectedModelAgents(items []agentregistry.AffectedComputerAgent) []httpapi.ModelSourceAffectedAgent {
+	if len(items) == 0 {
+		return nil
+	}
+	result := make([]httpapi.ModelSourceAffectedAgent, 0, len(items))
+	for _, item := range items {
+		entry := httpapi.ModelSourceAffectedAgent{
+			ActorId: item.ActorID,
+			AgentId: item.AgentID,
+			Name:    item.Name,
+		}
+		if item.PendingSwitch != nil {
+			pendingRuntime := httpapi.ModelSourceRuntime(item.PendingSwitch.RuntimeType)
+			if pendingRuntime.Valid() {
+				pending := httpapi.ModelSourcePendingRuntimeTarget{
+					Runtime: pendingRuntime,
+					Model:   item.PendingSwitch.Model,
+				}
+				if item.PendingSwitch.ReasoningEffort != "" {
+					effort := item.PendingSwitch.ReasoningEffort
+					pending.ReasoningEffort = &effort
+				}
+				entry.PendingSwitch = &pending
+			}
+		}
+		result = append(result, entry)
+	}
+	return result
+}
+
+func modelSourceBusyPolicy(request httpapi.ModelSourceSwitchRequest) agentregistry.BusyAgentPolicy {
+	if request.OnBusy != nil {
+		return agentregistry.BusyAgentPolicy(*request.OnBusy)
+	}
+	if request.ForceTerminate != nil && *request.ForceTerminate {
+		return agentregistry.BusyAgentPolicyTerminate
+	}
+	return agentregistry.BusyAgentPolicyReject
+}
+
+func modelSourceAgentScope(request httpapi.ModelSourceSwitchRequest) (agentregistry.ComputerAgentScope, []string) {
+	var ids []string
+	if request.AgentIds != nil {
+		ids = make([]string, 0, len(*request.AgentIds))
+		for _, id := range *request.AgentIds {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				ids = append(ids, trimmed)
+			}
+		}
+	}
+	if request.AgentScope != nil {
+		switch *request.AgentScope {
+		case httpapi.ModelSourceAgentScopeFollowDefault:
+			return agentregistry.ComputerAgentScopeFollowDefault, nil
+		case httpapi.ModelSourceAgentScopeSelected:
+			return agentregistry.ComputerAgentScopeSelected, ids
+		default:
+			return agentregistry.ComputerAgentScopeAll, nil
+		}
+	}
+	if len(ids) > 0 {
+		return agentregistry.ComputerAgentScopeSelected, ids
+	}
+	return agentregistry.ComputerAgentScopeAll, nil
+}
+
 func validModelSourceSwitch(request httpapi.ModelSourceSwitchRequest) bool {
 	if request.Runtime != nil && !request.Runtime.Valid() {
 		return false
 	}
+	if request.OnBusy != nil && !request.OnBusy.Valid() {
+		return false
+	}
+	if request.ForceTerminate != nil && *request.ForceTerminate &&
+		request.OnBusy != nil && *request.OnBusy != httpapi.ModelSourceOnBusyTerminate {
+		return false
+	}
+	if request.AgentScope != nil && !request.AgentScope.Valid() {
+		return false
+	}
+	if request.AgentIds != nil {
+		if len(*request.AgentIds) == 0 || len(*request.AgentIds) > 200 {
+			return false
+		}
+		if request.AgentScope != nil && *request.AgentScope != httpapi.ModelSourceAgentScopeSelected {
+			return false
+		}
+		for _, id := range *request.AgentIds {
+			if strings.TrimSpace(id) == "" || len(id) > 128 {
+				return false
+			}
+		}
+	} else if request.AgentScope != nil && *request.AgentScope == httpapi.ModelSourceAgentScopeSelected {
+		return false
+	}
+	if request.Model != nil {
+		trimmed := strings.TrimSpace(*request.Model)
+		if trimmed == "" || len(trimmed) > 120 {
+			return false
+		}
+	}
+	if request.ReasoningEffort != nil {
+		trimmed := strings.TrimSpace(*request.ReasoningEffort)
+		if trimmed == "" || len(trimmed) > 20 {
+			return false
+		}
+	}
 	switch request.Mode {
 	case httpapi.ModelSourceModeByok:
-		return request.LocalModelId == nil && request.Byok != nil && validByokInput(*request.Byok)
+		return request.LocalModelId == nil && request.Model == nil && request.Byok != nil && validByokInput(*request.Byok)
 	case httpapi.ModelSourceModeSubscription:
 		return request.Runtime != nil && *request.Runtime != httpapi.ModelSourceRuntimePi &&
 			request.LocalModelId == nil && request.Byok == nil
 	case httpapi.ModelSourceModeLocal:
-		return (request.Runtime == nil || *request.Runtime == httpapi.ModelSourceRuntimePi) && request.Byok == nil &&
+		return (request.Runtime == nil || *request.Runtime == httpapi.ModelSourceRuntimePi) &&
+			request.Byok == nil && request.Model == nil &&
 			(request.LocalModelId == nil || localModelIDPattern.MatchString(*request.LocalModelId))
 	}
 	return false

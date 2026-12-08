@@ -347,14 +347,49 @@ function isPiScopedSwitch(
 function switchedNotice(view: ModelSourceView, t: Translate) {
   if (!view.status) return t(m.switched);
   const updated = view.updated_agent_count ?? 0;
+  const deferredAgents = view.deferred_agents ?? [];
+  const deferred = view.deferred_agent_count ?? deferredAgents.length;
+  const skippedAgents = view.skipped_agents ?? [];
+  const skipped = view.skipped_agent_count ?? skippedAgents.length;
   const ended = view.terminated_run_count ?? 0;
   const piScoped = isPiScopedSwitch(view.status.mode, view.status.direct_pi);
+  const sourceLabel =
+    view.status.mode === "subscription" &&
+    view.status.runtime_model &&
+    !view.status.runtime_model.endsWith("-default")
+      ? t(m.sourceSubscriptionDetail, {
+          model: view.status.runtime_model,
+          runtime: modelSourceRuntimeLabels[view.status.runtime],
+        })
+      : activeSourceLabel(view.status, t);
   const parts = [
     t(piScoped ? m.agentsNowUse : m.agentsNowUseAll, {
-      source: activeSourceLabel(view.status, t),
+      source: sourceLabel,
     }),
   ];
   if (updated) parts.push(t(m.agentsMoved, { count: updated }));
+  if (deferred) {
+    parts.push(
+      t(m.agentsDeferred, {
+        count: deferred,
+        names: joinList(
+          deferredAgents.map((agent) => agent.name),
+          t,
+        ),
+      }),
+    );
+  }
+  if (skipped) {
+    parts.push(
+      t(m.agentsSkipped, {
+        count: skipped,
+        names: joinList(
+          skippedAgents.map((agent) => agent.name),
+          t,
+        ),
+      }),
+    );
+  }
   if (ended) parts.push(t(m.tasksEnded, { count: ended }));
   return parts.reduce((first, second) => t(m.sentences, { first, second }));
 }

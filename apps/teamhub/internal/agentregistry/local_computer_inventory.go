@@ -3,6 +3,7 @@ package agentregistry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +11,15 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+var (
+	// ErrInvalidModelTarget reports a requested Runtime model that is invalid or
+	// absent from the Computer's advertised model catalog for that Runtime.
+	ErrInvalidModelTarget = errors.New("model is not available for the selected Runtime")
+	// ErrInvalidReasoningEffort reports a requested thinking effort that is
+	// malformed or unsupported by the selected model.
+	ErrInvalidReasoningEffort = errors.New("reasoning_effort is not supported for the selected model")
 )
 
 // defaultLocalRuntimeModels stands in for a Runtime diagnostic that reported
@@ -340,6 +350,110 @@ func resolveRegistrationReasoningEffort(
 	}
 	resolved := allowed[0]
 	return &resolved
+}
+
+// ResolveSubscriptionModelTarget validates an optional explicit model and
+// thinking effort against a Computer's recorded RuntimeDiagnostics for
+// runtimeType. When requestedModel is empty, fallbackModel (e.g. from the
+// daemon apply status) or the catalog default is used. When requestedEffort is
+// empty, the model's default thinking effort from the catalog is returned (if
+// any); when non-empty, it must be valid syntax and permitted by the model's
+// advertised allowed_reasoning_effort list when a catalog entry exists.
+func ResolveSubscriptionModelTarget(
+	diagnostics []byte,
+	runtimeType string,
+	requestedModel string,
+	fallbackModel string,
+	requestedEffort *string,
+) (string, string, error) {
+	trimmedModel := strings.TrimSpace(requestedModel)
+	if trimmedModel != "" && len(trimmedModel) > 120 {
+		return "", "", ErrInvalidModelTarget
+	}
+
+	var catalog []httpapi.AgentModel
+	hasAdvertisedCatalog := false
+	if len(diagnostics) > 0 {
+		if active, err := agentruntimestate.ActiveLocalRuntimeDiagnostics(diagnostics); err == nil {
+			var entries []storedRuntimeDiagnostic
+			if json.Unmarshal(active, &entries) == nil {
+				for _, entry := range entries {
+					if entry.Type != runtimeType {
+						continue
+					}
+					if entry.Models != nil && len(*entry.Models) > 0 && (len(entry.ModelCatalogError) == 0 || string(entry.ModelCatalogError) == "null") {
+						hasAdvertisedCatalog = true
+						catalog = storedRuntimeModels(entry)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	effectiveModel := trimmedModel
+	if effectiveModel == "" {
+		effectiveModel = strings.TrimSpace(fallbackModel)
+	}
+	if effectiveModel == "" && hasAdvertisedCatalog {
+		for _, item := range catalog {
+			if item.IsDefault != nil && *item.IsDefault {
+				effectiveModel = item.Id
+				break
+			}
+		}
+		if effectiveModel == "" && len(catalog) > 0 {
+			effectiveModel = catalog[0].Id
+		}
+	}
+	if effectiveModel != "" && len(effectiveModel) > 120 {
+		return "", "", ErrInvalidModelTarget
+	}
+
+	if trimmedModel != "" && hasAdvertisedCatalog {
+		matched := trimmedModel == runtimeType+"-default"
+		if !matched {
+			for _, item := range catalog {
+				if item.Id == trimmedModel {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return "", "", ErrInvalidModelTarget
+		}
+	}
+
+	var explicitEffort string
+	if requestedEffort != nil {
+		explicitEffort = strings.TrimSpace(*requestedEffort)
+		if explicitEffort != "" && !isValidReasoningEffortToken(explicitEffort) {
+			return "", "", ErrInvalidReasoningEffort
+		}
+	}
+
+	if effectiveModel == "" {
+		return "", explicitEffort, nil
+	}
+
+	if explicitEffort != "" {
+		if modelEntry, found := storedRuntimeModel(diagnostics, runtimeType, effectiveModel); found {
+			if modelEntry.AllowedReasoningEffort == nil || len(*modelEntry.AllowedReasoningEffort) == 0 {
+				return "", "", ErrInvalidReasoningEffort
+			}
+			if !slices.Contains(*modelEntry.AllowedReasoningEffort, explicitEffort) {
+				return "", "", ErrInvalidReasoningEffort
+			}
+		}
+		return effectiveModel, explicitEffort, nil
+	}
+
+	resolvedEffort := resolveRegistrationReasoningEffort(diagnostics, runtimeType, effectiveModel, nil)
+	if resolvedEffort != nil {
+		return effectiveModel, *resolvedEffort, nil
+	}
+	return effectiveModel, "", nil
 }
 
 // ListOwnedLocalComputers lists the Human's Computers as the Runner Gateway

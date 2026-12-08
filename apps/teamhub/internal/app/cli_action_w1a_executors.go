@@ -56,11 +56,16 @@ type modelsKitApplyParams struct {
 }
 
 type modelsSourceSwitchParams struct {
-	Mode           string `json:"mode"`
-	Runtime        string `json:"runtime,omitempty"`
-	LocalModelID   string `json:"local_model_id,omitempty"`
-	ModelID        string `json:"model_id,omitempty"`
-	ForceTerminate bool   `json:"force_terminate,omitempty"`
+	Mode            string   `json:"mode"`
+	Runtime         string   `json:"runtime,omitempty"`
+	LocalModelID    string   `json:"local_model_id,omitempty"`
+	ModelID         string   `json:"model_id,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	AgentScope      string   `json:"agent_scope,omitempty"`
+	AgentIDs        []string `json:"agent_ids,omitempty"`
+	OnBusy          string   `json:"on_busy,omitempty"`
+	ForceTerminate  bool     `json:"force_terminate,omitempty"`
 }
 
 type modelsMagpieTakeoverParams struct {
@@ -510,11 +515,65 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 			}
 			updatedAgents := 0
 			terminatedRuns := 0
-			if a.cliComputerRuntimeSwitcher != nil || a.agents != nil {
-				effort := ""
-				if status.ReasoningEffort != nil {
-					effort = *status.ReasoningEffort
+			var (
+				deferredAgents []agentregistry.AffectedComputerAgent
+				skippedAgents  []agentregistry.AffectedComputerAgent
+			)
+			targetModel := status.RuntimeModel
+			targetEffort := ""
+			if status.ReasoningEffort != nil {
+				targetEffort = *status.ReasoningEffort
+			}
+			requestedModel := strings.TrimSpace(params.Model)
+			if requestedModel == "" {
+				requestedModel = strings.TrimSpace(params.ModelID)
+			}
+			var effortPtr *string
+			if trimmedEffort := strings.TrimSpace(params.ReasoningEffort); trimmedEffort != "" {
+				effortPtr = &trimmedEffort
+			}
+			if switchReq.Mode == httpapi.ModelSourceModeSubscription {
+				resolvedModel, resolvedEffort, resolveErr := agentregistry.ResolveSubscriptionModelTarget(
+					computer.RuntimeDiagnostics,
+					string(status.Runtime),
+					requestedModel,
+					status.RuntimeModel,
+					effortPtr,
+				)
+				if resolveErr != nil {
+					return cliActionFailed("invalid model or reasoning_effort for selected runtime")
 				}
+				if resolvedModel != "" {
+					targetModel = resolvedModel
+				}
+				if effortPtr != nil || resolvedEffort != "" {
+					targetEffort = resolvedEffort
+				}
+			} else if effortPtr != nil {
+				targetEffort = *effortPtr
+			}
+
+			busyPolicy := agentregistry.BusyAgentPolicyReject
+			switch params.OnBusy {
+			case string(agentregistry.BusyAgentPolicyDefer):
+				busyPolicy = agentregistry.BusyAgentPolicyDefer
+			case string(agentregistry.BusyAgentPolicySkip):
+				busyPolicy = agentregistry.BusyAgentPolicySkip
+			case string(agentregistry.BusyAgentPolicyTerminate):
+				busyPolicy = agentregistry.BusyAgentPolicyTerminate
+			default:
+				if params.ForceTerminate {
+					busyPolicy = agentregistry.BusyAgentPolicyTerminate
+				}
+			}
+			agentScope := agentregistry.ComputerAgentScopeAll
+			switch params.AgentScope {
+			case string(agentregistry.ComputerAgentScopeFollowDefault):
+				agentScope = agentregistry.ComputerAgentScopeFollowDefault
+			case string(agentregistry.ComputerAgentScopeSelected):
+				agentScope = agentregistry.ComputerAgentScopeSelected
+			}
+			if a.cliComputerRuntimeSwitcher != nil || a.agents != nil {
 				effectiveDirectPi := directPi || (status.DirectPi != nil && *status.DirectPi)
 				switchInput := agentregistry.ComputerRuntimeSwitch{
 					TenantID:        computer.Owner.TenantID,
@@ -522,9 +581,12 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 					ComputerID:      computer.ComputerID,
 					OnlyRuntimeType: modelSourceSwitchOnlyRuntime(switchReq.Mode, effectiveDirectPi),
 					RuntimeType:     string(status.Runtime),
-					Model:           status.RuntimeModel,
-					ReasoningEffort: effort,
-					TerminateWork:   params.ForceTerminate,
+					Model:           targetModel,
+					ReasoningEffort: targetEffort,
+					TerminateWork:   busyPolicy == agentregistry.BusyAgentPolicyTerminate,
+					BusyPolicy:      busyPolicy,
+					Scope:           agentScope,
+					AgentIDs:        params.AgentIDs,
 				}
 				var (
 					result    agentregistry.ComputerRuntimeSwitchResult
@@ -542,21 +604,54 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 					a.stopTerminatedRuns(ctx, result.TerminatedRuns)
 				}
 				if len(result.BusyAgents) > 0 {
-					return cliActionFailed(fmt.Sprintf("model source applied on host, but %d busy agent(s) were not switched; retry with --force-terminate", len(result.BusyAgents)))
+					return cliActionFailed(fmt.Sprintf("model source applied on host, but %d busy agent(s) were not switched; retry with --on-busy defer or --force-terminate", len(result.BusyAgents)))
 				}
 				updatedAgents = result.UpdatedAgents
 				terminatedRuns = len(result.TerminatedRuns)
+				deferredAgents = result.DeferredAgents
+				skippedAgents = result.SkippedAgents
+			}
+			data := map[string]any{
+				"computer_id":          computer.ComputerID,
+				"mode":                 string(status.Mode),
+				"runtime":              string(status.Runtime),
+				"runtime_model":        targetModel,
+				"updated_agent_count":  updatedAgents,
+				"deferred_agent_count": len(deferredAgents),
+				"skipped_agent_count":  len(skippedAgents),
+				"terminated_run_count": terminatedRuns,
+			}
+			if targetEffort != "" {
+				data["reasoning_effort"] = targetEffort
+			}
+			if busyPolicy != agentregistry.BusyAgentPolicyReject {
+				data["on_busy"] = string(busyPolicy)
+			}
+			if len(deferredAgents) > 0 {
+				items := make([]map[string]any, 0, len(deferredAgents))
+				for _, item := range deferredAgents {
+					items = append(items, map[string]any{
+						"actor_id": item.ActorID,
+						"agent_id": item.AgentID,
+						"name":     item.Name,
+					})
+				}
+				data["deferred_agents"] = items
+			}
+			if len(skippedAgents) > 0 {
+				items := make([]map[string]any, 0, len(skippedAgents))
+				for _, item := range skippedAgents {
+					items = append(items, map[string]any{
+						"actor_id": item.ActorID,
+						"agent_id": item.AgentID,
+						"name":     item.Name,
+					})
+				}
+				data["skipped_agents"] = items
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",
-				Data: map[string]any{
-					"computer_id":          computer.ComputerID,
-					"mode":                 string(status.Mode),
-					"runtime":              string(status.Runtime),
-					"runtime_model":        status.RuntimeModel,
-					"updated_agent_count":  updatedAgents,
-					"terminated_run_count": terminatedRuns,
-				},
+				Data:   data,
 			}, nil
 		},
 	}

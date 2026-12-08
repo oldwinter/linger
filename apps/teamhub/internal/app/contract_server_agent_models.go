@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
@@ -774,6 +775,93 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "local_model_id is invalid")
 			return
 		}
+		if req.Model != nil {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "model is not valid for local mode; use local_model_id")
+			return
+		}
+	}
+
+	rawModel := strings.TrimSpace(derefString(req.Model))
+	rawModelID := strings.TrimSpace(derefString(req.ModelId))
+	if rawModel != "" && rawModelID != "" && rawModel != rawModelID {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "model and model_id must match when both are provided")
+		return
+	}
+	effectiveRequestedModel := rawModel
+	if effectiveRequestedModel == "" {
+		effectiveRequestedModel = rawModelID
+	}
+	if req.Mode == teamhubagentapi.AgentModelsSourceModeSubscription && len(effectiveRequestedModel) > 120 {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "model must be at most 120 characters")
+		return
+	}
+
+	var effortValue string
+	if req.ReasoningEffort != nil {
+		effortValue = strings.TrimSpace(*req.ReasoningEffort)
+		if effortValue == "" || len(effortValue) > 20 {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "reasoning_effort is invalid")
+			return
+		}
+	}
+
+	var onBusy string
+	if req.OnBusy != nil {
+		switch *req.OnBusy {
+		case teamhubagentapi.AgentModelsSwitchOnBusyDefer,
+			teamhubagentapi.AgentModelsSwitchOnBusySkip,
+			teamhubagentapi.AgentModelsSwitchOnBusyTerminate:
+			onBusy = string(*req.OnBusy)
+		default:
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "on_busy must be defer, skip, or terminate")
+			return
+		}
+	}
+	if derefBool(req.ForceTerminate) {
+		if onBusy != "" && onBusy != string(teamhubagentapi.AgentModelsSwitchOnBusyTerminate) {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "force_terminate conflicts with on_busy")
+			return
+		}
+		onBusy = string(teamhubagentapi.AgentModelsSwitchOnBusyTerminate)
+	}
+	if onBusy == "" {
+		onBusy = string(teamhubagentapi.AgentModelsSwitchOnBusyDefer)
+	}
+
+	var agentScope string
+	if req.AgentScope != nil {
+		switch *req.AgentScope {
+		case teamhubagentapi.AgentModelsSwitchScopeAll,
+			teamhubagentapi.AgentModelsSwitchScopeFollowDefault,
+			teamhubagentapi.AgentModelsSwitchScopeSelected:
+			agentScope = string(*req.AgentScope)
+		default:
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "agent_scope must be all, follow_default, or selected")
+			return
+		}
+	}
+	var agentIDs []string
+	if req.AgentIds != nil {
+		if len(*req.AgentIds) == 0 || len(*req.AgentIds) > 200 {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "agent_ids must contain 1 to 200 entries")
+			return
+		}
+		if agentScope != "" && agentScope != string(teamhubagentapi.AgentModelsSwitchScopeSelected) {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "agent_ids requires agent_scope=selected")
+			return
+		}
+		agentScope = string(teamhubagentapi.AgentModelsSwitchScopeSelected)
+		for _, id := range *req.AgentIds {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" || len(trimmed) > 128 {
+				a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "agent_ids contains an invalid entry")
+				return
+			}
+			agentIDs = append(agentIDs, trimmed)
+		}
+	} else if agentScope == string(teamhubagentapi.AgentModelsSwitchScopeSelected) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "agent_ids is required when agent_scope=selected")
+		return
 	}
 
 	computer, err := a.resolveAgentOwnedComputer(c.Request.Context(), auth, false)
@@ -802,12 +890,34 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 	}
 	currentPub = resolveDefaultSubscriptionRuntime(currentPub, computer)
 
+	if req.Mode == teamhubagentapi.AgentModelsSourceModeSubscription && req.Runtime != nil {
+		var effortPtr *string
+		if effortValue != "" {
+			effortPtr = &effortValue
+		}
+		if _, _, resolveErr := agentregistry.ResolveSubscriptionModelTarget(
+			computer.RuntimeDiagnostics,
+			string(*req.Runtime),
+			effectiveRequestedModel,
+			"",
+			effortPtr,
+		); resolveErr != nil {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, resolveErr.Error())
+			return
+		}
+	}
+
 	confirmParams := modelsSourceSwitchParams{
-		Mode:           string(req.Mode),
-		Runtime:        derefRuntimeString(req.Runtime),
-		LocalModelID:   strings.TrimSpace(derefString(req.LocalModelId)),
-		ModelID:        strings.TrimSpace(derefString(req.ModelId)),
-		ForceTerminate: derefBool(req.ForceTerminate),
+		Mode:            string(req.Mode),
+		Runtime:         derefRuntimeString(req.Runtime),
+		LocalModelID:    strings.TrimSpace(derefString(req.LocalModelId)),
+		ModelID:         effectiveRequestedModel,
+		Model:           effectiveRequestedModel,
+		ReasoningEffort: effortValue,
+		AgentScope:      agentScope,
+		AgentIDs:        agentIDs,
+		OnBusy:          onBusy,
+		ForceTerminate:  onBusy == string(teamhubagentapi.AgentModelsSwitchOnBusyTerminate),
 	}
 
 	// For BYOK mode, strictly reuse the saved Computer BYOK endpoint & key
@@ -823,6 +933,7 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 		}
 		if confirmParams.ModelID == "" {
 			confirmParams.ModelID = strings.TrimSpace(derefString(currentPub.Byok.ModelId))
+			confirmParams.Model = confirmParams.ModelID
 		}
 		if confirmParams.ModelID == "" {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "model_id is required when saved BYOK configuration has no default model")
@@ -836,12 +947,12 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 		return
 	}
 	riskFlags := []string{typedcard.CliActionRiskFlagSecurityDowngrade}
-	if confirmParams.ForceTerminate {
+	if confirmParams.OnBusy == string(teamhubagentapi.AgentModelsSwitchOnBusyTerminate) {
 		riskFlags = append(riskFlags, typedcard.CliActionRiskFlagIrreversible)
 	}
 	afterModel := confirmParams.LocalModelID
 	if afterModel == "" {
-		afterModel = confirmParams.ModelID
+		afterModel = confirmParams.Model
 	}
 	diff := []typedcard.CliActionDiffItem{
 		{Field: "mode", Before: string(currentPub.Mode), After: confirmParams.Mode},
@@ -850,6 +961,21 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 	if currentPub.RuntimeModel != "" || afterModel != "" {
 		diff = append(diff, typedcard.CliActionDiffItem{Field: "model", Before: currentPub.RuntimeModel, After: afterModel})
 	}
+	if confirmParams.ReasoningEffort != "" {
+		diff = append(diff, typedcard.CliActionDiffItem{
+			Field:  "reasoning_effort",
+			Before: derefString(currentPub.ReasoningEffort),
+			After:  confirmParams.ReasoningEffort,
+		})
+	}
+	if confirmParams.AgentScope != "" && confirmParams.AgentScope != string(teamhubagentapi.AgentModelsSwitchScopeAll) {
+		afterScope := confirmParams.AgentScope
+		if len(confirmParams.AgentIDs) > 0 {
+			afterScope = fmt.Sprintf("selected (%d agents)", len(confirmParams.AgentIDs))
+		}
+		diff = append(diff, typedcard.CliActionDiffItem{Field: "agent_scope", Before: "all", After: afterScope})
+	}
+	diff = append(diff, typedcard.CliActionDiffItem{Field: "on_busy", Before: "", After: confirmParams.OnBusy})
 	if confirmParams.ForceTerminate {
 		diff = append(diff, typedcard.CliActionDiffItem{Field: "force_terminate", Before: "false", After: "true"})
 	}
@@ -860,9 +986,19 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 	if confirmParams.LocalModelID != "" {
 		cmdPreview += " --local-model-id " + confirmParams.LocalModelID
 	}
-	if confirmParams.ForceTerminate {
-		cmdPreview += " --force-terminate"
+	if confirmParams.Model != "" {
+		cmdPreview += " --model " + confirmParams.Model
 	}
+	if confirmParams.ReasoningEffort != "" {
+		cmdPreview += " --effort " + confirmParams.ReasoningEffort
+	}
+	if confirmParams.AgentScope != "" && confirmParams.AgentScope != string(teamhubagentapi.AgentModelsSwitchScopeAll) {
+		cmdPreview += " --scope " + confirmParams.AgentScope
+	}
+	if len(confirmParams.AgentIDs) > 0 {
+		cmdPreview += " --agent-ids " + strings.Join(confirmParams.AgentIDs, ",")
+	}
+	cmdPreview += " --on-busy " + confirmParams.OnBusy
 
 	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 		ActionCode:           cliActionCodeModelsSourceSwitch,

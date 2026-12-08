@@ -5495,6 +5495,45 @@ func (e MobileRelayNodeKind) Valid() bool {
 	}
 }
 
+// Defines values for ModelSourceAgentScope.
+const (
+	ModelSourceAgentScopeAll           ModelSourceAgentScope = "all"
+	ModelSourceAgentScopeFollowDefault ModelSourceAgentScope = "follow_default"
+	ModelSourceAgentScopeSelected      ModelSourceAgentScope = "selected"
+)
+
+// Valid indicates whether the value is a known member of the ModelSourceAgentScope enum.
+func (e ModelSourceAgentScope) Valid() bool {
+	switch e {
+	case ModelSourceAgentScopeAll:
+		return true
+	case ModelSourceAgentScopeFollowDefault:
+		return true
+	case ModelSourceAgentScopeSelected:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ModelSourceComputerAgentAgentType.
+const (
+	ModelSourceComputerAgentTypeAnotherme ModelSourceComputerAgentAgentType = "anotherme"
+	ModelSourceComputerAgentTypeGeneral   ModelSourceComputerAgentAgentType = "general"
+)
+
+// Valid indicates whether the value is a known member of the ModelSourceComputerAgentAgentType enum.
+func (e ModelSourceComputerAgentAgentType) Valid() bool {
+	switch e {
+	case ModelSourceComputerAgentTypeAnotherme:
+		return true
+	case ModelSourceComputerAgentTypeGeneral:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ModelSourceErrorCode.
 const (
 	ModelSourceErrorCodeAgentHasActiveRuns            ModelSourceErrorCode = "AGENT_HAS_ACTIVE_RUNS"
@@ -5570,6 +5609,27 @@ func (e ModelSourceMode) Valid() bool {
 	case ModelSourceModeLocal:
 		return true
 	case ModelSourceModeSubscription:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ModelSourceOnBusy.
+const (
+	ModelSourceOnBusyDefer     ModelSourceOnBusy = "defer"
+	ModelSourceOnBusySkip      ModelSourceOnBusy = "skip"
+	ModelSourceOnBusyTerminate ModelSourceOnBusy = "terminate"
+)
+
+// Valid indicates whether the value is a known member of the ModelSourceOnBusy enum.
+func (e ModelSourceOnBusy) Valid() bool {
+	switch e {
+	case ModelSourceOnBusyDefer:
+		return true
+	case ModelSourceOnBusySkip:
+		return true
+	case ModelSourceOnBusyTerminate:
 		return true
 	default:
 		return false
@@ -15526,6 +15586,46 @@ type MobileRelayNodeList struct {
 	TailscaleAddresses *[]string `json:"tailscale_addresses,omitempty"`
 }
 
+// ModelSourceAffectedAgent One Agent deferred or skipped by a model-source switch.
+type ModelSourceAffectedAgent struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId Id `json:"actor_id"`
+
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId Id     `json:"agent_id"`
+	Name    string `json:"name"`
+
+	// PendingSwitch Deferred runtime, model, and optional thinking effort queued on a busy Agent to take effect automatically after its active turns finish.
+	PendingSwitch *ModelSourcePendingRuntimeTarget `json:"pending_switch,omitempty"`
+}
+
+// ModelSourceAgentScope Which owner-placed Agents on the Computer a model-source switch targets. all targets every matching Agent on the Computer; follow_default targets Another Me and General Agents that follow Another Me's runtime; selected targets only the Agents named in agent_ids.
+type ModelSourceAgentScope string
+
+// ModelSourceComputerAgent Live runtime, busy state, and pending switch of one owner-placed Agent on the Computer.
+type ModelSourceComputerAgent struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId Id `json:"actor_id"`
+
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId                 Id                                `json:"agent_id"`
+	AgentType               ModelSourceComputerAgentAgentType `json:"agent_type"`
+	Busy                    bool                              `json:"busy"`
+	FollowsAnotherMeRuntime bool                              `json:"follows_another_me_runtime"`
+	Model                   string                            `json:"model"`
+	Name                    string                            `json:"name"`
+
+	// PendingSwitch Deferred runtime, model, and optional thinking effort queued on a busy Agent to take effect automatically after its active turns finish.
+	PendingSwitch   *ModelSourcePendingRuntimeTarget `json:"pending_switch,omitempty"`
+	ReasoningEffort *AgentReasoningEffort            `json:"reasoning_effort,omitempty"`
+
+	// Runtime Agent runtime harness driving turns on the Computer.
+	Runtime ModelSourceRuntime `json:"runtime"`
+}
+
+// ModelSourceComputerAgentAgentType defines model for ModelSourceComputerAgent.AgentType.
+type ModelSourceComputerAgentAgentType string
+
 // ModelSourceError The common error body with error.code narrowed to ModelSourceErrorCode.
 type ModelSourceError struct {
 	// Code error.code of a refused model-source request (403, 409, 502, 503, 504); 400, 401, and 404 use the common codes. LOCAL_COMPUTER_OFFLINE: the Computer is not connected. MODEL_SOURCE_FORBIDDEN: the viewer is not the Computer owner. MODEL_SOURCE_UNAVAILABLE: the Computer has no localmodels tool or cannot switch model sources. AGENT_HAS_ACTIVE_RUNS: Agents on the Computer have running work and force_terminate was false; details carries one entry per such Agent, with field "agent" and the Agent's display name as reason. RUNTIME_NOT_ENABLED, LOCAL_MODEL_NO_ROOM, LOCAL_MODEL_UNKNOWN, and the BYOK endpoint refusals (BYOK_INVALID_CONFIG, BYOK_AUTH_FAILED, BYOK_NOT_FOUND, BYOK_UNREACHABLE, BYOK_UPSTREAM_REJECTED) are the Computer's refusals (409); for BYOK_AUTH_FAILED, BYOK_NOT_FOUND, BYOK_UNREACHABLE and BYOK_UPSTREAM_REJECTED, message is the Computer's own and names the address it sent to and the endpoint's HTTP status. BYOK_GATEWAY_FAILED: the Computer could not start, stop, or configure its local BYOK gateway (502); when the Computer reported a diagnostic message, message carries it and details carries one entry with field "gateway" and that diagnostic as reason. MODEL_SOURCE_FAILED: the Computer failed with an error that has no code of its own here (502). MODEL_SOURCE_SERVICE_UNAVAILABLE: Agent Service could not be reached (503). MODEL_SOURCE_UNCONFIRMED: the Computer had not answered by the deadline; it may still switch (504).
@@ -15548,6 +15648,18 @@ type ModelSourceErrorResponse struct {
 
 // ModelSourceMode Active model source mode on a Local Computer.
 type ModelSourceMode string
+
+// ModelSourceOnBusy How a model-source switch handles targeted Agents that currently have running work. defer switches idle Agents immediately and queues the target on busy Agents to apply automatically once their active turns finish; skip switches idle Agents only and leaves busy Agents untouched; terminate ends active Runs on targeted Agents and switches them immediately.
+type ModelSourceOnBusy string
+
+// ModelSourcePendingRuntimeTarget Deferred runtime, model, and optional thinking effort queued on a busy Agent to take effect automatically after its active turns finish.
+type ModelSourcePendingRuntimeTarget struct {
+	Model           string                `json:"model"`
+	ReasoningEffort *AgentReasoningEffort `json:"reasoning_effort,omitempty"`
+
+	// Runtime Agent runtime harness driving turns on the Computer.
+	Runtime ModelSourceRuntime `json:"runtime"`
+}
 
 // ModelSourceRuntime Agent runtime harness driving turns on the Computer.
 type ModelSourceRuntime string
@@ -15572,12 +15684,18 @@ type ModelSourceStatus struct {
 	RuntimeModel string `json:"runtime_model"`
 }
 
-// ModelSourceSwitchRequest Owner request to switch a Computer between local models, native subscriptions, and BYOK. When active Runs exist on the Computer's affected Agents and force_terminate is false, TeamHub refuses with 409 AGENT_HAS_ACTIVE_RUNS; retrying with force_terminate true terminates those Runs and applies the switch.
+// ModelSourceSwitchRequest Owner request to switch a Computer between local models, native subscriptions, and BYOK. In subscription mode, model and reasoning_effort can override the Runtime's default model and thinking effort, and agent_scope / agent_ids narrow which Agents switch. on_busy controls handling of targeted Agents with running work (defer, skip, or terminate); omitting both on_busy and force_terminate keeps the legacy refusal with 409 AGENT_HAS_ACTIVE_RUNS.
 type ModelSourceSwitchRequest struct {
+	// AgentIds Target Agent actor IDs on the Computer when agent_scope is selected (or omitted with agent_ids provided).
+	AgentIds *[]Id `json:"agent_ids,omitempty"`
+
+	// AgentScope Which owner-placed Agents on the Computer a model-source switch targets. all targets every matching Agent on the Computer; follow_default targets Another Me and General Agents that follow Another Me's runtime; selected targets only the Agents named in agent_ids.
+	AgentScope *ModelSourceAgentScope `json:"agent_scope,omitempty"`
+
 	// Byok Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file.
 	Byok *ByokInput `json:"byok,omitempty"`
 
-	// ForceTerminate True ends running work on the Computer's Agents; absent means false.
+	// ForceTerminate Backward-compatible alias for on_busy=terminate; true ends running work on targeted Agents.
 	ForceTerminate *bool `json:"force_terminate,omitempty"`
 
 	// LocalModelId Stable localmodels library id: catalog id and variant, such as qwen3-4b:Q4_K_M.
@@ -15586,15 +15704,29 @@ type ModelSourceSwitchRequest struct {
 	// Mode Active model source mode on a Local Computer.
 	Mode ModelSourceMode `json:"mode"`
 
+	// Model Optional explicit target model ID for subscription mode; omitted uses the Runtime's default model.
+	Model *string `json:"model,omitempty"`
+
+	// OnBusy How a model-source switch handles targeted Agents that currently have running work. defer switches idle Agents immediately and queues the target on busy Agents to apply automatically once their active turns finish; skip switches idle Agents only and leaves busy Agents untouched; terminate ends active Runs on targeted Agents and switches them immediately.
+	OnBusy          *ModelSourceOnBusy    `json:"on_busy,omitempty"`
+	ReasoningEffort *AgentReasoningEffort `json:"reasoning_effort,omitempty"`
+
 	// Runtime Agent runtime harness driving turns on the Computer.
 	Runtime *ModelSourceRuntime `json:"runtime,omitempty"`
 }
 
 // ModelSourceView Current model source state of one Local Computer as viewed from Settings.
 type ModelSourceView struct {
+	// Agents Owner-visible live status of active Agents placed on this Computer, including busy state and any pending deferred runtime switch.
+	Agents *[]ModelSourceComputerAgent `json:"agents,omitempty"`
+
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId Id   `json:"computer_id"`
-	Online     bool `json:"online"`
+	ComputerId         Id                          `json:"computer_id"`
+	DeferredAgentCount *int                        `json:"deferred_agent_count,omitempty"`
+	DeferredAgents     *[]ModelSourceAffectedAgent `json:"deferred_agents,omitempty"`
+	Online             bool                        `json:"online"`
+	SkippedAgentCount  *int                        `json:"skipped_agent_count,omitempty"`
+	SkippedAgents      *[]ModelSourceAffectedAgent `json:"skipped_agents,omitempty"`
 
 	// Status Active model source and redacted BYOK metadata on one Local Computer.
 	Status             *ModelSourceStatus `json:"status,omitempty"`

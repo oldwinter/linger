@@ -372,4 +372,82 @@ describe("useModelSourceSwitch hardening", () => {
       ]),
     );
   });
+
+  it("renders switched, deferred, and skipped Agent counts and names in the post-submit banner", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const view: ModelSourceView = {
+      computer_id: "comp-1",
+      deferred_agent_count: 1,
+      deferred_agents: [
+        {
+          actor_id: "actor_busy",
+          agent_id: "agent_busy",
+          name: "Coder",
+          pending_switch: {
+            model: "gemini-4-neon",
+            reasoning_effort: "xhigh",
+            runtime: "antigravity",
+          },
+        },
+      ],
+      online: true,
+      skipped_agent_count: 1,
+      skipped_agents: [
+        {
+          actor_id: "actor_skip",
+          agent_id: "agent_skip",
+          name: "Reviewer",
+        },
+      ],
+      status: {
+        byok: { configured: false, key_saved: false },
+        mode: "subscription",
+        reasoning_effort: "xhigh",
+        runtime: "antigravity",
+        runtime_model: "gemini-4-neon",
+      },
+      terminated_run_count: 0,
+      updated_agent_count: 2,
+      viewer_is_owner: true,
+    };
+    runtime.server.on("POST", modelSourcePath, () => Response.json(view));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { mutations: { retry: false } },
+    });
+    const body: ModelSourceSwitchRequest = {
+      mode: "subscription",
+      model: "gemini-4-neon",
+      on_busy: "defer",
+      reasoning_effort: "xhigh",
+      runtime: "antigravity",
+    };
+
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <QueryClientProvider client={queryClient}>
+          <Harness
+            computerId="comp-1"
+            computerName="Studio Mac"
+            requestBody={body}
+          />
+        </QueryClientProvider>
+      </TeamHubRuntimeProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Trigger switch" }));
+
+    expect(
+      await screen.findByText(/Subscription · Antigravity · gemini-4-neon/u),
+    ).toBeVisible();
+    expect(screen.getByText(/2 Agents were moved/u)).toBeVisible();
+    expect(
+      screen.getByText(
+        /1 busy Agent queued for after its current turn \(Coder\)/u,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/1 busy Agent skipped \(Reviewer\)/u),
+    ).toBeVisible();
+  });
 });

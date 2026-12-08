@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -64,6 +65,69 @@ func matchesLocalModelTarget(runtimeType, runtimeModel, targetPiModel string, in
 	return includeLegacySentinel && normalized == LegacyLocalAgentPiModel
 }
 
+// BusyAgentPolicy controls how SwitchComputerRuntime handles targeted Agents
+// that hold running local work.
+type BusyAgentPolicy string
+
+const (
+	// BusyAgentPolicyReject keeps legacy refusal semantics (409 AGENT_HAS_ACTIVE_RUNS).
+	BusyAgentPolicyReject BusyAgentPolicy = ""
+	// BusyAgentPolicyDefer switches idle Agents immediately and queues pending
+	// target fields on busy Agents to apply atomically once their active work drains.
+	BusyAgentPolicyDefer BusyAgentPolicy = "defer"
+	// BusyAgentPolicySkip switches idle Agents only and leaves busy Agents untouched.
+	BusyAgentPolicySkip BusyAgentPolicy = "skip"
+	// BusyAgentPolicyTerminate cancels running work on targeted Agents and
+	// switches them immediately.
+	BusyAgentPolicyTerminate BusyAgentPolicy = "terminate"
+)
+
+// ComputerAgentScope selects which owner-placed Agents on a Computer participate
+// in a bulk runtime switch.
+type ComputerAgentScope string
+
+const (
+	// ComputerAgentScopeAll targets every matching Agent on the Computer.
+	ComputerAgentScopeAll ComputerAgentScope = ""
+	// ComputerAgentScopeFollowDefault targets Another Me and General Agents
+	// configured with follows_another_me_runtime=true.
+	ComputerAgentScopeFollowDefault ComputerAgentScope = "follow_default"
+	// ComputerAgentScopeSelected targets only the Agents named in AgentIDs.
+	ComputerAgentScopeSelected ComputerAgentScope = "selected"
+)
+
+// PendingRuntimeTarget is a deferred runtime, model, and optional thinking
+// effort waiting for an Agent's active local work to finish.
+type PendingRuntimeTarget struct {
+	RuntimeType     string
+	Model           string
+	ReasoningEffort string
+}
+
+// AffectedComputerAgent names an Agent that was deferred or skipped during a
+// bulk runtime switch.
+type AffectedComputerAgent struct {
+	ActorID       string
+	AgentID       string
+	Name          string
+	PendingSwitch *PendingRuntimeTarget
+}
+
+// ComputerAgentModelStatus summarizes one active owner-placed Agent on a
+// Computer for live batch-switch visibility.
+type ComputerAgentModelStatus struct {
+	ActorID                 string
+	AgentID                 string
+	Name                    string
+	AgentType               string
+	RuntimeType             string
+	Model                   string
+	ReasoningEffort         string
+	FollowsAnotherMeRuntime bool
+	Busy                    bool
+	PendingSwitch           *PendingRuntimeTarget
+}
+
 // BusyComputerAgent is an Agent on a Computer with running work that a
 // model-source switch would end.
 type BusyComputerAgent struct {
@@ -75,28 +139,117 @@ type BusyComputerAgent struct {
 // When OnlyRuntimeType is non-empty (e.g. "pi" for BYOK and local model
 // switches), only Agents already on that Runtime are inspected or updated;
 // Agents on other Runtimes (Codex, Claude, Antigravity) stay untouched.
-// TerminateWork ends running work on targeted Agents; without it an Agent with
-// running work stays where it is.
+// BusyPolicy (or legacy TerminateWork) controls busy Agents, and Scope /
+// AgentIDs optionally narrow which Agents participate.
 type ComputerRuntimeSwitch struct {
 	TenantID, OwnerActorID, ComputerID  string
 	OnlyRuntimeType                     string
 	RuntimeType, Model, ReasoningEffort string
 	TerminateWork                       bool
+	BusyPolicy                          BusyAgentPolicy
+	Scope                               ComputerAgentScope
+	AgentIDs                            []string
 }
 
 // ComputerRuntimeSwitchResult counts the Agents moved, lists the Runs that
-// were ended for the switch, and names the Agents left behind because they
-// have running work.
+// were ended for the switch, and names Agents deferred, skipped, or left busy.
 type ComputerRuntimeSwitchResult struct {
 	UpdatedAgents  int
 	TerminatedRuns []agentruntimestate.TerminatedLocalRun
 	BusyAgents     []BusyComputerAgent
+	DeferredAgents []AffectedComputerAgent
+	SkippedAgents  []AffectedComputerAgent
+}
+
+func (input ComputerRuntimeSwitch) effectiveBusyPolicy() BusyAgentPolicy {
+	if input.BusyPolicy != "" {
+		return input.BusyPolicy
+	}
+	if input.TerminateWork {
+		return BusyAgentPolicyTerminate
+	}
+	return BusyAgentPolicyReject
+}
+
+func normalizeAgentTargetSet(scope ComputerAgentScope, agentIDs []string) (ComputerAgentScope, map[string]bool) {
+	if len(agentIDs) > 0 && scope == "" {
+		scope = ComputerAgentScopeSelected
+	}
+	if scope != ComputerAgentScopeSelected {
+		return scope, nil
+	}
+	set := make(map[string]bool, len(agentIDs))
+	for _, id := range agentIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			set[trimmed] = true
+		}
+	}
+	return scope, set
+}
+
+func matchesComputerAgentScope(scope ComputerAgentScope, targets map[string]bool, actorID, agentManagementID, agentType string, followsAnotherMe bool) bool {
+	switch scope {
+	case ComputerAgentScopeFollowDefault:
+		return agentType == "anotherme" || followsAnotherMe
+	case ComputerAgentScopeSelected:
+		return targets[actorID] || (agentManagementID != "" && targets[agentManagementID])
+	default:
+		return true
+	}
+}
+
+// ListComputerAgentModelStatuses returns the owner's active Agents placed on
+// computerID with live busy status and any pending deferred runtime switch.
+func (s *Service) ListComputerAgentModelStatuses(ctx context.Context, tenantID, ownerActorID, computerID string) ([]ComputerAgentModelStatus, error) {
+	rows, err := s.queries.ListComputerAgentModelStatuses(ctx, store.ListComputerAgentModelStatusesParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		ComputerID:   computerID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]ComputerAgentModelStatus, 0, len(rows))
+	for _, row := range rows {
+		item := ComputerAgentModelStatus{
+			ActorID:                 row.ActorID,
+			AgentID:                 row.AgentManagementID,
+			Name:                    row.DisplayName,
+			AgentType:               row.AgentType,
+			RuntimeType:             row.LocalRuntimeType,
+			Model:                   row.RuntimeModel,
+			ReasoningEffort:         row.RuntimeReasoningEffort.String,
+			FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
+			Busy:                    row.Busy,
+		}
+		if row.PendingRuntimeType.Valid && row.PendingRuntimeModel.Valid {
+			item.PendingSwitch = &PendingRuntimeTarget{
+				RuntimeType:     row.PendingRuntimeType.String,
+				Model:           row.PendingRuntimeModel.String,
+				ReasoningEffort: row.PendingRuntimeReasoningEffort.String,
+			}
+		}
+		items = append(items, item)
+	}
+	return items, nil
 }
 
 // BusyComputerAgents lists the owner's Agents on a Computer that hold running
 // work, so a switch can be refused before the Computer changes. When
 // onlyRuntimeType is non-empty, only Agents on that Runtime are checked.
 func (s *Service) BusyComputerAgents(ctx context.Context, tenantID, ownerActorID, computerID, onlyRuntimeType string) ([]BusyComputerAgent, error) {
+	return s.BusyComputerAgentsInScope(ctx, tenantID, ownerActorID, computerID, onlyRuntimeType, ComputerAgentScopeAll, nil)
+}
+
+// BusyComputerAgentsInScope lists busy Agents matching both onlyRuntimeType and
+// the requested scope / agentIDs filter.
+func (s *Service) BusyComputerAgentsInScope(
+	ctx context.Context,
+	tenantID, ownerActorID, computerID, onlyRuntimeType string,
+	scope ComputerAgentScope,
+	agentIDs []string,
+) ([]BusyComputerAgent, error) {
+	effectiveScope, targetSet := normalizeAgentTargetSet(scope, agentIDs)
 	placements, err := s.queries.ListAgentRunnerPlacementsOnComputer(ctx, computerID)
 	if err != nil {
 		return nil, err
@@ -107,6 +260,9 @@ func (s *Service) BusyComputerAgents(ctx context.Context, tenantID, ownerActorID
 			continue
 		}
 		if !matchesModelSourceSwitchScope(onlyRuntimeType, placement.LocalRuntimeType, placement.RuntimeModel) {
+			continue
+		}
+		if !matchesComputerAgentScope(effectiveScope, targetSet, placement.ActorID, placement.AgentManagementID, placement.AgentType, placement.FollowsAnotherMeRuntime) {
 			continue
 		}
 		pending, err := s.queries.HasPendingAgentLocalWork(ctx, store.HasPendingAgentLocalWorkParams{TenantID: tenantID, AgentActorID: placement.ActorID})
@@ -216,14 +372,16 @@ func (s *Service) TerminateComputerModelWork(ctx context.Context, tenantID, owne
 
 // SwitchComputerRuntime applies a model-source switch to the targeted Agents on
 // the Computer in one transaction: each keeps its Computer and workspace grant,
-// and a new Runtime type starts a new Runtime Assignment. An Agent that is
-// outside OnlyRuntimeType, already runs the target, or still has running work
-// is left alone; the Computer has already switched, so the others move
-// regardless.
+// and a new Runtime type starts a new Runtime Assignment. Busy Agents follow
+// BusyPolicy: defer persists pending target columns to apply atomically once
+// active work drains; skip leaves busy Agents untouched; terminate ends active
+// Runs and switches immediately; legacy reject reports busy Agents for 409.
 func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRuntimeSwitch) (ComputerRuntimeSwitchResult, error) {
 	if input.TenantID == "" || input.OwnerActorID == "" || input.ComputerID == "" || input.RuntimeType == "" || input.Model == "" {
 		return ComputerRuntimeSwitchResult{}, errors.New("invalid Computer Runtime switch")
 	}
+	policy := input.effectiveBusyPolicy()
+	effectiveScope, targetSet := normalizeAgentTargetSet(input.Scope, input.AgentIDs)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ComputerRuntimeSwitchResult{}, err
@@ -239,14 +397,18 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 	}
 	sortPlacementsForUpdateLocks(placements)
 	var (
-		result  ComputerRuntimeSwitchResult
-		updated []string
+		result           ComputerRuntimeSwitchResult
+		updated          []string
+		directoryChanged bool
 	)
 	for _, placement := range placements {
 		if placement.TenantID != input.TenantID || placement.CreatedByActorID != input.OwnerActorID {
 			continue
 		}
 		if !matchesModelSourceSwitchScope(input.OnlyRuntimeType, placement.LocalRuntimeType, placement.RuntimeModel) {
+			continue
+		}
+		if !matchesComputerAgentScope(effectiveScope, targetSet, placement.ActorID, placement.AgentManagementID, placement.AgentType, placement.FollowsAnotherMeRuntime) {
 			continue
 		}
 		// The locks the Agent update takes, in its order.
@@ -266,27 +428,86 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 		if !matchesModelSourceSwitchScope(input.OnlyRuntimeType, row.LocalRuntimeType.String, row.RuntimeModel) {
 			continue
 		}
-		if input.TerminateWork {
+		if !matchesComputerAgentScope(effectiveScope, targetSet, row.ActorID, row.AgentManagementID.String, row.AgentType, row.FollowsAnotherMeRuntime) {
+			continue
+		}
+		if policy == BusyAgentPolicyTerminate {
 			ended, err := agentruntimestate.TerminateLocalWorkForModelSourceSwitch(ctx, queries, input.TenantID, placement.ActorID)
 			if err != nil {
 				return ComputerRuntimeSwitchResult{}, err
 			}
 			result.TerminatedRuns = append(result.TerminatedRuns, ended...)
 		}
-		pending, err := queries.HasPendingAgentLocalWork(ctx, store.HasPendingAgentLocalWorkParams{TenantID: input.TenantID, AgentActorID: placement.ActorID})
+		pendingWork, err := queries.HasPendingAgentLocalWork(ctx, store.HasPendingAgentLocalWorkParams{TenantID: input.TenantID, AgentActorID: placement.ActorID})
 		if err != nil {
 			return ComputerRuntimeSwitchResult{}, err
 		}
-		if pending {
+		alreadyMatches := row.LocalRuntimeType.String == input.RuntimeType &&
+			row.RuntimeModel == input.Model &&
+			row.RuntimeReasoningEffort.String == input.ReasoningEffort
+		if pendingWork {
 			agent, err := busyComputerAgent(ctx, queries, input.TenantID, placement.ActorID, row.AgentManagementID.String)
 			if err != nil {
 				return ComputerRuntimeSwitchResult{}, err
 			}
-			result.BusyAgents = append(result.BusyAgents, agent)
-			continue
+			switch policy {
+			case BusyAgentPolicyDefer:
+				if alreadyMatches {
+					if row.PendingRuntimeType.Valid {
+						if _, err := queries.ClearAgentPendingRuntimeSwitch(ctx, store.ClearAgentPendingRuntimeSwitchParams{
+							ActorID: placement.ActorID, TenantID: input.TenantID,
+						}); err != nil {
+							return ComputerRuntimeSwitchResult{}, err
+						}
+						directoryChanged = true
+					}
+					continue
+				}
+				if _, err := queries.SetAgentPendingRuntimeSwitch(ctx, store.SetAgentPendingRuntimeSwitchParams{
+					ActorID:                       placement.ActorID,
+					TenantID:                      input.TenantID,
+					PendingRuntimeType:            input.RuntimeType,
+					PendingRuntimeModel:           input.Model,
+					PendingRuntimeReasoningEffort: textValue(input.ReasoningEffort),
+				}); err != nil {
+					return ComputerRuntimeSwitchResult{}, err
+				}
+				directoryChanged = true
+				result.DeferredAgents = append(result.DeferredAgents, AffectedComputerAgent{
+					ActorID: placement.ActorID,
+					AgentID: row.AgentManagementID.String,
+					Name:    agent.Name,
+					PendingSwitch: &PendingRuntimeTarget{
+						RuntimeType:     input.RuntimeType,
+						Model:           input.Model,
+						ReasoningEffort: input.ReasoningEffort,
+					},
+				})
+				continue
+			case BusyAgentPolicySkip:
+				if alreadyMatches && !row.PendingRuntimeType.Valid {
+					continue
+				}
+				result.SkippedAgents = append(result.SkippedAgents, AffectedComputerAgent{
+					ActorID: placement.ActorID,
+					AgentID: row.AgentManagementID.String,
+					Name:    agent.Name,
+				})
+				continue
+			default:
+				result.BusyAgents = append(result.BusyAgents, agent)
+				continue
+			}
 		}
-		if row.LocalRuntimeType.String == input.RuntimeType && row.RuntimeModel == input.Model &&
-			row.RuntimeReasoningEffort.String == input.ReasoningEffort {
+		if alreadyMatches {
+			if row.PendingRuntimeType.Valid {
+				if _, err := queries.ClearAgentPendingRuntimeSwitch(ctx, store.ClearAgentPendingRuntimeSwitchParams{
+					ActorID: placement.ActorID, TenantID: input.TenantID,
+				}); err != nil {
+					return ComputerRuntimeSwitchResult{}, err
+				}
+				directoryChanged = true
+			}
 			// Re-applying the same BYOK runtime, model, and effort (for example
 			// after fixing an API key or endpoint URL) clears stale Another Me
 			// background failures without bumping ConfigurationRevision.
@@ -333,8 +554,9 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 			}
 		}
 		updated = append(updated, row.AgentManagementID.String)
+		directoryChanged = true
 	}
-	if len(updated) > 0 {
+	if directoryChanged {
 		if err := createTenantAgentDirectoryDeliveries(ctx, queries, input.TenantID); err != nil {
 			return ComputerRuntimeSwitchResult{}, err
 		}
@@ -345,6 +567,147 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 	s.NotifyAgentRegistrationsChanged(ctx, updated)
 	result.UpdatedAgents = len(updated)
 	return result, nil
+}
+
+// ApplyPendingRuntimeSwitchIfIdle atomically consumes an Agent's persisted
+// deferred runtime switch once all running Runs and active steers for that
+// Agent have drained. It takes registration locks in the same canonical order
+// as ExecuteTenantAgentUpdate and SwitchComputerRuntime, returning nil when no
+// switch is pending or work is still active.
+func (s *Service) ApplyPendingRuntimeSwitchIfIdle(ctx context.Context, tenantID, agentActorID string) error {
+	if s == nil || s.pool == nil || tenantID == "" || agentActorID == "" {
+		return nil
+	}
+	hasPending, err := s.queries.HasPendingAgentRuntimeSwitch(ctx, store.HasPendingAgentRuntimeSwitchParams{
+		TenantID: tenantID,
+		ActorID:  agentActorID,
+	})
+	if err != nil || !hasPending {
+		return err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	queries := s.queries.WithTx(tx)
+
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, tenantID+"|agent-update|"+agentActorID); err != nil {
+		return err
+	}
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "agent-skill-bindings|"+agentActorID); err != nil {
+		return err
+	}
+	row, err := queries.GetAgentRegistrationForUpdate(ctx, store.GetAgentRegistrationForUpdateParams{
+		ActorID: agentActorID, TenantID: tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if row.Status != "active" || !row.PendingRuntimeType.Valid || !row.PendingRuntimeModel.Valid ||
+		!row.ComputerID.Valid || !row.WorkspaceGrantID.Valid {
+		return nil
+	}
+	pendingWork, err := queries.HasPendingAgentLocalWork(ctx, store.HasPendingAgentLocalWorkParams{
+		TenantID: tenantID, AgentActorID: agentActorID,
+	})
+	if err != nil || pendingWork {
+		return err
+	}
+
+	targetRuntime := row.PendingRuntimeType.String
+	targetModel := row.PendingRuntimeModel.String
+	targetEffort := row.PendingRuntimeReasoningEffort.String
+	alreadyMatches := row.LocalRuntimeType.String == targetRuntime &&
+		row.RuntimeModel == targetModel &&
+		row.RuntimeReasoningEffort.String == targetEffort
+
+	var notifyAgentID string
+	if alreadyMatches {
+		if _, err := queries.ClearAgentPendingRuntimeSwitch(ctx, store.ClearAgentPendingRuntimeSwitchParams{
+			ActorID: agentActorID, TenantID: tenantID,
+		}); err != nil {
+			return err
+		}
+	} else {
+		changed, err := queries.ApplyAgentConfigurationUpdate(ctx, store.ApplyAgentConfigurationUpdateParams{
+			ActorID:                 agentActorID,
+			TenantID:                tenantID,
+			ExpectedRevision:        row.ConfigurationRevision,
+			NextRevision:            row.ConfigurationRevision + 1,
+			Description:             row.Description,
+			Instructions:            row.Instructions,
+			RuntimeModel:            targetModel,
+			RuntimeReasoningEffort:  textValue(targetEffort),
+			ComputerID:              row.ComputerID.String,
+			LocalRuntimeType:        targetRuntime,
+			WorkspaceGrantID:        row.WorkspaceGrantID.String,
+			FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
+		})
+		if err != nil {
+			return err
+		}
+		if changed != 1 {
+			return ErrAgentConfigurationConflict
+		}
+		if shouldClearAnotherMeBackgroundFailures(
+			row.AgentType,
+			anotherMeRuntimeTarget{
+				computerID:       row.ComputerID.String,
+				runtimeType:      row.LocalRuntimeType.String,
+				workspaceGrantID: row.WorkspaceGrantID.String,
+				model:            row.RuntimeModel,
+				reasoningEffort:  row.RuntimeReasoningEffort.String,
+			},
+			anotherMeRuntimeTarget{
+				computerID:       row.ComputerID.String,
+				runtimeType:      targetRuntime,
+				workspaceGrantID: row.WorkspaceGrantID.String,
+				model:            targetModel,
+				reasoningEffort:  targetEffort,
+			},
+		) {
+			if err := clearAnotherMeBackgroundFailuresTx(ctx, queries, tenantID, agentActorID); err != nil {
+				return err
+			}
+		}
+		notifyAgentID = row.AgentManagementID.String
+	}
+
+	if err := createTenantAgentDirectoryDeliveries(ctx, queries, tenantID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if notifyAgentID != "" {
+		s.NotifyAgentRegistrationChanged(ctx, notifyAgentID)
+	}
+	return nil
+}
+
+// ReconcilePendingRuntimeSwitches scans active Agents with a persisted pending
+// runtime switch and applies any whose local work has drained (for example
+// after a process restart or epoch reset).
+func (s *Service) ReconcilePendingRuntimeSwitches(ctx context.Context) error {
+	if s == nil || s.pool == nil {
+		return nil
+	}
+	rows, err := s.queries.ListAgentsWithPendingRuntimeSwitch(ctx)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, row := range rows {
+		if err := s.ApplyPendingRuntimeSwitchIfIdle(ctx, row.TenantID, row.ActorID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func sortPlacementsForUpdateLocks(placements []store.ListAgentRunnerPlacementsOnComputerRow) {

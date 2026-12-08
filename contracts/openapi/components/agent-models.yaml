@@ -384,13 +384,28 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+    AgentModelsSwitchOnBusy:
+      type: string
+      enum: [defer, skip, terminate]
+      x-enum-varnames:
+        - AgentModelsSwitchOnBusyDefer
+        - AgentModelsSwitchOnBusySkip
+        - AgentModelsSwitchOnBusyTerminate
+    AgentModelsSwitchScope:
+      type: string
+      enum: [all, follow_default, selected]
+      x-enum-varnames:
+        - AgentModelsSwitchScopeAll
+        - AgentModelsSwitchScopeFollowDefault
+        - AgentModelsSwitchScopeSelected
     AgentModelsSwitchRequest:
       type: object
       additionalProperties: false
       description: >-
         Switch model inference source via Sponsor confirmation. Never accepts
         plaintext api_key or arbitrary base_url; BYOK mode reuses the saved
-        Computer BYOK endpoint and key.
+        Computer BYOK endpoint and key. Supports explicit model, thinking
+        effort, agent targeting, and graceful busy handling (defer/skip/terminate).
       required: [mode]
       properties:
         mode:
@@ -405,6 +420,30 @@ components:
           type: string
           minLength: 1
           maxLength: 256
+        model:
+          description: Optional target model ID override for subscription or BYOK mode.
+          type: string
+          minLength: 1
+          maxLength: 256
+        reasoning_effort:
+          description: Optional thinking effort level validated against the Runtime model catalog.
+          type: string
+          minLength: 1
+          maxLength: 20
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+        agent_scope:
+          $ref: "#/components/schemas/AgentModelsSwitchScope"
+        agent_ids:
+          description: Optional list of Agent actor IDs when agent_scope is selected.
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        on_busy:
+          $ref: "#/components/schemas/AgentModelsSwitchOnBusy"
         force_terminate:
           type: boolean
         reason:

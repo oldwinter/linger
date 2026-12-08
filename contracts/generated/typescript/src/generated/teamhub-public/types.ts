@@ -9890,13 +9890,46 @@ export interface components {
       direct_pi?: boolean;
       byok: components["schemas"]["ByokSummary"];
     };
+    /** @description Deferred runtime, model, and optional thinking effort queued on a busy Agent to take effect automatically after its active turns finish. */
+    ModelSourcePendingRuntimeTarget: {
+      runtime: components["schemas"]["ModelSourceRuntime"];
+      model: string;
+      reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
+    };
+    /** @description Live runtime, busy state, and pending switch of one owner-placed Agent on the Computer. */
+    ModelSourceComputerAgent: {
+      actor_id: components["schemas"]["Id"];
+      agent_id: components["schemas"]["Id"];
+      name: string;
+      /** @enum {string} */
+      agent_type: "anotherme" | "general";
+      runtime: components["schemas"]["ModelSourceRuntime"];
+      model: string;
+      reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
+      follows_another_me_runtime: boolean;
+      busy: boolean;
+      pending_switch?: components["schemas"]["ModelSourcePendingRuntimeTarget"];
+    };
+    /** @description One Agent deferred or skipped by a model-source switch. */
+    ModelSourceAffectedAgent: {
+      actor_id: components["schemas"]["Id"];
+      agent_id: components["schemas"]["Id"];
+      name: string;
+      pending_switch?: components["schemas"]["ModelSourcePendingRuntimeTarget"];
+    };
     /** @description Current model source state of one Local Computer as viewed from Settings. */
     ModelSourceView: {
       computer_id: components["schemas"]["Id"];
       viewer_is_owner: boolean;
       online: boolean;
       status?: components["schemas"]["ModelSourceStatus"];
+      /** @description Owner-visible live status of active Agents placed on this Computer, including busy state and any pending deferred runtime switch. */
+      agents?: components["schemas"]["ModelSourceComputerAgent"][];
       updated_agent_count?: number;
+      deferred_agent_count?: number;
+      deferred_agents?: components["schemas"]["ModelSourceAffectedAgent"][];
+      skipped_agent_count?: number;
+      skipped_agents?: components["schemas"]["ModelSourceAffectedAgent"][];
       terminated_run_count?: number;
     };
     /**
@@ -9942,13 +9975,30 @@ export interface components {
       context_window?: number;
       reuse_saved_key?: boolean;
     };
-    /** @description Owner request to switch a Computer between local models, native subscriptions, and BYOK. When active Runs exist on the Computer's affected Agents and force_terminate is false, TeamHub refuses with 409 AGENT_HAS_ACTIVE_RUNS; retrying with force_terminate true terminates those Runs and applies the switch. */
+    /**
+     * @description Which owner-placed Agents on the Computer a model-source switch targets. all targets every matching Agent on the Computer; follow_default targets Another Me and General Agents that follow Another Me's runtime; selected targets only the Agents named in agent_ids.
+     * @enum {string}
+     */
+    ModelSourceAgentScope: "all" | "follow_default" | "selected";
+    /**
+     * @description How a model-source switch handles targeted Agents that currently have running work. defer switches idle Agents immediately and queues the target on busy Agents to apply automatically once their active turns finish; skip switches idle Agents only and leaves busy Agents untouched; terminate ends active Runs on targeted Agents and switches them immediately.
+     * @enum {string}
+     */
+    ModelSourceOnBusy: "defer" | "skip" | "terminate";
+    /** @description Owner request to switch a Computer between local models, native subscriptions, and BYOK. In subscription mode, model and reasoning_effort can override the Runtime's default model and thinking effort, and agent_scope / agent_ids narrow which Agents switch. on_busy controls handling of targeted Agents with running work (defer, skip, or terminate); omitting both on_busy and force_terminate keeps the legacy refusal with 409 AGENT_HAS_ACTIVE_RUNS. */
     ModelSourceSwitchRequest: {
       mode: components["schemas"]["ModelSourceMode"];
       runtime?: components["schemas"]["ModelSourceRuntime"];
+      /** @description Optional explicit target model ID for subscription mode; omitted uses the Runtime's default model. */
+      model?: string;
+      reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
       local_model_id?: components["schemas"]["LocalModelId"];
       byok?: components["schemas"]["ByokInput"];
-      /** @description True ends running work on the Computer's Agents; absent means false. */
+      agent_scope?: components["schemas"]["ModelSourceAgentScope"];
+      /** @description Target Agent actor IDs on the Computer when agent_scope is selected (or omitted with agent_ids provided). */
+      agent_ids?: components["schemas"]["Id"][];
+      on_busy?: components["schemas"]["ModelSourceOnBusy"];
+      /** @description Backward-compatible alias for on_busy=terminate; true ends running work on targeted Agents. */
       force_terminate?: boolean;
     };
     /** @description A BYOK endpoint address and key, enough to list its models at base_url + path + /models with protocol's key header. The API key is never persisted in TeamHub or Agent Service. */

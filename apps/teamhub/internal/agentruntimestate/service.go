@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -17,8 +18,59 @@ import (
 // Service owns the durable Agent Runtime state in PostgreSQL: Contexts,
 // inputs, Local Runs, Sessions, and Local Computers.
 type Service struct {
-	pool        *pgxpool.Pool
-	onlineHooks []LocalComputerOnlineHook
+	pool             *pgxpool.Pool
+	onlineHooks      []LocalComputerOnlineHook
+	workSettledHooks []AgentLocalWorkSettledHook
+	reconcileHooks   []AgentWorkReconcileHook
+}
+
+// AgentLocalWorkSettledHook reacts after a Local Run or steering input settles
+// for an Agent, or immediately before claiming queued work while a deferred
+// runtime switch is pending. It runs outside the runtime-state transaction so
+// registration locks always precede Context locks.
+type AgentLocalWorkSettledHook func(ctx context.Context, tenantID, agentActorID string) error
+
+// AgentWorkReconcileHook reconciles deferred per-Agent runtime transitions
+// after an Agent Service epoch reset interrupts earlier-epoch Runs.
+type AgentWorkReconcileHook func(ctx context.Context) error
+
+// OnAgentLocalWorkSettled subscribes a hook invoked when an Agent's local work
+// settles or before a queued Run is claimed while a deferred switch is pending.
+func (s *Service) OnAgentLocalWorkSettled(hook AgentLocalWorkSettledHook) {
+	if hook != nil {
+		s.workSettledHooks = append(s.workSettledHooks, hook)
+	}
+}
+
+// OnAgentWorkReconcile subscribes a hook invoked after StartEpoch interrupts
+// earlier-epoch Runs.
+func (s *Service) OnAgentWorkReconcile(hook AgentWorkReconcileHook) {
+	if hook != nil {
+		s.reconcileHooks = append(s.reconcileHooks, hook)
+	}
+}
+
+func (s *Service) notifyAgentLocalWorkSettled(ctx context.Context, tenantID, agentActorID string) {
+	if s == nil || tenantID == "" || agentActorID == "" || len(s.workSettledHooks) == 0 {
+		return
+	}
+	for _, hook := range s.workSettledHooks {
+		if err := hook(ctx, tenantID, agentActorID); err != nil {
+			slog.WarnContext(ctx, "agent_runtime_state.work_settled_hook_failed",
+				"tenant_id", tenantID, "agent_actor_id", agentActorID, "error", err)
+		}
+	}
+}
+
+func (s *Service) notifyAgentWorkReconcile(ctx context.Context) {
+	if s == nil || len(s.reconcileHooks) == 0 {
+		return
+	}
+	for _, hook := range s.reconcileHooks {
+		if err := hook(ctx); err != nil {
+			slog.WarnContext(ctx, "agent_runtime_state.work_reconcile_hook_failed", "error", err)
+		}
+	}
 }
 
 // LocalComputerOnlineHook reacts to every observation of an online Local

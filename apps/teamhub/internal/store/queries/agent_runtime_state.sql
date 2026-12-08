@@ -1013,7 +1013,10 @@ ORDER BY agent_local_run_serves_chat(run.run_id) DESC,created_at,run_id
 LIMIT 1;
 
 -- name: LockAgentLocalRunConfiguration :one
-SELECT registration.status
+SELECT registration.status,
+       registration.tenant_id,
+       registration.actor_id,
+       (registration.pending_runtime_type IS NOT NULL)::boolean AS has_pending_runtime_switch
 FROM agent_registrations registration
 JOIN agent_execution_contexts context
   ON context.agent_actor_id=registration.actor_id AND context.tenant_id=registration.tenant_id
@@ -1273,7 +1276,8 @@ SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_i
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,registration.runtime_reasoning_effort,
        COALESCE(registration.workspace_grant_id,'')::text AS workspace_grant_id,
-       registration.assignment_revision
+       registration.assignment_revision,
+       registration.follows_another_me_runtime
 FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
   AND computer.owner_tenant_id=registration.tenant_id

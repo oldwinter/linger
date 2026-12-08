@@ -64,6 +64,9 @@ SET description=$1::text,runtime_model=$2::text,
     runtime_configuration_revision=$7::bigint,
     instructions=$8::text,
     follows_another_me_runtime=$9::boolean,
+    pending_runtime_type=NULL,
+    pending_runtime_model=NULL,
+    pending_runtime_reasoning_effort=NULL,
     updated_at=now()
 WHERE actor_id=$10::text AND tenant_id=$11::text AND status='active'
   AND configuration_revision=$12::bigint
@@ -86,6 +89,8 @@ type ApplyAgentConfigurationUpdateParams struct {
 
 // A new Computer, local Runtime or workspace grant is a new Runtime
 // Assignment: its revision fences the Runners and Operations of the old one.
+// Applying an immediate configuration update also clears any superseded
+// deferred runtime switch target.
 func (q *Queries) ApplyAgentConfigurationUpdate(ctx context.Context, arg ApplyAgentConfigurationUpdateParams) (int64, error) {
 	result, err := q.db.Exec(ctx, applyAgentConfigurationUpdate,
 		arg.Description,
@@ -137,6 +142,31 @@ func (q *Queries) ApplyAgentProfileUpdate(ctx context.Context, arg ApplyAgentPro
 		arg.TenantID,
 		arg.ExpectedRevision,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const clearAgentPendingRuntimeSwitch = `-- name: ClearAgentPendingRuntimeSwitch :execrows
+UPDATE agent_registrations
+SET pending_runtime_type=NULL,
+    pending_runtime_model=NULL,
+    pending_runtime_reasoning_effort=NULL,
+    updated_at=now()
+WHERE actor_id=$1::text
+  AND tenant_id=$2::text
+  AND status='active'
+  AND pending_runtime_type IS NOT NULL
+`
+
+type ClearAgentPendingRuntimeSwitchParams struct {
+	ActorID  string `json:"actor_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) ClearAgentPendingRuntimeSwitch(ctx context.Context, arg ClearAgentPendingRuntimeSwitchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, clearAgentPendingRuntimeSwitch, arg.ActorID, arg.TenantID)
 	if err != nil {
 		return 0, err
 	}
@@ -760,7 +790,8 @@ const getAgentRegistrationForUpdate = `-- name: GetAgentRegistrationForUpdate :o
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
        created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
-       runtime_configuration_revision,assignment_revision,follows_another_me_runtime
+       runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+       pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2
 FOR UPDATE
@@ -772,27 +803,30 @@ type GetAgentRegistrationForUpdateParams struct {
 }
 
 type GetAgentRegistrationForUpdateRow struct {
-	ActorID                      string             `json:"actor_id"`
-	TenantID                     string             `json:"tenant_id"`
-	AgentManagementID            pgtype.Text        `json:"agent_management_id"`
-	Status                       string             `json:"status"`
-	Description                  string             `json:"description"`
-	AvatarKey                    pgtype.Text        `json:"avatar_key"`
-	ConfigurationRevision        int64              `json:"configuration_revision"`
-	Instructions                 string             `json:"instructions"`
-	RuntimeModel                 string             `json:"runtime_model"`
-	RuntimeReasoningEffort       pgtype.Text        `json:"runtime_reasoning_effort"`
-	ComputerID                   pgtype.Text        `json:"computer_id"`
-	LocalRuntimeType             pgtype.Text        `json:"local_runtime_type"`
-	WorkspaceGrantID             pgtype.Text        `json:"workspace_grant_id"`
-	CreatedByActorID             string             `json:"created_by_actor_id"`
-	VisibilityScope              string             `json:"visibility_scope"`
-	AgentType                    string             `json:"agent_type"`
-	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
-	RuntimeConfigurationRevision int64              `json:"runtime_configuration_revision"`
-	AssignmentRevision           int64              `json:"assignment_revision"`
-	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
+	ActorID                       string             `json:"actor_id"`
+	TenantID                      string             `json:"tenant_id"`
+	AgentManagementID             pgtype.Text        `json:"agent_management_id"`
+	Status                        string             `json:"status"`
+	Description                   string             `json:"description"`
+	AvatarKey                     pgtype.Text        `json:"avatar_key"`
+	ConfigurationRevision         int64              `json:"configuration_revision"`
+	Instructions                  string             `json:"instructions"`
+	RuntimeModel                  string             `json:"runtime_model"`
+	RuntimeReasoningEffort        pgtype.Text        `json:"runtime_reasoning_effort"`
+	ComputerID                    pgtype.Text        `json:"computer_id"`
+	LocalRuntimeType              pgtype.Text        `json:"local_runtime_type"`
+	WorkspaceGrantID              pgtype.Text        `json:"workspace_grant_id"`
+	CreatedByActorID              string             `json:"created_by_actor_id"`
+	VisibilityScope               string             `json:"visibility_scope"`
+	AgentType                     string             `json:"agent_type"`
+	CreatedAt                     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                     pgtype.Timestamptz `json:"updated_at"`
+	RuntimeConfigurationRevision  int64              `json:"runtime_configuration_revision"`
+	AssignmentRevision            int64              `json:"assignment_revision"`
+	FollowsAnotherMeRuntime       bool               `json:"follows_another_me_runtime"`
+	PendingRuntimeType            pgtype.Text        `json:"pending_runtime_type"`
+	PendingRuntimeModel           pgtype.Text        `json:"pending_runtime_model"`
+	PendingRuntimeReasoningEffort pgtype.Text        `json:"pending_runtime_reasoning_effort"`
 }
 
 func (q *Queries) GetAgentRegistrationForUpdate(ctx context.Context, arg GetAgentRegistrationForUpdateParams) (GetAgentRegistrationForUpdateRow, error) {
@@ -820,6 +854,9 @@ func (q *Queries) GetAgentRegistrationForUpdate(ctx context.Context, arg GetAgen
 		&i.RuntimeConfigurationRevision,
 		&i.AssignmentRevision,
 		&i.FollowsAnotherMeRuntime,
+		&i.PendingRuntimeType,
+		&i.PendingRuntimeModel,
+		&i.PendingRuntimeReasoningEffort,
 	)
 	return i, err
 }
@@ -957,6 +994,28 @@ func (q *Queries) HasPendingAgentLocalWork(ctx context.Context, arg HasPendingAg
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const hasPendingAgentRuntimeSwitch = `-- name: HasPendingAgentRuntimeSwitch :one
+SELECT EXISTS (
+  SELECT 1 FROM agent_registrations
+  WHERE tenant_id=$1::text
+    AND actor_id=$2::text
+    AND status='active'
+    AND pending_runtime_type IS NOT NULL
+)::boolean
+`
+
+type HasPendingAgentRuntimeSwitchParams struct {
+	TenantID string `json:"tenant_id"`
+	ActorID  string `json:"actor_id"`
+}
+
+func (q *Queries) HasPendingAgentRuntimeSwitch(ctx context.Context, arg HasPendingAgentRuntimeSwitchParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasPendingAgentRuntimeSwitch, arg.TenantID, arg.ActorID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const isActiveRoomMember = `-- name: IsActiveRoomMember :one
@@ -1099,6 +1158,127 @@ func (q *Queries) ListAgentRoomIDsForPendingDecisionCheck(ctx context.Context, a
 			return nil, err
 		}
 		items = append(items, room_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentsWithPendingRuntimeSwitch = `-- name: ListAgentsWithPendingRuntimeSwitch :many
+SELECT tenant_id, actor_id
+FROM agent_registrations
+WHERE status='active'
+  AND pending_runtime_type IS NOT NULL
+ORDER BY tenant_id, actor_id
+`
+
+type ListAgentsWithPendingRuntimeSwitchRow struct {
+	TenantID string `json:"tenant_id"`
+	ActorID  string `json:"actor_id"`
+}
+
+func (q *Queries) ListAgentsWithPendingRuntimeSwitch(ctx context.Context) ([]ListAgentsWithPendingRuntimeSwitchRow, error) {
+	rows, err := q.db.Query(ctx, listAgentsWithPendingRuntimeSwitch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentsWithPendingRuntimeSwitchRow{}
+	for rows.Next() {
+		var i ListAgentsWithPendingRuntimeSwitchRow
+		if err := rows.Scan(&i.TenantID, &i.ActorID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listComputerAgentModelStatuses = `-- name: ListComputerAgentModelStatuses :many
+SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_id,
+       registration.actor_id,
+       actor.display_name,
+       registration.agent_type,
+       COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
+       registration.runtime_model,
+       registration.runtime_reasoning_effort,
+       registration.follows_another_me_runtime,
+       registration.pending_runtime_type,
+       registration.pending_runtime_model,
+       registration.pending_runtime_reasoning_effort,
+       EXISTS (
+         SELECT 1 FROM agent_execution_contexts context
+         WHERE context.tenant_id=registration.tenant_id
+           AND context.agent_actor_id=registration.actor_id
+           AND (EXISTS (SELECT 1 FROM agent_local_runs run
+                        WHERE run.context_key=context.context_key AND run.status='running')
+             OR EXISTS (SELECT 1 FROM agent_runtime_inputs input
+                        WHERE input.context_key=context.context_key AND input.status='steering'))
+       )::boolean AS busy
+FROM agent_registrations registration
+JOIN actors actor
+  ON actor.id=registration.actor_id
+ AND actor.tenant_id=registration.tenant_id
+WHERE registration.tenant_id=$1::text
+  AND registration.created_by_actor_id=$2::text
+  AND registration.computer_id=$3::text
+  AND registration.status='active'
+ORDER BY CASE WHEN registration.agent_type='anotherme' THEN 0 ELSE 1 END,
+         lower(actor.display_name),
+         registration.actor_id
+`
+
+type ListComputerAgentModelStatusesParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	ComputerID   string `json:"computer_id"`
+}
+
+type ListComputerAgentModelStatusesRow struct {
+	AgentManagementID             string      `json:"agent_management_id"`
+	ActorID                       string      `json:"actor_id"`
+	DisplayName                   string      `json:"display_name"`
+	AgentType                     string      `json:"agent_type"`
+	LocalRuntimeType              string      `json:"local_runtime_type"`
+	RuntimeModel                  string      `json:"runtime_model"`
+	RuntimeReasoningEffort        pgtype.Text `json:"runtime_reasoning_effort"`
+	FollowsAnotherMeRuntime       bool        `json:"follows_another_me_runtime"`
+	PendingRuntimeType            pgtype.Text `json:"pending_runtime_type"`
+	PendingRuntimeModel           pgtype.Text `json:"pending_runtime_model"`
+	PendingRuntimeReasoningEffort pgtype.Text `json:"pending_runtime_reasoning_effort"`
+	Busy                          bool        `json:"busy"`
+}
+
+func (q *Queries) ListComputerAgentModelStatuses(ctx context.Context, arg ListComputerAgentModelStatusesParams) ([]ListComputerAgentModelStatusesRow, error) {
+	rows, err := q.db.Query(ctx, listComputerAgentModelStatuses, arg.TenantID, arg.OwnerActorID, arg.ComputerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListComputerAgentModelStatusesRow{}
+	for rows.Next() {
+		var i ListComputerAgentModelStatusesRow
+		if err := rows.Scan(
+			&i.AgentManagementID,
+			&i.ActorID,
+			&i.DisplayName,
+			&i.AgentType,
+			&i.LocalRuntimeType,
+			&i.RuntimeModel,
+			&i.RuntimeReasoningEffort,
+			&i.FollowsAnotherMeRuntime,
+			&i.PendingRuntimeType,
+			&i.PendingRuntimeModel,
+			&i.PendingRuntimeReasoningEffort,
+			&i.Busy,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1390,6 +1570,39 @@ type RevokeAgentRegistrationParams struct {
 
 func (q *Queries) RevokeAgentRegistration(ctx context.Context, arg RevokeAgentRegistrationParams) (int64, error) {
 	result, err := q.db.Exec(ctx, revokeAgentRegistration, arg.ActorID, arg.TenantID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setAgentPendingRuntimeSwitch = `-- name: SetAgentPendingRuntimeSwitch :execrows
+UPDATE agent_registrations
+SET pending_runtime_type=$1::text,
+    pending_runtime_model=$2::text,
+    pending_runtime_reasoning_effort=$3::text,
+    updated_at=now()
+WHERE actor_id=$4::text
+  AND tenant_id=$5::text
+  AND status='active'
+`
+
+type SetAgentPendingRuntimeSwitchParams struct {
+	PendingRuntimeType            string      `json:"pending_runtime_type"`
+	PendingRuntimeModel           string      `json:"pending_runtime_model"`
+	PendingRuntimeReasoningEffort pgtype.Text `json:"pending_runtime_reasoning_effort"`
+	ActorID                       string      `json:"actor_id"`
+	TenantID                      string      `json:"tenant_id"`
+}
+
+func (q *Queries) SetAgentPendingRuntimeSwitch(ctx context.Context, arg SetAgentPendingRuntimeSwitchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setAgentPendingRuntimeSwitch,
+		arg.PendingRuntimeType,
+		arg.PendingRuntimeModel,
+		arg.PendingRuntimeReasoningEffort,
+		arg.ActorID,
+		arg.TenantID,
+	)
 	if err != nil {
 		return 0, err
 	}

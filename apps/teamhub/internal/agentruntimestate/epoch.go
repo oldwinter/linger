@@ -84,6 +84,7 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 	if err == nil {
 		slog.InfoContext(ctx, "agent_service.epoch_started", "epoch", epoch,
 			"interrupted_runs", len(result.InterruptedRunIDs), "waiting_contexts", len(result.WaitingContextKeys))
+		s.notifyAgentWorkReconcile(ctx)
 	}
 	return result, err
 }

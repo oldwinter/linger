@@ -16,12 +16,13 @@ func (s *Service) EnqueueSteer(ctx context.Context, input EnqueueSteerInput) (En
 	if strings.TrimSpace(input.GroupID) == "" || len(input.GroupID) > 256 {
 		return EnqueueSteerResult{}, ErrInvalid
 	}
-	return executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (EnqueueSteerResult, error) {
+	var settledTenantID, settledActorID string
+	result, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (EnqueueSteerResult, error) {
 		hint, err := queries.ListAgentRuntimeSteerInputsAuthorityHint(ctx, store.ListAgentRuntimeSteerInputsAuthorityHintParams{ContextKey: input.ContextKey, SteerGroupID: input.GroupID})
 		if err != nil {
 			return EnqueueSteerResult{}, err
 		}
-		_, authority, err := lockRuntimeInputsContext(ctx, queries, input.ContextKey, runtimeInputsForAuthority(hint), false)
+		contextRow, authority, err := lockRuntimeInputsContext(ctx, queries, input.ContextKey, runtimeInputsForAuthority(hint), false)
 		if err != nil {
 			return EnqueueSteerResult{}, err
 		}
@@ -71,8 +72,13 @@ func (s *Service) EnqueueSteer(ctx context.Context, input EnqueueSteerInput) (En
 		if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, input.ContextKey); err != nil {
 			return EnqueueSteerResult{}, err
 		}
+		settledTenantID, settledActorID = contextRow.TenantID, contextRow.AgentActorID
 		return EnqueueSteerResult{RunID: runID}, nil
 	})
+	if err == nil && settledActorID != "" {
+		s.notifyAgentLocalWorkSettled(ctx, settledTenantID, settledActorID)
+	}
+	return result, err
 }
 
 func (s *Service) AssignSteerRun(ctx context.Context, input AssignSteerRunInput) error {
@@ -179,8 +185,10 @@ func (s *Service) CompleteSteer(ctx context.Context, input CompleteSteerInput) e
 		(input.Outcome != "applied" && input.Outcome != "uncertain") {
 		return ErrInvalid
 	}
+	var settledTenantID, settledActorID string
 	_, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (bool, error) {
-		if _, err := lockContext(ctx, queries, input.ContextKey); err != nil {
+		contextRow, err := lockContext(ctx, queries, input.ContextKey)
+		if err != nil {
 			return false, err
 		}
 		rows, err := queries.LockAgentRuntimeSteerInputs(ctx, store.LockAgentRuntimeSteerInputsParams{
@@ -223,8 +231,12 @@ func (s *Service) CompleteSteer(ctx context.Context, input CompleteSteerInput) e
 		if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, input.ContextKey); err != nil {
 			return false, err
 		}
+		settledTenantID, settledActorID = contextRow.TenantID, contextRow.AgentActorID
 		return true, nil
 	})
+	if err == nil && settledActorID != "" {
+		s.notifyAgentLocalWorkSettled(ctx, settledTenantID, settledActorID)
+	}
 	return err
 }
 

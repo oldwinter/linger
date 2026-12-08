@@ -3650,15 +3650,20 @@ teamhub models status --json
   },
   "models switch": {
     "help": "exit 0
-teamhub models switch --mode local|subscription|byok [--runtime <rt>] [--local-model-id <id>] [--model-id <id>] [--force-terminate] [--reason <text>]
+teamhub models switch --mode local|subscription|byok [--runtime <rt>] [--model <id>] [--effort <level>] [--on-busy defer|skip|terminate] [--scope all|follow_default|selected] [--agent-ids <id1,id2>] [--local-model-id <id>] [--force-terminate] [--reason <text>]
 Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).
 
 Options:
   --mode <value>  Target model source mode: local, subscription, or byok.
   --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes).
+  --model <value>  Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
+  --effort <value>  Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh).
+  --on-busy <value>  How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate.
+  --scope <value>  Optional Agent target scope: all (default), follow_default, or selected.
+  --agent-ids <value>  Comma-separated Agent actor IDs to target when --scope selected.
   --local-model-id <value>  Target local model ID when --mode local.
-  --model-id <value>  Optional model ID override when --mode byok (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
-  --force-terminate  Terminate active Agent runs during the switch.
+  --model-id <value>  Backward-compatible alias for --model.
+  --force-terminate  Backward-compatible alias for --on-busy terminate (terminates active Agent runs during the switch).
   --reason <value>  Optional rationale shown on the confirmation card.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
@@ -3666,13 +3671,15 @@ Options:
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.
+Defaults to --on-busy defer so active turns are never interrupted unless --on-busy terminate or --force-terminate is explicitly requested.
 Always requires Sponsor approval via cli_action_confirmation (exit code 6).
 Examples:
-teamhub models switch --mode subscription --runtime claude --json
+teamhub models switch --mode subscription --runtime antigravity --model gemini-4-neon --effort xhigh --on-busy defer --json
+teamhub models switch --mode subscription --runtime claude --on-busy skip --json
 teamhub models switch --mode local --local-model-id qwen3-4b:Q4_K_M --json
 ",
     "schema": "exit 0
-{"command":["models","switch"],"description":"Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"enum":["local","subscription","byok"]},"runtime":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]},"local_model_id":{"type":"string","minLength":1,"maxLength":160},"model_id":{"type":"string","minLength":1,"maxLength":256},"force_terminate":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["--mode local|subscription|byok [--runtime <rt>] [--local-model-id <id>] [--model-id <id>] [--force-terminate] [--reason <text>]"],"arguments":[],"options":{"--mode":{"description":"Target model source mode: local, subscription, or byok."},"--runtime":{"description":"Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes)."},"--local-model-id":{"description":"Target local model ID when --mode local."},"--model-id":{"description":"Optional model ID override when --mode byok (reuses saved BYOK key; plaintext API keys are never accepted on CLI)."},"--force-terminate":{"description":"Terminate active Agent runs during the switch.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.","Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+{"command":["models","switch"],"description":"Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"enum":["local","subscription","byok"]},"runtime":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]},"local_model_id":{"type":"string","minLength":1,"maxLength":160},"model":{"type":"string","minLength":1,"maxLength":256},"model_id":{"type":"string","minLength":1,"maxLength":256},"reasoning_effort":{"type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"agent_scope":{"enum":["all","follow_default","selected"]},"agent_ids":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":128}},"on_busy":{"enum":["defer","skip","terminate"]},"force_terminate":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["--mode local|subscription|byok [--runtime <rt>] [--model <id>] [--effort <level>] [--on-busy defer|skip|terminate] [--scope all|follow_default|selected] [--agent-ids <id1,id2>] [--local-model-id <id>] [--force-terminate] [--reason <text>]"],"arguments":[],"options":{"--mode":{"description":"Target model source mode: local, subscription, or byok."},"--runtime":{"description":"Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes)."},"--model":{"description":"Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI)."},"--effort":{"description":"Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh)."},"--on-busy":{"description":"How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate."},"--scope":{"description":"Optional Agent target scope: all (default), follow_default, or selected."},"--agent-ids":{"description":"Comma-separated Agent actor IDs to target when --scope selected."},"--local-model-id":{"description":"Target local model ID when --mode local."},"--model-id":{"description":"Backward-compatible alias for --model."},"--force-terminate":{"description":"Backward-compatible alias for --on-busy terminate (terminates active Agent runs during the switch).","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.","Defaults to --on-busy defer so active turns are never interrupted unless --on-busy terminate or --force-terminate is explicitly requested.","Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
 ",
   },
   "models unload": {
@@ -7501,15 +7508,20 @@ Always requires Sponsor approval via cli_action_confirmation (exit code 6).
 Examples:
 teamhub models kit apply --channel stable --json
 
-teamhub models switch --mode local|subscription|byok [--runtime <rt>] [--local-model-id <id>] [--model-id <id>] [--force-terminate] [--reason <text>]
+teamhub models switch --mode local|subscription|byok [--runtime <rt>] [--model <id>] [--effort <level>] [--on-busy defer|skip|terminate] [--scope all|follow_default|selected] [--agent-ids <id1,id2>] [--local-model-id <id>] [--force-terminate] [--reason <text>]
 Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).
 
 Options:
   --mode <value>  Target model source mode: local, subscription, or byok.
   --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes).
+  --model <value>  Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
+  --effort <value>  Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh).
+  --on-busy <value>  How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate.
+  --scope <value>  Optional Agent target scope: all (default), follow_default, or selected.
+  --agent-ids <value>  Comma-separated Agent actor IDs to target when --scope selected.
   --local-model-id <value>  Target local model ID when --mode local.
-  --model-id <value>  Optional model ID override when --mode byok (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
-  --force-terminate  Terminate active Agent runs during the switch.
+  --model-id <value>  Backward-compatible alias for --model.
+  --force-terminate  Backward-compatible alias for --on-busy terminate (terminates active Agent runs during the switch).
   --reason <value>  Optional rationale shown on the confirmation card.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
@@ -7517,9 +7529,11 @@ Options:
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.
+Defaults to --on-busy defer so active turns are never interrupted unless --on-busy terminate or --force-terminate is explicitly requested.
 Always requires Sponsor approval via cli_action_confirmation (exit code 6).
 Examples:
-teamhub models switch --mode subscription --runtime claude --json
+teamhub models switch --mode subscription --runtime antigravity --model gemini-4-neon --effort xhigh --on-busy defer --json
+teamhub models switch --mode subscription --runtime claude --on-busy skip --json
 teamhub models switch --mode local --local-model-id qwen3-4b:Q4_K_M --json
 
 teamhub models byok list [--limit <1-100>]
