@@ -1,5 +1,6 @@
 import {
   AlertCircleIcon,
+  ArrowDown01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
   RefreshIcon,
@@ -36,6 +37,7 @@ import {
 } from "./byok-endpoint";
 import { byokFailureCopy, byokProtocolLabels } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
+import { magpieGatewayMessages } from "./magpie-gateway.messages";
 import { invalidateOfflineComputer } from "./local-models-queries";
 import type { ModelSourceSwitcher } from "./model-source-panel";
 import {
@@ -161,6 +163,7 @@ function byokDraftReducer(
  * to the Computer, which keeps it private; Linger never shows it again.
  */
 export function ByokPanel({
+  collapsibleManual = false,
   computerId,
   disabled,
   draft,
@@ -170,6 +173,8 @@ export function ByokPanel({
   tenantId,
   visible = true,
 }: {
+  /** Folds an unconfigured manual form behind a secondary toggle when Magpie onboarding sits above it. */
+  collapsibleManual?: boolean;
   computerId: string;
   disabled: boolean;
   /** Preserved form state across Local model ↔ BYOK tab switches on one Computer. */
@@ -198,8 +203,14 @@ export function ByokPanel({
   const [apiKeyVisible, setApiKeyVisible] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toastShown, setToastShown] = useState(false);
+  const [manualExpanded, setManualExpanded] = useState(false);
   const ids = useId();
   const keyInputRef = useRef<HTMLInputElement>(null);
+  const manualFormCollapsed =
+    collapsibleManual &&
+    !hasSavedConfig &&
+    !manualExpanded &&
+    !isByokDraftDirty(currentDraft, status);
 
   const parsedUrl = parseByokFullUrl(urlValue, {
     preserveEmptyEndpointForUrl:
@@ -516,6 +527,23 @@ export function ByokPanel({
 
   const urlHintId = `${ids}-url-hint`;
   const modelHintId = `${ids}-model-hint`;
+
+  if (manualFormCollapsed) {
+    return (
+      <div className="mt-4">
+        <button
+          aria-expanded={false}
+          className="flex w-full items-center justify-between gap-2 rounded-2xl border border-border/60 bg-card px-5 py-3.5 text-left text-sm font-medium text-muted-foreground shadow-outline transition-colors duration-150 hover:bg-muted/35 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+          data-byok-manual-toggle=""
+          onClick={() => setManualExpanded(true)}
+          type="button"
+        >
+          <span>{t(magpieGatewayMessages.manualByokToggle)}</span>
+          <Icon icon={ArrowDown01Icon} size={15} />
+        </button>
+      </div>
+    );
+  }
 
   return (
     <form
