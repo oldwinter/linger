@@ -205,8 +205,10 @@ export function useTeamHubAuthentication(input: {
 
   // The desktop app signs this window in with the account of the Linger on
   // this computer and sets the Session cookie; the page only confirms it.
-  async function signInWithDesktopAccount(account: DesktopLocalAccount) {
-    await runAttempt("desktop", async (signal) => {
+  async function signInWithDesktopAccount(
+    account: DesktopLocalAccount,
+  ): Promise<boolean> {
+    return await runAttempt("desktop", async (signal) => {
       const result = await authenticationOperation(signal, () =>
         account
           .signIn()
@@ -235,21 +237,24 @@ export function useTeamHubAuthentication(input: {
   async function runAttempt(
     method: Exclude<AuthenticationSubmittingMethod, null>,
     signIn: (signal: AbortSignal) => Promise<boolean>,
-  ) {
-    if (activeSubmit.current) return;
+  ): Promise<boolean> {
+    if (activeSubmit.current) return false;
     const attempt = new AbortController();
     activeSubmit.current = attempt;
     dispatch({ method, type: "submit-start" });
     try {
       const signedIn = await signIn(attempt.signal);
       attempt.signal.throwIfAborted();
-      if (signedIn) await completeAuthentication(attempt.signal);
+      if (!signedIn) return false;
+      await completeAuthentication(attempt.signal);
+      return true;
     } catch (error) {
       if (activeSubmit.current === attempt)
         dispatch({
           error: readAuthenticationError(error),
           type: "operation-error",
         });
+      return false;
     } finally {
       if (activeSubmit.current === attempt) {
         activeSubmit.current = null;

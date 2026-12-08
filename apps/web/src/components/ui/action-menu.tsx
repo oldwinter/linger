@@ -27,13 +27,17 @@ export type MenuPlacement =
 export interface ActionMenuItem {
   children?: ActionMenuItem[];
   danger?: boolean;
+  description?: string;
+  descriptionTone?: "danger";
   disabled?: boolean;
   icon?: ReactNode;
   /** Stays open after selection, for an action that can fail and be retried. */
   keepOpen?: boolean;
   label: string;
-  onSelect?: () => void;
+  onSelect?: (close: () => void) => void;
   separatorBefore?: boolean;
+  title?: string;
+  trailing?: ReactNode;
   /**
    * What Voice Mode risks by clicking the item, as `data-voice-risk` (see
    * voice-ui-bridge): "confirm" asks the Human first, "never" also keeps it
@@ -46,6 +50,8 @@ export function ActionMenu({
   anchorPoint,
   buttonClassName = "flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
   header,
+  headerClassName = "-mx-1 mb-1 px-3 py-2",
+  renderHeader,
   followAnchor = false,
   openOnHover = false,
   onOpenChange,
@@ -66,6 +72,8 @@ export function ActionMenu({
   anchorPoint?: { x: number; y: number } | null;
   buttonClassName?: string;
   header?: ReactNode;
+  headerClassName?: string;
+  renderHeader?: (close: () => void) => ReactNode;
   followAnchor?: boolean;
   openOnHover?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -279,7 +287,42 @@ export function ActionMenu({
       closeMenu();
       return;
     }
-    moveMenuFocus(event);
+    const direction =
+      event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    const isHome = event.key === "Home";
+    const isEnd = event.key === "End";
+    if (!direction && !isHome && !isEnd) return;
+    const menu = menuRef.current;
+    if (!menu) return;
+    const enabled = Array.from(
+      menu.querySelectorAll<HTMLElement>(
+        'button, input:not([type="hidden"]), [role="menuitem"], [role="switch"]',
+      ),
+    ).filter(
+      (node) =>
+        !submenuRef.current?.contains(node) &&
+        !node.closest('[role="radiogroup"]') &&
+        !(node as HTMLButtonElement | HTMLInputElement).disabled &&
+        node.getAttribute("aria-disabled") !== "true",
+    );
+    if (enabled.length === 0) return;
+    event.preventDefault();
+    if (isHome) {
+      enabled[0]?.focus();
+      return;
+    }
+    if (isEnd) {
+      enabled[enabled.length - 1]?.focus();
+      return;
+    }
+    const current = enabled.indexOf(document.activeElement as HTMLElement);
+    const next =
+      current === -1
+        ? direction > 0
+          ? 0
+          : enabled.length - 1
+        : (current + direction + enabled.length) % enabled.length;
+    enabled[next]?.focus();
   }
 
   const hasIcons = items.some((item) => item.icon !== undefined);
@@ -356,8 +399,10 @@ export function ActionMenu({
                     setSubmenuFocusSeq(0);
                   }}
                 >
-                  {header ? (
-                    <div className="-mx-1 mb-1 px-3 py-2">{header}</div>
+                  {renderHeader || header ? (
+                    <div className={headerClassName}>
+                      {renderHeader ? renderHeader(closeMenu) : header}
+                    </div>
                   ) : null}
                   {items.map((item, index) => (
                     <ActionMenuItemButton
@@ -378,7 +423,7 @@ export function ActionMenu({
                           closeMenu();
                           triggerRef.current?.focus();
                         }
-                        item.onSelect?.();
+                        item.onSelect?.(closeMenu);
                       }}
                       ref={(node) => {
                         itemRefs.current[index] = node;
@@ -565,6 +610,7 @@ function ActionMenuItemButton({
         ref={ref}
         role="menuitem"
         tabIndex={-1}
+        title={item.title}
         type="button"
       >
         {hasIcons ? (
@@ -574,8 +620,27 @@ function ActionMenuItemButton({
             {item.icon}
           </span>
         ) : null}
-        <span className="min-w-0 flex-1 truncate" title={item.label}>
-          {item.label}
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-2">
+            <span className="min-w-0 truncate" title={item.label}>
+              {item.label}
+            </span>
+            {!item.children && item.trailing ? (
+              <span className="ml-auto shrink-0">{item.trailing}</span>
+            ) : null}
+          </span>
+          {item.description ? (
+            <span
+              className={`block truncate text-[11px] leading-4 ${
+                item.descriptionTone === "danger"
+                  ? "text-app-danger"
+                  : "text-muted-foreground"
+              }`}
+              role={item.descriptionTone === "danger" ? "alert" : undefined}
+            >
+              {item.description}
+            </span>
+          ) : null}
         </span>
         {item.children ? (
           <Icon
@@ -694,7 +759,7 @@ function ActionSubmenu({
               event.preventDefault();
               event.stopPropagation();
               if (!child.keepOpen) onClose();
-              child.onSelect?.();
+              child.onSelect?.(onClose);
             }}
             onPointerEnter={(event) => {
               if (event.pointerType !== "touch") {

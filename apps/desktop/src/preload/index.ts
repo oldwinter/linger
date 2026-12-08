@@ -269,6 +269,10 @@ const api: LingerDesktopApi = {
     deleteRecord: (recordId) =>
       ipcRenderer.invoke(IPC.screenRecallDeleteRecord, recordId),
   },
+  artifactFolders: {
+    openFolder: (request) =>
+      ipcRenderer.invoke(IPC.artifactFoldersOpen, request),
+  },
   piRuntime: {
     prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
   },

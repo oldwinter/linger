@@ -428,6 +428,20 @@ operations:
     exemption_reason: binary_or_media_transport
     notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
   - method: GET
+    path: /v0/document-publication-groups/{publicationGroupId}/archive.zip
+    operation_id: downloadDocumentPublicationGroupArchive
+    domain: docs
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Binary archive ZIP transfer for published folder fan cards.
+  - method: GET
+    path: /v0/document-publication-groups/{publicationGroupId}/items
+    operation_id: listDocumentPublicationGroupItems
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive folder fan card preview list in chat UI.
+  - method: GET
     path: /v0/document-versions/{documentVersionId}
     operation_id: getDocumentVersion
     domain: docs
