@@ -1427,7 +1427,7 @@ describe("Execution Context AgentManager", () => {
     expect(fake.calls.filter((call) => call === "start")).toHaveLength(2);
   });
 
-  it("restores active Contexts one at a time by default", async () => {
+  it("restores up to five active Contexts concurrently by default", async () => {
     const ghostStore = createInMemoryGhostStore<TestRuntime>();
     const contextStore = createInMemoryExecutionContextStore();
     await seedGhost(ghostStore, "agent-1");
@@ -1453,9 +1453,9 @@ describe("Execution Context AgentManager", () => {
           [...harness.fakes.values()].flatMap((fake) =>
             fake.calls.filter((call) => call === "start"),
           ),
-        ).toHaveLength(1);
+        ).toHaveLength(5);
       });
-      expect(harness.fakes).toHaveLength(1);
+      expect(harness.fakes).toHaveLength(5);
     } finally {
       startGate.resolve();
       await restoration;
@@ -5657,15 +5657,20 @@ describe("Execution Context AgentManager", () => {
     expect((await contextStore.get(ref))?.targetResidency).toBe("suspended");
   });
 
-  it("serializes background preparations while foreground activation bypasses the queue", async () => {
+  it("caps background preparations at five while foreground activation bypasses the queue", async () => {
     const ghostStore = createInMemoryGhostStore<TestRuntime>();
     const contextStore = createInMemoryExecutionContextStore();
-    const first = roomMetaRef("room-first");
+    const blockers = Array.from({ length: 5 }, (_, index) =>
+      roomMetaRef(`room-blocker-${index + 1}`),
+    );
+    const blockerKeys = new Set(
+      blockers.map((ref) => encodeExecutionContextRef(ref)),
+    );
     const foreground = roomMetaRef("room-foreground");
     const trailing = roomMetaRef("room-trailing");
     const firstPreparationGate = new Deferred();
     await seedGhost(ghostStore, "agent-1");
-    for (const ref of [first, foreground, trailing]) {
+    for (const ref of [...blockers, foreground, trailing]) {
       await contextStore.ensure(ref, "suspended");
     }
     const harness = createHarness({
@@ -5674,21 +5679,23 @@ describe("Execution Context AgentManager", () => {
       shouldPrepareContext: shouldPrepareRoomMetaContext,
       createRuntime: (ref) => {
         const fake = new FakeRuntime();
-        if (
-          encodeExecutionContextRef(ref) === encodeExecutionContextRef(first)
-        ) {
+        if (blockerKeys.has(encodeExecutionContextRef(ref))) {
           fake.startGate = firstPreparationGate;
         }
         return fake;
       },
     });
 
-    harness.manager.scheduleContextPreparation(first);
+    for (const ref of blockers) {
+      harness.manager.scheduleContextPreparation(ref);
+    }
     harness.manager.scheduleContextPreparation(foreground);
     await vi.waitFor(() => {
-      expect(
-        harness.fakes.get(encodeExecutionContextRef(first))?.calls,
-      ).toContain("start");
+      for (const ref of blockers) {
+        expect(
+          harness.fakes.get(encodeExecutionContextRef(ref))?.calls,
+        ).toContain("start");
+      }
     });
     expect(harness.fakes.has(encodeExecutionContextRef(foreground))).toBe(
       false,

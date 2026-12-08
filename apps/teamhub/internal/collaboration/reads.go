@@ -149,6 +149,16 @@ func (s *Service) GetRoom(ctx context.Context, accountID, roomID string) (httpap
 	thread, threadErr := s.queries.GetThreadRoomByRoomID(ctx, room.ID)
 	if threadErr == nil {
 		model = threadRoomModel(room, creator, thread.ParentRoomID, thread.RootMessageID)
+		if model.ArchivedAt == nil {
+			archivedAt, archiveErr := s.queries.GetEffectiveRoomArchivedAt(ctx, room.ID)
+			if archiveErr != nil && !errors.Is(archiveErr, pgx.ErrNoRows) {
+				return httpapi.Room{}, internal("resolve Thread archive state", archiveErr)
+			}
+			if archiveErr == nil && archivedAt.Valid {
+				value := archivedAt.Time
+				model.ArchivedAt = &value
+			}
+		}
 	} else if !errors.Is(threadErr, pgx.ErrNoRows) {
 		return httpapi.Room{}, internal("resolve Thread room", threadErr)
 	}
@@ -270,7 +280,7 @@ func (s *Service) ListMessages(ctx context.Context, accountID, roomID string, pa
 			DisplayName: item.AuthorDisplayName, AccountID: item.AuthorAccountID,
 			Handle: item.AuthorHandle, CreatedAt: item.AuthorCreatedAt,
 		}
-		model, err := messageModel(item.ID, item.TenantID, item.RoomID, item.RoomSeq, item.Body, item.Segments, item.MessageKind, item.CardContextMessageID, item.ReplyToMessageID, item.CardTitle, item.CardKind, item.CreatedAt, author)
+		model, err := messageModel(item.ID, item.TenantID, item.RoomID, item.RoomSeq, item.Body, item.Segments, item.MessageKind, item.DeliveryMode, item.CardContextMessageID, item.ReplyToMessageID, item.CardTitle, item.CardKind, item.CreatedAt, author)
 		if err == nil {
 			err = ApplyMessageNotice(&model, item.Notice)
 		}
@@ -317,7 +327,7 @@ func (s *Service) GetMessage(ctx context.Context, accountID, roomID, messageID s
 		DisplayName: message.AuthorDisplayName, AccountID: message.AuthorAccountID,
 		Handle: message.AuthorHandle, CreatedAt: message.AuthorCreatedAt,
 	}
-	model, err := messageModel(message.ID, message.TenantID, message.RoomID, message.RoomSeq, message.Body, message.Segments, message.MessageKind, message.CardContextMessageID, message.ReplyToMessageID, message.CardTitle, message.CardKind, message.CreatedAt, author)
+	model, err := messageModel(message.ID, message.TenantID, message.RoomID, message.RoomSeq, message.Body, message.Segments, message.MessageKind, message.DeliveryMode, message.CardContextMessageID, message.ReplyToMessageID, message.CardTitle, message.CardKind, message.CreatedAt, author)
 	if err == nil {
 		err = ApplyMessageNotice(&model, message.Notice)
 	}

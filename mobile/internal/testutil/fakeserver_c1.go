@@ -352,7 +352,63 @@ func (f *FakeServer) serveWaveC1Route(w http.ResponseWriter, r *http.Request) bo
 		writeJSON(w, http.StatusOK, api.Room{ID: id, TenantID: f.TenantID, Kind: "direct", Name: "Direct Chat", CreatedBy: human, CreatedAt: now, UpdatedAt: now})
 		return true
 
-	// Room pin / read-state / participation / presence / patch / delete
+	// Room archive / pin / read-state / participation / presence / patch / delete
+	case strings.HasPrefix(path, "/v0/rooms/") && strings.HasSuffix(path, "/archive") && r.Method == http.MethodPut:
+		roomID := extractMiddleSegment(path, "/v0/rooms/", "/archive")
+		var body struct {
+			Archived bool `json:"archived"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		var out *api.Room
+		for i := range f.Rooms {
+			if f.Rooms[i].ID == roomID {
+				if body.Archived {
+					t := now
+					f.Rooms[i].ArchivedAt = &t
+					f.Rooms[i].UnreadMessageCount = 0
+					f.Rooms[i].UnreadMentionCount = 0
+				} else {
+					f.Rooms[i].ArchivedAt = nil
+				}
+				f.Rooms[i].UpdatedAt = now
+				rm := f.Rooms[i]
+				out = &api.Room{
+					ID:               rm.ID,
+					TenantID:         rm.TenantID,
+					Kind:             rm.Kind,
+					Name:             rm.Name,
+					Description:      rm.Description,
+					CreatedBy:        rm.CreatedBy,
+					DirectPeer:       rm.DirectPeer,
+					DirectPeerActive: rm.DirectPeerActive,
+					ParentRoomID:     rm.ParentRoomID,
+					RootMessageID:    rm.RootMessageID,
+					SideChatOfRoomID: rm.SideChatOfRoomID,
+					Participation:    rm.Participation,
+					ArchivedAt:       rm.ArchivedAt,
+					CreatedAt:        rm.CreatedAt,
+					UpdatedAt:        rm.UpdatedAt,
+				}
+			} else if f.Rooms[i].ParentRoomID != nil && *f.Rooms[i].ParentRoomID == roomID {
+				if body.Archived {
+					t := now
+					f.Rooms[i].ArchivedAt = &t
+					f.Rooms[i].UnreadMessageCount = 0
+					f.Rooms[i].UnreadMentionCount = 0
+				} else {
+					f.Rooms[i].ArchivedAt = nil
+				}
+			}
+		}
+		f.mu.Unlock()
+		if out == nil {
+			writeJSONError(w, http.StatusNotFound, "ROOM_NOT_FOUND", "room not found")
+			return true
+		}
+		writeJSON(w, http.StatusOK, out)
+		return true
+
 	case strings.HasPrefix(path, "/v0/rooms/") && strings.HasSuffix(path, "/pin") && r.Method == http.MethodPut:
 		roomID := extractMiddleSegment(path, "/v0/rooms/", "/pin")
 		var body struct {

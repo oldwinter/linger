@@ -1422,20 +1422,16 @@ func resetInMemoryAfterStop(lib *Library, speech *SpeechLibrary, tts *TtsLibrary
 }
 
 func (l *Library) resetStateAfterStop(stateDir string) {
+	l.mu.Lock()
+	l.specs = nil
+	l.specGen++
+	l.mu.Unlock()
 	if stateDir != "" {
-		syncProfile := func() {
-			if _, _, err := SyncLocalPiProfile(stateDir, nil, ""); err != nil {
-				slog.Warn("local_models.pi_profile_sync_failed", "error", err)
-			}
-		}
-		if l.withPiSettingsSync != nil {
-			l.withPiSettingsSync(syncProfile)
-		} else {
-			syncProfile()
-		}
+		l.syncLocalPiProfile(stateDir, nil)
 	}
 
 	hadLoaded := false
+	var unloadedIDs []string
 	l.publishMu.Lock()
 	l.mu.Lock()
 	l.specs = nil
@@ -1453,6 +1449,7 @@ func (l *Library) resetStateAfterStop(stateDir string) {
 			row := &l.current.Models[i]
 			if row.State == "loaded" || row.State == "loading" {
 				hadLoaded = true
+				unloadedIDs = appendUnique(unloadedIDs, row.ID)
 				row.State = "idle"
 				row.Download = nil
 				row.Endpoint = nil
@@ -1477,6 +1474,11 @@ func (l *Library) resetStateAfterStop(stateDir string) {
 	l.publishMu.Unlock()
 
 	if hadLoaded {
+		if l.onModelUnloaded != nil {
+			for _, id := range unloadedIDs {
+				l.onModelUnloaded(id)
+			}
+		}
 		l.runtimeChanged()
 	}
 }

@@ -1006,3 +1006,50 @@ func TestPiTurnKVCacheOMLXCumulativeAndDegradationDiagnostics(t *testing.T) {
 		t.Fatalf("degraded[3] = %+v, want turn=7 deferred_tools_loaded", degraded[3])
 	}
 }
+
+func TestPiClassifyEngineDoesNotMisclassifyExternalGatewayOrProxyAsLlamaCpp(t *testing.T) {
+	capToken := strings.Repeat("a1", 32)
+	for _, tc := range []struct {
+		name     string
+		provider string
+		baseURL  string
+		api      string
+		want     string
+		wantLoc  bool
+	}{
+		{"extgw-magpie direct", "extgw-magpie", "http://127.0.0.1:3425/v1", "openai-completions", "extgw-magpie", false},
+		{"extgw-magpie custom port", "extgw-magpie", "http://127.0.0.1:4555/v1", "openai-completions", "extgw-magpie", false},
+		{"extgw-magpie via airlock proxy", "extgw-magpie", "http://127.0.0.1:54321/p/" + capToken + "/v1", "openai-completions", "extgw-magpie", false},
+		{"legacy user magpie provider", "magpie", "http://127.0.0.1:3425/v1", "openai-completions", "extgw-magpie", false},
+		{"unnamed default magpie port", "custom-gateway", "http://127.0.0.1:3425/v1", "openai-completions", "extgw-magpie", false},
+		{"unnamed capability proxy path", "custom-proxy", "http://127.0.0.1:54321/p/" + capToken + "/v1", "openai-completions", "custom-proxy", false},
+		{"direct omlx port 8000 still omlx", "local-custom", "http://127.0.0.1:8000/v1", "openai-completions", "omlx", true},
+		{"direct local llama server still llama.cpp", "localmodels-lib-qwen", "http://127.0.0.1:18100/v1", "openai-completions", "llama.cpp", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := piClassifyEngine(tc.provider, "", tc.baseURL, tc.api, false)
+			if got != tc.want {
+				t.Fatalf("piClassifyEngine = %q, want %q", got, tc.want)
+			}
+			if piIsLocalPrefixCacheEngine(got) != tc.wantLoc {
+				t.Fatalf("piIsLocalPrefixCacheEngine(%q) = %v, want %v", got, !tc.wantLoc, tc.wantLoc)
+			}
+		})
+	}
+
+	if !IsExternalGatewayPiModel("extgw-magpie/anthropic/claude-sonnet-4-5") {
+		t.Fatal("expected IsExternalGatewayPiModel true")
+	}
+	if IsExternalGatewayPiModel("localmodels-lib-omlx-qwen/Qwen") {
+		t.Fatal("expected IsExternalGatewayPiModel false for local oMLX")
+	}
+	if IsLocalPiCompactionModel("extgw-magpie/anthropic/claude-sonnet-4-5") {
+		t.Fatal("cloud model via extgw-magpie must keep standard compaction thresholds")
+	}
+	if !IsLocalPiCompactionModel("extgw-magpie/omlx/qwen3.5-9b") || !IsLocalPiCompactionModel("extgw-magpie/ollama/llama3") {
+		t.Fatal("local backend behind extgw-magpie must retain 24 GB soft compaction protection")
+	}
+	if IsOMLXPiModel("extgw-magpie/omlx/qwen3.5-9b") {
+		t.Fatal("IsOMLXPiModel must return false for external gateway models (direct :8000 only)")
+	}
+}

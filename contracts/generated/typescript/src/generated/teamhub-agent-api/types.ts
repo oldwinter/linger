@@ -1981,6 +1981,66 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/wiki/pages/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export the bound Sponsor's published Personal Wiki pages for local Git or Obsidian sync.
+     * @description Returns published Personal Wiki Markdown pages scoped strictly to the calling Agent's bound Sponsor Human, including document IDs, version IDs, and SHA-256 digests for conflict-safe local Vault synchronization.
+     */
+    post: operations["exportAgentWikiPages"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/pages/pull-corrections": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Reconcile local Git or Obsidian Vault edits back into the bound Sponsor's Personal Wiki sources.
+     * @description Detects optimistic version conflicts against live published Wiki pages without overwriting concurrent remote updates, and records non-conflicting human edits as bound Personal Wiki correction source documents.
+     */
+    post: operations["pullAgentWikiCorrections"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/wiki/garden/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Scan and sanitize Personal Wiki pages for public Knowledge Garden publishing.
+     * @description Runs mandatory secret and credential scanning (hard-blocking with HTTP 422 on any finding) and strips internal teamhub:// links, workspace IDs, personal emails, phone numbers, and private contact references before returning public Markdown.
+     */
+    post: operations["exportAgentWikiGarden"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -4708,6 +4768,8 @@ export interface components {
       package_kind: string;
       name: string;
       description: string;
+      tagline?: string;
+      demo_prompts?: string[];
       avatar_key?: string;
       has_memory: boolean;
       memory_files: string[];
@@ -4752,6 +4814,115 @@ export interface components {
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    WikiSyncExportRequest: {
+      /** @description Optional Wiki collection prefix filter (for example projects or topics). */
+      collection?: string;
+      /** @description Optional explicit list of Wiki page keys to export. */
+      page_keys?: string[];
+    };
+    WikiSyncExportPage: {
+      document_id: components["schemas"]["Id"];
+      page_key: string;
+      title: string;
+      collection: string;
+      version_id: components["schemas"]["Id"];
+      sha256: string;
+      /** Format: int64 */
+      size_bytes: number;
+      updated_at: components["schemas"]["Timestamp"];
+      markdown: string;
+    };
+    WikiSyncExportResponse: {
+      wiki_revision_id: string;
+      published_at: components["schemas"]["Timestamp"];
+      pages: components["schemas"]["WikiSyncExportPage"][];
+    };
+    WikiSyncPullEdit: {
+      page_key: string;
+      document_id?: components["schemas"]["Id"];
+      /** @description Remote version ID recorded when this local file was last synced. */
+      base_version_id?: string;
+      /** @description Remote content SHA-256 recorded when this local file was last synced. */
+      base_sha256?: string;
+      local_sha256: string;
+      title?: string;
+      markdown: string;
+      summary?: string;
+    };
+    WikiSyncPullRequest: {
+      /**
+       * @description Validate edits and detect conflicts without writing source correction documents.
+       * @default false
+       */
+      dry_run: boolean;
+      edits: components["schemas"]["WikiSyncPullEdit"][];
+    };
+    /** @enum {string} */
+    WikiSyncPullOutcomeStatus:
+      | "applied"
+      | "dry_run"
+      | "conflict"
+      | "unchanged"
+      | "rejected";
+    WikiSyncPullResultItem: {
+      page_key: string;
+      status: components["schemas"]["WikiSyncPullOutcomeStatus"];
+      message: string;
+      correction_document_id?: components["schemas"]["Id"];
+      remote_version_id?: string;
+      remote_sha256?: string;
+    };
+    WikiSyncPullResponse: {
+      dry_run: boolean;
+      results: components["schemas"]["WikiSyncPullResultItem"][];
+    };
+    /**
+     * @description Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+     * @enum {string}
+     */
+    WikiSyncLinkFormat: "markdown" | "obsidian";
+    WikiGardenExportRequest: {
+      /** @description Optional Wiki page Document ID to sanitize and export. */
+      document_id?: components["schemas"]["Id"];
+      /** @description Optional Wiki page key (for example topics/architecture.md) to sanitize and export. */
+      page_key?: string;
+      /** @description Optional Wiki collection filter when exporting multiple pages. */
+      collection?: string;
+      /** @default markdown */
+      link_format: components["schemas"]["WikiSyncLinkFormat"];
+      /** @default true */
+      include_frontmatter: boolean;
+      /** @default true */
+      anonymize_contacts: boolean;
+    };
+    WikiGardenRedaction: {
+      kind: string;
+      count: number;
+      description: string;
+    };
+    WikiGardenExportPage: {
+      document_id: components["schemas"]["Id"];
+      page_key: string;
+      slug: string;
+      title: string;
+      collection: string;
+      updated_at: components["schemas"]["Timestamp"];
+      original_markdown: string;
+      sanitized_markdown: string;
+      redactions: components["schemas"]["WikiGardenRedaction"][];
+    };
+    WikiGardenExportResponse: {
+      /** @description Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true. */
+      blocked: boolean;
+      pages: components["schemas"]["WikiGardenExportPage"][];
+    };
+    WikiGardenBlockedResponse: {
+      /** @description Always true when secret scanning blocks public Knowledge Garden export. */
+      blocked: boolean;
+      code: string;
+      message: string;
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
     };
   };
   responses: {
@@ -8619,6 +8790,105 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  exportAgentWikiPages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WikiSyncExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Published Personal Wiki pages ready for local Vault synchronization. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiSyncExportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  pullAgentWikiCorrections: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WikiSyncPullRequest"];
+      };
+    };
+    responses: {
+      /** @description Per-page reconciliation results including applied corrections and detected conflicts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiSyncPullResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  exportAgentWikiGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WikiGardenExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified sanitized Knowledge Garden Markdown pages and itemized redactions. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenExportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Export hard-blocked because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenBlockedResponse"];
         };
       };
       503: components["responses"]["ServiceUnavailable"];

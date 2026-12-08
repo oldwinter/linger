@@ -3,10 +3,11 @@ import {
   CheckmarkCircle02Icon,
   Clock01Icon,
   Moon02Icon,
+  Route01Icon,
   Search01Icon,
   Sun01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -17,8 +18,19 @@ import {
 import { AgentAvatarPortrait } from "@/features/rooms/members/agent-avatar-portrait";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  classifyHandoffSpotlight,
+  computeGridFallbackPoint,
+  cycleHandoffLaneMode,
+  type HandoffLaneMode,
+  type HandoffSpotlightRole,
+} from "./handoff-lanes";
 import { liveStudioMessages as m } from "./live-studio.messages";
 import { formatQuotaCountdown } from "./queries";
+import {
+  type HandoffActorAnchor,
+  StudioHandoffOverlay,
+} from "./studio-handoff-overlay";
 import type {
   LiveStudioAgentEntry,
   LiveStudioHandoffEdge,
@@ -26,8 +38,9 @@ import type {
   StudioLighting,
 } from "./types";
 
-const MAX_HANDOFF_ARCS = 6;
 const CONFETTI_DOT_IDS = ["c1", "c2", "c3", "c4", "c5"] as const;
+const FALLBACK_STAGE_WIDTH = 1000;
+const FALLBACK_ROW_HEIGHT = 152;
 
 export interface StudioMicroOfficeProps {
   readonly agents: readonly LiveStudioAgentEntry[];
@@ -35,10 +48,27 @@ export interface StudioMicroOfficeProps {
   readonly lighting: StudioLighting;
   readonly onSelectAgent: (agent: LiveStudioAgentEntry) => void;
   readonly quotaResetAt?: string | null;
+  readonly redact?: boolean;
   readonly reducedMotion: boolean;
   readonly selectedActorId?: string;
+  readonly tenantId?: string;
   readonly visible: boolean;
 }
+
+interface MeasuredCardRect {
+  readonly height: number;
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+}
+
+interface MeasuredStageGeometry {
+  readonly height: number;
+  readonly rects: ReadonlyMap<string, MeasuredCardRect>;
+  readonly width: number;
+}
+
+type SpotlightCardState = "active" | "connected" | "dimmed" | "normal";
 
 function stateLabel(
   state: StudioAgentState,
@@ -81,15 +111,33 @@ function statePillTone(
   }
 }
 
-function computeDeskPoint(index: number, total: number, maxCols = 3) {
-  const cols = Math.min(maxCols, Math.max(1, total));
-  const rows = Math.max(1, Math.ceil(total / cols));
-  const col = index % cols;
-  const row = Math.floor(index / cols);
-  return {
-    x: ((col + 0.5) / cols) * 1000,
-    y: ((row + 0.5) / rows) * 420,
-  };
+function laneModeLabel(
+  mode: HandoffLaneMode,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (mode) {
+    case "smart":
+      return t(m.laneModeSmart);
+    case "xray":
+      return t(m.laneModeXray);
+    case "hidden":
+      return t(m.laneModeHidden);
+  }
+}
+
+/** Color-blind-safe role badge: pairs localized word with explicit direction arrow. */
+function roleBadgeText(
+  role: HandoffSpotlightRole,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (role) {
+    case "out":
+      return `${t(m.handoffRoleOut)} →`;
+    case "in":
+      return `${t(m.handoffRoleIn)} ←`;
+    case "both":
+      return `${t(m.handoffRoleBoth)} ⇄`;
+  }
 }
 
 function resolveEarliestQuotaReset(
@@ -163,17 +211,44 @@ function QuotaDeskCountdownLabel({
   const countdown = formatQuotaCountdown(resetAt, nowMs);
   if (!countdown) return null;
   return (
-    <span className="shrink-0 font-medium text-app-warning">
+    <span className="shrink-0 font-medium text-app-warning tabular-nums">
       {t(m.quotaDeskReset, { countdown })}
     </span>
   );
 }
 
+function sameMeasuredGeometry(
+  prev: MeasuredStageGeometry | null,
+  next: MeasuredStageGeometry,
+): boolean {
+  if (!prev) return false;
+  if (
+    Math.round(prev.width) !== Math.round(next.width) ||
+    Math.round(prev.height) !== Math.round(next.height) ||
+    prev.rects.size !== next.rects.size
+  ) {
+    return false;
+  }
+  for (const [actorId, rect] of next.rects) {
+    const prevRect = prev.rects.get(actorId);
+    if (
+      !prevRect ||
+      Math.round(prevRect.left) !== Math.round(rect.left) ||
+      Math.round(prevRect.top) !== Math.round(rect.top) ||
+      Math.round(prevRect.width) !== Math.round(rect.width) ||
+      Math.round(prevRect.height) !== Math.round(rect.height)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Seven-state real-event micro-office radar reusing all 24 curated animated
- * WebP avatars, paper-plane handoff arcs, context-compaction robot vacuum,
- * quota night-light countdown, monitor smoke (`error_streak >= 3`), and
- * restrained 1.4s completion confetti.
+ * Native Town Light / Town Dark full-roster micro-office card stage with:
+ * - Uncapped responsive workstation cards for all Agents (all 7 states & 24 animated avatars)
+ * - Tri-state interactive handoff lane overlay (`smart` / `xray` / `hidden`),
+ *   hover/focus causal spotlight (`Out →` / `In ←` / `Both ⇄`), Living Flight Pill, and Esc dismiss
  */
 export function StudioMicroOffice({
   agents,
@@ -181,11 +256,21 @@ export function StudioMicroOffice({
   lighting,
   onSelectAgent,
   quotaResetAt,
+  redact = true,
   reducedMotion,
   selectedActorId,
+  tenantId = "",
   visible,
 }: StudioMicroOfficeProps) {
   const t = useT();
+  const gridStageRef = useRef<HTMLDivElement>(null);
+  const cardNodesRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const [laneMode, setLaneMode] = useState<HandoffLaneMode>("smart");
+  const [hoveredActorId, setHoveredActorId] = useState<string | null>(null);
+  const [activeLaneIndex, setActiveLaneIndex] = useState<number | null>(null);
+  const [measuredStage, setMeasuredStage] =
+    useState<MeasuredStageGeometry | null>(null);
+
   const hasWaitingQuotaAgent = agents.some(
     (agent) => agent.state === "waiting_quota",
   );
@@ -200,34 +285,163 @@ export function StudioMicroOffice({
     [agents, quotaResetAt],
   );
 
-  const deskIndexByActor = useMemo(() => {
-    const map = new Map<string, number>();
-    agents.forEach((agent, index) => {
-      map.set(agent.actor_id, index);
-    });
-    return map;
-  }, [agents]);
-
-  const actorNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const agent of agents) {
-      map.set(agent.actor_id, agent.display_name);
-    }
-    return map;
-  }, [agents]);
+  const actorIds = useMemo(
+    () => new Set(agents.map((agent) => agent.actor_id)),
+    [agents],
+  );
 
   const visibleHandoffs = useMemo(
     () =>
-      handoffEdges
-        .filter(
-          (edge) =>
-            edge.from_actor_id !== edge.to_actor_id &&
-            deskIndexByActor.has(edge.from_actor_id) &&
-            deskIndexByActor.has(edge.to_actor_id),
-        )
-        .slice(0, MAX_HANDOFF_ARCS),
-    [deskIndexByActor, handoffEdges],
+      handoffEdges.filter(
+        (edge) =>
+          edge.from_actor_id !== edge.to_actor_id &&
+          actorIds.has(edge.from_actor_id) &&
+          actorIds.has(edge.to_actor_id),
+      ),
+    [actorIds, handoffEdges],
   );
+
+  const registerCardNode = useCallback(
+    (actorId: string, node: HTMLButtonElement | null) => {
+      if (node) {
+        cardNodesRef.current.set(actorId, node);
+      } else {
+        cardNodesRef.current.delete(actorId);
+      }
+    },
+    [],
+  );
+
+  const measureCardAnchors = useCallback(() => {
+    const container = gridStageRef.current;
+    if (!container) return;
+    const containerRect = container.getBoundingClientRect();
+    if (containerRect.width <= 0 || containerRect.height <= 0) {
+      setMeasuredStage((prev) => (prev === null ? prev : null));
+      return;
+    }
+
+    const nextRects = new Map<string, MeasuredCardRect>();
+    for (const [actorId, node] of cardNodesRef.current) {
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) continue;
+      nextRects.set(actorId, {
+        height: rect.height,
+        left: rect.left - containerRect.left,
+        top: rect.top - containerRect.top,
+        width: rect.width,
+      });
+    }
+
+    const nextGeometry: MeasuredStageGeometry = {
+      height: containerRect.height,
+      rects: nextRects,
+      width: containerRect.width,
+    };
+    setMeasuredStage((prev) =>
+      sameMeasuredGeometry(prev, nextGeometry) ? prev : nextGeometry,
+    );
+  }, []);
+
+  useEffect(() => {
+    measureCardAnchors();
+    const container = gridStageRef.current;
+    if (!container) return;
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => {
+        measureCardAnchors();
+      });
+      observer.observe(container);
+    }
+    window.addEventListener("resize", measureCardAnchors);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measureCardAnchors);
+    };
+  }, [agents, measureCardAnchors, selectedActorId]);
+
+  const fallbackCols = selectedActorId ? 2 : 3;
+  const fallbackRows = Math.max(
+    1,
+    Math.ceil(Math.max(1, agents.length) / fallbackCols),
+  );
+  const stageWidth = measuredStage?.width ?? FALLBACK_STAGE_WIDTH;
+  const stageHeight =
+    measuredStage?.height ?? Math.max(240, fallbackRows * FALLBACK_ROW_HEIGHT);
+
+  const anchorsByActor = useMemo(() => {
+    const map = new Map<string, HandoffActorAnchor>();
+    agents.forEach((agent, index) => {
+      const key = resolveAgentAvatarKey({
+        actorId: agent.actor_id,
+        avatarKey: agent.avatar_key,
+        name: agent.display_name,
+      });
+      const appearance = agentAvatarAppearance(key);
+      const measuredRect = measuredStage?.rects.get(agent.actor_id);
+      const point = measuredRect
+        ? {
+            x: measuredRect.left + measuredRect.width * 0.5,
+            y: measuredRect.top + measuredRect.height * 0.5,
+          }
+        : computeGridFallbackPoint(
+            index,
+            agents.length,
+            fallbackCols,
+            stageWidth,
+            stageHeight,
+          );
+      map.set(agent.actor_id, {
+        accentColor: appearance.color,
+        bounds: measuredRect,
+        displayName: agent.display_name,
+        point,
+      });
+    });
+    return map;
+  }, [agents, fallbackCols, measuredStage, stageHeight, stageWidth]);
+
+  const spotlight = useMemo(
+    () => classifyHandoffSpotlight(hoveredActorId, visibleHandoffs),
+    [hoveredActorId, visibleHandoffs],
+  );
+  const spotlightActive = Boolean(
+    hoveredActorId &&
+    spotlight.connectedEdgeIndices.size > 0 &&
+    laneMode !== "hidden",
+  );
+
+  // Esc or clicking empty studio floor clears spotlight and closes any open Living Flight Pill.
+  useEffect(() => {
+    if (hoveredActorId === null && activeLaneIndex === null) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setHoveredActorId(null);
+        setActiveLaneIndex(null);
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (
+        target.closest(
+          ".live-studio-desk, .live-studio-handoff-hit, .live-studio-lane-midpoint-btn, .live-studio-flight-pill, .live-studio-lane-toggle",
+        )
+      ) {
+        return;
+      }
+      setHoveredActorId(null);
+      setActiveLaneIndex(null);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown);
+    };
+  }, [activeLaneIndex, hoveredActorId]);
 
   const counts = useMemo(() => {
     let working = 0;
@@ -249,10 +463,11 @@ export function StudioMicroOffice({
     <section
       aria-label={t(m.tabFloor)}
       className="live-studio-floor p-4 sm:p-5"
+      data-lane-mode={laneMode}
       data-lighting={effectiveLighting}
       data-testid="live-studio-floor"
     >
-      {/* Top studio wall bar: lighting mode, quota countdown, and active counts */}
+      {/* Top studio bar: lighting mode, quota countdown, active status pills, and tri-state handoff lane toggle */}
       <div className="relative z-10 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-app-surface/90 px-3.5 py-2.5 backdrop-blur-sm">
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill tone={isNightQuota ? "warning" : "neutral"}>
@@ -300,109 +515,90 @@ export function StudioMicroOffice({
               {t(m.doneCountLabel, { count: counts.done })}
             </StatusPill>
           ) : null}
+
           {visibleHandoffs.length > 0 ? (
-            <span className="rounded-full border border-border bg-app-surface-soft px-2 py-0.5 text-2xs text-app-muted">
-              {t(m.handoffArcCountLabel, { count: visibleHandoffs.length })}
-            </span>
+            <button
+              aria-label={t(m.laneToggleAria, {
+                count: visibleHandoffs.length,
+                mode: laneModeLabel(laneMode, t),
+              })}
+              className="live-studio-lane-toggle"
+              data-lane-mode={laneMode}
+              data-testid="handoff-lane-mode-toggle"
+              onClick={() => {
+                setActiveLaneIndex(null);
+                setLaneMode((prev) => cycleHandoffLaneMode(prev));
+              }}
+              type="button"
+            >
+              <Icon icon={Route01Icon} size={13} />
+              <span>
+                {t(m.handoffArcCountLabel, { count: visibleHandoffs.length })} ·{" "}
+                {laneModeLabel(laneMode, t)}
+              </span>
+            </button>
           ) : null}
         </div>
       </div>
 
-      {/* Workstation desks + subtle flying paper-plane handoff SVG overlay */}
-      <div className="relative">
-        {visibleHandoffs.length > 0 ? (
-          <svg
-            aria-label={t(m.handoffArcCountLabel, {
-              count: visibleHandoffs.length,
-            })}
-            className="pointer-events-none absolute inset-0 z-0 hidden h-full w-full overflow-visible lg:block"
-            data-reduced-motion={reducedMotion ? "true" : "false"}
-            data-testid="handoff-arcs-overlay"
-            preserveAspectRatio="none"
-            viewBox="0 0 1000 420"
-          >
-            <defs>
-              <marker
-                id="studio-handoff-arrow"
-                markerHeight="6"
-                markerWidth="6"
-                orient="auto"
-                refX="5"
-                refY="3"
-              >
-                <path
-                  d="M0,0 L6,3 L0,6 Z"
-                  fill="currentColor"
-                  className="text-app-info"
-                />
-              </marker>
-            </defs>
-            {visibleHandoffs.map((edge, idx) => {
-              const fromIndex = deskIndexByActor.get(edge.from_actor_id) ?? 0;
-              const toIndex = deskIndexByActor.get(edge.to_actor_id) ?? 0;
-              const maxCols = selectedActorId ? 2 : 3;
-              const fromPt = computeDeskPoint(
-                fromIndex,
-                agents.length,
-                maxCols,
-              );
-              const toPt = computeDeskPoint(toIndex, agents.length, maxCols);
-              const midX = (fromPt.x + toPt.x) / 2;
-              const midY = Math.min(fromPt.y, toPt.y) - 48 - (idx % 3) * 14;
-              const pathD = `M ${fromPt.x} ${fromPt.y} Q ${midX} ${midY} ${toPt.x} ${toPt.y}`;
-              const fromName =
-                actorNameById.get(edge.from_actor_id) ?? edge.from_actor_id;
-              const toName =
-                actorNameById.get(edge.to_actor_id) ?? edge.to_actor_id;
-              const edgeKey = `${edge.from_actor_id}-${edge.to_actor_id}-${edge.kind}-${edge.occurred_at ?? idx}`;
-              return (
-                <g
-                  aria-label={t(m.paperPlaneArcAria, {
-                    from: fromName,
-                    to: toName,
-                  })}
-                  data-edge-kind={edge.kind}
-                  data-testid="handoff-arc"
-                  key={edgeKey}
-                >
-                  <path
-                    className="live-studio-handoff-path"
-                    d={pathD}
-                    data-kind={edge.kind}
-                    markerEnd="url(#studio-handoff-arrow)"
-                  />
-                  {!reducedMotion ? (
-                    <g
-                      className="live-studio-paper-plane"
-                      data-testid="handoff-paper-plane"
-                      transform={`translate(${midX}, ${midY + 24})`}
-                    >
-                      <polygon points="-7,-4 8,0 -7,4 -4,0" />
-                    </g>
-                  ) : null}
-                </g>
-              );
-            })}
-          </svg>
-        ) : null}
-
+      {/* Full-roster responsive workstation card grid + native-themed interactive handoff overlay */}
+      <div className="relative" ref={gridStageRef}>
         <div
           className={`relative z-10 grid grid-cols-1 gap-3.5 sm:grid-cols-2 ${
             selectedActorId ? "2xl:grid-cols-3" : "lg:grid-cols-3"
           }`}
           data-testid="studio-desk-grid"
         >
-          {agents.map((agent) => (
-            <StudioAgentDeskCard
-              agent={agent}
-              key={agent.actor_id}
-              onSelect={onSelectAgent}
-              reducedMotion={reducedMotion}
-              selected={selectedActorId === agent.actor_id}
-              visible={visible}
-            />
-          ))}
+          {agents.map((agent) => {
+            const isFocused = hoveredActorId === agent.actor_id;
+            const spotlightRole = spotlightActive
+              ? spotlight.rolesByActor.get(agent.actor_id)
+              : undefined;
+            const spotlightState: SpotlightCardState = !spotlightActive
+              ? "normal"
+              : isFocused
+                ? "active"
+                : spotlightRole
+                  ? "connected"
+                  : "dimmed";
+
+            return (
+              <StudioAgentDeskCard
+                agent={agent}
+                cardRef={(node) => registerCardNode(agent.actor_id, node)}
+                key={agent.actor_id}
+                onSelect={onSelectAgent}
+                onSpotlightEnter={() => setHoveredActorId(agent.actor_id)}
+                onSpotlightLeave={() =>
+                  setHoveredActorId((cur) =>
+                    cur === agent.actor_id ? null : cur,
+                  )
+                }
+                reducedMotion={reducedMotion}
+                selected={selectedActorId === agent.actor_id}
+                spotlightRole={spotlightRole}
+                spotlightState={spotlightState}
+                visible={visible}
+              />
+            );
+          })}
         </div>
+
+        <StudioHandoffOverlay
+          activeLaneIndex={activeLaneIndex}
+          anchorsByActor={anchorsByActor}
+          connectedEdgeIndices={spotlight.connectedEdgeIndices}
+          edges={visibleHandoffs}
+          laneMode={laneMode}
+          onActiveLaneChange={setActiveLaneIndex}
+          redact={redact}
+          reducedMotion={reducedMotion}
+          spotlightActive={spotlightActive}
+          stageHeight={stageHeight}
+          stageWidth={stageWidth}
+          tenantId={tenantId}
+          visible={visible}
+        />
       </div>
     </section>
   );
@@ -410,17 +606,27 @@ export function StudioMicroOffice({
 
 interface StudioAgentDeskCardProps {
   readonly agent: LiveStudioAgentEntry;
+  readonly cardRef: (node: HTMLButtonElement | null) => void;
   readonly onSelect: (agent: LiveStudioAgentEntry) => void;
+  readonly onSpotlightEnter: () => void;
+  readonly onSpotlightLeave: () => void;
   readonly reducedMotion: boolean;
   readonly selected: boolean;
+  readonly spotlightRole?: HandoffSpotlightRole;
+  readonly spotlightState: SpotlightCardState;
   readonly visible: boolean;
 }
 
 function StudioAgentDeskCard({
   agent,
+  cardRef,
   onSelect,
+  onSpotlightEnter,
+  onSpotlightLeave,
   reducedMotion,
   selected,
+  spotlightRole,
+  spotlightState,
   visible,
 }: StudioAgentDeskCardProps) {
   const t = useT();
@@ -455,10 +661,17 @@ function StudioAgentDeskCard({
       data-actor-id={agent.actor_id}
       data-compacting={agent.compacting ? "true" : "false"}
       data-motion-family={appearance.motion}
+      data-selected={selected ? "true" : "false"}
+      data-spotlight={spotlightState}
       data-state={agent.state}
       data-testid={`studio-desk-${agent.actor_id}`}
       data-voice-risk="confirm"
+      onBlur={onSpotlightLeave}
       onClick={() => onSelect(agent)}
+      onFocus={onSpotlightEnter}
+      onMouseEnter={onSpotlightEnter}
+      onMouseLeave={onSpotlightLeave}
+      ref={cardRef}
       title={hoverTitle}
       type="button"
     >
@@ -527,7 +740,7 @@ function StudioAgentDeskCard({
             ) : null}
           </div>
 
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <span className="truncate text-sm font-semibold text-app-ink">
                 {agent.display_name}
@@ -539,8 +752,18 @@ function StudioAgentDeskCard({
           </div>
         </div>
 
-        {/* Right status badge / sign / monitor smoke */}
+        {/* Right status badge / sign / spotlight direction role badge */}
         <div className="flex shrink-0 flex-col items-end gap-1">
+          {spotlightRole ? (
+            <span
+              className="live-studio-role-badge"
+              data-role={spotlightRole}
+              data-testid={`spotlight-role-${agent.actor_id}`}
+            >
+              {roleBadgeText(spotlightRole, t)}
+            </span>
+          ) : null}
+
           {agent.state === "needs_you" ? (
             <span
               className="live-studio-sign-badge inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-xs font-semibold shadow-sm"

@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"container/list"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,7 +12,11 @@ import (
 const (
 	// DefaultSessionTTL is the idle lifetime before a session's vault entries expire.
 	DefaultSessionTTL = 30 * time.Minute
-	maxPlaceholderLen = 48
+	// DefaultMaxSessions bounds concurrent active sessions retained in RAM.
+	DefaultMaxSessions = 128
+	// DefaultMaxEntriesPerSession bounds distinct placeholder entries retained per session.
+	DefaultMaxEntriesPerSession = 2048
+	maxPlaceholderLen           = 48
 )
 
 // VaultConfig configures the volatile in-memory pseudonymization vault.
@@ -19,6 +24,12 @@ type VaultConfig struct {
 	// SessionTTL specifies how long an idle session stays in RAM before eviction.
 	// Zero uses DefaultSessionTTL.
 	SessionTTL time.Duration
+	// MaxSessions bounds the number of concurrent sessions retained in memory.
+	// Zero uses DefaultMaxSessions.
+	MaxSessions int
+	// MaxEntriesPerSession bounds the number of distinct placeholders retained per session.
+	// Zero uses DefaultMaxEntriesPerSession.
+	MaxEntriesPerSession int
 	// Clock overrides time.Now for deterministic unit tests.
 	Clock func() time.Time
 }
@@ -33,22 +44,32 @@ type VaultSessionStats struct {
 	ExpiresAt      time.Time      `json:"expires_at"`
 }
 
+type vaultEntry struct {
+	raw         string
+	placeholder string
+}
+
 type vaultSession struct {
-	rawToPlaceholder map[string]string
-	placeholderToRaw map[string]string
-	prefixCounters   map[string]int
-	createdAt        time.Time
-	lastAccessed     time.Time
+	rawToElem         map[string]*list.Element
+	placeholderToElem map[string]*list.Element
+	lru               *list.List
+	prefixCounters    map[string]int
+	createdAt         time.Time
+	lastAccessed      time.Time
+	lastAccessSeq     uint64
 }
 
 // Vault holds volatile, thread-safe, session-scoped reversible mappings between
 // sensitive raw strings and deterministic placeholders such as {{COMPANY_1}}.
 // Mappings are kept strictly in RAM and are never persisted to disk.
 type Vault struct {
-	mu       sync.RWMutex
-	ttl      time.Duration
-	now      func() time.Time
-	sessions map[string]*vaultSession
+	mu                   sync.RWMutex
+	ttl                  time.Duration
+	maxSessions          int
+	maxEntriesPerSession int
+	now                  func() time.Time
+	accessSeq            uint64
+	sessions             map[string]*vaultSession
 }
 
 // NewVault creates a new in-memory Vault with the supplied configuration.
@@ -57,14 +78,24 @@ func NewVault(cfg VaultConfig) *Vault {
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
+	maxSessions := cfg.MaxSessions
+	if maxSessions <= 0 {
+		maxSessions = DefaultMaxSessions
+	}
+	maxEntries := cfg.MaxEntriesPerSession
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxEntriesPerSession
+	}
 	clock := cfg.Clock
 	if clock == nil {
 		clock = time.Now
 	}
 	return &Vault{
-		ttl:      ttl,
-		now:      clock,
-		sessions: make(map[string]*vaultSession),
+		ttl:                  ttl,
+		maxSessions:          maxSessions,
+		maxEntriesPerSession: maxEntries,
+		now:                  clock,
+		sessions:             make(map[string]*vaultSession),
 	}
 }
 
@@ -80,29 +111,49 @@ func (v *Vault) GetOrCreatePlaceholder(sessionID string, category EntityCategory
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.sweepExpiredLocked(now)
+	v.accessSeq++
+	seq := v.accessSeq
 
 	sess := v.sessions[sessionID]
 	if sess == nil {
+		for len(v.sessions) >= v.maxSessions {
+			v.evictLRUSessionLocked()
+		}
 		sess = &vaultSession{
-			rawToPlaceholder: make(map[string]string),
-			placeholderToRaw: make(map[string]string),
-			prefixCounters:   make(map[string]int),
-			createdAt:        now,
-			lastAccessed:     now,
+			rawToElem:         make(map[string]*list.Element),
+			placeholderToElem: make(map[string]*list.Element),
+			lru:               list.New(),
+			prefixCounters:    make(map[string]int),
+			createdAt:         now,
+			lastAccessed:      now,
+			lastAccessSeq:     seq,
 		}
 		v.sessions[sessionID] = sess
 	} else {
 		sess.lastAccessed = now
+		sess.lastAccessSeq = seq
 	}
 
-	if existing, ok := sess.rawToPlaceholder[raw]; ok {
-		return existing
+	if elem, ok := sess.rawToElem[raw]; ok {
+		sess.lru.MoveToBack(elem)
+		return elem.Value.(*vaultEntry).placeholder
+	}
+
+	for sess.lru.Len() >= v.maxEntriesPerSession {
+		front := sess.lru.Front()
+		if front == nil {
+			break
+		}
+		evicted := sess.lru.Remove(front).(*vaultEntry)
+		delete(sess.rawToElem, evicted.raw)
+		delete(sess.placeholderToElem, evicted.placeholder)
 	}
 
 	sess.prefixCounters[prefix]++
 	placeholder := fmt.Sprintf("{{%s_%d}}", prefix, sess.prefixCounters[prefix])
-	sess.rawToPlaceholder[raw] = placeholder
-	sess.placeholderToRaw[placeholder] = raw
+	elem := sess.lru.PushBack(&vaultEntry{raw: raw, placeholder: placeholder})
+	sess.rawToElem[raw] = elem
+	sess.placeholderToElem[placeholder] = elem
 	return placeholder
 }
 
@@ -152,9 +203,15 @@ func (v *Vault) Lookup(sessionID, placeholder string) (string, bool) {
 		delete(v.sessions, sessionID)
 		return "", false
 	}
+	v.accessSeq++
 	sess.lastAccessed = now
-	raw, ok := sess.placeholderToRaw[placeholder]
-	return raw, ok
+	sess.lastAccessSeq = v.accessSeq
+	elem, ok := sess.placeholderToElem[placeholder]
+	if !ok {
+		return "", false
+	}
+	sess.lru.MoveToBack(elem)
+	return elem.Value.(*vaultEntry).raw, true
 }
 
 // HasSession reports whether sessionID currently holds any unexpired mappings.
@@ -166,7 +223,7 @@ func (v *Vault) HasSession(sessionID string) bool {
 		v.mu.RUnlock()
 		return false
 	}
-	hasEntries := len(sess.placeholderToRaw) > 0
+	hasEntries := len(sess.placeholderToElem) > 0
 	v.mu.RUnlock()
 	return hasEntries
 }
@@ -226,7 +283,7 @@ func (v *Vault) SessionStats(sessionID string) (VaultSessionStats, bool) {
 	}
 	return VaultSessionStats{
 		SessionID:      sessionID,
-		TotalEntries:   len(sess.placeholderToRaw),
+		TotalEntries:   len(sess.placeholderToElem),
 		CategoryCounts: counts,
 		CreatedAt:      sess.createdAt,
 		LastAccessed:   sess.lastAccessed,
@@ -236,6 +293,23 @@ func (v *Vault) SessionStats(sessionID string) (VaultSessionStats, bool) {
 
 func (v *Vault) isExpired(sess *vaultSession, now time.Time) bool {
 	return now.Sub(sess.lastAccessed) >= v.ttl
+}
+
+func (v *Vault) evictLRUSessionLocked() {
+	var victimID string
+	var victim *vaultSession
+	for id, sess := range v.sessions {
+		if victim == nil ||
+			sess.lastAccessed.Before(victim.lastAccessed) ||
+			(sess.lastAccessed.Equal(victim.lastAccessed) && sess.lastAccessSeq < victim.lastAccessSeq) {
+			victimID = id
+			victim = sess
+		}
+	}
+	if victim != nil {
+		clearSession(victim)
+		delete(v.sessions, victimID)
+	}
 }
 
 func (v *Vault) sweepExpiredLocked(now time.Time) int {
@@ -251,9 +325,12 @@ func (v *Vault) sweepExpiredLocked(now time.Time) int {
 }
 
 func clearSession(sess *vaultSession) {
-	clear(sess.rawToPlaceholder)
-	clear(sess.placeholderToRaw)
+	clear(sess.rawToElem)
+	clear(sess.placeholderToElem)
 	clear(sess.prefixCounters)
+	if sess.lru != nil {
+		sess.lru.Init()
+	}
 }
 
 // normalizeSpans sorts and deduplicates overlapping findings so replacements

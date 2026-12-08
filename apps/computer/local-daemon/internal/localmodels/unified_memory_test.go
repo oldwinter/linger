@@ -118,13 +118,17 @@ func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{"status":"unloaded"}`))
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/admin/api/models/") && strings.HasSuffix(r.URL.Path, "/settings"):
-			var body struct {
-				IdleTTL int `json:"idle_ttl"`
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			if _, hasLegacy := raw["idle_ttl"]; hasLegacy {
+				http.Error(w, `{"detail":"extra fields not permitted: idle_ttl"}`, http.StatusUnprocessableEntity)
+				return
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			idleTTLSetting = body.IdleTTL
-			mu.Unlock()
+			if ttlVal, ok := raw["ttl_seconds"].(float64); ok {
+				mu.Lock()
+				idleTTLSetting = int(ttlVal)
+				mu.Unlock()
+			}
 			_, _ = w.Write([]byte(`{"status":"updated"}`))
 		case r.URL.Path == "/v1/chat/completions":
 			probeChatCalls.Add(1)

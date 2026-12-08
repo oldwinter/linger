@@ -1,8 +1,17 @@
 /**
- * Zero-dependency pure TypeScript GIF89a LZW encoder.
- * Loaded strictly on demand via dynamic `import()` inside `timelapse-exporter.ts`
- * so zero bytes enter the initial JavaScript bundle.
+ * Zero-dependency pure TypeScript GIF89a encoder with Median-Cut 255+1
+ * adaptive palette quantization, subtle Bayer 2x2 ordered dithering, and
+ * dirty-rect transparent delta compression (disposal method 1).
+ *
+ * Loaded strictly on demand via dynamic `import()` and Web Worker so zero bytes
+ * enter the initial JavaScript bundle.
  */
+
+export const MAX_GIF_FRAMES = 180;
+export const MAX_GIF_DIMENSION = 640;
+
+const TRANSPARENT_INDEX = 255;
+const PALETTE_COLOR_SLOTS = 255;
 
 export interface GifFrameInput {
   /** Frame delay in milliseconds (rounded to GIF centiseconds, min 20ms). */
@@ -16,6 +25,7 @@ export interface EncodeGifOptions {
   readonly height: number;
   /** Number of times to loop (`0` = infinite loop). */
   readonly loopCount?: number;
+  readonly onProgress?: (fraction: number) => void;
   readonly width: number;
 }
 
@@ -23,7 +33,7 @@ class ByteBuffer {
   private data: Uint8Array;
   private length = 0;
 
-  constructor(initialCapacity = 32_768) {
+  constructor(initialCapacity = 65_536) {
     this.data = new Uint8Array(initialCapacity);
   }
 
@@ -66,79 +76,196 @@ class ByteBuffer {
   }
 }
 
-/**
- * Builds a 256-color Global Color Table combining:
- * - 216 uniform 6x6x6 RGB cube colors
- * - 24 warm grayscale steps
- * - 16 dominant colors sampled directly from the rendered frames
- */
-function buildGlobalPalette(frames: readonly GifFrameInput[]): Uint8Array {
-  const palette = new Uint8Array(256 * 3);
-  let cursor = 0;
+interface ColorBin {
+  readonly b: number;
+  readonly count: number;
+  readonly g: number;
+  readonly r: number;
+}
 
-  // 216-color 6x6x6 RGB cube
-  const levels = [0, 51, 102, 153, 204, 255];
-  for (const r of levels) {
-    for (const g of levels) {
-      for (const b of levels) {
-        palette[cursor++] = r;
-        palette[cursor++] = g;
-        palette[cursor++] = b;
+interface MedianCutBox {
+  readonly bins: ColorBin[];
+  readonly bMax: number;
+  readonly bMin: number;
+  readonly gMax: number;
+  readonly gMin: number;
+  readonly rMax: number;
+  readonly rMin: number;
+  readonly score: number;
+  readonly totalCount: number;
+}
+
+function createBox(bins: ColorBin[]): MedianCutBox {
+  let rMin = 255;
+  let rMax = 0;
+  let gMin = 255;
+  let gMax = 0;
+  let bMin = 255;
+  let bMax = 0;
+  let totalCount = 0;
+
+  for (const bin of bins) {
+    if (bin.r < rMin) rMin = bin.r;
+    if (bin.r > rMax) rMax = bin.r;
+    if (bin.g < gMin) gMin = bin.g;
+    if (bin.g > gMax) gMax = bin.g;
+    if (bin.b < bMin) bMin = bin.b;
+    if (bin.b > bMax) bMax = bin.b;
+    totalCount += bin.count;
+  }
+
+  // Perceptually weighted box span prioritizes smooth gradients in warm/dawn hues.
+  const rSpan = (rMax - rMin) * 0.92;
+  const gSpan = (gMax - gMin) * 1.12;
+  const bSpan = (bMax - bMin) * 0.86;
+  const maxSpan = Math.max(rSpan, gSpan, bSpan);
+  const score =
+    bins.length <= 1 ? 0 : maxSpan * Math.pow(Math.max(1, totalCount), 0.35);
+
+  return {
+    bins,
+    bMax,
+    bMin,
+    gMax,
+    gMin,
+    rMax,
+    rMin,
+    score,
+    totalCount,
+  };
+}
+
+/**
+ * Builds a 256-entry Global Color Table where indices 0..254 are derived via
+ * Median-Cut quantization over keyframes spanning Act 1, Act 2, and Act 3,
+ * and index 255 is reserved for frame-diff transparency.
+ */
+export function buildAdaptivePalette(
+  frames: readonly GifFrameInput[],
+): Uint8Array {
+  const palette = new Uint8Array(256 * 3);
+  const hist = new Uint32Array(32_768);
+
+  // Sample up to 10 evenly spaced keyframes across the full 10-second arc so
+  // deep midnight (#121726), warm wood (#4B3E34), animal portraits, and dawn
+  // golden beams (#F5B84C) all receive dedicated adaptive palette slots.
+  const sampleCount = Math.min(frames.length, 10);
+  const sampleIndices = new Set<number>();
+  for (let s = 0; s < sampleCount; s += 1) {
+    const idx =
+      sampleCount <= 1
+        ? 0
+        : Math.round((s / (sampleCount - 1)) * (frames.length - 1));
+    sampleIndices.add(idx);
+  }
+
+  for (const frameIdx of sampleIndices) {
+    const rgba = frames[frameIdx]!.rgba;
+    // Sample every 2nd pixel (step 8 bytes) for fast, high-coverage histogramming.
+    const step = rgba.length > 48_000 ? 8 : 4;
+    for (let i = 0; i < rgba.length; i += step) {
+      const r5 = rgba[i]! >>> 3;
+      const g5 = rgba[i + 1]! >>> 3;
+      const b5 = rgba[i + 2]! >>> 3;
+      const bucket = (r5 << 10) | (g5 << 5) | b5;
+      hist[bucket] = (hist[bucket] ?? 0) + 1;
+    }
+  }
+
+  const bins: ColorBin[] = [];
+  for (let key = 0; key < 32_768; key += 1) {
+    const count = hist[key]!;
+    if (count === 0) continue;
+    const r5 = (key >>> 10) & 31;
+    const g5 = (key >>> 5) & 31;
+    const b5 = key & 31;
+    bins.push({
+      b: (b5 << 3) | (b5 >>> 2),
+      count,
+      g: (g5 << 3) | (g5 >>> 2),
+      r: (r5 << 3) | (r5 >>> 2),
+    });
+  }
+
+  if (bins.length === 0) {
+    return palette;
+  }
+
+  const boxes: MedianCutBox[] = [createBox(bins)];
+  while (boxes.length < PALETTE_COLOR_SLOTS) {
+    let bestIndex = -1;
+    let bestScore = 0;
+    for (let i = 0; i < boxes.length; i += 1) {
+      const box = boxes[i]!;
+      if (box.score > bestScore && box.bins.length > 1) {
+        bestScore = box.score;
+        bestIndex = i;
       }
     }
-  }
+    if (bestIndex === -1) break;
 
-  // 24 neutral/grayscale steps
-  for (let i = 1; i <= 24; i += 1) {
-    const v = Math.round((i / 25) * 255);
-    palette[cursor++] = v;
-    palette[cursor++] = v;
-    palette[cursor++] = v;
-  }
+    const target = boxes[bestIndex]!;
+    const rRange = (target.rMax - target.rMin) * 0.92;
+    const gRange = (target.gMax - target.gMin) * 1.12;
+    const bRange = (target.bMax - target.bMin) * 0.86;
 
-  // 16 sampled dominant colors from frames (helps Town Light/Dark tones look crisp)
-  const counts = new Map<number, number>();
-  const sampleFrames =
-    frames.length <= 3
-      ? frames
-      : [
-          frames[0]!,
-          frames[Math.floor(frames.length / 2)]!,
-          frames[frames.length - 1]!,
-        ];
-
-  for (const frame of sampleFrames) {
-    const rgba = frame.rgba;
-    const stride = Math.max(4, Math.floor(rgba.length / (4 * 2_048)) * 4);
-    for (let i = 0; i < rgba.length; i += stride) {
-      const r = rgba[i]! & 0xf8;
-      const g = rgba[i + 1]! & 0xf8;
-      const b = rgba[i + 2]! & 0xf8;
-      const key = (r << 16) | (g << 8) | b;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
+    const sorted = [...target.bins];
+    if (gRange >= rRange && gRange >= bRange) {
+      sorted.sort((a, b) => a.g - b.g);
+    } else if (rRange >= bRange) {
+      sorted.sort((a, b) => a.r - b.r);
+    } else {
+      sorted.sort((a, b) => a.b - b.b);
     }
-  }
 
-  const topColors = [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 16)
-    .map(
-      ([key]) => [(key >>> 16) & 0xff, (key >>> 8) & 0xff, key & 0xff] as const,
+    const halfWeight = target.totalCount / 2;
+    let acc = 0;
+    let splitAt = 1;
+    for (let i = 0; i < sorted.length - 1; i += 1) {
+      acc += sorted[i]!.count;
+      splitAt = i + 1;
+      if (acc >= halfWeight) break;
+    }
+
+    boxes.splice(
+      bestIndex,
+      1,
+      createBox(sorted.slice(0, splitAt)),
+      createBox(sorted.slice(splitAt)),
     );
-
-  for (let i = 0; i < 16; i += 1) {
-    const color = topColors[i] ?? [128, 128, 128];
-    palette[cursor++] = color[0];
-    palette[cursor++] = color[1];
-    palette[cursor++] = color[2];
   }
+
+  for (let i = 0; i < boxes.length && i < PALETTE_COLOR_SLOTS; i += 1) {
+    const box = boxes[i]!;
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    for (const bin of box.bins) {
+      rSum += bin.r * bin.count;
+      gSum += bin.g * bin.count;
+      bSum += bin.b * bin.count;
+    }
+    const denom = Math.max(1, box.totalCount);
+    palette[i * 3] = Math.round(rSum / denom);
+    palette[i * 3 + 1] = Math.round(gSum / denom);
+    palette[i * 3 + 2] = Math.round(bSum / denom);
+  }
+
+  // Reserve index 255 for transparent delta pixels.
+  palette[TRANSPARENT_INDEX * 3] = 0;
+  palette[TRANSPARENT_INDEX * 3 + 1] = 0;
+  palette[TRANSPARENT_INDEX * 3 + 2] = 0;
 
   return palette;
 }
 
-/** Builds an RGB555 -> palette index lookup table for O(1) per-pixel quantization. */
-function buildRgb555Lookup(palette: Uint8Array): Uint8Array {
+/** Builds an RGB555 -> palette index (0..254) lookup table with perceptual distance. */
+function buildRgb555Lookup(
+  palette: Uint8Array,
+  activeColorCount: number,
+): Uint8Array {
   const lut = new Uint8Array(32_768);
+  const limit = Math.max(1, Math.min(PALETTE_COLOR_SLOTS, activeColorCount));
   for (let r5 = 0; r5 < 32; r5 += 1) {
     const r = (r5 << 3) | (r5 >>> 2);
     for (let g5 = 0; g5 < 32; g5 += 1) {
@@ -147,11 +274,12 @@ function buildRgb555Lookup(palette: Uint8Array): Uint8Array {
         const b = (b5 << 3) | (b5 >>> 2);
         let bestIdx = 0;
         let bestDist = Number.POSITIVE_INFINITY;
-        for (let idx = 0; idx < 256; idx += 1) {
+        for (let idx = 0; idx < limit; idx += 1) {
           const dr = r - palette[idx * 3]!;
           const dg = g - palette[idx * 3 + 1]!;
           const db = b - palette[idx * 3 + 2]!;
-          const dist = dr * dr + dg * dg + db * db;
+          // Redmean-inspired perceptual weighting for smoother warm dawn skies.
+          const dist = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
           if (dist < bestDist) {
             bestDist = dist;
             bestIdx = idx;
@@ -165,23 +293,34 @@ function buildRgb555Lookup(palette: Uint8Array): Uint8Array {
   return lut;
 }
 
-function quantizeFrame(
+// Gentle 2x2 ordered Bayer matrix (scaled to +/-4) smooths night/dawn gradients
+// without creating high-entropy dithering noise that bloats LZW streams.
+const BAYER_2X2 = [-4, 4, 2, -2] as const;
+
+function quantizeFrameWithDither(
   rgba: Uint8ClampedArray,
-  pixelCount: number,
+  width: number,
+  height: number,
   lut: Uint8Array,
 ): Uint8Array {
+  const pixelCount = width * height;
   const indices = new Uint8Array(pixelCount);
-  for (let p = 0; p < pixelCount; p += 1) {
-    const off = p * 4;
-    const r5 = rgba[off]! >>> 3;
-    const g5 = rgba[off + 1]! >>> 3;
-    const b5 = rgba[off + 2]! >>> 3;
-    indices[p] = lut[(r5 << 10) | (g5 << 5) | b5]!;
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * width;
+    const bayerRow = (y & 1) << 1;
+    for (let x = 0; x < width; x += 1) {
+      const p = rowOff + x;
+      const offset = p << 2;
+      const d = BAYER_2X2[bayerRow | (x & 1)]!;
+      const r = Math.max(0, Math.min(255, rgba[offset]! + d));
+      const g = Math.max(0, Math.min(255, rgba[offset + 1]! + d));
+      const b = Math.max(0, Math.min(255, rgba[offset + 2]! + d));
+      indices[p] = lut[((r >>> 3) << 10) | ((g >>> 3) << 5) | (b >>> 3)]!;
+    }
   }
   return indices;
 }
 
-/** Variable-width GIF LZW encoder (min code size = 8, max table = 4096). */
 function writeLzwImageData(out: ByteBuffer, indices: Uint8Array) {
   const minCodeSize = 8;
   const clearCode = 1 << minCodeSize; // 256
@@ -190,7 +329,6 @@ function writeLzwImageData(out: ByteBuffer, indices: Uint8Array) {
 
   out.writeByte(minCodeSize);
 
-  // Sub-block staging buffer (max 255 bytes per GIF sub-block)
   const block = new Uint8Array(255);
   let blockLen = 0;
   let bitAcc = 0;
@@ -216,7 +354,6 @@ function writeLzwImageData(out: ByteBuffer, indices: Uint8Array) {
     }
   };
 
-  // Open-addressed hash table for (prefix << 8) | suffix -> code
   const HASH_SIZE = 8192;
   const HASH_MASK = HASH_SIZE - 1;
   const hashKeys = new Int32Array(HASH_SIZE).fill(-1);
@@ -273,23 +410,39 @@ function writeLzwImageData(out: ByteBuffer, indices: Uint8Array) {
     block[blockLen++] = bitAcc & 0xff;
   }
   flushBlock();
-  out.writeByte(0x00); // Block terminator
+  out.writeByte(0x00);
 }
 
 /** Encodes one or more RGBA frames into a compliant animated GIF89a byte stream. */
 export function encodeGif89a(options: EncodeGifOptions): Uint8Array {
-  const { frames, height, loopCount = 0, width } = options;
-  if (width <= 0 || height <= 0) {
-    throw new Error("GIF dimensions must be positive integers.");
+  const { frames, height, loopCount = 0, onProgress, width } = options;
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_GIF_DIMENSION ||
+    height > MAX_GIF_DIMENSION
+  ) {
+    throw new Error(
+      `GIF dimensions must be positive integers <= ${MAX_GIF_DIMENSION}.`,
+    );
   }
   if (frames.length === 0) {
     throw new Error("GIF encoding requires at least one frame.");
   }
+  if (frames.length > MAX_GIF_FRAMES) {
+    throw new Error(`GIF frame count exceeds limit of ${MAX_GIF_FRAMES}.`);
+  }
 
   const pixelCount = width * height;
-  const palette = buildGlobalPalette(frames);
-  const lut = buildRgb555Lookup(palette);
-  const out = new ByteBuffer(Math.max(32_768, pixelCount * frames.length));
+  const palette = buildAdaptivePalette(frames);
+  onProgress?.(0.12);
+
+  const lut = buildRgb555Lookup(palette, PALETTE_COLOR_SLOTS);
+  onProgress?.(0.2);
+
+  const out = new ByteBuffer(Math.max(65_536, Math.round(pixelCount * 1.5)));
 
   // Header: GIF89a
   out.writeAscii("GIF89a");
@@ -297,12 +450,11 @@ export function encodeGif89a(options: EncodeGifOptions): Uint8Array {
   // Logical Screen Descriptor
   out.writeUint16LE(width);
   out.writeUint16LE(height);
-  // Global Color Table Flag (1), Color Resolution (7 -> 8-bit), Sort (0), Size (7 -> 256 colors)
-  out.writeByte(0xf7);
-  out.writeByte(0x00); // Background color index
-  out.writeByte(0x00); // Pixel aspect ratio
+  out.writeByte(0xf7); // GCT=1, colorRes=7, sort=0, size=7 (256 colors)
+  out.writeByte(0x00);
+  out.writeByte(0x00);
 
-  // Global Color Table (256 * 3 = 768 bytes)
+  // Global Color Table (768 bytes)
   out.writeBytes(palette);
 
   // Netscape 2.0 Application Extension for looping playback
@@ -313,37 +465,94 @@ export function encodeGif89a(options: EncodeGifOptions): Uint8Array {
   out.writeUint16LE(loopCount);
   out.writeByte(0x00);
 
-  for (const frame of frames) {
+  let prevCanvas: Uint8Array | null = null;
+
+  for (let frameIdx = 0; frameIdx < frames.length; frameIdx += 1) {
+    const frame = frames[frameIdx]!;
     if (frame.rgba.length < pixelCount * 4) {
       throw new Error(
         "GIF frame RGBA buffer is smaller than width * height * 4.",
       );
     }
     const delayCentiseconds = Math.max(2, Math.round(frame.delayMs / 10));
+    const current = quantizeFrameWithDither(frame.rgba, width, height, lut);
 
-    // Graphic Control Extension
+    let left = 0;
+    let top = 0;
+    let subW = width;
+    let subH = height;
+    let useTransparency = false;
+    let subIndices: Uint8Array = current;
+
+    if (prevCanvas) {
+      let minX = width;
+      let minY = height;
+      let maxX = -1;
+      let maxY = -1;
+
+      for (let y = 0; y < height; y += 1) {
+        const rowOff = y * width;
+        for (let x = 0; x < width; x += 1) {
+          const idx = rowOff + x;
+          if (current[idx] !== prevCanvas[idx]) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      useTransparency = true;
+      if (maxX < minX || maxY < minY) {
+        // Identical frame: emit a 1x1 transparent patch to preserve timing cleanly.
+        left = 0;
+        top = 0;
+        subW = 1;
+        subH = 1;
+        subIndices = new Uint8Array([TRANSPARENT_INDEX]);
+      } else {
+        left = minX;
+        top = minY;
+        subW = maxX - minX + 1;
+        subH = maxY - minY + 1;
+        subIndices = new Uint8Array(subW * subH);
+        let cursor = 0;
+        for (let y = minY; y <= maxY; y += 1) {
+          const rowOff = y * width;
+          for (let x = minX; x <= maxX; x += 1) {
+            const p = rowOff + x;
+            const nextVal = current[p]!;
+            subIndices[cursor++] =
+              nextVal === prevCanvas[p] ? TRANSPARENT_INDEX : nextVal;
+          }
+        }
+      }
+    }
+
+    // Graphic Control Extension: disposal method 1 (do not dispose) + optional transparent index 255
     out.writeByte(0x21);
     out.writeByte(0xf9);
     out.writeByte(0x04);
-    out.writeByte(0x00); // Disposal method 0, no transparency
+    out.writeByte(useTransparency ? 0x05 : 0x04);
     out.writeUint16LE(delayCentiseconds);
-    out.writeByte(0x00); // Transparent color index
-    out.writeByte(0x00); // Block terminator
+    out.writeByte(useTransparency ? TRANSPARENT_INDEX : 0x00);
+    out.writeByte(0x00);
 
     // Image Descriptor
     out.writeByte(0x2c);
-    out.writeUint16LE(0); // Left
-    out.writeUint16LE(0); // Top
-    out.writeUint16LE(width);
-    out.writeUint16LE(height);
-    out.writeByte(0x00); // No local color table, not interlaced
+    out.writeUint16LE(left);
+    out.writeUint16LE(top);
+    out.writeUint16LE(subW);
+    out.writeUint16LE(subH);
+    out.writeByte(0x00);
 
-    // LZW-compressed pixel indices
-    const indices = quantizeFrame(frame.rgba, pixelCount, lut);
-    writeLzwImageData(out, indices);
+    writeLzwImageData(out, subIndices);
+    prevCanvas = current;
+
+    onProgress?.(0.2 + ((frameIdx + 1) / frames.length) * 0.8);
   }
 
-  // GIF Trailer
   out.writeByte(0x3b);
   return out.toUint8Array();
 }

@@ -19,8 +19,10 @@ import (
 
 const (
 	// DefaultClassifierTimeout bounds how long the local small privacy-classifier LLM may take.
-	DefaultClassifierTimeout = 800 * time.Millisecond
+	DefaultClassifierTimeout = 1500 * time.Millisecond
 	defaultMaxClassifierBody = 256 * 1024
+	// HeaderOMLXCacheStore controls whether oMLX persists KV cache blocks for a request.
+	HeaderOMLXCacheStore = "X-oMLX-Cache-Store"
 )
 
 var (
@@ -98,7 +100,24 @@ func NewLocalClassifierClient(cfg LocalClassifierConfig) (*LocalClassifierClient
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		baseTransport, ok := http.DefaultTransport.(*http.Transport)
+		var transport *http.Transport
+		if ok && baseTransport != nil {
+			transport = baseTransport.Clone()
+		} else {
+			transport = &http.Transport{}
+		}
+		// Never inherit ambient HTTP(S)_PROXY variables and re-verify every resolved IP
+		// is loopback right before dialing to prevent DNS-rebinding SSRF.
+		transport.Proxy = nil
+		transport.DialContext = newLoopbackOnlyDialContext(nil, nil)
+		client = &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" {
@@ -184,6 +203,7 @@ func (c *LocalClassifierClient) Classify(ctx context.Context, text string) ([]Fi
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderOMLXCacheStore, "off")
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -194,9 +214,12 @@ func (c *LocalClassifierClient) Classify(ctx context.Context, text string) ([]Fi
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("local classifier returned HTTP %d", resp.StatusCode)
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxClassifierBody))
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxClassifierBody+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(rawBody) > defaultMaxClassifierBody {
+		return nil, fmt.Errorf("local classifier response exceeds %d byte limit", defaultMaxClassifierBody)
 	}
 
 	var completion struct {
@@ -312,6 +335,20 @@ func (d *HybridDetector) Glossary() []GlossaryEntry {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return append([]GlossaryEntry(nil), d.glossary...)
+}
+
+// SetLocalClassifier updates the optional loopback L2 privacy classifier safely.
+func (d *HybridDetector) SetLocalClassifier(classifier LocalClassifier) {
+	d.mu.Lock()
+	d.classifier = classifier
+	d.mu.Unlock()
+}
+
+// LocalClassifier returns the currently configured L2 privacy classifier, or nil.
+func (d *HybridDetector) LocalClassifier() LocalClassifier {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.classifier
 }
 
 // Detect scans text using deterministic detectors, custom glossary entries, and
@@ -1026,6 +1063,55 @@ func isBenignPlaceholderWord(val string) bool {
 		return true
 	}
 	return false
+}
+
+func newLoopbackOnlyDialContext(
+	lookup func(ctx context.Context, host string) ([]net.IPAddr, error),
+	dial func(ctx context.Context, network, address string) (net.Conn, error),
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	if dial == nil {
+		dialer := &net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		dial = dialer.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid address %q", ErrNonLoopbackClassifier, addr)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsLoopback() {
+				return nil, fmt.Errorf("%w: resolved IP %s is not loopback", ErrNonLoopbackClassifier, ip.String())
+			}
+			return dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		addrs, err := lookup(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve loopback classifier host %q: %w", host, err)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("%w: host %q resolved to no addresses", ErrNonLoopbackClassifier, host)
+		}
+		for _, ipAddr := range addrs {
+			if ipAddr.IP == nil || !ipAddr.IP.IsLoopback() {
+				return nil, fmt.Errorf("%w: host %q resolved to non-loopback address", ErrNonLoopbackClassifier, host)
+			}
+		}
+		var lastErr error
+		for _, ipAddr := range addrs {
+			conn, dialErr := dial(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
 }
 
 func isLoopbackHost(host string) bool {

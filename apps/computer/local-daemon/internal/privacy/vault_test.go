@@ -85,3 +85,74 @@ func TestVaultConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestVaultEnforcesBoundedSessionsAndEntriesPerSessionLRU(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	vault := NewVault(VaultConfig{
+		SessionTTL:           time.Hour,
+		MaxSessions:          3,
+		MaxEntriesPerSession: 3,
+		Clock:                func() time.Time { return now },
+	})
+
+	// 1. Session cap with LRU eviction.
+	pA := vault.GetOrCreatePlaceholder("sess-1", CategoryEmail, "a@example.com")
+	vault.GetOrCreatePlaceholder("sess-2", CategoryEmail, "b@example.com")
+	vault.GetOrCreatePlaceholder("sess-3", CategoryEmail, "c@example.com")
+
+	// Touch sess-1 via Lookup so sess-2 becomes the LRU session.
+	if raw, ok := vault.Lookup("sess-1", pA); !ok || raw != "a@example.com" {
+		t.Fatalf("expected sess-1 lookup to succeed, got (%q, %v)", raw, ok)
+	}
+
+	// Adding sess-4 must evict sess-2 while keeping sess-1, sess-3, and sess-4.
+	vault.GetOrCreatePlaceholder("sess-4", CategoryEmail, "d@example.com")
+	if vault.HasSession("sess-2") {
+		t.Fatal("expected LRU session sess-2 to be evicted")
+	}
+	for _, kept := range []string{"sess-1", "sess-3", "sess-4"} {
+		if !vault.HasSession(kept) {
+			t.Fatalf("expected session %s to remain after LRU eviction", kept)
+		}
+	}
+
+	// 2. Per-session entry cap with LRU eviction and monotonic placeholder IDs.
+	e1 := vault.GetOrCreatePlaceholder("sess-cap", CategoryEmail, "one@example.com")
+	e2 := vault.GetOrCreatePlaceholder("sess-cap", CategoryEmail, "two@example.com")
+	e3 := vault.GetOrCreatePlaceholder("sess-cap", CategoryEmail, "three@example.com")
+
+	// Touch e1 so e2 becomes the oldest entry in sess-cap.
+	if got := vault.GetOrCreatePlaceholder("sess-cap", CategoryEmail, "one@example.com"); got != e1 {
+		t.Fatalf("expected deterministic reuse of %s, got %s", e1, got)
+	}
+
+	// Adding a 4th entry must evict e2 and allocate {{EMAIL_4}} (never reusing {{EMAIL_2}}).
+	e4 := vault.GetOrCreatePlaceholder("sess-cap", CategoryEmail, "four@example.com")
+	if e4 != "{{EMAIL_4}}" {
+		t.Fatalf("expected monotonic placeholder {{EMAIL_4}}, got %q", e4)
+	}
+	if _, ok := vault.Lookup("sess-cap", e2); ok {
+		t.Fatalf("expected LRU entry %s to be evicted", e2)
+	}
+	for placeholder, wantRaw := range map[string]string{
+		e1: "one@example.com",
+		e3: "three@example.com",
+		e4: "four@example.com",
+	} {
+		if raw, ok := vault.Lookup("sess-cap", placeholder); !ok || raw != wantRaw {
+			t.Fatalf("Lookup(%s) = (%q, %v), want (%q, true)", placeholder, raw, ok, wantRaw)
+		}
+	}
+	stats, ok := vault.SessionStats("sess-cap")
+	if !ok || stats.TotalEntries != 3 {
+		t.Fatalf("expected TotalEntries=3 under cap, got %+v (ok=%v)", stats, ok)
+	}
+
+	// Verify default caps are configured when zero.
+	defVault := NewVault(VaultConfig{})
+	if defVault.maxSessions != DefaultMaxSessions || defVault.maxEntriesPerSession != DefaultMaxEntriesPerSession {
+		t.Fatalf("unexpected default caps: sessions=%d entries=%d", defVault.maxSessions, defVault.maxEntriesPerSession)
+	}
+}

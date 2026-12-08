@@ -36,6 +36,13 @@ type RuntimeDiagnostic struct {
 	// Internal provenance: only an authentication probe failure may be
 	// retried without rerunning version and protocol discovery.
 	authProbeFailed bool
+	// authProbeTimedOut marks a diagnostic failure caused by an inconclusive
+	// deadline exceeded timeout rather than a definite logout or exit error.
+	authProbeTimedOut bool
+	// authProbeDegraded records that a ready Runtime retained its cached ready
+	// state across one or more inconclusive probe timeouts while retrying with
+	// exponential backoff.
+	authProbeDegraded bool
 	// searchPath is the PATH this observation searched and executable the
 	// file it probed, so the monitor can notice an install or upgrade
 	// without a full discovery (changedInstallations).
@@ -332,21 +339,23 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Runtime version could not be verified"), true
 	}
 	// A cold --version process may exhaust its attempt under startup load.
-	// Protocol/authentication still receive their own bounded phase afterward.
-	probe, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
+	// Protocol handshake and authentication each receive their own bounded
+	// phase inside the enclosing candidate walk deadline so a slow handshake
+	// does not starve the authentication probe.
 	environment := options.Environment
 	if kind == "codex" {
 		// Discovery lists models, so its home reuses a Context's catalog
 		// instead of fetching it on every refresh.
-		prepared, release, err := localworkspace.CodexProbeEnvironment(probe, environment, version, codexProbeModelsCache(options.RuntimeHomeRoot), options.TempBase)
+		prepCtx, prepCancel := context.WithTimeout(ctx, budget)
+		prepared, release, err := localworkspace.CodexProbeEnvironment(prepCtx, environment, version, codexProbeModelsCache(options.RuntimeHomeRoot), options.TempBase)
+		prepCancel()
 		if err != nil {
 			return reject("error", "RUNTIME_DIAGNOSTIC_FAILED", "Codex diagnostic home could not be prepared"), false
 		}
 		defer release()
 		environment = prepared
 	}
-	outcome := probeRuntime(probe, kind, candidate.canonical, environment, budget, probeOptions{
+	outcome := probeRuntime(ctx, kind, candidate.canonical, environment, budget, probeOptions{
 		runtimeHomeRoot:               options.RuntimeHomeRoot,
 		tempBase:                      options.TempBase,
 		skipModelCatalog:              options.SkipModelCatalog,
@@ -354,6 +363,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	})
 	observation.Status = outcome.Status
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
+	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	if outcome.Status != "ready" {
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}

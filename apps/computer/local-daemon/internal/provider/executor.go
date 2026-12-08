@@ -57,6 +57,7 @@ type OperationSpec struct {
 	WorkingDirectory     string
 	Model                string
 	DefaultModel         string
+	OfferedModels        []string
 	LocalEngine          string
 	Prompt               string
 	ResumeSessionID      string
@@ -153,6 +154,9 @@ type Executor struct {
 	// SubscriptionPool manages multi-subscription account failover and usage
 	// telemetry when configured; nil keeps single-account behavior.
 	SubscriptionPool *SubscriptionPool
+	// QuotaCooldown tracks account-level quota cooldowns for single-account
+	// subscription runtimes so burst dispatches fail fast during cooldown.
+	QuotaCooldown *QuotaCooldownTracker
 	// Now overrides time.Now for deterministic quota reset parsing in tests.
 	Now func() time.Time
 }
@@ -208,7 +212,13 @@ type Result struct {
 	// ModelLoadFailed says the Daemon could not load a local model before
 	// the Runtime started. The cause is this Computer's resources, not a
 	// provider refusing the model, so the model is not rejected.
-	ModelLoadFailed    bool
+	ModelLoadFailed bool
+	// ModelRejected says the Runtime explicitly rejected the requested model
+	// ID itself, so the Daemon can evict stale catalog entries.
+	ModelRejected bool
+	// OfferedModelsCount records the offered-model count observed by the
+	// Runtime when FailureCode is model_not_offered, if known.
+	OfferedModelsCount *int
 	NativeResume       *native.NativeResumeMeasurement
 	LastUsage          map[string]native.TokenCount
 	CompactionCount    *int64
@@ -226,6 +236,9 @@ type Result struct {
 	// QuotaLimit is populated when a subscription runtime hits quota/rate limits
 	// with no healthy failover profile remaining.
 	QuotaLimit *QuotaLimitEvent
+	// CooldownBlocked reports that the operation failed fast against an active
+	// provider quota cooldown without spawning a provider subprocess.
+	CooldownBlocked bool
 	// SubscriptionProfileID names the subscription pool profile used for this run.
 	SubscriptionProfileID string
 }
@@ -401,6 +414,45 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if spec.OperationKind == "run.start" && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
 		return e.startWithSubscriptionPool(ctx, spec, emit)
 	}
+	if spec.OperationKind == "run.start" && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
+		scopeKey := quotaCooldownScopeKey(spec)
+		if active, cooling := e.QuotaCooldown.Active(scopeKey); cooling {
+			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
+			if shouldLog {
+				logger := e.Logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
+				logger.Warn("runner.quota_cooldown.active",
+					"provider", spec.Provider,
+					"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
+					"retry_after_seconds", retryAfterSec,
+					"blocked_count", blockedCount,
+				)
+			}
+			reason := FormatQuotaWaitReason(spec.Provider, active.ResetsAt)
+			resultCh := make(chan Result, 1)
+			execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
+			execution.markReady()
+			resultCh <- Result{
+				Status:          "failed",
+				FailureCode:     "rate_limited",
+				Error:           reason,
+				PublicDetail:    reason,
+				CooldownBlocked: true,
+				QuotaLimit: &QuotaLimitEvent{
+					Runtime:           spec.Provider,
+					ResetsAt:          active.ResetsAt,
+					ParsedResetTime:   active.ParsedResetTime,
+					RawMessage:        reason,
+					FallbackAvailable: false,
+				},
+			}
+			close(resultCh)
+			return execution, nil
+		}
+	}
 	return e.startSingle(ctx, spec, emit)
 }
 
@@ -417,10 +469,11 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 		if earliest, hasReset := e.SubscriptionPool.EarliestReset(spec.Provider); hasReset {
 			reason := FormatQuotaWaitReason(spec.Provider, *earliest)
 			resultCh <- Result{
-				Status:       "failed",
-				FailureCode:  "rate_limited",
-				Error:        reason,
-				PublicDetail: reason,
+				Status:          "failed",
+				FailureCode:     "rate_limited",
+				Error:           reason,
+				PublicDetail:    reason,
+				CooldownBlocked: true,
 				QuotaLimit: &QuotaLimitEvent{
 					Runtime:           spec.Provider,
 					ResetsAt:          *earliest,
@@ -501,7 +554,7 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 				event.ProfileID = currentProfile.ID
 				isQuota = true
 			} else {
-				event, isQuota = ClassifyQuotaLimit(spec.Provider, currentProfile.ID, rawErr, result.Diagnostics, e.currentTime())
+				event, isQuota = classifyQuotaFailure(spec.Provider, currentProfile.ID, result, e.currentTime())
 			}
 			if isQuota {
 				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimited(currentProfile.ID, event.ResetsAt, event.RawMessage)
@@ -756,6 +809,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	var codexConfigArgs []string
 	var codexConfigDigest string
+	var codexModelProvider string
 	// A resident process serves only the Skills the Daemon delivered to it.
 	residentSkillDigest := spec.ContextSkillDigest
 	var codexHook *permission.CodexHook
@@ -767,6 +821,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			codexConfigArgs = slices.Clone(runtimeHome.ConfigArgs)
 			codexConfigArgs = append(codexConfigArgs, localworkspace.CodexContextCLIArgs(environment)...)
 			codexConfigDigest = runtimeHome.ConfigDigest
+			codexModelProvider = runtimeHome.ModelProvider
 			skills := sha256.Sum256([]byte(runtimeHome.SkillDigest + "\x00" + spec.ContextSkillDigest))
 			residentSkillDigest = hex.EncodeToString(skills[:])
 			mcpConfig, capabilityErr = codexDirectLocalTools(mcpConfig, spec.TrustedLocalMCPTools)
@@ -849,6 +904,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		ComputerVersion:     spec.DaemonVersion,
 		CodexConfigArgs:     codexConfigArgs,
 		CodexConfigDigest:   codexConfigDigest,
+		CodexModelProvider:  codexModelProvider,
 		PiConfigDigest:      piConfigDigest,
 		ResidentSkillDigest: residentSkillDigest,
 		LocalEngine:         spec.LocalEngine,
@@ -951,6 +1007,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			SharedTaskLink:        permission.CodexTaskLink{Path: spec.SharedTask.WritableTaskLink, Target: spec.SharedTask.WritableTaskRoot},
 			Model:                 spec.Model,
 			DefaultModel:          spec.DefaultModel,
+			OfferedModels:         slices.Clone(spec.OfferedModels),
 			PrepareOnly:           spec.OperationKind == operationMCPPrepareKind || spec.OperationKind == operationProviderPrepareKind,
 			WarmMCP:               spec.OperationKind == operationMCPPrepareKind,
 			MCPReady:              spec.MCPReady,
@@ -1022,10 +1079,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		emittedResponseText := false
+		nativeRunStarted := spec.OperationKind == "run.start" && (spec.Provider == "codex" || spec.Provider == "claude" || spec.Provider == "pi" || spec.Provider == "antigravity")
 		projection := eventProjection{
 			operationID:            spec.TaskID,
 			canYield:               spec.OperationKind == "run.start",
 			supportsBackgroundWait: spec.SupportsBackgroundWait,
+			requireRunStarted:      nativeRunStarted,
 		}
 		emitProjected := func(events []any) {
 			for _, projected := range events {
@@ -1119,7 +1178,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			return
 		}
 		if executionFailure != "" {
-			finish(Result{Status: "failed", Error: executionFailure, CleanupUnconfirmed: providerResult.ExitUnconfirmed})
+			finish(Result{
+				Status:             "failed",
+				Error:              executionFailure,
+				CleanupConfirmed:   providerResult.ExitConfirmed,
+				CleanupUnconfirmed: providerResult.ExitUnconfirmed,
+			})
 			return
 		}
 		// The Agent Service takes the stream's last text message as the reply and
@@ -1141,9 +1205,26 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				}
 			}
 		}
+		if spec.OperationKind == "run.start" {
+			// Best-effort presentation cleanup: never discard ExitConfirmed or
+			// overwrite the native Result if the event ledger is full or ctx is
+			// already canceled during preemption.
+			for _, projected := range projection.finishPendingRetry(providerResult.Status) {
+				payload, marshalErr := json.Marshal(projected)
+				if marshalErr != nil {
+					logger.Warn("runtime.operation.retry_close_marshal_failed", "operation_id", spec.TaskID, "error", marshalErr)
+					continue
+				}
+				if emitErr := emit(ctx, protocol.Event{Type: protocol.EventOperationEvent, SentAt: time.Now().UTC(), Payload: payload}); emitErr != nil {
+					logger.Warn("runtime.operation.retry_close_emit_failed", "operation_id", spec.TaskID, "error", emitErr)
+				}
+			}
+		}
 		result := Result{
 			Diagnostics:        providerResult.Diagnostics,
 			FailureCode:        providerResult.FailureCode,
+			ModelRejected:      providerResult.ModelRejected,
+			OfferedModelsCount: providerResult.OfferedModelsCount,
 			CleanupConfirmed:   providerResult.ExitConfirmed,
 			CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			Status:             providerResult.Status,
@@ -1158,12 +1239,33 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			TurnID:             providerResult.TurnID,
 			PreparedParked:     providerResult.Parked,
 		}
-		if result.Status != "completed" && spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
-			if event, isQuota := ClassifyQuotaLimit(spec.Provider, "", firstNonEmpty(result.PublicDetail, result.Error), result.Diagnostics, e.currentTime()); isQuota {
+		if spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
+			useSingleAccountCooldown := e.QuotaCooldown != nil && (e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider))
+			if result.Status == "completed" {
+				if useSingleAccountCooldown {
+					e.QuotaCooldown.Clear(quotaCooldownScopeKey(spec))
+				}
+			} else if event, isQuota := classifyQuotaFailure(spec.Provider, "", result, e.currentTime()); isQuota {
 				result.FailureCode = "rate_limited"
 				result.QuotaLimit = &event
 				if strings.TrimSpace(result.PublicDetail) == "" {
 					result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
+				}
+				if useSingleAccountCooldown {
+					scopeKey := quotaCooldownScopeKey(spec)
+					if entered, active := e.QuotaCooldown.Record(scopeKey, event); entered {
+						logger := e.Logger
+						if logger == nil {
+							logger = slog.Default()
+						}
+						retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
+						logger.Warn("runner.quota_cooldown.entered",
+							"provider", spec.Provider,
+							"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
+							"retry_after_seconds", retryAfterSec,
+							"parsed_reset_time", active.ParsedResetTime,
+						)
+					}
 				}
 			}
 		}

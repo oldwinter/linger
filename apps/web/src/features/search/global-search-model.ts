@@ -510,6 +510,7 @@ export function resultTarget(
           0,
           MESSAGE_PREVIEW_LENGTH,
         ),
+        ...(room.archived_at ? { archived: true } : {}),
       };
     }
     case "document": {
@@ -572,6 +573,7 @@ export function resultTarget(
           ? threadPath(tenantId, room.parent_room_id!, room.root_message_id!)
           : roomChatPath(tenantId, room.id),
         roomKind: room.kind === "thread" ? "thread" : "room",
+        ...(room.archived_at ? { archived: true } : {}),
         ...(room.description ? { description: room.description } : {}),
         ...(parentName ? { parentName } : {}),
         ...(room.member_preview?.length

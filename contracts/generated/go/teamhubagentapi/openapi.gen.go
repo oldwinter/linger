@@ -2360,6 +2360,51 @@ func (e WebhookWhereOp) Valid() bool {
 	}
 }
 
+// Defines values for WikiSyncLinkFormat.
+const (
+	WikiSyncLinkFormatMarkdown WikiSyncLinkFormat = "markdown"
+	WikiSyncLinkFormatObsidian WikiSyncLinkFormat = "obsidian"
+)
+
+// Valid indicates whether the value is a known member of the WikiSyncLinkFormat enum.
+func (e WikiSyncLinkFormat) Valid() bool {
+	switch e {
+	case WikiSyncLinkFormatMarkdown:
+		return true
+	case WikiSyncLinkFormatObsidian:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiSyncPullOutcomeStatus.
+const (
+	WikiSyncPullOutcomeStatusApplied   WikiSyncPullOutcomeStatus = "applied"
+	WikiSyncPullOutcomeStatusConflict  WikiSyncPullOutcomeStatus = "conflict"
+	WikiSyncPullOutcomeStatusDryRun    WikiSyncPullOutcomeStatus = "dry_run"
+	WikiSyncPullOutcomeStatusRejected  WikiSyncPullOutcomeStatus = "rejected"
+	WikiSyncPullOutcomeStatusUnchanged WikiSyncPullOutcomeStatus = "unchanged"
+)
+
+// Valid indicates whether the value is a known member of the WikiSyncPullOutcomeStatus enum.
+func (e WikiSyncPullOutcomeStatus) Valid() bool {
+	switch e {
+	case WikiSyncPullOutcomeStatusApplied:
+		return true
+	case WikiSyncPullOutcomeStatusConflict:
+		return true
+	case WikiSyncPullOutcomeStatusDryRun:
+		return true
+	case WikiSyncPullOutcomeStatusRejected:
+		return true
+	case WikiSyncPullOutcomeStatusUnchanged:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WorkItemExternalLinkKind.
 const (
 	HerdrTerminal WorkItemExternalLinkKind = "herdr_terminal"
@@ -2485,16 +2530,16 @@ func (e RequestAgentComputerPermissions200JSONResponseBodyStatus) Valid() bool {
 
 // Defines values for PublicReplaceAgentCLIDocumentBodyParamsFormat.
 const (
-	PublicReplaceAgentCLIDocumentBodyParamsFormatBlocks PublicReplaceAgentCLIDocumentBodyParamsFormat = "blocks"
-	PublicReplaceAgentCLIDocumentBodyParamsFormatHtml   PublicReplaceAgentCLIDocumentBodyParamsFormat = "html"
+	Blocks PublicReplaceAgentCLIDocumentBodyParamsFormat = "blocks"
+	Html   PublicReplaceAgentCLIDocumentBodyParamsFormat = "html"
 )
 
 // Valid indicates whether the value is a known member of the PublicReplaceAgentCLIDocumentBodyParamsFormat enum.
 func (e PublicReplaceAgentCLIDocumentBodyParamsFormat) Valid() bool {
 	switch e {
-	case PublicReplaceAgentCLIDocumentBodyParamsFormatBlocks:
+	case Blocks:
 		return true
-	case PublicReplaceAgentCLIDocumentBodyParamsFormatHtml:
+	case Html:
 		return true
 	default:
 		return false
@@ -3802,16 +3847,18 @@ type AgentPackageImportedAgent struct {
 
 // AgentPackageManifestSummary defines model for AgentPackageManifestSummary.
 type AgentPackageManifestSummary struct {
-	AvatarKey       *string  `json:"avatar_key,omitempty"`
-	Description     string   `json:"description"`
-	HasMemory       bool     `json:"has_memory"`
-	McpServersCount int      `json:"mcp_servers_count"`
-	MemoryFiles     []string `json:"memory_files"`
-	Name            string   `json:"name"`
-	PackageKind     string   `json:"package_kind"`
-	SchedulesCount  int      `json:"schedules_count"`
-	SchemaVersion   string   `json:"schema_version"`
-	Skills          []string `json:"skills"`
+	AvatarKey       *string   `json:"avatar_key,omitempty"`
+	DemoPrompts     *[]string `json:"demo_prompts,omitempty"`
+	Description     string    `json:"description"`
+	HasMemory       bool      `json:"has_memory"`
+	McpServersCount int       `json:"mcp_servers_count"`
+	MemoryFiles     []string  `json:"memory_files"`
+	Name            string    `json:"name"`
+	PackageKind     string    `json:"package_kind"`
+	SchedulesCount  int       `json:"schedules_count"`
+	SchemaVersion   string    `json:"schema_version"`
+	Skills          []string  `json:"skills"`
+	Tagline         *string   `json:"tagline,omitempty"`
 }
 
 // AgentPackagePlanItem defines model for AgentPackagePlanItem.
@@ -5840,6 +5887,148 @@ type WebhookWhereRule struct {
 	Values *[]interface{} `json:"values,omitempty"`
 }
 
+// WikiGardenBlockedResponse defines model for WikiGardenBlockedResponse.
+type WikiGardenBlockedResponse struct {
+	// Blocked Always true when secret scanning blocks public Knowledge Garden export.
+	Blocked  bool                        `json:"blocked"`
+	Code     string                      `json:"code"`
+	Findings []AgentPackageSecretFinding `json:"findings"`
+	Message  string                      `json:"message"`
+}
+
+// WikiGardenExportPage defines model for WikiGardenExportPage.
+type WikiGardenExportPage struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId        Id                    `json:"document_id"`
+	OriginalMarkdown  string                `json:"original_markdown"`
+	PageKey           string                `json:"page_key"`
+	Redactions        []WikiGardenRedaction `json:"redactions"`
+	SanitizedMarkdown string                `json:"sanitized_markdown"`
+	Slug              string                `json:"slug"`
+	Title             string                `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiGardenExportRequest defines model for WikiGardenExportRequest.
+type WikiGardenExportRequest struct {
+	AnonymizeContacts *bool `json:"anonymize_contacts,omitempty"`
+
+	// Collection Optional Wiki collection filter when exporting multiple pages.
+	Collection *string `json:"collection,omitempty"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId         *Id   `json:"document_id,omitempty"`
+	IncludeFrontmatter *bool `json:"include_frontmatter,omitempty"`
+
+	// LinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+	LinkFormat *WikiSyncLinkFormat `json:"link_format,omitempty"`
+
+	// PageKey Optional Wiki page key (for example topics/architecture.md) to sanitize and export.
+	PageKey *string `json:"page_key,omitempty"`
+}
+
+// WikiGardenExportResponse defines model for WikiGardenExportResponse.
+type WikiGardenExportResponse struct {
+	// Blocked Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true.
+	Blocked bool                   `json:"blocked"`
+	Pages   []WikiGardenExportPage `json:"pages"`
+}
+
+// WikiGardenRedaction defines model for WikiGardenRedaction.
+type WikiGardenRedaction struct {
+	Count       int    `json:"count"`
+	Description string `json:"description"`
+	Kind        string `json:"kind"`
+}
+
+// WikiSyncExportPage defines model for WikiSyncExportPage.
+type WikiSyncExportPage struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id     `json:"document_id"`
+	Markdown   string `json:"markdown"`
+	PageKey    string `json:"page_key"`
+	Sha256     string `json:"sha256"`
+	SizeBytes  int64  `json:"size_bytes"`
+	Title      string `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+
+	// VersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	VersionId Id `json:"version_id"`
+}
+
+// WikiSyncExportRequest defines model for WikiSyncExportRequest.
+type WikiSyncExportRequest struct {
+	// Collection Optional Wiki collection prefix filter (for example projects or topics).
+	Collection *string `json:"collection,omitempty"`
+
+	// PageKeys Optional explicit list of Wiki page keys to export.
+	PageKeys *[]string `json:"page_keys,omitempty"`
+}
+
+// WikiSyncExportResponse defines model for WikiSyncExportResponse.
+type WikiSyncExportResponse struct {
+	Pages []WikiSyncExportPage `json:"pages"`
+
+	// PublishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PublishedAt    Timestamp `json:"published_at"`
+	WikiRevisionId string    `json:"wiki_revision_id"`
+}
+
+// WikiSyncLinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+type WikiSyncLinkFormat string
+
+// WikiSyncPullEdit defines model for WikiSyncPullEdit.
+type WikiSyncPullEdit struct {
+	// BaseSha256 Remote content SHA-256 recorded when this local file was last synced.
+	BaseSha256 *string `json:"base_sha256,omitempty"`
+
+	// BaseVersionId Remote version ID recorded when this local file was last synced.
+	BaseVersionId *string `json:"base_version_id,omitempty"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId  *Id     `json:"document_id,omitempty"`
+	LocalSha256 string  `json:"local_sha256"`
+	Markdown    string  `json:"markdown"`
+	PageKey     string  `json:"page_key"`
+	Summary     *string `json:"summary,omitempty"`
+	Title       *string `json:"title,omitempty"`
+}
+
+// WikiSyncPullOutcomeStatus defines model for WikiSyncPullOutcomeStatus.
+type WikiSyncPullOutcomeStatus string
+
+// WikiSyncPullRequest defines model for WikiSyncPullRequest.
+type WikiSyncPullRequest struct {
+	// DryRun Validate edits and detect conflicts without writing source correction documents.
+	DryRun *bool              `json:"dry_run,omitempty"`
+	Edits  []WikiSyncPullEdit `json:"edits"`
+}
+
+// WikiSyncPullResponse defines model for WikiSyncPullResponse.
+type WikiSyncPullResponse struct {
+	DryRun  bool                     `json:"dry_run"`
+	Results []WikiSyncPullResultItem `json:"results"`
+}
+
+// WikiSyncPullResultItem defines model for WikiSyncPullResultItem.
+type WikiSyncPullResultItem struct {
+	// CorrectionDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CorrectionDocumentId *Id                       `json:"correction_document_id,omitempty"`
+	Message              string                    `json:"message"`
+	PageKey              string                    `json:"page_key"`
+	RemoteSha256         *string                   `json:"remote_sha256,omitempty"`
+	RemoteVersionId      *string                   `json:"remote_version_id,omitempty"`
+	Status               WikiSyncPullOutcomeStatus `json:"status"`
+}
+
 // WorkItemExternalLink defines model for WorkItemExternalLink.
 type WorkItemExternalLink struct {
 	Kind  WorkItemExternalLinkKind `json:"kind"`
@@ -6398,6 +6587,15 @@ type RotateAgentWebhookSecretJSONRequestBody = AgentWebhookIdRequest
 
 // UpdateAgentWebhookJSONRequestBody defines body for UpdateAgentWebhook for application/json ContentType.
 type UpdateAgentWebhookJSONRequestBody = AgentWebhookUpdateRequest
+
+// ExportAgentWikiGardenJSONRequestBody defines body for ExportAgentWikiGarden for application/json ContentType.
+type ExportAgentWikiGardenJSONRequestBody = WikiGardenExportRequest
+
+// ExportAgentWikiPagesJSONRequestBody defines body for ExportAgentWikiPages for application/json ContentType.
+type ExportAgentWikiPagesJSONRequestBody = WikiSyncExportRequest
+
+// PullAgentWikiCorrectionsJSONRequestBody defines body for PullAgentWikiCorrections for application/json ContentType.
+type PullAgentWikiCorrectionsJSONRequestBody = WikiSyncPullRequest
 
 // AsAgentTextMessageSegment returns the union data inside the AgentCreationMessageSegment as a AgentTextMessageSegment
 func (t AgentCreationMessageSegment) AsAgentTextMessageSegment() (AgentTextMessageSegment, error) {

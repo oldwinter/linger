@@ -1,13 +1,31 @@
-import { useSyncExternalStore } from "react";
+import {
+  AlertCircleIcon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  CheckmarkCircle02Icon,
+  InformationCircleIcon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
+import { useId, useState, useSyncExternalStore } from "react";
+import { Link } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { HeaderAlertNotice } from "@/components/ui/header-alert-notice";
-import type { Message } from "@/i18n/messages";
-import { useT } from "@/i18n/use-translation";
-
+import { Icon } from "@/components/ui/icon";
 import type {
-  WikiRefreshFailureReason,
-  WikiRefreshStatus,
+  TeamHubPersonalWikiDispatchFailureReason,
+  TeamHubPersonalWikiSourceRejectionReason,
+} from "@/features/teamhub/teamhub-types";
+import { formatLocale } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
+import { useT, useTranslation } from "@/i18n/use-translation";
+
+import {
+  useRequestWikiRefresh,
+  type WikiRefreshFailureReason,
+  type WikiRefreshStatus,
 } from "./wiki-refresh";
+import { wikiRefreshOutcomeMessage } from "./wiki-refresh-button";
 import {
   dismissWikiRefreshFailure,
   readDismissedWikiRefreshFailure,
@@ -26,10 +44,53 @@ const actionableFailureMessages: Record<
   runtime_unavailable: m.updatePausedRuntimeUnavailable,
 };
 
+const diagnosticErrorMessages: Record<
+  TeamHubPersonalWikiDispatchFailureReason,
+  Message<string>
+> = {
+  candidate_invalid: m.diagErrorCandidateInvalid,
+  candidate_unavailable: m.diagErrorCandidateUnavailable,
+  computer_offline: m.updatePausedComputerOffline,
+  object_mismatch: m.diagErrorObjectMismatch,
+  object_unavailable: m.diagErrorObjectUnavailable,
+  runtime_auth_required: m.updatePausedSignIn,
+  runtime_incompatible: m.updatePausedIncompatible,
+  runtime_unavailable: m.updatePausedRuntimeUnavailable,
+  settlement_unavailable: m.diagErrorSettlementUnavailable,
+};
+
+const rejectionReasonMessages: Record<
+  TeamHubPersonalWikiSourceRejectionReason,
+  Message<string>
+> = {
+  import_pending: m.diagRejectImportPending,
+  no_text: m.diagRejectNoText,
+  scanned: m.diagRejectScanned,
+  text_pending: m.diagRejectTextPending,
+  too_large: m.diagRejectTooLarge,
+  unreadable: m.diagRejectUnreadable,
+  unsupported_type: m.diagRejectUnsupportedType,
+};
+
 function isActionableReason(
-  reason: WikiRefreshFailureReason | undefined,
+  reason: string | undefined,
 ): reason is WikiRefreshFailureReason {
   return Boolean(reason && Object.hasOwn(actionableFailureMessages, reason));
+}
+
+function formatDiagnosticTime(
+  value: string | undefined,
+  locale: string,
+): string | null {
+  if (!value) return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.valueOf())) return null;
+  return new Intl.DateTimeFormat(locale, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(parsed);
 }
 
 interface WikiRefreshBannerProps extends Pick<WikiRefreshStatus, "refreshing"> {
@@ -113,5 +174,390 @@ export function WikiRefreshFailureNotice({
       onDismiss={() => dismissWikiRefreshFailure(tenantId, signature)}
       text={text}
     />
+  );
+}
+
+interface WikiRefreshDiagnosticsBarProps extends Pick<
+  WikiRefreshStatus,
+  "diagnostics" | "failed" | "failureReason" | "refreshing"
+> {
+  tenantId: string;
+}
+
+/**
+ * Compact refresh observability bar and expandable diagnostics drawer on the
+ * Wiki tab. Unlike the header failure popover, it surfaces every failure code
+ * (including generation/candidate errors) even when an older Wiki is already
+ * published, along with pending, deferred, and excluded source details.
+ */
+export function WikiRefreshDiagnosticsBar({
+  diagnostics,
+  failed,
+  failureReason,
+  refreshing,
+  tenantId,
+}: WikiRefreshDiagnosticsBarProps) {
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const [expanded, setExpanded] = useState(false);
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const drawerId = useId();
+  const request = useRequestWikiRefresh(tenantId);
+
+  if (!diagnostics && !failed) return null;
+
+  const latest = diagnostics?.latest_refresh;
+  const sources = diagnostics?.sources;
+  const collections = diagnostics?.collections;
+  const errorCode = latest?.error_code ?? failureReason;
+  const isConflicted = latest?.status === "conflicted";
+  const hasFailure =
+    !refreshing && (failed || latest?.status === "failed" || isConflicted);
+  const hasAttention =
+    hasFailure ||
+    Boolean(
+      sources &&
+      (sources.pending_count > 0 ||
+        sources.deferred_count > 0 ||
+        sources.excluded_count > 0),
+    );
+
+  const lastSucceededLabel = formatDiagnosticTime(
+    diagnostics?.last_succeeded_at,
+    locale,
+  );
+  const lastFailedLabel = formatDiagnosticTime(
+    diagnostics?.last_failed_at ??
+      (hasFailure ? latest?.updated_at : undefined),
+    locale,
+  );
+
+  const errorMessage = isConflicted
+    ? t(m.diagErrorConflicted)
+    : errorCode && Object.hasOwn(diagnosticErrorMessages, errorCode)
+      ? t(diagnosticErrorMessages[errorCode])
+      : t(m.updatePaused);
+
+  const summaryText = refreshing
+    ? t(m.diagStatusRefreshing)
+    : hasFailure
+      ? errorMessage
+      : lastSucceededLabel
+        ? t(m.diagLastUpdated, { time: lastSucceededLabel })
+        : t(m.diagNeverPublished);
+
+  const toneClasses = hasFailure
+    ? "border-destructive/30 bg-destructive/5"
+    : hasAttention
+      ? "border-app-border-strong bg-muted/40"
+      : "border-app-border bg-muted/25";
+
+  const statusIcon = hasFailure
+    ? AlertCircleIcon
+    : hasAttention || refreshing
+      ? InformationCircleIcon
+      : CheckmarkCircle02Icon;
+
+  const statusIconClass = hasFailure
+    ? "shrink-0 text-destructive"
+    : "shrink-0 text-muted-foreground";
+
+  const triggerFullRetry = () => {
+    setActiveDocId(null);
+    request.mutate(undefined);
+  };
+
+  const triggerDocumentRefresh = (documentId: string) => {
+    setActiveDocId(documentId);
+    request.mutate({ documentIds: [documentId] });
+  };
+
+  const actionFeedback = request.error
+    ? request.error.message || t(m.refreshCouldNotStart)
+    : request.isPending
+      ? null
+      : request.data
+        ? t(
+            activeDocId && request.data.outcome === "no_sources"
+              ? m.targetedRefreshNoSources
+              : wikiRefreshOutcomeMessage[request.data.outcome],
+          )
+        : null;
+
+  return (
+    <section
+      aria-label={t(m.diagRegionLabel)}
+      className={`mb-5 rounded-xl border px-3.5 py-2.5 text-xs ${toneClasses}`}
+    >
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div
+          className="flex min-w-0 flex-1 items-center gap-2 text-foreground"
+          data-status={refreshing ? "refreshing" : hasFailure ? "failed" : "ok"}
+        >
+          <Icon className={statusIconClass} icon={statusIcon} size={15} />
+          <span className="min-w-0 truncate font-medium">{summaryText}</span>
+        </div>
+
+        {sources ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+            <span className="rounded-full bg-background/80 px-2 py-0.5 border border-border/60">
+              {t(m.diagSyncedBadge, { count: sources.published_count })}
+            </span>
+            {sources.pending_count > 0 ? (
+              <span className="rounded-full bg-background px-2 py-0.5 font-medium text-foreground border border-border">
+                {t(m.diagPendingBadge, { count: sources.pending_count })}
+              </span>
+            ) : null}
+            {sources.deferred_count > 0 ? (
+              <span className="rounded-full bg-background px-2 py-0.5 font-medium text-foreground border border-border">
+                {t(m.diagDeferredBadge, { count: sources.deferred_count })}
+              </span>
+            ) : null}
+            {sources.excluded_count > 0 ? (
+              <span className="rounded-full bg-background/80 px-2 py-0.5 border border-border/60">
+                {t(m.diagExcludedBadge, { count: sources.excluded_count })}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {hasFailure && !refreshing ? (
+            <Button
+              disabled={refreshing}
+              loading={request.isPending && activeDocId === null}
+              onClick={triggerFullRetry}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon className="shrink-0" icon={RefreshIcon} size={12} />
+              {t(m.diagRetryRefresh)}
+            </Button>
+          ) : null}
+          <button
+            aria-controls={drawerId}
+            aria-expanded={expanded}
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setExpanded((previous) => !previous)}
+            type="button"
+          >
+            <Icon
+              className="shrink-0"
+              icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
+              size={13}
+            />
+            {expanded ? t(m.diagHideDetails) : t(m.diagShowDetails)}
+          </button>
+        </div>
+      </div>
+
+      {actionFeedback ? (
+        <p
+          className="mt-2 text-xs text-muted-foreground"
+          role={request.error ? "alert" : "status"}
+        >
+          {actionFeedback}
+        </p>
+      ) : null}
+
+      {expanded ? (
+        <div
+          className="mt-3 space-y-3 border-t border-border/70 pt-3 text-xs text-muted-foreground"
+          id={drawerId}
+        >
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 tabular-nums">
+            <span>
+              <strong className="font-medium text-foreground">
+                {t(m.diagLastSucceededLabel)}
+              </strong>{" "}
+              {lastSucceededLabel ?? t(m.diagNone)}
+            </span>
+            {lastFailedLabel ? (
+              <span>
+                <strong className="font-medium text-foreground">
+                  {t(m.diagLastFailedLabel)}
+                </strong>{" "}
+                {lastFailedLabel}
+              </span>
+            ) : null}
+            {errorCode ? (
+              <span>
+                <strong className="font-medium text-foreground">
+                  {t(m.diagErrorCodeLabel)}
+                </strong>{" "}
+                <code className="rounded bg-background/90 px-1.5 py-0.5 text-[11px] text-foreground">
+                  {errorCode}
+                </code>
+              </span>
+            ) : null}
+            {latest?.sources_deferred ? (
+              <span>{t(m.diagBatchDeferredHint)}</span>
+            ) : null}
+            {latest?.followup_requested ? (
+              <span>{t(m.diagFollowupQueuedHint)}</span>
+            ) : null}
+            {isActionableReason(errorCode) ? (
+              <Link
+                className="font-medium text-foreground underline underline-offset-2 hover:opacity-80"
+                to={`/t/${encodeURIComponent(tenantId)}/settings/computers`}
+              >
+                {t(m.openComputerSettings)}
+              </Link>
+            ) : null}
+          </div>
+
+          {sources ? (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              {(
+                [
+                  [m.diagMetricUsable, sources.usable_count],
+                  [m.diagMetricPublished, sources.published_count],
+                  [m.diagMetricPending, sources.pending_count],
+                  [m.diagMetricDeferred, sources.deferred_count],
+                  [m.diagMetricExcluded, sources.excluded_count],
+                ] as const
+              ).map(([labelMsg, value]) => (
+                <div
+                  className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-1.5"
+                  key={labelMsg.id}
+                >
+                  <div className="text-[11px] text-muted-foreground">
+                    {t(labelMsg)}
+                  </div>
+                  <div className="text-sm font-semibold text-foreground tabular-nums">
+                    {value}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {collections ? (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
+              <span className="font-medium text-foreground">
+                {t(m.diagCollectionsLabel)}
+              </span>
+              <span>
+                {t(m.projects)}: {collections.projects}
+              </span>
+              <span>
+                {t(m.topics)}: {collections.topics}
+              </span>
+              <span>
+                {t(m.people)}: {collections.contacts}
+              </span>
+              <span>
+                {t(m.companies)}: {collections.clients}
+              </span>
+              <span>
+                {t(m.diagSessionsLabel)}: {collections.sessions}
+              </span>
+            </div>
+          ) : null}
+
+          {sources && sources.deferred_samples.length > 0 ? (
+            <div className="space-y-1.5">
+              <h3 className="text-[11px] font-semibold tracking-wide text-foreground uppercase">
+                {t(m.diagPendingListTitle, {
+                  shown: sources.deferred_samples.length,
+                  total: Math.max(
+                    sources.pending_count,
+                    sources.deferred_count,
+                    sources.deferred_samples.length,
+                  ),
+                })}
+              </h3>
+              <ul className="space-y-1">
+                {sources.deferred_samples.map((sample) => (
+                  <li
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/50 bg-background/70 px-2.5 py-1.5"
+                    key={`${sample.source_kind}:${sample.source_id}`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <span className="truncate font-medium text-foreground">
+                        {sample.title}
+                      </span>
+                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        {sample.source_kind === "session"
+                          ? t(m.diagSourceKindSession)
+                          : t(m.diagSourceKindDocument)}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-muted-foreground">
+                        {sample.status === "unsettled"
+                          ? t(m.diagSourceStatusUnsettled, {
+                              tries: sample.tries,
+                            })
+                          : t(m.diagSourceStatusPending)}
+                      </span>
+                    </div>
+                    {sample.source_kind === "document" ? (
+                      <button
+                        aria-label={t(m.diagRefreshSourceAria, {
+                          title: sample.title,
+                        })}
+                        className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover disabled:cursor-not-allowed disabled:opacity-50"
+                        disabled={refreshing || request.isPending}
+                        onClick={() => triggerDocumentRefresh(sample.source_id)}
+                        type="button"
+                      >
+                        <Icon icon={RefreshIcon} size={11} />
+                        {t(m.diagRefreshSource)}
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {sources && sources.excluded_samples.length > 0 ? (
+            <div className="space-y-1.5">
+              <h3 className="text-[11px] font-semibold tracking-wide text-foreground uppercase">
+                {t(m.diagExcludedListTitle, {
+                  shown: sources.excluded_samples.length,
+                  total: Math.max(
+                    sources.excluded_count,
+                    sources.excluded_samples.length,
+                  ),
+                })}
+              </h3>
+              <ul className="space-y-1">
+                {sources.excluded_samples.map((sample) => (
+                  <li
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/50 bg-background/70 px-2.5 py-1.5"
+                    key={sample.document_id}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <span className="truncate font-medium text-foreground">
+                        {sample.title}
+                      </span>
+                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        {sample.source === "my_pages"
+                          ? t(m.diagOriginMyPages)
+                          : sample.source}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-[11px] text-muted-foreground">
+                      {Object.hasOwn(rejectionReasonMessages, sample.reason)
+                        ? t(rejectionReasonMessages[sample.reason])
+                        : sample.reason}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {sources &&
+          sources.deferred_samples.length === 0 &&
+          sources.excluded_samples.length === 0 &&
+          !hasFailure ? (
+            <p className="text-xs text-muted-foreground">
+              {t(m.diagAllSourcesClean)}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
   );
 }

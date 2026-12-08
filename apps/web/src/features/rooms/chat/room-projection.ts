@@ -206,11 +206,15 @@ async function projectEvent(
       });
       return;
     case "room.created":
-    case "room.updated":
+    case "room.updated": {
+      const previousRoom = queryClient.getQueryData<TeamHubRoom>(
+        roomQueryKey(tenantId, roomId),
+      );
       queryClient.setQueryData<TeamHubRoom>(
         roomQueryKey(tenantId, roomId),
         (current) => ({
           ...payload.room,
+          archived_at: payload.room.archived_at,
           participation: current?.participation,
         }),
       );
@@ -220,15 +224,38 @@ async function projectEvent(
           current
             ? {
                 ...current,
-                items: current.items.map((room) =>
-                  room.id === payload.room.id
-                    ? { ...room, ...payload.room }
-                    : room,
-                ),
+                items: current.items.map((room) => {
+                  if (room.id === payload.room.id) {
+                    return {
+                      ...room,
+                      ...payload.room,
+                      archived_at: payload.room.archived_at,
+                      ...(payload.room.archived_at
+                        ? { unread_mention_count: 0, unread_message_count: 0 }
+                        : {}),
+                    };
+                  }
+                  if (room.parent_room_id === payload.room.id) {
+                    return {
+                      ...room,
+                      archived_at: payload.room.archived_at,
+                      ...(payload.room.archived_at
+                        ? { unread_mention_count: 0, unread_message_count: 0 }
+                        : {}),
+                    };
+                  }
+                  return room;
+                }),
               }
             : current,
       );
+      if (previousRoom?.archived_at !== payload.room.archived_at) {
+        await refreshQueriesInBackground(queryClient, {
+          queryKey: roomRoutinesQueryKey(tenantId, roomId),
+        });
+      }
       return;
+    }
     case "room.deleted":
       await access.onRoomAccessInvalidated?.();
       return;

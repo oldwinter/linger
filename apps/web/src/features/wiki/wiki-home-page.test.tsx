@@ -80,7 +80,11 @@ it("waits with the page Another Me finished yesterday until it is opened", async
     path: "/t/tenant-northstar/documents/project-one",
   });
   await waitFor(() =>
-    expect(screen.queryByRole("link", { name: "Launch" })).toBeNull(),
+    expect(
+      screen.queryByRole("complementary", {
+        name: translate(m.updatedYesterdayByAnotherMe),
+      }),
+    ).toBeNull(),
   );
 });
 it("shows real collection pages on the Wiki tab and returns to Profile", async () => {
@@ -587,4 +591,85 @@ it("keeps instant local results and shows keyword fallback badge when backend de
 
   expect(await screen.findByText(translate(m.searchModeLexical))).toBeVisible();
   expect(screen.getByRole("link", { name: /Atlas Launch/ })).toBeVisible();
+});
+
+it("defaults to Profile before any Wiki pages exist and triggers targeted page refresh when pages exist", async () => {
+  const emptyRuntime = createTestTeamHubRuntime();
+  serveWikiDocuments(emptyRuntime).mockResolvedValue({
+    items: [],
+    page: { has_more: false },
+  });
+  serveWikiStatus(emptyRuntime).mockResolvedValue({
+    created_at: "2026-08-23T00:00:00.000Z",
+    id: "wiki-tenant-northstar",
+    owner_actor_id: "actor-human",
+    published_generation: 0,
+    state: "idle",
+    tenant_id: "tenant-northstar",
+    updated_at: "2026-08-23T00:00:00.000Z",
+  });
+  const emptyRouter = createMemoryRouter(
+    [{ path: "/t/:tenantId/library/wiki", element: <WikiHomePage /> }],
+    { initialEntries: ["/t/tenant-northstar/library/wiki"] },
+  );
+  const firstView = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={emptyRuntime}>
+        <RouterProvider router={emptyRouter} />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("tab", { name: "Profile" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    ),
+  );
+  firstView.unmount();
+
+  const runtime = createTestTeamHubRuntime();
+  const page = wikiDocument("project-one", "Launch.md", "wiki_page");
+  page.from[0]!.page_key = "projects/launch.md";
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [page],
+    page: { has_more: false },
+  });
+  const refreshBodies: unknown[] = [];
+  runtime.server.on(
+    "POST",
+    "/v0/tenants/{tenantId}/personal-wiki/refresh",
+    ({ body }) => {
+      refreshBodies.push(body);
+      return { outcome: "accepted" as const, refresh_id: "refresh_target_1" };
+    },
+  );
+  const router = createMemoryRouter(
+    [{ path: "/t/:tenantId/library/wiki", element: <WikiHomePage /> }],
+    { initialEntries: ["/t/tenant-northstar/library/wiki"] },
+  );
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <RouterProvider router={router} />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByRole("link", { name: "Launch" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Wiki" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Refresh Launch" }));
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Launch: Wiki refresh started.",
+  );
+  expect(refreshBodies).toEqual([{ page_keys: ["projects/launch.md"] }]);
 });

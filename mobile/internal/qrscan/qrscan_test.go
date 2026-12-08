@@ -3,11 +3,15 @@ package qrscan_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"strings"
 	"sync"
@@ -156,6 +160,57 @@ func TestDecodeEmptyAndNonQRFrames(t *testing.T) {
 	}
 	if _, err := qrscan.DecodeImage(blank); !errors.Is(err, qrscan.ErrNoQRCode) {
 		t.Fatalf("DecodeImage(blank) = %v, want ErrNoQRCode", err)
+	}
+}
+
+func TestDecodeDensePairingQRWithInteriorFinderCollision(t *testing.T) {
+	// Deterministic regression vector whose encoded data modules trigger an interior
+	// 1:1:3:1:1 false finder collision in gozxing's single-symbol QRCodeReader
+	// (previously failing with NotFoundException: dimension = 27).
+	const hardURI = "lingerx://pair?v=1&host=127.0.0.1&port=50152&tls=1&fp=sha256:RddltuGZ9HBg5AToHYdfHr1l0mPI-CFEuHJi2xNOkAQ&code=pair_code_secret_123&name=Studio+Mac"
+
+	img, err := qrscan.EncodeQRImage(hardURI, 420)
+	if err != nil {
+		t.Fatalf("EncodeQRImage: %v", err)
+	}
+	got, err := qrscan.DecodeImage(img)
+	if err != nil {
+		t.Fatalf("DecodeImage(standalone hard URI): %v", err)
+	}
+	if got != hardURI {
+		t.Fatalf("DecodeImage(standalone hard URI) = %q, want %q", got, hardURI)
+	}
+
+	// Verify decode also succeeds when embedded inside a darker simulated camera frame
+	// (where PURE_BARCODE cannot apply and MultiQR finder fallback must recover it).
+	b := img.Bounds()
+	cam := image.NewGray(image.Rect(0, 0, b.Dx()+240, b.Dy()+360))
+	draw.Draw(cam, cam.Bounds(), image.NewUniform(color.Gray{Y: 40}), image.Point{}, draw.Src)
+	draw.Draw(cam, image.Rect(110, 170, 110+b.Dx(), 170+b.Dy()), img, b.Min, draw.Src)
+	camGot, err := qrscan.DecodeImage(cam)
+	if err != nil {
+		t.Fatalf("DecodeImage(camera-framed hard URI): %v", err)
+	}
+	if camGot != hardURI {
+		t.Fatalf("DecodeImage(camera-framed hard URI) = %q, want %q", camGot, hardURI)
+	}
+
+	// Verify 200 deterministic pairing URIs decode reliably without flakes.
+	for i := 0; i < 200; i++ {
+		h := sha256.Sum256([]byte(fmt.Sprintf("pairing-uri-seed-%d", i)))
+		fp := "sha256:" + base64.RawURLEncoding.EncodeToString(h[:])
+		uri := fmt.Sprintf("lingerx://pair?v=1&host=127.0.0.1&port=%d&tls=1&fp=%s&code=pair_code_secret_123&name=Studio+Mac", 50000+i, fp)
+		frame, err := qrscan.EncodeQRImage(uri, 420)
+		if err != nil {
+			t.Fatalf("EncodeQRImage(%d): %v", i, err)
+		}
+		decoded, err := qrscan.DecodeImage(frame)
+		if err != nil {
+			t.Fatalf("DecodeImage(%d, uri=%q): %v", i, uri, err)
+		}
+		if decoded != uri {
+			t.Fatalf("DecodeImage(%d) = %q, want %q", i, decoded, uri)
+		}
 	}
 }
 

@@ -65,6 +65,7 @@ type Screen struct {
 	deps Deps
 
 	mu              sync.Mutex
+	closed          bool
 	pending         []func()
 	loading         bool
 	syncError       string
@@ -138,25 +139,29 @@ type Screen struct {
 	searchKeyDelSheet       bool
 	searchKeyDelBackendID   string
 	searchKeyDelBackendName string
-	sonioxKeyInput          string
-	xaiKeyInput             string
-	voiceKeyBusy            string
+
+	// Privacy Airlock & Savings Cockpit (#07, strictly RAM-only; never touches SQLite).
+	privacyRouter  privacyRouterState
+	sonioxKeyInput string
+	xaiKeyInput    string
+	voiceKeyBusy   string
 
 	// Security & Preferences UI state.
-	updatesFocused     bool
-	hapticsEnabled     bool
-	composerReturnSend bool
-	clearCacheConfirm  bool
-	prefsNotice        string
-	prefsError         string
-	edgeBridgeDraft    string
-	edgeBridgeInit     bool
-	edgeProbeBusy      bool
-	edgeReindexBusy    bool
-	pushServiceDraft   string
-	pushTokenDraft     string
-	pushDraftHostID    string
-	pushSyncBusy       bool
+	updatesFocused         bool
+	hapticsEnabled         bool
+	composerReturnSend     bool
+	clearCacheConfirm      bool
+	prefsNotice            string
+	prefsError             string
+	edgeBridgeDraft        string
+	edgeBridgeInit         bool
+	edgeBridgeAdvancedOpen bool
+	edgeProbeBusy          bool
+	edgeReindexBusy        bool
+	pushServiceDraft       string
+	pushTokenDraft         string
+	pushDraftHostID        string
+	pushSyncBusy           bool
 }
 
 // New constructs a Settings screen controller and checks biometric availability.
@@ -175,6 +180,15 @@ func New(deps Deps) *Screen {
 		})
 	}
 	return s
+}
+
+// Close permanently fences in-flight async refreshes and wipes RAM-only host-scoped state.
+func (s *Screen) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.pending = nil
+	s.privacyRouter.resetLocked()
+	s.mu.Unlock()
 }
 
 // SelectSection switches between Overview (0), My Rules (1), Profile (2), Connectors (3), and Prefs (4).
@@ -235,10 +249,40 @@ func (s *Screen) Refresh(ctx context.Context) {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.loading = true
 	s.syncError = ""
+	prResetGen := s.privacyRouter.gen
 	s.mu.Unlock()
 	s.notify()
+
+	var (
+		prWG       sync.WaitGroup
+		prOv       *api.PrivacyRouterOverview
+		prCompID   string
+		prCompName string
+	)
+	if tenantID != "" {
+		// Fetch RAM-only #07 Privacy Airlock overview concurrently so Settings refresh
+		// avoids two extra serial RTTs (never written to SQLite).
+		prWG.Add(1)
+		go func() {
+			defer prWG.Done()
+			if comps, err := client.ListLocalComputers(ctx, tenantID); err == nil {
+				if cid, cname := pickPrimaryComputer(comps); cid != "" {
+					if ov, err := client.GetPrivacyRouterOverview(ctx, tenantID, cid); err == nil {
+						cp := ov
+						prOv = &cp
+						prCompID = cid
+						prCompName = cname
+					}
+				}
+			}
+		}()
+	}
 
 	var firstErr error
 	var book api.ProactiveRuleBookC2
@@ -277,8 +321,23 @@ func (s *Screen) Refresh(ctx context.Context) {
 	conns, _ := client.ListExternalConnectionsC2(ctx)
 	ws, _ := client.ListWebSearchBackends(ctx)
 
+	prWG.Wait()
+
 	s.mu.Lock()
 	s.loading = false
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if prOv != nil && s.privacyRouter.gen == prResetGen && s.clientLocked() == client {
+		if s.privacyRouter.lastClient == nil {
+			s.privacyRouter.lastClient = client
+		}
+		s.privacyRouter.computerID = prCompID
+		s.privacyRouter.computerName = prCompName
+		s.privacyRouter.overview = prOv
+		s.privacyRouter.errMsg = ""
+	}
 	if len(book.Rules) > 0 || book.Version > 0 {
 		s.ruleBook = book
 	}
@@ -351,6 +410,7 @@ func (s *Screen) ViewRoutedSection(c *ui.Context, section int, active bool) {
 }
 
 func (s *Screen) renderSection(c *ui.Context, section int, showInlineBack bool) {
+	s.syncPrivacyRouterClientChanged()
 	t := c.Theme()
 
 	s.mu.Lock()
@@ -425,6 +485,7 @@ func (s *Screen) renderSection(c *ui.Context, section int, showInlineBack bool) 
 	s.viewDisconnectConfirmSheet(c)
 	s.viewDeleteSearchKeyConfirmSheet(c)
 	s.viewClearCacheConfirmSheet(c)
+	s.viewPrivacyRouterSheets(c)
 }
 
 func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {

@@ -346,36 +346,68 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             </Button>
           </div>
 
-          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-            <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-              <Icon icon={Clock01Icon} size={13} />
-              {t(m.recallRetentionLabel)}
-            </span>
-            <div className="w-full sm:w-60">
-              <Select
-                aria-label={t(m.recallRetentionLabel)}
-                disabled={updateConfig.isPending}
-                onValueChange={(value) => {
-                  const hours = Number(value);
-                  if (Number.isFinite(hours) && hours >= 0) {
-                    setMutationError(null);
-                    updateConfig.mutate(
-                      { rawFrameRetentionHours: hours },
-                      { onError: reportMutationError },
-                    );
-                  }
-                }}
-                value={String(config.rawFrameRetentionHours)}
-                variant="pill"
-              >
-                <SelectItem data-voice-risk="never" value="0">
-                  {t(m.retention0h)}
-                </SelectItem>
-                <SelectItem value="1">{t(m.retention1h)}</SelectItem>
-                <SelectItem value="6">{t(m.retention6h)}</SelectItem>
-                <SelectItem value="24">{t(m.retention24h)}</SelectItem>
-                <SelectItem value="72">{t(m.retention72h)}</SelectItem>
-              </Select>
+          <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                {t(m.recallIndexingModeLabel)}
+              </span>
+              <div className="w-full sm:w-64">
+                <Select
+                  aria-label={t(m.recallIndexingModeLabel)}
+                  disabled={updateConfig.isPending}
+                  onValueChange={(value) => {
+                    if (value === "native_ocr" || value === "local_vlm") {
+                      setMutationError(null);
+                      updateConfig.mutate(
+                        { indexingMode: value },
+                        { onError: reportMutationError },
+                      );
+                    }
+                  }}
+                  value={config.indexingMode ?? "native_ocr"}
+                  variant="pill"
+                >
+                  <SelectItem value="native_ocr">
+                    {t(m.indexingModeNativeOcr)}
+                  </SelectItem>
+                  <SelectItem value="local_vlm">
+                    {t(m.indexingModeLocalVlm)}
+                  </SelectItem>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                <Icon icon={Clock01Icon} size={13} />
+                {t(m.recallRetentionLabel)}
+              </span>
+              <div className="w-full sm:w-60">
+                <Select
+                  aria-label={t(m.recallRetentionLabel)}
+                  disabled={updateConfig.isPending}
+                  onValueChange={(value) => {
+                    const hours = Number(value);
+                    if (Number.isFinite(hours) && hours >= 0) {
+                      setMutationError(null);
+                      updateConfig.mutate(
+                        { rawFrameRetentionHours: hours },
+                        { onError: reportMutationError },
+                      );
+                    }
+                  }}
+                  value={String(config.rawFrameRetentionHours)}
+                  variant="pill"
+                >
+                  <SelectItem data-voice-risk="never" value="0">
+                    {t(m.retention0h)}
+                  </SelectItem>
+                  <SelectItem value="1">{t(m.retention1h)}</SelectItem>
+                  <SelectItem value="6">{t(m.retention6h)}</SelectItem>
+                  <SelectItem value="24">{t(m.retention24h)}</SelectItem>
+                  <SelectItem value="72">{t(m.retention72h)}</SelectItem>
+                </Select>
+              </div>
             </div>
           </div>
         </div>

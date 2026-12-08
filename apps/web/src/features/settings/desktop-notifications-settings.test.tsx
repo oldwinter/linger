@@ -128,6 +128,16 @@ describe("Desktop notifications setting", () => {
     expect(screen.getByRole("button", { name: "Enable" })).toBeVisible();
     expect(screen.getByText(/Notifications are off/u)).toBeVisible();
   });
+
+  it("falls back to unsupported copy when Notification.permission is an unknown value", () => {
+    stubNotification("future_state" as NotificationPermission);
+
+    render(<DesktopNotificationsSettings />);
+
+    expect(
+      screen.getByText(/cannot show desktop notifications/u),
+    ).toBeVisible();
+  });
 });
 
 const pauseEnd = (iso: string) =>

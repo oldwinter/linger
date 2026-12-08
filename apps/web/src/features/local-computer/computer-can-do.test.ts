@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   computerPermissionActionLabel,
+  computerPermissionName,
+  computerPermissionStateLabel,
+  computerSubjectName,
   nextComputerPermissionStep,
 } from "./computer-can-do";
 
@@ -50,5 +53,19 @@ describe("what a Mac can do", () => {
         state: "granted",
       }),
     ).toBeUndefined();
+  });
+
+  it("falls back safely for unknown permission, subject, and state enums", () => {
+    expect(computerPermissionName("microphone" as never)).toBe("microphone");
+    expect(computerPermissionName("full_disk_access" as never)).toBe(
+      "full_disk_access",
+    );
+    expect(computerPermissionName("" as never)).toBe("Unknown");
+    expect(computerSubjectName("helper_daemon" as never)).toBe("helper_daemon");
+    expect(computerSubjectName("" as never)).toBe("Unknown");
+    expect(computerPermissionStateLabel("restricted" as never)).toBe(
+      "restricted",
+    );
+    expect(computerPermissionStateLabel("" as never)).toBe("Unknown");
   });
 });

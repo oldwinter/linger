@@ -1705,6 +1705,19 @@ describe("Connected apps", () => {
       screen.getByRole("region", { name: zhCN.googleDirectOAuth.cardTitle }),
     ).toBeVisible();
   });
+
+  it("renders cleanly when the connector catalog omits or nulls apps and uses generous touch height for the Connected only switch", async () => {
+    const runtime = await testRuntime();
+    runtime.server.on("GET", "/v0/external-apps", () => ({}));
+
+    renderPage(runtime, "/apps?app=gmail");
+
+    const connectedSwitch = await screen.findByRole("switch", {
+      name: "Connected only",
+    });
+    expect(connectedSwitch).toBeVisible();
+    expect(connectedSwitch.closest("label")?.className).toContain("min-h-10");
+  });
 });
 
 function LocationProbe() {

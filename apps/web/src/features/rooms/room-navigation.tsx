@@ -10,6 +10,7 @@ import {
   type Ref,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { createPortal } from "react-dom";
 import { Link, useLocation, useParams } from "react-router";
 
 import {
@@ -57,6 +58,7 @@ import {
   useNeedsYouInbox,
 } from "./action-center/use-needs-you-inbox";
 import { useRecentlyCompletedTasks } from "./action-center/use-recently-completed-tasks";
+import { roomListMessages } from "./room-list.messages";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
 import { ACTION_CENTER_COMPLETED_TTL_MS } from "./working-now";
@@ -72,7 +74,8 @@ const ActionCenterDrawer = lazy(async () => ({
 }));
 
 /** Matches --app-emphasized-duration in globals.css. */
-const RAIL_TOGGLE_MS = 450;
+const RAIL_TOGGLE_MS = 200;
+const SECONDARY_NAV_TRANSITION_MS = 200;
 
 export function RoomNavigation({
   accountId,
@@ -80,6 +83,7 @@ export function RoomNavigation({
   actionCenterOpen: controlledActionCenterOpen,
   actionCenterTabRequest,
   autoListCollapsed = false,
+  chatListToggleHost,
   username,
   anotherMeRoomId,
   navigationStatus,
@@ -101,6 +105,12 @@ export function RoomNavigation({
   actionCenterOpen?: boolean;
   actionCenterTabRequest?: { seq: number; tab?: ActionCenterTab };
   autoListCollapsed?: boolean;
+  /**
+   * Optional overlay container mounted inside `.app-shell` after
+   * `.app-work-surface` so the persistent toggle stays later in DOM order than
+   * every desktop draggable header bar.
+   */
+  chatListToggleHost?: HTMLElement | null;
   username: string;
   anotherMeRoomId?: string;
   navigationStatus?: ReactNode;
@@ -208,6 +218,81 @@ export function RoomNavigation({
     (desktopShell && listCollapsed) || autoListCollapsed;
   const secondaryNavigationVisible =
     roomNavigationVisible && !effectiveListCollapsed;
+  const showChatListToggle =
+    roomNavigationVisible && (desktopShell || autoListCollapsed);
+  const [secondaryMounted, setSecondaryMounted] = useState(
+    secondaryNavigationVisible,
+  );
+  const [secondaryExpanded, setSecondaryExpanded] = useState(
+    secondaryNavigationVisible,
+  );
+  const prevRouteHasRoomsRef = useRef(roomNavigationVisible);
+  useEffect(() => {
+    const stayedInRooms = prevRouteHasRoomsRef.current && roomNavigationVisible;
+    prevRouteHasRoomsRef.current = roomNavigationVisible;
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (!roomNavigationVisible) {
+      setSecondaryExpanded(false);
+      setSecondaryMounted(false);
+      return;
+    }
+
+    if (secondaryNavigationVisible) {
+      if (!secondaryMounted) {
+        setSecondaryMounted(true);
+        if (!stayedInRooms || reduceMotion) {
+          setSecondaryExpanded(true);
+        } else {
+          setSecondaryExpanded(false);
+        }
+        return;
+      }
+      if (secondaryExpanded) return;
+      if (!stayedInRooms || reduceMotion) {
+        setSecondaryExpanded(true);
+        return;
+      }
+      const frame = window.requestAnimationFrame(() => {
+        setSecondaryExpanded(true);
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+
+    setSecondaryExpanded(false);
+    if (!secondaryMounted) return;
+    if (reduceMotion) {
+      setSecondaryMounted(false);
+      return;
+    }
+    const timer = window.setTimeout(
+      () => setSecondaryMounted(false),
+      SECONDARY_NAV_TRANSITION_MS + 80,
+    );
+    return () => window.clearTimeout(timer);
+  }, [
+    roomNavigationVisible,
+    secondaryExpanded,
+    secondaryMounted,
+    secondaryNavigationVisible,
+  ]);
+  const handleToggleChatList = useCallback(() => {
+    if (secondaryNavigationVisible) {
+      if (desktopShell) setListCollapsed(true);
+      return;
+    }
+    if (desktopShell && listCollapsed) setListCollapsed(false);
+    onExpandAutoCollapsedList?.();
+  }, [
+    desktopShell,
+    listCollapsed,
+    onExpandAutoCollapsedList,
+    secondaryNavigationVisible,
+    setListCollapsed,
+  ]);
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
   const wikiVisible =
@@ -262,6 +347,32 @@ export function RoomNavigation({
     tenantId: tenant.id,
     ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
   });
+  const chatListToggle = showChatListToggle ? (
+    <button
+      aria-expanded={secondaryNavigationVisible}
+      aria-label={t(
+        secondaryNavigationVisible
+          ? roomListMessages.hideChatList
+          : navigationMessages.showChatList,
+      )}
+      className={`chat-list-persistent-toggle hidden size-8 shrink-0 items-center justify-center rounded-lg md:flex ${
+        secondaryNavigationVisible
+          ? "bg-card text-foreground shadow-outline hover:bg-muted"
+          : "bg-transparent text-app-muted hover:bg-app-hover hover:text-app-ink"
+      }`}
+      data-testid="chat-list-toggle"
+      data-voice-close={secondaryNavigationVisible || undefined}
+      onClick={handleToggleChatList}
+      title={t(
+        secondaryNavigationVisible
+          ? roomListMessages.hideChatList
+          : navigationMessages.showChatList,
+      )}
+      type="button"
+    >
+      <SidebarLeftVisibilityIcon open={secondaryNavigationVisible} />
+    </button>
+  ) : null;
   return (
     <NavigationDrawer
       ariaLabel={t(navigationMessages.roomNavigation)}
@@ -278,13 +389,13 @@ export function RoomNavigation({
         // The Library sidebar continues this rail as its secondary column,
         // so the rail draws no boundary of its own there, as beside Message.
         data-workspace-adjoined={workspaceVisible || wikiVisible || undefined}
-        className={`app-navigation fixed inset-y-0 left-0 z-40 flex shrink-0 max-w-[calc(100vw-60px)] bg-card transition-[transform,visibility] md:relative md:visible md:max-w-none md:translate-x-0 ${
+        className={`app-navigation fixed inset-y-0 left-0 z-40 flex shrink-0 max-w-[calc(100vw-60px)] bg-card transition-[transform,visibility] md:relative md:visible md:w-auto md:max-w-none md:translate-x-0 ${
           railExpanded
             ? secondaryNavigationVisible
               ? "w-[calc(220px+20px+var(--sidebar-width))]"
               : "w-[220px]"
             : secondaryNavigationVisible
-              ? "w-[320px] md:w-[calc(var(--app-rail-width)+20px+var(--sidebar-width))]"
+              ? "w-[320px]"
               : "w-(--app-rail-width)"
         } ${mobileOpen ? "visible translate-x-0" : "invisible -translate-x-full"}`}
         ref={navigationWidth.styleRef}
@@ -293,8 +404,9 @@ export function RoomNavigation({
         <nav
           aria-label={t(navigationMessages.primary)}
           data-voice-area="navigation"
-          className="app-primary-navigation flex min-h-0 shrink-0 flex-col bg-card"
+          className="app-primary-navigation relative flex min-h-0 shrink-0 flex-col bg-card"
         >
+          <div aria-hidden="true" className="app-primary-navigation-drag-cap" />
           <div className="primary-navigation-topbar">
             {railExpanded ? (
               <>
@@ -340,24 +452,6 @@ export function RoomNavigation({
               </button>
             )}
           </div>
-          {roomNavigationVisible && effectiveListCollapsed ? (
-            // Brings the Chat list back when collapsed manually on desktop or
-            // automatically to protect chat width on compact laptop screens.
-            <div className="primary-navigation-list-toggle">
-              <button
-                aria-label={t(navigationMessages.showChatList)}
-                className="primary-navigation-toggle flex shrink-0 items-center justify-center text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
-                onClick={() => {
-                  if (desktopShell && listCollapsed) setListCollapsed(false);
-                  onExpandAutoCollapsedList?.();
-                }}
-                title={t(navigationMessages.showChatList)}
-                type="button"
-              >
-                <RoomRailGlyph icon={SidebarLeftIcon} />
-              </button>
-            </div>
-          ) : null}
           <div className="primary-navigation-items min-h-0 flex-1">
             <RailLink
               active={roomNavigationVisible}
@@ -460,33 +554,47 @@ export function RoomNavigation({
           </div>
         </nav>
 
-        {secondaryNavigationVisible ? (
-          <Suspense fallback={null}>
-            <RoomSecondaryNavigation
-              accountId={accountId}
-              activeRoomId={effectiveRoomId}
-              activityHealthy={activityHealthy}
-              actorId={actorId}
-              needsYouCount={actionCenterSummary.needsYouCount}
-              onCloseMobile={onCloseMobile}
-              onCreateRoom={onCreateRoom}
-              onOpenActionCenter={openActionCenter}
-              onOpenJump={onOpenJump}
-              onOpenSearch={onOpenSearch}
-              rooms={rooms}
-              failedRoomIds={failedRoomIds}
-              runningCount={actionCenterSummary.runningCount}
-              runningRoomIds={runningRoomIds}
-              runningTasks={runningTasks}
-              runningTasksByRoom={runningTasksByRoom}
-              anotherMeRoomId={anotherMeRoomId}
-              navigationStatus={navigationStatus}
-              onCollapse={
-                desktopShell ? () => setListCollapsed(true) : undefined
+        {secondaryMounted ? (
+          <div
+            className="secondary-navigation-viewport"
+            data-open={secondaryExpanded ? "true" : "false"}
+            inert={!secondaryNavigationVisible || undefined}
+            onTransitionEnd={(event) => {
+              if (
+                event.propertyName === "margin-left" &&
+                !secondaryNavigationVisible
+              ) {
+                setSecondaryMounted(false);
               }
-              tenant={tenant}
-            />
-          </Suspense>
+            }}
+          >
+            <Suspense fallback={null}>
+              <RoomSecondaryNavigation
+                accountId={accountId}
+                activeRoomId={effectiveRoomId}
+                activityHealthy={activityHealthy}
+                actorId={actorId}
+                needsYouCount={actionCenterSummary.needsYouCount}
+                onCloseMobile={onCloseMobile}
+                onCreateRoom={onCreateRoom}
+                onOpenActionCenter={openActionCenter}
+                onOpenJump={onOpenJump}
+                onOpenSearch={onOpenSearch}
+                rooms={rooms}
+                failedRoomIds={failedRoomIds}
+                runningCount={actionCenterSummary.runningCount}
+                runningRoomIds={runningRoomIds}
+                runningTasks={runningTasks}
+                runningTasksByRoom={runningTasksByRoom}
+                anotherMeRoomId={anotherMeRoomId}
+                navigationStatus={navigationStatus}
+                onCollapse={
+                  desktopShell ? () => setListCollapsed(true) : undefined
+                }
+                tenant={tenant}
+              />
+            </Suspense>
+          </div>
         ) : null}
         {secondaryNavigationVisible ? (
           <div
@@ -494,8 +602,29 @@ export function RoomNavigation({
             aria-label={t(navigationMessages.resizeChatList)}
           />
         ) : null}
+        {/* Keep the toggle last in DOM order (or portaled into the shell's
+            trailing overlay) so no subsequent drag region can swallow hits. */}
+        {chatListToggle
+          ? chatListToggleHost
+            ? createPortal(chatListToggle, chatListToggleHost)
+            : chatListToggle
+          : null}
       </aside>
     </NavigationDrawer>
+  );
+}
+
+function SidebarLeftVisibilityIcon({ open }: { open: boolean }) {
+  return (
+    <span aria-hidden="true" className="relative size-4 shrink-0">
+      <Icon className="absolute inset-0" icon={SidebarLeftIcon} size={16} />
+      <span
+        className={`absolute bottom-[2px] left-[2px] top-[2px] w-1 origin-left rounded-l-[1px] bg-current transition-[opacity,transform] duration-150 ease-out ${
+          open ? "scale-x-100 opacity-100" : "scale-x-0 opacity-0"
+        }`}
+        data-testid="sidebar-left-visibility-fill"
+      />
+    </span>
   );
 }
 
@@ -530,6 +659,7 @@ function RailLink({
         active ? "text-app-ink" : "text-app-muted"
       }`}
       onClick={onNavigate}
+      title={label}
       to={to}
     >
       {icon}

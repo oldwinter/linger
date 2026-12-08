@@ -416,6 +416,9 @@ func (a *App) submitTenantQuickAsk(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
 		a.writeError(c, http.StatusForbidden, "ROOM_LEFT", "Rejoin this Room before sending messages.")
 		return
+	case errors.Is(err, collaboration.ErrRoomArchived):
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before sending messages.")
+		return
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "ROOM_NOT_FOUND", "Target room was not found")
 		return

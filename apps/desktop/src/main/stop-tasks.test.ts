@@ -137,4 +137,57 @@ describe("stopActiveRoomRunsBeforeQuit", () => {
 
     expect(result).toEqual({ roomsChecked: 0, runsCancelRequested: 0 });
   });
+
+  it("tags cancel request_ids and logs with update_install when stopping tasks for a forced update", async () => {
+    const cancelBodies: unknown[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = requestUrlText(input);
+      if (url.endsWith("/v0/tenants/tenant_1/room-activity")) {
+        return jsonResponse({
+          running_room_ids: ["room_1"],
+          failed_room_ids: [],
+        });
+      }
+      if (url.includes("/v0/tenants/tenant_1/rooms?")) {
+        return jsonResponse({ items: [{ id: "room_1" }] });
+      }
+      if (url.endsWith("/v0/rooms/room_1/run-statuses")) {
+        return jsonResponse({
+          items: [{ run_id: "run_1", status: "active" }],
+        });
+      }
+      if (url.endsWith("/runs/run_1/cancel")) {
+        cancelBodies.push(
+          typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+        );
+        return jsonResponse({
+          run_id: "run_1",
+          status: "cancel_requested",
+          agent_actor_id: "actor_1",
+          message_ids: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    const log = { info: vi.fn(), warn: vi.fn() };
+
+    const result = await stopActiveRoomRunsBeforeQuit({
+      serverUrl: "http://127.0.0.1:4173",
+      tenantId: "tenant_1",
+      sessionCookie: async () => "linger_session=abc",
+      fetchImpl,
+      log,
+      reason: "update_install",
+    });
+
+    expect(result).toEqual({ roomsChecked: 1, runsCancelRequested: 1 });
+    expect(cancelBodies).toEqual([
+      { request_id: expect.stringMatching(/^desktop-update-install-/) },
+    ]);
+    expect(log.info).toHaveBeenCalledWith("desktop.stop_tasks_completed", {
+      rooms_checked: 1,
+      runs_cancel_requested: 1,
+      reason: "update_install",
+    });
+  });
 });

@@ -5235,6 +5235,53 @@ JSON fields of --filters and --filters-file:
 {"command":["webhook","update"],"description":"Update name, target Room/Agent, filters, rate limit, or enabled state of a webhook endpoint.","read_only":false,"input_schema":{"type":"object","required":["webhook_id"],"properties":{"webhook_id":{"type":"string","pattern":"^wh_[a-f0-9]{16,32}$"},"name":{"type":"string","minLength":1,"maxLength":120},"target_room_id":{"type":["string","null"]},"target_agent_id":{"type":["string","null"]},"rate_limit_per_hour":{"type":"integer","minimum":1,"maximum":10000},"enabled":{"type":"boolean"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","name","ingest_path","adapter","secret_epoch","rate_limit_per_hour","enabled"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"owner_actor_id":{"type":"string"},"name":{"type":"string"},"ingest_path":{"type":"string"},"target_room_id":{"type":"string"},"target_agent_id":{"type":"string"},"adapter":{"enum":["standard","github","sentry","linear","pagerduty","stripe"]},"secret_epoch":{"type":"integer"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false},"rate_limit_per_hour":{"type":"integer"},"enabled":{"type":"boolean"},"created_by_actor_id":{"type":"string"},"created_at":{"type":"string"},"updated_at":{"type":"string"}}},"cli":{"usage":["teamhub webhook update <hook-id> [flags]"],"arguments":["<hook-id>  Webhook endpoint ID (wh_...)."],"options":{"--name":{"description":"New endpoint name (1-120 characters)."},"--target-room":{"description":"Set target Room ID."},"--clear-target-room":{"description":"Clear the target Room binding.","boolean":true},"--target-agent":{"description":"Set target Agent Actor ID."},"--clear-target-agent":{"description":"Clear the target Agent binding.","boolean":true},"--rate-limit":{"description":"Hourly delivery quota (1-10000)."},"--on":{"description":"Enable the webhook endpoint.","boolean":true},"--off":{"description":"Disable the webhook endpoint.","boolean":true},"--where":{"description":"Filter predicate: path=value, path!=value, path~substr, path:in:a,b, path:exists, or path:!exists. Repeatable.","repeatable":true},"--pick":{"description":"Dot-separated JSON path to keep in the delivery summary and fenced payload. Repeatable.","repeatable":true},"--subject-from":{"description":"Dot-separated JSON path used to derive a stable folding subject key."},"--filters":{"description":"Declarative filter JSON object ({where, pick, subject_from})."},"--filters-file":{"description":"Read filter JSON from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "wiki export-garden": {
+    "help": "exit 0
+teamhub wiki export-garden --output <file-or-dir> [--page <page-key-or-document-id>] [--collection <name>] [--format markdown|obsidian] [--keep-contacts] [--no-frontmatter] [--dry-run] [--force]
+Secret-scan and sanitize selected Personal Wiki pages (stripping teamhub:// links, emails, internal IDs, and private contacts) for public Knowledge Garden publishing.
+
+Options:
+  --output <value>  Destination Markdown file (for single --page export) or directory (for collection/batch export).
+  -o <value>  Alias for --output.
+  --page <value>  Optional Wiki page key (for example topics/architecture.md) or Document ID (document_...).
+  --collection <value>  Optional Wiki collection filter (for example topics) when exporting multiple pages.
+  --format <value>  Public link format: "markdown" or "obsidian" (default: markdown).
+  --keep-contacts  Keep contact display names as plain text instead of [redacted-contact] (links are still stripped).
+  --no-frontmatter  Omit public YAML frontmatter from exported Markdown.
+  --dry-run  Run server and client secret scanning and print redaction summary without writing files.
+  --force  Overwrite existing files in the destination path.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["wiki","export-garden"],"description":"Secret-scan and sanitize selected Personal Wiki pages (stripping teamhub:// links, emails, internal IDs, and private contacts) for public Knowledge Garden publishing.","read_only":true,"input_schema":{"type":"object","required":["output"],"properties":{"output":{"type":"string","minLength":1},"document_id":{"type":"string","minLength":1},"page_key":{"type":"string","minLength":1},"collection":{"type":"string","minLength":1,"maxLength":64},"link_format":{"type":"string","enum":["markdown","obsidian"]},"include_frontmatter":{"type":"boolean"},"anonymize_contacts":{"type":"boolean"},"dry_run":{"type":"boolean"},"force":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["blocked","dry_run","output","link_format","pages"],"properties":{"blocked":{"type":"boolean"},"dry_run":{"type":"boolean"},"output":{"type":"string"},"link_format":{"type":"string","enum":["markdown","obsidian"]},"pages":{"type":"array"}}},"cli":{"usage":["teamhub wiki export-garden --output <file-or-dir> [--page <page-key-or-document-id>] [--collection <name>] [--format markdown|obsidian] [--keep-contacts] [--no-frontmatter] [--dry-run] [--force]"],"arguments":[],"options":{"--output":{"description":"Destination Markdown file (for single --page export) or directory (for collection/batch export)."},"-o":{"description":"Alias for --output."},"--page":{"description":"Optional Wiki page key (for example topics/architecture.md) or Document ID (document_...)."},"--collection":{"description":"Optional Wiki collection filter (for example topics) when exporting multiple pages."},"--format":{"description":"Public link format: \\"markdown\\" or \\"obsidian\\" (default: markdown)."},"--keep-contacts":{"description":"Keep contact display names as plain text instead of [redacted-contact] (links are still stripped).","boolean":true},"--no-frontmatter":{"description":"Omit public YAML frontmatter from exported Markdown.","boolean":true},"--dry-run":{"description":"Run server and client secret scanning and print redaction summary without writing files.","boolean":true},"--force":{"description":"Overwrite existing files in the destination path.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "wiki sync": {
+    "help": "exit 0
+teamhub wiki sync --dir <vault-path> [--mode export|pull|bidirectional] [--obsidian] [--collection <name>] [--dry-run] [--force]
+Synchronize your bound Sponsor's Personal Wiki with a local Git or Obsidian Markdown vault using YAML frontmatter and 3-way conflict protection.
+
+Options:
+  --dir <value>  Target local Git or Obsidian vault directory path.
+  -d <value>  Alias for --dir.
+  --mode <value>  Sync direction: export, pull, or bidirectional (default: bidirectional).
+  --obsidian  Emit and reconcile Obsidian [[WikiLink]] syntax instead of relative Markdown links.
+  --collection <value>  Optional Wiki collection folder filter (for example topics or projects).
+  --summary <value>  Optional note recorded with pulled human vault corrections.
+  --dry-run  Preview export, pull, and conflict counts without writing local files or server corrections.
+  --force  Overwrite locally modified files when running --mode export.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["wiki","sync"],"description":"Synchronize your bound Sponsor's Personal Wiki with a local Git or Obsidian Markdown vault using YAML frontmatter and 3-way conflict protection.","read_only":false,"input_schema":{"type":"object","required":["dir"],"properties":{"dir":{"type":"string","minLength":1},"mode":{"type":"string","enum":["export","pull","bidirectional"]},"obsidian":{"type":"boolean"},"collection":{"type":"string","minLength":1,"maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":500},"dry_run":{"type":"boolean"},"force":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dir","mode","link_format","dry_run","wiki_revision_id","exported","pulled","conflicts","unchanged_count"],"properties":{"dir":{"type":"string"},"mode":{"type":"string","enum":["export","pull","bidirectional"]},"link_format":{"type":"string","enum":["markdown","obsidian"]},"dry_run":{"type":"boolean"},"wiki_revision_id":{"type":"string"},"exported":{"type":"array","items":{"type":"string"}},"pulled":{"type":"array"},"conflicts":{"type":"array"},"unchanged_count":{"type":"integer","minimum":0}}},"cli":{"usage":["teamhub wiki sync --dir <vault-path> [--mode export|pull|bidirectional] [--obsidian] [--collection <name>] [--dry-run] [--force]"],"arguments":[],"options":{"--dir":{"description":"Target local Git or Obsidian vault directory path."},"-d":{"description":"Alias for --dir."},"--mode":{"description":"Sync direction: export, pull, or bidirectional (default: bidirectional)."},"--obsidian":{"description":"Emit and reconcile Obsidian [[WikiLink]] syntax instead of relative Markdown links.","boolean":true},"--collection":{"description":"Optional Wiki collection folder filter (for example topics or projects)."},"--summary":{"description":"Optional note recorded with pulled human vault corrections."},"--dry-run":{"description":"Preview export, pull, and conflict counts without writing local files or server corrections.","boolean":true},"--force":{"description":"Overwrite locally modified files when running --mode export.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
 }
 `;
 
@@ -5275,6 +5322,7 @@ Commands:
   video-gen
   web
   webhook
+  wiki
   help
 
 Run teamhub <command> --help for command options. Help and schema are offline; TeamHub checks current resource access.
@@ -7213,6 +7261,42 @@ INHERITED FLAGS
 
 EXAMPLES
   teamhub webhook create --help
+",
+  "wiki": "exit 0
+teamhub wiki sync --dir <vault-path> [--mode export|pull|bidirectional] [--obsidian] [--collection <name>] [--dry-run] [--force]
+Synchronize your bound Sponsor's Personal Wiki with a local Git or Obsidian Markdown vault using YAML frontmatter and 3-way conflict protection.
+
+Options:
+  --dir <value>  Target local Git or Obsidian vault directory path.
+  -d <value>  Alias for --dir.
+  --mode <value>  Sync direction: export, pull, or bidirectional (default: bidirectional).
+  --obsidian  Emit and reconcile Obsidian [[WikiLink]] syntax instead of relative Markdown links.
+  --collection <value>  Optional Wiki collection folder filter (for example topics or projects).
+  --summary <value>  Optional note recorded with pulled human vault corrections.
+  --dry-run  Preview export, pull, and conflict counts without writing local files or server corrections.
+  --force  Overwrite locally modified files when running --mode export.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub wiki export-garden --output <file-or-dir> [--page <page-key-or-document-id>] [--collection <name>] [--format markdown|obsidian] [--keep-contacts] [--no-frontmatter] [--dry-run] [--force]
+Secret-scan and sanitize selected Personal Wiki pages (stripping teamhub:// links, emails, internal IDs, and private contacts) for public Knowledge Garden publishing.
+
+Options:
+  --output <value>  Destination Markdown file (for single --page export) or directory (for collection/batch export).
+  -o <value>  Alias for --output.
+  --page <value>  Optional Wiki page key (for example topics/architecture.md) or Document ID (document_...).
+  --collection <value>  Optional Wiki collection filter (for example topics) when exporting multiple pages.
+  --format <value>  Public link format: "markdown" or "obsidian" (default: markdown).
+  --keep-contacts  Keep contact display names as plain text instead of [redacted-contact] (links are still stripped).
+  --no-frontmatter  Omit public YAML frontmatter from exported Markdown.
+  --dry-run  Run server and client secret scanning and print redaction summary without writing files.
+  --force  Overwrite existing files in the destination path.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
 ",
 }
 `;

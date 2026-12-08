@@ -161,6 +161,10 @@ func messageSearchRoomModel(item store.SearchTenantMessagesForAccountRow) httpap
 			room.Name = item.DirectPeerDisplayName
 		}
 	}
+	if item.RoomArchivedAt.Valid {
+		archivedAt := item.RoomArchivedAt.Time
+		room.ArchivedAt = &archivedAt
+	}
 	return room
 }
 
@@ -398,7 +402,7 @@ func (s *Service) SearchMessages(ctx context.Context, accountID, tenantID, query
 			DisplayName: item.AuthorDisplayName, AccountID: item.AuthorAccountID,
 			Handle: item.AuthorHandle, CreatedAt: item.AuthorCreatedAt,
 		}
-		model, err := messageModel(item.ID, item.TenantID, item.RoomID, item.RoomSeq, item.Body, item.Segments, item.MessageKind, item.CardContextMessageID, item.ReplyToMessageID, item.CardTitle, item.CardKind, item.CreatedAt, author)
+		model, err := messageModel(item.ID, item.TenantID, item.RoomID, item.RoomSeq, item.Body, item.Segments, item.MessageKind, item.DeliveryMode, item.CardContextMessageID, item.ReplyToMessageID, item.CardTitle, item.CardKind, item.CreatedAt, author)
 		if err != nil {
 			return httpapi.MessageSearchPage{}, internal("decode message content", err)
 		}

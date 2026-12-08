@@ -197,3 +197,74 @@ func TestAdversarialShellStopsTelemetryOnRouteSwitchAndDeduplicatesProbes(t *tes
 	appShell.Close()
 	close(releaseProbe)
 }
+
+func TestShellHostSwitchProactivelyResetsAlchemyAndPrivacyRouter(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageSystem) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv1, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer 1: %v", err)
+	}
+	srv1.SeedAllFixtures()
+	srv1.SeedPrivacyJuryFixtures()
+	defer srv1.Close()
+
+	srv2, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer 2: %v", err)
+	}
+	srv2.SeedAllFixtures()
+	defer srv2.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	if err := store.ConfigurePreviewHost(context.Background(), srv1.URL, srv1.ValidToken, srv1.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost srv1: %v", err)
+	}
+
+	appShell := shell.New(store, func() bool { return false })
+	defer appShell.Close()
+
+	// Seed RAM-only #05 Life Alchemy & #07 Privacy Router state on host 1.
+	appShell.Library().OpenLifeAlchemy()
+	appShell.Settings().OpenPrivacyRouter()
+	if !appShell.Library().IsLifeAlchemyOpen() {
+		t.Fatal("expected Life Alchemy sheet open on host 1")
+	}
+	if !appShell.Settings().IsPrivacyRouterOpen() {
+		t.Fatal("expected Privacy Router sheet open on host 1")
+	}
+
+	tt := testutil.NewPhoneTester(appShell.View, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// Switch active host to srv2; Shell.maybeSyncTabsForConnection -> resetScreensForHostChange
+	// must proactively close and wipe both host-scoped RAM screens before any tab View() runs.
+	if err := store.ConfigurePreviewHost(context.Background(), srv2.URL, srv2.ValidToken, srv2.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost srv2: %v", err)
+	}
+	tt.Frame()
+
+	if appShell.Library().IsLifeAlchemyOpen() {
+		t.Fatal("expected host switch to proactively reset and close Life Alchemy sheet")
+	}
+	if appShell.Settings().IsPrivacyRouterOpen() {
+		t.Fatal("expected host switch to proactively reset and close Privacy Router sheet")
+	}
+
+	// Re-open on host 2, then verify Shell.Close() closes Settings cleanly too.
+	appShell.Settings().OpenPrivacyRouter()
+	if !appShell.Settings().IsPrivacyRouterOpen() {
+		t.Fatal("expected Privacy Router sheet re-opened on host 2")
+	}
+	appShell.Close()
+	if appShell.Settings().IsPrivacyRouterOpen() {
+		t.Fatal("expected Shell.Close() to close and reset Privacy Router sheet")
+	}
+}

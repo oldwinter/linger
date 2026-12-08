@@ -72,6 +72,10 @@ func roomModel(room store.Room, creator store.Actor) httpapi.Room {
 		value := room.Description.String
 		model.Description = &value
 	}
+	if room.ArchivedAt.Valid {
+		archivedAt := room.ArchivedAt.Time
+		model.ArchivedAt = &archivedAt
+	}
 	return model
 }
 
@@ -93,10 +97,6 @@ func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive bo
 	if room.ForkedFromMessageID.Valid {
 		forked := room.ForkedFromMessageID.String
 		model.ForkedFromMessageId = &forked
-	}
-	if room.ArchivedAt.Valid {
-		archived := room.ArchivedAt.Time
-		model.ArchivedAt = &archived
 	}
 	return model
 }
@@ -166,6 +166,10 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 		pinnedAt := row.PinnedAt.Time
 		model.PinnedAt = &pinnedAt
 	}
+	if row.ArchivedAt.Valid {
+		archivedAt := row.ArchivedAt.Time
+		model.ArchivedAt = &archivedAt
+	}
 	if previewLen := min(len(row.MemberPreviewIds), len(row.MemberPreviewKinds), len(row.MemberPreviewNames)); previewLen > 0 {
 		preview := make([]httpapi.ActorRef, 0, previewLen)
 		for index := range previewLen {
@@ -194,7 +198,7 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 	return model
 }
 
-func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string, segments []byte, messageKind string, cardContextMessageID, replyToMessageID, cardTitle, cardKind pgtype.Text, createdAt pgtype.Timestamptz, author store.Actor) (httpapi.Message, error) {
+func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string, segments []byte, messageKind, deliveryMode string, cardContextMessageID, replyToMessageID, cardTitle, cardKind pgtype.Text, createdAt pgtype.Timestamptz, author store.Actor) (httpapi.Message, error) {
 	content, err := storedMessageContent(body, segments)
 	if err != nil {
 		return httpapi.Message{}, err
@@ -205,6 +209,10 @@ func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string,
 		MessageKind: httpapi.MessageKind(messageKind),
 		Segments:    content.segments, Attachments: []httpapi.MessageAttachment{},
 		CreatedAt: createdAt.Time,
+	}
+	if messageKind == "conversation" && deliveryMode != "" {
+		mode := httpapi.MessageDeliveryMode(deliveryMode)
+		model.DeliveryMode = &mode
 	}
 	if roomSeq.Valid {
 		model.RoomSeq = &roomSeq.Int64

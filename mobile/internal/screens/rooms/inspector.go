@@ -90,7 +90,7 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 		ctl.mu.Unlock()
 
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
-			ui.Column(c).FillWidth().Padding(10, 16, 24, 16).Gap(12).Children(func() {
+			ui.Column(c).FillWidth().Padding(8, 16, 20, 16).Gap(8).Children(func() {
 				ui.Text(c, i18n.T("rooms.title.inspector")).FontSize(18).Bold().TextColor(t.Text)
 				if components.SegmentedControl(c, &tab,
 					i18n.T("inspector.tab.settings"),
@@ -109,6 +109,13 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 
 				switch tab {
 				case 0:
+					roomItem := findRoomByID(snap, roomID)
+					isArchived := roomItem != nil && roomItem.ArchivedAt != nil
+					canArchive := canManageRoomArchive(snap, roomItem, members)
+					displayName := roomTitle(snap, roomID)
+					if roomItem != nil {
+						displayName = roomDisplayName(*roomItem)
+					}
 					components.FormField(c, i18n.T("inspector.name_label"), i18n.T("inspector.name_label"), &ctl.inspEditName, false)
 					components.FormField(c, i18n.T("inspector.desc_label"), i18n.T("inspector.desc_label"), &ctl.inspEditDesc, false)
 					saveBtn := components.PrimaryTouchButton(c, i18n.T("inspector.save_btn"), busy || strings.TrimSpace(ctl.inspEditName) == "")
@@ -148,14 +155,46 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 							_ = ctl.store.RefreshActiveHost(context.Background())
 						}()
 					}
-					delBtn := components.DangerTouchButton(c, i18n.T("inspector.delete_btn"), busy)
-					delBtn.FillWidth()
-					if delBtn.Clicked() {
-						components.HapticLight()
-						ctl.mu.Lock()
-						ctl.inspDeleteRoomName = roomTitle(snap, roomID)
-						ctl.inspDeleteRoomOpen = true
-						ctl.mu.Unlock()
+					if canArchive {
+						secHint := i18n.T("inspector.archive_hint")
+						if isArchived {
+							secHint = i18n.T("inspector.archived_hint")
+						}
+						ui.Column(c.Key("insp_lifecycle_block")).FillWidth().Gap(4).Children(func() {
+							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+								var archBtn ui.Element
+								if isArchived {
+									archBtn = components.PrimaryTouchButton(c, i18n.T("inspector.restore_btn"), busy)
+								} else {
+									archBtn = components.SecondaryTouchButton(c, i18n.T("inspector.archive_btn"), busy)
+								}
+								archBtn.Grow(1).Basis(0)
+								if archBtn.Clicked() {
+									components.HapticLight()
+									ctl.setRoomArchiveAsync(roomID, displayName, !isArchived, false)
+								}
+								delBtn := components.DangerTouchButton(c, i18n.T("inspector.delete_btn"), busy)
+								delBtn.Grow(1).Basis(0)
+								if delBtn.Clicked() {
+									components.HapticLight()
+									ctl.mu.Lock()
+									ctl.inspDeleteRoomName = displayName
+									ctl.inspDeleteRoomOpen = true
+									ctl.mu.Unlock()
+								}
+							})
+							ui.Text(c, secHint).FontSize(11).LineHeight(1.25).TextColor(t.TextMuted).MaxLines(2)
+						})
+					} else {
+						delBtn := components.DangerTouchButton(c, i18n.T("inspector.delete_btn"), busy)
+						delBtn.FillWidth()
+						if delBtn.Clicked() {
+							components.HapticLight()
+							ctl.mu.Lock()
+							ctl.inspDeleteRoomName = displayName
+							ctl.inspDeleteRoomOpen = true
+							ctl.mu.Unlock()
+						}
 					}
 
 				case 1:
@@ -239,6 +278,18 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 					}
 
 				case 2:
+					if ctl.nav.OnOpenPinnedCards != nil {
+						pwCount := len(snap.PinnedWidgets)
+						wallLbl := i18n.T("pinned.open_wall_btn")
+						if pwCount > 0 {
+							wallLbl = i18n.Tf("pinned.open_wall_count", map[string]any{"count": pwCount})
+						}
+						openWallBtn := components.CompactSecondaryButton(c, wallLbl, theme.IconPin, false)
+						if openWallBtn.Clicked() {
+							ctl.inspectorOpen = false
+							ctl.nav.OnOpenPinnedCards("")
+						}
+					}
 					components.SectionCard(c, i18n.Tf("inspector.pins_title", map[string]any{"count": len(pins)}), "", nil, func() {
 						if len(pins) == 0 {
 							ui.Text(c, i18n.T("inspector.pins_empty")).FontSize(13).TextColor(t.TextMuted)
@@ -317,6 +368,9 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 						}
 					}
 					components.SectionCard(c, i18n.Tf("inspector.routines_title", map[string]any{"count": len(roomRoutines)}), "", nil, func() {
+						if rm := findRoomByID(snap, roomID); rm != nil && rm.ArchivedAt != nil {
+							components.StatusBanner(c, components.ToneNeutral, i18n.T("inspector.routines_archived_notice"), "", nil)
+						}
 						if len(roomRoutines) == 0 {
 							ui.Text(c, i18n.T("inspector.routines_empty")).FontSize(13).TextColor(t.TextMuted)
 							return
@@ -469,7 +523,7 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 		})
 	})
 
-	ctl.viewInspectorConfirmSheets(c)
+	ctl.viewInspectorConfirmSheets(c, snap)
 }
 
 func buildRoomHistoryShareURL(baseURL string, share api.RoomHistoryShare) string {
@@ -492,10 +546,11 @@ func buildRoomHistoryShareURL(baseURL string, share api.RoomHistoryShare) string
 	return "/shared-room-history#" + token
 }
 
-func (ctl *Controller) viewInspectorConfirmSheets(c *ui.Context) {
+func (ctl *Controller) viewInspectorConfirmSheets(c *ui.Context, snap state.Snapshot) {
 	ctl.mu.Lock()
 	roomID := ctl.inspectorRoomID
 	delRoomName := ctl.inspDeleteRoomName
+	members := append([]api.RoomMember(nil), ctl.inspMembers...)
 	rmMember := ctl.inspRemoveMemberTarget
 	revShare := ctl.inspRevokeShareTarget
 	ctl.mu.Unlock()
@@ -503,11 +558,19 @@ func (ctl *Controller) viewInspectorConfirmSheets(c *ui.Context) {
 	if delRoomName == "" {
 		delRoomName = roomID
 	}
-	components.ActionSheet(c, &ctl.inspDeleteRoomOpen, mobile.ActionSheetOptions{
-		Title:   i18n.Tf("inspector.delete_title", map[string]any{"name": delRoomName}),
-		Message: i18n.T("inspector.delete_body"),
-		Cancel:  i18n.T("common.cancel"),
-	}, mobile.Action{
+	roomItem := findRoomByID(snap, roomID)
+	canArchiveInstead := roomItem != nil && roomItem.ArchivedAt == nil && canManageRoomArchive(snap, roomItem, members)
+	var deleteActions []mobile.Action
+	if canArchiveInstead {
+		deleteActions = append(deleteActions, mobile.Action{
+			Label: i18n.T("inspector.archive_instead_btn"),
+			OnTap: func() {
+				components.HapticLight()
+				ctl.setRoomArchiveAsync(roomID, delRoomName, true, true)
+			},
+		})
+	}
+	deleteActions = append(deleteActions, mobile.Action{
 		Label:       i18n.T("inspector.delete_btn"),
 		Destructive: true,
 		OnTap: func() {
@@ -515,6 +578,11 @@ func (ctl *Controller) viewInspectorConfirmSheets(c *ui.Context) {
 			ctl.deleteRoomAsync(roomID)
 		},
 	})
+	components.ActionSheet(c, &ctl.inspDeleteRoomOpen, mobile.ActionSheetOptions{
+		Title:   i18n.Tf("inspector.delete_title", map[string]any{"name": delRoomName}),
+		Message: i18n.T("inspector.delete_body"),
+		Cancel:  i18n.T("common.cancel"),
+	}, deleteActions...)
 
 	memberName := rmMember.Actor.DisplayName
 	if memberName == "" {

@@ -145,6 +145,7 @@ type Message struct {
 	RoomID           string
 	Author           store.Actor
 	MessageKind      string
+	DeliveryMode     string
 	RawMessage       string
 	Segments         []Segment
 	CreatedAt        time.Time

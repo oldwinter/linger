@@ -325,15 +325,15 @@ export class AppMenuModule implements Module {
     this.#lastUpdateSignature = undefined;
     const platform = this.#options.platform ?? process.platform;
     if (platform !== "darwin" || this.#options.headless?.()) return;
-    const onBundleUpdateChanged = (): void => {
+    const onUpdateChanged = (): void => {
       const update = this.#mergedUpdateState();
       if (trayUpdateSignature(update) === this.#lastUpdateSignature) return;
       this.#refresh(update);
     };
     this.#unsubscribe.push(
       ctx.bus.on("language.changed", () => this.#refresh()),
-      ctx.bus.on("update.changed", () => this.#refresh()),
-      ctx.bus.on("bundle.update_changed", onBundleUpdateChanged),
+      ctx.bus.on("update.changed", onUpdateChanged),
+      ctx.bus.on("bundle.update_changed", onUpdateChanged),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("computer.changed", () => this.#refresh()),
@@ -439,6 +439,7 @@ export class AppMenuModule implements Module {
               "ReleaseOrchestrator",
             ),
             bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
+            userInitiated: true,
           });
         },
         installUpdateNow: () => {
@@ -449,6 +450,7 @@ export class AppMenuModule implements Module {
             ),
             bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
             force: true,
+            userInitiated: true,
           });
         },
         cancelUpdateWait: () => {

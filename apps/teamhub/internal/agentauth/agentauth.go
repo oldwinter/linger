@@ -80,6 +80,7 @@ func taskContextBlocked(tool string) bool {
 		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
 		"update_look_around_config", "trigger_look_around_run",
 		"export_agent_package", "import_agent_package",
+		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export",
 		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown",
 		"allow_external_asker", "revoke_external_asker", "upsert_external_channel_binding", "delete_external_channel_binding", "leave_external_thread":
 		return true
@@ -475,7 +476,8 @@ func businessAction(action string) bool {
 // Knowledge actions read the Agent owner's personal knowledge and tracking items.
 func knowledgeAction(action string) bool {
 	switch action {
-	case "search_knowledge", "read_knowledge", "list_tracking_items", "add_tracking_item", "update_tracking_item", "complete_tracking_item":
+	case "search_knowledge", "read_knowledge", "list_tracking_items", "add_tracking_item", "update_tracking_item", "complete_tracking_item",
+		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export":
 		return true
 	}
 	return false
@@ -512,6 +514,9 @@ func businessCapability(i Authorization, action string) bool {
 	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "export_agent_package", "import_agent_package":
 		// Any meta Context; an alter_ego cannot manage Agents.
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
+	case "wiki_sync_export", "wiki_sync_pull", "wiki_garden_export":
+		// Bulk Wiki Vault sync and Knowledge Garden export require a Meta Context with a bound Human owner.
+		return i.ParticipantTaskID == "" && i.UserArtifactOwnerActorID != "" && i.Target.Kind != "document"
 	case "get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile":
 		// Only an AnotherMe acts on its owner's Profile, from its Meta or a Task.
 		return i.AgentType == "anotherme" && i.UserArtifactOwnerActorID != "" && i.Target.Kind != "document"

@@ -212,15 +212,6 @@ func (l *Library) runPrefixWarmup(
 	}
 }
 
-func (l *Library) cancelPrefixWarmup(modelID string) {
-	if modelID == "" {
-		return
-	}
-	l.mu.Lock()
-	l.cancelPrefixWarmupLocked(modelID)
-	l.mu.Unlock()
-}
-
 func (l *Library) cancelPrefixWarmupLocked(modelID string) {
 	if modelID == "" {
 		return

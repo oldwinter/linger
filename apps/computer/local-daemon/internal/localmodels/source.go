@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -340,13 +341,17 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 		}
 	}
 	overlay := ReadOverlay(stateDir)
+	gwState, _ := ReadExternalGatewayState(stateDir)
+	piTakenOverByGateway := ExternalGatewayTakesOverRuntime(gwState, "pi")
 	if overlay == nil {
 		for key, value := range result {
 			if strings.EqualFold(key, "PI_CODING_AGENT_DIR") && isManagedProfilePath(stateDir, value, "byok-home") {
 				delete(result, key)
 			}
 		}
-		if managedPiProfileHasActiveProviders(stateDir, nil) {
+		if piTakenOverByGateway && managedPiProfileHasActiveProviders(stateDir, nil) {
+			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
+		} else if managedPiProfileHasActiveProviders(stateDir, nil) && !managedPiMissingPersonalProfile(base, stateDir) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result
@@ -357,10 +362,15 @@ func OverlayEnvironment(base map[string]string, stateDir string) map[string]stri
 		}
 	}
 	if overlay.Mode == "subscription" {
-		// In subscription + pi mode, leave the user's personal ~/.pi/agent
-		// visible so their Pi subscription auth works; explicit local or BYOK
-		// Operations inject managed pi-home per Operation instead.
-		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) {
+		if piTakenOverByGateway && managedPiProfileHasActiveProviders(stateDir, overlay) {
+			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
+			return result
+		}
+		// Leave the user's personal ~/.pi/agent visible in subscription + pi
+		// mode and whenever personal Pi models or auth.json are not covered by
+		// pi-home (Issue #497). Explicit local or BYOK Operations inject
+		// managed pi-home per Operation instead.
+		if overlay.Runtime != "pi" && managedPiProfileHasActiveProviders(stateDir, overlay) && !managedPiMissingPersonalProfile(base, stateDir) {
 			result["PI_CODING_AGENT_DIR"] = ManagedPiDir(stateDir)
 		}
 		return result
@@ -758,6 +768,14 @@ func compareVersionNames(a, b string) int {
 	return strings.Compare(a, b)
 }
 
+// AirlockProvider supplies live Privacy Airlock configuration and activation
+// state so ModelSource routes outbound BYOK cloud traffic through the loopback
+// Airlock proxy whenever Airlock is enabled.
+type AirlockProvider interface {
+	AirlockConfig() *privacy.AirlockConfig
+	AirlockActive() bool
+}
+
 // ModelSourceOptions configures a ModelSource controller.
 type ModelSourceOptions struct {
 	// StateDirectory holds model-source.json, byok.json, and pi-home.
@@ -784,6 +802,9 @@ type ModelSourceOptions struct {
 	// can verify that an explicit local-model switch resolves to the requested
 	// model's pi_model instead of silently keeping another loaded model.
 	LibrarySnapshot func() *wire.LocalModelsSnapshot
+	// Airlock optionally provides live Privacy Airlock wiring for outbound BYOK
+	// cloud traffic.
+	Airlock AirlockProvider
 }
 
 // RuntimeModelOption is one model a Runtime offers, as Runtime discovery
@@ -814,7 +835,10 @@ type ModelSource struct {
 	mu                 sync.Mutex
 	settingsSyncMu     sync.RWMutex
 	settingsSyncMissed atomic.Bool
+	airlockMu          sync.RWMutex
+	airlock            AirlockProvider
 	byokProxy          *byokPathProxy
+	hasByokProxy       atomic.Bool
 	// waiting, when set, runs once a Run has noted when it started waiting
 	// for mu, so a test can release the lock after every Run waits on it.
 	waiting func()
@@ -867,7 +891,41 @@ func NewModelSource(options ModelSourceOptions) *ModelSource {
 		testTimeout:     testTimeout,
 		applyTimeout:    applyTimeout,
 		onApplied:       options.OnApplied,
+		airlock:         options.Airlock,
 	}
+}
+
+// SetAirlockProvider attaches or replaces the live Privacy Airlock provider.
+func (m *ModelSource) SetAirlockProvider(provider AirlockProvider) {
+	if m == nil {
+		return
+	}
+	m.airlockMu.Lock()
+	m.airlock = provider
+	m.airlockMu.Unlock()
+}
+
+func (m *ModelSource) airlockActive() bool {
+	if m == nil {
+		return false
+	}
+	m.airlockMu.RLock()
+	provider := m.airlock
+	m.airlockMu.RUnlock()
+	return provider != nil && provider.AirlockActive()
+}
+
+func (m *ModelSource) airlockConfig() *privacy.AirlockConfig {
+	if m == nil {
+		return nil
+	}
+	m.airlockMu.RLock()
+	provider := m.airlock
+	m.airlockMu.RUnlock()
+	if provider == nil || !provider.AirlockActive() {
+		return nil
+	}
+	return provider.AirlockConfig()
 }
 
 func (m *ModelSource) currentTool() *Tool {
@@ -882,6 +940,7 @@ func (m *ModelSource) Close() {
 	m.mu.Lock()
 	proxy := m.byokProxy
 	m.byokProxy = nil
+	m.hasByokProxy.Store(false)
 	m.mu.Unlock()
 	proxy.Close()
 }
@@ -1001,7 +1060,7 @@ func (m *ModelSource) withSettingsSyncWriteLocked(fn func() (wire.ModelSourceSta
 	m.settingsSyncMu.Lock()
 	defer func() {
 		if m.settingsSyncMissed.Swap(false) && m.library != nil {
-			_, _, _ = SyncLocalPiProfile(m.stateDir, m.library.Specs(), "")
+			_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "")
 		}
 		m.settingsSyncMu.Unlock()
 	}()
@@ -1152,6 +1211,7 @@ func (m *ModelSource) stopByokProxyLocked() {
 		m.byokProxy.Close()
 		m.byokProxy = nil
 	}
+	m.hasByokProxy.Store(false)
 }
 
 func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
@@ -1176,7 +1236,7 @@ func (m *ModelSource) unloadLocalModelsLocked(ctx context.Context) {
 			_, _, _ = m.runToolOnce(ctx, Action{Name: ActionUnload, Model: row.ID})
 		}
 	}
-	_, _, _ = SyncLocalPiProfile(m.stateDir, nil, "")
+	_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), nil, "")
 }
 
 func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName string, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
@@ -1200,7 +1260,7 @@ func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName s
 	if m.library != nil {
 		remainingSpecs = m.library.Specs()
 	}
-	_, _, _ = syncLocalPiProfileWithMode(m.stateDir, remainingSpecs, "", false)
+	_, _, _ = syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false)
 	if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
 		Schema:       modelSourceSchema,
 		Mode:         "subscription",
@@ -1241,22 +1301,28 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 
 func (m *ModelSource) ensureByokTargetLocked(creds ByokCredentials) (piBaseURL, piAPI string, gatewayURL *string, err error) {
 	piBaseURL, piAPI, direct := DirectPiByokTarget(creds)
-	if direct {
+	airlockActive := m.airlockActive()
+	if direct && !airlockActive {
 		m.stopByokProxyLocked()
 		return piBaseURL, piAPI, nil, nil
 	}
 	if !m.oneShot {
-		if m.byokProxy == nil || !m.byokProxy.Matches(creds) {
+		if m.byokProxy == nil || !m.byokProxy.Matches(creds, airlockActive) {
 			m.stopByokProxyLocked()
 			var transport http.RoundTripper
 			if m.httpClient != nil {
 				transport = m.httpClient.Transport
 			}
-			proxy, startErr := startByokPathProxy(creds, transport)
+			var airlockCfg *privacy.AirlockConfig
+			if airlockActive {
+				airlockCfg = m.airlockConfig()
+			}
+			proxy, startErr := startByokPathProxyWithAirlock(creds, transport, airlockCfg)
 			if startErr != nil {
 				return "", "", nil, startErr
 			}
 			m.byokProxy = proxy
+			m.hasByokProxy.Store(true)
 		}
 		gw := m.byokProxy.GatewayURL()
 		return m.byokProxy.PiBaseURL(creds.Protocol), piAPI, &gw, nil
@@ -1301,7 +1367,8 @@ func (m *ModelSource) materializeByokLocked(creds ByokCredentials, previousPaths
 
 func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string, previousPaths map[string]string) (wire.ModelSourceStatus, error) {
 	tool := m.currentTool()
-	if tool == nil || !tool.installed() {
+	hasSource := (tool != nil && tool.installed()) || (m.library != nil && m.library.HasAnySource())
+	if !hasSource {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:    CodeToolNotInstalled,
 			Message: "The localmodels tool is not installed on this Computer.",
@@ -1362,7 +1429,7 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 			_, _, _ = SyncByokProviderOnly(m.stateDir, *creds, piBaseURL, piAPI)
 		}
 	}
-	piDir, activePiModel, err := syncLocalPiProfileWithMode(m.stateDir, specs, preferredPiModel, false)
+	piDir, activePiModel, err := syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), specs, preferredPiModel, false)
 	if err != nil {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:      CodeToolFailed,
@@ -1497,9 +1564,12 @@ func IsByokRuntimeModel(id string) bool {
 		strings.HasPrefix(id, "localmodels-byok/")
 }
 
-// IsLocalRuntimeModel reports whether id names a Daemon-managed local model.
+// IsLocalRuntimeModel reports whether id names a direct Daemon-managed local model.
+// Models routed through an external gateway (extgw-magpie/*) return false even
+// when wrapping a local backend, so direct local oMLX routing stays isolated.
 func IsLocalRuntimeModel(id string) bool {
 	return !IsByokRuntimeModel(id) &&
+		!IsExternalGatewayRuntimeModel(id) &&
 		(strings.HasPrefix(id, localPiProviderPrefix) ||
 			strings.HasPrefix(id, "localmodels/") ||
 			strings.HasPrefix(id, "localmodels-library/"))

@@ -52,6 +52,7 @@ export const searchMessages = defineMessages("search", {
   noDescription: "No description yet",
   roomKind: "Room",
   agentTag: "Agent",
+  archivedTag: "Archived",
   ageNow: "now",
   ageMinutes: "{value}m",
   ageHours: "{value}h",

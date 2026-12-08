@@ -52,7 +52,8 @@ export function PhonePairingDialog({
     ...pairedPhonesQueryOptions(client),
     refetchInterval: pairedPollMs,
   });
-  const newPhone = phones.data?.items.find((phone) => !known.has(phone.id));
+  const phoneItems = Array.isArray(phones.data?.items) ? phones.data.items : [];
+  const newPhone = phoneItems.find((phone) => !known.has(phone.id));
   const reportPaired = useEffectEvent((phone: PairedPhone) => onPaired(phone));
   useEffect(() => {
     if (newPhone?.status === "approved") reportPaired(newPhone);
@@ -107,7 +108,9 @@ export function PhonePairingDialog({
               <Button onClick={newCode}>{t(m.newCode)}</Button>
             )}
           </div>
-        ) : !code.data.relay_url && code.data.lan_urls.length === 0 ? (
+        ) : !code.data.relay_url &&
+          (!Array.isArray(code.data.lan_urls) ||
+            code.data.lan_urls.length === 0) ? (
           <div className="w-full">
             <FormFeedback tone="danger">{t(m.unreachable)}</FormFeedback>
           </div>

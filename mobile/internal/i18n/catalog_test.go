@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
@@ -305,6 +306,90 @@ func TestNoUnusedCatalogKeys(t *testing.T) {
 	}
 }
 
+func TestAllReferencedCatalogKeysExist(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot resolve caller path")
+	}
+	mobileRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	enMap := loadRawCatalog(t, LocaleEN)
+	zhMap := loadRawCatalog(t, LocaleZhHans)
+
+	extCallRe := regexp.MustCompile(`\bi18n\.(?:T|Tf)\(\s*"([^"\\]+)"`)
+	extTpRe := regexp.MustCompile(`\bi18n\.Tp\([^,]+,\s*"([^"\\]+)"`)
+	localCallRe := regexp.MustCompile(`\b(?:T|Tf)\(\s*"([^"\\]+)"`)
+
+	var missing []string
+	seen := map[string]struct{}{}
+	for _, sub := range []string{"cmd", "internal"} {
+		root := filepath.Join(mobileRoot, sub)
+		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			data, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			rel, _ := filepath.Rel(mobileRoot, p)
+			inI18nPkg := strings.HasPrefix(filepath.ToSlash(rel), "internal/i18n/")
+			for lineNo, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), "//") {
+					continue
+				}
+				var keys []string
+				for _, m := range extCallRe.FindAllStringSubmatch(line, -1) {
+					keys = append(keys, m[1])
+				}
+				for _, m := range extTpRe.FindAllStringSubmatch(line, -1) {
+					keys = append(keys, m[1])
+				}
+				if inI18nPkg {
+					for _, m := range localCallRe.FindAllStringSubmatch(line, -1) {
+						keys = append(keys, m[1])
+					}
+				}
+				for _, key := range keys {
+					_, inEN := enMap[key]
+					_, inZH := zhMap[key]
+					if !inEN || !inZH {
+						entry := rel + ":" + key
+						if _, dup := seen[entry]; !dup {
+							seen[entry] = struct{}{}
+							missing = append(missing, filepath.ToSlash(rel)+":"+strings.TrimSpace(line)+" (line "+strconvItoa(lineNo+1)+", missing key "+key+")")
+						}
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		t.Fatalf("missing i18n catalog keys referenced in Go source (%d):\n%s", len(missing), strings.Join(missing, "\n"))
+	}
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
 func TestLabelHelpersAndWindowTitle(t *testing.T) {
 	t.Cleanup(func() {
 		SetSystemLocaleFunc(nil)
@@ -397,12 +482,39 @@ func TestLabelHelpersAndWindowTitle(t *testing.T) {
 		{"TelemetryBottleneckLabel.prefill_compute_bound", TelemetryBottleneckLabel("prefill_compute_bound"), "prefill_compute_bound"},
 		{"TelemetryBottleneckLabel.healthy", TelemetryBottleneckLabel("healthy"), "healthy"},
 		{"TelemetryBottleneckLabel.idle", TelemetryBottleneckLabel("idle"), "idle"},
+		{"PrivacyTaskKindLabel.background_memory", PrivacyTaskKindLabel("background_memory"), "background_memory"},
+		{"PrivacyTaskKindLabel.wiki_refresh", PrivacyTaskKindLabel("wiki_refresh"), "wiki_refresh"},
+		{"PrivacyTaskKindLabel.proactive_shadow", PrivacyTaskKindLabel("proactive_shadow"), "proactive_shadow"},
+		{"PrivacyTaskKindLabel.meeting_notes", PrivacyTaskKindLabel("meeting_notes"), "meeting_notes"},
+		{"PrivacyTaskKindLabel.title_generation", PrivacyTaskKindLabel("title_generation"), "title_generation"},
+		{"PrivacyTaskKindLabel.tool_review", PrivacyTaskKindLabel("tool_review"), "tool_review"},
+		{"PrivacyTaskKindLabel.interactive_chat", PrivacyTaskKindLabel("interactive_chat"), "interactive_chat"},
+		{"PrivacyTaskKindLabel.deep_coding", PrivacyTaskKindLabel("deep_coding"), "deep_coding"},
+		{"PrivacyTaskKindLabel.task_delegation", PrivacyTaskKindLabel("task_delegation"), "task_delegation"},
+		{"PrivacyTaskKindLabel.hyphenated", PrivacyTaskKindLabel("background-memory"), "background-memory"},
 	}
 	for _, tc := range checks {
 		if tc.got == "" || tc.got == tc.raw {
 			t.Errorf("%s(%q) in zh-Hans = %q (expected localized label)", tc.name, tc.raw, tc.got)
 		}
 	}
+	if got := PrivacyTaskKindLabel("\u81ea\u5b9a\u4e49_\u4efb\u52a1\U0001f680"); !utf8.ValidString(got) || got != "\u81ea\u5b9a\u4e49 \u4efb\u52a1\U0001f680" {
+		t.Errorf("PrivacyTaskKindLabel non-ASCII fallback = %q (valid=%v)", got, utf8.ValidString(got))
+	}
+	if got := PrivacyTaskKindLabel("custom_audit-job"); got != "Custom Audit Job" {
+		t.Errorf("PrivacyTaskKindLabel ASCII fallback = %q, want Custom Audit Job", got)
+	}
+	if got := T("state.toast.host_updated"); got == "state.toast.host_updated" || got == "" {
+		t.Errorf("state.toast.host_updated in zh-Hans = %q", got)
+	}
+	SetPreference(config.LanguageEN)
+	if got := T("state.toast.host_updated"); got == "state.toast.host_updated" || got == "" {
+		t.Errorf("state.toast.host_updated in EN = %q", got)
+	}
+	if got := PrivacyTaskKindLabel("background_memory"); got != "Background memory" {
+		t.Errorf("PrivacyTaskKindLabel(background_memory) EN = %q", got)
+	}
+	SetPreference(config.LanguageZhHans)
 	if got := ServerURLModeLabel("custom_mode"); got != "custom_mode" {
 		t.Errorf("unknown fallback = %q, want custom_mode", got)
 	}

@@ -622,4 +622,85 @@ describe("Settings › Phones", () => {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
   });
+
+  it("requires confirmation showing node name and URL before removing a custom relay and gives switches an expanded hit target", async () => {
+    const customRelay: RelayNode = {
+      id: "relay_custom_1",
+      url: "ws://203.0.113.7:7787",
+      label: "Office Relay",
+      kind: "custom",
+      enabled: true,
+      connected: true,
+    };
+    let nodes = [...officialNodes, customRelay];
+    const runtime = renderPage(
+      () => [iphone],
+      () => nodes,
+    );
+    const remove = vi.fn(({ params }: { params: Record<string, string> }) => {
+      nodes = nodes.filter((node) => node.id !== params.relayId);
+      return undefined;
+    });
+    runtime.server.on("DELETE", "/v0/mobile/relays/{relayId}", remove);
+
+    const list = await screen.findByRole("list", { name: "Relay nodes" });
+    const switchBtn = within(list).getByRole("switch", {
+      name: "Use Office Relay",
+    });
+    expect(switchBtn).toHaveClass("h-11", "min-w-11", "md:h-9", "md:min-w-11");
+
+    const removeBtn = within(list).getByRole("button", {
+      name: "Remove Office Relay",
+    });
+    expect(removeBtn).toHaveAttribute("data-voice-risk", "never");
+
+    fireEvent.click(removeBtn);
+    const dialog = screen.getByRole("dialog", { name: "Remove Office Relay?" });
+    expect(dialog).toHaveTextContent("ws://203.0.113.7:7787");
+    expect(remove).not.toHaveBeenCalled();
+
+    const confirmBtn = within(dialog).getByRole("button", { name: "Remove" });
+    expect(confirmBtn).toHaveAttribute("data-voice-risk", "never");
+
+    // Cancelling closes the dialog without issuing DELETE.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.queryByRole("dialog", { name: "Remove Office Relay?" }),
+    ).toBeNull();
+    expect(remove).not.toHaveBeenCalled();
+
+    // Confirming removes the node and closes the dialog.
+    fireEvent.click(removeBtn);
+    const reopened = screen.getByRole("dialog", {
+      name: "Remove Office Relay?",
+    });
+    fireEvent.click(within(reopened).getByRole("button", { name: "Remove" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Remove Office Relay?" }),
+      ).toBeNull(),
+    );
+    expect(remove).toHaveBeenCalledOnce();
+    expect(remove.mock.calls[0]?.[0].params.relayId).toBe("relay_custom_1");
+    expect(list).not.toHaveTextContent("Office Relay");
+  });
+
+  it("survives malformed /v0/me/phones payloads without items during phone pairing polling", async () => {
+    let calls = 0;
+    const runtime = renderPage(() => {
+      calls += 1;
+      if (calls === 1) return [];
+      return undefined as unknown as PairedPhone[];
+    });
+    runtime.server.on("GET", "/v0/me/phones", () =>
+      calls++ === 0 ? { items: [] } : {},
+    );
+    runtime.server.on("POST", "/v0/me/phone-pairings", () =>
+      pairingCode({ lan_urls: undefined as unknown as string[] }),
+    );
+    const dialog = await openPairing();
+    expect(
+      await within(dialog).findByRole("img", { name: "Pairing code" }),
+    ).toBeVisible();
+  });
 });

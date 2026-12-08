@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { ExecutionContextRef } from "../../../src/agent/executor/context-ref.js";
-import { runKind } from "../../../src/agent/executor/run-kind.js";
+import {
+  allowsSteerDelivery,
+  runKind,
+} from "../../../src/agent/executor/run-kind.js";
 import type { Message } from "../../../src/agent/executor/types.js";
 
 const meta = {
@@ -103,5 +106,49 @@ describe("runKind", () => {
         inbox("room:r", { authorType: "agent", messageKind: "conversation" }),
       ]),
     ).toBe("agent_message");
+  });
+});
+
+describe("allowsSteerDelivery", () => {
+  it("defaults conversation messages to queue unless deliveryMode is steer", () => {
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", { authorType: "user", messageKind: "conversation" }),
+      ]),
+    ).toBe(false);
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "conversation",
+          deliveryMode: "queue",
+        }),
+      ]),
+    ).toBe(false);
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "conversation",
+          deliveryMode: "steer",
+        }),
+      ]),
+    ).toBe(true);
+  });
+
+  it("keeps non-conversation internal wakes immediate", () => {
+    expect(
+      allowsSteerDelivery([
+        inbox("room:r", {
+          authorType: "user",
+          messageKind: "agent_runtime",
+          humanWaiting: true,
+        }),
+      ]),
+    ).toBe(true);
+    expect(
+      allowsSteerDelivery([inbox("taskmeta:task-1", { authorType: "agent" })]),
+    ).toBe(true);
+    expect(allowsSteerDelivery([followUp])).toBe(true);
   });
 });

@@ -44,7 +44,21 @@ export {
 } from "./host-memory.js";
 
 export {
+  createHostTelemetryProbe,
+  DEFAULT_HOST_TELEMETRY_CACHE_TTL_MS,
+  DEFAULT_TELEMETRY_COMMAND_TIMEOUT_MS,
+  parseDarwinIdleSeconds,
+  parseDarwinPowerSource,
+  parseDarwinThermalState,
+  parseLinuxPowerOnline,
+  type HostTelemetryProbe,
+  type HostTelemetryProbeOptions,
+  type ParsedPowerSource,
+} from "./host-telemetry.js";
+
+export {
   DEFAULT_IDLE_GATE_POLICY,
+  DEFAULT_MIN_FREE_MEMORY_BYTES,
   evaluateIdleGate,
   IdleGateMonitor,
   type HostTelemetrySnapshot,

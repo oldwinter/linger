@@ -865,15 +865,21 @@ func managedPiMatchesLocalSpec(stateDir string, spec DirectPiModelSpec) bool {
 		expectedAPI = "openai-completions"
 	}
 	expectedBaseURL := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
-	expectedKey := escapePiConfigLiteral(readLocalAPIKey(spec.APIKeyFile))
+	expectedKey := escapePiConfigLiteral(resolveDirectPiSpecAPIKey(spec))
 	if entry.BaseURL != expectedBaseURL || entry.API != expectedAPI || entry.APIKey != expectedKey {
 		return false
 	}
 	expectedCompat := piModelCompatForEndpoint(expectedAPI, expectedBaseURL)
 	expectedReasoning := len(spec.Efforts) > 0
 	expectedMap := thinkingLevelMapForSpec(spec)
+	expectedContextWindow := spec.ContextTokens
+	if expectedContextWindow == 0 {
+		expectedContextWindow = defaultLocalContext
+	}
 	matchedModel := slices.ContainsFunc(entry.Models, func(model piModelEntry) bool {
 		return model.ID == spec.Model &&
+			model.ContextWindow == expectedContextWindow &&
+			model.MaxTokens == resolveManagedPiMaxTokensForSpec(spec, expectedContextWindow, &model) &&
 			samePiModelCompat(model.Compat, expectedCompat) &&
 			model.Reasoning == expectedReasoning &&
 			thinkingLevelMapsEqual(model.ThinkingLevelMap, expectedMap)

@@ -478,6 +478,8 @@ function RoomShellContent({
   const [frameTitleSlot, setFrameTitleSlot] = useState<HTMLElement | null>(
     null,
   );
+  const [chatListToggleHost, setChatListToggleHost] =
+    useState<HTMLElement | null>(null);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<"search" | "jump">("search");
@@ -686,7 +688,7 @@ function RoomShellContent({
           }
         />
         <div
-          className="app-shell flex h-dvh min-h-0 overflow-hidden bg-app-canvas text-app-ink"
+          className="app-shell relative flex h-dvh min-h-0 overflow-hidden bg-app-canvas text-app-ink"
           inert={inert}
         >
           <RoomNavigation
@@ -694,6 +696,7 @@ function RoomShellContent({
             actionCenterOpen={actionCenterOpen}
             actionCenterTabRequest={actionCenterTabRequest}
             autoListCollapsed={autoListCollapsed}
+            chatListToggleHost={chatListToggleHost}
             username={spaceOwnerNameFor(identity, tenantId)}
             accountMenu={
               <AccountMenu
@@ -735,47 +738,48 @@ function RoomShellContent({
                 </span>
               </div>
             )}
-            {onConnectComputer ? (
-              <div
-                className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
-                role="status"
-              >
-                <span>{t(roomSurfaceMessages.readOnlyModeBanner)}</span>
-                <Button
-                  onClick={onConnectComputer}
-                  size="compact"
-                  tone="secondary"
-                >
-                  {t(roomSurfaceMessages.connectComputer)}
-                </Button>
-              </div>
-            ) : null}
-            {logout.error ? (
-              <div
-                className="flex shrink-0 items-center gap-3 px-4 py-3 text-sm text-app-danger"
-                role="alert"
-              >
-                <span>{t(authMessages.logoutUnconfirmed)}</span>
-                <Button
-                  data-voice-risk="never"
-                  loading={logout.isPending}
-                  onClick={logout.mutate}
-                  tone="ghost"
-                >
-                  {logout.isPending
-                    ? t(roomSurfaceMessages.loggingOut)
-                    : t(roomSurfaceMessages.retryLogout)}
-                </Button>
-              </div>
-            ) : null}
             {/* Pages without their own header row put their title in this bar
-              on the desktop window frame; Room and Library hide it. */}
+              on the desktop window frame; Room and Library hide it. Keep it
+              pinned above shell banners so top window dragging never shifts down. */}
             {desktopShell ? (
               <div className="desktop-frame-bar">
                 <div className="flex min-w-0 flex-1" ref={setFrameTitleSlot} />
               </div>
             ) : null}
             <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
+              {onConnectComputer ? (
+                <div
+                  className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
+                  role="status"
+                >
+                  <span>{t(roomSurfaceMessages.readOnlyModeBanner)}</span>
+                  <Button
+                    onClick={onConnectComputer}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(roomSurfaceMessages.connectComputer)}
+                  </Button>
+                </div>
+              ) : null}
+              {logout.error ? (
+                <div
+                  className="flex shrink-0 items-center gap-3 px-4 py-3 text-sm text-app-danger"
+                  role="alert"
+                >
+                  <span>{t(authMessages.logoutUnconfirmed)}</span>
+                  <Button
+                    data-voice-risk="never"
+                    loading={logout.isPending}
+                    onClick={logout.mutate}
+                    tone="ghost"
+                  >
+                    {logout.isPending
+                      ? t(roomSurfaceMessages.loggingOut)
+                      : t(roomSurfaceMessages.retryLogout)}
+                  </Button>
+                </div>
+              ) : null}
               <DesktopBarSlot value={frameTitleSlot}>
                 {changingPage ? (
                   <AuthenticatedRouteLoading
@@ -808,6 +812,15 @@ function RoomShellContent({
               tenantId={tenantId}
             />
           </div>
+          {/* Mount persistent inset top-bar controls after the work surface so
+              Electron/Chromium draggable regions (evaluated strictly in DOM
+              order, ignoring z-index) never cover them with a later drag bar,
+              while staying inside .app-shell to inherit inert and maximized
+              panel visibility rules. */}
+          <div
+            className="app-shell-top-controls pointer-events-none absolute inset-0 z-40"
+            ref={setChatListToggleHost}
+          />
           {newRoomId ? (
             <Suspense fallback={null}>
               <RoomAddMembersDialog

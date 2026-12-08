@@ -708,28 +708,32 @@ func TestExpiredEverydayChromeWithUnconfirmedStopStaysForRetries(t *testing.T) {
 }
 
 func TestBrowserCallNotRunNamesACallThatNeverReachedChrome(t *testing.T) {
-	for err, want := range map[error]string{
-		errUserChromeRequired: "browser_connection_required",
-		errBrowserBusy:        "browser_busy",
-		errNoManagedBrowser:   "browser_unavailable",
-		&BrowserCommandError{Code: "BROWSER_UNAVAILABLE", Message: "missing"}: "browser_unavailable",
-		errors.Join(errUserChromeRejected, errors.New("cleanup")):             "browser_connection_invalid",
-		errUserChromeDisconnected: "browser_disconnected",
-		errUserChromeTransient:    "browser_connection_failed",
-		errBrowserRouteHumanlike:  "browser_route_humanlike",
-		fmt.Errorf("%w: remembered: %w", errBrowserRouteHumanlike, errNotSent): "browser_route_humanlike",
-		errBrowserSiteCooldown: "browser_site_cooldown",
-		fmt.Errorf("COMPUTER_BROWSER_REFUSED: %w", errBrowserSiteCooldown): "browser_site_cooldown",
-		errors.Join(errUserChromeDisconnected, errOutcomeUnknown):          "",
-		errors.Join(errUserChromeRejected, errOutcomeUnknown):              "",
-		errors.Join(errUserChromeTransient, errOutcomeUnknown):             "",
-		errors.Join(errBrowserRouteHumanlike, errOutcomeUnknown):           "",
-		errors.Join(errBrowserSiteCooldown, errOutcomeUnknown):             "",
-		errors.New("page did not load"):                                    "",
-		nil:                                                                "",
-	} {
-		if got := BrowserCallNotRun(err); got != want {
-			t.Fatalf("BrowserCallNotRun(%v) = %q, want %q", err, got, want)
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{err: errUserChromeRequired, want: "browser_connection_required"},
+		{err: errBrowserBusy, want: "browser_busy"},
+		{err: errNoManagedBrowser, want: "browser_unavailable"},
+		{err: &BrowserCommandError{Code: "BROWSER_UNAVAILABLE", Message: "missing"}, want: "browser_unavailable"},
+		{err: errors.Join(errUserChromeRejected, errors.New("cleanup")), want: "browser_connection_invalid"},
+		{err: errUserChromeDisconnected, want: "browser_disconnected"},
+		{err: errUserChromeTransient, want: "browser_connection_failed"},
+		{err: errBrowserRouteHumanlike, want: "browser_route_humanlike"},
+		{err: fmt.Errorf("%w: remembered: %w", errBrowserRouteHumanlike, errNotSent), want: "browser_route_humanlike"},
+		{err: errBrowserSiteCooldown, want: "browser_site_cooldown"},
+		{err: fmt.Errorf("COMPUTER_BROWSER_REFUSED: %w", errBrowserSiteCooldown), want: "browser_site_cooldown"},
+		{err: errors.Join(errUserChromeDisconnected, errOutcomeUnknown), want: ""},
+		{err: errors.Join(errUserChromeRejected, errOutcomeUnknown), want: ""},
+		{err: errors.Join(errUserChromeTransient, errOutcomeUnknown), want: ""},
+		{err: errors.Join(errBrowserRouteHumanlike, errOutcomeUnknown), want: ""},
+		{err: errors.Join(errBrowserSiteCooldown, errOutcomeUnknown), want: ""},
+		{err: errors.New("page did not load"), want: ""},
+		{err: nil, want: ""},
+	}
+	for _, tc := range cases {
+		if got := BrowserCallNotRun(tc.err); got != tc.want {
+			t.Fatalf("BrowserCallNotRun(%v) = %q, want %q", tc.err, got, tc.want)
 		}
 	}
 }

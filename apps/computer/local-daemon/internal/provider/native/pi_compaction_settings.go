@@ -70,14 +70,35 @@ func PiCompactionThresholds(contextWindow int) (reserveTokens, keepRecentTokens 
 	return reserveTokens, keepRecentTokens
 }
 
-// IsLocalPiCompactionModel reports whether modelID targets a Linger-managed
-// local inference model (llama.cpp, oMLX, MLX, or local library alias) that
-// benefits from 24 GB Apple Silicon soft compaction triggers in the 32K-64K
-// context window band. Cloud models return false and keep standard thresholds.
+// IsExternalGatewayPiModel reports whether modelID targets the isolated
+// external gateway provider ("extgw-magpie" / "extgw-magpie/*").
+func IsExternalGatewayPiModel(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return lower == "extgw-magpie" || strings.HasPrefix(lower, "extgw-magpie/")
+}
+
+// IsLocalPiCompactionModel reports whether modelID targets a local inference
+// model (direct llama.cpp, oMLX, MLX, local library alias, or a local backend
+// wrapped behind extgw-magpie/) that benefits from 24 GB Apple Silicon soft
+// compaction triggers in the 32K-64K context window band. Cloud models return
+// false and keep standard thresholds.
 func IsLocalPiCompactionModel(modelID string) bool {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
 	if lower == "" {
 		return false
+	}
+	if inner, ok := strings.CutPrefix(lower, "extgw-magpie/"); ok {
+		return strings.HasPrefix(inner, "omlx/") ||
+			strings.HasPrefix(inner, "o-mlx/") ||
+			strings.HasPrefix(inner, "mlx/") ||
+			strings.HasPrefix(inner, "mlx-lm/") ||
+			strings.HasPrefix(inner, "mlx-serve/") ||
+			strings.HasPrefix(inner, "ollama/") ||
+			strings.HasPrefix(inner, "lmstudio/") ||
+			strings.HasPrefix(inner, "lm-studio/") ||
+			strings.HasPrefix(inner, "local-llama/") ||
+			strings.HasPrefix(inner, "llama.cpp/") ||
+			strings.HasPrefix(inner, "llamacpp/")
 	}
 	return strings.HasPrefix(lower, "localmodels-lib-") ||
 		strings.HasPrefix(lower, "localmodels-library/") ||

@@ -66,6 +66,8 @@ export interface TrayMenuState {
   readonly hudIslandVisible?: boolean;
   // Whether the user dragged the Dynamic Island HUD to a custom position.
   readonly hudIslandCustomPosition?: boolean;
+  // Whether downloaded updates automatically install once tasks stay idle.
+  readonly autoInstallUpdatesWhenIdle?: boolean;
 }
 
 // The tray menu. Items for features that do not exist yet
@@ -88,7 +90,7 @@ export const trayMenu = (
         ]
       : []),
     ...computerUseItems(state.computerUseApps, t),
-    ...updateItems(state.update, t),
+    ...updateItems(state.update, state.autoInstallUpdatesWhenIdle, t),
     { kind: "separator" },
     { kind: "action", action: "open", label: t(m.open) },
     // Capture without opening the app.
@@ -194,10 +196,12 @@ function computerUseItems(
 
 const updateItems = (
   update: TrayMenuState["update"],
+  autoInstallUpdatesWhenIdle: boolean | undefined,
   t: Translate,
 ): TrayMenuItem[] => {
   const isServiceUpdate =
     update?.scope === "web" || update?.scope === "backend";
+  const autoInstallEnabled = autoInstallUpdatesWhenIdle !== false;
   switch (update?.kind) {
     case "idle":
       return [
@@ -238,8 +242,10 @@ const updateItems = (
         {
           kind: "label",
           label: isServiceUpdate
-            ? t(m.serviceWaiting)
-            : t(m.waiting, { version: update.version }),
+            ? t(autoInstallEnabled ? m.serviceAutoWaiting : m.serviceWaiting)
+            : t(autoInstallEnabled ? m.autoWaiting : m.waiting, {
+                version: update.version,
+              }),
         },
         {
           kind: "action",

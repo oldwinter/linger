@@ -106,6 +106,7 @@ export interface RegisterVoiceProfileInput {
 export interface LocalTtsSynthesizeInput {
   readonly text: string;
   readonly voiceProfileId?: string;
+  readonly speakerRole?: VoiceProfileRole;
   readonly referenceAudioPath?: string;
   readonly speed?: number;
   readonly language?: string;
@@ -139,6 +140,7 @@ const DEFAULT_LOCAL_TTS_SAMPLE_RATE_HZ = 24_000;
 
 export interface HttpLoopbackTtsAdapterOptions {
   readonly endpointUrl?: string;
+  readonly authToken?: string;
   readonly modelId?: string;
   readonly defaultVoice?: string;
   readonly defaultSampleRateHz?: number;
@@ -1156,6 +1158,7 @@ function wrapRawPcm16AsWav(
 export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
   readonly endpointUrl: string;
   readonly #speechUrl: string;
+  readonly #authToken: string | undefined;
   readonly #modelId: string;
   readonly #defaultVoice: string;
   readonly #defaultSampleRateHz: number;
@@ -1170,6 +1173,7 @@ export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
     });
     this.endpointUrl = validated.toString().replace(/\/+$/u, "");
     this.#speechUrl = resolveSpeechEndpointUrl(this.endpointUrl);
+    this.#authToken = options.authToken?.trim() || undefined;
     this.#modelId = options.modelId ?? DEFAULT_LOCAL_TTS_MODEL;
     this.#defaultVoice = options.defaultVoice ?? "default";
     this.#defaultSampleRateHz =
@@ -1194,17 +1198,25 @@ export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
       assertSafeReferenceAudioPath(input.referenceAudioPath);
     }
 
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      ...(this.#authToken
+        ? { authorization: `Bearer ${this.#authToken}` }
+        : {}),
+    };
+
     const { response, body: rawAudio } = await fetchLoopbackWithLimit({
       url: this.#speechUrl,
       label: "local TTS endpoint",
       errorCode: "local_tts_failed",
       init: {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({
           model: this.#modelId,
           input: text,
           voice: input.voiceProfileId ?? this.#defaultVoice,
+          ...(input.speakerRole ? { speaker_role: input.speakerRole } : {}),
           response_format: "wav",
           speed: input.speed ?? 1,
           ...(input.referenceAudioPath
@@ -1225,13 +1237,19 @@ export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
     });
 
     if (!response.ok) {
+      const upstreamCode =
+        response.headers.get("x-tts-error-code")?.trim() || undefined;
       this.#logger.log("warn", "voice_companion.local_tts_http_error", {
         status: response.status,
+        ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
       });
       throw new VoiceCompanionError({
         code: "local_tts_failed",
         message: `Local TTS synthesis failed with HTTP ${response.status}.`,
-        details: { status: response.status },
+        details: {
+          status: response.status,
+          ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
+        },
       });
     }
 

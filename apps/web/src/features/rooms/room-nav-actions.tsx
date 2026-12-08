@@ -8,6 +8,7 @@ import {
 import {
   Add01Icon,
   AlarmClockIcon,
+  Archive02Icon,
   ArrowDown01Icon,
   ArrowUp01Icon,
   BellIcon,
@@ -370,6 +371,7 @@ export function RoomMentionMenu({
   markReadThrough,
   muted,
   name,
+  onArchive,
   organization,
   roomId,
   roomSnoozed,
@@ -380,6 +382,7 @@ export function RoomMentionMenu({
   markReadThrough?: number;
   muted: boolean;
   name: string;
+  onArchive?: () => void;
   organization?: RoomOrganizationMenuActions;
   roomId: string;
   roomSnoozed: boolean;
@@ -471,6 +474,17 @@ export function RoomMentionMenu({
             separatorBefore: true,
           },
         ]),
+    ...(onArchive
+      ? [
+          {
+            icon: <Icon icon={Archive02Icon} size={14} />,
+            label: t(roomListMessages.archiveRoomAction),
+            onSelect: onArchive,
+            separatorBefore: true,
+            voiceRisk: "never" as const,
+          },
+        ]
+      : []),
   ];
   return (
     <>
@@ -490,6 +504,7 @@ export function AgentRowMenu({
   agentId,
   markReadThrough,
   name,
+  onArchive,
   onTogglePin,
   organization,
   pinned,
@@ -499,6 +514,7 @@ export function AgentRowMenu({
   agentId: string | undefined;
   markReadThrough?: number;
   name: string;
+  onArchive?: () => void;
   onTogglePin: () => void;
   organization?: RoomOrganizationMenuActions;
   pinned: boolean;
@@ -545,6 +561,17 @@ export function AgentRowMenu({
           },
           ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
           ...roomOrganizationItems(organization, t, true),
+          ...(onArchive
+            ? [
+                {
+                  icon: <Icon icon={Archive02Icon} size={14} />,
+                  label: t(roomListMessages.archiveRoomAction),
+                  onSelect: onArchive,
+                  separatorBefore: true,
+                  voiceRisk: "never" as const,
+                },
+              ]
+            : []),
           {
             danger: true,
             disabled: !canDelete,
@@ -552,7 +579,7 @@ export function AgentRowMenu({
             voiceRisk: "never",
             label: t(roomListMessages.delete),
             onSelect: () => setDeleting(true),
-            separatorBefore: true,
+            separatorBefore: !onArchive,
           },
         ]}
         label={t(roomListMessages.moreActions, { name })}

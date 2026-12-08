@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { TeamHubProactiveRuleBook } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
-import { nextTimeChange } from "./rule-next";
+import { nextTimeChange, ruleFromBook } from "./rule-next";
 
 describe("nextTimeChange", () => {
   afterEach(() => {
@@ -35,6 +36,21 @@ describe("nextTimeChange", () => {
         .replace("{matter}", "AWS invoice")
         .replace("{taken}", zhCN.myRules.actionNotifyYou)
         .replace("{shadow}", zhCN.myRules.actionTrack),
+    );
+  });
+
+  it("handles missing rules arrays and unknown action enums safely", () => {
+    expect(
+      ruleFromBook({} as unknown as TeamHubProactiveRuleBook, "rule_1"),
+    ).toBeUndefined();
+    expect(
+      nextTimeChange({
+        matter: "Budget alert",
+        shadow_action: "future_action" as "notify",
+        taken_action: "constructor" as "track",
+      }),
+    ).toBe(
+      "On Budget alert, Another Me chose to constructor. From the next time this rule decides, it will future_action.",
     );
   });
 });

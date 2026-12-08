@@ -30,6 +30,7 @@ import { ChangelogClient } from "./changelog.js";
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
+  DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
   RUNTIME_PATHS,
   protectWithDaemon,
   spawnDaemon,
@@ -91,6 +92,7 @@ import { MobileCompanionModule } from "./mobile-companion.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { openWithXdg } from "./open-url.js";
+import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
 import { QuickNoteModule } from "./quick-note.js";
@@ -106,6 +108,7 @@ import { SystemPermissions } from "./system-permissions.js";
 import { createProxiedFetch } from "./system-proxy.js";
 import { TrayModule } from "./tray.js";
 import { updateNotice } from "./tray-menu.js";
+import { createUpdateTransportFetch } from "./update-fetch.js";
 import { UpdaterModule, updateInstallFor } from "./updater.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
@@ -275,6 +278,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       log.info("desktop.outbound_proxy", { source, ms }),
     onError: (error) =>
       log.warn("desktop.outbound_proxy_failed", { error: String(error) }),
+  });
+  // BundleUpdater performs hop-by-hop redirect validation and must not use
+  // Electron's net.fetch with redirect:"manual" (which rejects/cancels 3xx).
+  // Route V2 bundle checks and downloads through Node's updateFetch transport
+  // with full OS PAC/system + login-shell/env proxy and SSRF/downgrade guards.
+  const bundleUpdateFetch = createUpdateTransportFetch({
+    env: process.env,
+    loginShellEnv: loginShell,
+    resolveProxy: (url) => session.defaultSession.resolveProxy(url),
   });
   const shellDaemonPath = daemonExecutable();
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
@@ -450,7 +462,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     announce: (state) => {
       if (!Notification.isSupported()) return;
       const notice = new Notification(updateNotice(state, language.t));
-      notice.on("click", () => void updater.install());
+      notice.on("click", () => void updater.install({ userInitiated: true }));
       notice.show();
     },
     restart: async () => {
@@ -461,15 +473,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
     stopTasksBeforeUpdate: async () => {
       const current = config.get();
-      await Promise.allSettled([
+      const [roomStop] = await Promise.allSettled([
         stopActiveRoomRunsBeforeQuit({
           serverUrl: current.serverUrl,
           tenantId: current.tenantId,
           sessionCookie: webSessionCookie,
           log,
+          reason: "update_install",
         }),
-        daemon.stopTasksAndTerminate(),
+        daemon.stopTasksAndTerminate(DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON),
       ]);
+      return roomStop.status === "fulfilled" ? roomStop.value : undefined;
     },
     openExternal: (url) => shell.openExternal(url),
   });
@@ -527,6 +541,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       initialDaemon.daemonPath,
       path.join(userData, "logs", "computer-daemon.log"),
     ),
+    detachedSocket: process.platform !== "win32",
+    expectedDaemonExecutable: initialDaemon.daemonPath,
+    expectedAppVersion: initialDaemon.appVersion || shellVersion,
     credentials,
     directory: daemonDirectory,
     // The bundled teamhub CLI (or committed V2 store copy), run by the app's
@@ -615,7 +632,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     target: bundleTarget,
     enabled: app.isPackaged || process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1",
     isLocalMode: isLocalServerMode,
-    fetch: outboundFetch,
+    fetch: bundleUpdateFetch,
     ...(bundlePublicKey ? { publicKey: bundlePublicKey } : {}),
     ...(bundleCheckDelayMs !== undefined
       ? { checkDelayMs: bundleCheckDelayMs }
@@ -656,6 +673,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         tenantId: current.tenantId,
         sessionCookie: webSessionCookie,
         log,
+        reason: "update_install",
       });
     },
     ...(healthGateTimeoutMs !== undefined &&
@@ -900,6 +918,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     sessionCookie: webSessionCookie,
   });
   mobileCompanionRef.current = mobileCompanion;
+  const pinnedCards = new PinnedCardsModule();
   const modules: Module[] = [
     {
       name: "Config",
@@ -954,6 +973,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
     }),
+    pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),
       sessionCookie: webSessionCookie,
@@ -994,6 +1014,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       screenRecall,
       piPrewarmer,
       mobileCompanion,
+      pinnedCards,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
         openPath: (directoryPath) => shell.openPath(directoryPath),
@@ -1096,6 +1117,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         });
       });
     },
+    ...(process.platform !== "win32"
+      ? {
+          detachDaemonForUpdate: async () => {
+            await daemon.detachForUpdate();
+          },
+        }
+      : {}),
     // Stop local models through the live Go Computer Daemon in parallel with
     // `prepareShutdown` and `stopTasksBeforeQuit` before `ModuleHost.stop()`
     // terminates the Daemon, falling back to stateless CLI or `--stop` if

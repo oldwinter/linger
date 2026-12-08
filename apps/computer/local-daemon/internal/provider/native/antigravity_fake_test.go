@@ -456,6 +456,10 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 			sessionID = "fake-session"
 		}
 		if method == "session/new" {
+			if f.mode == "load-and-new-error" {
+				f.fail(id, -32603, "internal storage unavailable")
+				return
+			}
 			f.sessionSeq++
 			if f.sessionSeq > 1 {
 				sessionID = fmt.Sprintf("%s-%d", sessionID, f.sessionSeq)
@@ -466,8 +470,12 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 		}
 		if method == "session/load" {
 			sessionID, _ = params["sessionId"].(string)
-			if f.mode == "load-error" {
+			if f.mode == "load-error" || f.mode == "load-and-new-error" || f.mode == "resume-and-load-missing" {
 				f.fail(id, -32603, "session could not be loaded")
+				return
+			}
+			if f.mode == "load-permission-error" {
+				f.fail(id, -32603, "Failed to start Antigravity: language server failed to start: open /tmp/installation_id: operation not permitted")
 				return
 			}
 			if f.mode == "load-hang" {
@@ -482,11 +490,23 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 		}
 		if method == "session/resume" {
 			sessionID, _ = params["sessionId"].(string)
-			if f.mode == "unknown-session" || f.mode == "load-error" || f.mode == "resume-error" {
+			switch f.mode {
+			case "unknown-session", "load-error", "resume-error":
 				f.fail(id, -32603, "session could not be resumed")
 				return
-			}
-			if f.mode == "load-hang" {
+			case "resume-fallback-load", "resume-and-load-missing", "load-and-new-error":
+				f.fail(id, -32603, "Failed to read session "+sessionID+"; retry, or load it with session/load")
+				return
+			case "resume-permission-error":
+				f.fail(id, -32603, "Failed to start Antigravity: language server failed to start: open /tmp/installation_id: operation not permitted")
+				return
+			case "resume-auth-error":
+				f.fail(id, acpAuthRequired, "Antigravity sign-in required")
+				return
+			case "resume-structured-403":
+				f.failWithData(id, -32603, "Failed to read session "+sessionID, map[string]any{"statusCode": 403, "code": "unauthorized"})
+				return
+			case "load-hang":
 				select {}
 			}
 		}

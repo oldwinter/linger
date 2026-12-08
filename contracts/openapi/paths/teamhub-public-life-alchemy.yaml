@@ -1,0 +1,221 @@
+tenantLifeAlchemyOverview:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Life Alchemy]
+    operationId: getLifeAlchemyOverview
+    summary: Read the signed-in Human's Life Alchemy ticket wall, single slow flashback, and 14-day undercurrent state.
+    description: >-
+      Returns up to 6 recent monthly perforated receipt ticket stubs (or one
+      zero-privacy sample preview when no real stubs exist yet), today's single
+      cross-time slow_flashback card with source_ref, and the quiet single
+      undercurrent card (status "collecting" with evidence_days whenever fewer
+      than 14 distinct active days have accumulated). Strong editorial redaction
+      is enabled by default (redact=true); raw secrets and filesystem paths are
+      permanently stripped and never restored even when redact=false.
+    parameters:
+      - name: redact
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: true
+      - name: months
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 12
+          default: 6
+      - name: day
+        in: query
+        required: false
+        schema:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    responses:
+      "200":
+        description: Life Alchemy overview payload for the signed-in Human.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/life-alchemy.yaml#/components/schemas/LifeAlchemyOverviewResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantLifeAlchemyTicketsGenerate:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Life Alchemy]
+    operationId: generateLifeAlchemyTicket
+    summary: Deterministically generate or refresh one monthly ticket stub.
+    description: >-
+      Aggregates the signed-in Human's own Daily/Weekly reports, Pocket Notes,
+      accessible finalized meetings, and Work Items (strictly excluding Agent
+      memory journal logs), permanently scrubs secrets and filesystem paths
+      before persistence, and silently refreshes trailing 14-day undercurrent
+      evidence counts.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/life-alchemy.yaml#/components/schemas/GenerateLifeTicketRequest"
+    responses:
+      "200":
+        description: Generated or refreshed monthly ticket stub.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/life-alchemy.yaml#/components/schemas/LifeTicket"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+
+tenantLifeAlchemyTicket:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: ticketId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Life Alchemy]
+    operationId: updateLifeAlchemyTicket
+    summary: Update the back-of-stub reflection note or stamp emblem.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/life-alchemy.yaml#/components/schemas/UpdateLifeTicketRequest"
+    responses:
+      "200":
+        description: Updated monthly ticket stub.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/life-alchemy.yaml#/components/schemas/LifeTicket"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Input text was rejected because it contains potential secrets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+tenantLifeAlchemyFlashbackAction:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Life Alchemy]
+    operationId: recordLifeAlchemyFlashbackAction
+    summary: Skip today's slow flashback or save a scrubbed line to today's Pocket Note.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/life-alchemy.yaml#/components/schemas/LifeFlashbackActionRequest"
+    responses:
+      "200":
+        description: Slow flashback action recorded.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/life-alchemy.yaml#/components/schemas/LifeFlashbackActionResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Input text was rejected because it contains potential secrets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+tenantLifeAlchemyUndercurrentAction:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: experimentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Life Alchemy]
+    operationId: applyLifeAlchemyUndercurrentAction
+    summary: Apply a quiet, zero-penalty action (try, dismiss, or mute) to one 14-day undercurrent experiment.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/life-alchemy.yaml#/components/schemas/LifeUndercurrentActionRequest"
+    responses:
+      "200":
+        description: Updated undercurrent experiment.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/life-alchemy.yaml#/components/schemas/LifeUndercurrentExperiment"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Optional feedback_note was rejected because it contains potential secrets.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

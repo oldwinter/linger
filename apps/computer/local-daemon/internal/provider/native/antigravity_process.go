@@ -61,10 +61,14 @@ type acpProcess struct {
 	mu                sync.Mutex
 	turn              *antigravityTurn
 	sessionID         string
+	sessionMCPServers []any
 	transcriptPath    string
 	systemPromptHash  string
 	defaultModel      string
 	defaultEffort     string
+	offeredModels     []string
+	offeredModelPairs []string
+	offeredEfforts    []string
 	appliedModel      string
 	appliedEffort     string
 	explicitModelSet  bool

@@ -27,6 +27,24 @@ import type {
   MobileCompanionCommand,
   MobileCompanionState,
 } from "./mobile-companion.js";
+import type {
+  DesktopPinnedCardOpenRequest,
+  DesktopPinnedCardOpenResult,
+  DesktopPinnedCardState,
+  DesktopPinnedCardUpdatePatch,
+  DesktopPinnedCardWindowView,
+  DesktopPinnedCardsApi,
+  PinnedCardSizePreset,
+} from "./pinned-cards.js";
+export type {
+  DesktopPinnedCardOpenRequest,
+  DesktopPinnedCardOpenResult,
+  DesktopPinnedCardState,
+  DesktopPinnedCardUpdatePatch,
+  DesktopPinnedCardWindowView,
+  DesktopPinnedCardsApi,
+  PinnedCardSizePreset,
+};
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 
@@ -71,6 +89,7 @@ export interface DesktopSettings {
   readonly serverUrl: string;
   readonly displayName: string;
   readonly preventSleep: boolean;
+  readonly autoInstallUpdatesWhenIdle: boolean;
 }
 
 export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";
@@ -210,7 +229,8 @@ export type DesktopUpdateState =
       readonly progress?: {
         readonly bytesDownloaded: number;
         readonly bytesTotal: number;
-        readonly changedModules: readonly string[];
+        readonly bytesPerSecond?: number;
+        readonly changedModules?: readonly string[];
       };
     }
   | { readonly kind: "failed"; readonly error: string };
@@ -272,6 +292,7 @@ export interface LingerDesktopApi {
     set(patch: {
       displayName?: string;
       preventSleep?: boolean;
+      autoInstallUpdatesWhenIdle?: boolean;
     }): Promise<DesktopSettings>;
     onChange(callback: (settings: DesktopSettings) => void): () => void;
   };
@@ -328,6 +349,10 @@ export interface LingerDesktopApi {
     installNow?(): Promise<void>;
     // Cancel a deferred "waiting for tasks" update and return to ready.
     cancelWait?(): Promise<void>;
+    // Cancel an active shell update check or download and remove its partial file.
+    cancelDownload?(): Promise<void>;
+    // Open the validated release download page in the system browser.
+    openDownloadPage?(): Promise<void>;
     // Try Again after a failure.
     check(): Promise<void>;
     // V2 modular incremental update controls.
@@ -448,6 +473,8 @@ export interface LingerDesktopApi {
   };
   readonly ambientSentinel?: DesktopAmbientSentinelApi;
   readonly screenRecall?: DesktopScreenRecallApi;
+  // Isolated zero-preload floating windows for personal pinned live cards (max 3).
+  readonly pinnedCards?: DesktopPinnedCardsApi;
 }
 
 export interface DesktopAmbientSentinelApi {
@@ -605,6 +632,8 @@ export const IPC = {
   updateInstall: "update.install",
   updateInstallNow: "update.install-now",
   updateCancelWait: "update.cancel-wait",
+  updateCancelDownload: "update.cancel-download",
+  updateOpenDownloadPage: "update.open-download-page",
   updateCheck: "update.check",
   updateInfo: "update.info",
   updateSetChannel: "update.set-channel",
@@ -653,4 +682,10 @@ export const IPC = {
   screenRecallResume: "screen-recall.resume",
   screenRecallDeleteLastHour: "screen-recall.delete-last-hour",
   screenRecallDeleteRecord: "screen-recall.delete-record",
+  pinnedCardsList: "pinned-cards.list",
+  pinnedCardsOpen: "pinned-cards.open",
+  pinnedCardsUpdate: "pinned-cards.update",
+  pinnedCardsClose: "pinned-cards.close",
+  pinnedCardsCloseAll: "pinned-cards.close-all",
+  pinnedCardsStateEvent: "pinned-cards.state.event",
 } as const;

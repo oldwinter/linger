@@ -816,4 +816,22 @@ describe("needsYouInbox helpers defensive guards", () => {
       },
     ]);
   });
+
+  it("survives an older desktop preload whose notifications bridge omits setBadgeCount or rejects", async () => {
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      notifications: {},
+    };
+    const open = vi.fn();
+    expect(() =>
+      renderNotifications([room("a", { mentions: 2 })], open),
+    ).not.toThrow();
+
+    const setBadgeCount = vi.fn(() => Promise.reject(new Error("ipc closed")));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      notifications: { setBadgeCount },
+    };
+    renderNotifications([room("a", { mentions: 3 })], open);
+    expect(setBadgeCount).toHaveBeenCalledWith(3);
+    await Promise.resolve();
+  });
 });

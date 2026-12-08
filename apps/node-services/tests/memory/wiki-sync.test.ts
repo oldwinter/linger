@@ -298,4 +298,69 @@ describe("wiki sync", () => {
     // The calendar keeps its original per-date path and format.
     expect(await read("result.json")).toEqual(["agent_alice"]);
   });
+
+  it("forwards deduplicated sorted --page-key and --document-id targets", async () => {
+    const root = await memoryRoot();
+    const date = "2026-09-23";
+    await stageCollection(root, date, [subject], "tenant_acme", "room_one");
+    const fetcher = vi.fn<typeof fetch>(async () => accepted());
+    vi.stubGlobal("fetch", fetcher);
+
+    await runWikiSyncCli([
+      "--date",
+      date,
+      "--memory-root",
+      root,
+      "--page-key",
+      "topics/zeta.md",
+      "--page-key",
+      "projects/alpha.md",
+      "--page-key",
+      "topics/zeta.md",
+      "--document-id",
+      "doc_b",
+      "--document-id",
+      "doc_a",
+      "--document-id",
+      "doc_b",
+    ]);
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(
+      JSON.parse(requestBodyText(fetcher.mock.calls[0]?.[1]?.body)),
+    ).toEqual({
+      date,
+      tenant_id: "tenant_acme",
+      page_keys: ["projects/alpha.md", "topics/zeta.md"],
+      document_ids: ["doc_a", "doc_b"],
+    });
+  });
+
+  it("rejects combining --capture-id with targeted refresh flags or omitting values", async () => {
+    const root = await memoryRoot();
+    await expect(
+      runWikiSyncCli([
+        "--date",
+        "2026-09-23",
+        "--memory-root",
+        root,
+        "--capture-id",
+        "cap_1",
+        "--page-key",
+        "projects/alpha.md",
+      ]),
+    ).rejects.toThrow("--capture-id cannot be combined");
+
+    await expect(
+      runWikiSyncCli([
+        "--date",
+        "2026-09-23",
+        "--memory-root",
+        root,
+        "--page-key",
+        "--document-id",
+        "doc_1",
+      ]),
+    ).rejects.toThrow("--page-key requires");
+  });
 });

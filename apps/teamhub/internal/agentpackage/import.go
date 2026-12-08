@@ -235,7 +235,7 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 		return ParsedPackage{}, fmt.Errorf("%w: invalid %s: %w", ErrInvalidArchive, ManifestFilename, err)
 	}
 	if !SupportedSchemaVersion(strings.TrimSpace(manifest.SchemaVersion)) {
-		return ParsedPackage{}, fmt.Errorf("%w: %q (supported: %s)", ErrUnsupportedSchemaVersion, manifest.SchemaVersion, SchemaVersion)
+		return ParsedPackage{}, fmt.Errorf("%w: %q (supported: %s, %s)", ErrUnsupportedSchemaVersion, manifest.SchemaVersion, SchemaVersionV1, SchemaVersion)
 	}
 	if strings.TrimSpace(manifest.PackageKind) != PackageKind {
 		return ParsedPackage{}, fmt.Errorf("%w: unexpected package_kind %q", ErrInvalidArchive, manifest.PackageKind)
@@ -249,6 +249,16 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 	if utf8.RuneCountInString(manifest.Agent.Description) > MaxAgentDescriptionRunes {
 		return ParsedPackage{}, fmt.Errorf("%w: manifest agent.description exceeds %d characters", ErrInvalidArchive, MaxAgentDescriptionRunes)
 	}
+	tagline, err := validateTagline(manifest.Agent.Tagline)
+	if err != nil {
+		return ParsedPackage{}, err
+	}
+	demoPrompts, err := validateDemoPrompts(manifest.Agent.DemoPrompts)
+	if err != nil {
+		return ParsedPackage{}, err
+	}
+	manifest.Agent.Tagline = tagline
+	manifest.Agent.DemoPrompts = demoPrompts
 
 	soulRaw, ok := files[SoulFilename]
 	if !ok {

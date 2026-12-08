@@ -93,7 +93,7 @@ func (p *piRuntime) prestart(ctx context.Context, root string, plan piLaunchPlan
 		piResidents.retire(proc)
 		return nil, fmt.Errorf("initialize Pi pre-start: %w", err)
 	}
-	if !piResidents.park(proc, plan.fence, true, p.profile.Logger, spec.Readiness) {
+	if proc.modelsConfigStale() || !piResidents.park(proc, plan.fence, true, p.profile.Logger, spec.Readiness) {
 		piResidents.retire(proc)
 		return nil, errors.New("Pi provider prepare could not park the process")
 	}

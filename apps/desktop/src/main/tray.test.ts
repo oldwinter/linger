@@ -672,4 +672,73 @@ describe("TrayModule availability", () => {
 
     await host.stop("quit");
   });
+
+  it("rebuilds the tray context menu only once across 500 downloading shell progress updates", async () => {
+    const bus = new EventBus();
+    const tray = new TrayModule({ quit: vi.fn() });
+    let shellState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "downloading";
+          readonly version: string;
+          readonly progress: {
+            readonly bytesDownloaded: number;
+            readonly bytesTotal: number;
+            readonly bytesPerSecond: number;
+          };
+        }
+      | { readonly kind: "ready"; readonly version: string } = { kind: "idle" };
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => shellState } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "computer-1" },
+      bus,
+    );
+
+    await host.start();
+    const mockTray = state.trays.at(-1)!;
+    mockTray.setContextMenu.mockClear();
+
+    const totalBytes = 500 * 65_536;
+    for (let i = 0; i < 500; i += 1) {
+      shellState = {
+        kind: "downloading",
+        version: "0.3.6",
+        progress: {
+          bytesDownloaded: (i + 1) * 65_536,
+          bytesTotal: totalBytes,
+          bytesPerSecond: 131_072,
+        },
+      };
+      bus.emit("update.changed", "downloading");
+    }
+    expect(mockTray.setContextMenu).toHaveBeenCalledTimes(1);
+
+    shellState = { kind: "ready", version: "0.3.6" };
+    bus.emit("update.changed", "ready");
+    expect(mockTray.setContextMenu).toHaveBeenCalledTimes(2);
+
+    await host.stop("quit");
+  });
 });

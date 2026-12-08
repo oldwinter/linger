@@ -166,6 +166,7 @@ type App struct {
 	reminders                      *reminder.Service
 	subscriptionAccounts           *subscriptionpool.Service
 	taskExecutions                 *taskexecution.Service
+	interruptReconnectTrigger      *taskexecution.InterruptReconnectTrigger
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
 	permissionReviews              *permissionreview.Service
 	proactive                      *proactive.Service
@@ -176,6 +177,8 @@ type App struct {
 	voiceCaptureAnswerer           voicecaptureqa.Answerer
 	voiceQuickNotes                voicequicknotes.Writer
 	agentRuntimeState              *agentruntimestate.Service
+	localModelRuntimeReader        localModelRuntimeReader
+	localModelAgents               localModelAgentController
 	recordLocalSpeech              func(context.Context, agentruntimestate.RecordLocalSpeechInput) (bool, error)
 	recordLocalTts                 func(context.Context, agentruntimestate.RecordLocalTtsInput) error
 	resolveRoomSpeech              func(context.Context, string, string, bool) (voice.SpeechResolution, error)
@@ -215,26 +218,31 @@ type App struct {
 	mobilePushServiceURL           string
 	// mobileRelaySync makes each read of the node list and its hand-over to
 	// the Gateway one step, so an older read never lands last.
-	mobileRelaySync        sync.Mutex
-	agents                 *agentregistry.Service
-	agentPackages          agentPackageService
-	agentMessages          *agentmessages.Service
-	canvas                 *agentconnectedapps.Canvas
-	mailCanvas             *mailcanvas.Service
-	voice                  *voice.Service
-	agentCredentials       *agentcredential.Service
-	tracking               *reminder.TrackingService
-	documentComments       *document.CommentService
-	externalSources        *externalsource.Service
-	googleDirect           *directgoogle.Service
-	googleDirectSyncer     *directgoogle.ReconnectSyncer
-	composioClient         *composio.Client
-	personalInsights       *personalinsight.Service
-	personalProfile        *personalprofile.Service
-	accountProfiles        *account.ProfileService
-	skillPackageAuditState atomic.Int32
-	retention              *retention.Sweeper
-	herdrCoreOps           herdrCoreOpCache
+	mobileRelaySync            sync.Mutex
+	agents                     *agentregistry.Service
+	agentPackages              agentPackageService
+	pinnedWidgets              pinnedWidgetService
+	agentPackagePreview        agentPackagePreviewService
+	lifeAlchemy                lifeAlchemyService
+	wikiSyncStoreOverride      wikiSyncStore
+	wikiCorrectionSinkOverride WikiCorrectionSink
+	agentMessages              *agentmessages.Service
+	canvas                     *agentconnectedapps.Canvas
+	mailCanvas                 *mailcanvas.Service
+	voice                      *voice.Service
+	agentCredentials           *agentcredential.Service
+	tracking                   *reminder.TrackingService
+	documentComments           *document.CommentService
+	externalSources            *externalsource.Service
+	googleDirect               *directgoogle.Service
+	googleDirectSyncer         *directgoogle.ReconnectSyncer
+	composioClient             *composio.Client
+	personalInsights           *personalinsight.Service
+	personalProfile            *personalprofile.Service
+	accountProfiles            *account.ProfileService
+	skillPackageAuditState     atomic.Int32
+	retention                  *retention.Sweeper
+	herdrCoreOps               herdrCoreOpCache
 }
 
 // Deps are the outside systems TeamHub calls, and the seams a test observes
@@ -659,6 +667,13 @@ func (a *App) registerTasks() {
 		a.reminders.SetQuotaTaskResumer(taskexecution.ResumeQuotaWaitingTaskTx)
 	}
 	a.taskExecutions = taskExecutionService
+	a.interruptReconnectTrigger = taskexecution.NewInterruptReconnectTrigger(
+		a.workerContext,
+		taskExecutionService.SweepInterruptedTasksForComputer,
+		taskexecution.InterruptReconnectTriggerOptions{
+			Logger: a.logger,
+		},
+	)
 	a.readTaskProgress = func(ctx context.Context, contextKey string) (taskexecution.CoordinatorProgress, error) {
 		return taskexecution.ReadCoordinatorProgress(ctx, a.queries, contextKey)
 	}
@@ -733,8 +748,11 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.collaboration = collaboration.New(a.pool, a.artifacts, a.documents, a.typedCards, a.signingKey, a.logger)
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)
 	a.registerAgentPackages()
+	a.registerPinnedWidgets()
+	a.registerLifeAlchemy()
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
+	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineInterruptResume)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {
 		a.typedCards.SetBrowserConnectionSkipper(localBrowserConnectionSkipper{app: a})
@@ -815,6 +833,9 @@ func (a *App) closeBuilt() {
 	a.stopWorkers()
 	if a.googleDirectSyncer != nil {
 		a.googleDirectSyncer.Close()
+	}
+	if a.interruptReconnectTrigger != nil {
+		a.interruptReconnectTrigger.Close()
 	}
 	a.pool.Close()
 }
@@ -980,7 +1001,11 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool) error {
 		features.schedule(a.roomDocumentSweepJobs(riverWorkers, document.NewRetentionCollector(a.pool), a.documentRuntime != nil, runs(DocumentCommentSweep))...)
 	}
 	if runs(DocumentTextJobs) {
-		documenttext.AddJobWorkers(riverWorkers, documenttext.NewWorker(a.queries, a.documents, a.artifacts, a.documentTextNormalizer, a.logger))
+		textWorker := documenttext.NewWorker(a.queries, a.documents, a.artifacts, a.documentTextNormalizer, a.logger).
+			WithOnReady(func(readyCtx context.Context, tenantID, documentID string) {
+				a.documents.NotifyWikiDocumentFinalized(readyCtx, tenantID, documentID)
+			})
+		documenttext.AddJobWorkers(riverWorkers, textWorker)
 	}
 	river.AddWorker(riverWorkers, &stoppedTaskApprovalsWorker{app: a})
 	river.AddWorker(riverWorkers, a.collaboration.MessageAttachmentExpiryWorker())
@@ -1167,6 +1192,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			a.stopRiverJobs()
 			if a.googleDirectSyncer != nil {
 				a.googleDirectSyncer.Close()
+			}
+			if a.interruptReconnectTrigger != nil {
+				a.interruptReconnectTrigger.Close()
 			}
 			a.activeStreamsWG.Wait()
 			a.workerWG.Wait()

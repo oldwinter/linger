@@ -96,6 +96,7 @@ func externalNonOwnerBlockedAction(action string) bool {
 		"leave_external_thread",
 		"dispatch_agent",
 		"export_agent_package", "import_agent_package",
+		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export",
 		"update_look_around_config", "trigger_look_around_run",
 		"create_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook",
 		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown",

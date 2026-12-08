@@ -1,0 +1,164 @@
+components:
+  schemas:
+    PinnedWidgetSizePreset:
+      type: string
+      enum: [compact, medium, wide]
+      description: Floating window and companion card size preset.
+
+    PinnedWidgetMetricTone:
+      type: string
+      enum: [neutral, positive, warning, danger]
+      description: Semantic tone hint for a structured companion widget metric.
+
+    PinnedWidgetSummaryMetric:
+      type: object
+      additionalProperties: false
+      required: [label, value]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Short metric label without sensitive plaintext.
+        value:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Formatted metric value without sensitive plaintext.
+        tone:
+          $ref: "#/components/schemas/PinnedWidgetMetricTone"
+
+    PinnedWidgetSummary:
+      type: object
+      additionalProperties: false
+      description: >-
+        Structured, secret-free card summary projected for mobile companion
+        widgets and compact lists. Must never contain credentials or sensitive
+        plaintext.
+      properties:
+        headline:
+          type: string
+          maxLength: 160
+        metrics:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/PinnedWidgetSummaryMetric"
+        updated_label:
+          type: string
+          maxLength: 64
+
+    PinnedWidget:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - source_room_id
+        - source_message_id
+        - title
+        - html_fragment
+        - summary_json
+        - size_preset
+        - desktop_pinned
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        html_fragment:
+          type: string
+          minLength: 1
+          maxLength: 131072
+          description: Sandboxed HTML/SVG fragment capped at 128 KiB UTF-8 bytes.
+        summary_json:
+          $ref: "#/components/schemas/PinnedWidgetSummary"
+        size_preset:
+          $ref: "#/components/schemas/PinnedWidgetSizePreset"
+        desktop_pinned:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PinnedWidgetListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - max_widgets
+        - max_desktop_pinned
+        - desktop_pinned_count
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PinnedWidget"
+        max_widgets:
+          type: integer
+          minimum: 1
+        max_desktop_pinned:
+          type: integer
+          minimum: 1
+        desktop_pinned_count:
+          type: integer
+          minimum: 0
+
+    CreatePinnedWidgetRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - source_room_id
+        - source_message_id
+        - title
+        - html_fragment
+      properties:
+        source_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        html_fragment:
+          type: string
+          minLength: 1
+          maxLength: 131072
+        summary_json:
+          $ref: "#/components/schemas/PinnedWidgetSummary"
+        size_preset:
+          $ref: "#/components/schemas/PinnedWidgetSizePreset"
+        desktop_pinned:
+          type: boolean
+
+    UpdatePinnedWidgetRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        size_preset:
+          $ref: "#/components/schemas/PinnedWidgetSizePreset"
+        desktop_pinned:
+          type: boolean
+        summary_json:
+          $ref: "#/components/schemas/PinnedWidgetSummary"

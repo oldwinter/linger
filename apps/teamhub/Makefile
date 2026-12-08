@@ -107,8 +107,8 @@ lint-go-daemon: $(GOLANGCI_LINT)
 # Integration packages (tests/integration/...) run in test-integration, except
 # tests/integration/layout which enforces AST/boundary rules with no database.
 test:
-	TEST_DATABASE_URL= go test $$(go list ./... | grep -v '/tests/integration') ./tests/integration/layout
-	cd ../../skills && go test ./...
+	TEST_DATABASE_URL= go test -race $$(go list ./... | grep -v '/tests/integration') ./tests/integration/layout
+	cd ../../skills && go test -race ./...
 	cd ../../packages/secguard-go && go test -race ./...
 
 test-race:

@@ -28,6 +28,7 @@ import { formatBytes } from "@/lib/format-bytes";
 import { useDesktopDriverUpdate } from "./desktop-driver-update";
 import { localModelsMessages as m } from "./local-models.messages";
 import type { LocalModel, LocalModelsView } from "./local-models-queries";
+import { modelStatus } from "./local-models-rules";
 
 export interface DriverUpdateReason {
   readonly required_cuda?: string;
@@ -159,13 +160,21 @@ export function UpdateDriverDialog({
   const liveModel = model
     ? view.models.find((item) => item.model.id === model.id)?.model
     : undefined;
+  const isInstalledModel =
+    liveModel !== undefined && liveModel.state !== "absent";
+  const engineDriverBlocked =
+    liveModel?.engine_update?.available === true &&
+    !liveModel.engine_update.upgradeable &&
+    liveModel.engine_update.blocked_reason === "cuda_driver_update_required";
   const resolved = liveModel
-    ? liveModel.availability.downloadable ||
-      liveModel.state !== "absent" ||
-      liveModel.availability.reason?.code !== "DRIVER_UPDATE_REQUIRED"
+    ? isInstalledModel
+      ? !engineDriverBlocked
+      : liveModel.availability.downloadable ||
+        liveModel.availability.reason?.code !== "DRIVER_UPDATE_REQUIRED"
     : view.models.some(
         (item) =>
-          item.model.availability.downloadable || item.model.state !== "absent",
+          modelStatus(item.model) === "available" ||
+          item.model.state !== "absent",
       );
 
   const currentVersion =
@@ -341,7 +350,11 @@ export function UpdateDriverDialog({
       <div className="grid gap-4 px-5 py-4">
         {resolved ? (
           <FormFeedback tone="success">
-            {t(m.driverDialogReadyBanner)}
+            {t(
+              isInstalledModel
+                ? m.driverDialogReadyUpgradeBanner
+                : m.driverDialogReadyBanner,
+            )}
           </FormFeedback>
         ) : null}
 

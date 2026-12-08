@@ -55,21 +55,36 @@ export function computerPermissionName(
   permission: PermissionId,
   t: Translate = translate,
 ) {
-  return t(permissionNameMessages[permission]);
+  if (Object.hasOwn(permissionNameMessages, permission)) {
+    return t(permissionNameMessages[permission]);
+  }
+  return typeof permission === "string" && permission.trim()
+    ? permission.trim()
+    : t(computersMessages.permissionUnknown);
 }
 
 export function computerSubjectName(
   subject: Subject,
   t: Translate = translate,
 ) {
-  return t(subjectNameMessages[subject]);
+  if (Object.hasOwn(subjectNameMessages, subject)) {
+    return t(subjectNameMessages[subject]);
+  }
+  return typeof subject === "string" && subject.trim()
+    ? subject.trim()
+    : t(computersMessages.permissionUnknown);
 }
 
 export function computerPermissionStateLabel(
   state: Entry["state"],
   t: Translate = translate,
 ) {
-  return t(permissionStateMessages[state]);
+  if (Object.hasOwn(permissionStateMessages, state)) {
+    return t(permissionStateMessages[state]);
+  }
+  return typeof state === "string" && state.trim()
+    ? state.trim()
+    : t(computersMessages.permissionUnknown);
 }
 
 /** The one step that moves a permission forward. Granted permissions wait. */

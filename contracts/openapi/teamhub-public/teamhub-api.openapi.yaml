@@ -59,6 +59,10 @@ tags:
     description: Phones paired with this computer through the Mobile Gateway.
   - name: Local AI Lab
     description: Local model Silicon Leaderboard, Compute Mesh, Privacy Airlock, Hybrid Router, Model Arena, LoRA Forge, and Offline Voice Companion.
+  - name: Pinned Widgets
+    description: Human-private pinned live chat cards synced across Web, Desktop floating windows, and Mobile companion widgets.
+  - name: Life Alchemy
+    description: Human-private monthly perforated receipt stubs, single cross-time slow flashback cards, and silent 14-day undercurrent observations with permanent secret and path redaction.
 security:
   - sessionCookie: []
 paths:
@@ -1217,6 +1221,33 @@ paths:
           $ref: '../components/local-models-kit.yaml#/components/responses/LocalModelsKitRefused'
         '504':
           $ref: '../components/local-models-kit.yaml#/components/responses/LocalModelsKitRefused'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: getLocalComputerMultimodalStatus
+      summary: Read live local multimodal engine and unified-memory arbiter status from an owned Local Computer.
+      description: >-
+        Only the Computer owner may read live multimodal status. When the Computer is offline
+        or does not expose local_media_status, returns available=false so the UI falls back
+        to static budget derivation without erroring.
+      responses:
+        '200':
+          description: Live multimodal runtime and MemoryArbiter status (or available=false fallback).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalMultimodalStatusView'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -2168,6 +2199,12 @@ paths:
     $ref: '../paths/room-run-control.yaml#/backgroundTasks'
   /v0/rooms/{roomId}/background-tasks/{taskId}/cancel:
     $ref: '../paths/room-run-control.yaml#/cancelBackgroundTask'
+  /v0/rooms/{roomId}/queued-messages:
+    $ref: '../paths/room-run-control.yaml#/queuedMessages'
+  /v0/rooms/{roomId}/queued-messages/{messageId}/steer:
+    $ref: '../paths/room-run-control.yaml#/steerQueuedMessage'
+  /v0/rooms/{roomId}/queued-messages/{messageId}/cancel:
+    $ref: '../paths/room-run-control.yaml#/cancelQueuedMessage'
   /v0/rooms/{roomId}/work-items:
     parameters:
       - $ref: '#/components/parameters/RoomId'
@@ -2631,6 +2668,44 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/rooms/{roomId}/archive:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    put:
+      tags: [Rooms]
+      operationId: updateRoomArchive
+      summary: Archive or restore a Room as a current owner.
+      description: >-
+        Archiving marks a Room read-only, suppresses its unread attention counts, pauses its
+        scheduled Routines and listeners, and keeps full history, files, documents, and search
+        access intact without revoking memberships. Restoring clears the archive timestamp and
+        safely advances past-due recurring Routines to their next future window (closing expired
+        one-shot Routines without backfilling). Idempotent: repeating archive keeps the original
+        archived_at, and restoring an active Room returns 200 without emitting another event.
+        Threads, Work Rooms, and active Direct Rooms cannot be archived.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/domain.yaml#/components/schemas/RoomArchiveUpdateRequest'
+      responses:
+        '200':
+          description: Current Room state after archiving or restoring.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/domain.yaml#/components/schemas/Room'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/rooms/{roomId}/messages/{messageId}:
     parameters:
       - $ref: '#/components/parameters/RoomId'
@@ -3209,6 +3284,8 @@ paths:
                   type: string
         '401':
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+  /v0/tenants/{tenantId}/personal-wiki/garden-export:
+    $ref: '../paths/teamhub-public-wiki-garden.yaml#/exportGarden'
   /v0/tenants/{tenantId}/personal-wiki/graph:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -6558,6 +6635,8 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterTaskPolicy'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterReferenceModel'
+  /v0/local-arena/guard:
+    $ref: '../paths/teamhub-public-jury-verdict.yaml#/arenaGuard'
   /v0/local-arena/debates:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaDebates'
   /v0/local-arena/battles:
@@ -6620,6 +6699,8 @@ paths:
     $ref: '../paths/teamhub-public-agent-package.yaml#/exportAgentPackage'
   /v0/tenants/{tenantId}/agents/import-package:
     $ref: '../paths/teamhub-public-agent-package.yaml#/importAgentPackage'
+  /v0/tenants/{tenantId}/agents/package-preview-chat:
+    $ref: '../paths/teamhub-public-agent-package.yaml#/previewChatAgentPackage'
   /v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}:
     $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/agentMcpServerById'
   /v0/tenants/{tenantId}/agents/{agentId}/mcp-settings:
@@ -6666,6 +6747,22 @@ paths:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/liveStudioTimelapse'
   /v0/tenants/{tenantId}/quick-ask:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/tenantQuickAsk'
+  /v0/tenants/{tenantId}/pinned-widgets:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidgets'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidget'
+  /v0/rooms/{roomId}/jury-verdicts:
+    $ref: '../paths/teamhub-public-jury-verdict.yaml#/roomJuryVerdicts'
+  /v0/tenants/{tenantId}/life-alchemy/overview:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyOverview'
+  /v0/tenants/{tenantId}/life-alchemy/tickets/generate:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyTicketsGenerate'
+  /v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyTicket'
+  /v0/tenants/{tenantId}/life-alchemy/flashback/action:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyFlashbackAction'
+  /v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action:
+    $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyUndercurrentAction'
 components:
   schemas:
     VoiceLiveClientEvent:

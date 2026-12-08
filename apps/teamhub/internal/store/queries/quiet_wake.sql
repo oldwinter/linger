@@ -10,12 +10,23 @@ VALUES (sqlc.arg(id), sqlc.arg(tenant_id), sqlc.arg(room_id), sqlc.arg(author_ac
 SELECT pg_advisory_xact_lock(hashtextextended('proactive_pending_wakes:' || sqlc.arg(room_id)::text, 0));
 
 -- name: GetPendingWakeRoom :one
-SELECT room_id, delivered_at FROM proactive_pending_wakes WHERE id=sqlc.arg(id)::text;
+SELECT wake.room_id, wake.delivered_at
+FROM proactive_pending_wakes wake
+JOIN rooms room
+  ON room.id=wake.room_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE wake.id=sqlc.arg(id)::text;
 
 -- name: ListUndeliveredWakes :many
-SELECT * FROM proactive_pending_wakes
-WHERE room_id=sqlc.arg(room_id)::text AND delivered_at IS NULL
-ORDER BY created_at, id;
+SELECT wake.*
+FROM proactive_pending_wakes wake
+JOIN rooms room
+  ON room.id=wake.room_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+WHERE wake.room_id=sqlc.arg(room_id)::text AND wake.delivered_at IS NULL
+ORDER BY wake.created_at, wake.id;
 
 -- name: MarkWakeDelivered :exec
 UPDATE proactive_pending_wakes SET delivered_at=clock_timestamp(), message_id=sqlc.arg(message_id)::text
@@ -113,3 +124,6 @@ ORDER BY due_at NULLS LAST, id;
 
 -- name: DeletePendingWake :exec
 DELETE FROM proactive_pending_wakes WHERE id=sqlc.arg(id)::text AND delivered_at IS NULL;
+
+-- name: DeleteRoomUndeliveredWakes :exec
+DELETE FROM proactive_pending_wakes WHERE room_id=sqlc.arg(room_id)::text AND delivered_at IS NULL;

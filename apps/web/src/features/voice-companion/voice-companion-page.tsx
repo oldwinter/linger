@@ -3,7 +3,6 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
   AudioWave01Icon,
   HeadphonesIcon,
-  Mic01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,6 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
 import { registerBotFmExclusiveAudioListener } from "@/features/bot-fm/store";
+import { useLocalAiLabEnabled } from "@/features/settings/local-ai-lab-toggle";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
@@ -36,16 +36,12 @@ import { createVoiceCompanionClient, type VoiceCompanionClient } from "./api";
 import { CommutePodcastPlayer } from "./commute-podcast-player";
 import { MeetingCoachSidebar } from "./meeting-coach-sidebar";
 import {
-  useAssignVoiceRoleMutation,
-  useDeleteVoiceMutation,
   useGenerateBriefingMutation,
   useLatestBriefing,
   useMeetingCoachState,
   usePinCoachCardMutation,
   usePlaybackControlMutation,
-  useRegisterVoiceMutation,
   useToggleCoachQuietModeMutation,
-  useVoiceRegistry,
 } from "./queries";
 import type {
   BargeInHandoffPayload,
@@ -56,16 +52,13 @@ import type {
   BriefingRoutineState,
   MeetingCoachStateSnapshot,
   PlaybackCommandRequest,
-  RegisterVoiceProfileRequest,
-  VoiceProfileRole,
 } from "./types";
-import { VoiceCloneStudio } from "./voice-clone-studio";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
 
-type PrimaryWorkspaceTab = "briefing" | "bot-fm" | "studio";
+type PrimaryWorkspaceTab = "briefing" | "bot-fm";
 
 function parseWorkspaceTab(raw: string | null): PrimaryWorkspaceTab {
-  if (raw === "bot-fm" || raw === "studio" || raw === "briefing") {
+  if (raw === "bot-fm" || raw === "briefing") {
     return raw;
   }
   return "briefing";
@@ -525,13 +518,10 @@ function VoiceCompanionPageContent({
     [client],
   );
 
-  const voicesQuery = useVoiceRegistry(client, scope);
+  const showMeetingCoach = useLocalAiLabEnabled();
   const briefingQuery = useLatestBriefing(client, scope);
-  const coachQuery = useMeetingCoachState(client, scope);
+  const coachQuery = useMeetingCoachState(client, scope, showMeetingCoach);
 
-  const registerVoice = useRegisterVoiceMutation(client, scope);
-  const assignRole = useAssignVoiceRoleMutation(client, scope);
-  const deleteVoice = useDeleteVoiceMutation(client, scope);
   const generateBriefing = useGenerateBriefingMutation(client, scope);
   const controlPlayback = usePlaybackControlMutation(client, scope);
   const toggleQuietMode = useToggleCoachQuietModeMutation(client, scope);
@@ -597,29 +587,21 @@ function VoiceCompanionPageContent({
         </>
       ),
     },
-    {
-      id: "studio",
-      label: (
-        <>
-          <Icon icon={Mic01Icon} size={14} />
-          <span>{t(m.tabVoiceStudio)}</span>
-        </>
-      ),
-    },
   ];
 
   const privacyHost =
     coachQuery.data?.privacy.asrEndpointHost ??
     FALLBACK_COACH_STATE.privacy.asrEndpointHost;
 
-  const isLoadingInitial =
-    voicesQuery.isLoading && briefingQuery.isLoading && coachQuery.isLoading;
-  const allErrored =
-    voicesQuery.isError && briefingQuery.isError && coachQuery.isError;
-  const primaryLoadError =
-    formatError(voicesQuery.error) ??
-    formatError(briefingQuery.error) ??
-    formatError(coachQuery.error);
+  const isLoadingInitial = showMeetingCoach
+    ? briefingQuery.isLoading && coachQuery.isLoading
+    : briefingQuery.isLoading;
+  const allErrored = showMeetingCoach
+    ? briefingQuery.isError && coachQuery.isError
+    : briefingQuery.isError;
+  const primaryLoadError = showMeetingCoach
+    ? (formatError(briefingQuery.error) ?? formatError(coachQuery.error))
+    : formatError(briefingQuery.error);
 
   const morningRoutineState: BriefingRoutineState | undefined = anotherMeRoomId
     ? {
@@ -630,49 +612,61 @@ function VoiceCompanionPageContent({
       }
     : undefined;
 
-  async function handleRegisterVoice(request: RegisterVoiceProfileRequest) {
-    await registerVoice.mutateAsync(request);
-  }
-
-  async function handleAssignRole(
-    role: VoiceProfileRole,
-    profileId: string | null,
-  ) {
-    await assignRole.mutateAsync({ role, profileId });
-  }
-
-  async function handleDeleteVoice(profileId: string) {
-    await deleteVoice.mutateAsync(profileId);
-  }
-
   async function handleGenerateBriefing(style: BriefingPodcastStyle) {
     setHandoffError(null);
     setBargeInReceipt(null);
-    await generateBriefing.mutateAsync({
-      style,
-      input: briefingInput,
-      synthesizeAudio: true,
-    });
+    try {
+      await generateBriefing.mutateAsync({
+        style,
+        input: briefingInput,
+        synthesizeAudio: true,
+      });
+    } catch {
+      // Surfaced via generateBriefing.error.
+    }
   }
 
   async function handleControlPlayback(
     briefingId: string,
     command: PlaybackCommandRequest,
   ): Promise<BargeInHandoffPayload | undefined> {
-    const response = await controlPlayback.mutateAsync({ briefingId, command });
-    return response.handoff;
+    try {
+      const response = await controlPlayback.mutateAsync({
+        briefingId,
+        command,
+      });
+      return response.handoff;
+    } catch (error) {
+      // Barge-in submission catches failures inline to preserve the user's draft.
+      if (command.action === "barge_in") {
+        throw error;
+      }
+      return undefined;
+    }
   }
 
   async function handleToggleQuietMode(quietMode: boolean) {
-    await toggleQuietMode.mutateAsync(quietMode);
+    try {
+      await toggleQuietMode.mutateAsync(quietMode);
+    } catch {
+      // Surfaced via toggleQuietMode.error.
+    }
   }
 
   async function handleTogglePinCard(cardId: string, pinned: boolean) {
-    await pinCoachCard.mutateAsync({ cardId, pinned });
+    try {
+      await pinCoachCard.mutateAsync({ cardId, pinned });
+    } catch {
+      // Surfaced via pinCoachCard.error.
+    }
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 px-4 py-6 sm:px-6">
+    <div
+      className={`mx-auto flex w-full flex-col gap-5 px-4 py-6 sm:px-6 ${
+        showMeetingCoach ? "max-w-6xl" : "max-w-4xl"
+      }`}
+    >
       {/* Top header */}
       <header className="flex flex-wrap items-start justify-between gap-3 border-b border-app-border pb-4">
         <div>
@@ -684,10 +678,12 @@ function VoiceCompanionPageContent({
         {allErrored ? (
           <StatusPill tone="danger">{t(m.serviceUnavailableBadge)}</StatusPill>
         ) : (
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1 text-xs font-medium text-(--app-status-success-text)">
-            <Icon icon={Shield01Icon} size={14} />
-            <span>{t(m.localPrivacyBadge)}</span>
-            <span className="opacity-75">
+          <div className="inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-2xl border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1.5 text-xs font-medium text-(--app-status-success-text) sm:rounded-full sm:py-1">
+            <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+              <Icon className="shrink-0" icon={Shield01Icon} size={14} />
+              <span>{t(m.localPrivacyBadge)}</span>
+            </span>
+            <span className="min-w-0 opacity-75 [overflow-wrap:anywhere]">
               {t(m.localPrivacyDetail, { host: privacyHost })}
             </span>
           </div>
@@ -695,9 +691,17 @@ function VoiceCompanionPageContent({
       </header>
 
       {isLoadingInitial ? (
-        <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem]">
+        <div
+          className={
+            showMeetingCoach
+              ? "grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem]"
+              : "flex flex-col gap-4"
+          }
+        >
           <Skeleton className="h-80 w-full rounded-xl" />
-          <Skeleton className="h-80 w-full rounded-xl" />
+          {showMeetingCoach ? (
+            <Skeleton className="h-80 w-full rounded-xl" />
+          ) : null}
         </div>
       ) : allErrored ? (
         <div className="flex min-w-0 flex-col gap-4">
@@ -717,9 +721,10 @@ function VoiceCompanionPageContent({
               <Button
                 data-voice-risk="confirm"
                 onClick={() => {
-                  void voicesQuery.refetch();
                   void briefingQuery.refetch();
-                  void coachQuery.refetch();
+                  if (showMeetingCoach) {
+                    void coachQuery.refetch();
+                  }
                 }}
                 tone="secondary"
               >
@@ -729,8 +734,14 @@ function VoiceCompanionPageContent({
           )}
         </div>
       ) : (
-        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_23rem]">
-          {/* Primary workspace: Briefing Player, Bot FM Radio & Voice Cloning Studio */}
+        <div
+          className={
+            showMeetingCoach
+              ? "grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_23rem]"
+              : "flex min-w-0 flex-col gap-4"
+          }
+        >
+          {/* Primary workspace: Briefing Player & Bot FM Radio */}
           <div className="flex min-w-0 flex-col gap-4">
             <SegmentedTabs
               items={workspaceTabs}
@@ -765,53 +776,38 @@ function VoiceCompanionPageContent({
                 onGenerateBriefing={handleGenerateBriefing}
                 onScheduleMorningRoutine={
                   anotherMeRoomId
-                    ? () => scheduleMorningRoutineMutation.mutateAsync()
+                    ? async () => {
+                        try {
+                          await scheduleMorningRoutineMutation.mutateAsync();
+                        } catch {
+                          // Surfaced via morningRoutine.errorMessage.
+                        }
+                      }
                     : undefined
                 }
                 onTranscribeAudio={handleTranscribeAudio}
                 session={briefingQuery.data?.briefing ?? null}
                 tenantId={tenantId}
               />
-            ) : activeTab === "bot-fm" ? (
-              <BotFmControls />
             ) : (
-              <VoiceCloneStudio
-                assignments={
-                  voicesQuery.data?.assignments ?? {
-                    another_me: null,
-                    podcast_host: null,
-                    co_host: null,
-                  }
-                }
-                errorMessage={
-                  formatError(registerVoice.error) ??
-                  formatError(assignRole.error) ??
-                  formatError(deleteVoice.error) ??
-                  formatError(voicesQuery.error)
-                }
-                isAssigning={assignRole.isPending}
-                isDeleting={deleteVoice.isPending}
-                isRegistering={registerVoice.isPending}
-                onAssignRole={handleAssignRole}
-                onDeleteVoice={handleDeleteVoice}
-                onRegisterVoice={handleRegisterVoice}
-                profiles={voicesQuery.data?.profiles ?? []}
-              />
+              <BotFmControls />
             )}
           </div>
 
-          {/* Right docked Live Private Meeting Coach sidebar */}
-          <MeetingCoachSidebar
-            errorMessage={
-              formatError(toggleQuietMode.error) ??
-              formatError(pinCoachCard.error) ??
-              formatError(coachQuery.error)
-            }
-            isUpdating={toggleQuietMode.isPending || pinCoachCard.isPending}
-            onTogglePinCard={handleTogglePinCard}
-            onToggleQuietMode={handleToggleQuietMode}
-            state={coachQuery.data ?? FALLBACK_COACH_STATE}
-          />
+          {/* Right docked Live Private Meeting Coach sidebar (Local AI Lab) */}
+          {showMeetingCoach ? (
+            <MeetingCoachSidebar
+              errorMessage={
+                formatError(toggleQuietMode.error) ??
+                formatError(pinCoachCard.error) ??
+                formatError(coachQuery.error)
+              }
+              isUpdating={toggleQuietMode.isPending || pinCoachCard.isPending}
+              onTogglePinCard={handleTogglePinCard}
+              onToggleQuietMode={handleToggleQuietMode}
+              state={coachQuery.data ?? FALLBACK_COACH_STATE}
+            />
+          ) : null}
         </div>
       )}
     </div>

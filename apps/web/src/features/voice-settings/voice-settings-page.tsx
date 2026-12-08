@@ -373,7 +373,10 @@ export function VoiceSettingsPage() {
     policy?.soniox_key && policy.soniox_key.source !== "none",
   );
   const speechModels = useMemo(
-    () => (speechQuery.data?.available ? speechQuery.data.models : []),
+    () =>
+      speechQuery.data?.available && Array.isArray(speechQuery.data.models)
+        ? speechQuery.data.models
+        : [],
     [speechQuery.data],
   );
   const installedSpeechModels = useMemo(
@@ -493,7 +496,7 @@ export function VoiceSettingsPage() {
   ].filter(Boolean);
 
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-(--app-settings-width) flex-col gap-7 pb-8">
+    <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-7 pb-8">
       <SettingsPageHeading title={t(m.title)} />
 
       {saveError ? (
@@ -697,7 +700,7 @@ export function VoiceSettingsPage() {
       {localSpeech ? (
         <section
           aria-label={t(m.advancedHardwareHeading)}
-          className="overflow-hidden rounded-2xl bg-card shadow-sm"
+          className="shrink-0 overflow-hidden rounded-2xl bg-card shadow-sm"
         >
           <button
             aria-expanded={advancedOpen}

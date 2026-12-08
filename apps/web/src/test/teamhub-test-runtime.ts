@@ -1394,6 +1394,21 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          available: false,
+          computer_id: computer.computer_id,
+          online: computer.status === "online",
+        };
+      },
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
       ({ params }) => {
         const computer = seed.localComputers.find(
@@ -1636,6 +1651,25 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({ items: [] }))
+    .on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({ items: [] }))
+    .on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/steer",
+      ({ params }) => ({
+        message_id: params.messageId,
+        status: "steered" as const,
+        steered_count: 1,
+      }),
+    )
+    .on(
+      "POST",
+      "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel",
+      ({ params }) => ({
+        canceled_count: 1,
+        message_id: params.messageId,
+        status: "canceled" as const,
+      }),
+    )
     .on("GET", "/v0/rooms/{roomId}/work-items", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
     .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>

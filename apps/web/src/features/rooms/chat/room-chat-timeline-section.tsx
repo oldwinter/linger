@@ -74,7 +74,6 @@ export function RoomChatTimelineSection({
     mentionOptions,
     onboarding,
     presentedMessages,
-    readAloud,
     readBoundary,
     settledLiveReplyMessageIds,
     timeline,
@@ -297,11 +296,6 @@ export function RoomChatTimelineSection({
         onToggleReaction={conversation.toggleReaction}
         onTogglePin={conversation.togglePin}
         pinnedMessageIds={conversation.pinnedMessageIds}
-        onToggleReadAloud={readAloud.toggleMessage}
-        readAloudDisabled={readAloud.manualDisabled}
-        readAloudPhase={readAloud.active?.phase}
-        readingAloudMessageId={readAloud.active?.messageId ?? null}
-        showReadAloudButton={readAloud.showButton}
         actorKinds={actions.actorKinds}
         onCreateIssueMessage={setCreateIssueMessage}
         onForkToSideChat={onForkToSideChat}

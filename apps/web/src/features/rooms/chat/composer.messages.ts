@@ -9,6 +9,24 @@ export const composerMessages = defineMessages("composer", {
     "No Agent is mentioned, so this message will not start one. Type @ to wake an Agent.",
   messagePeer: "Message {name}",
   sendMessage: "Send message",
+  deliveryModeLabel: "Delivery mode",
+  deliveryModeQueue: "Queue",
+  deliveryModeQueueHint: "Queue after the current response finishes (default)",
+  deliveryModeSteer: "Steer",
+  deliveryModeSteerHint: "Send into the active response immediately",
+  queuedMessagesLabel: "Queued messages",
+  queuedMessagesCount: {
+    one: "{count} queued",
+    other: "{count} queued",
+  },
+  queuedMessageSteerNow: "Steer",
+  queuedMessageSteerNowHint: "Move this queued message into the active run now",
+  queuedMessageCancel: "Cancel queued message",
+  queuedMessageCancelHint:
+    "Cancel this queued message before the Agent claims it",
+  queuedMessageActionFailed: "Could not update queued message.",
+  queuedMessageAlreadyClaimed: "Already claimed by the Agent.",
+  queuedMessageNotRunning: "No active run to steer into; kept in queue.",
   lengthCount: "{count} / {limit}",
   historyPosition: "History {index}/{total}",
   messageTooLong: "Message must be {limit} characters or fewer.",
@@ -69,7 +87,8 @@ export const composerMessages = defineMessages("composer", {
   updatedDaysAgo: "Updated {days}d ago {time}",
   updatedOn: "Updated {date} {time}",
 
-  // The Skill picker.
+  // The Skill picker & slash command menu.
+  roomActions: "Room actions",
   skill: "Skill",
   skillToken: "Skill {token}",
   skillsFor: "Skills for {name}",
@@ -81,7 +100,9 @@ export const composerMessages = defineMessages("composer", {
 
   // Documents and mentions that cannot be sent as written.
   documentFallbackName: "Document",
+  documentBindingNotEstablished: "Document binding was not established.",
   documentCannotBeShared: "Document cannot be shared in this Room.",
+  documentNotEligibleForRoom: "Document is not eligible for this Room.",
   documentShareFailed:
     "Document could not be shared in this Room. Check your access and try again.",
   documentLinkLoading: "Document link is still loading.",

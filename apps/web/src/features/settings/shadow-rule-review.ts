@@ -13,11 +13,30 @@ const actionMessage: Record<TeamHubProactiveAction, Message<string>> = {
   silent: m.actionSilent,
 };
 
+/** Translates a known enum key with `Object.hasOwn`, falling back safely for unknown values. */
+export function resolveRuleEnumLabel(
+  labels: Readonly<Record<string, Message<string>>>,
+  value: unknown,
+  t: Translate,
+  options?: { readonly lowercase?: boolean },
+): string {
+  if (typeof value === "string" && Object.hasOwn(labels, value)) {
+    const resolved = t(labels[value]!);
+    return options?.lowercase ? resolved.toLowerCase() : resolved;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed) return trimmed;
+  }
+  return t(m.actionUnknown);
+}
+
 export type ShadowDivergence = TeamHubProactiveRuleBook["divergences"][number];
 
 /** Shadow rules in rule-book order. Newly learned rules wait here until promoted. */
 export function shadowRuleIds(book: TeamHubProactiveRuleBook): string[] {
-  return book.rules
+  const rules = Array.isArray(book?.rules) ? book.rules : [];
+  return rules
     .filter((rule) => rule.status === "shadow")
     .map((rule) => rule.id);
 }
@@ -27,7 +46,8 @@ export function newestShadowDivergence(
   book: TeamHubProactiveRuleBook,
   ruleId: string,
 ): ShadowDivergence | undefined {
-  return book.divergences.find((item) => item.rule_id === ruleId);
+  const divergences = Array.isArray(book?.divergences) ? book.divergences : [];
+  return divergences.find((item) => item.rule_id === ruleId);
 }
 
 export function shadowDivergenceLine(
@@ -36,8 +56,12 @@ export function shadowDivergenceLine(
 ): string {
   return t(m.divergenceLine, {
     matter: divergence.matter,
-    shadow: t(actionMessage[divergence.shadow_action]).toLowerCase(),
-    taken: t(actionMessage[divergence.taken_action]).toLowerCase(),
+    shadow: resolveRuleEnumLabel(actionMessage, divergence.shadow_action, t, {
+      lowercase: true,
+    }),
+    taken: resolveRuleEnumLabel(actionMessage, divergence.taken_action, t, {
+      lowercase: true,
+    }),
   });
 }
 

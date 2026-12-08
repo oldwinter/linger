@@ -26,6 +26,7 @@ export const myRulesMessages = defineMessages("myRules", {
   actionNotifyYou: "tell you now",
   actionTrack: "Follow up later",
   actionSilent: "Stay silent",
+  actionUnknown: "unknown",
   mandateNone: "Only remind",
   mandateCreate: "Create a Work Item",
   mandateCreateAndDelegate: "Create and delegate",

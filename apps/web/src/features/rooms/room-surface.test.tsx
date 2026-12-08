@@ -804,12 +804,23 @@ describe("RoomSurface command availability", () => {
       await screen.findByRole("heading", { name: "Renamed Codex" }),
     ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete Room" }));
+    expect(screen.getByRole("button", { name: "Archive Room" })).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, {
+          name: "Renamed Codex",
+        }),
+      }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete Room" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Delete Room" });
     expect(dialog).toHaveTextContent(
-      "Renamed Codex will be deleted. Its messages, files, and history will no longer be available.",
+      "Renamed Codex will be deleted. Its messages, files, and history will no longer be available. Permanent deletion also removes search access.",
     );
+    expect(
+      within(dialog).getByRole("button", { name: "Archive instead" }),
+    ).toBeVisible();
     expect(dialog).not.toHaveTextContent("Old Codex");
     expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument();
 

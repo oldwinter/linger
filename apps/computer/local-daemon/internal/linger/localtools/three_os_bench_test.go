@@ -100,6 +100,16 @@ func TestThreeOSComputerAndBrowserBench(t *testing.T) {
 		case "/grid-hit":
 			gridClicks.Add(1)
 			_, _ = fmt.Fprint(w, "ok")
+		case "/occluded":
+			_, _ = fmt.Fprint(w, `<!doctype html><title>Occluded Bench</title><style>.mask{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:10}.box{background:#fff;padding:16px}.hidden{display:none}</style><div id="m" class="mask" role="dialog" aria-label="Confirm Notice"><div class="box"><button id="d" type="button">Dismiss</button></div></div><button id="s" type="button">Save</button><output id="o">idle</output><script>d.onclick=()=>{m.classList.add("hidden");o.textContent="dismissed";};s.onclick=()=>{o.textContent="saved";};</script>`)
+		case "/viewport-bench":
+			var sb strings.Builder
+			sb.WriteString(`<!doctype html><title>Viewport Bench</title><style>body{margin:0}.row{height:28px}#far{position:absolute;top:4000px;left:0;width:240px;height:120px;overflow:hidden}#fmodal{position:fixed;top:16px;right:16px;background:#fff;border:1px solid #333;padding:8px;z-index:20}#fclip{position:absolute;top:4200px;left:0;width:240px;height:120px;overflow:hidden;transform:translateZ(0)}#fclipd{position:fixed;top:0;left:0}</style><button id="top-b" type="button">Top Bench</button><main>`)
+			for i := 1; i <= 600; i++ {
+				fmt.Fprintf(&sb, `<div class="row"><button type="button">Item %d</button></div>`, i)
+			}
+			sb.WriteString(`</main><div id="far"><div id="fmodal" role="dialog" aria-label="Pinned Banner"><button id="fok" type="button" onclick="document.getElementById('fmodal').style.display='none'">Close Banner</button></div></div><div id="fclip"><div id="fclipd"><button type="button">Ghost Bench</button></div></div><footer><button id="bot-b" type="button" onclick="window.__bc=(window.__bc||0)+1;document.getElementById('bout').textContent='bench-'+window.__bc">Bottom Bench</button><output id="bout">idle</output></footer>`)
+			_, _ = fmt.Fprint(w, sb.String())
 		default:
 			_, _ = fmt.Fprint(w, `<!doctype html><title>Start Page</title><h1>First page</h1><a href="/next">Next</a>`)
 		}
@@ -113,11 +123,14 @@ func TestThreeOSComputerAndBrowserBench(t *testing.T) {
 		}
 	}
 	// Keep everyday Chrome untouched; always benchmark isolated Agent browser.
+	embeddedCuaSocket := resolveBenchMacEmbeddedCuaSocket()
 	m, err := New(Options{
 		StateDirectory:  filepath.Join(root, "state"),
 		NodePath:        nodePath,
 		PlaywrightEntry: playwrightEntry,
 		CuaPath:         cuaPath,
+		CuaEmbedded:     embeddedCuaSocket != "",
+		CuaSocket:       embeddedCuaSocket,
 		Environment:     env,
 	})
 	if err != nil {
@@ -286,6 +299,19 @@ return finalView.text;
 				results["browser_op1_flow_err"] = truncateBench(string(rawFlow), 300)
 			}
 
+			rawExpect, expectErr, expectMs := execTimed(f1, `
+const p = await ui.page();
+const okView = await p.expect({ text: "Saved OK (East)", notText: "First page" }, { timeout: 1000 });
+const softMiss = await okView.expect({ role: "status", text: "Nonexistent Banner" }, { timeout: 100, soft: true });
+if (softMiss.ok) throw new Error("expected soft miss");
+return { ok: true, missDiffLen: softMiss.diff.length };
+`)
+			results["browser_expect_post_write_ms"] = expectMs
+			results["browser_expect_post_write_ok"] = !expectErr && submits.Load() == 1 && strings.Contains(string(rawExpect), `"ok":true`)
+			if expectErr {
+				results["browser_expect_post_write_err"] = truncateBench(string(rawExpect), 300)
+			}
+
 			rawShot, shotErr, shotMs := execTimed(f1, `const p = await ui.page(); const s = await p.screenshot(); return s;`)
 			results["browser_page_screenshot_ms"] = shotMs
 			results["browser_page_screenshot_ok"] = !shotErr && strings.Contains(string(rawShot), `"type":"image"`)
@@ -325,6 +351,78 @@ return next;
 				if gridErr {
 					results["browser_viewport_click_at_err"] = truncateBench(string(rawGrid), 280)
 				}
+
+				rawZoom, zoomErr, zoomMs := execTimed(f1, `
+const v = await ui.page();
+return await v.zoom({x: 16, y: 64, width: 120, height: 120}, {som: true, grid: 3});
+`)
+				results["browser_visual_zoom_som_ms"] = zoomMs
+				results["browser_visual_zoom_som_ok"] = !zoomErr &&
+					strings.Contains(string(rawZoom), `"type":"image"`) &&
+					strings.Contains(string(rawZoom), "Zoom crop: logical viewport x=[16..135], y=[64..183]") &&
+					strings.Contains(string(rawZoom), "B2=(76,124)")
+				if zoomErr {
+					results["browser_visual_zoom_som_err"] = truncateBench(string(rawZoom), 280)
+				}
+			}
+
+			// Pre-click hit-test occlusion fast-fail (< 2s) + dismiss & save recovery.
+			_, navOccErr, _ := execTimed(f1, fmt.Sprintf(`const v = await ui.page(%q); return v.text;`, fixture.URL+"/occluded"))
+			if navOccErr {
+				results["browser_preclick_occlusion_ok"] = false
+			} else {
+				rawOcc, occErr, occMs := execTimed(f1, `const v = await ui.page(); return await v.click("button", "Save");`)
+				results["browser_preclick_occlusion_ms"] = occMs
+				var occWrap struct {
+					Structured struct {
+						ErrorCode  string `json:"error_code"`
+						Escalation string `json:"escalation"`
+						Occluder   *struct {
+							Role string `json:"role"`
+							Name string `json:"name"`
+							Ref  string `json:"ref"`
+						} `json:"occluder"`
+					} `json:"structuredContent"`
+				}
+				occParsed := occErr && json.Unmarshal(rawOcc, &occWrap) == nil &&
+					occMs < 2000 &&
+					occWrap.Structured.ErrorCode == "COMPUTER_TARGET_OCCLUDED" &&
+					occWrap.Structured.Escalation == "retry" &&
+					occWrap.Structured.Occluder != nil &&
+					occWrap.Structured.Occluder.Role == "dialog" &&
+					occWrap.Structured.Occluder.Name == "Confirm Notice" &&
+					occWrap.Structured.Occluder.Ref != ""
+				rawRec, recErr, _ := execTimed(f1, `let v = await ui.page(); v = await v.click("button", "Dismiss"); v = await v.click("button", "Save"); return v.text;`)
+				results["browser_preclick_occlusion_ok"] = occParsed && !recErr && strings.Contains(string(rawRec), "saved")
+				if results["browser_preclick_occlusion_ok"] != true {
+					results["browser_preclick_occlusion_err"] = truncateBench(string(rawOcc)+" | "+string(rawRec), 300)
+				}
+			}
+
+			// In-page CSS-safe viewport scope + position:fixed preservation + off-viewport Lazy Escalation.
+			rawVpBench, vpBenchErr, vpBenchMs := execTimed(f1, fmt.Sprintf(`
+let v = await ui.page(%q, { scope: "viewport" });
+const vpBytes = v.text.length;
+const fixedKept = v.text.includes("Close Banner");
+const ghostPruned = !v.text.includes("Ghost Bench");
+const deepPruned = !v.text.includes("Item 550") && !v.text.includes("Bottom Bench");
+const full = await v.full();
+const fullBytes = full.text.length;
+v = await v.observe({ scope: "viewport" });
+v = await v.click("button", "Close Banner");
+v = await v.click("button", "Bottom Bench");
+return { vpBytes, fullBytes, fixedKept, ghostPruned, deepPruned, fullHasBottom: full.text.includes("Bottom Bench"), escalatedClick: v.text.includes("bench-1") };
+`, fixture.URL+"/viewport-bench"))
+			results["browser_viewport_scope_ms"] = vpBenchMs
+			vpBenchOK := !vpBenchErr &&
+				strings.Contains(string(rawVpBench), `"fixedKept":true`) &&
+				strings.Contains(string(rawVpBench), `"ghostPruned":true`) &&
+				strings.Contains(string(rawVpBench), `"deepPruned":true`) &&
+				strings.Contains(string(rawVpBench), `"fullHasBottom":true`) &&
+				strings.Contains(string(rawVpBench), `"escalatedClick":true`)
+			results["browser_viewport_scope_ok"] = vpBenchOK
+			if !vpBenchOK {
+				results["browser_viewport_scope_err"] = truncateBench(string(rawVpBench), 300)
 			}
 		}
 	}
@@ -431,10 +529,14 @@ func assertBenchStrict(t *testing.T, results map[string]any) {
 			"browser_op1_first_page_ok",
 			"browser_nav_reuse_snapshot_ok",
 			"browser_op1_flow_ok",
+			"browser_expect_post_write_ok",
 			"browser_page_screenshot_ok",
 			"browser_local_file_ok",
 			"browser_generic_pointer_ok",
 			"browser_viewport_click_at_ok",
+			"browser_visual_zoom_som_ok",
+			"browser_preclick_occlusion_ok",
+			"browser_viewport_scope_ok",
 			"browser_op2_reuse_ok",
 		)
 	}
@@ -807,11 +909,14 @@ func TestUIBenchmarkHost(t *testing.T) {
 			env[k] = v
 		}
 	}
+	embeddedCuaSocket := resolveBenchMacEmbeddedCuaSocket()
 	m, err := New(Options{
 		StateDirectory:  stateDir,
 		NodePath:        nodePath,
 		PlaywrightEntry: playwrightEntry,
 		CuaPath:         cuaPath,
+		CuaEmbedded:     embeddedCuaSocket != "",
+		CuaSocket:       embeddedCuaSocket,
 		Environment:     env,
 	})
 	if err != nil {
@@ -948,4 +1053,34 @@ func attachBenchChromeOverride(t *testing.T, ctx context.Context, m *Manager, ag
 		done: chromeDone,
 	}
 	m.mu.Unlock()
+}
+
+// resolveBenchMacEmbeddedCuaSocket binds live macOS benchmarks to Linger
+// Desktop's running embedded Cua socket when active, matching production
+// daemon startup where TCC permissions belong to the host Linger.app bundle.
+func resolveBenchMacEmbeddedCuaSocket() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "Library", "Application Support", "Linger", "computer", "config.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Desktop struct {
+			CuaSocket string `json:"cua_socket"`
+		} `json:"desktop"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return ""
+	}
+	sock := strings.TrimSpace(cfg.Desktop.CuaSocket)
+	if sock == "" || !cuaSocketListening(sock) {
+		return ""
+	}
+	return sock
 }

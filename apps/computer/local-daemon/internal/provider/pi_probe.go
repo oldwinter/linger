@@ -21,7 +21,8 @@ func probePiRuntime(ctx context.Context, executable string, environment map[stri
 	if !probeResult.ProtocolVerified {
 		logProbeExit("runner.runtime_probe.handshake_failed", "pi", err, probeResult.Stderr)
 		if probeCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Runtime protocol handshake could not be completed within its deadline"}
+			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+			return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Runtime protocol handshake could not be completed within its deadline", timedOut: timedOut}
 		}
 		return runtimeProbeOutcome{Status: "incompatible", Code: "RUNTIME_INCOMPATIBLE", Message: "Runtime protocol handshake failed"}
 	}
@@ -32,6 +33,7 @@ func probePiRuntime(ctx context.Context, executable string, environment map[stri
 		failure := runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Pi authentication could not be verified", protocolVerified: true}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 			failure.Message = "Pi model catalog timed out"
+			failure.timedOut = true
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled) {
 			failure.Message = "Pi model catalog was canceled"
@@ -55,6 +57,7 @@ func probePiAuthentication(ctx context.Context, executable string, environment m
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 			failure.Message = "Pi model catalog timed out"
+			failure.timedOut = true
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled) {
 			failure.Message = "Pi model catalog was canceled"
@@ -85,6 +88,7 @@ func checkPiModelAuthentication(ctx context.Context, executable string, prepared
 	stdout, _, runErr := runBoundedProbe(ctx, executable, []string{"auth", "check", "--model", model, "--json"}, prepared, "", timeout)
 	if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		failure.Message = "Pi authentication check timed out"
+		failure.timedOut = true
 		return failure
 	}
 	if errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {

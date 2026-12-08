@@ -92,7 +92,7 @@ describe("shared Room history", () => {
     expect(screen.queryByRole("link", { name: "Document" })).toBeNull();
     expect(screen.getByRole("link", { name: "Website" })).toHaveAttribute(
       "rel",
-      "noreferrer",
+      "noopener noreferrer",
     );
     expect(screen.getByText("Private file.pdf")).toBeVisible();
     expect(screen.getByText("pending")).toBeVisible();

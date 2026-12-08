@@ -59,7 +59,7 @@ WITH page AS (
   ORDER BY m.created_at DESC, m.id DESC
   LIMIT sqlc.arg(page_limit)::int
 )
-SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments, m.message_kind,
+SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments, m.message_kind, m.delivery_mode,
        m.card_context_message_id, m.card_title, m.card_kind, m.created_at,
        m.reply_to_message_id,
        author.kind AS author_kind, author.display_name AS author_display_name,
@@ -70,10 +70,13 @@ SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.se
        coalesce(direct_peer.display_name,'')::text AS direct_peer_display_name,
        (r.parent_room_id IS NOT NULL)::boolean AS is_thread,
        coalesce(r.parent_room_id,'')::text AS parent_room_id,
-       coalesce(r.root_message_id,'')::text AS root_message_id
+       coalesce(r.root_message_id,'')::text AS root_message_id,
+       coalesce(r.archived_at, parent_room.archived_at)::timestamptz AS room_archived_at
 FROM page
 JOIN messages m ON m.id=page.id
 JOIN rooms r ON r.id=m.room_id
+LEFT JOIN rooms parent_room
+  ON parent_room.id=r.parent_room_id AND parent_room.tenant_id=r.tenant_id AND parent_room.deleted_at IS NULL
 JOIN actors author ON author.id=m.author_actor_id AND author.tenant_id=m.tenant_id
 LEFT JOIN actors direct_peer
   ON direct_peer.id=r.direct_agent_actor_id AND direct_peer.tenant_id=r.tenant_id

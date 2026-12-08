@@ -1,0 +1,741 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { ReactNode } from "react";
+import { MemoryRouter } from "react-router";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  PrivacyRouterClient,
+  PrivacyRouterOverview,
+} from "@/features/privacy-router/api";
+import { MessageComposer } from "@/features/rooms/chat/message-composer";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
+import {
+  ComposerAirlockDraftBar,
+  ComposerPrivacyShield,
+  MessageAirlockDualViewBadge,
+} from "./composer-privacy-shield";
+import {
+  LocalJuryApiError,
+  type JuryMemoryGuardStatus,
+  type JuryVerdictCard,
+  type LocalJuryClient,
+} from "./jury-api";
+import { JuryComposerDialog } from "./jury-composer-dialog";
+import { JuryVerdictCardView } from "./jury-verdict-card";
+import { previewAirlockRedaction } from "./redaction-preview";
+import {
+  purgeVolatileAirlockMessages,
+  recordVolatileAirlockMessage,
+} from "./volatile-airlock-store";
+
+function wrap(children: ReactNode) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return (
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>{children}</MemoryRouter>
+    </QueryClientProvider>
+  );
+}
+
+const sampleGuard: JuryMemoryGuardStatus = {
+  host_total_memory_bytes: 24 * 1024 ** 3,
+  constrained_16gb: false,
+  constrained_24gb: true,
+  max_active_debates: 1,
+  active_debates: 0,
+  max_concurrency: 2,
+  max_distinct_local_models: 1,
+  active_local_model_bytes: 6 * 1024 ** 3,
+  heavy_model_single_concurrency: false,
+  default_max_tokens_per_turn: 384,
+  hard_max_tokens_per_turn: 512,
+  default_max_total_tokens: 4000,
+  hard_max_total_tokens: 6000,
+  estimated_kv_budget_ceiling_mib: 307,
+};
+
+const sampleCard: JuryVerdictCard = {
+  schema_version: 1,
+  debate_id: "deb_42",
+  topic: "Adopt single-card verdicts?",
+  jury_mode: "single_local_multi_persona",
+  summary: "Strong consensus to ship a compact collapsed card.",
+  verdict_label: "consensus",
+  tallies: { support: 2, caution: 1, oppose: 0, abstain: 0 },
+  jurors: [
+    {
+      persona_id: "sharp_pm",
+      name: "Sharp PM",
+      role_label: "Product",
+      model_id: "qwen3.5-9b",
+      provider: "local",
+      stance: "support",
+      light: "green",
+      headline: "Keeps chat readable.",
+      latency_ms: 412.4,
+    },
+    {
+      persona_id: "paranoid_security",
+      name: "Paranoid Security",
+      role_label: "Security",
+      model_id: "qwen3.5-9b",
+      provider: "local",
+      stance: "caution",
+      light: "amber",
+      headline: "Scan payload before posting.",
+      latency_ms: 520.2,
+    },
+  ],
+  consensus: ["Default collapsed details keep threads clean."],
+  divergences: [
+    {
+      topic: "Hybrid cloud fallback",
+      positions: [
+        { personaId: "paranoid_security", stance: "Require Airlock enabled" },
+      ],
+    },
+  ],
+  recommended_next_steps: ["Enable symmetric mobile allowlist"],
+  rounds_completed: 1,
+  total_tokens: 510,
+  budget_exhausted: false,
+  parse_mode: "structured",
+  memory_guard: {
+    constrained_24gb: true,
+    max_active_debates: 1,
+    effective_concurrency: 2,
+    active_local_model_id: "qwen3.5-9b",
+    multi_local_blocked: true,
+    shared_prefix_cache_enabled: true,
+    estimated_kv_delta_mib: 142,
+  },
+  details_collapsed_by_default: true,
+  created_at: "2026-12-08T00:10:00Z",
+  airlock_redacted_count: 2,
+};
+
+function makeOverview(): PrivacyRouterOverview {
+  return {
+    computer_id: "comp_1",
+    policy: {
+      mode: "standard",
+      block_categories: ["PRIVATE_KEY"],
+      max_high_risk_before_block: 3,
+      local_classifier_enabled: false,
+    },
+    glossary: [{ term: "Northstar", category: "COMPANY", whole_word: true }],
+    session_audit: {
+      session_id: "sess_1",
+      total_requests: 5,
+      pseudonymized_count: 2,
+      blocked_count: 0,
+      allowed_count: 3,
+      total_masked: 4,
+      total_rehydrated: 4,
+      entity_counts: { EMAIL: 2, COMPANY: 2 },
+      last_activity: "2026-12-08T00:05:00Z",
+    },
+    pending_decisions: [],
+    routing_policies: {} as PrivacyRouterOverview["routing_policies"],
+    savings: {
+      monthKey: "2026-12",
+      referenceModelId: "claude-sonnet-4-6",
+      month_saved_usd: 18.42,
+      total_saved_tokens: 1_250_000,
+      local_offload_ratio_pct: 74.5,
+      month_cloud_spent_usd: 6.1,
+      total_local_calls: 42,
+      total_cloud_calls: 11,
+      total_escalated_calls: 2,
+      per_task: [
+        {
+          taskKind: "interactive_chat",
+          localCalls: 30,
+          cloudCalls: 5,
+          escalatedCalls: 1,
+          localInputTokens: 500_000,
+          localOutputTokens: 200_000,
+          cloudInputTokens: 100_000,
+          cloudOutputTokens: 40_000,
+          savedUsd: 12.5,
+          cloudSpentUsd: 4.0,
+        },
+      ],
+      updated_at: "2026-12-08T00:05:00Z",
+    },
+    pricing_models: [],
+    runtime_availability: {
+      localModelAvailable: true,
+      memoryArbiterYielded: false,
+      effectiveLocalAvailable: true,
+      privacyAirlockEnabled: true,
+      activeLocalModelId: "qwen3.5-9b",
+      activeLocalModelBytes: 6 * 1024 ** 3,
+      updatedAt: "2026-12-08T00:05:00Z",
+    },
+  };
+}
+
+function makePrivacyClient(
+  overview: PrivacyRouterOverview,
+): PrivacyRouterClient {
+  return {
+    getOverview: vi.fn().mockResolvedValue(overview),
+    updatePrivacyPolicy: vi.fn().mockResolvedValue(overview.policy),
+    updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+    purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+    submitDecision: vi.fn().mockResolvedValue(undefined),
+    updateRoutingPolicy: vi.fn(),
+    setReferenceModel: vi.fn(),
+  };
+}
+
+beforeEach(() => {
+  purgeVolatileAirlockMessages();
+});
+
+describe("JuryVerdictCardView", () => {
+  it("renders traffic-light verdict, responsive tallies, footer telemetry, and collapsed details by default", () => {
+    const { container } = render(<JuryVerdictCardView card={sampleCard} />);
+    expect(screen.getByText("Adopt single-card verdicts?")).toBeInTheDocument();
+    expect(screen.getAllByText("Consensus").length).toBeGreaterThanOrEqual(2);
+
+    const header = container.querySelector("header")!;
+    expect(within(header).getByText("Consensus")).toBeInTheDocument();
+    expect(
+      within(header).getByText("Single local · multi-persona"),
+    ).toBeInTheDocument();
+    expect(within(header).getByText("Airlock masked 2")).toBeInTheDocument();
+    expect(within(header).queryByText("oMLX prefix cache")).toBeNull();
+    expect(within(header).queryByText("1r · 510 tok")).toBeNull();
+
+    const tallies = container.querySelector(
+      '[data-jury-verdict-tallies="true"]',
+    )!;
+    expect(tallies).toHaveClass("grid-cols-2", "sm:grid-cols-4");
+
+    const telemetry = container.querySelector<HTMLElement>(
+      'footer[data-jury-verdict-telemetry="true"]',
+    )!;
+    expect(telemetry).not.toBeNull();
+    expect(within(telemetry).getByText("1r · 510 tok")).toBeInTheDocument();
+    expect(within(telemetry).getByText("KV +142 MiB")).toBeInTheDocument();
+    expect(
+      within(telemetry).getByText("oMLX prefix cache"),
+    ).toBeInTheDocument();
+
+    const details = container.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details?.open).toBe(false);
+    expect(screen.getByText("Require Airlock enabled")).toBeInTheDocument();
+  });
+});
+
+describe("JuryComposerDialog", () => {
+  it("loads 24 GB guard, runs single-local debate, and posts single verdict card", async () => {
+    const runDebate = vi.fn().mockResolvedValue({
+      debateId: "deb_42",
+      topic: sampleCard.topic,
+      verdict_card: sampleCard,
+    });
+    const postRoomVerdict = vi.fn().mockResolvedValue({
+      message: { id: "msg_verdict_1", room_id: "room_1" },
+      format: "html_card",
+      verdict_card: sampleCard,
+    });
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
+      runDebate,
+      postRoomVerdict,
+    };
+    const onClose = vi.fn();
+    const onPosted = vi.fn();
+
+    render(
+      <JuryComposerDialog
+        activeLocalModelId="qwen3.5-9b"
+        client={client}
+        initialTopic="Adopt single-card verdicts?"
+        onClose={onClose}
+        onPosted={onPosted}
+        roomId="room_1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("24 GB guard · max 1 active · concurrency 2"),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/undefined|NaN/i)).not.toBeInTheDocument();
+    expect(screen.getByText("oMLX prefix cache")).toBeInTheDocument();
+    expect(screen.getByText("27 / 500")).toBeInTheDocument();
+
+    // MIN_JURY_PERSONAS = 2 prevents unchecking down to a single juror.
+    fireEvent.click(screen.getByRole("button", { name: /Sharp PM/i }));
+    expect(screen.getByText("Jurors (2 selected)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Paranoid Security/i }));
+    expect(screen.getByText("Jurors (2 selected)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Sharp PM/i }));
+    expect(screen.getByText("Jurors (3 selected)")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Run jury/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Post single card to room/i }),
+      ).toBeInTheDocument();
+    });
+    expect(runDebate).toHaveBeenCalledTimes(1);
+    const debateArgs = runDebate.mock.calls[0]![0];
+    expect(
+      debateArgs.personas.every(
+        (p: { provider: string; modelId: string }) =>
+          p.provider === "local" && p.modelId === "qwen3.5-9b",
+      ),
+    ).toBe(true);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Post single card to room/i }),
+    );
+    await waitFor(() => {
+      expect(onPosted).toHaveBeenCalledWith("msg_verdict_1");
+    });
+    expect(
+      postRoomVerdict.mock.calls[0]![0].verdictCard.jurors[0].latency_ms,
+    ).toBe(412);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("maps 429 jury_busy into an actionable 24 GB guard error message", async () => {
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
+      runDebate: vi.fn().mockRejectedValue(
+        new LocalJuryApiError({
+          status: 429,
+          code: "jury_busy",
+          message: "busy",
+        }),
+      ),
+      postRoomVerdict: vi.fn(),
+    };
+
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Test busy handling"
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/24 GB guard/)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Run jury/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Another jury deliberation is already running/i),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("renders GiB memory and max_concurrency cleanly on unconstrained hosts (>24 GiB)", async () => {
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue({
+        ...sampleGuard,
+        host_total_memory_bytes: 64 * 1024 ** 3,
+        constrained_24gb: false,
+        max_active_debates: 2,
+        max_concurrency: 4,
+        max_distinct_local_models: null,
+      }),
+      runDebate: vi.fn(),
+      postRoomVerdict: vi.fn(),
+    };
+
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Standard host guard display"
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText("64 GiB host · concurrency 4"),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/undefined|NaN/i)).not.toBeInTheDocument();
+  });
+
+  it("autofocuses topic and supports IME-safe Cmd/Ctrl+Enter submission from topic and context textareas", async () => {
+    const runDebate = vi.fn().mockResolvedValue({
+      debateId: "deb_42",
+      topic: sampleCard.topic,
+      verdict_card: sampleCard,
+    });
+    const client: LocalJuryClient = {
+      getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
+      runDebate,
+      postRoomVerdict: vi.fn(),
+    };
+
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Adopt single-card verdicts?"
+        onClose={vi.fn()}
+        roomId="room_1"
+      />,
+    );
+
+    const topicInput = screen.getByLabelText("Topic or decision");
+    expect(topicInput).toHaveAttribute("data-autofocus", "");
+
+    // IME composing Cmd+Enter or keyCode 229 must not trigger deliberation.
+    fireEvent.keyDown(topicInput, {
+      isComposing: true,
+      key: "Enter",
+      metaKey: true,
+    });
+    fireEvent.keyDown(topicInput, {
+      ctrlKey: true,
+      key: "Enter",
+      keyCode: 229,
+    });
+    expect(runDebate).not.toHaveBeenCalled();
+
+    // Non-composing Ctrl+Enter from optional context triggers deliberation.
+    const contextInput = screen.getByLabelText("Optional context");
+    fireEvent.change(contextInput, {
+      target: { value: "Mobile-first layout" },
+    });
+    fireEvent.keyDown(contextInput, { ctrlKey: true, key: "Enter" });
+
+    await waitFor(() => expect(runDebate).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("ComposerPrivacyShield and dual-view previews", () => {
+  it("opens upward popover with Airlock dual view, Savings ledger, and /jury trigger", async () => {
+    const onOpenJury = vi.fn();
+    const overview = makeOverview();
+    const client = makePrivacyClient(overview);
+
+    render(
+      wrap(
+        <ComposerPrivacyShield
+          client={client}
+          computerId="comp_1"
+          draftBody="Share Northstar plan with alice@example.com"
+          onOpenJury={onOpenJury}
+          roomId="room_1"
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: /Privacy Airlock and savings controls/i,
+    });
+    expect(trigger).toHaveTextContent("2 masked");
+
+    fireEvent.click(trigger);
+    expect(
+      screen.getByText(/Protects Pi BYOK and loopback HTTP proxy/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Savings" }));
+    expect(screen.getByText("$18.42")).toBeInTheDocument();
+    expect(screen.getByText("Local model active")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "/jury" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Convene \/jury with current draft/i,
+      }),
+    );
+    expect(onOpenJury).toHaveBeenCalledWith(
+      "Share Northstar plan with alice@example.com",
+    );
+  });
+
+  it("switches ComposerAirlockDraftBar and MessageAirlockDualViewBadge cleanly without hover/click XOR inversion", () => {
+    const preview = previewAirlockRedaction("Ping alice@example.com", {
+      policyMode: "standard",
+    });
+    const { container, unmount } = render(
+      <ComposerAirlockDraftBar preview={preview} />,
+    );
+    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+
+    const bar = container.querySelector('[data-airlock-draft-bar="true"]')!;
+    const previewBox = container.querySelector(
+      '[data-airlock-draft-preview="true"]',
+    )!;
+    const toggle = container.querySelector(
+      '[data-airlock-draft-toggle="true"]',
+    )!;
+
+    // Hovering the bar header/toggle must not flip the preview.
+    fireEvent.mouseEnter(bar);
+    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+    fireEvent.mouseLeave(bar);
+
+    // Hovering the preview text peeks original, and leaving restores cloud-masked.
+    fireEvent.mouseEnter(previewBox);
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    fireEvent.mouseLeave(previewBox);
+    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+
+    // Clicking toggle pins original, and hovering the preview stays original (no XOR flip).
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    fireEvent.mouseEnter(previewBox);
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    fireEvent.mouseLeave(previewBox);
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+
+    // Clicking toggle again unpins cleanly back to cloud-masked.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("[EMAIL_1]")).toBeInTheDocument();
+    unmount();
+
+    recordVolatileAirlockMessage({
+      messageId: "msg_sent_1",
+      roomId: "room_1",
+      originalText: "Ping alice@example.com",
+      preview,
+    });
+    render(<MessageAirlockDualViewBadge messageId="msg_sent_1" />);
+    const badge = screen.getByRole("button", {
+      name: /Toggle original and cloud-redacted message view/i,
+    });
+    fireEvent.click(badge);
+    expect(screen.getByText("Ping [EMAIL_1]")).toBeInTheDocument();
+  });
+
+  it("clamps the Privacy Shield popover within a narrow composer column without right-edge overflow", async () => {
+    const overview = makeOverview();
+    const client = makePrivacyClient(overview);
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1024,
+    });
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("message-composer-box")) {
+          return new DOMRect(300, 500, 420, 80);
+        }
+        if (
+          this.querySelector('[data-composer-privacy-shield-trigger="true"]')
+        ) {
+          return new DOMRect(560, 540, 96, 28);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      });
+
+    try {
+      const sentPreviewRecord = previewAirlockRedaction(
+        "Email bob@example.com",
+        { policyMode: "standard" },
+      );
+      recordVolatileAirlockMessage({
+        messageId: "msg_sent_narrow",
+        roomId: "room_narrow",
+        originalText: "Email bob@example.com",
+        preview: sentPreviewRecord,
+      });
+
+      const { container } = render(
+        wrap(
+          <div className="message-composer-box">
+            <ComposerPrivacyShield
+              client={client}
+              computerId="comp_1"
+              draftBody="Ping alice@example.com"
+              onOpenJury={vi.fn()}
+              roomId="room_narrow"
+              tenantId="tenant_1"
+            />
+          </div>,
+        ),
+      );
+
+      const trigger = await screen.findByRole("button", {
+        name: /Privacy Airlock and savings controls/i,
+      });
+      fireEvent.click(trigger);
+
+      const popover = container.querySelector<HTMLElement>(
+        '[data-composer-privacy-shield-popover="true"]',
+      )!;
+      expect(popover).not.toBeNull();
+      // Trigger sits at x=560 inside [300..720]; a 400px popover must shift left to x=320 (-240px).
+      expect(popover.style.left).toBe("-240px");
+      expect(popover.style.width).toBe("400px");
+
+      // Popover draft preview also avoids XOR inversion when pinned and hovered.
+      const popoverToggle = container.querySelector(
+        '[data-airlock-popover-draft-toggle="true"]',
+      )!;
+      const popoverPreview = container.querySelector<HTMLElement>(
+        '[data-airlock-popover-draft-preview="true"]',
+      )!;
+      fireEvent.click(popoverToggle);
+      expect(popoverToggle).toHaveAttribute("aria-pressed", "true");
+      expect(
+        within(popoverPreview).getByText("alice@example.com"),
+      ).toBeInTheDocument();
+      fireEvent.mouseEnter(popoverPreview);
+      expect(
+        within(popoverPreview).getByText("alice@example.com"),
+      ).toBeInTheDocument();
+
+      // Recent sent record preview also peeks on text hover and stays pinned without XOR flip.
+      const sentToggle = container.querySelector(
+        '[data-airlock-sent-toggle="true"]',
+      )!;
+      const sentPreview = container.querySelector<HTMLElement>(
+        '[data-airlock-sent-preview="true"]',
+      )!;
+      expect(sentPreview).toHaveTextContent("Email [EMAIL_1]");
+      fireEvent.mouseEnter(sentPreview);
+      expect(sentPreview).toHaveTextContent("Email bob@example.com");
+      fireEvent.mouseLeave(sentPreview);
+      expect(sentPreview).toHaveTextContent("Email [EMAIL_1]");
+      fireEvent.click(sentToggle);
+      expect(sentToggle).toHaveAttribute("aria-pressed", "true");
+      expect(sentPreview).toHaveTextContent("Email bob@example.com");
+      fireEvent.mouseEnter(sentPreview);
+      expect(sentPreview).toHaveTextContent("Email bob@example.com");
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: originalInnerWidth,
+      });
+    }
+  });
+
+  it("hides fake $0.00 hero and progress bar when monthly savings usage is zero", async () => {
+    const baseOverview = makeOverview();
+    const zeroOverview: PrivacyRouterOverview = {
+      ...baseOverview,
+      savings: {
+        ...baseOverview.savings,
+        month_saved_usd: 0,
+        total_saved_tokens: 0,
+        local_offload_ratio_pct: 0,
+        month_cloud_spent_usd: 0,
+        total_local_calls: 0,
+        total_cloud_calls: 0,
+        total_escalated_calls: 0,
+        per_task: [],
+      },
+    };
+    const client = makePrivacyClient(zeroOverview);
+
+    render(
+      wrap(
+        <ComposerPrivacyShield
+          client={client}
+          computerId="comp_1"
+          draftBody=""
+          onOpenJury={vi.fn()}
+          roomId="room_zero"
+          tenantId="tenant_1"
+        />,
+      ),
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: /Privacy Airlock and savings controls/i,
+    });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("tab", { name: "Savings" }));
+
+    expect(screen.queryByText("$0.00")).toBeNull();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(
+      screen.getAllByText(
+        "No metered local or cloud calls recorded yet this month.",
+      ),
+    ).toHaveLength(1);
+  });
+});
+
+describe("MessageComposer layered slash menu", () => {
+  it("opens Room actions menu on leading / when slashCommands are provided and invokes /jury on Enter", () => {
+    const onSelectJury = vi.fn();
+    const onSend = vi.fn();
+    render(
+      <MessageComposer
+        onSend={onSend}
+        slashCommands={[
+          {
+            id: "jury",
+            command: "/jury",
+            title: "Local Jury",
+            description: "Run a 1-card traffic-light verdict",
+            onSelect: onSelectJury,
+          },
+        ]}
+        slashSectionLabel="Room actions"
+      />,
+    );
+
+    const editor = screen.getByRole("textbox");
+    fireEvent.change(editor, { target: { value: "/ju", selectionStart: 3 } });
+    expect(screen.getByText("Room actions")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /\/jury/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSelectJury).toHaveBeenCalledWith("");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(editor).toHaveValue("");
+  });
+
+  it("localizes the default slash menu section heading when slashSectionLabel is omitted", async () => {
+    await setLanguage("zh-CN");
+    try {
+      render(
+        <MessageComposer
+          onSend={vi.fn()}
+          slashCommands={[
+            {
+              id: "jury",
+              command: "/jury",
+              title: "Local Jury",
+              description: "Run a verdict",
+              onSelect: vi.fn(),
+            },
+          ]}
+        />,
+      );
+      const editor = screen.getByRole("textbox");
+      fireEvent.change(editor, { target: { value: "/", selectionStart: 1 } });
+      expect(screen.getByText(zhCN.composer.roomActions)).toBeInTheDocument();
+    } finally {
+      resetLanguageForTest();
+    }
+  });
+});

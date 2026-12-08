@@ -1575,6 +1575,12 @@ paths:
     $ref: "../paths/agent-package.yaml#/exportPackage"
   /api/agent/v1/agents/package/import:
     $ref: "../paths/agent-package.yaml#/importPackage"
+  /api/agent/v1/wiki/pages/export:
+    $ref: "../paths/agent-wiki-sync.yaml#/exportPages"
+  /api/agent/v1/wiki/pages/pull-corrections:
+    $ref: "../paths/agent-wiki-sync.yaml#/pullCorrections"
+  /api/agent/v1/wiki/garden/export:
+    $ref: "../paths/agent-wiki-sync.yaml#/exportGarden"
 components:
   schemas:
     AgentMessageCommitMetadata:

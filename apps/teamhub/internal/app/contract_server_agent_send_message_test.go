@@ -15,7 +15,6 @@ import (
 )
 
 func TestAgentSendMessageErrorMapping(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	tests := []struct {
 		err    error
 		status int

@@ -1,11 +1,23 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -87,4 +99,777 @@ func TestLocalAiControlCommandActions(t *testing.T) {
 	if d.localAiControl.Vault().HasSession("sess-1") {
 		t.Fatalf("expected volatile session vault sess-1 to be purged")
 	}
+}
+
+func TestLocalAiControllerInputValidationAndL1Default(t *testing.T) {
+	t.Parallel()
+
+	ctrl := NewLocalAiController("comp-validate")
+	status, err := ctrl.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status: %v", err)
+	}
+	pol := status["policy"].(LocalAiPolicyState)
+	if pol.Mode != string(privacy.PolicyModeStandard) {
+		t.Fatalf("default mode = %q, want standard", pol.Mode)
+	}
+	// 24 GB Mac anti-OOM default: L1 deterministic + glossary only.
+	if pol.LocalClassifierEnabled {
+		t.Fatalf("default LocalClassifierEnabled = true, want false for 24 GB Mac L1-default guard")
+	}
+	if !ctrl.AirlockActive() {
+		t.Fatal("expected AirlockActive()=true for default standard mode")
+	}
+
+	// Reject invalid policy modes.
+	for _, badMode := range []string{"", "yolo", "STRICT", "bypass"} {
+		if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"mode": badMode})); err == nil {
+			t.Fatalf("update_policy accepted invalid mode %q", badMode)
+		}
+	}
+	// Reject negative threshold.
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"max_high_risk_before_block": -1})); err == nil {
+		t.Fatal("update_policy accepted negative max_high_risk_before_block")
+	}
+
+	// Reject submit_decision with invalid choice or unknown decision_id.
+	if _, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+		"decision_id": "non-existent",
+		"choice":      "pseudonymize_and_send",
+	})); err == nil {
+		t.Fatal("submit_decision accepted unknown decision_id")
+	}
+
+	// Insert a real pending decision and verify invalid choice is rejected,
+	// valid choice succeeds once, and replay is rejected.
+	ctrl.mu.Lock()
+	ctrl.pending["dec-valid-1"] = LocalAiPendingDecision{
+		DecisionID:   "dec-valid-1",
+		SessionID:    ctrl.sessionID,
+		Reason:       "blocked_category:PRIVATE_KEY",
+		EntityCounts: map[string]int{"PRIVATE_KEY": 1},
+		Choices:      []string{"pseudonymize_and_send", "fallback_local", "abort"},
+	}
+	ctrl.pendingOrder = append(ctrl.pendingOrder, "dec-valid-1")
+	ctrl.mu.Unlock()
+
+	for _, badChoice := range []string{"", "allow", "send_as_is", "override"} {
+		if _, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+			"decision_id": "dec-valid-1",
+			"choice":      badChoice,
+		})); err == nil {
+			t.Fatalf("submit_decision accepted invalid choice %q", badChoice)
+		}
+	}
+	if _, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+		"decision_id": "dec-valid-1",
+		"choice":      "pseudonymize_and_send",
+	})); err != nil {
+		t.Fatalf("valid submit_decision failed: %v", err)
+	}
+	// Replaying the consumed decision_id must fail.
+	if _, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+		"decision_id": "dec-valid-1",
+		"choice":      "pseudonymize_and_send",
+	})); err == nil {
+		t.Fatal("submit_decision allowed replay of already-resolved decision_id")
+	}
+}
+
+func readPiByokBaseURL(t *testing.T, stateDir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(localmodels.ManagedPiDir(stateDir), "models.json"))
+	if err != nil {
+		t.Fatalf("read models.json: %v", err)
+	}
+	var doc struct {
+		Providers map[string]struct {
+			BaseURL string `json:"baseUrl"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal models.json: %v", err)
+	}
+	return doc.Providers["localmodels-byok"].BaseURL
+}
+
+func writeTestByokState(t *testing.T, stateDir string, creds localmodels.ByokCredentials) {
+	t.Helper()
+	if err := localmodels.SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatalf("SaveByokCredentials: %v", err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"schema":        "localmodels.model-source/v1",
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": "localmodels-byok/" + creds.ModelID,
+		"model_label":   creds.ModelID,
+		"gateway_url":   nil,
+		"environment": map[string]string{
+			"PI_CODING_AGENT_DIR": localmodels.ManagedPiDir(stateDir),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal model-source.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "model-source.json"), raw, 0o600); err != nil {
+		t.Fatalf("write model-source.json: %v", err)
+	}
+}
+
+func newAirlockWiredTestDaemon(t *testing.T, ms *localmodels.ModelSource, lib LocalModelLibrary) *Daemon {
+	t.Helper()
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatalf("GenerateIdentity: %v", err)
+	}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "comp-airlock-e2e",
+		ControlPlane:      scriptedControlPlane{stream: newScriptedStream()},
+		IdentityStore:     fakeStore{value: device},
+		OperationResolver: &blockingResolver{entered: make(chan struct{}), release: make(chan struct{})},
+		EnabledRuntimes:   []string{"pi"},
+		ModelSource:       ms,
+		LocalModels:       lib,
+	})
+	if err != nil {
+		t.Fatalf("newTestDaemon: %v", err)
+	}
+	return d
+}
+
+func TestDaemonByokAirlockEndToEndOpenAIAndAnthropicJSONAndSSE(t *testing.T) {
+	var mu sync.Mutex
+	var upstreamPayloads []string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		mu.Lock()
+		upstreamPayloads = append(upstreamPayloads, bodyStr)
+		mu.Unlock()
+
+		var req map[string]any
+		_ = json.Unmarshal(raw, &req)
+		stream, _ := req["stream"].(bool)
+
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			if stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				chunks := []string{
+					"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Noted {{EM\"}}]}\n\n",
+					"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AIL_1}}, {{PHO\"}}]}\n\n",
+					"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NE_1}} and {{CUSTOM_TERM_1}}\"}}]}\n\n",
+					"data: [DONE]\n\n",
+				}
+				for _, ch := range chunks {
+					_, _ = io.WriteString(w, ch)
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"role":    "assistant",
+							"content": "Confirmed {{EMAIL_1}}, {{PHONE_1}}, {{CUSTOM_TERM_1}}.",
+						},
+					},
+				},
+			})
+		case "/v1/messages/count_tokens":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"input_tokens":77}`)
+		case "/v1/messages":
+			if stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				chunks := []string{
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic {{EM\"}}\n\n",
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"AIL_1}} / {{CUSTOM_TERM_1}}\"}}\n\n",
+					"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+				}
+				for _, ch := range chunks {
+					_, _ = io.WriteString(w, ch)
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   "msg_1",
+				"type": "message",
+				"content": []map[string]any{
+					{"type": "text", "text": "Reply to {{EMAIL_1}} regarding {{CUSTOM_TERM_1}}."},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	stateDir := t.TempDir()
+	openAICreds := localmodels.ByokCredentials{
+		Protocol:      "openai-chat",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-test-openai",
+		ModelID:       "gpt-5",
+		ContextWindow: 128000,
+		KeySaved:      true,
+	}
+	if _, _, direct := localmodels.DirectPiByokTarget(openAICreds); !direct {
+		t.Fatal("expected OpenAI fixture to be direct=true")
+	}
+	writeTestByokState(t, stateDir, openAICreds)
+
+	ms := localmodels.NewModelSource(localmodels.ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     upstream.Client(),
+	})
+	defer ms.Close()
+
+	d := newAirlockWiredTestDaemon(t, ms, nil)
+	defer func() {
+		d.Drain()
+		d.WaitForOperations()
+	}()
+
+	ctrl := d.LocalAiControl()
+	if _, err := ctrl.Execute("update_glossary", mustJSON(map[string]any{
+		"entries": []LocalAiGlossaryEntry{
+			{Term: "Project Aurora", Category: "CUSTOM_TERM"},
+		},
+	})); err != nil {
+		t.Fatalf("update_glossary: %v", err)
+	}
+
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("EnsureGateway(openai): %v", err)
+	}
+	overlay := localmodels.ReadOverlay(stateDir)
+	if overlay == nil || !strings.HasPrefix(overlay.GatewayURL, "http://127.0.0.1:") || strings.Contains(overlay.GatewayURL, "/p/") {
+		t.Fatalf("expected secret-free loopback GatewayURL, got %+v", overlay)
+	}
+	openAIBase := readPiByokBaseURL(t, stateDir)
+	if !strings.HasPrefix(openAIBase, overlay.GatewayURL+"/p/") || !strings.HasSuffix(openAIBase, "/v1") {
+		t.Fatalf("expected capability-prefixed OpenAI baseUrl, got %q", openAIBase)
+	}
+
+	secretEmail := "cto@aurora-labs.internal"
+	secretPhone := "+1 (415) 555-0142"
+	secretTerm := "Project Aurora"
+
+	// 1. OpenAI Chat non-streaming JSON.
+	openAIJSON, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": fmt.Sprintf("Email %s or call %s about %s", secretEmail, secretPhone, secretTerm)}},
+	})
+	req1, _ := http.NewRequest(http.MethodPost, openAIBase+"/chat/completions", bytes.NewReader(openAIJSON))
+	req1.Header.Set("Content-Type", "application/json")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("openai JSON request: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("openai JSON status=%d body=%s", resp1.StatusCode, string(body1))
+	}
+	if !strings.Contains(string(body1), secretEmail) || !strings.Contains(string(body1), secretPhone) || !strings.Contains(string(body1), secretTerm) {
+		t.Fatalf("openai JSON response not rehydrated: %s", string(body1))
+	}
+
+	// 2. OpenAI Chat streaming SSE.
+	openAISSE, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": fmt.Sprintf("Stream %s %s %s", secretEmail, secretPhone, secretTerm)}},
+	})
+	req2, _ := http.NewRequest(http.MethodPost, openAIBase+"/chat/completions", bytes.NewReader(openAISSE))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("openai SSE request: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("openai SSE status=%d body=%s", resp2.StatusCode, string(body2))
+	}
+	if !strings.Contains(string(body2), secretEmail) || !strings.Contains(string(body2), secretPhone) || !strings.Contains(string(body2), secretTerm) {
+		t.Fatalf("openai SSE response not rehydrated: %s", string(body2))
+	}
+
+	// 3. Switch to standard (direct=true) Anthropic Messages and test JSON, SSE, and count_tokens.
+	anthropicCreds := localmodels.ByokCredentials{
+		Protocol:      "anthropic",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/messages",
+		APIKey:        "sk-ant-test",
+		ModelID:       "claude-sonnet-4-5",
+		ContextWindow: 200000,
+		KeySaved:      true,
+	}
+	if _, _, direct := localmodels.DirectPiByokTarget(anthropicCreds); !direct {
+		t.Fatal("expected Anthropic fixture to be direct=true")
+	}
+	writeTestByokState(t, stateDir, anthropicCreds)
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("EnsureGateway(anthropic): %v", err)
+	}
+	anthropicBase := readPiByokBaseURL(t, stateDir)
+	if strings.HasSuffix(anthropicBase, "/v1") || !strings.Contains(anthropicBase, "/p/") {
+		t.Fatalf("expected Anthropic capability baseUrl without /v1, got %q", anthropicBase)
+	}
+
+	antJSON, _ := json.Marshal(map[string]any{
+		"model":    "claude-sonnet-4-5",
+		"system":   "Brief on " + secretTerm,
+		"messages": []map[string]any{{"role": "user", "content": "Reach " + secretEmail}},
+	})
+	req3, _ := http.NewRequest(http.MethodPost, anthropicBase+"/v1/messages", bytes.NewReader(antJSON))
+	req3.Header.Set("Content-Type", "application/json")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatalf("anthropic JSON request: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || !strings.Contains(string(body3), secretEmail) || !strings.Contains(string(body3), secretTerm) {
+		t.Fatalf("anthropic JSON status=%d body=%s", resp3.StatusCode, string(body3))
+	}
+
+	antSSE, _ := json.Marshal(map[string]any{
+		"model":    "claude-sonnet-4-5",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": secretEmail + " " + secretTerm}},
+	})
+	req4, _ := http.NewRequest(http.MethodPost, anthropicBase+"/v1/messages", bytes.NewReader(antSSE))
+	req4.Header.Set("Content-Type", "application/json")
+	resp4, err := http.DefaultClient.Do(req4)
+	if err != nil {
+		t.Fatalf("anthropic SSE request: %v", err)
+	}
+	body4, _ := io.ReadAll(resp4.Body)
+	_ = resp4.Body.Close()
+	if resp4.StatusCode != http.StatusOK || !strings.Contains(string(body4), secretEmail) || !strings.Contains(string(body4), secretTerm) {
+		t.Fatalf("anthropic SSE status=%d body=%s", resp4.StatusCode, string(body4))
+	}
+
+	req5, _ := http.NewRequest(http.MethodPost, anthropicBase+"/v1/messages/count_tokens", bytes.NewReader(antJSON))
+	req5.Header.Set("Content-Type", "application/json")
+	resp5, err := http.DefaultClient.Do(req5)
+	if err != nil {
+		t.Fatalf("anthropic count_tokens request: %v", err)
+	}
+	_ = resp5.Body.Close()
+	if resp5.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic count_tokens status=%d", resp5.StatusCode)
+	}
+
+	// Upstream MUST NEVER have seen any raw PII or glossary term across all 5 requests.
+	mu.Lock()
+	allUpstream := strings.Join(upstreamPayloads, "\n")
+	mu.Unlock()
+	for _, secret := range []string{secretEmail, secretPhone, secretTerm} {
+		if strings.Contains(allUpstream, secret) {
+			t.Fatalf("upstream received unredacted secret %q: %s", secret, allUpstream)
+		}
+	}
+
+	// airlock_status MUST report accurate counts and ZERO raw sensitive strings or capability token.
+	statusPayload, err := ctrl.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status: %v", err)
+	}
+	audit := statusPayload["session_audit"].(LocalAiSessionAudit)
+	if audit.TotalRequests != 5 || audit.PseudonymizedCount != 5 || audit.BlockedCount != 0 {
+		t.Fatalf("unexpected audit counts: %+v", audit)
+	}
+	if audit.TotalMasked < 12 || audit.TotalRehydrated < 10 {
+		t.Fatalf("unexpected masked/rehydrated totals: %+v", audit)
+	}
+	if audit.EntityCounts["EMAIL"] < 5 || audit.EntityCounts["CUSTOM_TERM"] < 5 || audit.EntityCounts["PHONE"] < 2 {
+		t.Fatalf("unexpected entity counts: %+v", audit.EntityCounts)
+	}
+	auditJSON, _ := json.Marshal(audit)
+	for _, secret := range []string{secretEmail, secretPhone, secretTerm, "/p/"} {
+		if strings.Contains(string(auditJSON), secret) {
+			t.Fatalf("session_audit leaked %q: %s", secret, string(auditJSON))
+		}
+	}
+	statusJSON, _ := json.Marshal(statusPayload)
+	for _, secret := range []string{secretEmail, secretPhone, "/p/"} {
+		if strings.Contains(string(statusJSON), secret) {
+			t.Fatalf("airlock_status leaked %q: %s", secret, string(statusJSON))
+		}
+	}
+}
+
+func TestDaemonByokAirlockPrivateKeyBlockForgedHeaderAndAuthenticatedOverride(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	var upstreamSeen atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		upstreamSeen.Store(string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Audited {{PRIVATE_KEY_1}}"}}]}`)
+	}))
+	defer upstream.Close()
+
+	stateDir := t.TempDir()
+	writeTestByokState(t, stateDir, localmodels.ByokCredentials{
+		Protocol:      "openai-chat",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-block-test",
+		ModelID:       "gpt-5",
+		ContextWindow: 128000,
+		KeySaved:      true,
+	})
+	ms := localmodels.NewModelSource(localmodels.ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     upstream.Client(),
+	})
+	defer ms.Close()
+
+	d := newAirlockWiredTestDaemon(t, ms, nil)
+	defer func() {
+		d.Drain()
+		d.WaitForOperations()
+	}()
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("EnsureGateway: %v", err)
+	}
+	piBase := readPiByokBaseURL(t, stateDir)
+	ctrl := d.LocalAiControl()
+
+	pemBody := "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END " + "PRIVATE KEY-----"
+	payload, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": pemBody}},
+	})
+
+	sendBlocked := func(forgedHeader string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, piBase+"/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		if forgedHeader != "" {
+			req.Header.Set(privacy.HeaderDecisionChoice, forgedHeader)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Initial request with PRIVATE_KEY blocks with 403 and records a pending decision with zero raw secret.
+	resp1 := sendBlocked("")
+	raw1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusForbidden || !strings.Contains(string(raw1), "PRIVACY_AIRLOCK_BLOCKED") {
+		t.Fatalf("expected 403 PRIVACY_AIRLOCK_BLOCKED, got status=%d body=%s", resp1.StatusCode, string(raw1))
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls on block, got %d", upstreamCalls.Load())
+	}
+
+	// 2. Forged X-Linger-Privacy-Decision header MUST be ignored.
+	respForged := sendBlocked(string(privacy.DecisionPseudonymizeAndSend))
+	_ = respForged.Body.Close()
+	if respForged.StatusCode != http.StatusForbidden || upstreamCalls.Load() != 0 {
+		t.Fatalf("forged decision header bypassed block: status=%d calls=%d", respForged.StatusCode, upstreamCalls.Load())
+	}
+
+	status, err := ctrl.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status: %v", err)
+	}
+	statusBytes, _ := json.Marshal(status)
+	if strings.Contains(string(statusBytes), "MIIEvQIBADAN") {
+		t.Fatalf("pending decision leaked raw private key material: %s", string(statusBytes))
+	}
+	pending := status["pending_decisions"].([]LocalAiPendingDecision)
+	if len(pending) == 0 {
+		t.Fatal("expected pending decision after PRIVATE_KEY block")
+	}
+	decisionID := pending[len(pending)-1].DecisionID
+
+	// 3. Submit authenticated owner override via local_ai_control.
+	if _, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+		"decision_id": decisionID,
+		"choice":      string(privacy.DecisionPseudonymizeAndSend),
+	})); err != nil {
+		t.Fatalf("submit_decision: %v", err)
+	}
+
+	// 4. Retry succeeds with PRIVATE_KEY pseudonymized upstream and rehydrated on return.
+	resp2 := sendBlocked("")
+	raw2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || upstreamCalls.Load() != 1 {
+		t.Fatalf("override retry failed: status=%d calls=%d body=%s", resp2.StatusCode, upstreamCalls.Load(), string(raw2))
+	}
+	if seen, _ := upstreamSeen.Load().(string); strings.Contains(seen, "MIIEvQIBADAN") {
+		t.Fatalf("upstream received raw private key even after pseudonymize_and_send: %s", seen)
+	}
+	if !strings.Contains(string(raw2), "MIIEvQIBADAN") {
+		t.Fatalf("override response was not rehydrated: %s", string(raw2))
+	}
+
+	// 5. Override is single-use: next PRIVATE_KEY request blocks again with 403.
+	resp3 := sendBlocked("")
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden || upstreamCalls.Load() != 1 {
+		t.Fatalf("single-use override was not consumed: status=%d calls=%d", resp3.StatusCode, upstreamCalls.Load())
+	}
+
+	// 6. Pending decision map stays strictly bounded to maxLocalAiPendingDecisions (64).
+	for i := 0; i < maxLocalAiPendingDecisions+16; i++ {
+		r := sendBlocked("")
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("iteration %d: status=%d want 403", i, r.StatusCode)
+		}
+	}
+	statusAfter, _ := ctrl.Execute("airlock_status", nil)
+	pendingAfter := statusAfter["pending_decisions"].([]LocalAiPendingDecision)
+	if len(pendingAfter) > maxLocalAiPendingDecisions {
+		t.Fatalf("pending_decisions grew past cap: got %d, max %d", len(pendingAfter), maxLocalAiPendingDecisions)
+	}
+}
+
+func TestLocalAiController24GBHotOMLXClassifierGuard(t *testing.T) {
+	t.Parallel()
+
+	ctrl := NewLocalAiController("comp-24gb")
+	ctrl.classifierTimeout = 120 * time.Millisecond
+
+	// 1. Default policy is L1-only (LocalClassifierEnabled == false).
+	status, _ := ctrl.Execute("airlock_status", nil)
+	if status["policy"].(LocalAiPolicyState).LocalClassifierEnabled {
+		t.Fatal("expected LocalClassifierEnabled=false by default")
+	}
+
+	var omlxHits atomic.Int32
+	var omlxCacheHeader atomic.Value
+	var llamaHits atomic.Int32
+	var omlxMode atomic.Value
+	omlxMode.Store("ok")
+
+	omlxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		omlxHits.Add(1)
+		omlxCacheHeader.Store(r.Header.Get(privacy.HeaderOMLXCacheStore))
+		switch omlxMode.Load().(string) {
+		case "error":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case "slow":
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"message": map[string]any{
+						"content": `{"entities":[{"text":"Dr. Maya Lin","category":"PERSON","risk":"medium","confidence":0.95}]}`,
+					},
+				},
+			},
+		})
+	}))
+	defer omlxSrv.Close()
+
+	llamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llamaHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer llamaSrv.Close()
+
+	var currentSnap atomic.Pointer[wire.LocalModelsSnapshot]
+	ctrl.SetLocalModelsSnapshotter(func() *wire.LocalModelsSnapshot {
+		return currentSnap.Load()
+	})
+
+	// Enable L2 classifier via policy update.
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
+		"local_classifier_enabled": true,
+	})); err != nil {
+		t.Fatalf("enable L2 classifier: %v", err)
+	}
+
+	// Case A: No loaded local model (idle/absent) -> L2 skips immediately with zero network calls.
+	currentSnap.Store(&wire.LocalModelsSnapshot{
+		Available: true,
+		Models: []wire.LocalModel{
+			{
+				ID:       "qwen3-4b",
+				Engine:   localmodels.EngineOMLX,
+				State:    "idle",
+				Endpoint: &wire.LocalModelEndpoint{BaseURL: omlxSrv.URL},
+			},
+			{
+				ID:     "qwen3-8b",
+				Engine: localmodels.EngineOMLX,
+				State:  "absent",
+			},
+		},
+	})
+	resIdle := ctrl.AirlockConfig().Detector.Detect(t.Context(), "Send notes to Dr. Maya Lin (ops@corp.example)")
+	if omlxHits.Load() != 0 || llamaHits.Load() != 0 {
+		t.Fatalf("L2 called unloaded model: omlx=%d llama=%d", omlxHits.Load(), llamaHits.Load())
+	}
+	if len(resIdle.Findings) != 1 || resIdle.Findings[0].Category != privacy.CategoryEmail {
+		t.Fatalf("expected only L1 email finding when idle, got %+v", resIdle.Findings)
+	}
+
+	// Case B: Hot oMLX model loaded alongside llama.cpp -> prefers oMLX, sends X-oMLX-Cache-Store: off.
+	currentSnap.Store(&wire.LocalModelsSnapshot{
+		Available: true,
+		Models: []wire.LocalModel{
+			{
+				ID:       "llama-small",
+				PiModel:  "localmodels-lib-llama/llama-small",
+				Engine:   "llama.cpp",
+				State:    "loaded",
+				Endpoint: &wire.LocalModelEndpoint{BaseURL: llamaSrv.URL},
+			},
+			{
+				ID:       "qwen3-4b",
+				PiModel:  "localmodels-lib-qwen3/Qwen3-4B",
+				Engine:   localmodels.EngineOMLX,
+				State:    "loaded",
+				Endpoint: &wire.LocalModelEndpoint{BaseURL: omlxSrv.URL},
+			},
+		},
+	})
+	resHot := ctrl.AirlockConfig().Detector.Detect(t.Context(), "Send notes to Dr. Maya Lin (ops@corp.example)")
+	if omlxHits.Load() != 1 || llamaHits.Load() != 0 {
+		t.Fatalf("expected hot oMLX preferred over llama.cpp: omlx=%d llama=%d", omlxHits.Load(), llamaHits.Load())
+	}
+	if gotHdr, _ := omlxCacheHeader.Load().(string); gotHdr != "off" {
+		t.Fatalf("X-oMLX-Cache-Store = %q, want off", gotHdr)
+	}
+	foundPerson, foundEmail := false, false
+	for _, f := range resHot.Findings {
+		if f.Category == privacy.CategoryPerson && f.Value == "Dr. Maya Lin" {
+			foundPerson = true
+		}
+		if f.Category == privacy.CategoryEmail && f.Value == "ops@corp.example" {
+			foundEmail = true
+		}
+	}
+	if !foundPerson || !foundEmail {
+		t.Fatalf("expected merged L1+L2 findings (person+email), got %+v", resHot.Findings)
+	}
+
+	// Case C: Error & timeout degrade cleanly back to L1 without failing detection.
+	for _, mode := range []string{"error", "slow"} {
+		omlxMode.Store(mode)
+		resDeg := ctrl.AirlockConfig().Detector.Detect(t.Context(), "Send notes to Dr. Maya Lin (ops@corp.example)")
+		if !resDeg.ClassifierDegraded {
+			t.Fatalf("mode=%s: expected ClassifierDegraded=true", mode)
+		}
+		if len(resDeg.Findings) != 1 || resDeg.Findings[0].Category != privacy.CategoryEmail {
+			t.Fatalf("mode=%s: expected L1 email preserved on degradation, got %+v", mode, resDeg.Findings)
+		}
+	}
+}
+
+func TestDaemonAirlockPolicyToggleReconcilesModelSourceWithoutDeadlockOrLeak(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer upstream.Close()
+
+	stateDir := t.TempDir()
+	writeTestByokState(t, stateDir, localmodels.ByokCredentials{
+		Protocol:      "openai-chat",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-toggle",
+		ModelID:       "gpt-5",
+		ContextWindow: 128000,
+		KeySaved:      true,
+	})
+
+	ms := localmodels.NewModelSource(localmodels.ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     upstream.Client(),
+	})
+	defer ms.Close()
+
+	d := newAirlockWiredTestDaemon(t, ms, nil)
+	ctrl := d.LocalAiControl()
+
+	// Initial reconcile under default "standard" policy -> Airlock proxy active.
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("initial EnsureGateway: %v", err)
+	}
+	firstBase := readPiByokBaseURL(t, stateDir)
+	if !strings.HasPrefix(firstBase, "http://127.0.0.1:") || !strings.Contains(firstBase, "/p/") {
+		t.Fatalf("expected Airlock proxy URL in standard mode, got %q", firstBase)
+	}
+
+	waitForBaseURL := func(desc string, pred func(string) bool) string {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			cur := readPiByokBaseURL(t, stateDir)
+			if pred(cur) {
+				return cur
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s; current baseUrl=%q", desc, readPiByokBaseURL(t, stateDir))
+		return ""
+	}
+
+	// Toggle standard -> off: async reconciliation must switch models.json to direct upstream.
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"mode": "off"})); err != nil {
+		t.Fatalf("update_policy(off): %v", err)
+	}
+	waitForBaseURL("direct upstream after mode=off", func(cur string) bool {
+		ov := localmodels.ReadOverlay(stateDir)
+		return cur == upstream.URL+"/v1" && ov != nil && ov.GatewayURL == ""
+	})
+
+	// Toggle off -> standard: async reconciliation must restore loopback Airlock proxy with a fresh token.
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"mode": "standard"})); err != nil {
+		t.Fatalf("update_policy(standard): %v", err)
+	}
+	secondBase := waitForBaseURL("loopback Airlock proxy after mode=standard", func(cur string) bool {
+		ov := localmodels.ReadOverlay(stateDir)
+		return strings.HasPrefix(cur, "http://127.0.0.1:") && strings.Contains(cur, "/p/") &&
+			ov != nil && strings.HasPrefix(ov.GatewayURL, "http://127.0.0.1:") && !strings.Contains(ov.GatewayURL, "/p/")
+	})
+	if secondBase == firstBase {
+		t.Fatalf("expected fresh capability token after policy toggle off -> standard")
+	}
+
+	// Clean daemon drain & wait verifies zero hanging goroutines or races.
+	d.Drain()
+	d.WaitForOperations()
 }

@@ -42,7 +42,9 @@ func runStopFromTerminal(raw json.RawMessage) (runStop, error) {
 			return runStop{}, ErrInvalid
 		}
 		intent := "failed"
-		if terminal.Error == "process_interrupted" {
+		if terminal.Error == "process_interrupted" ||
+			terminal.Error == "update_install" ||
+			terminal.Error == "host_restart" {
 			intent = "process_interrupted"
 		}
 		return runStop{status: "failed", intent: intent, reason: boundedRuntimeStatusReason(terminal.Error), failure: failure}, nil

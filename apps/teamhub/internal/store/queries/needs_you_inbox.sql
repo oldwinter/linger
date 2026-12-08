@@ -38,6 +38,7 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+ AND room.archived_at IS NULL
 LEFT JOIN rooms parent_room
   ON parent_room.id = room.parent_room_id
  AND parent_room.deleted_at IS NULL
@@ -53,6 +54,7 @@ LEFT JOIN needs_you_inbox_snoozes snooze
  AND snooze.item_kind = 'decision'
  AND snooze.item_id = decision.id
 WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
+  AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
   AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
   AND decision.kind = ANY (ARRAY[
@@ -169,6 +171,7 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+ AND room.archived_at IS NULL
 LEFT JOIN rooms parent_room
   ON parent_room.id = room.parent_room_id
  AND parent_room.deleted_at IS NULL
@@ -179,6 +182,7 @@ LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
  AND registration.tenant_id = decision.tenant_id
 WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
+  AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
   AND decision.alter_ego_task_id = ANY(sqlc.arg(task_ids)::text[])
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
   AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
@@ -320,6 +324,7 @@ WITH decision_counts AS (
      AND room.tenant_id = decision.tenant_id
      AND room.deleted_at IS NULL
      AND room.deletion_started_at IS NULL
+     AND room.archived_at IS NULL
     LEFT JOIN rooms parent_room
       ON parent_room.id = room.parent_room_id
      AND parent_room.deleted_at IS NULL
@@ -335,6 +340,7 @@ WITH decision_counts AS (
      AND snooze.item_kind = 'decision'
      AND snooze.item_id = decision.id
     WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
+      AND (parent_room.id IS NULL OR parent_room.archived_at IS NULL)
       AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
       AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
       AND decision.kind = ANY (ARRAY[

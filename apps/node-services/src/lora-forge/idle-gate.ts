@@ -26,7 +26,7 @@ export interface IdleGatePolicy {
   readonly maxThermalState: "nominal" | "fair";
   /** Optional GPU temperature ceiling in Celsius (default 80). */
   readonly maxGpuTempCelsius: number;
-  /** Minimum free memory headroom in bytes (default 4 GiB). */
+  /** Minimum free memory headroom in bytes (default 8 GiB). */
   readonly minFreeMemoryBytes: number;
 }
 
@@ -67,13 +67,19 @@ const MIN_POLL_INTERVAL_MS = 50;
 const MAX_POLL_INTERVAL_MS = 300_000;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 
+/**
+ * Minimum reclaimable memory floor (8 GiB) so 4-bit MLX LoRA training with
+ * gradient checkpointing does not trigger unified-memory swap storms on 24 GB Macs.
+ */
+export const DEFAULT_MIN_FREE_MEMORY_BYTES = 8 * GIB;
+
 export const DEFAULT_IDLE_GATE_POLICY: IdleGatePolicy = {
   requireAcPower: true,
   maxActiveInferenceSlots: 0,
   minUserIdleSeconds: 300,
   maxThermalState: "fair",
   maxGpuTempCelsius: 80,
-  minFreeMemoryBytes: 4 * GIB,
+  minFreeMemoryBytes: DEFAULT_MIN_FREE_MEMORY_BYTES,
 };
 
 const THERMAL_RANK: Readonly<Record<ThermalState, number>> = {

@@ -210,14 +210,15 @@ export function needsYouNotices(
 }
 
 interface DesktopBadge {
-  setBadgeCount(count: number): Promise<void>;
+  setBadgeCount?(count: number): Promise<void> | void;
 }
 
 function desktopBadge(): DesktopBadge | undefined {
-  return typeof window === "undefined"
-    ? undefined
-    : (window as { lingerDesktop?: { notifications?: DesktopBadge } })
-        .lingerDesktop?.notifications;
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { notifications?: DesktopBadge } }
+  ).lingerDesktop?.notifications;
+  return typeof candidate?.setBadgeCount === "function" ? candidate : undefined;
 }
 
 /**
@@ -335,6 +336,11 @@ export function useRoomMentionNotifications({
     // mention or Needs You item arrives, clears, or its Room turns quiet.
     if (badge.current === total) return;
     badge.current = total;
-    void desktopBadge()?.setBadgeCount(total);
+    const badgeApi = desktopBadge();
+    if (typeof badgeApi?.setBadgeCount === "function") {
+      void Promise.resolve(badgeApi.setBadgeCount(total)).catch(
+        () => undefined,
+      );
+    }
   }, [mute, needsYouCount, needsYouGeneratedAt, paused, rooms, snooze]);
 }

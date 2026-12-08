@@ -20,6 +20,7 @@ const (
 	piTurnKVCacheDegradedEvent         = "pi.turn.kv_cache.degraded"
 	piModelsConfigReadBudget           = 512 << 10
 	piOMLXDefaultPort                  = "8000"
+	piMagpieDefaultPort                = "3425"
 	piKVCacheMinDiagnosticPromptTokens = 256
 	piKVCacheEvictionMinPrevCacheRead  = 512
 	piKVCacheDropBaselineRatio         = 0.50
@@ -198,6 +199,40 @@ func piIsByokProvider(provider string) bool {
 	return provider == "localmodels-byok" || strings.HasPrefix(provider, "localmodels-byok-")
 }
 
+func piIsExternalGatewayProvider(provider string) bool {
+	return provider == "extgw-magpie" ||
+		strings.HasPrefix(provider, "extgw-") ||
+		provider == "magpie" ||
+		strings.HasPrefix(provider, "magpie-")
+}
+
+func piIsMagpieDefaultLoopbackBaseURL(rawURL string) bool {
+	parsed, ok := piParseLoopbackURL(rawURL)
+	return ok && parsed.Port() == piMagpieDefaultPort
+}
+
+func piIsManagedLoopbackProxyBaseURL(rawURL string) bool {
+	parsed, ok := piParseLoopbackURL(rawURL)
+	if !ok {
+		return false
+	}
+	rest, hasPrefix := strings.CutPrefix(parsed.Path, "/p/")
+	if !hasPrefix {
+		return false
+	}
+	token, _, _ := strings.Cut(rest, "/")
+	if len(token) < 32 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func piParseLoopbackURL(rawURL string) (*url.URL, bool) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -245,6 +280,12 @@ func piClassifyEngine(provider, localEngine, baseURL, api string, strataPinActiv
 	if piIsByokProvider(normalizedProvider) {
 		return normalizedProvider
 	}
+	if piIsExternalGatewayProvider(normalizedProvider) {
+		if normalizedProvider == "magpie" {
+			return "extgw-magpie"
+		}
+		return normalizedProvider
+	}
 	switch {
 	case normalizedProvider == "polystrata" ||
 		normalizedProvider == "strata-poly" ||
@@ -272,6 +313,13 @@ func piClassifyEngine(provider, localEngine, baseURL, api string, strataPinActiv
 		return "llama.cpp"
 	case piIsOMLXDefaultLoopbackBaseURL(baseURL) && piIsOpenAICompatibleAPI(api):
 		return "omlx"
+	case piIsMagpieDefaultLoopbackBaseURL(baseURL):
+		return "extgw-magpie"
+	case piIsManagedLoopbackProxyBaseURL(baseURL):
+		if normalizedProvider != "" {
+			return normalizedProvider
+		}
+		return "extgw-proxy"
 	case piIsLocalModelsProvider(normalizedProvider) ||
 		(piIsLoopbackBaseURL(baseURL) && piIsOpenAICompatibleAPI(api)):
 		return "llama.cpp"

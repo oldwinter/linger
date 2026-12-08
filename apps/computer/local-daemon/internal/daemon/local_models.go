@@ -6,12 +6,14 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -128,6 +130,11 @@ const serviceFeatureLocalModelsDownloadSource = "local_models_download_source"
 // and up to 1024 catalog rows in LocalModelsSnapshot.models. Older services
 // reject unknown engine values or more than 256 model rows with protocol violation.
 const serviceFeatureLocalModelsForwardCompat = "local_models_forward_compat"
+
+// serviceFeatureLocalModelsEngineUpgrade in runner.welcome's service_features
+// says the Agent Service accepts per-model engine_update drift/upgrade fields
+// and ENGINE_UPGRADE_UNSUPPORTED / MODEL_BUSY refusal codes.
+const serviceFeatureLocalModelsEngineUpgrade = "local_models_engine_upgrade"
 
 const legacyLocalModelsSnapshotMaxItems = 256
 
@@ -377,9 +384,76 @@ func (d *Daemon) managedPiDirForModel(runtimeType, model string) (piDir, normali
 	return "", model
 }
 
-// applyLocalModelPiProfile ensures a Pi Run targeting a local library model
-// inherits the managed pi-home profile even when the Run was admitted before
-// EnsureLoaded materialized that provider into pi-home/.pi/agent/models.json,
+// InvalidateManagedPiResidents cancels in-flight Pi provider prepares and
+// session compactions and stops parked Pi residents bound to the managed
+// pi-home profile (or localmodels providers) so subsequent turns never reuse
+// a process pointed at an unloaded local inference port.
+func (d *Daemon) InvalidateManagedPiResidents(agentDir, reason string) {
+	if d == nil {
+		return
+	}
+	d.cancelProviderPrepares(providerPrepareForRuntime("pi"), reason)
+	d.cancelSessionCompacts(sessionCompactForRuntime("pi"), reason)
+	stopped, err := native.StopParkedPiResidentsForManagedDir(agentDir, reason)
+	if err != nil {
+		slog.Warn("runner.resident.stop_failed", "provider", "pi", "reason", reason, "error", err)
+		return
+	}
+	if stopped > 0 {
+		slog.Info("local_models.pi_residents_invalidated", "reason", reason, "stopped", stopped)
+	}
+}
+
+func (d *Daemon) clearManagedPiAgentDir(env map[string]string) (map[string]string, bool) {
+	if len(env) == 0 {
+		return env, false
+	}
+	var current string
+	for key, value := range env {
+		if strings.EqualFold(key, "PI_CODING_AGENT_DIR") {
+			current = strings.TrimSpace(value)
+			break
+		}
+	}
+	if current == "" || !localmodels.IsManagedPiDir(d.localModelsStateDir, current) {
+		return env, false
+	}
+	cloned := maps.Clone(env)
+	for key := range cloned {
+		if strings.EqualFold(key, "PI_CODING_AGENT_DIR") {
+			delete(cloned, key)
+		}
+	}
+	if d.basePiAgentDir != "" {
+		cloned["PI_CODING_AGENT_DIR"] = d.basePiAgentDir
+	}
+	return cloned, true
+}
+
+func (d *Daemon) shouldStripManagedPiDirForModel(model string) bool {
+	if d == nil || d.localModelsStateDir == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || trimmed == "default" || trimmed == "pi-default" {
+		overlay := localmodels.ReadOverlay(d.localModelsStateDir)
+		return (overlay == nil || overlay.Mode == "subscription") &&
+			!localmodels.ManagedPiProfileHasActiveProviders(d.localModelsStateDir, overlay)
+	}
+	normalized := localmodels.NormalizeLocalPiModel(trimmed)
+	if localmodels.IsLocalRuntimeModel(normalized) ||
+		localmodels.IsByokRuntimeModel(normalized) ||
+		localmodels.IsExternalGatewayRuntimeModel(normalized) {
+		return false
+	}
+	return !localmodels.ManagedPiHasModel(d.localModelsStateDir, normalized)
+}
+
+// applyLocalModelPiProfile ensures a Pi Run targeting a local library or BYOK
+// model inherits the managed pi-home profile even when the Run was admitted
+// before EnsureLoaded materialized that provider into pi-home/.pi/agent/models.json,
+// strips stale or overriding managed PI_CODING_AGENT_DIR for explicit personal
+// remote models (or unnamed default calls after the last local model unloads),
 // rewrites legacy Bifrost localmodels-library/ selectors to direct form, and
 // aligns omitted or unsupported thinking levels with the loaded model's spec.
 func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
@@ -387,6 +461,16 @@ func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
 		return
 	}
 	if spec.Model == "" || spec.Model == "default" || spec.Model == "pi-default" {
+		if d.shouldStripManagedPiDirForModel(spec.Model) {
+			if cleaned, changed := d.clearManagedPiAgentDir(spec.Environment); changed {
+				spec.Environment = cleaned
+				if localmodels.IsLocalRuntimeModel(spec.DefaultModel) {
+					spec.DefaultModel = ""
+				}
+				spec.LocalEngine = ""
+				spec.WithoutNativeWebTools = false
+			}
+		}
 		if spec.DefaultModel != "" {
 			spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.DefaultModel)
 		}
@@ -398,7 +482,19 @@ func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
 	}
 	spec.ThinkingLevel = d.resolveLocalPiThinkingLevel(spec.Provider, spec.Model, spec.ThinkingLevel)
 	spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.Model)
-	if piDir == "" || spec.Environment["PI_CODING_AGENT_DIR"] == piDir {
+	if piDir == "" {
+		if !localmodels.IsLocalRuntimeModel(spec.Model) &&
+			!localmodels.IsByokRuntimeModel(spec.Model) &&
+			!localmodels.IsExternalGatewayRuntimeModel(spec.Model) &&
+			!localmodels.ManagedPiHasModel(d.localModelsStateDir, spec.Model) {
+			if cleaned, changed := d.clearManagedPiAgentDir(spec.Environment); changed {
+				spec.Environment = cleaned
+				spec.WithoutNativeWebTools = false
+			}
+		}
+		return
+	}
+	if spec.Environment["PI_CODING_AGENT_DIR"] == piDir {
 		return
 	}
 	env := maps.Clone(spec.Environment)
@@ -569,6 +665,9 @@ func (d *Daemon) PublishLocalModels(snapshot wire.LocalModelsSnapshot) {
 	if !d.localModelsForwardCompat.Load() {
 		snapshot = downgradeLocalModelsForwardCompat(snapshot)
 	}
+	if !d.localModelsEngineUpgrade.Load() {
+		snapshot = stripLocalModelsEngineUpdate(snapshot)
+	}
 	d.localModelsRevision++
 	sentAt := time.Now().UTC()
 	frame := wire.RunnerLocalModels{
@@ -605,10 +704,12 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 		return nil
 	}
 	action := localmodels.Action{
-		Name:        request.Action,
-		Model:       request.ModelID,
-		UnloadFirst: request.UnloadFirst,
-		Force:       request.Force != nil && *request.Force,
+		Name:           request.Action,
+		Model:          request.ModelID,
+		UnloadFirst:    request.UnloadFirst,
+		Force:          request.Force != nil && *request.Force,
+		DeferUntilIdle: request.DeferUntilIdle != nil && *request.DeferUntilIdle,
+		ForceTerminate: request.ForceTerminate != nil && *request.ForceTerminate,
 	}
 	var refusal *wire.LocalModelActionRefusal
 	switch {
@@ -652,6 +753,9 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 		if !d.localModelsAdmissionV2.Load() {
 			wireRefusal = stripLocalModelActionRefusalAdmissionV2(wireRefusal)
 		}
+		if !d.localModelsEngineUpgrade.Load() {
+			wireRefusal = downgradeLocalModelActionRefusalEngineUpgrade(wireRefusal)
+		}
 		route = protocol.EventCapabilityLocalModelsRefused
 		frame = wire.CapabilityLocalModelsRefused{
 			ProtocolVersion: request.ProtocolVersion, CommandID: request.CommandID, RunnerID: request.RunnerID,
@@ -678,11 +782,11 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 func validLocalModelAction(action localmodels.Action) bool {
 	switch action.Name {
 	case localmodels.ActionRefresh:
-		return action.Model == "" && len(action.UnloadFirst) == 0 && !action.Force
+		return action.Model == "" && len(action.UnloadFirst) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
 	case localmodels.ActionDownload, localmodels.ActionCancel, localmodels.ActionUnload, localmodels.ActionRemove:
-		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && !action.Force
+		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
 	case localmodels.ActionLoad:
-		if !localmodels.ValidModelID(action.Model) {
+		if !localmodels.ValidModelID(action.Model) || action.DeferUntilIdle || action.ForceTerminate {
 			return false
 		}
 		for _, other := range action.UnloadFirst {
@@ -691,6 +795,8 @@ func validLocalModelAction(action localmodels.Action) bool {
 			}
 		}
 		return true
+	case localmodels.ActionUpgradeEngine:
+		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && !action.Force && !(action.DeferUntilIdle && action.ForceTerminate)
 	}
 	return false
 }
@@ -727,6 +833,13 @@ func downgradeLocalModelsSnapshot(snapshot wire.LocalModelsSnapshot) wire.LocalM
 			copied := *model.Error
 			copied.Code = downgradeLocalModelErrorCode(copied.Code)
 			model.Error = &copied
+		}
+		if model.EngineUpdate != nil && model.EngineUpdate.Error != nil {
+			copiedUpdate := *model.EngineUpdate
+			copiedErr := *copiedUpdate.Error
+			copiedErr.Code = downgradeLocalModelErrorCode(copiedErr.Code)
+			copiedUpdate.Error = &copiedErr
+			model.EngineUpdate = &copiedUpdate
 		}
 		models[i] = model
 	}
@@ -830,6 +943,17 @@ func stripLocalModelsAdmissionV2(snapshot wire.LocalModelsSnapshot) wire.LocalMo
 			copied.CanForce = nil
 			model.Error = &copied
 		}
+		if model.EngineUpdate != nil && model.EngineUpdate.Error != nil {
+			copiedUpdate := *model.EngineUpdate
+			copiedErr := *copiedUpdate.Error
+			copiedErr.Pool = ""
+			copiedErr.NeedBytes = nil
+			copiedErr.FreeBytes = nil
+			copiedErr.ShortfallBytes = nil
+			copiedErr.CanForce = nil
+			copiedUpdate.Error = &copiedErr
+			model.EngineUpdate = &copiedUpdate
+		}
 		models[i] = model
 	}
 	snapshot.Models = models
@@ -865,6 +989,13 @@ func stripLocalModelsDownloadSource(snapshot wire.LocalModelsSnapshot) wire.Loca
 			copied := *model.Download
 			copied.Source = ""
 			model.Download = &copied
+		}
+		if model.EngineUpdate != nil && model.EngineUpdate.Progress != nil {
+			copiedUpdate := *model.EngineUpdate
+			copiedProgress := *copiedUpdate.Progress
+			copiedProgress.Source = ""
+			copiedUpdate.Progress = &copiedProgress
+			model.EngineUpdate = &copiedUpdate
 		}
 		models[i] = model
 	}
@@ -966,6 +1097,32 @@ func stripLocalModelsCatalogV2(snapshot wire.LocalModelsSnapshot) wire.LocalMode
 	}
 	snapshot.Models = models
 	return snapshot
+}
+
+// stripLocalModelsEngineUpdate omits per-model engine_update metadata when
+// talking to an Agent Service that did not announce
+// serviceFeatureLocalModelsEngineUpgrade.
+func stripLocalModelsEngineUpdate(snapshot wire.LocalModelsSnapshot) wire.LocalModelsSnapshot {
+	if len(snapshot.Models) == 0 {
+		return snapshot
+	}
+	models := make([]wire.LocalModel, len(snapshot.Models))
+	for i, model := range snapshot.Models {
+		model.EngineUpdate = nil
+		models[i] = model
+	}
+	snapshot.Models = models
+	return snapshot
+}
+
+func downgradeLocalModelActionRefusalEngineUpgrade(refusal wire.LocalModelActionRefusal) wire.LocalModelActionRefusal {
+	switch refusal.Code {
+	case localmodels.CodeEngineUpgradeUnsupported:
+		refusal.Code = "INVALID_STATE"
+	case localmodels.CodeModelBusy:
+		refusal.Code = "JOB_RUNNING"
+	}
+	return refusal
 }
 
 // stripLocalModelActionRefusalAdmissionV2 omits elastic admission refusal

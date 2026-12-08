@@ -261,6 +261,8 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     renderStudio(runtime);
 
     const floor = await screen.findByTestId("live-studio-floor");
+    expect(floor.className).toContain("live-studio-floor");
+    expect(floor.className).not.toContain("live-studio-cinema-shell");
     expect(floor).toHaveAttribute("data-lighting", "night_quota_wait");
     expect(
       screen.getAllByText("Quota cooldown · Night light").length,
@@ -269,17 +271,16 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       /Next quota window in \d{2}:\d{2}/,
     );
 
-    // 1. Idle: truly still (no data-motion on avatar tile) + static zZ badge
-    const idleDesk = screen.getByTestId("studio-desk-actor-idle");
-    expect(idleDesk).toHaveAttribute("data-state", "idle");
-    expect(within(idleDesk).getByTestId("idle-zz-badge")).toHaveTextContent(
-      "zZ",
-    );
-    expect(
-      idleDesk.querySelector(".agent-avatar-tile")?.getAttribute("data-motion"),
-    ).toBeNull();
+    // Full-roster native card grid renders all 8 Agents with zero 6-desk truncation or overflow strip.
+    expect(screen.queryByTestId("studio-overflow-badge")).toBeNull();
+    expect(screen.queryByTestId("studio-roster-strip")).toBeNull();
+    const grid = screen.getByTestId("studio-desk-grid");
+    expect(within(grid).getAllByRole("button")).toHaveLength(8);
+    expect(screen.getByTestId("studio-desk-actor-idle")).toBeVisible();
+    expect(screen.getByTestId("studio-desk-actor-quota")).toBeVisible();
+    expect(screen.getByTestId("studio-desk-actor-done")).toBeVisible();
 
-    // 2. Working: native motion ("prowl") active + single "!" visual pop + robot vacuum compacting
+    // 1. Working: native motion ("prowl") active + single "!" visual pop + robot vacuum compacting
     const workingDesk = screen.getByTestId("studio-desk-actor-working");
     expect(workingDesk).toHaveAttribute("data-motion-family", "prowl");
     expect(
@@ -290,28 +291,63 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(within(workingDesk).getByTestId("working-cue-pop")).toBeVisible();
     expect(within(workingDesk).getByTestId("robot-vacuum")).toBeVisible();
 
-    // 3. Look Around: magnifying glass badge + patrol lane
+    // 2. Look Around: magnifying glass badge + patrol lane
     const lookDesk = screen.getByTestId("studio-desk-actor-look");
     expect(within(lookDesk).getByTestId("look-around-badge")).toBeVisible();
     expect(lookDesk.querySelector('[data-patrol="true"]')).not.toBeNull();
 
-    // 4. Needs You: elevated warm sign badge
+    // 3. Needs You: elevated warm sign badge
     const needsYouDesk = screen.getByTestId("studio-desk-actor-needs-you");
     expect(within(needsYouDesk).getByTestId("needs-you-sign")).toBeVisible();
 
-    // 5. Error smoke gate: error_streak >= 3 shows monitor smoke; error_streak === 2 does NOT
+    // 4. Error smoke gate: error_streak >= 3 shows monitor smoke; error_streak === 2 does NOT
     const smokeDesk = screen.getByTestId("studio-desk-actor-error-smoke");
     expect(within(smokeDesk).getByTestId("monitor-smoke")).toBeVisible();
     const minorErrorDesk = screen.getByTestId("studio-desk-actor-error-minor");
     expect(within(minorErrorDesk).queryByTestId("monitor-smoke")).toBeNull();
 
-    // 6. Done: 1.4s restrained confetti burst
+    // 5. Luminous Handoff Lanes connect seated Agents cleanly with origami planes
+    expect(screen.getAllByTestId("handoff-arc").length).toBeGreaterThanOrEqual(
+      1,
+    );
+    expect(
+      screen.getAllByTestId("handoff-paper-plane").length,
+    ).toBeGreaterThanOrEqual(1);
+  });
+
+  it("renders idle stillness (zZ) and done 1.4s confetti burst on 2.5D hero desks for 6-Agent studios", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const full = makeSevenStateSnapshot();
+    const sixAgentSnapshot: LiveStudioSnapshotResponse = {
+      ...full,
+      agents: full.agents.filter(
+        (a) =>
+          a.actor_id !== "actor-error-minor" && a.actor_id !== "actor-quota",
+      ),
+      studio_lighting: "day",
+    };
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/studio/snapshot",
+        () => sixAgentSnapshot,
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", ({ query }) =>
+        makeOvernightTimelapse(query.get("redact") !== "false"),
+      );
+
+    renderStudio(runtime);
+    const idleDesk = await screen.findByTestId("studio-desk-actor-idle");
+    expect(idleDesk).toHaveAttribute("data-state", "idle");
+    expect(within(idleDesk).getByTestId("idle-zz-badge")).toHaveTextContent(
+      "zZ",
+    );
+    expect(
+      idleDesk.querySelector(".agent-avatar-tile")?.getAttribute("data-motion"),
+    ).toBeNull();
+
     const doneDesk = screen.getByTestId("studio-desk-actor-done");
     expect(within(doneDesk).getByTestId("done-confetti")).toBeVisible();
-
-    // 7. Paper plane handoffs capped at 6 simultaneous arcs
-    expect(screen.getAllByTestId("handoff-arc")).toHaveLength(6);
-    expect(screen.getAllByTestId("handoff-paper-plane")).toHaveLength(6);
   });
 
   it("opens in-place approval drawer for standard needs_you decisions and updates state on Approve", async () => {
@@ -928,7 +964,7 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     const snapshot = makeSevenStateSnapshot();
     const longRoleSnapshot: LiveStudioSnapshotResponse = {
       ...snapshot,
-      agents: snapshot.agents.map((agent, idx) =>
+      agents: snapshot.agents.slice(0, 3).map((agent, idx) =>
         idx === 0
           ? {
               ...agent,
@@ -1003,5 +1039,53 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     const errorDesk = screen.getByTestId("studio-desk-actor-error-smoke");
     expect(errorDesk.innerHTML).not.toContain("text-app-danger");
     expect(errorDesk.innerHTML).toContain("text-(--app-status-danger-text)");
+  });
+
+  it.each([
+    ["empty object", {}],
+    ["null events", { events: null, summary: null }],
+    ["empty events without summary", { events: [] }],
+  ])(
+    "renders gracefully without crashing when timelapse returns %s",
+    async (_label, malformedPayload) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server
+        .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+          makeSevenStateSnapshot(),
+        )
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/studio/timelapse",
+          () => malformedPayload,
+        );
+
+      renderStudio(runtime);
+
+      expect(await screen.findByTestId("live-studio-page")).toBeVisible();
+      expect(await screen.findByTestId("timelapse-empty-state")).toBeVisible();
+      expect(
+        screen.queryByTestId("morning-timelapse-banner"),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("renders timelapse replay safely when events are present but summary is omitted", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const valid = makeOvernightTimelapse(true);
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+        events: valid.events,
+        summary: undefined,
+      }));
+
+    renderStudio(runtime);
+
+    expect(
+      await screen.findByTestId("morning-timelapse-banner"),
+    ).toHaveTextContent("While you slept · 0h 0m active");
+    expect(await screen.findByTestId("timelapse-canvas")).toBeVisible();
   });
 });

@@ -25,6 +25,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 // SelfUpdater receives the Gateway signals that drive a Computer self-upgrade.
@@ -92,6 +93,12 @@ type Options struct {
 	// LocalModels runs owner-chosen localmodels library actions; nil
 	// refuses each with TOOL_NOT_INSTALLED.
 	LocalModels LocalModelLibrary
+	// LocalModelsStateDir is the shared directory holding model-source.json,
+	// byok.json, and managed pi-home/.pi/agent.
+	LocalModelsStateDir string
+	// BasePiAgentDir is an optional non-managed PI_CODING_AGENT_DIR from the
+	// user's base environment restored when a Pi call targets a personal model.
+	BasePiAgentDir string
 	// LocalModelsKit manages decoupled localmodels kit updates; nil refuses
 	// kit update commands with KIT_UPDATE_DISABLED.
 	LocalModelsKit LocalModelsKitUpdater
@@ -151,6 +158,16 @@ type LocalToolBinder interface {
 type localToolPrewarmer interface {
 	Prewarm(context.Context)
 }
+
+type localModelSnapshotProvider interface {
+	Snapshot() *wire.LocalModelsSnapshot
+}
+
+type airlockAwareModelSource interface {
+	SetAirlockProvider(provider localmodels.AirlockProvider)
+}
+
+const airlockGatewayReconcileTimeout = 10 * time.Second
 
 // computerUseController is optional: a LocalToolBinder that tracks active
 // desktop Computer Use apps and supports stopping them implements it.
@@ -232,6 +249,12 @@ type Daemon struct {
 	// localModelsKitUpdate holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsKitUpdate in its welcome.
 	localModelsKitUpdate atomic.Bool
+	// localModelsKitCurrentEngines holds whether the current Agent Service
+	// declared serviceFeatureLocalModelsKitCurrentEngines in its welcome.
+	localModelsKitCurrentEngines atomic.Bool
+	// localModelsEngineUpgrade holds whether the current Agent Service declared
+	// serviceFeatureLocalModelsEngineUpgrade in its welcome.
+	localModelsEngineUpgrade atomic.Bool
 	// localSpeechForwardCompat holds whether the current Agent Service declared
 	// serviceFeatureLocalSpeechForwardCompat in its welcome.
 	localSpeechForwardCompat atomic.Bool
@@ -320,26 +343,28 @@ type Daemon struct {
 	activeOperations  map[string]*activeOperation
 	// A yielded Operation whose native cleanup is unknown still occupies this
 	// Computer. Its Runtime refuses new work until the Daemon restarts.
-	uncleanOperations  []OperationIdentity
-	preparationMu      sync.Mutex
-	preparedOperations map[string]*preparedOperation
-	providerPrepareMu  sync.Mutex
-	providerPrepares   map[string]*providerPrepare
-	sessionCompactMu   sync.Mutex
-	sessionCompacts    map[string]*sessionCompact
-	takeParkedSession  func(runtimeType, contextKey string) parkedSession
-	modelInvoker       ModelInvoker
-	modelInvokeMu      sync.Mutex
-	modelInvokes       map[string]*modelInvoke
-	localModels        LocalModelLibrary
-	localModelsKit     LocalModelsKitUpdater
-	localSpeech        LocalSpeechLibrary
-	localTts           LocalTtsLibrary
-	localMedia         *LocalMediaService
-	modelSource        ModelSourceManager
-	systemTelemetry    SystemTelemetryProvider
-	localAiControl     *LocalAiController
-	telemetryTracker   *telemetry.Tracker
+	uncleanOperations   []OperationIdentity
+	preparationMu       sync.Mutex
+	preparedOperations  map[string]*preparedOperation
+	providerPrepareMu   sync.Mutex
+	providerPrepares    map[string]*providerPrepare
+	sessionCompactMu    sync.Mutex
+	sessionCompacts     map[string]*sessionCompact
+	takeParkedSession   func(runtimeType, contextKey string) parkedSession
+	modelInvoker        ModelInvoker
+	modelInvokeMu       sync.Mutex
+	modelInvokes        map[string]*modelInvoke
+	localModels         LocalModelLibrary
+	localModelsStateDir string
+	basePiAgentDir      string
+	localModelsKit      LocalModelsKitUpdater
+	localSpeech         LocalSpeechLibrary
+	localTts            LocalTtsLibrary
+	localMedia          *LocalMediaService
+	modelSource         ModelSourceManager
+	systemTelemetry     SystemTelemetryProvider
+	localAiControl      *LocalAiController
+	telemetryTracker    *telemetry.Tracker
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
 	dialNetwork func(ctx context.Context, network, address string) error
@@ -377,6 +402,9 @@ type Daemon struct {
 	herdrCoreStreams         map[string]*herdrCoreAttachBridge
 	herdrCoreStreamsCloseGen uint64
 	herdrCoreStreamsWG       sync.WaitGroup
+	airlockReconcileMu       sync.Mutex
+	airlockReconcileCancel   context.CancelFunc
+	airlockReconcileWG       sync.WaitGroup
 	heartbeat                connectionHeartbeat
 	draining                 bool
 	closing                  bool
@@ -427,6 +455,7 @@ type Daemon struct {
 	// an earlier Daemon process.
 	welcomedEpochs map[uint64]bool
 	locallyStopped map[string]bool
+	shutdownReason string
 }
 
 type activeOperation struct {
@@ -477,6 +506,9 @@ func New(options Options) (*Daemon, error) {
 	if executor.SubscriptionPool == nil && subPool != nil {
 		executor.SubscriptionPool = subPool
 	}
+	if executor.QuotaCooldown == nil {
+		executor.QuotaCooldown = provider.NewQuotaCooldownTracker(executor.Now)
+	}
 	var windowsGitBash *bool
 	if options.WindowsGitBash != nil {
 		enabled := *options.WindowsGitBash
@@ -500,6 +532,8 @@ func New(options Options) (*Daemon, error) {
 		modelInvoker:          options.ModelInvoker,
 		modelInvokes:          make(map[string]*modelInvoke),
 		localModels:           options.LocalModels,
+		localModelsStateDir:   options.LocalModelsStateDir,
+		basePiAgentDir:        options.BasePiAgentDir,
 		localSpeech:           options.LocalSpeech,
 		localTts:              options.LocalTts,
 		localMedia:            resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
@@ -554,13 +588,71 @@ func New(options Options) (*Daemon, error) {
 			go d.PublishSubscriptionPool(snapshot)
 		})
 	}
-	if d.localAiControl != nil && d.localMedia != nil {
-		d.localAiControl.SetLocalMedia(d.localMedia)
+	if d.localAiControl != nil {
+		if d.localMedia != nil {
+			d.localAiControl.SetLocalMedia(d.localMedia)
+		}
+		if snapshotter, ok := d.localModels.(localModelSnapshotProvider); ok {
+			d.localAiControl.SetLocalModelsSnapshotter(snapshotter.Snapshot)
+		}
+		if airlockSource, ok := d.modelSource.(airlockAwareModelSource); ok {
+			airlockSource.SetAirlockProvider(d.localAiControl)
+			d.localAiControl.SetOnAirlockPolicyChange(func() {
+				d.reconcileAirlockGateway()
+			})
+		}
 	}
 	if options.LocalModelsKit != nil {
 		d.SetLocalModelsKitUpdater(options.LocalModelsKit)
 	}
 	return d, nil
+}
+
+// LocalAiControl exposes the Daemon's live Privacy Airlock and Compute Mesh
+// controller, or nil when disabled.
+func (d *Daemon) LocalAiControl() *LocalAiController {
+	if d == nil {
+		return nil
+	}
+	return d.localAiControl
+}
+
+func (d *Daemon) reconcileAirlockGateway() {
+	if d == nil || d.modelSource == nil {
+		return
+	}
+	d.admissionMu.Lock()
+	if d.closing {
+		d.admissionMu.Unlock()
+		return
+	}
+	d.airlockReconcileMu.Lock()
+	if d.airlockReconcileCancel != nil {
+		d.airlockReconcileCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), airlockGatewayReconcileTimeout)
+	d.airlockReconcileCancel = cancel
+	d.airlockReconcileWG.Add(1)
+	d.airlockReconcileMu.Unlock()
+	d.admissionMu.Unlock()
+
+	go func() {
+		defer d.airlockReconcileWG.Done()
+		defer cancel()
+		if err := d.modelSource.EnsureGateway(ctx, "pi"); err != nil && ctx.Err() == nil {
+			slog.Warn("privacy.airlock.gateway_reconcile_failed", "error", redact.Text(err.Error()))
+		}
+	}()
+}
+
+func (d *Daemon) cancelAirlockReconcile() {
+	d.airlockReconcileMu.Lock()
+	cancel := d.airlockReconcileCancel
+	d.airlockReconcileCancel = nil
+	d.airlockReconcileMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // LocalMedia exposes the Daemon's multimodal memory arbiter and loopback local
@@ -607,6 +699,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.localMedia != nil && d.stateDirectory != "" {
 		if mediaErr := d.localMedia.Start(); mediaErr != nil {
 			slog.Warn("local_media.gateway_start_failed", "error", mediaErr)
+		}
+	}
+	if d.localAiControl != nil && d.localAiControl.AirlockActive() {
+		if _, ok := d.modelSource.(airlockAwareModelSource); ok {
+			d.reconcileAirlockGateway()
 		}
 	}
 	defer func() {
@@ -807,6 +904,14 @@ func (d *Daemon) ResumeAdmission() {
 // recorded when the user confirms "Quit and Stop Tasks" in the Desktop app.
 const DesktopQuitStopTasksReason = "desktop_quit_stop_tasks"
 
+// UpdateInstallShutdownReason is the structured operation.cancelled reason
+// recorded when the Desktop app stops active tasks to install an update.
+const UpdateInstallShutdownReason = "update_install"
+
+// HostRestartShutdownReason is the structured operation.cancelled reason
+// recorded when the Desktop app restarts the host daemon.
+const HostRestartShutdownReason = "host_restart"
+
 const defaultShutdownReason = "Local Computer Daemon is shutting down"
 
 // Drain stops admissions and cancels in-flight Operations with the default
@@ -827,12 +932,14 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.admissionMu.Lock()
 	d.closing = true
 	d.draining = true
+	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
 	d.cancelWelcomeBootstrap()
+	d.cancelAirlockReconcile()
 	d.activeMu.Lock()
 	for _, active := range d.activeOperations {
 		if active.reason == "" {
@@ -880,6 +987,7 @@ func (d *Daemon) WaitForOperations() {
 	d.cleanupWG.Wait()
 	d.ttsStreamsWG.Wait()
 	d.herdrCoreStreamsWG.Wait()
+	d.airlockReconcileWG.Wait()
 }
 
 func mustJSON(value any) json.RawMessage {

@@ -16,6 +16,8 @@ import (
 type RequestMemoryWikiRefreshInput struct {
 	TenantID, OwnerActorID, Date string
 	CaptureID                    string
+	TargetPageKeys               []string
+	TargetDocumentIDs            []string
 }
 
 // MemoryWikiRefreshResult names the Wiki and the refresh the request found or
@@ -42,6 +44,11 @@ func (s *Service) RequestMemoryWikiRefresh(
 		input.Date == "" || len(input.Date) > 32 || len(input.CaptureID) > 128 {
 		return MemoryWikiRefreshResult{}, ErrInvalidInput
 	}
+	cleanPages, cleanDocs, err := normalizeWikiRefreshTargets(input.CaptureID, input.TargetPageKeys, input.TargetDocumentIDs)
+	if err != nil {
+		return MemoryWikiRefreshResult{}, err
+	}
+	input.TargetPageKeys, input.TargetDocumentIDs = cleanPages, cleanDocs
 	var accountID string
 	if err := s.pool.QueryRow(ctx, `SELECT account_id FROM actors
 		WHERE id=$1 AND tenant_id=$2 AND kind='human' AND account_id IS NOT NULL`,
@@ -51,7 +58,13 @@ func (s *Service) RequestMemoryWikiRefresh(
 		}
 		return MemoryWikiRefreshResult{}, err
 	}
-	refreshInput := RequestWikiRefreshInput{AccountID: accountID, TenantID: input.TenantID, CaptureID: input.CaptureID}
+	refreshInput := RequestWikiRefreshInput{
+		AccountID:         accountID,
+		TenantID:          input.TenantID,
+		CaptureID:         input.CaptureID,
+		TargetPageKeys:    input.TargetPageKeys,
+		TargetDocumentIDs: input.TargetDocumentIDs,
+	}
 	// A meeting refresh freezes no Document, so it binds and waits for none.
 	if input.CaptureID == "" {
 		if err := s.prepareWikiSources(ctx, refreshInput); err != nil {
@@ -81,7 +94,21 @@ func (s *Service) requestMemoryWikiRefreshInTransaction(
 	// freshness, not replay an obsolete accepted response. A meeting refresh
 	// hashes only that meeting's Sessions.
 	var stateSHA256, currentRevisionID, failedRefreshID string
-	if err := tx.QueryRow(ctx, `SELECT
+	targeted := hasWikiRefreshTargets(input.TargetPageKeys, input.TargetDocumentIDs)
+	if targeted {
+		if err := tx.QueryRow(ctx, `SELECT
+			encode(sha256(convert_to(coalesce(string_agg(source.source_id||' '||source.version_id,chr(10)
+				ORDER BY source.source_id),''),'UTF8')),'hex'),
+			coalesce((SELECT current_revision_id FROM personal_wikis WHERE id=$1),''),
+			coalesce((SELECT refresh.id FROM document_wiki_refreshes refresh
+				WHERE refresh.wiki_id=$1 AND refresh.status='failed'
+				  AND refresh.dispatch_last_error_code IS DISTINCT FROM 'candidate_invalid'
+				ORDER BY refresh.created_at DESC,refresh.id DESC LIMIT 1),'')
+			FROM wiki_current_sources source WHERE source.wiki_id=$1`,
+			wikiID).Scan(&stateSHA256, &currentRevisionID, &failedRefreshID); err != nil {
+			return MemoryWikiRefreshResult{}, err
+		}
+	} else if err := tx.QueryRow(ctx, `SELECT
 		encode(sha256(convert_to(coalesce(string_agg(source.source_id||' '||source.version_id,chr(10)
 			ORDER BY source.source_id),''),'UTF8')),'hex'),
 		coalesce((SELECT current_revision_id FROM personal_wikis WHERE id=$1),''),
@@ -99,9 +126,11 @@ func (s *Service) requestMemoryWikiRefreshInTransaction(
 	intent := "memory-wiki-refresh-" + input.Date
 	if input.CaptureID != "" {
 		intent = stableCreateID("memory-wiki-meeting-", input.Date, input.CaptureID)
+	} else if targeted {
+		intent = stableCreateID("memory-wiki-target-", input.Date, wikiRefreshTargetScopeKey(input.TargetPageKeys, input.TargetDocumentIDs))
 	}
 	refreshInput.IdempotencyKey = wikiSourceRefreshIntentKey(intent, stateSHA256, currentRevisionID, failedRefreshID)
-	requestHash := wikiRefreshRequestHash(input.TenantID, input.CaptureID)
+	requestHash := wikiRefreshRequestHashWithTargets(input.TenantID, input.CaptureID, input.TargetPageKeys, input.TargetDocumentIDs)
 	refresh, err := s.requestWikiRefreshInTransaction(ctx, tx, refreshInput, requestHash)
 	if err != nil {
 		return MemoryWikiRefreshResult{}, err

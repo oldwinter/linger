@@ -58,14 +58,14 @@ func (q *Queries) CountRoomOwners(ctx context.Context, roomID string) (int64, er
 }
 
 const createMessage = `-- name: CreateMessage :one
-INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, local_run_id, notice, card_title, card_kind, created_at,
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, delivery_mode, local_run_id, notice, card_title, card_kind, created_at,
                      reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, clock_timestamp(),
-        $13, coalesce($14::text[],'{}'),
-        coalesce($15::jsonb,'[]'::jsonb), $16, $17,
-        $18::boolean, $19::boolean)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce(nullif($10::text,''),'queue'), $9, $11::jsonb, $12, $13, clock_timestamp(),
+        $14, coalesce($15::text[],'{}'),
+        coalesce($16::jsonb,'[]'::jsonb), $17, $18,
+        $19::boolean, $20::boolean)
 RETURNING id, tenant_id, room_id, author_actor_id, body, segments,
-          card_context_message_id, message_kind, created_at, local_run_id, card_title
+          card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title
 `
 
 type CreateMessageParams struct {
@@ -78,6 +78,7 @@ type CreateMessageParams struct {
 	CardContextMessageID    pgtype.Text `json:"card_context_message_id"`
 	MessageKind             string      `json:"message_kind"`
 	LocalRunID              pgtype.Text `json:"local_run_id"`
+	DeliveryMode            string      `json:"delivery_mode"`
 	Notice                  []byte      `json:"notice"`
 	CardTitle               pgtype.Text `json:"card_title"`
 	CardKind                pgtype.Text `json:"card_kind"`
@@ -99,6 +100,7 @@ type CreateMessageRow struct {
 	Segments             []byte             `json:"segments"`
 	CardContextMessageID pgtype.Text        `json:"card_context_message_id"`
 	MessageKind          string             `json:"message_kind"`
+	DeliveryMode         string             `json:"delivery_mode"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	LocalRunID           pgtype.Text        `json:"local_run_id"`
 	CardTitle            pgtype.Text        `json:"card_title"`
@@ -117,6 +119,7 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (C
 		arg.CardContextMessageID,
 		arg.MessageKind,
 		arg.LocalRunID,
+		arg.DeliveryMode,
 		arg.Notice,
 		arg.CardTitle,
 		arg.CardKind,
@@ -138,6 +141,7 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (C
 		&i.Segments,
 		&i.CardContextMessageID,
 		&i.MessageKind,
+		&i.DeliveryMode,
 		&i.CreatedAt,
 		&i.LocalRunID,
 		&i.CardTitle,
@@ -155,7 +159,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
-          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title
+          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
+          archived_by_actor_id
 `
 
 type CreateRoomParams struct {
@@ -202,6 +207,7 @@ func (q *Queries) CreateRoom(ctx context.Context, arg CreateRoomParams) (Room, e
 		&i.ForkedFromMessageID,
 		&i.ArchivedAt,
 		&i.AutoTitle,
+		&i.ArchivedByActorID,
 	)
 	return i, err
 }
@@ -337,9 +343,24 @@ func (q *Queries) GetDeletingRoomForUpdate(ctx context.Context, roomID string) (
 	return i, err
 }
 
+const getEffectiveRoomArchivedAt = `-- name: GetEffectiveRoomArchivedAt :one
+SELECT coalesce(r.archived_at, parent.archived_at)::timestamptz AS archived_at
+FROM rooms r
+LEFT JOIN rooms parent ON parent.id=r.parent_room_id AND parent.deleted_at IS NULL
+WHERE r.id=$1::text
+  AND r.deleted_at IS NULL
+`
+
+func (q *Queries) GetEffectiveRoomArchivedAt(ctx context.Context, roomID string) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getEffectiveRoomArchivedAt, roomID)
+	var archived_at pgtype.Timestamptz
+	err := row.Scan(&archived_at)
+	return archived_at, err
+}
+
 const getMessageForAccount = `-- name: GetMessageForAccount :one
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
-       m.card_context_message_id, m.message_kind, m.notice, m.card_title, m.card_kind,
+       m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
        m.reply_to_message_id,
        (card.message_id IS NOT NULL)::boolean AS has_card,
@@ -385,6 +406,7 @@ type GetMessageForAccountRow struct {
 	Segments             []byte             `json:"segments"`
 	CardContextMessageID pgtype.Text        `json:"card_context_message_id"`
 	MessageKind          string             `json:"message_kind"`
+	DeliveryMode         string             `json:"delivery_mode"`
 	Notice               []byte             `json:"notice"`
 	CardTitle            pgtype.Text        `json:"card_title"`
 	CardKind             pgtype.Text        `json:"card_kind"`
@@ -411,6 +433,7 @@ func (q *Queries) GetMessageForAccount(ctx context.Context, arg GetMessageForAcc
 		&i.Segments,
 		&i.CardContextMessageID,
 		&i.MessageKind,
+		&i.DeliveryMode,
 		&i.Notice,
 		&i.CardTitle,
 		&i.CardKind,
@@ -462,7 +485,8 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        r.direct_human_actor_id, r.direct_agent_actor_id, r.parent_room_id, r.root_message_id,
        r.team_md_raw_markdown, r.team_md_collaborate_pattern, r.team_md_document,
        r.team_md_revision, r.team_md_updated_at, r.team_md_updated_by_actor_id,
-       r.side_chat_of_room_id, r.forked_from_message_id, r.archived_at, r.auto_title
+       r.side_chat_of_room_id, r.forked_from_message_id, r.archived_at, r.auto_title,
+       r.archived_by_actor_id
 FROM rooms r
 JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$2 AND caller.kind='human'
 JOIN rooms access_room
@@ -509,6 +533,7 @@ func (q *Queries) GetRoomForAccount(ctx context.Context, arg GetRoomForAccountPa
 		&i.ForkedFromMessageID,
 		&i.ArchivedAt,
 		&i.AutoTitle,
+		&i.ArchivedByActorID,
 	)
 	return i, err
 }
@@ -740,7 +765,7 @@ WITH message_page AS (
   LIMIT $4::int
 )
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
-       m.card_context_message_id, m.message_kind, m.notice, m.card_title, m.card_kind,
+       m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
        m.reply_to_message_id,
        (card.message_id IS NOT NULL)::boolean AS has_card,
@@ -771,6 +796,7 @@ type ListMessagesForRoomAccountRow struct {
 	Segments             []byte             `json:"segments"`
 	CardContextMessageID pgtype.Text        `json:"card_context_message_id"`
 	MessageKind          string             `json:"message_kind"`
+	DeliveryMode         string             `json:"delivery_mode"`
 	Notice               []byte             `json:"notice"`
 	CardTitle            pgtype.Text        `json:"card_title"`
 	CardKind             pgtype.Text        `json:"card_kind"`
@@ -808,6 +834,7 @@ func (q *Queries) ListMessagesForRoomAccount(ctx context.Context, arg ListMessag
 			&i.Segments,
 			&i.CardContextMessageID,
 			&i.MessageKind,
+			&i.DeliveryMode,
 			&i.Notice,
 			&i.CardTitle,
 			&i.CardKind,
@@ -1001,23 +1028,29 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        caller.id AS caller_actor_id,
        (participation.left_at IS NOT NULL)::boolean AS has_left,
        coalesce(state.read_through_room_seq,0)::bigint AS read_through_room_seq,
-       (SELECT count(*) FROM room_events message_event
-        JOIN messages unread_message
-          ON unread_message.id=message_event.resource_id
-         AND unread_message.room_id=message_event.room_id
-        WHERE message_event.room_id=r.id AND message_event.event_type='message.created' AND participation.left_at IS NULL
-          AND unread_message.message_kind='conversation'
-          AND message_event.room_seq>coalesce(state.read_through_room_seq,0)
-          AND message_event.actor_id<>caller.id)::bigint AS unread_message_count,
-       ((SELECT count(*) FROM messages mentioning
-        WHERE mentioning.room_id=r.id AND mentioning.mentioned_actor_ids<>'{}'
-          AND caller.id=ANY(mentioning.mentioned_actor_ids) AND participation.left_at IS NULL
-          AND mentioning.room_seq>coalesce(state.read_through_room_seq,0)) +
-        (SELECT count(*) FROM room_events comment_event
-         WHERE comment_event.room_id=r.id AND comment_event.event_type='document.comment.changed'
-           AND participation.left_at IS NULL
-           AND comment_event.room_seq>coalesce(state.read_through_room_seq,0)
-           AND comment_event.payload->'attention_actor_ids' @> jsonb_build_array(caller.id)))::bigint AS unread_mention_count,
+       CASE
+         WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL THEN 0::bigint
+         ELSE (SELECT count(*) FROM room_events message_event
+               JOIN messages unread_message
+                 ON unread_message.id=message_event.resource_id
+                AND unread_message.room_id=message_event.room_id
+               WHERE message_event.room_id=r.id AND message_event.event_type='message.created' AND participation.left_at IS NULL
+                 AND unread_message.message_kind='conversation'
+                 AND message_event.room_seq>coalesce(state.read_through_room_seq,0)
+                 AND message_event.actor_id<>caller.id)::bigint
+       END AS unread_message_count,
+       CASE
+         WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL THEN 0::bigint
+         ELSE ((SELECT count(*) FROM messages mentioning
+                WHERE mentioning.room_id=r.id AND mentioning.mentioned_actor_ids<>'{}'
+                  AND caller.id=ANY(mentioning.mentioned_actor_ids) AND participation.left_at IS NULL
+                  AND mentioning.room_seq>coalesce(state.read_through_room_seq,0)) +
+               (SELECT count(*) FROM room_events comment_event
+                WHERE comment_event.room_id=r.id AND comment_event.event_type='document.comment.changed'
+                  AND participation.left_at IS NULL
+                  AND comment_event.room_seq>coalesce(state.read_through_room_seq,0)
+                  AND comment_event.payload->'attention_actor_ids' @> jsonb_build_array(caller.id)))::bigint
+       END AS unread_mention_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
        coalesce(latest.message_id,'')::text AS latest_message_id,
        coalesce(latest.message_room_seq,0)::bigint AS latest_message_room_seq,
@@ -1035,6 +1068,7 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        coalesce(r.parent_room_id,'')::text AS parent_room_id,
        coalesce(r.root_message_id,'')::text AS root_message_id,
        state.pinned_at,
+       coalesce(r.archived_at, access_room.archived_at)::timestamptz AS archived_at,
        coalesce(preview.ids,'{}')::text[] AS member_preview_ids,
        coalesce(preview.kinds,'{}')::text[] AS member_preview_kinds,
        coalesce(preview.names,'{}')::text[] AS member_preview_names
@@ -1137,6 +1171,7 @@ type ListRoomsForTenantAccountRow struct {
 	ParentRoomID                   string             `json:"parent_room_id"`
 	RootMessageID                  string             `json:"root_message_id"`
 	PinnedAt                       pgtype.Timestamptz `json:"pinned_at"`
+	ArchivedAt                     pgtype.Timestamptz `json:"archived_at"`
 	MemberPreviewIds               []string           `json:"member_preview_ids"`
 	MemberPreviewKinds             []string           `json:"member_preview_kinds"`
 	MemberPreviewNames             []string           `json:"member_preview_names"`
@@ -1189,6 +1224,7 @@ func (q *Queries) ListRoomsForTenantAccount(ctx context.Context, arg ListRoomsFo
 			&i.ParentRoomID,
 			&i.RootMessageID,
 			&i.PinnedAt,
+			&i.ArchivedAt,
 			&i.MemberPreviewIds,
 			&i.MemberPreviewKinds,
 			&i.MemberPreviewNames,
@@ -1350,6 +1386,65 @@ func (q *Queries) ResolveMessageRunClaim(ctx context.Context, arg ResolveMessage
 	return run_id, err
 }
 
+const setRoomArchive = `-- name: SetRoomArchive :one
+UPDATE rooms
+SET archived_at=$1::timestamptz,
+    archived_by_actor_id=$2::text,
+    updated_at=now()
+WHERE id=$3::text
+  AND deletion_started_at IS NULL
+  AND deleted_at IS NULL
+RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,created_at,updated_at,
+          deletion_started_at,deletion_started_by_actor_id,
+          deleted_at,deleted_by_actor_id,
+          direct_human_actor_id,direct_agent_actor_id,parent_room_id,root_message_id,
+          team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
+          team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
+          side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
+          archived_by_actor_id
+`
+
+type SetRoomArchiveParams struct {
+	ArchivedAt        pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID pgtype.Text        `json:"archived_by_actor_id"`
+	RoomID            string             `json:"room_id"`
+}
+
+func (q *Queries) SetRoomArchive(ctx context.Context, arg SetRoomArchiveParams) (Room, error) {
+	row := q.db.QueryRow(ctx, setRoomArchive, arg.ArchivedAt, arg.ArchivedByActorID, arg.RoomID)
+	var i Room
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Name,
+		&i.Description,
+		&i.CreatedByActorID,
+		&i.NextRoomSeq,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletionStartedAt,
+		&i.DeletionStartedByActorID,
+		&i.DeletedAt,
+		&i.DeletedByActorID,
+		&i.DirectHumanActorID,
+		&i.DirectAgentActorID,
+		&i.ParentRoomID,
+		&i.RootMessageID,
+		&i.TeamMdRawMarkdown,
+		&i.TeamMdCollaboratePattern,
+		&i.TeamMdDocument,
+		&i.TeamMdRevision,
+		&i.TeamMdUpdatedAt,
+		&i.TeamMdUpdatedByActorID,
+		&i.SideChatOfRoomID,
+		&i.ForkedFromMessageID,
+		&i.ArchivedAt,
+		&i.AutoTitle,
+		&i.ArchivedByActorID,
+	)
+	return i, err
+}
+
 const updateRoom = `-- name: UpdateRoom :one
 UPDATE rooms
 SET name=$2,description=$3,updated_at=now()
@@ -1360,7 +1455,8 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           direct_human_actor_id,direct_agent_actor_id,parent_room_id,root_message_id,
           team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
           team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
-          side_chat_of_room_id,forked_from_message_id,archived_at,auto_title
+          side_chat_of_room_id,forked_from_message_id,archived_at,auto_title,
+          archived_by_actor_id
 `
 
 type UpdateRoomParams struct {
@@ -1399,6 +1495,7 @@ func (q *Queries) UpdateRoom(ctx context.Context, arg UpdateRoomParams) (Room, e
 		&i.ForkedFromMessageID,
 		&i.ArchivedAt,
 		&i.AutoTitle,
+		&i.ArchivedByActorID,
 	)
 	return i, err
 }

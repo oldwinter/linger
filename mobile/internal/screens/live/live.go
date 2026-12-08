@@ -87,6 +87,7 @@ type Controller struct {
 	newAgentDesc    string
 	newAgentInstr   string
 	newAgentModel   string
+	pkgTrial        packageTrialState
 
 	// Confirmation ActionSheets for destructive/disruptive Live Ops actions
 	stopRunConfirmOpen    bool
@@ -200,6 +201,32 @@ type Controller struct {
 	focusBusyAction          string
 	focusErr                 string
 	focusHighRiskTarget      state.PendingDecisionItem
+
+	// #03 2.0 Live Studio 2.5D Miniature Theater & 30fps 10s Overnight Timelapse state
+	studioExpanded               bool
+	studioUserToggled            bool
+	studioSheetOpen              bool // UI-thread-only pointer for mobile.Sheet identity
+	studioSheetOpenReq           bool
+	studioAnimOrigin             time.Time
+	studioFixedTime              time.Time
+	studioDoneSince              map[string]time.Time
+	studioInlineHits             []studioHitRect
+	studioSheetHits              []studioHitRect
+	studioLaneMode               StudioLaneMode
+	studioSpotlightActorID       string
+	studioSelectedLaneKey        string
+	studioInlineLaneHits         []studioLaneHit
+	studioSheetLaneHits          []studioLaneHit
+	timelapseSheetOpen           bool // UI-thread-only pointer for mobile.Sheet identity
+	timelapseSheetOpenReq        bool
+	timelapseUnredactConfirmOpen bool // UI-thread-only pointer for confirmation ActionSheet
+	timelapsePlaying             bool
+	timelapseProgress            float32
+	timelapseLastTick            time.Time
+	timelapseFixedSet            bool
+	timelapseFixedProgress       float32
+	timelapseUnredacted          bool
+	timelapseAspect              string
 }
 
 func (ctl *Controller) launchBg(fn func(ctx context.Context)) {
@@ -229,6 +256,9 @@ func (ctl *Controller) Close() {
 	ctl.mu.Lock()
 	ctl.closed = true
 	cancel := ctl.bgCancel
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -287,6 +317,26 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	ctl.focusErr = ""
+	ctl.studioExpanded = false
+	ctl.studioUserToggled = false
+	ctl.studioSheetOpenReq = false
+	ctl.studioDoneSince = map[string]time.Time{}
+	ctl.studioInlineHits = nil
+	ctl.studioSheetHits = nil
+	ctl.studioLaneMode = StudioLaneModeSmartActive
+	ctl.studioSpotlightActorID = ""
+	ctl.studioSelectedLaneKey = ""
+	ctl.studioInlineLaneHits = nil
+	ctl.studioSheetLaneHits = nil
+	ctl.timelapseSheetOpenReq = false
+	ctl.timelapsePlaying = false
+	ctl.timelapseProgress = 0
+	ctl.timelapseLastTick = time.Time{}
+	ctl.timelapseUnredacted = false
+	ctl.timelapseAspect = "16:9"
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if triageCancel != nil {
 		triageCancel()
@@ -300,6 +350,10 @@ func (ctl *Controller) ResetForHostChange() {
 		ctl.stopBgTaskConfirmOpen = false
 		ctl.approvalFocusSheetOpen = false
 		ctl.focusHighRiskConfirmOpen = false
+		ctl.studioSheetOpen = false
+		ctl.timelapseSheetOpen = false
+		ctl.timelapseUnredactConfirmOpen = false
+		ctl.pkgTrial.open = false
 	})
 }
 
@@ -357,6 +411,26 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	ctl.focusErr = ""
+	ctl.studioExpanded = false
+	ctl.studioUserToggled = false
+	ctl.studioSheetOpenReq = false
+	ctl.studioDoneSince = map[string]time.Time{}
+	ctl.studioInlineHits = nil
+	ctl.studioSheetHits = nil
+	ctl.studioLaneMode = StudioLaneModeSmartActive
+	ctl.studioSpotlightActorID = ""
+	ctl.studioSelectedLaneKey = ""
+	ctl.studioInlineLaneHits = nil
+	ctl.studioSheetLaneHits = nil
+	ctl.timelapseSheetOpenReq = false
+	ctl.timelapsePlaying = false
+	ctl.timelapseProgress = 0
+	ctl.timelapseLastTick = time.Time{}
+	ctl.timelapseUnredacted = false
+	ctl.timelapseAspect = "16:9"
+	ctl.pkgTrial.resetLocked()
+	ctl.pkgTrial.openReq = false
+	ctl.pkgTrial.open = false
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -380,6 +454,8 @@ func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 		modelBusy:       map[string]string{},
 		inboxBusyKeys:   map[string]bool{},
 		termReplyDrafts: map[string]*string{},
+		studioDoneSince: map[string]time.Time{},
+		timelapseAspect: "16:9",
 		byokMode:        "local",
 		byokRuntime:     "pi",
 		byokProtocol:    "openai-chat",
@@ -444,6 +520,9 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 		ctl.stopBgTaskConfirmOpen = false
 		ctl.approvalFocusSheetOpen = false
 		ctl.focusHighRiskConfirmOpen = false
+		ctl.studioSheetOpen = false
+		ctl.timelapseSheetOpen = false
+		ctl.timelapseUnredactConfirmOpen = false
 	}
 	ctl.mu.Lock()
 	seg := ctl.segment
@@ -550,6 +629,9 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.viewTelemetrySheet(c, snap)
 	ctl.viewSpeechSheet(c, snap)
 	ctl.viewApprovalFocusSheet(c, snap)
+	ctl.viewStudioFullScreenSheet(c, snap)
+	ctl.viewStudioTimelapseSheet(c, snap)
+	ctl.viewPackageTrialSheet(c, snap)
 }
 
 func (ctl *Controller) viewBriefingEntryCard(c *ui.Context) {
@@ -586,6 +668,7 @@ func (ctl *Controller) viewBriefingEntryCard(c *ui.Context) {
 }
 
 func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
+	ctl.viewStudioInlineCard(c, snap)
 	ctl.viewBriefingEntryCard(c)
 	if len(snap.ActiveRuns) == 0 && len(snap.RunningTasks) == 0 {
 		components.EmptyState(c, theme.IconLive, i18n.T("live.runs_idle_title"),

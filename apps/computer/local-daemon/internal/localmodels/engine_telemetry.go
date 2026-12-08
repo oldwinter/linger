@@ -396,23 +396,29 @@ func probeOMLXEndpointTelemetry(
 	status.Reason = OMLXHealthReasonOK
 
 	var (
-		modelsEntries []omlxModelListEntry
+		modelsEntries []omlxCatalogEntry
+		hasLoadedFlag bool
 		slotsPiece    telemetryPiece
 		metricsPiece  telemetryPiece
+		statusSnap    *OMLXStatsSnapshot
 		wg            sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
+		if body, reason := scrapeLoopback(ctx, client, baseRoot+"/v1/models/status", target); reason == "" {
+			if entries, _, ok := decodeOMLXModelsStatus(body); ok {
+				modelsEntries = entries
+				hasLoadedFlag = true
+				return
+			}
+		}
 		body, reason := scrapeLoopback(ctx, client, baseRoot+"/v1/models", target)
 		if reason != "" {
 			return
 		}
-		var doc struct {
-			Data []omlxModelListEntry `json:"data"`
-		}
-		if json.Unmarshal(body, &doc) == nil {
-			modelsEntries = doc.Data
+		if entries, ok := decodeOMLXLegacyModelsList(body); ok {
+			modelsEntries = entries
 		}
 	}()
 	go func() {
@@ -422,6 +428,16 @@ func probeOMLXEndpointTelemetry(
 	go func() {
 		defer wg.Done()
 		metricsPiece = scrapeMetrics(ctx, client, target)
+	}()
+	go func() {
+		defer wg.Done()
+		body, reason := scrapeLoopback(ctx, client, baseRoot+"/api/status", target)
+		if reason != "" {
+			return
+		}
+		if decoded, err := decodeOMLXStats(body, time.Now().UTC()); err == nil {
+			statusSnap = &decoded
+		}
 	}()
 	wg.Wait()
 
@@ -436,7 +452,19 @@ func probeOMLXEndpointTelemetry(
 	}
 	if metricsPiece.omlxStats != nil {
 		copied := *metricsPiece.omlxStats
+		if statusSnap != nil {
+			mergeOMLXStatusIntoStats(&copied, *statusSnap)
+		}
 		status.Stats = &copied
+		metricsPiece.omlxStats = &copied
+	} else if statusSnap != nil {
+		copied := *statusSnap
+		status.Stats = &copied
+		metrics := omlxStatsToMetricsSnapshot(copied)
+		metricsPiece.available = true
+		metricsPiece.reason = ""
+		metricsPiece.metrics = &metrics
+		metricsPiece.omlxStats = &copied
 	}
 
 	poolID := "unified"
@@ -451,6 +479,13 @@ func probeOMLXEndpointTelemetry(
 		if len(models) >= maxEngineTelemetryModels {
 			break
 		}
+		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, entry.ID)
+		if role != "llm" && role != "vlm" {
+			continue
+		}
+		if hasLoadedFlag && !entry.Loaded {
+			continue
+		}
 		served := strings.TrimSpace(entry.ID)
 		wireID := normalizeOMLXWireModelID(served)
 		if wireID == "" {
@@ -460,14 +495,12 @@ func probeOMLXEndpointTelemetry(
 			continue
 		}
 		seen[wireID] = struct{}{}
-		totalBytes += entry.MemoryBytes
+		memBytes := entry.effectiveMemoryBytes(true)
+		totalBytes += memBytes
 
-		ctxTokens := entry.ContextLength
-		if ctxTokens == 0 {
-			ctxTokens = entry.MaxModelLen
-		}
+		ctxTokens := entry.effectiveContextTokens()
 		metricsSnap := combineOMLXMetricsSnapshot(metricsPiece.metrics, slotsPiece.omlxActivity)
-		omlxMeta := buildOMLXModelTelemetry(served, entry.MemoryBytes, ctxTokens, entry.Quantization, metricsPiece.omlxStats, slotsPiece.omlxActivity)
+		omlxMeta := buildOMLXModelTelemetry(served, memBytes, ctxTokens, entry.Quantization, metricsPiece.omlxStats, slotsPiece.omlxActivity)
 
 		models = append(models, EngineModelTelemetry{
 			ID:               wireID,
@@ -633,8 +666,7 @@ func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []Eng
 }
 
 func detectOMLXBinary(configuredPath string) bool {
-	trimmed := strings.TrimSpace(configuredPath)
-	if trimmed != "" {
+	if trimmed := strings.TrimSpace(configuredPath); trimmed != "" {
 		if filepath.IsAbs(trimmed) {
 			info, err := os.Stat(trimmed)
 			return err == nil && !info.IsDir()
@@ -642,8 +674,7 @@ func detectOMLXBinary(configuredPath string) bool {
 		_, err := exec.LookPath(trimmed)
 		return err == nil
 	}
-	_, err := exec.LookPath("omlx")
-	return err == nil
+	return resolveOMLXBinaryPath("", "") != ""
 }
 
 func newEngineTelemetryClient() *http.Client {

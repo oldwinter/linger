@@ -6,6 +6,7 @@ import { translate, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
 import { myRulesMessages as m } from "./my-rules.messages";
+import { resolveRuleEnumLabel } from "./shadow-rule-review";
 
 const nextActionMessage: Record<TeamHubProactiveAction, Message<string>> = {
   notify: m.actionNotifyYou,
@@ -28,11 +29,19 @@ export function nextTimeChange(
 ) {
   return t(m.ruleNextChangeLine, {
     matter: divergence.matter,
-    shadow: t(nextActionMessage[divergence.shadow_action]).toLowerCase(),
-    taken: t(nextActionMessage[divergence.taken_action]).toLowerCase(),
+    shadow: resolveRuleEnumLabel(
+      nextActionMessage,
+      divergence.shadow_action,
+      t,
+      { lowercase: true },
+    ),
+    taken: resolveRuleEnumLabel(nextActionMessage, divergence.taken_action, t, {
+      lowercase: true,
+    }),
   });
 }
 
 export function ruleFromBook(book: TeamHubProactiveRuleBook, ruleId: string) {
-  return book.rules.find((rule) => rule.id === ruleId);
+  const rules = Array.isArray(book?.rules) ? book.rules : [];
+  return rules.find((rule) => rule.id === ruleId);
 }

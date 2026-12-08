@@ -77,7 +77,7 @@ describe("Room navigation", () => {
     const workspace = screen.getByRole("link", {
       name: "Library",
     });
-    expect(workspace).not.toHaveAttribute("title");
+    expect(workspace).toHaveAttribute("title", "Library");
     expect(
       workspace.querySelector(".primary-navigation-label"),
     ).toHaveTextContent("Library");
@@ -255,7 +255,14 @@ describe("Room navigation", () => {
       const toolbar = await screen.findByRole("toolbar", {
         name: "Message actions",
       });
-      expect(within(toolbar).getByText("Messages")).toBeVisible();
+      // Desktop removes the redundant top-left "Messages" heading in favor of a
+      // leading inert spacer under the persistent fixed-anchor toggle button.
+      expect(within(toolbar).queryByText("Messages")).toBeNull();
+      const headerToggleSlot = toolbar.querySelector(
+        "[data-chat-list-toggle-slot]",
+      );
+      expect(headerToggleSlot).not.toBeNull();
+      expect(headerToggleSlot).toHaveAttribute("data-desktop-no-drag");
       // Desktop keeps Search in the primary rail and removes the duplicate full-width row above Linger.
       expect(
         within(
@@ -267,17 +274,121 @@ describe("Room navigation", () => {
           screen.getByRole("navigation", { name: "Primary navigation" }),
         ).getByRole("button", { name: "Search" }),
       ).toBeVisible();
-      fireEvent.click(
-        within(toolbar).getByRole("button", { name: "Hide Chat list" }),
+      const toggle = screen.getByTestId("chat-list-toggle");
+      // Even without a shell portal host, the toggle renders after both
+      // sidebar drag regions so Chromium's DOM-order draggable region pass
+      // never covers it with an earlier no-drag/later drag conflict.
+      const primaryDragCap = document.querySelector(
+        ".app-primary-navigation-drag-cap",
       );
+      expect(primaryDragCap).not.toBeNull();
+      expect(
+        primaryDragCap!.compareDocumentPosition(toggle) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        toolbar.compareDocumentPosition(toggle) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(toggle).toHaveAccessibleName("Hide Chat list");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      toggle.focus();
+      fireEvent.click(toggle);
+      // Same persistent button stays mounted and keeps focus without jumping into the rail.
+      const collapsedToggle = screen.getByTestId("chat-list-toggle");
+      expect(collapsedToggle).toBe(toggle);
+      expect(collapsedToggle).toHaveAccessibleName("Show Chat list");
+      expect(collapsedToggle).toHaveAttribute("aria-expanded", "false");
+      expect(document.activeElement).toBe(toggle);
+      expect(
+        document.querySelector(".primary-navigation-list-toggle"),
+      ).toBeNull();
+      const viewport = document.querySelector(".secondary-navigation-viewport");
+      expect(viewport).toHaveAttribute("data-open", "false");
+      expect(viewport).toHaveAttribute("inert");
+      const exitEvent = new Event("transitionend", { bubbles: true });
+      Object.defineProperty(exitEvent, "propertyName", {
+        value: "margin-left",
+      });
+      fireEvent(viewport!, exitEvent);
       expect(
         screen.queryByRole("navigation", { name: "Room navigation" }),
       ).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Show Chat list" }));
+      fireEvent.click(collapsedToggle);
       expect(
         await screen.findByRole("navigation", { name: "Room navigation" }),
       ).toBeVisible();
+      await waitFor(() =>
+        expect(
+          document.querySelector(".secondary-navigation-viewport"),
+        ).toHaveAttribute("data-open", "true"),
+      );
+      expect(
+        document.querySelector(".secondary-navigation-viewport"),
+      ).not.toHaveAttribute("inert");
+      expect(screen.getByTestId("chat-list-toggle")).toBe(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
     } finally {
+      delete desktop.lingerDesktop;
+    }
+  });
+
+  it("expands from a pre-collapsed desktop state and handles rapid toggling without losing focus or getting stuck inert", async () => {
+    const desktop = window as { lingerDesktop?: unknown };
+    desktop.lingerDesktop = {};
+    const fixture = await navigationFixture();
+    const storageKey = `linger:desktop-list-collapsed:chats:${fixture.tenant.id}`;
+    localStorage.setItem(storageKey, "1");
+    try {
+      renderNavigation(fixture, new QueryClient());
+
+      const toggle = screen.getByTestId("chat-list-toggle");
+      expect(toggle).toHaveAccessibleName("Show Chat list");
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(
+        screen.queryByRole("navigation", { name: "Room navigation" }),
+      ).toBeNull();
+
+      toggle.focus();
+      fireEvent.click(toggle);
+
+      expect(localStorage.getItem(storageKey)).toBeNull();
+      expect(toggle).toHaveAccessibleName("Hide Chat list");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(document.activeElement).toBe(toggle);
+      expect(
+        await screen.findByRole("navigation", { name: "Room navigation" }),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(
+          document.querySelector(".secondary-navigation-viewport"),
+        ).toHaveAttribute("data-open", "true"),
+      );
+      expect(
+        document.querySelector(".secondary-navigation-viewport"),
+      ).not.toHaveAttribute("inert");
+
+      // Rapid collapse -> expand -> collapse -> expand keeps state and focus aligned.
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTestId("chat-list-toggle")).toBe(toggle);
+      expect(document.activeElement).toBe(toggle);
+      await waitFor(() =>
+        expect(
+          document.querySelector(".secondary-navigation-viewport"),
+        ).toHaveAttribute("data-open", "true"),
+      );
+      expect(
+        document.querySelector(".secondary-navigation-viewport"),
+      ).not.toHaveAttribute("inert");
+    } finally {
+      localStorage.removeItem(storageKey);
       delete desktop.lingerDesktop;
     }
   });
@@ -415,11 +526,9 @@ describe("Room navigation", () => {
       "Live Studio",
       "Connectors",
     ]) {
-      expect(
-        screen
-          .getByRole("link", { name: label })
-          .querySelector("svg.room-rail-glyph"),
-      ).not.toBeNull();
+      const link = screen.getByRole("link", { name: label });
+      expect(link).toHaveAttribute("title", label);
+      expect(link.querySelector("svg.room-rail-glyph")).not.toBeNull();
     }
   });
 

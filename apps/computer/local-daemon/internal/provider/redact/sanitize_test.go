@@ -108,3 +108,39 @@ func TestSensitiveFieldMasksTheEntireValue(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayKeysAndCapabilityPrefixURLRedaction(t *testing.T) {
+	capHex := strings.Repeat("a1b2c3d4", 8) // 64 hex chars (32 bytes)
+	for _, tc := range []struct {
+		input, expected string
+	}{
+		{`{"gateway_key":"gw-secret-value","magpie_key":"mp-secret-value"}`, `{"gateway_key":"[REDACTED]","magpie_key":"[REDACTED]"}`},
+		{`CUSTOM_GATEWAY_KEY=secret123 custom-magpie-key=secret456 ok=1`, `CUSTOM_GATEWAY_KEY=[REDACTED] custom-magpie-key=[REDACTED] ok=1`},
+		{"http://127.0.0.1:54321/p/" + capHex + "/v1/chat/completions", "http://127.0.0.1:54321/p/[REDACTED]/v1/chat/completions"},
+		{"ANTHROPIC_BASE_URL=http://127.0.0.1:54321/p/" + capHex, "ANTHROPIC_BASE_URL=http://127.0.0.1:54321/p/[REDACTED]"},
+		{"error dialing /p/" + strings.Repeat("ef", 16) + "/v1/messages?x=1", "error dialing /p/[REDACTED]/v1/messages?x=1"},
+		// Benign short numeric/word segments stay readable.
+		{"https://example.test/p/12345/home", "https://example.test/p/12345/home"},
+		{"/p/shorthex/v1/models", "/p/shorthex/v1/models"},
+	} {
+		got := Text(tc.input)
+		if got != tc.expected {
+			t.Errorf("Text(%q) = %q, want %q", tc.input, got, tc.expected)
+		}
+		if Text(got) != got {
+			t.Errorf("not idempotent: %q -> %q", got, Text(got))
+		}
+	}
+
+	mapped := InputMap(map[string]any{
+		"gateway_key": "secret-gw",
+		"magpie_key":  "secret-mp",
+		"url":         "http://127.0.0.1:54321/p/" + capHex + "/v1",
+	})
+	if mapped["gateway_key"] != hidden || mapped["magpie_key"] != hidden {
+		t.Fatalf("gateway/magpie key survived InputMap: %+v", mapped)
+	}
+	if strings.Contains(mapped["url"].(string), capHex) {
+		t.Fatalf("capability prefix token survived InputMap: %+v", mapped)
+	}
+}

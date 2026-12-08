@@ -13,7 +13,7 @@ import {
 } from "./voice-speech-copy";
 
 export interface ModelLicenseDialogProps {
-  readonly license: string;
+  readonly license: string | null | undefined;
   readonly licenseUrl?: string | null;
   readonly modelName: string;
   readonly modelId?: string;

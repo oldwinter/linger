@@ -6,7 +6,7 @@ import {
 } from "./context-ref.js";
 import type { AgentLogger } from "../observability/agent-log.js";
 
-export const RESTART_RESTORE_CONCURRENCY = 4;
+export const RESTART_RESTORE_CONCURRENCY = 20;
 export const RESTART_RESTORE_RETRY_DELAY_MS = 5_000;
 /** TeamHub's recently-used window: a Context parked longer is no longer recent. */
 export const RESTART_RESTORE_WINDOW_MS = 24 * 60 * 60 * 1000;

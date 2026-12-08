@@ -1,8 +1,13 @@
 /* Lazy-loaded Live Studio styles. Uses Town Light/Dark semantic tokens only. */
 
 .live-studio-floor {
+  --studio-lane-live: hsl(var(--town-info));
+  --studio-lane-live-glow: hsl(var(--town-info) / 0.24);
+  --studio-lane-protocol: hsl(var(--town-muted-foreground) / 0.45);
+  --studio-lane-protocol-active: hsl(var(--town-foreground) / 0.52);
+
   position: relative;
-  overflow: hidden;
+  overflow: visible;
   border-radius: var(--radius-2xl);
   border: 1px solid var(--app-border);
   background-color: var(--app-surface);
@@ -61,7 +66,60 @@
     );
 }
 
-/* Desk workstation card */
+/* Tri-state handoff lane mode toggle (>= 36x36px touch target, native semantic tokens) */
+.live-studio-lane-toggle {
+  display: inline-flex;
+  min-height: 36px;
+  min-width: 36px;
+  align-items: center;
+  gap: 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--app-card-info-border);
+  background: var(--app-card-info-surface);
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--app-card-info-text);
+  cursor: pointer;
+  transition:
+    background-color 180ms var(--ease-town),
+    border-color 180ms var(--ease-town),
+    color 180ms var(--ease-town);
+}
+
+.live-studio-lane-toggle:hover {
+  background: var(--app-mention-surface);
+  border-color: var(--app-info);
+}
+
+.live-studio-lane-toggle:focus-visible {
+  outline: 2px solid var(--app-ring);
+  outline-offset: 2px;
+}
+
+.live-studio-lane-toggle[data-lane-mode="xray"] {
+  border-color: var(--app-status-warning-border);
+  background: var(--app-status-warning-surface);
+  color: var(--app-status-warning-text);
+}
+
+.live-studio-lane-toggle[data-lane-mode="xray"]:hover {
+  border-color: hsl(var(--town-warning) / 0.55);
+}
+
+.live-studio-lane-toggle[data-lane-mode="hidden"] {
+  border-color: var(--app-border);
+  background: var(--app-surface-soft);
+  color: var(--app-muted);
+}
+
+.live-studio-lane-toggle[data-lane-mode="hidden"]:hover {
+  border-color: var(--app-border-strong);
+  background: var(--app-hover);
+  color: var(--app-ink);
+}
+
+/* Native workstation card */
 .live-studio-desk {
   position: relative;
   border-radius: var(--radius-xl);
@@ -69,6 +127,8 @@
   background: var(--app-surface);
   box-shadow: var(--town-shadow-sm);
   transition:
+    opacity 200ms var(--ease-town),
+    filter 200ms var(--ease-town),
     transform 220ms var(--ease-town),
     border-color 220ms var(--ease-town),
     box-shadow 220ms var(--ease-town),
@@ -103,6 +163,57 @@
 
 .live-studio-desk[data-state="done"] {
   border-color: var(--app-status-success-border);
+}
+
+/* Spotlight causal dim/highlight on hover or keyboard focus */
+.live-studio-desk[data-spotlight="dimmed"] {
+  opacity: 0.42;
+  filter: saturate(0.72);
+}
+
+.live-studio-desk[data-spotlight="active"] {
+  border-color: var(--app-info);
+  box-shadow:
+    var(--town-shadow-md),
+    0 0 0 1px hsl(var(--town-info) / 0.28);
+}
+
+.live-studio-desk[data-spotlight="connected"] {
+  border-color: var(--app-card-info-border);
+  box-shadow:
+    var(--town-shadow-md),
+    0 0 0 1px hsl(var(--town-info) / 0.18);
+}
+
+/* Color-blind-safe spotlight direction badges (Out -> / In <- / Both <->) */
+.live-studio-role-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.live-studio-role-badge[data-role="out"] {
+  border: 1px solid var(--app-card-info-border);
+  background: var(--app-mention-surface);
+  color: var(--app-card-info-text);
+}
+
+.live-studio-role-badge[data-role="in"] {
+  border: 1px solid var(--app-status-success-border);
+  background: var(--app-status-success-surface);
+  color: var(--app-status-success-text);
+}
+
+.live-studio-role-badge[data-role="both"] {
+  border: 1px solid var(--app-status-warning-border);
+  background: var(--app-status-warning-surface);
+  color: var(--app-status-warning-text);
 }
 
 /* Single non-looping "!" graphic pop on entering working */
@@ -277,40 +388,6 @@
   }
 }
 
-/* Flying paper-plane handoff SVG arcs */
-.live-studio-handoff-path {
-  fill: none;
-  stroke: hsl(var(--town-info) / 0.42);
-  stroke-width: 1.5;
-  stroke-dasharray: 5 5;
-  animation: live-studio-handoff-dash 1.8s linear infinite;
-}
-
-.live-studio-handoff-path[data-kind="protocol"] {
-  stroke: hsl(var(--town-muted-foreground) / 0.35);
-}
-
-@keyframes live-studio-handoff-dash {
-  to {
-    stroke-dashoffset: -20;
-  }
-}
-
-.live-studio-paper-plane {
-  fill: var(--app-info);
-  animation: live-studio-plane-pulse 1.8s ease-in-out infinite;
-}
-
-@keyframes live-studio-plane-pulse {
-  0%,
-  100% {
-    opacity: 0.72;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
 /* Context compaction robot vacuum */
 .live-studio-vacuum-track {
   position: relative;
@@ -338,10 +415,285 @@
   }
 }
 
+/* Native-themed interactive handoff SVG overlay */
+.live-studio-handoff-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.live-studio-handoff-lane {
+  transition: opacity 200ms var(--ease-town);
+}
+
+.live-studio-handoff-glow {
+  fill: none;
+  stroke: var(--studio-lane-live-glow);
+  stroke-linecap: round;
+  filter: blur(2.5px);
+}
+
+.live-studio-handoff-core {
+  fill: none;
+  stroke: var(--studio-lane-live);
+  stroke-linecap: round;
+}
+
+.live-studio-handoff-core[data-kind="recent_handoff"] {
+  stroke-dasharray: 7 6;
+  animation: live-studio-handoff-dash 1.8s linear infinite;
+}
+
+.live-studio-handoff-core[data-kind="protocol"] {
+  stroke: var(--studio-lane-protocol);
+  stroke-dasharray: 4 5;
+}
+
+.live-studio-handoff-lane[data-prominent="true"]
+  .live-studio-handoff-core[data-kind="protocol"],
+.live-studio-handoff-core[data-kind="protocol"][data-selected="true"] {
+  stroke: var(--studio-lane-protocol-active);
+}
+
+@keyframes live-studio-handoff-dash {
+  to {
+    stroke-dashoffset: -26;
+  }
+}
+
+.live-studio-handoff-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.live-studio-handoff-arrow {
+  fill: var(--studio-lane-live);
+}
+
+.live-studio-handoff-arrow[data-kind="protocol"] {
+  fill: var(--studio-lane-protocol);
+}
+
+.live-studio-handoff-arrow[data-kind="protocol"][data-prominent="true"] {
+  fill: var(--studio-lane-protocol-active);
+}
+
+.live-studio-handoff-tail {
+  fill: var(--studio-lane-live);
+}
+
+.live-studio-paper-plane-wing {
+  fill: var(--studio-lane-live);
+  stroke: var(--app-surface);
+  stroke-width: 1.6;
+  paint-order: stroke;
+}
+
+.live-studio-paper-plane-fold {
+  stroke: var(--app-surface);
+  stroke-width: 1;
+}
+
+.live-studio-ripple-ring {
+  fill: none;
+  stroke: var(--studio-lane-live);
+  stroke-width: 1.8;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: live-studio-ripple-expand 2.4s ease-out infinite;
+}
+
+@keyframes live-studio-ripple-expand {
+  0%,
+  72% {
+    opacity: 0;
+    transform: scale(0.35);
+  }
+  78% {
+    opacity: 0.72;
+    transform: scale(0.65);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+/* Keyboard-focusable midpoint handle for each handoff lane (>= 36x36px touch target) */
+.live-studio-lane-midpoint-btn {
+  position: absolute;
+  z-index: 25;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--app-ink);
+  cursor: pointer;
+  transition:
+    opacity 180ms var(--ease-town),
+    transform 160ms var(--ease-town);
+}
+
+.live-studio-lane-midpoint-btn[data-dimmed="true"] {
+  opacity: 0.25;
+}
+
+.live-studio-lane-midpoint-btn:focus-visible {
+  outline: 2px solid var(--app-ring);
+  outline-offset: 0;
+}
+
+.live-studio-lane-midpoint-dot {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+  border: 2px solid var(--studio-lane-live);
+  background: var(--app-surface);
+  box-shadow: var(--town-shadow-sm);
+  transition:
+    transform 160ms var(--ease-town),
+    background-color 160ms var(--ease-town),
+    border-color 160ms var(--ease-town),
+    opacity 160ms var(--ease-town);
+}
+
+.live-studio-lane-midpoint-dot[data-kind="protocol"] {
+  width: 9px;
+  height: 9px;
+  border-color: var(--studio-lane-protocol-active);
+}
+
+.live-studio-lane-midpoint-dot[data-quiet="true"] {
+  opacity: 0.35;
+}
+
+.live-studio-lane-midpoint-btn:hover .live-studio-lane-midpoint-dot,
+.live-studio-lane-midpoint-btn:focus-visible .live-studio-lane-midpoint-dot,
+.live-studio-lane-midpoint-btn[aria-expanded="true"]
+  .live-studio-lane-midpoint-dot,
+.live-studio-lane-midpoint-dot[data-active="true"] {
+  opacity: 1;
+  transform: scale(1.25);
+  background: var(--studio-lane-live);
+  border-color: var(--app-surface);
+  box-shadow: var(--town-shadow-md);
+}
+
+/* Native-themed X-Ray compact inline lane tag */
+.live-studio-xray-tag {
+  pointer-events: none;
+  border-radius: 9999px;
+  border: 1px solid var(--app-border-strong);
+  background: color-mix(in srgb, var(--app-surface) 92%, transparent);
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--app-ink);
+  white-space: nowrap;
+  box-shadow: var(--town-shadow-sm);
+  backdrop-filter: blur(8px);
+}
+
+/* Native-themed Living Flight Pill (adaptive Town Light / Town Dark popover) */
+.live-studio-flight-pill {
+  position: absolute;
+  z-index: 35;
+  transform: translate(-50%, calc(-100% - 14px));
+  min-width: 196px;
+  max-width: min(272px, calc(100% - 24px));
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--app-border-strong);
+  background: color-mix(in srgb, var(--app-surface) 96%, transparent);
+  padding: 10px 12px;
+  color: var(--app-ink);
+  box-shadow: var(--town-shadow-xl);
+  backdrop-filter: blur(12px);
+}
+
+.live-studio-flight-pill[data-placement="below"] {
+  transform: translate(-50%, 16px);
+}
+
+.live-studio-flight-pill-badge {
+  border-radius: 9999px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface-soft);
+  padding: 1px 6px;
+  color: var(--app-muted);
+}
+
+.live-studio-flight-pill-sub {
+  color: var(--app-muted);
+}
+
+.live-studio-flight-pill-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--app-card-info-border);
+  background: var(--app-card-info-surface);
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--app-card-info-text);
+  text-decoration: none;
+  transition: background-color 150ms var(--ease-town);
+}
+
+.live-studio-flight-pill-link:hover {
+  background: var(--app-mention-surface);
+}
+
+/* Timelapse 2.0 cinema frame viewport (retained for 2.0 timelapse engine) */
+.live-studio-timelapse-stage {
+  border-radius: var(--radius-xl);
+  border: 1px solid rgba(245, 184, 76, 0.18);
+  background: radial-gradient(
+    ellipse 90% 80% at 50% 0%,
+    #232839 0%,
+    #141722 75%
+  );
+  padding: 12px;
+  box-shadow: inset 0 1px 0 rgba(255, 245, 224, 0.08);
+}
+
+.live-studio-timelapse-canvas {
+  border-radius: 10px;
+  border: 1px solid rgba(248, 245, 238, 0.12);
+  box-shadow: 0 14px 32px -12px rgba(0, 0, 0, 0.65);
+}
+
 /* Hard CPU pause whenever document.visibilityState === "hidden" */
 .live-studio-root[data-paused="true"] *,
 .live-studio-root[data-paused="true"] .agent-avatar-tile[data-motion] > img {
   animation-play-state: paused !important;
+}
+
+@media (max-width: 640px) {
+  .live-studio-flight-pill {
+    max-width: 224px;
+    padding: 8px 10px;
+  }
+
+  .live-studio-xray-tag {
+    font-size: 9px;
+    padding: 1px 6px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -350,8 +702,8 @@
   .live-studio-patrol-actor,
   .live-studio-smoke-puff,
   .live-studio-confetti-dot,
-  .live-studio-handoff-path,
-  .live-studio-paper-plane,
+  .live-studio-handoff-core,
+  .live-studio-ripple-ring,
   .live-studio-vacuum-bot {
     animation: none !important;
   }

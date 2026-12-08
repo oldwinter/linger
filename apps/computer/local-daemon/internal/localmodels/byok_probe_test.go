@@ -729,8 +729,24 @@ func TestByokPathProxyGuardsHostOriginMethodAndUpstreamRedirects(t *testing.T) {
 	}
 	defer proxy.Close()
 
+	// Missing capability token is rejected without leaking the expected token.
+	respNoTok, err := http.Post(proxy.GatewayURL()+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noTokBody, _ := io.ReadAll(respNoTok.Body)
+	_ = respNoTok.Body.Close()
+	if respNoTok.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", respNoTok.StatusCode)
+	}
+	if strings.Contains(string(noTokBody), proxy.capabilityToken) {
+		t.Fatalf("401 response echoed capability token")
+	}
+
+	piChatURL := proxy.PiBaseURL("openai-chat") + "/chat/completions"
+
 	// Non-loopback Host header (DNS rebinding) is rejected.
-	reqBadHost, _ := http.NewRequest(http.MethodPost, proxy.GatewayURL()+"/v1/chat/completions", nil)
+	reqBadHost, _ := http.NewRequest(http.MethodPost, piChatURL, nil)
 	reqBadHost.Host = "evil.example.com"
 	respBadHost, err := http.DefaultClient.Do(reqBadHost)
 	if err != nil {
@@ -742,7 +758,7 @@ func TestByokPathProxyGuardsHostOriginMethodAndUpstreamRedirects(t *testing.T) {
 	}
 
 	// Browser Origin header is rejected.
-	reqOrigin, _ := http.NewRequest(http.MethodPost, proxy.GatewayURL()+"/v1/chat/completions", nil)
+	reqOrigin, _ := http.NewRequest(http.MethodPost, piChatURL, nil)
 	reqOrigin.Header.Set("Origin", "https://evil.example.com")
 	respOrigin, err := http.DefaultClient.Do(reqOrigin)
 	if err != nil {
@@ -754,7 +770,7 @@ func TestByokPathProxyGuardsHostOriginMethodAndUpstreamRedirects(t *testing.T) {
 	}
 
 	// Disallowed HTTP method is rejected.
-	reqDelete, _ := http.NewRequest(http.MethodDelete, proxy.GatewayURL()+"/v1/chat/completions", nil)
+	reqDelete, _ := http.NewRequest(http.MethodDelete, piChatURL, nil)
 	respDelete, err := http.DefaultClient.Do(reqDelete)
 	if err != nil {
 		t.Fatal(err)
@@ -766,7 +782,7 @@ func TestByokPathProxyGuardsHostOriginMethodAndUpstreamRedirects(t *testing.T) {
 
 	// Upstream 3xx redirect is blocked with 502 instead of forwarded to Pi.
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	respRedirect, err := client.Post(proxy.GatewayURL()+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	respRedirect, err := client.Post(piChatURL, "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}

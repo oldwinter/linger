@@ -52,7 +52,6 @@ func (f *fakeMcpContextService) Authorize(ctx context.Context, token, toolName s
 }
 
 func TestMcpInternalOperationsUseOperationSpecificCredentials(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	service := &fakeMcpContextService{
 		resolve: func(_ context.Context, agentID string, ref mcpcontext.ContextRef) (mcpcontext.ResolveResult, error) {
 			if agentID != "agent_demo" || ref != (mcpcontext.ContextRef{Kind: "meta", RoomID: "room_demo"}) {
@@ -116,7 +115,6 @@ func TestMcpInternalOperationsUseOperationSpecificCredentials(t *testing.T) {
 }
 
 func TestRetiredInternalBusinessAndPublisherEndpointsAreAbsent(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.TeamHubInternalToken = "agent-service-secret"
 	})}
@@ -146,7 +144,6 @@ func TestRetiredInternalBusinessAndPublisherEndpointsAreAbsent(t *testing.T) {
 }
 
 func TestMcpInternalOperationsRejectDuplicateAuthorizationHeaders(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	service := &fakeMcpContextService{
 		resolve: func(context.Context, string, mcpcontext.ContextRef) (mcpcontext.ResolveResult, error) {
 			t.Fatal("resolve was invoked after duplicate Authorization headers")

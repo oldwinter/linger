@@ -27,6 +27,12 @@ const piCatalogFileName = "pi-catalog.json"
 // piCatalogTempPrefix names the files a write renames into place.
 const piCatalogTempPrefix = ".pi-catalog-"
 
+// DefaultLocalPiCatalogReserve caps how many slots local library models
+// (prioritizing loaded and oMLX models) can reclaim from trailing non-default
+// external gateway (extgw-magpie/*) entries so large gateway catalogs never
+// evict direct local oMLX models at provider.MaxRuntimeModels.
+const DefaultLocalPiCatalogReserve = 20
+
 type piCatalogFile struct {
 	Schema string                           `json:"schema"`
 	Models map[string]provider.RuntimeModel `json:"models"`
@@ -46,6 +52,10 @@ type piCatalogFile struct {
 type PiCatalog struct {
 	path string
 	mu   sync.Mutex
+	// lastPersonal caches non-local, non-BYOK models last observed when Pi
+	// probed the user's personal agent directory, so switching to local mode
+	// preserves OAuth/env-key models even without a personal models.json.
+	lastPersonal []provider.RuntimeModel
 	// libraryOnly is whether the last merge reported Pi ready only because
 	// library models filled its empty catalog.
 	libraryOnly atomic.Bool
@@ -101,7 +111,28 @@ func (c *PiCatalog) LibraryOnly() bool {
 // coexist alongside any saved BYOK or subscription runtime. A Pi that reports
 // authentication_required only because its own catalog was empty is ready once
 // library models fill it.
-func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlayState, snapshot *wire.LocalModelsSnapshot) []provider.RuntimeDiagnostic {
+func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, source *OverlayState, snapshot *wire.LocalModelsSnapshot) []provider.RuntimeDiagnostic {
+	return c.MergeWithContext(diagnostics, source, snapshot, "", nil, false)
+}
+
+// MergeWithContext extends Merge with the localmodels state directory, the
+// un-overlaid base environment, and whether Pi discovery ran against the
+// Daemon-managed pi-home profile.
+//   - When managedProbe is false (Pi probed the user's personal ~/.pi/agent),
+//     it supplements active models materialized in pi-home/.pi/agent/models.json
+//     (loaded localmodels-lib-* entries with full reasoning effort metadata,
+//     plus active localmodels-byok/* entries) and records Pi's personal models.
+//   - When managedProbe is true in non-BYOK modes (for example mode=local), it
+//     also appends the user's personal Pi models as non-default entries so
+//     existing remote Pi Agents remain offered alongside the loaded local model.
+func (c *PiCatalog) MergeWithContext(
+	diagnostics []provider.RuntimeDiagnostic,
+	source *OverlayState,
+	snapshot *wire.LocalModelsSnapshot,
+	stateDir string,
+	baseEnv map[string]string,
+	managedProbe bool,
+) []provider.RuntimeDiagnostic {
 	if c == nil {
 		return diagnostics
 	}
@@ -115,9 +146,32 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlaySt
 		c.libraryOnly.Store(false)
 		return diagnostics
 	}
+	var managedLocal []provider.RuntimeModel
+	var managedByok []provider.RuntimeModel
+	if !managedProbe {
+		c.recordPersonalModels(pi)
+		if stateDir != "" {
+			for _, model := range ManagedPiCatalogModels(stateDir, source) {
+				if IsByokRuntimeModel(model.ID) {
+					managedByok = append(managedByok, model)
+				} else if IsLocalRuntimeModel(model.ID) {
+					managedLocal = append(managedLocal, model)
+				}
+			}
+		}
+	}
+	effectiveListed := pi.Models
+	if len(managedLocal) > 0 {
+		effectiveListed = slices.Clone(pi.Models)
+		for _, candidate := range managedLocal {
+			if !slices.ContainsFunc(effectiveListed, func(model provider.RuntimeModel) bool { return sameLocalPiModel(model.ID, candidate.ID) }) {
+				effectiveListed = append(effectiveListed, candidate)
+			}
+		}
+	}
 	var library []provider.RuntimeModel
 	if snapshot != nil && snapshot.Available {
-		remembered := c.remember(pi.Models, snapshot.Models)
+		remembered := c.remember(effectiveListed, snapshot.Models)
 		for _, row := range snapshot.Models {
 			if !InPiCatalog(row) {
 				continue
@@ -149,6 +203,11 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlaySt
 		for _, id := range ids {
 			library = append(library, remembered[id])
 		}
+		for _, candidate := range managedLocal {
+			if !slices.ContainsFunc(library, func(model provider.RuntimeModel) bool { return sameLocalPiModel(model.ID, candidate.ID) }) {
+				library = append(library, candidate)
+			}
+		}
 	}
 	models := slices.Clone(pi.Models)
 	updatedModels := false
@@ -172,8 +231,108 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlaySt
 			}
 		}
 	}
+	hasExternalGateway := slices.ContainsFunc(models, func(model provider.RuntimeModel) bool {
+		return IsExternalGatewayRuntimeModel(model.ID)
+	})
+	if hasExternalGateway && len(library) > 1 {
+		loadedByID := make(map[string]bool)
+		omlxByID := make(map[string]bool)
+		if snapshot != nil && snapshot.Available {
+			for _, row := range snapshot.Models {
+				if row.State == "loaded" {
+					loadedByID[NormalizeLocalPiModel(row.PiModel)] = true
+				}
+				if strings.EqualFold(row.Engine, EngineOMLX) || strings.EqualFold(row.Engine, EngineMLX) {
+					omlxByID[NormalizeLocalPiModel(row.PiModel)] = true
+				}
+			}
+		}
+		priorityOf := func(id string) int {
+			norm := NormalizeLocalPiModel(id)
+			isLoaded := loadedByID[norm]
+			isOMLX := omlxByID[norm] || strings.HasPrefix(strings.ToLower(norm), "localmodels-lib-omlx-") || strings.HasPrefix(strings.ToLower(norm), "localmodels-lib-mlx-")
+			switch {
+			case isLoaded && isOMLX:
+				return 0
+			case isLoaded:
+				return 1
+			case isOMLX:
+				return 2
+			default:
+				return 3
+			}
+		}
+		slices.SortStableFunc(library, func(a, b provider.RuntimeModel) int {
+			return priorityOf(a.ID) - priorityOf(b.ID)
+		})
+	}
+
+	var pendingLocal []provider.RuntimeModel
 	dropped := 0
 	for _, entry := range library {
+		if entry.ID == "" || len([]rune(entry.ID)) > provider.MaxRuntimeModelTextRunes ||
+			slices.ContainsFunc(models, func(model provider.RuntimeModel) bool { return sameLocalPiModel(model.ID, entry.ID) }) {
+			continue
+		}
+		if entry.Label == "" {
+			entry.Label = entry.ID
+		}
+		entry.Label = provider.ClipRuntimeModelLabel(entry.Label)
+		entry.IsDefault = false
+		if entry.AllowedReasoningEffort == nil {
+			entry.AllowedReasoningEffort = []string{}
+		}
+		if !provider.ValidRuntimeModel(entry) {
+			continue
+		}
+		if hasExternalGateway {
+			pendingLocal = append(pendingLocal, entry)
+			continue
+		}
+		if len(models) >= provider.MaxRuntimeModels {
+			dropped++
+			continue
+		}
+		models = append(models, entry)
+	}
+	if hasExternalGateway && len(pendingLocal) > 0 {
+		existingLocal := 0
+		for _, m := range models {
+			if IsLocalRuntimeModel(m.ID) {
+				existingLocal++
+			}
+		}
+		reserveRemaining := max(0, DefaultLocalPiCatalogReserve-existingLocal)
+		for _, entry := range pendingLocal {
+			if len(models) < provider.MaxRuntimeModels {
+				models = insertLocalBeforeExternalGateway(models, entry)
+				if reserveRemaining > 0 {
+					reserveRemaining--
+				}
+				continue
+			}
+			if reserveRemaining > 0 {
+				if trimIdx := lastEvictableExternalGatewayIndex(models); trimIdx >= 0 {
+					models = append(models[:trimIdx], models[trimIdx+1:]...)
+					models = insertLocalBeforeExternalGateway(models, entry)
+					reserveRemaining--
+					updatedModels = true
+					continue
+				}
+			}
+			dropped++
+		}
+	}
+	supplementary := make([]provider.RuntimeModel, 0, len(managedByok))
+	supplementary = append(supplementary, managedByok...)
+	if managedProbe && (source == nil || source.Mode != "byok") {
+		personal := PersonalPiCatalogModels(baseEnv, stateDir)
+		if len(personal) == 0 {
+			personal = c.personalModelsSnapshot()
+		}
+		supplementary = append(supplementary, personal...)
+	}
+	for _, entry := range supplementary {
 		if entry.ID == "" || len([]rune(entry.ID)) > provider.MaxRuntimeModelTextRunes ||
 			slices.ContainsFunc(models, func(model provider.RuntimeModel) bool { return sameLocalPiModel(model.ID, entry.ID) }) {
 			continue
@@ -217,6 +376,68 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, _ *OverlaySt
 	return shaped
 }
 
+func insertLocalBeforeExternalGateway(models []provider.RuntimeModel, entry provider.RuntimeModel) []provider.RuntimeModel {
+	firstGW := slices.IndexFunc(models, func(m provider.RuntimeModel) bool {
+		return IsExternalGatewayRuntimeModel(m.ID) && !m.IsDefault
+	})
+	if firstGW < 0 {
+		return append(models, entry)
+	}
+	models = append(models, provider.RuntimeModel{})
+	copy(models[firstGW+1:], models[firstGW:])
+	models[firstGW] = entry
+	return models
+}
+
+func lastEvictableExternalGatewayIndex(models []provider.RuntimeModel) int {
+	for i := len(models) - 1; i >= 0; i-- {
+		if IsExternalGatewayRuntimeModel(models[i].ID) && !models[i].IsDefault {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *PiCatalog) recordPersonalModels(pi provider.RuntimeDiagnostic) {
+	if pi.Status == "authentication_required" && len(pi.Models) == 0 {
+		c.mu.Lock()
+		c.lastPersonal = nil
+		c.mu.Unlock()
+		return
+	}
+	if pi.Status != "ready" {
+		return
+	}
+	personal := make([]provider.RuntimeModel, 0, len(pi.Models))
+	for _, model := range pi.Models {
+		if IsLocalRuntimeModel(model.ID) || IsByokRuntimeModel(model.ID) || IsExternalGatewayRuntimeModel(model.ID) {
+			continue
+		}
+		copied := model
+		copied.IsDefault = false
+		copied.AllowedReasoningEffort = slices.Clone(model.AllowedReasoningEffort)
+		personal = append(personal, copied)
+	}
+	c.mu.Lock()
+	c.lastPersonal = personal
+	c.mu.Unlock()
+}
+
+func (c *PiCatalog) personalModelsSnapshot() []provider.RuntimeModel {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.lastPersonal) == 0 {
+		return nil
+	}
+	out := make([]provider.RuntimeModel, len(c.lastPersonal))
+	for i, model := range c.lastPersonal {
+		copied := model
+		copied.AllowedReasoningEffort = slices.Clone(model.AllowedReasoningEffort)
+		out[i] = copied
+	}
+	return out
+}
+
 func clampContextWindowTokens(tokens uint64) int {
 	if tokens == 0 {
 		return 0
@@ -252,31 +473,44 @@ func (c *PiCatalog) remember(listed []provider.RuntimeModel, rows []wire.LocalMo
 	defer c.mu.Unlock()
 	remembered := c.read()
 	library := make(map[string]bool)
+	normToRowID := make(map[string]string)
 	for _, row := range rows {
 		if InPiCatalog(row) {
 			library[row.PiModel] = true
+			if norm := NormalizeLocalPiModel(row.PiModel); norm != "" && norm != row.PiModel {
+				normToRowID[norm] = row.PiModel
+			}
 		}
 	}
 	changed := false
+	removed := make([]string, 0)
 	for id := range remembered {
 		if !library[id] {
 			delete(remembered, id)
+			removed = append(removed, id)
 			changed = true
 		}
 	}
+	slices.Sort(removed)
 	for _, model := range listed {
-		if !library[model.ID] {
-			continue
+		targetID := model.ID
+		if !library[targetID] {
+			mapped, ok := normToRowID[NormalizeLocalPiModel(model.ID)]
+			if !ok {
+				continue
+			}
+			targetID = mapped
+			model.ID = mapped
 		}
 		model.IsDefault = false
-		if previous, ok := remembered[model.ID]; ok && sameRuntimeModel(previous, model) {
+		if previous, ok := remembered[targetID]; ok && sameRuntimeModel(previous, model) {
 			continue
 		}
-		remembered[model.ID] = model
+		remembered[targetID] = model
 		changed = true
 	}
 	if changed {
-		c.write(remembered)
+		c.write(remembered, removed)
 	}
 	return remembered
 }
@@ -326,7 +560,7 @@ func (c *PiCatalog) read() map[string]provider.RuntimeModel {
 
 // write replaces the file whole, so a crash leaves the old entries or the
 // new ones. The caller holds mu.
-func (c *PiCatalog) write(models map[string]provider.RuntimeModel) {
+func (c *PiCatalog) write(models map[string]provider.RuntimeModel, removed []string) {
 	directory := filepath.Dir(c.path)
 	err := func() error {
 		encoded, err := json.Marshal(piCatalogFile{Schema: piCatalogSchema, Models: models})
@@ -362,6 +596,20 @@ func (c *PiCatalog) write(models map[string]provider.RuntimeModel) {
 		slog.Warn("local_models.pi_catalog_write_failed", "error", err)
 		return
 	}
+	ids := make([]string, 0, len(models))
+	for id := range models {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	if removed == nil {
+		removed = []string{}
+	}
+	slog.Info("local_models.catalog_written",
+		"source", "pi",
+		"models", len(ids),
+		"ids", ids,
+		"removed", removed,
+	)
 	// The rename is durable only once the directory is; Windows cannot
 	// sync a directory, and the file itself is already synced.
 	if handle, err := os.Open(directory); err == nil {

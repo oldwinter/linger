@@ -11,6 +11,7 @@ export type LibraryRouteKey =
   | "remembered"
   | "introduction"
   | "life"
+  | "life-alchemy"
   | "changed"
   | "carry-decision"
   | "up-next"
@@ -20,6 +21,7 @@ export type LibraryRouteKey =
   | "meeting-reminders"
   | "day-shape"
   | "meeting-story"
+  | "pinned-cards"
   | "week";
 
 export async function loadLibraryRoute(
@@ -76,6 +78,11 @@ export async function loadLibraryRoute(
       return {
         Component: (await import("@/features/wiki/life-page")).LifePage,
       };
+    case "life-alchemy":
+      return {
+        Component: (await import("@/features/life-alchemy/life-alchemy-page"))
+          .LifeAlchemyPage,
+      };
     case "changed":
       return {
         Component: (await import("@/features/library/library-week-page"))
@@ -118,6 +125,12 @@ export async function loadLibraryRoute(
       return {
         Component: (await import("@/features/memory/meeting-story-page"))
           .MeetingStoryPage,
+      };
+    case "pinned-cards":
+      return {
+        Component: (
+          await import("@/features/pinned-widgets/pinned-widgets-page")
+        ).PinnedWidgetsPage,
       };
     case "week":
       return {

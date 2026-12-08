@@ -559,6 +559,7 @@ WHERE reminder.id=$1::text
   AND reminder.enabled
   AND reminder.next_run_at=$2::timestamptz
   AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL
 `
 
 type GetDueRoomReminderOccurrenceParams struct {
@@ -859,6 +860,7 @@ JOIN rooms room
   ON room.id = reminder.room_id
  AND room.tenant_id = reminder.tenant_id
  AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE reminder.tenant_id = $1::text
   AND reminder.cadence_kind = 'once_wait'
   AND reminder.enabled
@@ -927,6 +929,77 @@ func (q *Queries) ListActiveQuotaResetOnceWaitReminders(ctx context.Context, arg
 	return items, nil
 }
 
+const listEnabledRoomRemindersForRestore = `-- name: ListEnabledRoomRemindersForRestore :many
+SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
+FROM room_reminders
+WHERE room_id=$1::text
+  AND tenant_id=$2::text
+  AND enabled
+ORDER BY id
+FOR UPDATE
+`
+
+type ListEnabledRoomRemindersForRestoreParams struct {
+	RoomID   string `json:"room_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+// Locks enabled Routines in a Room being restored so past-due occurrences can
+// advance cleanly before the Room becomes active again.
+func (q *Queries) ListEnabledRoomRemindersForRestore(ctx context.Context, arg ListEnabledRoomRemindersForRestoreParams) ([]RoomReminder, error) {
+	rows, err := q.db.Query(ctx, listEnabledRoomRemindersForRestore, arg.RoomID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RoomReminder{}
+	for rows.Next() {
+		var i RoomReminder
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.CreatedByActorID,
+			&i.Instruction,
+			&i.MentionActorID,
+			&i.CadenceKind,
+			&i.Timezone,
+			&i.Hour,
+			&i.Minute,
+			&i.Enabled,
+			&i.NextRunAt,
+			&i.Revision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Name,
+			&i.Weekdays,
+			&i.TemplateAgentActorID,
+			&i.TemplateRoutineKey,
+			&i.Trigger,
+			&i.RunAt,
+			&i.TrackingItemID,
+			&i.TrackingPurpose,
+			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMatchingOnceWaitReminders = `-- name: ListMatchingOnceWaitReminders :many
 SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail
 FROM room_reminders reminder
@@ -934,6 +1007,7 @@ JOIN rooms room
   ON room.id = reminder.room_id
  AND room.tenant_id = reminder.tenant_id
  AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE reminder.tenant_id = $1::text
   AND reminder.cadence_kind = 'once_wait'
   AND reminder.enabled
@@ -1024,6 +1098,7 @@ JOIN rooms room ON room.id=reminder.room_id AND room.tenant_id=reminder.tenant_i
 WHERE reminder.enabled
   AND reminder.next_run_at<clock_timestamp()-interval '2 minutes'
   AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL
 ORDER BY reminder.next_run_at, reminder.id
 `
 
@@ -1140,6 +1215,7 @@ JOIN rooms room
   ON room.id = reminder.room_id
  AND room.tenant_id = reminder.tenant_id
  AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
 WHERE reminder.id = $1::text
   AND reminder.tenant_id = $2::text
   AND reminder.cadence_kind = 'once_wait'
@@ -1270,6 +1346,7 @@ WHERE reminder.id=$1::text
   AND reminder.enabled
   AND reminder.next_run_at=$2::timestamptz
   AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL
 FOR UPDATE OF reminder
 `
 
@@ -1278,8 +1355,9 @@ type LockDueRoomReminderOccurrenceParams struct {
 	DueAt pgtype.Timestamptz `json:"due_at"`
 }
 
-// Locks one scheduled occurrence. An edited, paused, deleted, or already advanced
-// Reminder has no row at this due time, so its stale job does nothing.
+// Locks one scheduled occurrence. An edited, paused, deleted, archived, or
+// already advanced Reminder has no row at this due time, so its stale job does
+// nothing.
 func (q *Queries) LockDueRoomReminderOccurrence(ctx context.Context, arg LockDueRoomReminderOccurrenceParams) (RoomReminder, error) {
 	row := q.db.QueryRow(ctx, lockDueRoomReminderOccurrence, arg.ID, arg.DueAt)
 	var i RoomReminder
@@ -1530,7 +1608,8 @@ func (q *Queries) RescheduleOnceWaitReminder(ctx context.Context, arg Reschedule
 }
 
 const resolveReminderAgentRoomAuthority = `-- name: ResolveReminderAgentRoomAuthority :one
-SELECT room.tenant_id, caller.id AS actor_id, membership.role
+SELECT room.tenant_id, caller.id AS actor_id, membership.role,
+       (room.archived_at IS NOT NULL)::boolean AS room_archived
 FROM rooms room
 JOIN actors caller
   ON caller.tenant_id=room.tenant_id
@@ -1557,20 +1636,27 @@ type ResolveReminderAgentRoomAuthorityParams struct {
 }
 
 type ResolveReminderAgentRoomAuthorityRow struct {
-	TenantID string `json:"tenant_id"`
-	ActorID  string `json:"actor_id"`
-	Role     string `json:"role"`
+	TenantID     string `json:"tenant_id"`
+	ActorID      string `json:"actor_id"`
+	Role         string `json:"role"`
+	RoomArchived bool   `json:"room_archived"`
 }
 
 func (q *Queries) ResolveReminderAgentRoomAuthority(ctx context.Context, arg ResolveReminderAgentRoomAuthorityParams) (ResolveReminderAgentRoomAuthorityRow, error) {
 	row := q.db.QueryRow(ctx, resolveReminderAgentRoomAuthority, arg.ActorID, arg.AgentManagementID, arg.RoomID)
 	var i ResolveReminderAgentRoomAuthorityRow
-	err := row.Scan(&i.TenantID, &i.ActorID, &i.Role)
+	err := row.Scan(
+		&i.TenantID,
+		&i.ActorID,
+		&i.Role,
+		&i.RoomArchived,
+	)
 	return i, err
 }
 
 const resolveReminderHumanRoomAuthority = `-- name: ResolveReminderHumanRoomAuthority :one
-SELECT room.tenant_id, caller.id AS actor_id, membership.role
+SELECT room.tenant_id, caller.id AS actor_id, membership.role,
+       (room.archived_at IS NOT NULL)::boolean AS room_archived
 FROM rooms room
 JOIN actors caller
   ON caller.tenant_id=room.tenant_id
@@ -1591,15 +1677,21 @@ type ResolveReminderHumanRoomAuthorityParams struct {
 }
 
 type ResolveReminderHumanRoomAuthorityRow struct {
-	TenantID string `json:"tenant_id"`
-	ActorID  string `json:"actor_id"`
-	Role     string `json:"role"`
+	TenantID     string `json:"tenant_id"`
+	ActorID      string `json:"actor_id"`
+	Role         string `json:"role"`
+	RoomArchived bool   `json:"room_archived"`
 }
 
 func (q *Queries) ResolveReminderHumanRoomAuthority(ctx context.Context, arg ResolveReminderHumanRoomAuthorityParams) (ResolveReminderHumanRoomAuthorityRow, error) {
 	row := q.db.QueryRow(ctx, resolveReminderHumanRoomAuthority, arg.AccountID, arg.RoomID)
 	var i ResolveReminderHumanRoomAuthorityRow
-	err := row.Scan(&i.TenantID, &i.ActorID, &i.Role)
+	err := row.Scan(
+		&i.TenantID,
+		&i.ActorID,
+		&i.Role,
+		&i.RoomArchived,
+	)
 	return i, err
 }
 

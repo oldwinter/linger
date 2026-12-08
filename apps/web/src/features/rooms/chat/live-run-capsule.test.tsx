@@ -99,6 +99,7 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
     expect(await screen.findByText("Follow-up sent to Codex.")).toBeVisible();
     expect(onSendSteer).toHaveBeenCalledWith({
       body: "@Codex Focus on tests first",
+      deliveryMode: "steer",
       files: [],
       mentions: [
         {
@@ -169,6 +170,7 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
     ).toBeVisible();
     expect(onSendSteer).toHaveBeenLastCalledWith({
       body: "Keep it brief",
+      deliveryMode: "steer",
       files: [],
       mentions: [],
     });

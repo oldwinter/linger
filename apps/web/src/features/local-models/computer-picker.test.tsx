@@ -165,6 +165,12 @@ describe("ComputerPicker", () => {
     ).toEqual(["home-win-rtx4060ti", "lab-241-gpu1-4090d"]);
 
     fireEvent.keyDown(search, { key: "ArrowDown" });
+    // IME composition Enter must not commit the highlighted option prematurely.
+    fireEvent.keyDown(search, { isComposing: true, key: "Enter" });
+    fireEvent.keyDown(search, { key: "Enter", keyCode: 229 });
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.getByRole("listbox")).toBeInTheDocument();
+
     fireEvent.keyDown(search, { key: "Enter" });
     expect(onSelect).toHaveBeenCalledWith("comp-lab");
   });

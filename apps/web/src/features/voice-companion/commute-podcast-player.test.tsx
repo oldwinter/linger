@@ -747,4 +747,58 @@ describe("CommutePodcastPlayer", () => {
       "Keep this draft on error",
     );
   });
+
+  it("blocks barge-in Enter during IME composition and prevents duplicate rapid submits", async () => {
+    let resolveControl!: () => void;
+    const onControlPlayback = vi.fn(
+      (_id: string, cmd: { action: string }) =>
+        new Promise<undefined>((resolve) => {
+          if (cmd.action === "barge_in") {
+            resolveControl = () => resolve(undefined);
+          } else {
+            resolve(undefined);
+          }
+        }),
+    );
+
+    render(
+      <CommutePodcastPlayer
+        onControlPlayback={onControlPlayback}
+        onGenerateBriefing={vi.fn()}
+        session={sampleSession}
+      />,
+    );
+
+    // Speed buttons provide accessible touch targets and wrap cleanly.
+    const speedButton = screen.getByRole("button", { name: "1.25x" });
+    expect(speedButton.className).toContain("min-h-10");
+    expect(speedButton.className).toContain("sm:min-h-9");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Interrupt & Ask Another Me" }),
+    );
+    const askInput = screen.getByLabelText("Ask Another Me");
+    fireEvent.change(askInput, {
+      target: { value: "\u5e2e\u6211\u603b\u7ed3\u91cd\u70b9" },
+    });
+
+    // IME composition Enter (isComposing: true or keyCode: 229) must NOT submit.
+    fireEvent.keyDown(askInput, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(askInput, { key: "Enter", keyCode: 229 });
+    expect(onControlPlayback).not.toHaveBeenCalledWith(
+      "brief_101",
+      expect.objectContaining({ action: "barge_in" }),
+    );
+
+    // Rapid double Enter only dispatches one in-flight barge_in request.
+    fireEvent.keyDown(askInput, { key: "Enter" });
+    fireEvent.keyDown(askInput, { key: "Enter" });
+    const bargeInCalls = onControlPlayback.mock.calls.filter(
+      ([, cmd]) => cmd.action === "barge_in",
+    );
+    expect(bargeInCalls).toHaveLength(1);
+
+    resolveControl();
+    await waitFor(() => expect(askInput).toHaveValue(""));
+  });
 });

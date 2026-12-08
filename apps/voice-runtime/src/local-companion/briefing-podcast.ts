@@ -913,6 +913,7 @@ export class BriefingPodcastProducer {
           const synthesized = await this.#ttsAdapter.synthesize({
             text: chapter.text,
             voiceProfileId: voiceProfileId ?? undefined,
+            speakerRole: effectiveRole,
             referenceAudioPath,
             language: locale,
             signal: options.signal,

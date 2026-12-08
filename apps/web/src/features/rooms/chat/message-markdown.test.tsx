@@ -684,7 +684,7 @@ describe("Message Markdown", () => {
     ).toHaveAttribute("href", "https://example.com/review");
   });
 
-  it("opens an http link in the sidebar unless a modifier keeps the new tab", () => {
+  it("leaves plain external link clicks to native browser navigation and offers built-in preview via context menu", () => {
     const onOpenUrl = vi.fn();
     render(
       <MessageMarkdown
@@ -694,12 +694,24 @@ describe("Message Markdown", () => {
       />,
     );
     const link = screen.getByRole("link", { name: "Docs" });
-    fireEvent.click(link);
-    expect(onOpenUrl).toHaveBeenCalledWith("https://example.com/docs");
-    onOpenUrl.mockClear();
-    fireEvent.click(link, { metaKey: true });
-    fireEvent.click(link, { ctrlKey: true });
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+
+    const clickEvent = new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+    });
+    const notPrevented = link.dispatchEvent(clickEvent);
+    expect(notPrevented).toBe(true);
     expect(onOpenUrl).not.toHaveBeenCalled();
+
+    fireEvent.contextMenu(link, { clientX: 120, clientY: 160 });
+    const previewItem = screen.getByRole("menuitem", {
+      name: "Open in built-in preview",
+    });
+    fireEvent.click(previewItem);
+    expect(onOpenUrl).toHaveBeenCalledWith("https://example.com/docs");
+    expect(screen.queryByRole("menu", { name: "Link actions" })).toBeNull();
   });
 
   it("highlights fenced code blocks with language badge and line count", async () => {

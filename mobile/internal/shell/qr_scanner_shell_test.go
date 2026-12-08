@@ -29,10 +29,10 @@ type shellMockSession struct {
 	destroyed atomic.Int32
 }
 
-func (s *shellMockSession) View() ui.NativeWebView                 { return nil }
-func (s *shellMockSession) SetTorch(context.Context, bool) error   { return nil }
-func (s *shellMockSession) SetPaused(context.Context, bool) error  { return nil }
-func (s *shellMockSession) Destroy()                               { s.destroyed.Add(1) }
+func (s *shellMockSession) View() ui.NativeWebView                { return nil }
+func (s *shellMockSession) SetTorch(context.Context, bool) error  { return nil }
+func (s *shellMockSession) SetPaused(context.Context, bool) error { return nil }
+func (s *shellMockSession) Destroy()                              { s.destroyed.Add(1) }
 
 type shellMockBackend struct {
 	last atomic.Pointer[shellMockSession]

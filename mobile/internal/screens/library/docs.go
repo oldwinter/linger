@@ -64,6 +64,18 @@ func (s *Screen) viewDocsSegment(c *ui.Context) {
 					if upPhotoBtn.Clicked() {
 						s.triggerUploadPhoto()
 					}
+					if s.deps.OnOpenPinnedCards != nil {
+						pwLbl := i18n.T("pinned.open_wall_btn")
+						if s.deps.Store != nil {
+							if n := len(s.deps.Store.Snapshot().PinnedWidgets); n > 0 {
+								pwLbl = i18n.Tf("pinned.open_wall_count", map[string]any{"count": n})
+							}
+						}
+						pwBtn := components.CompactSecondaryButton(c, pwLbl, theme.IconPin, false)
+						if pwBtn.Clicked() {
+							s.deps.OnOpenPinnedCards("")
+						}
+					}
 				})
 
 				if s.uploadErr != "" {

@@ -126,13 +126,22 @@ export function computeActionCenterSummary({
     if (task.assignee_room_id) taskCoveredRoomIds.add(task.assignee_room_id);
   }
 
+  const archivedRoomIds = new Set<string>();
+  for (const room of rooms) {
+    if (room.archived_at) archivedRoomIds.add(room.id);
+  }
+  const activeRooms = rooms.filter(
+    (room) =>
+      !room.archived_at &&
+      !(room.parent_room_id && archivedRoomIds.has(room.parent_room_id)),
+  );
   const runningSet = new Set(runningRoomIds);
   const failedSet = new Set(failedRoomIds);
-  const topLevelRooms = rooms.filter((room) => room.kind !== "thread");
+  const topLevelRooms = activeRooms.filter((room) => room.kind !== "thread");
   const topLevelById = new Map(
     topLevelRooms.map((room) => [room.id, room] as const),
   );
-  const threadRooms = rooms.filter((room) => room.kind === "thread");
+  const threadRooms = activeRooms.filter((room) => room.kind === "thread");
 
   const runningThreadsByParent = new Map<string, TeamHubRoomListItem[]>();
   const orphanRunningThreads: TeamHubRoomListItem[] = [];

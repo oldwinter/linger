@@ -3068,6 +3068,11 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     expect(roomLinkLabels()).toEqual(["room-3", "room-1", "room-2"]);
     const notice = screen.getByTestId("manual-order-notice");
     expect(notice).toHaveTextContent("Switched to manual order");
+    expect(notice).toHaveClass("text-xs");
+    const dismissNoticeButton = within(notice).getByRole("button", {
+      name: translate(roomListMessages.dismissSortNotice),
+    });
+    expect(dismissNoticeButton).toHaveClass("size-6");
 
     fireEvent.click(
       within(notice).getByRole("button", { name: "Restore smart default" }),
@@ -3530,5 +3535,47 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     expect(grip?.parentElement?.className).toContain(
       "[&>.workspace-nav-row]:pl-4",
     );
+  });
+
+  it("renders cleanly when /me/proactive-rules omits divergences", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/proactive-rules",
+      () => ({}),
+    );
+    const anotherMe = room("another-me", 0, 0);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    renderInDocument(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <RoomSecondaryNavigation
+              accountId="account-missing-divergences"
+              anotherMeRoomId="another-me"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[anotherMe]}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        runtime.server.requestsTo(
+          "GET",
+          "/v0/tenants/{tenantId}/me/proactive-rules",
+        ),
+      ).toHaveLength(1),
+    );
+    expect(
+      screen.getByRole("navigation", { name: "Room navigation" }),
+    ).toBeVisible();
   });
 });

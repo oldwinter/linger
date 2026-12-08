@@ -1237,11 +1237,14 @@ const localRunFailure = (
       cause: error,
     });
   }
-  // A restarted Daemon and a start the Computer never confirmed both leave
-  // the native outcome unknown: the Run was interrupted, not refused.
+  // A restarted Daemon, an update/host restart interruption, and a start the
+  // Computer never confirmed all leave the native outcome unknown: the Run was
+  // interrupted, not refused or moved away.
   if (
     error.code === "cancelled" ||
     error.code === "DAEMON_RESTARTED" ||
+    error.code === "host_restart" ||
+    error.code === "update_install" ||
     error.code === OPERATION_OUTCOME_UNKNOWN
   ) {
     return new ProviderRunInterruptedError(error.message, { cause: error });

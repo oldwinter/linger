@@ -1,3 +1,4 @@
+import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import type { VoiceDocumentSelection } from "../room-drafts";
 import { composerMessages } from "./composer.messages";
@@ -21,9 +22,11 @@ import type { VoiceModeTarget } from "./voice-mode/voice-mode-controls";
 
 export interface ComposerSendInput {
   attachments: ComposerAttachments;
+  deliveryMode?: TeamHubMessageDeliveryMode;
   disabled: boolean;
   draft: ComposerDraft;
   history: ComposerHistory;
+  onDidSend?: (deliveryMode: TeamHubMessageDeliveryMode | undefined) => void;
   onSend: (composition: MessageComposition) => Promise<void> | void;
   onStageAttachment?: MessageComposerProps["onStageAttachment"];
   picker: ComposerPicker;
@@ -40,6 +43,7 @@ export function useComposerSend({
     setAttachmentError,
     updateSelectedFiles,
   },
+  deliveryMode,
   disabled,
   draft: {
     body,
@@ -56,6 +60,7 @@ export function useComposerSend({
     updateBody,
   },
   history,
+  onDidSend,
   onSend,
   onStageAttachment,
   picker: { applyMentionQuery, setSkillQuery },
@@ -121,6 +126,7 @@ export function useComposerSend({
         ...(committedDocumentContexts.length
           ? { documentContexts: committedDocumentContexts }
           : {}),
+        ...(deliveryMode ? { deliveryMode } : {}),
         body: normalized,
         files: committedAttachments.map((attachment) => attachment.file),
         mentions,
@@ -162,6 +168,7 @@ export function useComposerSend({
       selectedMentionsRef.current = [];
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
+      onDidSend?.(deliveryMode);
     } catch (error) {
       setDocumentContexts(committedDocumentContexts);
       selectedMentionsRef.current = mentions;

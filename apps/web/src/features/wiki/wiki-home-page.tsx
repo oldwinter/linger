@@ -4,6 +4,7 @@ import {
   Building03Icon,
   Cancel01Icon,
   ChartRelationshipIcon,
+  RefreshIcon,
   Search01Icon,
   ShuffleIcon,
   SparklesIcon,
@@ -57,10 +58,18 @@ import {
 import { useWikiHybridSearch } from "./use-wiki-hybrid-search";
 import { useWikiPageHrefs } from "./wiki-page-links";
 import { WikiProfileEditButton } from "./wiki-profile-edit-button";
-import { WikiRefreshButton } from "./wiki-refresh-button";
-import { usePersonalWikiRefresh, type WikiRefreshStatus } from "./wiki-refresh";
+import {
+  WikiRefreshButton,
+  wikiRefreshOutcomeMessage,
+} from "./wiki-refresh-button";
+import {
+  usePersonalWikiRefresh,
+  useRequestWikiRefresh,
+  type WikiRefreshStatus,
+} from "./wiki-refresh";
 import {
   WikiRefreshBanner,
+  WikiRefreshDiagnosticsBar,
   WikiRefreshFailureNotice,
 } from "./wiki-refresh-status";
 import { useAnotherMeActorId } from "./wiki-working-card";
@@ -177,8 +186,8 @@ export function useWikiCollectionPages(tenantId: string) {
 }
 
 const homeTabs = [
-  { id: "profile", label: m.profileTab },
   { id: "wiki", label: m.title },
+  { id: "profile", label: m.profileTab },
 ] as const;
 type WikiHomeTab = (typeof homeTabs)[number]["id"];
 
@@ -188,14 +197,29 @@ const ProfilePage = lazy(async () => {
 });
 
 /**
- * Wiki opens on the reader's Profile; the Wiki tab holds the generated pages.
+ * Wiki opens directly on generated pages once a Wiki exists (or while one is
+ * being written), and opens on Profile beforehand so new readers can configure
+ * their sources without landing on an empty directory.
  */
 export function WikiHomePage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams, setSearchParams] = useSearchParams();
-  const tab: WikiHomeTab =
-    searchParams.get("tab") === "wiki" ? "wiki" : "profile";
   const refresh = usePersonalWikiRefresh(tenantId);
+  const collections = useWikiCollectionPages(tenantId);
+  const explicitTab = searchParams.get("tab");
+  const hasWikiContent =
+    refresh.refreshing ||
+    collections.pages.length > 0 ||
+    (refresh.diagnostics?.collections.total ?? 0) > 0 ||
+    (collections.pending && refresh.hasPublishedWiki);
+  const tab: WikiHomeTab =
+    explicitTab === "wiki"
+      ? "wiki"
+      : explicitTab === "profile"
+        ? "profile"
+        : hasWikiContent
+          ? "wiki"
+          : "profile";
   const { tabRef, indicator } = useTabIndicator(tab);
   const tabsId = useId();
   const t = useT();
@@ -224,11 +248,7 @@ export function WikiHomePage() {
                 className="workspace-view-tab inline-flex h-8 shrink-0 items-center rounded-md px-3 text-lg font-semibold text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 id={`${tabsId}-${candidate.id}-tab`}
                 key={candidate.id}
-                onClick={() =>
-                  setSearchParams(
-                    candidate.id === "wiki" ? { tab: "wiki" } : {},
-                  )
-                }
+                onClick={() => setSearchParams({ tab: candidate.id })}
                 ref={tabRef(candidate.id)}
                 role="tab"
                 type="button"
@@ -333,6 +353,19 @@ function WikiSurpriseButton({ tenantId }: { tenantId: string }) {
   );
 }
 
+const validRefreshPageKeyPattern = /^[a-z0-9][a-z0-9._/-]*\.md$/;
+
+function publishedRefreshPageKey(entry: WikiEntry): string | null {
+  if (!entry.published) return null;
+  const pageKey = entry.published.from.find(
+    (source) => source.binding_kind === "wiki_page",
+  )?.page_key;
+  if (!pageKey || pageKey === "index.md" || pageKey.endsWith("/index.md")) {
+    return null;
+  }
+  return validRefreshPageKeyPattern.test(pageKey) ? pageKey : null;
+}
+
 /** The generated Wiki: Daily reports and the page collections. While a
  * refresh runs, the pages it has written appear in their collections. */
 function WikiOverview({
@@ -352,6 +385,10 @@ function WikiOverview({
   const previews = useMemo(() => wikiPreviewPages(preview), [preview]);
   const featured = useWikiLiveFocus(previews);
   const anotherMe = useAnotherMeActorId(tenantId);
+  const pageRefresh = useRequestWikiRefresh(tenantId);
+  const [refreshingPageTitle, setRefreshingPageTitle] = useState<string | null>(
+    null,
+  );
   const [query, setQuery] = useState("");
   const [activeResultIndex, setActiveResultIndex] = useState(-1);
   const searchResultsId = useId();
@@ -485,10 +522,46 @@ function WikiOverview({
       <p className="landing-empty">{t(empty)}</p>
     );
 
+  const requestPageRefresh = (entry: WikiEntry) => {
+    const pageKey = publishedRefreshPageKey(entry);
+    if (!pageKey) return;
+    setRefreshingPageTitle(entryName(entry));
+    pageRefresh.mutate({ pageKeys: [pageKey] });
+  };
+  const pageRefreshFeedback = pageRefresh.error
+    ? pageRefresh.error.message || t(m.refreshCouldNotStart)
+    : pageRefresh.isPending || refreshing
+      ? null
+      : pageRefresh.data && refreshingPageTitle
+        ? t(m.refreshPageOutcome, {
+            outcome: t(
+              pageRefresh.data.outcome === "no_sources"
+                ? m.targetedRefreshNoSources
+                : wikiRefreshOutcomeMessage[pageRefresh.data.outcome],
+            ),
+            title: refreshingPageTitle,
+          })
+        : null;
+
   return (
     <>
       <div className="landing-notices">
         <WikiRefreshBanner {...refresh} agentActorId={anotherMe} />
+        <WikiRefreshDiagnosticsBar
+          diagnostics={refresh.diagnostics}
+          failed={refresh.failed}
+          failureReason={refresh.failureReason}
+          refreshing={refreshing}
+          tenantId={tenantId}
+        />
+        {pageRefreshFeedback ? (
+          <p
+            className="mb-4 text-xs text-app-muted"
+            role={pageRefresh.error ? "alert" : "status"}
+          >
+            {pageRefreshFeedback}
+          </p>
+        ) : null}
         {refreshing && previews.length > 0 ? (
           <p className="mb-6">
             <Link
@@ -740,6 +813,24 @@ function WikiOverview({
               ) : (
                 <p className="landing-empty">{t(m.noDailyReports)}</p>
               )}
+              <Link
+                className="wiki-alchemy-teaser mt-3"
+                to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="wiki-alchemy-teaser-title">
+                    {t(m.ticketStubsTeaserTitle)}
+                  </span>
+                  <span className="wiki-alchemy-teaser-sub">
+                    {t(m.ticketStubsTeaserSubtitle)}
+                  </span>
+                </span>
+                <Icon
+                  className="shrink-0 opacity-70"
+                  icon={ArrowRight02Icon}
+                  size={14}
+                />
+              </Link>
             </section>
             <EntryCards
               {...card}
@@ -749,6 +840,8 @@ function WikiOverview({
               entries={projects}
               empty={status(m.noProjects)}
               description={description}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
             />
             <EntryCards
               {...card}
@@ -758,6 +851,8 @@ function WikiOverview({
               entries={topics}
               empty={status(m.noTopics)}
               description={description}
+              onRefreshPage={requestPageRefresh}
+              refreshDisabled={refreshing || pageRefresh.isPending}
             />
           </div>
           <div className="landing-col landing-col-right">
@@ -945,6 +1040,8 @@ function EntryCards({
   documentPath,
   tenantId,
   description,
+  onRefreshPage,
+  refreshDisabled,
 }: {
   className: string;
   title: string;
@@ -954,7 +1051,10 @@ function EntryCards({
   documentPath: (page: TeamHubDocument) => string;
   tenantId: string;
   description: (entry: WikiEntry) => string | undefined;
+  onRefreshPage?: (entry: WikiEntry) => void;
+  refreshDisabled?: boolean;
 }) {
+  const t = useT();
   return (
     <section className={`landing-section ${className}`}>
       <SectionHeader showViewAll={entries.length > 0} title={title} to={to} />
@@ -962,19 +1062,33 @@ function EntryCards({
         <div className="projects-grid">
           {entries.slice(0, 3).map((entry) => {
             const desc = description(entry);
+            const name = entryName(entry);
             return (
-              <WikiEntryLink
-                className="project-card"
-                documentPath={documentPath}
-                entry={entry}
-                key={entry.key}
-                tenantId={tenantId}
-              >
-                <span className="project-card-title">{entryName(entry)}</span>
-                {desc ? (
-                  <span className="project-card-desc">{desc}</span>
+              <div className="group relative flex min-w-0" key={entry.key}>
+                <WikiEntryLink
+                  className="project-card flex-1 pr-8"
+                  documentPath={documentPath}
+                  entry={entry}
+                  tenantId={tenantId}
+                >
+                  <span className="project-card-title">{name}</span>
+                  {desc ? (
+                    <span className="project-card-desc">{desc}</span>
+                  ) : null}
+                </WikiEntryLink>
+                {publishedRefreshPageKey(entry) && onRefreshPage ? (
+                  <button
+                    aria-label={t(m.refreshPage, { title: name })}
+                    className="absolute top-2 right-2 flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    disabled={refreshDisabled}
+                    onClick={() => onRefreshPage(entry)}
+                    title={t(m.refreshPage, { title: name })}
+                    type="button"
+                  >
+                    <Icon icon={RefreshIcon} size={12} />
+                  </button>
                 ) : null}
-              </WikiEntryLink>
+              </div>
             );
           })}
         </div>

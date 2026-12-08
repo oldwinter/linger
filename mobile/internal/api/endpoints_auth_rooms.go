@@ -375,6 +375,25 @@ func (c *Client) UpdateRoomPin(ctx context.Context, roomID string, pinned bool) 
 	}, nil)
 }
 
+// SetRoomArchive archives or restores a Room via PUT /v0/rooms/:roomId/archive.
+func (c *Client) SetRoomArchive(ctx context.Context, roomID string, archived bool) (Room, error) {
+	var out Room
+	err := c.DoJSON(ctx, http.MethodPut, fmt.Sprintf("/v0/rooms/%s/archive", url.PathEscape(roomID)), map[string]bool{
+		"archived": archived,
+	}, &out)
+	return out, err
+}
+
+// ArchiveRoom archives a Room via PUT /v0/rooms/:roomId/archive.
+func (c *Client) ArchiveRoom(ctx context.Context, roomID string) (Room, error) {
+	return c.SetRoomArchive(ctx, roomID, true)
+}
+
+// UnarchiveRoom restores an archived Room via PUT /v0/rooms/:roomId/archive.
+func (c *Client) UnarchiveRoom(ctx context.Context, roomID string) (Room, error) {
+	return c.SetRoomArchive(ctx, roomID, false)
+}
+
 // NotifyRoomPresence sends a presence heartbeat via POST /v0/rooms/:roomId/presence.
 func (c *Client) NotifyRoomPresence(ctx context.Context, roomID string) error {
 	return c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/presence", url.PathEscape(roomID)), struct{}{}, nil)

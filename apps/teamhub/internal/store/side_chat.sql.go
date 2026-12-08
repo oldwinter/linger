@@ -28,7 +28,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
-          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title
+          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
+          archived_by_actor_id
 `
 
 type AutoTitleSideChatRoomParams struct {
@@ -66,6 +67,7 @@ func (q *Queries) AutoTitleSideChatRoom(ctx context.Context, arg AutoTitleSideCh
 		&i.ForkedFromMessageID,
 		&i.ArchivedAt,
 		&i.AutoTitle,
+		&i.ArchivedByActorID,
 	)
 	return i, err
 }
@@ -594,9 +596,14 @@ SET name = CASE WHEN $1::boolean THEN $2::text ELSE name END,
       WHEN $4::boolean THEN COALESCE(archived_at, clock_timestamp())
       ELSE NULL
     END,
+    archived_by_actor_id = CASE
+      WHEN NOT $3::boolean THEN archived_by_actor_id
+      WHEN $4::boolean THEN COALESCE(archived_by_actor_id, $5::text)
+      ELSE NULL
+    END,
     updated_at = clock_timestamp()
-WHERE id = $5::text
-  AND side_chat_of_room_id = $6::text
+WHERE id = $6::text
+  AND side_chat_of_room_id = $7::text
   AND deleted_at IS NULL
   AND deletion_started_at IS NULL
 RETURNING id, tenant_id, name, description, created_by_actor_id,
@@ -606,16 +613,18 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
           team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
-          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title
+          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title,
+          archived_by_actor_id
 `
 
 type UpdateSideChatRoomParams struct {
-	SetTitle     bool   `json:"set_title"`
-	Title        string `json:"title"`
-	SetArchived  bool   `json:"set_archived"`
-	Archived     bool   `json:"archived"`
-	SideChatID   string `json:"side_chat_id"`
-	ParentRoomID string `json:"parent_room_id"`
+	SetTitle          bool   `json:"set_title"`
+	Title             string `json:"title"`
+	SetArchived       bool   `json:"set_archived"`
+	Archived          bool   `json:"archived"`
+	ArchivedByActorID string `json:"archived_by_actor_id"`
+	SideChatID        string `json:"side_chat_id"`
+	ParentRoomID      string `json:"parent_room_id"`
 }
 
 func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoomParams) (Room, error) {
@@ -624,6 +633,7 @@ func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoom
 		arg.Title,
 		arg.SetArchived,
 		arg.Archived,
+		arg.ArchivedByActorID,
 		arg.SideChatID,
 		arg.ParentRoomID,
 	)
@@ -655,6 +665,7 @@ func (q *Queries) UpdateSideChatRoom(ctx context.Context, arg UpdateSideChatRoom
 		&i.ForkedFromMessageID,
 		&i.ArchivedAt,
 		&i.AutoTitle,
+		&i.ArchivedByActorID,
 	)
 	return i, err
 }

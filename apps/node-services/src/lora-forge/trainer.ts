@@ -28,6 +28,8 @@ export interface LoraTrainingHyperparameters {
   readonly learningRate: number;
   /** Apple Silicon MLX lora layers (default 16). */
   readonly loraLayers?: number;
+  /** Enable MLX gradient checkpointing to cut unified memory peak (default true). */
+  readonly gradCheckpoint?: boolean;
   /** NVIDIA Unsloth/PEFT LoRA rank (default 16). */
   readonly loraRank?: number;
   /** NVIDIA Unsloth/PEFT LoRA alpha (default 32). */
@@ -147,6 +149,7 @@ const DEFAULT_HYPERPARAMETERS: Required<LoraTrainingHyperparameters> = {
   batchSize: 2,
   learningRate: 1e-5,
   loraLayers: 16,
+  gradCheckpoint: true,
   loraRank: 16,
   loraAlpha: 32,
   reportInterval: 10,
@@ -383,6 +386,9 @@ export function buildTrainingCommandSpec(
       "--save-every",
       String(saveEvery),
     ];
+    if (merged.gradCheckpoint) {
+      args.push("--grad-checkpoint");
+    }
     if (resumeAdapterFile) {
       args.push("--resume-adapter-file", resumeAdapterFile);
     }

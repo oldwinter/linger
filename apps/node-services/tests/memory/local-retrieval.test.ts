@@ -1,5 +1,14 @@
+import {
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MemoryChunkIndex,
@@ -7,10 +16,14 @@ import {
 } from "../../src/memory/chunk-index.js";
 import {
   createLocalRetrievalClientFromEnvironment,
+  DEFAULT_LOCAL_EMBED_TIMEOUT_MS,
   DEFAULT_LOCAL_EMBEDDING_DIMENSIONS,
+  DEFAULT_LOCAL_QUERY_EMBED_TIMEOUT_MS,
+  DEFAULT_LOCAL_RERANK_TIMEOUT_MS,
   formatHalfvecLiteral,
   LocalRetrievalClient,
 } from "../../src/memory/local-retrieval-client.js";
+import { memoryLogger } from "../../src/memory/run-telemetry.js";
 import { wikiPageRawSource } from "../../src/memory/search/source-store.js";
 
 function unitVector(
@@ -317,6 +330,192 @@ describe("LocalRetrievalClient", () => {
       ),
     });
     expect(await hugeClient.embedQuery("oversized")).toBeNull();
+  });
+
+  it("uses relaxed 24GB default timeouts (10s batch embed, 4s query embed / rerank) with env override", () => {
+    expect(DEFAULT_LOCAL_EMBED_TIMEOUT_MS).toBe(10_000);
+    expect(DEFAULT_LOCAL_QUERY_EMBED_TIMEOUT_MS).toBe(4_000);
+    expect(DEFAULT_LOCAL_RERANK_TIMEOUT_MS).toBe(4_000);
+
+    const defaults = createLocalRetrievalClientFromEnvironment({
+      MEMORY_LOCAL_RETRIEVAL_ENABLED: "true",
+      MEMORY_LOCAL_RETRIEVAL_BASE_URL: "http://127.0.0.1:8000",
+    });
+    expect(defaults?.getStats()).toMatchObject({
+      embedTimeoutMs: 10_000,
+      queryEmbedTimeoutMs: 4_000,
+      rerankTimeoutMs: 4_000,
+    });
+
+    const overridden = createLocalRetrievalClientFromEnvironment({
+      MEMORY_LOCAL_RETRIEVAL_ENABLED: "true",
+      MEMORY_LOCAL_RETRIEVAL_BASE_URL: "http://127.0.0.1:8000",
+      MEMORY_LOCAL_RETRIEVAL_TIMEOUT_MS: "2500",
+    });
+    expect(overridden?.getStats()).toMatchObject({
+      embedTimeoutMs: 2_500,
+      queryEmbedTimeoutMs: 2_500,
+      rerankTimeoutMs: 2_500,
+    });
+  });
+
+  it("auto-discovers omlx-runtime.json with suffixed models, api_key_file, explicit disable, and cooldown mtime refresh", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "linger-omlx-desc-"));
+    try {
+      const seenAuth: Array<string | undefined> = [];
+      const seenModels: string[] = [];
+      const mock = await startMockOMLXServer((req, body, res) => {
+        seenAuth.push(req.headers.authorization);
+        seenModels.push(typeof body.model === "string" ? body.model : "");
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/v1/embeddings") {
+          const inputs = (body.input as string[]) ?? [];
+          res.end(
+            JSON.stringify({
+              data: inputs.map((_, index) => ({
+                index,
+                embedding: unitVector(4, 1),
+              })),
+            }),
+          );
+          return;
+        }
+        if (req.url === "/v1/rerank") {
+          res.end(
+            JSON.stringify({
+              results: [{ index: 0, relevance_score: 0.91 }],
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      servers.push(mock.close);
+
+      const keyFile = path.join(dir, "omlx-api-key");
+      writeFileSync(keyFile, "secret-from-file\n", { mode: 0o600 });
+      const descPath = path.join(dir, "omlx-runtime.json");
+
+      // Respect explicit false / 0 opt-out even when descriptor path is provided.
+      expect(
+        createLocalRetrievalClientFromEnvironment({
+          MEMORY_LOCAL_RETRIEVAL_ENABLED: "false",
+          MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descPath,
+        }),
+      ).toBeUndefined();
+      expect(
+        createLocalRetrievalClientFromEnvironment({
+          MEMORY_LOCAL_RETRIEVAL_ENABLED: "0",
+          MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descPath,
+        }),
+      ).toBeUndefined();
+
+      // Missing descriptor initially -> degrades silently without throwing.
+      let nowMs = 1_000;
+      const client = new LocalRetrievalClient({
+        enabled: true,
+        descriptorFile: descPath,
+        descriptorRefreshIntervalMs: 5_000,
+        embeddingDimensions: 4,
+        now: () => nowMs,
+      });
+      expect(client.enabled).toBe(false);
+      expect(client.embeddingEnabled).toBe(false);
+      expect(await client.embedQuery("before startup")).toBeNull();
+
+      // Write valid v1 descriptor with api_key_file and suffixed oMLX model IDs.
+      writeFileSync(
+        descPath,
+        JSON.stringify({
+          version: 1,
+          base_url: mock.url,
+          api_key: "",
+          api_key_file: keyFile,
+          chat_model: "Qwen3.5-9B-MLX-4bit",
+          embedding_model: "Qwen3-Embedding-0.6B-8bit",
+          rerank_model: "Qwen3-Reranker-0.6B-4bit",
+          decision_model: "Qwen3.5-9B-MLX-4bit",
+          updated_at: "2026-12-07T00:00:00Z",
+        }),
+        { mode: 0o600 },
+      );
+
+      // Still inside 5s cooldown -> does not hit disk yet.
+      nowMs += 1_000;
+      expect(client.enabled).toBe(false);
+
+      // Past cooldown -> lazily activates with suffixed model IDs and key file.
+      nowMs += 5_000;
+      expect(client.enabled).toBe(true);
+      expect(client.embeddingModel).toBe("Qwen3-Embedding-0.6B-8bit");
+      expect(client.rerankModel).toBe("Qwen3-Reranker-0.6B-4bit");
+      expect(await client.embedQuery("hello")).toEqual([0, 1, 0, 0]);
+      expect(await client.rerank("hello", ["doc0"])).toEqual([
+        { index: 0, score: 0.91 },
+      ]);
+      expect(seenAuth).toEqual([
+        "Bearer secret-from-file",
+        "Bearer secret-from-file",
+      ]);
+      expect(seenModels).toEqual([
+        "Qwen3-Embedding-0.6B-8bit",
+        "Qwen3-Reranker-0.6B-4bit",
+      ]);
+
+      // Rejects non-loopback base_url and corrupt JSON silently on refresh.
+      writeFileSync(
+        descPath,
+        JSON.stringify({
+          version: 1,
+          base_url: "https://remote.example.com",
+          embedding_model: "Qwen3-Embedding-0.6B-8bit",
+        }),
+      );
+      utimesSync(descPath, new Date(nowMs + 10_000), new Date(nowMs + 10_000));
+      nowMs += 6_000;
+      expect(client.enabled).toBe(false);
+      expect(client.baseUrl).toBeUndefined();
+
+      writeFileSync(descPath, "{not-json");
+      utimesSync(descPath, new Date(nowMs + 20_000), new Date(nowMs + 20_000));
+      nowMs += 6_000;
+      expect(client.enabled).toBe(false);
+
+      // Symlinked api_key_file is ignored (no arbitrary file disclosure).
+      const linkKey = path.join(dir, "symlink-key");
+      symlinkSync(keyFile, linkKey);
+      writeFileSync(
+        descPath,
+        JSON.stringify({
+          version: 1,
+          base_url: mock.url,
+          api_key_file: linkKey,
+          embedding_model: "Qwen3-Embedding-0.6B-8bit",
+        }),
+      );
+      utimesSync(descPath, new Date(nowMs + 30_000), new Date(nowMs + 30_000));
+      nowMs += 6_000;
+      expect(client.enabled).toBe(true);
+      expect(client.rerankEnabled).toBe(false);
+      seenAuth.length = 0;
+      await client.embedQuery("no-symlink-secret");
+      expect(seenAuth).toEqual([undefined]);
+
+      // Explicit non-loopback env baseUrl fails closed despite valid descriptor.
+      const envBlocked = createLocalRetrievalClientFromEnvironment({
+        MEMORY_LOCAL_RETRIEVAL_BASE_URL: "http://127.evil.com:8000",
+        MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descPath,
+      });
+      expect(envBlocked?.enabled).toBe(false);
+
+      // Removing descriptor file degrades cleanly back to disabled.
+      rmSync(descPath);
+      nowMs += 6_000;
+      expect(client.enabled).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -674,6 +873,239 @@ describe("MemoryChunkIndex hybrid retrieval + graceful degradation", () => {
       ).resolves.toBe(true);
     } finally {
       await offlineIndex.close();
+    }
+  });
+
+  it("caches pgvector unavailability so subsequent searches skip vector SQL and do not spam warnings", async () => {
+    let embedCalls = 0;
+    const mock = await startMockOMLXServer((req, _body, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/v1/embeddings") {
+        embedCalls += 1;
+        res.end(
+          JSON.stringify({
+            data: [{ index: 0, embedding: unitVector(4, 0) }],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    servers.push(mock.close);
+
+    let vectorSqlCalls = 0;
+    const sqlMock = Object.assign(
+      vi.fn(async (parts: TemplateStringsArray) => {
+        const query = parts.join("?");
+        if (query.includes("memory_chunk_embeddings")) {
+          vectorSqlCalls += 1;
+          const err = Object.assign(
+            new Error("operator does not exist: real[] <=> halfvec"),
+            { code: "42883" },
+          );
+          throw err;
+        }
+        return [
+          {
+            ...candidateRow("chunk-lex-only", "source-1", 1.0),
+            title: "",
+            matched_terms: 1,
+          },
+        ];
+      }),
+      {
+        begin: vi.fn(),
+        unsafe: vi.fn(),
+        json: vi.fn((value: unknown) => value),
+      },
+    );
+
+    const logSpy = vi.spyOn(memoryLogger(), "log");
+    const client = new LocalRetrievalClient({
+      enabled: true,
+      baseUrl: mock.url,
+      embeddingDimensions: 4,
+      rerankModel: null,
+    });
+    const index = new MemoryChunkIndex({
+      dataRoot: "/tmp/memory-pgvector-cache-test",
+      sql: sqlMock as never,
+      localRetrieval: client,
+    });
+    try {
+      const searchInput = {
+        agent_id: "agent_1",
+        tenant_id: "tenant_1",
+        user_artifact_owner_actor_id: "human_1",
+        query: "fallback cache test",
+      };
+      const first = await index.search(searchInput);
+      const second = await index.search(searchInput);
+      const backfill = await index.backfillMissingEmbeddings({
+        agentId: "agent_1",
+      });
+      expect(first.map((r) => r.chunkId)).toEqual(["chunk-lex-only"]);
+      expect(second.map((r) => r.chunkId)).toEqual(["chunk-lex-only"]);
+      expect(index.pgvectorUnavailable).toBe(true);
+      expect(vectorSqlCalls).toBe(1);
+      expect(embedCalls).toBe(1);
+      expect(backfill).toEqual({
+        embedded: 0,
+        scanned: 0,
+        skipped: true,
+        reason: "disabled",
+      });
+      const warnCalls = logSpy.mock.calls.filter(
+        ([level, event]) =>
+          level === "warn" && event === "memory.vector_search_degraded",
+      );
+      expect(warnCalls).toHaveLength(0);
+    } finally {
+      logSpy.mockRestore();
+      await index.close();
+    }
+  });
+
+  it("runs bounded low-priority history chunk embedding backfill during syncAgent and stops on failure", async () => {
+    const dataRoot = mkdtempSync(path.join(tmpdir(), "linger-sync-backfill-"));
+    try {
+      let failAfterFirstBatch = false;
+      let embedCalls = 0;
+      const mock = await startMockOMLXServer((req, body, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/v1/embeddings") {
+          embedCalls += 1;
+          if (failAfterFirstBatch && embedCalls > 1) {
+            res.statusCode = 503;
+            res.end();
+            return;
+          }
+          const inputs = (body.input as string[]) ?? [];
+          res.end(
+            JSON.stringify({
+              data: inputs.map((_, index) => ({
+                index,
+                embedding: unitVector(4, index),
+              })),
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      servers.push(mock.close);
+
+      const upserted: Array<{ chunkId: string; modelId: string }> = [];
+      let backfillLimit: unknown;
+      let backfillAgentId: unknown;
+      const missingRows = [
+        {
+          source_id: "src_1",
+          chunk_id: "hist_1",
+          tenant_id: "t1",
+          owner_id: "u1",
+          agent_id: "agent_1",
+          content_sha256: "a".repeat(64),
+          title: "Session 1",
+          heading_path: [],
+          content: "Earlier session note one.",
+        },
+        {
+          source_id: "src_1",
+          chunk_id: "hist_2",
+          tenant_id: "t1",
+          owner_id: "u1",
+          agent_id: "agent_1",
+          content_sha256: "b".repeat(64),
+          title: "Session 1",
+          heading_path: [],
+          content: "Earlier session note two.",
+        },
+        {
+          source_id: "src_2",
+          chunk_id: "hist_3",
+          tenant_id: "t1",
+          owner_id: "u1",
+          agent_id: "agent_1",
+          content_sha256: "c".repeat(64),
+          title: "Room note",
+          heading_path: ["Decisions"],
+          content: "Earlier room note three.",
+        },
+      ];
+
+      const sqlMock = Object.assign(
+        vi.fn(async (parts: TemplateStringsArray, ...values: unknown[]) => {
+          const query = parts.join("?");
+          if (
+            query.includes("FROM memory_index.chunks chunk") &&
+            query.includes("NOT EXISTS")
+          ) {
+            backfillAgentId = values[6];
+            backfillLimit = values[values.length - 1];
+            return missingRows;
+          }
+          if (
+            query.includes("INSERT INTO memory_index.memory_chunk_embeddings")
+          ) {
+            upserted.push({
+              chunkId: String(values[1]),
+              modelId: String(values[6]),
+            });
+            return [];
+          }
+          return [];
+        }),
+        {
+          begin: vi.fn(),
+          unsafe: vi.fn(),
+          json: vi.fn((value: unknown) => value),
+        },
+      );
+
+      const client = new LocalRetrievalClient({
+        enabled: true,
+        baseUrl: mock.url,
+        embeddingModel: "Qwen3-Embedding-0.6B-8bit",
+        embeddingDimensions: 4,
+        maxBatchSize: 2,
+      });
+      const index = new MemoryChunkIndex({
+        dataRoot,
+        sql: sqlMock as never,
+        localRetrieval: client,
+      });
+      try {
+        const res = await index.syncAgent("agent_1");
+        expect(res).toEqual({ indexed: 0, retired: 0, skipped: 0 });
+        expect(backfillAgentId).toBe("agent_1");
+        expect(backfillLimit).toBe(64);
+        expect(upserted).toEqual([
+          { chunkId: "hist_1", modelId: "Qwen3-Embedding-0.6B-8bit" },
+          { chunkId: "hist_2", modelId: "Qwen3-Embedding-0.6B-8bit" },
+          { chunkId: "hist_3", modelId: "Qwen3-Embedding-0.6B-8bit" },
+        ]);
+
+        // Second sync where batch #2 fails stops immediately without failing syncAgent.
+        upserted.length = 0;
+        embedCalls = 0;
+        failAfterFirstBatch = true;
+        await expect(index.syncAgent("agent_1")).resolves.toEqual({
+          indexed: 0,
+          retired: 0,
+          skipped: 0,
+        });
+        expect(upserted.map((item) => item.chunkId)).toEqual([
+          "hist_1",
+          "hist_2",
+        ]);
+      } finally {
+        await index.close();
+      }
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
     }
   });
 });

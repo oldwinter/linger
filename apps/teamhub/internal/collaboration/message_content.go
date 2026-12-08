@@ -30,6 +30,7 @@ var (
 // MessageContent is a validated Human Message request.
 type MessageContent struct {
 	voiceLiveTurn             *httpapi.VoiceLiveTurnMarker
+	deliveryMode              string
 	rawMessage                string
 	segments                  []httpapi.MessageSegment
 	encoded                   []byte
@@ -39,9 +40,55 @@ type MessageContent struct {
 }
 
 // NormalizeMessageCreateRequest validates a Human Message request against the Message contract.
+// NewServerHTMLCardMessageContent builds a server-authored conversation Message
+// containing a searchable plain-text summary segment and an optional server-escaped
+// html_fragment segment. Unlike NormalizeMessageCreateRequest, it permits the
+// html_fragment because TeamHub renders the markup strictly from validated JSON.
+func NewServerHTMLCardMessageContent(summaryText, fragmentStub, renderedHTML string) (httpapi.MessageCreateRequest, MessageContent, error) {
+	var textSeg httpapi.MessageSegment
+	if err := textSeg.FromTextSegment(httpapi.TextSegment{
+		Type:    "text",
+		Content: summaryText,
+	}); err != nil {
+		return httpapi.MessageCreateRequest{}, MessageContent{}, err
+	}
+	segments := []httpapi.MessageSegment{textSeg}
+	rawMessage := summaryText
+	if strings.TrimSpace(renderedHTML) != "" {
+		var fragSeg httpapi.MessageSegment
+		if err := fragSeg.FromHtmlFragmentSegment(httpapi.HtmlFragmentSegment{
+			Type:    "html_fragment",
+			Content: fragmentStub,
+			Html:    renderedHTML,
+		}); err != nil {
+			return httpapi.MessageCreateRequest{}, MessageContent{}, err
+		}
+		segments = append(segments, fragSeg)
+		rawMessage = summaryText + fragmentStub
+	}
+	content, err := validateMessageContent(rawMessage, segments)
+	if err != nil {
+		return httpapi.MessageCreateRequest{}, MessageContent{}, err
+	}
+	kind := httpapi.Conversation
+	req := httpapi.MessageCreateRequest{
+		MessageKind: &kind,
+		RawMessage:  rawMessage,
+		Segments:    segments,
+	}
+	return req, content, nil
+}
+
 func NormalizeMessageCreateRequest(request httpapi.MessageCreateRequest) (MessageContent, error) {
 	if request.MessageKind != nil && *request.MessageKind != httpapi.Conversation {
 		return MessageContent{}, errors.New("Human messages must use conversation kind")
+	}
+	deliveryMode := string(httpapi.MessageDeliveryModeQueue)
+	if request.DeliveryMode != nil {
+		if !request.DeliveryMode.Valid() {
+			return MessageContent{}, errors.New("delivery_mode must be queue or steer")
+		}
+		deliveryMode = string(*request.DeliveryMode)
 	}
 	if request.Segments == nil {
 		return MessageContent{}, errors.New("segments are required")
@@ -139,6 +186,7 @@ func NormalizeMessageCreateRequest(request httpapi.MessageCreateRequest) (Messag
 		}
 		seenVersions[id] = struct{}{}
 	}
+	content.deliveryMode = deliveryMode
 	content.voiceLiveTurn = request.VoiceLiveTurn
 	return content, nil
 }

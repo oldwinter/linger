@@ -1060,6 +1060,55 @@ type HerdrCoreTerminalAlert struct {
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
+type LifeFlashbackDismissal struct {
+	TenantID      string             `json:"tenant_id"`
+	OwnerActorID  string             `json:"owner_actor_id"`
+	FlashbackDate pgtype.Date        `json:"flashback_date"`
+	SourceRef     string             `json:"source_ref"`
+	Action        string             `json:"action"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+}
+
+type LifeTicket struct {
+	ID                     string             `json:"id"`
+	TenantID               string             `json:"tenant_id"`
+	OwnerActorID           string             `json:"owner_actor_id"`
+	MonthKey               string             `json:"month_key"`
+	SerialNo               string             `json:"serial_no"`
+	Title                  string             `json:"title"`
+	RedactedTitle          string             `json:"redacted_title"`
+	Subtitle               string             `json:"subtitle"`
+	StampKind              string             `json:"stamp_kind"`
+	StatsJson              []byte             `json:"stats_json"`
+	HighlightsJson         []byte             `json:"highlights_json"`
+	RedactedHighlightsJson []byte             `json:"redacted_highlights_json"`
+	SourceRefsJson         []byte             `json:"source_refs_json"`
+	RedactionCount         int32              `json:"redaction_count"`
+	FlippedNote            string             `json:"flipped_note"`
+	GeneratedAt            pgtype.Timestamptz `json:"generated_at"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type LifeUndercurrentExperiment struct {
+	ID              string             `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	OwnerActorID    string             `json:"owner_actor_id"`
+	PatternKey      string             `json:"pattern_key"`
+	Title           string             `json:"title"`
+	Hypothesis      string             `json:"hypothesis"`
+	EvidenceSummary string             `json:"evidence_summary"`
+	SignalJson      []byte             `json:"signal_json"`
+	EvidenceDays    int32              `json:"evidence_days"`
+	RequiredDays    int32              `json:"required_days"`
+	Status          string             `json:"status"`
+	StartedAt       pgtype.Timestamptz `json:"started_at"`
+	EndsAt          pgtype.Timestamptz `json:"ends_at"`
+	FeedbackNote    string             `json:"feedback_note"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type LocalBenchmarkSubmission struct {
 	ID                          string             `json:"id"`
 	SubmittedAt                 pgtype.Timestamptz `json:"submitted_at"`
@@ -1531,6 +1580,7 @@ type Message struct {
 	HumanWaiting            bool               `json:"human_waiting"`
 	Continues               bool               `json:"continues"`
 	TeamProtocolSnapshot    []byte             `json:"team_protocol_snapshot"`
+	DeliveryMode            string             `json:"delivery_mode"`
 }
 
 type MessageCard struct {
@@ -1702,6 +1752,21 @@ type PersonalWiki struct {
 	PublishedAt         pgtype.Timestamptz `json:"published_at"`
 }
 
+type PinnedWidget struct {
+	ID              string             `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	OwnerActorID    string             `json:"owner_actor_id"`
+	SourceRoomID    string             `json:"source_room_id"`
+	SourceMessageID string             `json:"source_message_id"`
+	Title           string             `json:"title"`
+	HtmlFragment    string             `json:"html_fragment"`
+	SummaryJson     []byte             `json:"summary_json"`
+	SizePreset      string             `json:"size_preset"`
+	DesktopPinned   bool               `json:"desktop_pinned"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type PocketNote struct {
 	TenantID     string             `json:"tenant_id"`
 	OwnerActorID string             `json:"owner_actor_id"`
@@ -1853,6 +1918,7 @@ type Room struct {
 	ForkedFromMessageID      pgtype.Text        `json:"forked_from_message_id"`
 	ArchivedAt               pgtype.Timestamptz `json:"archived_at"`
 	AutoTitle                bool               `json:"auto_title"`
+	ArchivedByActorID        pgtype.Text        `json:"archived_by_actor_id"`
 }
 
 type RoomAgentMessageCancellation struct {

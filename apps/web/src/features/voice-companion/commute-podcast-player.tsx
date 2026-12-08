@@ -212,6 +212,7 @@ export function CommutePodcastPlayer({
   const voiceCaptureRef = useRef<ActiveVoiceCapture | null>(null);
   const mountedRef = useRef(true);
   const startingCaptureRef = useRef(false);
+  const submittingBargeInRef = useRef(false);
   const pointerDownAtRef = useRef<number | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const activePointerTargetRef = useRef<HTMLElement | null>(null);
@@ -589,21 +590,36 @@ export function CommutePodcastPlayer({
     ) {
       pauseBotFmForExclusiveAudio();
     }
-    const handoff = await onControlPlayback(manifest.id, command);
-    if (handoff && onBargeInHandoff) {
-      const maybeReceipt = await onBargeInHandoff(handoff);
-      if (maybeReceipt && mountedRef.current) {
-        setLocalReceipt(maybeReceipt);
+    try {
+      const handoff = await onControlPlayback(manifest.id, command);
+      if (handoff && onBargeInHandoff) {
+        const maybeReceipt = await onBargeInHandoff(handoff);
+        if (maybeReceipt && mountedRef.current) {
+          setLocalReceipt(maybeReceipt);
+        }
       }
+      return handoff;
+    } catch (error) {
+      if (command.action === "barge_in") {
+        throw error;
+      }
+      return undefined;
     }
-    return handoff;
   }
 
   async function submitBargeInUtterance(
     rawUtterance: string,
   ): Promise<boolean> {
     const utterance = rawUtterance.trim();
-    if (!utterance || !manifest) return false;
+    if (
+      !utterance ||
+      !manifest ||
+      isControlling ||
+      submittingBargeInRef.current
+    ) {
+      return false;
+    }
+    submittingBargeInRef.current = true;
     pauseAudioImmediately();
     setVoiceCaptureError(null);
     setBargeInFailed(false);
@@ -618,6 +634,8 @@ export function CommutePodcastPlayer({
         );
       }
       return false;
+    } finally {
+      submittingBargeInRef.current = false;
     }
     if (mountedRef.current) {
       setBargeInFailed(false);
@@ -978,7 +996,9 @@ export function CommutePodcastPlayer({
               data-voice-risk="confirm"
               loading={isGenerating}
               onClick={() => {
-                void onGenerateBriefing(selectedStyle);
+                void Promise.resolve(onGenerateBriefing(selectedStyle)).catch(
+                  () => undefined,
+                );
               }}
               tone="primary"
             >
@@ -1036,7 +1056,9 @@ export function CommutePodcastPlayer({
               disabled={isHydratingContext}
               loading={isGenerating}
               onClick={() => {
-                void onGenerateBriefing(selectedStyle);
+                void Promise.resolve(onGenerateBriefing(selectedStyle)).catch(
+                  () => undefined,
+                );
               }}
               tone="primary"
             >
@@ -1169,6 +1191,25 @@ export function CommutePodcastPlayer({
                 <span>{formatTimeMs(manifest.totalDurationMs)}</span>
               </div>
 
+              {manifest.audioFormat === "script_only" ? (
+                <div className="mt-3" data-testid="briefing-script-only-notice">
+                  <FormFeedback tone="info">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{t(m.briefingScriptOnlyNotice)}</span>
+                      {tenantId && inRouter ? (
+                        <Link
+                          className="inline-flex items-center gap-1 font-medium text-primary underline-offset-4 hover:underline"
+                          to={`/t/${tenantId}/settings/voice`}
+                        >
+                          <span>{t(m.openVoiceSettingsLink)}</span>
+                          <Icon icon={ArrowRight01Icon} size={12} />
+                        </Link>
+                      ) : null}
+                    </div>
+                  </FormFeedback>
+                </div>
+              ) : null}
+
               {showAutoplayBlocked ? (
                 <div
                   className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
@@ -1275,7 +1316,7 @@ export function CommutePodcastPlayer({
               {/* Speed pills */}
               <div
                 aria-label={t(m.speedControlLabel)}
-                className="flex items-center gap-1"
+                className="flex flex-wrap items-center gap-1"
                 role="group"
               >
                 {PLAYBACK_SPEEDS.map((speed) => {
@@ -1285,7 +1326,7 @@ export function CommutePodcastPlayer({
                     <button
                       aria-pressed={selected}
                       className={cn(
-                        "rounded-md px-2 py-1 text-xs font-medium tabular-nums transition-colors duration-(--app-micro-duration) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        "inline-flex min-h-10 min-w-10 items-center justify-center rounded-md px-2.5 text-xs font-medium tabular-nums transition-colors duration-(--app-micro-duration) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:min-h-9 sm:min-w-9 sm:px-2",
                         selected
                           ? "bg-primary text-primary-foreground"
                           : "bg-app-surface-soft text-app-muted hover:text-app-ink",
@@ -1533,7 +1574,17 @@ export function CommutePodcastPlayer({
                           setBargeInDraft(event.target.value)
                         }
                         onKeyDown={(event) => {
-                          if (event.key === "Enter" && bargeInDraft.trim()) {
+                          if (
+                            event.nativeEvent.isComposing ||
+                            event.keyCode === 229
+                          ) {
+                            return;
+                          }
+                          if (
+                            event.key === "Enter" &&
+                            !isControlling &&
+                            bargeInDraft.trim()
+                          ) {
                             event.preventDefault();
                             void handleSubmitBargeIn();
                           }

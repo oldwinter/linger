@@ -909,6 +909,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read live local multimodal engine and unified-memory arbiter status from an owned Local Computer.
+     * @description Only the Computer owner may read live multimodal status. When the Computer is offline or does not expose local_media_status, returns available=false so the UI falls back to static budget derivation without erroring.
+     */
+    get: operations["getLocalComputerMultimodalStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models": {
     parameters: {
       query?: never;
@@ -1610,6 +1633,63 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/queued-messages": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List unclaimed queued Human Messages waiting for an Agent in this Room or Thread */
+    get: operations["listRoomQueuedMessages"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/steer": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Promote an unclaimed queued Human Message to steer into the active running Run
+     * @description Moves an unclaimed queued Human Message from its queued Run into steering on each target Agent that currently has an active running Run, without creating a duplicate Room Message. When no target Agent has a running Run or the Message was already claimed, nothing is duplicated and the resulting status is reported.
+     */
+    post: operations["steerRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/queued-messages/{messageId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Cancel an unclaimed queued Human Message before an Agent claims it
+     * @description Withdraws an unclaimed queued Human Message from every queued Run waiting on it and records a Room Agent message cancellation so it is never re-queued. Other queued Messages and already-running Runs stay untouched.
+     */
+    post: operations["cancelRoomQueuedMessage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/work-items": {
     parameters: {
       query?: never;
@@ -2003,6 +2083,28 @@ export interface paths {
      * @description Pinning is private to the calling Human. Pinning an already pinned Room keeps its original pin time, so the most recently pinned Room stays first; unpinning clears it.
      */
     put: operations["updateRoomPin"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Archive or restore a Room as a current owner.
+     * @description Archiving marks a Room read-only, suppresses its unread attention counts, pauses its scheduled Routines and listeners, and keeps full history, files, documents, and search access intact without revoking memberships. Restoring clears the archive timestamp and safely advances past-due recurring Routines to their next future window (closing expired one-shot Routines without backfilling). Idempotent: repeating archive keeps the original archived_at, and restoring an active Room returns 200 without emitting another event. Threads, Work Rooms, and active Direct Rooms cannot be archived.
+     */
+    put: operations["updateRoomArchive"];
     post?: never;
     delete?: never;
     options?: never;
@@ -2726,6 +2828,28 @@ export interface paths {
     get: operations["getPersonalWikiPreview"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/garden-export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Scan and sanitize Personal Wiki pages for public Knowledge Garden export.
+     * @description Runs the authoritative TeamHub secret scanner and private-reference sanitizer over the authenticated Human's selected Personal Wiki pages. Hard-blocks with HTTP 422 when any credential or high-entropy secret is detected, or returns sanitized Markdown with itemized redactions for visual preview and user confirmation.
+     */
+    post: operations["exportPersonalWikiGarden"];
     delete?: never;
     options?: never;
     head?: never;
@@ -5906,6 +6030,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/local-arena/guard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Read the live 24 GB unified-memory guard status for /jury multi-persona debates.
+     * @description Proxies the host-owner-scoped local-arena guard status from node-services so Web, Desktop, and companion UIs can inspect active debate counts, concurrency ceilings, and estimated KV memory budgets before starting a /jury run.
+     */
+    get: operations["getLocalArenaGuard"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/local-arena/debates": {
     parameters: {
       query?: never;
@@ -6481,6 +6625,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/package-preview-chat": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Run one stateless, zero-permission sandbox trial turn against a .linger-agent.zip package.
+     * @description Validates and secret-scans a v1.0 or v1.1 .linger-agent.zip archive in memory, enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
+     */
+    post: operations["previewChatTenantAgentPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}": {
     parameters: {
       query?: never;
@@ -6961,6 +7127,178 @@ export interface paths {
      * @description Commits a short Quick-Ask prompt to the Human's Another Me thread and waits up to timeout_ms for a fast reply (with optional audio synthesis), returning status=queued with a friendly_status_message if execution continues in the background.
      */
     post: operations["submitTenantQuickAsk"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List the signed-in Human's pinned live cards in a Tenant.
+     * @description Returns up to 20 active pinned live cards owned by the authenticated Human Actor in the specified Tenant, ordered newest first, together with cloud and Desktop floating window capacity limits.
+     */
+    get: operations["listPinnedWidgets"];
+    put?: never;
+    /**
+     * Pin an interactive chat HTML card for Web, Desktop, and Mobile sync.
+     * @description Saves a personal pinned live card linked to a conversation Message the caller can read. Enforces a maximum of 20 active cards per owner, 3 desktop-pinned floating windows per owner, a 128 KiB UTF-8 ceiling on html_fragment, and secret scanning on summary_json.
+     */
+    post: operations["createPinnedWidget"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove a pinned live card owned by the signed-in Human. */
+    delete: operations["deletePinnedWidget"];
+    options?: never;
+    head?: never;
+    /** Update metadata, size preset, summary, or Desktop pin state of a pinned live card. */
+    patch: operations["updatePinnedWidget"];
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/jury-verdicts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Commit one validated /jury verdict as a single collapsed card Message in a Room.
+     * @description Accepts a structured JuryVerdictCard (schema_version 1), validates all bounds and enums, scans for obvious secret patterns, and posts a single idempotent conversation Message into the Room (no multi-turn chat spam). Every field in the optional html_card fragment is server-escaped with zero untrusted client HTML accepted.
+     */
+    post: operations["postRoomJuryVerdict"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/overview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the signed-in Human's Life Alchemy ticket wall, single slow flashback, and 14-day undercurrent state.
+     * @description Returns up to 6 recent monthly perforated receipt ticket stubs (or one zero-privacy sample preview when no real stubs exist yet), today's single cross-time slow_flashback card with source_ref, and the quiet single undercurrent card (status "collecting" with evidence_days whenever fewer than 14 distinct active days have accumulated). Strong editorial redaction is enabled by default (redact=true); raw secrets and filesystem paths are permanently stripped and never restored even when redact=false.
+     */
+    get: operations["getLifeAlchemyOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/tickets/generate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Deterministically generate or refresh one monthly ticket stub.
+     * @description Aggregates the signed-in Human's own Daily/Weekly reports, Pocket Notes, accessible finalized meetings, and Work Items (strictly excluding Agent memory journal logs), permanently scrubs secrets and filesystem paths before persistence, and silently refreshes trailing 14-day undercurrent evidence counts.
+     */
+    post: operations["generateLifeAlchemyTicket"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ticketId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update the back-of-stub reflection note or stamp emblem. */
+    patch: operations["updateLifeAlchemyTicket"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/flashback/action": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Skip today's slow flashback or save a scrubbed line to today's Pocket Note. */
+    post: operations["recordLifeAlchemyFlashbackAction"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        experimentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Apply a quiet, zero-penalty action (try, dismiss, or mute) to one 14-day undercurrent experiment. */
+    post: operations["applyLifeAlchemyUndercurrentAction"];
     delete?: never;
     options?: never;
     head?: never;
@@ -7900,6 +8238,10 @@ export interface components {
       channel?: string;
       current_version?: string;
       current_origin?: components["schemas"]["LocalModelsKitOrigin"];
+      /** @description Installed inference and voice runtime engine versions included in the Computer's active localmodels kit (for example llama.cpp, polystrata, whisper.cpp, speech.cpp). Sent only when service_features declares local_models_kit_current_engines. */
+      current_engines?: {
+        [key: string]: string;
+      };
       available_version?: string;
       available_engines?: {
         [key: string]: string;
@@ -7983,6 +8325,51 @@ export interface components {
     };
     LocalModelsKitErrorResponse: {
       error: components["schemas"]["LocalModelsKitError"];
+    };
+    /** @description Live local mflux image generation engine status. */
+    LocalMultimodalImageStatus: {
+      installed: boolean;
+      running: boolean;
+      attached: boolean;
+      active_model?: string;
+      idle_ttl_seconds?: number;
+      preset_availability?: {
+        [key: string]: boolean;
+      };
+    };
+    /** @description Live local Wan2.1 exclusive video generation engine status. */
+    LocalMultimodalVideoStatus: {
+      installed: boolean;
+      running: boolean;
+      attached: boolean;
+      active_model?: string;
+    };
+    /** @description Live unified-memory MemoryArbiter status reported by an online Local Computer. */
+    LocalMultimodalArbiterStatus: {
+      /** Format: int64 */
+      safe_budget_bytes: number;
+      /** Format: int64 */
+      host_total_memory_bytes: number;
+      /** Format: int64 */
+      pinned_bytes: number;
+      /** Format: int64 */
+      loaded_llm_bytes: number;
+      /** Format: int64 */
+      active_multimodal_bytes: number;
+      yielded_to_modality?: string;
+      yielded_models?: string[];
+      active_leases: number;
+      exclusive_active: boolean;
+      queued_waiters: number;
+    };
+    /** @description Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer. */
+    LocalMultimodalStatusView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      available: boolean;
+      image?: components["schemas"]["LocalMultimodalImageStatus"];
+      video?: components["schemas"]["LocalMultimodalVideoStatus"];
+      arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
     };
     LocalModelGpu: {
       index: number;
@@ -8109,7 +8496,7 @@ export interface components {
     };
     LocalModelAvailability: {
       downloadable: boolean;
-      /** @description Present only when downloadable is false. */
+      /** @description Why the model cannot be downloaded, or why a downloadable model cannot currently fit in memory (MEMORY_INSUFFICIENT). */
       reason?: components["schemas"]["LocalModelAvailabilityReason"];
     };
     /**
@@ -8357,6 +8744,38 @@ export interface components {
       /** Format: int64 */
       context_delta_tokens: number;
     };
+    /**
+     * @description Live in-place inference engine upgrade overlay managed by the Local Computer Daemon while the model row keeps its underlying serving state.
+     * @enum {string}
+     */
+    LocalModelEngineUpgradeState:
+      | "staging"
+      | "waiting_for_idle"
+      | "restarting"
+      | "rolled_back"
+      | "failed";
+    /** @description Per-model inference engine drift and in-place upgrade state reported after a decoupled localmodels kit update. Sent only when service_features declares local_models_engine_upgrade. */
+    LocalModelEngineUpdate: {
+      available: boolean;
+      upgradeable: boolean;
+      installed_version?: string;
+      target_version?: string;
+      installed_label?: string;
+      target_label?: string;
+      /** @description Structured machine-readable blocker code such as cuda_driver_update_required, unsupported_platform, glibc_too_old, missing_host_library, insufficient_disk, model_retired, or weights_changed. */
+      blocked_reason?: string;
+      /** Format: int64 */
+      download_bytes?: number;
+      /** Format: int64 */
+      disk_delta_bytes?: number;
+      reuses_weights?: boolean;
+      requires_restart?: boolean;
+      release_notes?: string;
+      upgrade_state?: components["schemas"]["LocalModelEngineUpgradeState"];
+      progress?: components["schemas"]["LocalModelDownloadProgress"];
+      error?: components["schemas"]["LocalModelError"];
+      deferred?: boolean;
+    };
     /** @description One validated chat model of the catalog on this platform and its state on this Computer. Sizes are bytes; readers format them. */
     LocalModel: {
       id: components["schemas"]["LocalModelId"];
@@ -8465,6 +8884,8 @@ export interface components {
       quality_score?: number;
       /** @description Estimated single-stream decode speed on this host; absent when unknown. */
       estimated_tokens_per_second?: number;
+      /** @description Optional per-model inference engine drift and in-place upgrade status reported by decoupled localmodels kits. Sent only when service_features declares local_models_engine_upgrade. */
+      engine_update?: components["schemas"]["LocalModelEngineUpdate"];
     };
     /** @description An Agent whose runtime model is this model on this Computer. */
     LocalModelUser: {
@@ -8523,6 +8944,9 @@ export interface components {
       | "LOCAL_MODEL_GPU_UNSUPPORTED"
       | "LOCAL_MODEL_DRIVER_UPDATE_REQUIRED"
       | "LOCAL_MODEL_RUNTIME_DEPENDENCY_MISSING"
+      | "ENGINE_UPGRADE_UNSUPPORTED"
+      | "MODEL_BUSY"
+      | "AGENT_HAS_ACTIVE_RUNS"
       | "LOCAL_MODEL_ACTION_FAILED"
       | "LOCAL_MODEL_ACTION_UNCONFIRMED"
       | "LOCAL_MODELS_SERVICE_UNAVAILABLE";
@@ -8539,20 +8963,36 @@ export interface components {
     LocalModelsErrorResponse: {
       error: components["schemas"]["LocalModelsError"];
     };
-    /** @description A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load. */
+    /** @description A Human's action on one model. The click is the approval; there is no separate confirm step on the Computer. unload_first and force only with load; defer_until_idle and force_terminate only with upgrade_engine. */
     LocalModelActionRequest: {
       /** @enum {string} */
-      action: "download" | "cancel" | "load" | "unload" | "remove";
+      action:
+        | "download"
+        | "cancel"
+        | "load"
+        | "unload"
+        | "remove"
+        | "upgrade_engine";
       /** @description Loaded models in the same pool to unload before the load starts. */
       unload_first?: components["schemas"]["LocalModelId"][];
       /** @description Only with load. Override the memory safety guard when the Computer allows forced loading. */
       force?: boolean;
+      /** @description Only with upgrade_engine. Queue the engine upgrade to start as soon as active Agent replies finish on this model. */
+      defer_until_idle?: boolean;
+      /** @description Only with upgrade_engine. Stop active Agent Runs using this model and upgrade the inference engine immediately. */
+      force_terminate?: boolean;
     };
     LocalModelActionAccepted: {
       computer_id: components["schemas"]["Id"];
       model_id: components["schemas"]["LocalModelId"];
       /** @enum {string} */
-      action: "download" | "cancel" | "load" | "unload" | "remove";
+      action:
+        | "download"
+        | "cancel"
+        | "load"
+        | "unload"
+        | "remove"
+        | "upgrade_engine";
     };
     LocalSpeechViewUnavailableReason: {
       /** @enum {string} */
@@ -9683,6 +10123,8 @@ export interface components {
       root_message_id?: components["schemas"]["Id"];
       /** @description When the current Human pinned this Room. Omitted while the Room is unpinned. */
       pinned_at?: components["schemas"]["Timestamp"];
+      /** @description When the Room, Side Chat, or Thread's parent Room was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
       /** @description The first nine current members, Humans and Agents alike, in the order they joined, for the Room's avatar mosaic. A Thread previews its parent Room's members. */
       member_preview?: components["schemas"]["ActorRef"][];
     };
@@ -9711,6 +10153,8 @@ export interface components {
       created_by: components["schemas"]["ActorRef"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
+      /** @description When the Room, Side Chat, or Thread's parent Room was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
       direct_peer?: components["schemas"]["ActorRef"];
       direct_peer_active?: boolean;
       /** @description Parent Collaboration Room when kind is thread. Omitted otherwise. */
@@ -9721,14 +10165,17 @@ export interface components {
       side_chat_of_room_id?: components["schemas"]["Id"];
       /** @description Message ID in the parent Direct Room that this Side Chat forked from. Omitted otherwise. */
       forked_from_message_id?: components["schemas"]["Id"];
-      /** @description Timestamp when this Side Chat was archived. Omitted while active. */
-      archived_at?: components["schemas"]["Timestamp"];
     };
     /**
      * @description Product-level Message rendering and behavior category. conversation is Human-visible and Agent-inbox material. agent_runtime is Agent Inbox material and must not appear in the Human timeline, unread, latest_message, or room summary. room_notice is a Human-only timeline line about an Agent creation, a new member, or an Agent identity change; it never reaches an Agent and is not counted as unread or shown as latest_message.
      * @enum {string}
      */
     MessageKind: "conversation" | "agent_runtime" | "room_notice";
+    /**
+     * @description How TeamHub delivers a Human conversation Message when a target Agent already has a running turn. queue (default) appends the Message to run after the active turn finishes without interrupting it. steer injects the Message into the active turn immediately, falling back to queue when idle.
+     * @enum {string}
+     */
+    MessageDeliveryMode: "queue" | "steer";
     ReferenceSegment: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -10251,6 +10698,7 @@ export interface components {
       room_seq?: number;
       author: components["schemas"]["ActorRef"];
       message_kind: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       /** @description Exact display text reconstructed by concatenating segment content in array order. */
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
@@ -10289,6 +10737,8 @@ export interface components {
       parent_room_id?: components["schemas"]["Id"];
       /** @description Present for thread Rooms; the parent Room Message that opens this thread. */
       root_message_id?: components["schemas"]["Id"];
+      /** @description When the Room (or a Thread's parent Room) was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
     };
     MessageSearchHit: {
       message: components["schemas"]["Message"];
@@ -10584,6 +11034,35 @@ export interface components {
        */
       status: "canceled" | "not_running";
     };
+    RoomQueuedMessage: {
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      raw_message: string;
+      author: components["schemas"]["ActorRef"];
+      /** @description Agents whose queued Local Run currently holds this unclaimed Message. */
+      target_agents: components["schemas"]["ActorRef"][];
+      /** @description Queued Local Run IDs holding this unclaimed Message. */
+      run_ids: string[];
+      /** @description True when at least one queued target Agent has an active running Run that can accept a steer. */
+      can_steer: boolean;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    RoomQueuedMessageList: {
+      /** @description Unclaimed queued Human conversation Messages waiting for an Agent in this Room or Thread, oldest first. */
+      items: components["schemas"]["RoomQueuedMessage"][];
+    };
+    RoomQueuedMessageSteerResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "steered" | "not_running" | "already_claimed" | "not_queued";
+      steered_count: number;
+    };
+    RoomQueuedMessageCancelResult: {
+      message_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "canceled" | "already_claimed" | "not_queued";
+      canceled_count: number;
+    };
     WorkItemPage: {
       items: components["schemas"]["WorkItem"][];
       page: components["schemas"]["PageMeta"];
@@ -10844,6 +11323,7 @@ export interface components {
     MessageCreateRequest: {
       /** @description Human Message creation only accepts conversation. TeamHub uses conversation when omitted. */
       message_kind?: components["schemas"]["MessageKind"];
+      delivery_mode?: components["schemas"]["MessageDeliveryMode"];
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
       /** @description Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order. */
@@ -10871,6 +11351,10 @@ export interface components {
       room_id: components["schemas"]["Id"];
       /** @description Omitted while the Room is unpinned. */
       pinned_at?: components["schemas"]["Timestamp"];
+    };
+    RoomArchiveUpdateRequest: {
+      /** @description true to archive the Room; false to restore it. */
+      archived: boolean;
     };
     MessageActivityRedactedField: {
       path: string;
@@ -11817,6 +12301,93 @@ export interface components {
       | "runtime_incompatible"
       | "runtime_auth_required"
       | "runtime_unavailable";
+    /**
+     * @description Lifecycle status of the latest Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshStatus: "staging" | "settled" | "conflicted" | "failed";
+    /**
+     * @description Terminal settlement outcome of a finished Wiki refresh row.
+     * @enum {string}
+     */
+    PersonalWikiRefreshOutcomeKind: "applied" | "conflicted" | "failed";
+    /**
+     * @description Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
+     * @enum {string}
+     */
+    PersonalWikiDispatchFailureReason:
+      | "object_unavailable"
+      | "object_mismatch"
+      | "candidate_unavailable"
+      | "candidate_invalid"
+      | "settlement_unavailable"
+      | "computer_offline"
+      | "runtime_incompatible"
+      | "runtime_auth_required"
+      | "runtime_unavailable";
+    PersonalWikiDiagnosticsLatestRefresh: {
+      id: components["schemas"]["Id"];
+      status: components["schemas"]["PersonalWikiRefreshStatus"];
+      outcome?: components["schemas"]["PersonalWikiRefreshOutcomeKind"];
+      error_code?: components["schemas"]["PersonalWikiDispatchFailureReason"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      sources_deferred: boolean;
+      followup_requested: boolean;
+      capture_id?: string;
+    };
+    PersonalWikiDeferredSourceSample: {
+      source_id: string;
+      /** @enum {string} */
+      source_kind: "document" | "session";
+      title: string;
+      /** @enum {string} */
+      status: "pending" | "unsettled";
+      tries: number;
+    };
+    /**
+     * @description Why a bound Wiki source document is currently excluded from refresh admission.
+     * @enum {string}
+     */
+    PersonalWikiSourceRejectionReason:
+      | "unsupported_type"
+      | "too_large"
+      | "unreadable"
+      | "scanned"
+      | "no_text"
+      | "import_pending"
+      | "text_pending";
+    PersonalWikiExcludedSourceSample: {
+      document_id: components["schemas"]["Id"];
+      title: string;
+      source: string;
+      reason: components["schemas"]["PersonalWikiSourceRejectionReason"];
+      decided_at?: components["schemas"]["Timestamp"];
+    };
+    PersonalWikiSourceDiagnostics: {
+      usable_count: number;
+      published_count: number;
+      pending_count: number;
+      deferred_count: number;
+      excluded_count: number;
+      deferred_samples: components["schemas"]["PersonalWikiDeferredSourceSample"][];
+      excluded_samples: components["schemas"]["PersonalWikiExcludedSourceSample"][];
+    };
+    PersonalWikiCollectionCounts: {
+      projects: number;
+      topics: number;
+      contacts: number;
+      clients: number;
+      sessions: number;
+      total: number;
+    };
+    PersonalWikiDiagnostics: {
+      last_succeeded_at?: components["schemas"]["Timestamp"];
+      last_failed_at?: components["schemas"]["Timestamp"];
+      latest_refresh?: components["schemas"]["PersonalWikiDiagnosticsLatestRefresh"];
+      sources: components["schemas"]["PersonalWikiSourceDiagnostics"];
+      collections: components["schemas"]["PersonalWikiCollectionCounts"];
+    };
     PersonalWiki: {
       /** @description Absent until a write (binding or uploading a source, a refresh request from Memory) creates the Wiki root. */
       id?: components["schemas"]["Id"];
@@ -11840,6 +12411,8 @@ export interface components {
       current_revision_id?: components["schemas"]["Id"];
       created_at?: components["schemas"]["Timestamp"];
       updated_at?: components["schemas"]["Timestamp"];
+      /** @description Structured refresh diagnostics including latest failure code, source pipeline counts, samples, and collection counts. */
+      diagnostics?: components["schemas"]["PersonalWikiDiagnostics"];
     };
     PersonalWikiRefreshRequest: {
       /**
@@ -11847,6 +12420,10 @@ export interface components {
        * @description The business date the refresh is for. It scopes the request's idempotency, not the sources; omit it for the current date.
        */
       date?: string;
+      /** @description Optional Wiki page keys (for example projects/lingerx.md) to refresh incrementally from their cited sources without admitting unrelated sources. */
+      page_keys?: string[];
+      /** @description Optional source Document IDs to refresh incrementally without admitting unrelated sources. */
+      document_ids?: components["schemas"]["Id"][];
     };
     /**
      * @description accepted when the refresh was admitted and runs now; already_latest when every source is already in the published Wiki; in_progress when a refresh is already running; no_sources when the Wiki has no source to refresh from yet.
@@ -11859,6 +12436,69 @@ export interface components {
       | "no_sources";
     PersonalWikiRefresh: {
       outcome: components["schemas"]["PersonalWikiRefreshOutcome"];
+      /** @description Present when a refresh was accepted or is already in progress. */
+      refresh_id?: components["schemas"]["Id"];
+    };
+    /**
+     * @description Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
+     * @enum {string}
+     */
+    WikiSyncLinkFormat: "markdown" | "obsidian";
+    WikiGardenExportRequest: {
+      /** @description Optional Wiki page Document ID to sanitize and export. */
+      document_id?: components["schemas"]["Id"];
+      /** @description Optional Wiki page key (for example topics/architecture.md) to sanitize and export. */
+      page_key?: string;
+      /** @description Optional Wiki collection filter when exporting multiple pages. */
+      collection?: string;
+      /** @default markdown */
+      link_format: components["schemas"]["WikiSyncLinkFormat"];
+      /** @default true */
+      include_frontmatter: boolean;
+      /** @default true */
+      anonymize_contacts: boolean;
+    };
+    WikiGardenRedaction: {
+      kind: string;
+      count: number;
+      description: string;
+    };
+    WikiGardenExportPage: {
+      document_id: components["schemas"]["Id"];
+      page_key: string;
+      slug: string;
+      title: string;
+      collection: string;
+      updated_at: components["schemas"]["Timestamp"];
+      original_markdown: string;
+      sanitized_markdown: string;
+      redactions: components["schemas"]["WikiGardenRedaction"][];
+    };
+    WikiGardenExportResponse: {
+      /** @description Always false on 200 OK; secret-blocked responses return HTTP 422 with blocked=true. */
+      blocked: boolean;
+      pages: components["schemas"]["WikiGardenExportPage"][];
+    };
+    /**
+     * @description Severity classification for a detected secret pattern or high-entropy credential.
+     * @enum {string}
+     */
+    AgentPackageSecretFindingSeverity: "high" | "critical";
+    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
+    AgentPackageSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
+      masked_location: string;
+    };
+    WikiGardenBlockedResponse: {
+      /** @description Always true when secret scanning blocks public Knowledge Garden export. */
+      blocked: boolean;
+      code: string;
+      message: string;
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
     };
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
@@ -14388,6 +15028,25 @@ export interface components {
     SavingsReferenceModelRequest: {
       model_id: string;
     };
+    /** @description Live 24 GB unified-memory guard status reported by local-arena. */
+    JuryMemoryGuardStatus: {
+      /** Format: int64 */
+      host_total_memory_bytes: number;
+      constrained_16gb: boolean;
+      constrained_24gb: boolean;
+      max_active_debates: number;
+      active_debates: number;
+      max_concurrency: number;
+      max_distinct_local_models: number | null;
+      /** Format: int64 */
+      active_local_model_bytes: number;
+      heavy_model_single_concurrency: boolean;
+      default_max_tokens_per_turn: number;
+      hard_max_tokens_per_turn: number;
+      default_max_total_tokens: number;
+      hard_max_total_tokens: number;
+      estimated_kv_budget_ceiling_mib: number;
+    };
     JsonObjectPayload: {
       [key: string]: unknown;
     };
@@ -14498,20 +15157,10 @@ export interface components {
       include_mcp_servers?: boolean;
       /** @description Include explicitly bound Skill packages under skills/<name>/. Defaults to true. */
       include_skills?: boolean;
-    };
-    /**
-     * @description Severity classification for a detected secret pattern or high-entropy credential.
-     * @enum {string}
-     */
-    AgentPackageSecretFindingSeverity: "high" | "critical";
-    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
-    AgentPackageSecretFinding: {
-      file: string;
-      line: number;
-      column: number;
-      rule: string;
-      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
-      masked_location: string;
+      /** @description Optional v1.1 concise tagline displayed on blind-box preview cards. */
+      tagline?: string;
+      /** @description Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials. */
+      demo_prompts?: string[];
     };
     AgentPackageStrippedItem: {
       kind: string;
@@ -14565,6 +15214,8 @@ export interface components {
       package_kind: string;
       name: string;
       description: string;
+      tagline?: string;
+      demo_prompts?: string[];
       avatar_key?: string;
       has_memory: boolean;
       memory_files: string[];
@@ -14609,6 +15260,33 @@ export interface components {
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    /**
+     * @description Allowed transcript roles in a stateless 3-turn sandbox preview.
+     * @enum {string}
+     */
+    AgentPackagePreviewMessageRole: "user" | "assistant";
+    AgentPackagePreviewMessage: {
+      role: components["schemas"]["AgentPackagePreviewMessageRole"];
+      content: string;
+    };
+    AgentPackagePreviewChatRequest: {
+      /** @description Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1). */
+      archive_base64: string;
+      /** @description Alternating user/assistant preview messages ending with a user turn. Server strictly enforces at most 3 user turns. */
+      messages: components["schemas"]["AgentPackagePreviewMessage"][];
+    };
+    AgentPackagePreviewChatResponse: {
+      manifest_summary: components["schemas"]["AgentPackageManifestSummary"];
+      reply: string;
+      turn_index: number;
+      remaining_turns: number;
+      max_turns: number;
+      sandbox_guarantees: (
+        | "zero_persistence"
+        | "zero_tools"
+        | "zero_personal_data"
+      )[];
     };
     AgentMcpServerUpdateRequest: {
       name?: string;
@@ -15088,6 +15766,347 @@ export interface components {
       reply_audio_base64?: string;
       content_type?: string;
       friendly_status_message?: string;
+    };
+    /**
+     * @description Semantic tone hint for a structured companion widget metric.
+     * @enum {string}
+     */
+    PinnedWidgetMetricTone: "neutral" | "positive" | "warning" | "danger";
+    PinnedWidgetSummaryMetric: {
+      /** @description Short metric label without sensitive plaintext. */
+      label: string;
+      /** @description Formatted metric value without sensitive plaintext. */
+      value: string;
+      tone?: components["schemas"]["PinnedWidgetMetricTone"];
+    };
+    /** @description Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext. */
+    PinnedWidgetSummary: {
+      headline?: string;
+      metrics?: components["schemas"]["PinnedWidgetSummaryMetric"][];
+      updated_label?: string;
+    };
+    /**
+     * @description Floating window and companion card size preset.
+     * @enum {string}
+     */
+    PinnedWidgetSizePreset: "compact" | "medium" | "wide";
+    PinnedWidget: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      source_room_id: components["schemas"]["Id"];
+      source_message_id: components["schemas"]["Id"];
+      title: string;
+      /** @description Sandboxed HTML/SVG fragment capped at 128 KiB UTF-8 bytes. */
+      html_fragment: string;
+      summary_json: components["schemas"]["PinnedWidgetSummary"];
+      size_preset: components["schemas"]["PinnedWidgetSizePreset"];
+      desktop_pinned: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    PinnedWidgetListResponse: {
+      items: components["schemas"]["PinnedWidget"][];
+      max_widgets: number;
+      max_desktop_pinned: number;
+      desktop_pinned_count: number;
+    };
+    CreatePinnedWidgetRequest: {
+      source_room_id: components["schemas"]["Id"];
+      source_message_id: components["schemas"]["Id"];
+      title: string;
+      html_fragment: string;
+      summary_json?: components["schemas"]["PinnedWidgetSummary"];
+      size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
+      desktop_pinned?: boolean;
+    };
+    UpdatePinnedWidgetRequest: {
+      title?: string;
+      size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
+      desktop_pinned?: boolean;
+      summary_json?: components["schemas"]["PinnedWidgetSummary"];
+    };
+    /**
+     * @description Execution topology enforced by the 24 GB local memory guard.
+     * @enum {string}
+     */
+    JuryMode:
+      | "single_local_multi_persona"
+      | "hybrid_local_plus_cloud"
+      | "multi_local";
+    /**
+     * @description Overall verdict lamp synthesized across jurors.
+     * @enum {string}
+     */
+    JuryVerdictLabel: "consensus" | "split" | "caution";
+    JuryVerdictTallies: {
+      support: number;
+      caution: number;
+      oppose: number;
+      abstain: number;
+    };
+    /**
+     * @description Execution provider backing an individual juror persona.
+     * @enum {string}
+     */
+    JuryPersonaProvider: "local" | "cloud";
+    /**
+     * @description Structured stance cast by one juror during synthesis.
+     * @enum {string}
+     */
+    JuryVoteStance: "support" | "caution" | "oppose" | "abstain";
+    /**
+     * @description Lamp color derived from stance for compact card rendering.
+     * @enum {string}
+     */
+    JuryVoteLight: "green" | "amber" | "red" | "neutral";
+    JuryJurorVerdict: {
+      persona_id: string;
+      name: string;
+      role_label: string;
+      model_id: string;
+      provider: components["schemas"]["JuryPersonaProvider"];
+      stance: components["schemas"]["JuryVoteStance"];
+      light: components["schemas"]["JuryVoteLight"];
+      headline: string;
+      latency_ms: number;
+    };
+    JuryDivergencePosition: {
+      personaId: string;
+      stance: string;
+    };
+    JuryDivergence: {
+      topic: string;
+      positions: components["schemas"]["JuryDivergencePosition"][];
+    };
+    /**
+     * @description Whether moderator synthesis parsed structured JSON cleanly or fell back.
+     * @enum {string}
+     */
+    JuryParseMode: "structured" | "fallback";
+    JuryVerdictMemoryGuard: {
+      constrained_24gb: boolean;
+      max_active_debates: number;
+      effective_concurrency: number;
+      active_local_model_id: string | null;
+      multi_local_blocked: boolean;
+      shared_prefix_cache_enabled: boolean;
+      estimated_kv_delta_mib: number;
+    };
+    /** @description Structured /jury single-card verdict payload (schema_version = 1), aligned byte-for-byte with node-services local-arena CyberDebate output. */
+    JuryVerdictCard: {
+      /** @enum {integer} */
+      schema_version: 1;
+      debate_id: string;
+      topic: string;
+      jury_mode: components["schemas"]["JuryMode"];
+      summary: string;
+      verdict_label: components["schemas"]["JuryVerdictLabel"];
+      tallies: components["schemas"]["JuryVerdictTallies"];
+      jurors: components["schemas"]["JuryJurorVerdict"][];
+      consensus: string[];
+      divergences: components["schemas"]["JuryDivergence"][];
+      recommended_next_steps: string[];
+      rounds_completed: number;
+      total_tokens: number;
+      budget_exhausted: boolean;
+      parse_mode: components["schemas"]["JuryParseMode"];
+      memory_guard: components["schemas"]["JuryVerdictMemoryGuard"];
+      details_collapsed_by_default: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** @description Optional count of entities redacted by the Privacy Airlock during hybrid jury calls. */
+      airlock_redacted_count?: number;
+    };
+    /**
+     * @description Single-message rendering format posted into the Room. html_card renders a server-escaped collapsible HTML verdict card alongside a plain-text summary; text_summary writes only the compact plain-text verdict.
+     * @enum {string}
+     */
+    RoomJuryVerdictFormat: "html_card" | "text_summary";
+    PostRoomJuryVerdictRequest: {
+      verdict_card: components["schemas"]["JuryVerdictCard"];
+      format?: components["schemas"]["RoomJuryVerdictFormat"];
+    };
+    PostRoomJuryVerdictResponse: {
+      message: components["schemas"]["Message"];
+      verdict_card: components["schemas"]["JuryVerdictCard"];
+      format: components["schemas"]["RoomJuryVerdictFormat"];
+    };
+    /**
+     * @description Minimal woodcut-style stamp emblem embossed on a monthly ticket stub.
+     * @enum {string}
+     */
+    LifeTicketStampKind:
+      | "paper"
+      | "compass"
+      | "lantern"
+      | "sprout"
+      | "archive"
+      | "spark";
+    LifeTicketStats: {
+      active_days: number;
+      daily_reports: number;
+      weekly_reports: number;
+      pocket_notes: number;
+      meetings: number;
+      tasks_resolved: number;
+      tracking_done: number;
+    };
+    /**
+     * @description Human personal record source category backing a ticket highlight or slow flashback.
+     * @enum {string}
+     */
+    LifeTicketSourceKind:
+      | "daily_report"
+      | "weekly_report"
+      | "pocket_note"
+      | "meeting"
+      | "work_item"
+      | "tracking_item";
+    LifeTicketHighlight: {
+      id: string;
+      /** @description Permanently secret- and filesystem-path-scrubbed highlight line. When redact=true (default), names, handles, domains, amounts, and identifiers are also masked for safe sharing. */
+      text: string;
+      source_kind: components["schemas"]["LifeTicketSourceKind"];
+      source_date: string;
+      source_ref?: string;
+    };
+    LifeTicketSourceRef: {
+      source_kind: components["schemas"]["LifeTicketSourceKind"];
+      source_date: string;
+      /** @description Opaque source reference (never a local filesystem path). */
+      source_ref: string;
+    };
+    LifeTicket: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      month_key: string;
+      serial_no: string;
+      /** @description Display title projected according to redact=true|false (secrets and paths never restored). */
+      title: string;
+      redacted_title: string;
+      subtitle: string;
+      stamp_kind: components["schemas"]["LifeTicketStampKind"];
+      stats_json: components["schemas"]["LifeTicketStats"];
+      highlights: components["schemas"]["LifeTicketHighlight"][];
+      source_refs: components["schemas"]["LifeTicketSourceRef"][];
+      redaction_count: number;
+      flipped_note: string;
+      is_sample: boolean;
+      redacted: boolean;
+      /** Format: date-time */
+      generated_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @enum {string} */
+    LifeFlashbackDistanceKind:
+      | "one_year"
+      | "six_months"
+      | "three_months"
+      | "one_month"
+      | "two_weeks"
+      | "earlier";
+    LifeSlowFlashback: {
+      source_ref: string;
+      source_kind: components["schemas"]["LifeTicketSourceKind"];
+      source_date: string;
+      distance_kind: components["schemas"]["LifeFlashbackDistanceKind"];
+      days_ago: number;
+      title?: string;
+      excerpt: string;
+      redacted: boolean;
+      redaction_count: number;
+    };
+    /** @enum {string} */
+    LifeUndercurrentStatus:
+      | "collecting"
+      | "surfaced"
+      | "trying"
+      | "dismissed"
+      | "muted";
+    LifeUndercurrentSignal: {
+      metric: string;
+      required_days: number;
+      evidence_days: number;
+      ratio?: number;
+      peak_label?: string;
+    };
+    LifeUndercurrentExperiment: {
+      id: components["schemas"]["Id"];
+      pattern_key: string;
+      title: string;
+      hypothesis: string;
+      evidence_summary: string;
+      evidence_days: number;
+      required_days: number;
+      status: components["schemas"]["LifeUndercurrentStatus"];
+      signal: components["schemas"]["LifeUndercurrentSignal"];
+      /** Format: date-time */
+      started_at?: string;
+      /** Format: date-time */
+      ends_at?: string;
+      feedback_note: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Single quiet undercurrent state returned inside the overview payload. When fewer than 14 distinct active days have been collected, status is "collecting" and experiment is omitted. */
+    LifeUndercurrentSummary: {
+      status: components["schemas"]["LifeUndercurrentStatus"];
+      evidence_days: number;
+      required_days: number;
+      experiment?: components["schemas"]["LifeUndercurrentExperiment"];
+    };
+    LifeAlchemyOverviewResponse: {
+      reference_day: string;
+      redacted: boolean;
+      /** @description True when the owner has no real generated ticket stubs yet and tickets contains one zero-privacy deterministic sample preview. */
+      sample_preview: boolean;
+      max_tickets: number;
+      tickets: components["schemas"]["LifeTicket"][];
+      slow_flashback?: components["schemas"]["LifeSlowFlashback"];
+      undercurrent: components["schemas"]["LifeUndercurrentSummary"];
+    };
+    GenerateLifeTicketRequest: {
+      /** @description Target month in YYYY-MM format (defaults to current UTC month). */
+      month_key?: string;
+      /**
+       * @description Strong editorial masking flag (default true; secrets and paths are never restored).
+       * @default true
+       */
+      redact: boolean;
+    };
+    UpdateLifeTicketRequest: {
+      /** @description Short personal reflection stored on the back of the ticket stub. */
+      flipped_note?: string;
+      stamp_kind?: components["schemas"]["LifeTicketStampKind"];
+      /** @default true */
+      redact: boolean;
+    };
+    /** @enum {string} */
+    LifeFlashbackActionKind: "skip" | "save_note";
+    LifeFlashbackActionRequest: {
+      source_ref: string;
+      action: components["schemas"]["LifeFlashbackActionKind"];
+      flashback_date?: string;
+      /** @description Optional short scrubbed excerpt saved into today's Pocket Note when action is save_note. */
+      note_excerpt?: string;
+    };
+    LifeFlashbackActionResponse: {
+      source_ref: string;
+      action: components["schemas"]["LifeFlashbackActionKind"];
+      flashback_date: string;
+      saved_to_pocket: boolean;
+    };
+    /** @enum {string} */
+    LifeUndercurrentActionKind: "try" | "dismiss" | "mute";
+    LifeUndercurrentActionRequest: {
+      action: components["schemas"]["LifeUndercurrentActionKind"];
+      /** @description Optional quiet reflection note saved alongside the zero-penalty action. */
+      feedback_note?: string;
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -16912,6 +17931,33 @@ export interface operations {
       504: components["responses"]["LocalModelsKitRefused"];
     };
   };
+  getLocalComputerMultimodalStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live multimodal runtime and MemoryArbiter status (or available=false fallback). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMultimodalStatusView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getLocalComputerModels: {
     parameters: {
       query?: never;
@@ -18220,6 +19266,82 @@ export interface operations {
       409: components["responses"]["Conflict"];
     };
   };
+  listRoomQueuedMessages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Unclaimed queued Human conversation Messages for a Room member, oldest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  steerRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Promotion outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageSteerResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  cancelRoomQueuedMessage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: string;
+        messageId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancellation outcome for the queued Message. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomQueuedMessageCancelResult"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   listRoomWorkItems: {
     parameters: {
       query?: {
@@ -18906,6 +20028,37 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  updateRoomArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoomArchiveUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Current Room state after archiving or restoring. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Room"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getMessage: {
@@ -20001,6 +21154,45 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  exportPersonalWikiGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WikiGardenExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified sanitized Knowledge Garden export preview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenExportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      /** @description Export hard-blocked because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiGardenBlockedResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalKnowledgeGraphVisualization: {
@@ -25891,6 +27083,29 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  getLocalArenaGuard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live /jury memory guard limits and active usage. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JuryMemoryGuardStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   runLocalArenaDebate: {
     parameters: {
       query?: never;
@@ -26843,6 +28058,48 @@ export interface operations {
       };
     };
   };
+  previewChatTenantAgentPackage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPackagePreviewChatRequest"];
+      };
+    };
+    responses: {
+      /** @description Stateless sandbox trial reply and remaining turn counters. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackagePreviewChatResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Preview refused because the archive contains detected credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+      429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   deleteAgentMcpServer: {
     parameters: {
       query?: never;
@@ -27685,6 +28942,357 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listPinnedWidgets: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Active pinned live cards for the signed-in Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedWidgetListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createPinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreatePinnedWidgetRequest"];
+      };
+    };
+    responses: {
+      /** @description Pinned live card created. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedWidget"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Structured summary_json was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  deletePinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Pinned live card deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePinnedWidget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdatePinnedWidgetRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated pinned live card. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedWidget"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Structured summary_json was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  postRoomJuryVerdict: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        roomId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PostRoomJuryVerdictRequest"];
+      };
+    };
+    responses: {
+      /** @description Single collapsed /jury verdict Message committed to the Room. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PostRoomJuryVerdictResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Verdict payload blocked because potential credentials were detected. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getLifeAlchemyOverview: {
+    parameters: {
+      query?: {
+        redact?: boolean;
+        months?: number;
+        day?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Life Alchemy overview payload for the signed-in Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeAlchemyOverviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  generateLifeAlchemyTicket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["GenerateLifeTicketRequest"];
+      };
+    };
+    responses: {
+      /** @description Generated or refreshed monthly ticket stub. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeTicket"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  updateLifeAlchemyTicket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ticketId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateLifeTicketRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated monthly ticket stub. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeTicket"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Input text was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  recordLifeAlchemyFlashbackAction: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LifeFlashbackActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Slow flashback action recorded. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeFlashbackActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Input text was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  applyLifeAlchemyUndercurrentAction: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        experimentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LifeUndercurrentActionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated undercurrent experiment. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LifeUndercurrentExperiment"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Optional feedback_note was rejected because it contains potential secrets. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
 }

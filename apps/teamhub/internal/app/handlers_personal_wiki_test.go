@@ -1,0 +1,86 @@
+package app
+
+import (
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+func TestPersonalWikiModelMapsDiagnostics(t *testing.T) {
+	succeededAt := time.Date(2026, 12, 4, 19, 47, 6, 0, time.UTC)
+	failedAt := time.Date(2026, 12, 5, 17, 58, 54, 0, time.UTC)
+	decidedAt := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	model := personalWikiModel(document.PersonalWiki{
+		ID:                  "wiki_1",
+		TenantID:            "tenant_1",
+		OwnerActorID:        "actor_1",
+		PublishedGeneration: 2,
+		State:               "failed",
+		LatestRefreshID:     "refresh_2",
+		CurrentRevisionID:   "rev_2",
+		CreatedAt:           succeededAt,
+		UpdatedAt:           failedAt,
+		Diagnostics: &document.WikiRefreshDiagnostics{
+			LastSucceededAt: &succeededAt,
+			LastFailedAt:    &failedAt,
+			LatestRefresh: &document.WikiDiagnosticsLatestRefresh{
+				ID:                "refresh_2",
+				Status:            "failed",
+				Outcome:           "failed",
+				ErrorCode:         "candidate_unavailable",
+				CreatedAt:         failedAt.Add(-time.Hour),
+				UpdatedAt:         failedAt,
+				SourcesDeferred:   true,
+				FollowupRequested: false,
+			},
+			Sources: document.WikiSourceDiagnostics{
+				UsableCount:    353,
+				PublishedCount: 165,
+				PendingCount:   190,
+				DeferredCount:  2,
+				ExcludedCount:  1,
+				DeferredSamples: []document.WikiDeferredSourceSample{
+					{SourceID: "doc_1", SourceKind: "document", Title: "Architecture.md", Status: "unsettled", Tries: 1},
+					{SourceID: "sess_1", SourceKind: "session", Title: "Core Room 2026-12-05", Status: "pending", Tries: 0},
+				},
+				ExcludedSamples: []document.WikiExcludedSourceSample{
+					{DocumentID: "doc_2", Title: "build.patch", Source: "my_pages", Reason: "unsupported_type", DecidedAt: &decidedAt},
+				},
+			},
+			Collections: document.WikiCollectionCounts{
+				Projects: 5,
+				Topics:   0,
+				Contacts: 0,
+				Clients:  0,
+				Sessions: 0,
+				Total:    5,
+			},
+		},
+	})
+
+	if model.FailureReason != nil {
+		t.Fatalf("FailureReason = %v, want nil for non-runtime error code", *model.FailureReason)
+	}
+	if model.Diagnostics == nil || model.Diagnostics.LatestRefresh == nil {
+		t.Fatal("expected Diagnostics and LatestRefresh to be mapped")
+	}
+	if got := *model.Diagnostics.LatestRefresh.ErrorCode; got != httpapi.PersonalWikiDispatchFailureReason("candidate_unavailable") {
+		t.Fatalf("LatestRefresh.ErrorCode = %q, want candidate_unavailable", got)
+	}
+	if !model.Diagnostics.LatestRefresh.SourcesDeferred {
+		t.Fatal("expected SourcesDeferred = true")
+	}
+	if model.Diagnostics.Sources.PendingCount != 190 || model.Diagnostics.Sources.DeferredCount != 2 || model.Diagnostics.Sources.ExcludedCount != 1 {
+		t.Fatalf("unexpected source counts: %+v", model.Diagnostics.Sources)
+	}
+	if len(model.Diagnostics.Sources.DeferredSamples) != 2 || len(model.Diagnostics.Sources.ExcludedSamples) != 1 {
+		t.Fatalf("unexpected samples: deferred=%d excluded=%d",
+			len(model.Diagnostics.Sources.DeferredSamples), len(model.Diagnostics.Sources.ExcludedSamples))
+	}
+	if model.Diagnostics.Collections.Projects != 5 || model.Diagnostics.Collections.Total != 5 {
+		t.Fatalf("unexpected collection counts: %+v", model.Diagnostics.Collections)
+	}
+}

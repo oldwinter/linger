@@ -126,7 +126,7 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 	case strings.Contains(sql, "-- name: HasWorkRoomLink "):
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: GetRoomForAccount "):
-		row := make([]any, 26)
+		row := make([]any, 27)
 		row[0] = "room_1"
 		row[1] = tx.roomTenantID
 		row[2] = "Room"
@@ -528,7 +528,7 @@ func TestNewServiceClonesSigningKeyAndDefaultsLoggerUnderRace(t *testing.T) {
 
 func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T) {
 	makeRow := func(id, kind, body string) []any {
-		row := make([]any, 20)
+		row := make([]any, 21)
 		row[0] = id
 		row[1] = "tenant_1"
 		row[2] = "room_1"
@@ -537,9 +537,10 @@ func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T
 		row[5] = body
 		row[6] = []byte(fmt.Sprintf(`[{"type":"text","content":%q}]`, body))
 		row[8] = kind
-		row[12] = pgtype.Timestamptz{Time: time.Date(2026, 8, 17, 10, 0, 0, 0, time.UTC), Valid: true}
-		row[15] = "human"
-		row[16] = "Alice"
+		row[9] = "queue"
+		row[13] = pgtype.Timestamptz{Time: time.Date(2026, 8, 17, 10, 0, 0, 0, time.UTC), Valid: true}
+		row[16] = "human"
+		row[17] = "Alice"
 		return row
 	}
 	page1 := make([][]any, 0, 200)

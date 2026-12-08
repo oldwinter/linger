@@ -49,10 +49,18 @@ func TestInboxMessagesQueueRunsInTheirTransaction(t *testing.T) {
 		t.Fatalf("claim first Run=%+v err=%v", claimed, err)
 	}
 
-	// A targeted Message steers the running Run that reads its Inbox.
-	steered := queueRuntimeInboxMessage(t, env, "queue-mention", "5", "mention", true)
+	// A targeted conversation Message defaults to queue beside a running Run;
+	// explicit delivery_mode='steer' steers the running Run that reads its Inbox.
+	queuedMention := queueRuntimeInboxMessage(t, env, "queue-mention-default", "5", "default queued mention", true)
+	if queuedMention.Status != "handled" || queuedMention.SteerGroupID != "" || queuedMention.RunID == "" || queuedMention.RunID == first.RunID {
+		t.Fatalf("default mention beside the reading Run did not queue: %+v", queuedMention)
+	}
+	if _, err := env.service.CancelLocalRun(t.Context(), agentruntimestate.CancelLocalRunInput{ContextKey: env.contextKey, Epoch: env.epoch, RunID: queuedMention.RunID}); err != nil {
+		t.Fatal(err)
+	}
+	steered := queueRuntimeInboxMessageWithMode(t, env, "queue-mention", "6", "mention", true, "steer")
 	if steered.Status != "steering" || steered.SteerGroupID == "" || steered.RunID != "" {
-		t.Fatalf("mention beside the reading Run did not steer: %+v", steered)
+		t.Fatalf("explicit steer mention beside the reading Run did not steer: %+v", steered)
 	}
 	var payload json.RawMessage
 	if err := env.pool.QueryRow(t.Context(), `SELECT payload FROM agent_runtime_inputs WHERE input_id=$1`, steered.InputID).Scan(&payload); err != nil {
@@ -65,13 +73,14 @@ func TestInboxMessagesQueueRunsInTheirTransaction(t *testing.T) {
 				ID           string `json:"id"`
 				Mentioned    bool   `json:"mentioned"`
 				MessageKind  string `json:"messageKind"`
+				DeliveryMode string `json:"deliveryMode"`
 				FiredRoutine *bool  `json:"firedRoutine"`
 			} `json:"messages"`
 		} `json:"acceptedNotification"`
 	}
 	if err := json.Unmarshal(payload, &notification); err != nil || !notification.Accepted.Targeted ||
 		len(notification.Accepted.Messages) != 1 || notification.Accepted.Messages[0].ID != "queue-mention" || !notification.Accepted.Messages[0].Mentioned ||
-		notification.Accepted.Messages[0].MessageKind != "conversation" || notification.Accepted.Messages[0].FiredRoutine != nil {
+		notification.Accepted.Messages[0].MessageKind != "conversation" || notification.Accepted.Messages[0].DeliveryMode != "steer" || notification.Accepted.Messages[0].FiredRoutine != nil {
 		t.Fatalf("steer payload=%s err=%v", payload, err)
 	}
 	if _, err := env.service.FinishLocalRun(t.Context(), agentruntimestate.FinishLocalRunInput{ContextKey: env.contextKey, Epoch: env.epoch,
@@ -91,11 +100,11 @@ func TestInboxMessagesQueueRunsInTheirTransaction(t *testing.T) {
 	if err != nil || other.Run == nil || other.Run.RunID != trusted.RunID || !other.Run.ContinuesContext {
 		t.Fatalf("claim trusted Run=%+v err=%v", other, err)
 	}
-	chat := queueRuntimeInboxMessage(t, env, "queue-chat-beside", "6", "beside", true)
+	chat := queueRuntimeInboxMessageWithMode(t, env, "queue-chat-beside", "7", "beside", true, "steer")
 	if chat.Status != "steering" || chat.SteerGroupID == "" {
-		t.Fatalf("chat beside a Run that does not read the Inbox did not steer: %+v", chat)
+		t.Fatalf("explicit steer chat beside a Run that does not read the Inbox did not steer: %+v", chat)
 	}
-	wake := queueRuntimeWakeMessage(t, env, "queue-wake-beside", "7", false)
+	wake := queueRuntimeWakeMessage(t, env, "queue-wake-beside", "8", false)
 	if wake.Status != "handled" || wake.RunID == "" || wake.RunID == trusted.RunID {
 		t.Fatalf("targeted wake beside a Run that does not read the Inbox: %+v", wake)
 	}
@@ -129,6 +138,26 @@ func TestMetaChatIsClaimedBeforeOlderQueuedWork(t *testing.T) {
 	if err != nil || claimed.Run == nil || claimed.Run.RunID != chat.RunID {
 		t.Fatalf("claim=%+v err=%v, want the chat Run %s before the older Run %s", claimed, err, chat.RunID, routine.RunID)
 	}
+}
+
+// queueRuntimeInboxMessageWithMode writes a conversation Message with an
+// explicit delivery_mode ('queue' or 'steer') and queues it for env's Context.
+func queueRuntimeInboxMessageWithMode(t *testing.T, env runtimeStateTestEnv, messageID, sequence, body string, mentioned bool, deliveryMode string) queuedRuntimeInboxInput {
+	t.Helper()
+	segments, err := json.Marshal([]map[string]string{{"type": "text", "content": body}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,delivery_mode)
+		VALUES($1,'tenant_acme',$2,'actor_acme_alice',$3,$4::jsonb,$5)`, messageID, testRuntimeInboxRoom, body, segments, deliveryMode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `SELECT queue_agent_inbox_notification($1,$2,'tenant_acme',$3,$4::bigint,$5)`,
+		env.contextKey, "room:"+testRuntimeInboxRoom, messageID, sequence, mentioned); err != nil {
+		t.Fatalf("queue Inbox Message %s: %v", messageID, err)
+	}
+	return queuedRuntimeInbox(t, env.pool, env.contextKey, messageID)
 }
 
 // queueRuntimeWakeMessage writes a hidden agent_runtime Message in the test

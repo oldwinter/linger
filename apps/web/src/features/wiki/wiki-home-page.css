@@ -243,3 +243,612 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
+
+/* --- Life Waste Alchemy (#05 light) perforated ticket-stub surfaces --- */
+.wiki-alchemy-teaser {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px dashed #cbbba1;
+  border-radius: var(--app-card-radius);
+  background: #faf6ee;
+  color: #1a1816;
+  text-decoration: none;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease;
+}
+.wiki-alchemy-teaser:hover {
+  background: #f4ede0;
+  border-color: #b4a184;
+}
+.wiki-alchemy-teaser:focus-visible {
+  outline: 2px solid var(--app-focus, #8a5a10);
+  outline-offset: 2px;
+}
+.wiki-alchemy-teaser-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #1a1816;
+}
+.wiki-alchemy-teaser-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #5c5347;
+}
+[data-theme="dark"] .wiki-alchemy-teaser {
+  border-color: #4a4239;
+  background: #1e1c1a;
+  color: #f2efe9;
+}
+[data-theme="dark"] .wiki-alchemy-teaser:hover {
+  background: #262320;
+  border-color: #63584c;
+}
+[data-theme="dark"] .wiki-alchemy-teaser-title {
+  color: #f2efe9;
+}
+[data-theme="dark"] .wiki-alchemy-teaser-sub {
+  color: #b5aca0;
+}
+
+/* Warm archival paper (Light: #FAF6EE / #1A1816 = 16.4:1)
+   Warm charcoal letterpress (Town Dark: #1E1C1A / #F2EFE9 = 14.8:1) */
+.life-alchemy-page {
+  --la-paper: #faf6ee;
+  --la-paper-back: #f3ecdf;
+  --la-desk-notch: var(--app-canvas, #fcfcf9);
+  --la-ink: #1a1816;
+  --la-muted: #5c5347;
+  --la-border: #cbbba1;
+  --la-border-strong: #a7967a;
+  --la-pill-bg: #efe8da;
+  --la-pill-ink: #383128;
+  --la-accent-bg: #f1e3cc;
+  --la-accent-ink: #6a4208;
+  --la-btn-primary-bg: #1a1816;
+  --la-btn-primary-ink: #faf6ee;
+  --la-btn-primary-hover: #302c28;
+  --la-warn-bg: #fdf1df;
+  --la-warn-border: #c58a2d;
+  --la-warn-ink: #6e4406;
+  --la-danger-ink: #a61f16;
+  --la-success-ink: #1c5737;
+  --la-shadow:
+    0 8px 22px rgba(26, 24, 22, 0.08), 0 1px 2px rgba(26, 24, 22, 0.06);
+  --la-stamp-paper: #5c5347;
+  --la-stamp-compass: #2b4b7c;
+  --la-stamp-lantern: #8a5a10;
+  --la-stamp-sprout: #255b3d;
+  --la-stamp-archive: #47525e;
+  --la-stamp-spark: #9a3b26;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding-bottom: 40px;
+}
+
+[data-theme="dark"] .life-alchemy-page {
+  --la-paper: #1e1c1a;
+  --la-paper-back: #25221f;
+  --la-desk-notch: var(--app-canvas, #161614);
+  --la-ink: #f2efe9;
+  --la-muted: #b5aca0;
+  --la-border: #474038;
+  --la-border-strong: #685e52;
+  --la-pill-bg: #2c2824;
+  --la-pill-ink: #e2dbd0;
+  --la-accent-bg: #362d20;
+  --la-accent-ink: #e7be77;
+  --la-btn-primary-bg: #f2efe9;
+  --la-btn-primary-ink: #1a1816;
+  --la-btn-primary-hover: #dfd9ce;
+  --la-warn-bg: #332818;
+  --la-warn-border: #9a6c24;
+  --la-warn-ink: #f0c97e;
+  --la-danger-ink: #f5958c;
+  --la-success-ink: #82cca2;
+  --la-shadow: 0 10px 26px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.28);
+  --la-stamp-paper: #b5aca0;
+  --la-stamp-compass: #8eb4e6;
+  --la-stamp-lantern: #e2b565;
+  --la-stamp-sprout: #7bc49a;
+  --la-stamp-archive: #a9b4c0;
+  --la-stamp-spark: #e68f75;
+}
+
+.life-alchemy-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.life-alchemy-month-input {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--la-border);
+  border-radius: 8px;
+  background: var(--la-paper);
+  color: var(--la-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+}
+.life-alchemy-month-input:focus-visible {
+  outline: 2px solid var(--la-stamp-lantern);
+  outline-offset: 2px;
+}
+
+.life-alchemy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  text-decoration: none;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+.life-alchemy-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.life-alchemy-btn:focus-visible {
+  outline: 2px solid var(--la-stamp-lantern);
+  outline-offset: 2px;
+}
+.life-alchemy-btn--primary {
+  background: var(--la-btn-primary-bg);
+  color: var(--la-btn-primary-ink);
+}
+.life-alchemy-btn--primary:hover:not(:disabled) {
+  background: var(--la-btn-primary-hover);
+}
+.life-alchemy-btn--ghost {
+  border-color: var(--la-border);
+  background: transparent;
+  color: var(--la-ink);
+}
+.life-alchemy-btn--ghost:hover:not(:disabled) {
+  background: var(--la-pill-bg);
+  border-color: var(--la-border-strong);
+}
+.life-alchemy-btn--warn {
+  border-color: var(--la-warn-border);
+  background: var(--la-warn-bg);
+  color: var(--la-warn-ink);
+}
+
+.life-alchemy-confirm-strip,
+.life-alchemy-sample-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--la-border);
+  border-radius: 10px;
+  background: var(--la-paper);
+  color: var(--la-ink);
+}
+.life-alchemy-confirm-strip {
+  border-color: var(--la-warn-border);
+  background: var(--la-warn-bg);
+}
+.life-alchemy-confirm-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--la-warn-ink);
+}
+
+.life-alchemy-flashback,
+.life-alchemy-undercurrent {
+  padding: 18px 20px;
+  border: 1px solid var(--la-border);
+  border-radius: 12px;
+  background: var(--la-paper);
+  color: var(--la-ink);
+  box-shadow: var(--la-shadow);
+}
+.life-alchemy-undercurrent--quiet {
+  border-style: dashed;
+  box-shadow: none;
+}
+.life-alchemy-flashback-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--la-ink);
+}
+.life-alchemy-flashback-excerpt {
+  font-size: 14.5px;
+  line-height: 1.6;
+  color: var(--la-ink);
+  overflow-wrap: anywhere;
+}
+
+.life-alchemy-wall-heading {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--app-ink);
+}
+
+.life-alchemy-wall-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  align-items: start;
+}
+.life-alchemy-wall-grid.is-single {
+  grid-template-columns: minmax(0, 520px);
+}
+
+/* Individual perforated receipt stub */
+.life-alchemy-ticket {
+  position: relative;
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--la-paper);
+  color: var(--la-ink);
+  border-inline: 1px solid var(--la-border);
+  box-shadow: var(--la-shadow);
+  overflow: hidden;
+  transition: background-color 0.2s ease;
+}
+.life-alchemy-ticket.is-flipped {
+  background: var(--la-paper-back);
+}
+
+.life-alchemy-ticket-edge {
+  height: 9px;
+  width: 100%;
+  flex-shrink: 0;
+  background-repeat: repeat-x;
+  background-size: 18px 9px;
+}
+.life-alchemy-ticket-edge--top {
+  border-top: 1px dashed var(--la-border);
+  background-image: radial-gradient(
+    circle at 9px 0,
+    var(--la-desk-notch) 4.5px,
+    transparent 5px
+  );
+}
+.life-alchemy-ticket-edge--bottom {
+  border-bottom: 1px dashed var(--la-border);
+  background-image: radial-gradient(
+    circle at 9px 9px,
+    var(--la-desk-notch) 4.5px,
+    transparent 5px
+  );
+}
+
+.life-alchemy-ticket-face {
+  display: flex;
+  flex-direction: column;
+  padding: 18px 22px 16px;
+}
+.life-alchemy-ticket-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.life-alchemy-serial {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--la-muted);
+}
+.life-alchemy-ticket-title {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  color: var(--la-ink);
+  overflow-wrap: anywhere;
+}
+.life-alchemy-ticket-subtitle {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--la-muted);
+  overflow-wrap: anywhere;
+}
+
+.life-alchemy-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--la-pill-bg);
+  color: var(--la-pill-ink);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.life-alchemy-pill--accent {
+  background: var(--la-accent-bg);
+  color: var(--la-accent-ink);
+}
+.life-alchemy-section-kicker {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--la-muted);
+}
+.life-alchemy-meta-note {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--la-muted);
+}
+.life-alchemy-inline-error {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--la-danger-ink);
+}
+.life-alchemy-inline-status {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--la-success-ink);
+}
+
+/* Waist perforation with left/right semi-circular ticket punches */
+.life-alchemy-tear-line {
+  position: relative;
+  height: 1px;
+  margin: 18px -22px;
+  border-top: 1.5px dashed var(--la-border);
+}
+.life-alchemy-tear-line::before,
+.life-alchemy-tear-line::after {
+  content: "";
+  position: absolute;
+  top: -9px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--la-desk-notch);
+  border: 1px solid var(--la-border);
+}
+.life-alchemy-tear-line::before {
+  left: -9px;
+}
+.life-alchemy-tear-line::after {
+  right: -9px;
+}
+
+.life-alchemy-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.life-alchemy-stats-grid > div {
+  display: flex;
+  flex-direction: column-reverse;
+  min-width: 0;
+}
+.life-alchemy-stats-grid dt {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--la-muted);
+  white-space: normal;
+}
+.life-alchemy-stamp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+@container (max-width: 340px) {
+  .life-alchemy-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
+  .life-alchemy-stamp-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.life-alchemy-stats-grid dd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--la-ink);
+}
+
+.life-alchemy-highlights {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--la-border);
+}
+.life-alchemy-empty-lines {
+  font-size: 13px;
+  color: var(--la-muted);
+}
+.life-alchemy-highlight-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.life-alchemy-highlight-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--la-muted);
+}
+.life-alchemy-highlight-text {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--la-ink);
+  overflow-wrap: anywhere;
+}
+
+.life-alchemy-note-preview {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--la-pill-bg);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--la-ink);
+  overflow-wrap: anywhere;
+}
+
+.life-alchemy-ticket-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 22px 12px;
+  border-top: 1px dashed var(--la-border);
+}
+
+/* Stamp emblems */
+.life-alchemy-stamp {
+  transform: rotate(-8deg);
+  opacity: 0.9;
+}
+.life-alchemy-stamp--paper {
+  color: var(--la-stamp-paper);
+}
+.life-alchemy-stamp--compass {
+  color: var(--la-stamp-compass);
+}
+.life-alchemy-stamp--lantern {
+  color: var(--la-stamp-lantern);
+}
+.life-alchemy-stamp--sprout {
+  color: var(--la-stamp-sprout);
+}
+.life-alchemy-stamp--archive {
+  color: var(--la-stamp-archive);
+}
+.life-alchemy-stamp--spark {
+  color: var(--la-stamp-spark);
+}
+
+.life-alchemy-stamp-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 4px 8px;
+  border: 1px solid var(--la-border);
+  border-radius: 8px;
+  background: var(--la-paper);
+  color: var(--la-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.life-alchemy-stamp-option .life-alchemy-stamp {
+  transform: none;
+  flex-shrink: 0;
+}
+.life-alchemy-stamp-option.is-selected {
+  border-color: var(--la-ink);
+  background: var(--la-pill-bg);
+  font-weight: 600;
+}
+.life-alchemy-stamp-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.life-alchemy-stamp-option:focus-visible {
+  outline: 2px solid var(--la-stamp-lantern);
+  outline-offset: 2px;
+}
+
+.life-alchemy-note-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--la-border);
+  border-radius: 8px;
+  background: var(--la-paper);
+  color: var(--la-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.life-alchemy-note-input:focus-visible {
+  outline: 2px solid var(--la-stamp-lantern);
+  outline-offset: 2px;
+}
+
+.life-alchemy-progress-track {
+  height: 6px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--la-pill-bg);
+}
+.life-alchemy-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--la-stamp-lantern);
+  transition: width 0.25s ease;
+}
+
+@media (max-width: 900px) {
+  .life-alchemy-wall-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .life-alchemy-ticket-face {
+    padding: 14px 16px 12px;
+  }
+  .life-alchemy-tear-line {
+    margin: 14px -16px;
+  }
+  .life-alchemy-ticket-footer {
+    padding: 10px 16px 12px;
+  }
+  .life-alchemy-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .life-alchemy-stamp-option {
+    font-size: 11.5px;
+    padding: 4px 6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wiki-alchemy-teaser,
+  .life-alchemy-btn,
+  .life-alchemy-ticket,
+  .life-alchemy-progress-fill {
+    transition: none;
+  }
+}

@@ -34,12 +34,18 @@ import { prepareProfileImage } from "./profile-image";
 const DEFAULT_DISPLAY_NAMES = new Set(["owner", "admin"]);
 const DEFAULT_LOGIN_EMAIL = "admin@gmail.com";
 
-export function isDefaultDisplayName(name: string): boolean {
-  return DEFAULT_DISPLAY_NAMES.has(name.trim().toLowerCase());
+export function isDefaultDisplayName(name: string | null | undefined): boolean {
+  return (
+    typeof name === "string" &&
+    DEFAULT_DISPLAY_NAMES.has(name.trim().toLowerCase())
+  );
 }
 
-export function isDefaultLoginEmail(email: string): boolean {
-  return email.trim().toLowerCase() === DEFAULT_LOGIN_EMAIL;
+export function isDefaultLoginEmail(email: string | null | undefined): boolean {
+  return (
+    typeof email === "string" &&
+    email.trim().toLowerCase() === DEFAULT_LOGIN_EMAIL
+  );
 }
 
 function DefaultTag({ label }: { label: string }) {
@@ -68,9 +74,11 @@ export function AccountProfileHero({
   const t = useT();
   const queryClient = useQueryClient();
   // The Actor ID seeds the initials tint, so this avatar matches the rail's.
-  const actorId = useQuery(
-    teamHubIdentityQueryOptions(client),
-  ).data?.actors.find((actor) => actor.tenant_id === tenantId)?.id;
+  const identityActors = useQuery(teamHubIdentityQueryOptions(client)).data
+    ?.actors;
+  const actorId = Array.isArray(identityActors)
+    ? identityActors.find((actor) => actor.tenant_id === tenantId)?.id
+    : undefined;
   const avatarInput = useRef<HTMLInputElement>(null);
   const backgroundInput = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
@@ -129,10 +137,13 @@ export function AccountProfileHero({
     }
   }
 
+  const accountName = typeof account?.name === "string" ? account.name : "";
+  const accountEmail = typeof account?.email === "string" ? account.email : "";
+
   async function copyEmail() {
-    if (!account.email) return;
+    if (!accountEmail) return;
     try {
-      await writeClipboardText(account.email);
+      await writeClipboardText(accountEmail);
     } catch {
       return;
     }
@@ -145,8 +156,8 @@ export function AccountProfileHero({
     }, 1800);
   }
 
-  const showDefaultNameTag = isDefaultDisplayName(account.name);
-  const showDefaultEmailTag = isDefaultLoginEmail(account.email);
+  const showDefaultNameTag = isDefaultDisplayName(accountName);
+  const showDefaultEmailTag = isDefaultLoginEmail(accountEmail);
 
   return (
     <section
@@ -184,7 +195,7 @@ export function AccountProfileHero({
             >
               {account.avatar_image ? (
                 <img
-                  alt={t(commonMessages.avatar, { name: account.name })}
+                  alt={t(commonMessages.avatar, { name: accountName })}
                   className="size-16 rounded-[20%] object-cover"
                   src={account.avatar_image}
                 />
@@ -192,7 +203,7 @@ export function AccountProfileHero({
                 <ActorAvatar
                   actorId={actorId}
                   kind="human"
-                  name={account.name}
+                  name={accountName}
                   showTitle={false}
                   size="lg"
                 />
@@ -205,9 +216,9 @@ export function AccountProfileHero({
               <div className="flex flex-wrap items-center gap-2">
                 <h2
                   className="min-w-0 max-w-full truncate text-xl font-[580] leading-[26px] tracking-[-0.02em] text-foreground"
-                  title={account.name}
+                  title={accountName}
                 >
-                  {account.name}
+                  {accountName}
                 </h2>
                 {showDefaultNameTag ? (
                   <DefaultTag label={t(accountSettingsMessages.defaultTag)} />
@@ -258,9 +269,9 @@ export function AccountProfileHero({
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
               <span
                 className="min-w-0 max-w-full truncate font-mono text-[13.5px] font-[470] tracking-[-0.01em] text-foreground"
-                title={account.email}
+                title={accountEmail}
               >
-                {account.email}
+                {accountEmail}
               </span>
               {showDefaultEmailTag ? (
                 <DefaultTag label={t(accountSettingsMessages.defaultTag)} />
@@ -268,7 +279,7 @@ export function AccountProfileHero({
             </div>
           </div>
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-            {account.email ? (
+            {accountEmail ? (
               <Button
                 aria-label={t(accountSettingsMessages.copySignInAccount)}
                 onClick={() => void copyEmail()}

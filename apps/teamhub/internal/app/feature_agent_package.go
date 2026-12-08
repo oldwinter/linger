@@ -24,6 +24,10 @@ type agentPackageService interface {
 	SponsorAccountForActor(ctx context.Context, tenantID, actorID string) (string, error)
 }
 
+type agentPackagePreviewService interface {
+	RunForCaller(ctx context.Context, callerKey string, archiveBytes []byte, messages []agentpackage.PreviewMessage) (agentpackage.PreviewChatResult, error)
+}
+
 const (
 	exportAgentPackageAction = "export_agent_package"
 	importAgentPackageAction = "import_agent_package"
@@ -40,6 +44,15 @@ func (a *App) registerAgentPackages() {
 		a.mcpServers,
 		a.logger,
 	)
+	completer, err := agentpackage.NewLoopbackCompleter(a.cfg.LocalInferenceURL, agentpackage.DefaultPreviewTimeout)
+	if err != nil {
+		if a.logger != nil {
+			a.logger.Warn("agent_package.preview_completer_disabled", "error", err)
+		}
+		a.agentPackagePreview = nil
+		return
+	}
+	a.agentPackagePreview = agentpackage.NewPreviewChatRunner(completer, agentpackage.DefaultMaxConcurrentPreviews)
 }
 
 func (a *App) exportTenantAgentPackage(c *gin.Context) {
@@ -70,6 +83,12 @@ func (a *App) exportTenantAgentPackage(c *gin.Context) {
 		}
 		if req.IncludeMcpServers != nil {
 			opts.IncludeMCPServers = *req.IncludeMcpServers
+		}
+		if req.Tagline != nil {
+			opts.Tagline = *req.Tagline
+		}
+		if req.DemoPrompts != nil {
+			opts.DemoPrompts = append([]string(nil), (*req.DemoPrompts)...)
 		}
 	}
 
@@ -148,6 +167,107 @@ func (a *App) importTenantAgentPackage(c *gin.Context) {
 		status = http.StatusOK
 	}
 	c.JSON(status, publicImportResponse(outcome))
+}
+
+func (a *App) previewChatTenantAgentPackage(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	if !a.requireLocalAiLabHostOwner(c) {
+		return
+	}
+	if a.agentPackagePreview == nil {
+		a.writeError(c, http.StatusServiceUnavailable, "PREVIEW_MODEL_UNAVAILABLE", "Local sandbox preview model endpoint is not configured")
+		return
+	}
+	var req httpapi.AgentPackagePreviewChatRequest
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxAgentCLIImportBytes)
+	if err := decodeStrictJSON(body, &req, "request body must contain one JSON object"); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Agent package preview payload exceeds maximum size")
+			return
+		}
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent package preview chat request is invalid")
+		return
+	}
+	encodedArchive := strings.TrimSpace(req.ArchiveBase64)
+	if encodedArchive == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "archive_base64 must be valid base64-encoded ZIP bytes")
+		return
+	}
+	maxArchiveBytes := agentpackage.DefaultLimits().MaxArchiveBytes
+	if int64(base64.StdEncoding.DecodedLen(len(encodedArchive))) > maxArchiveBytes+2 {
+		a.writeError(c, http.StatusRequestEntityTooLarge, "PACKAGE_TOO_LARGE", "Agent package archive exceeds maximum size")
+		return
+	}
+	archiveBytes, err := base64.StdEncoding.DecodeString(encodedArchive)
+	if err != nil || len(archiveBytes) == 0 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "archive_base64 must be valid base64-encoded ZIP bytes")
+		return
+	}
+	if int64(len(archiveBytes)) > maxArchiveBytes {
+		a.writeError(c, http.StatusRequestEntityTooLarge, "PACKAGE_TOO_LARGE", "Agent package archive exceeds maximum size")
+		return
+	}
+
+	messages := make([]agentpackage.PreviewMessage, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		messages = append(messages, agentpackage.PreviewMessage{
+			Role:    string(m.Role),
+			Content: m.Content,
+		})
+	}
+	session := currentPrincipal(c).Session
+	callerKey := session.HumanTenantID + ":" + session.HumanActorID
+	result, err := a.agentPackagePreview.RunForCaller(c.Request.Context(), callerKey, archiveBytes, messages)
+	if err != nil {
+		switch {
+		case errors.Is(err, agentpackage.ErrPreviewTurnLimitReached):
+			a.writeError(c, http.StatusBadRequest, "TRIAL_TURN_LIMIT_REACHED", "Sandbox preview is limited to 3 user turns; import the Agent to continue")
+			return
+		case errors.Is(err, agentpackage.ErrInvalidPreviewMessage):
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+			return
+		case errors.Is(err, agentpackage.ErrPreviewRateLimited):
+			c.Header("Retry-After", "60")
+			a.writeError(c, http.StatusTooManyRequests, "PREVIEW_RATE_LIMITED", "Too many sandbox preview requests; retry shortly")
+			return
+		case errors.Is(err, agentpackage.ErrPreviewBusy):
+			c.Header("Retry-After", "3")
+			a.writeError(c, http.StatusTooManyRequests, "PREVIEW_BUSY", "Sandbox preview is busy; retry in a few seconds")
+			return
+		case errors.Is(err, agentpackage.ErrPreviewModelUnavailable):
+			a.writeError(c, http.StatusServiceUnavailable, "PREVIEW_MODEL_UNAVAILABLE", "Local sandbox preview model is unavailable")
+			return
+		}
+		if a.writePublicAgentPackageError(c, "preview Agent package", err) {
+			return
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	if result.Blocked {
+		c.JSON(http.StatusUnprocessableEntity, publicBlockedResponse(
+			"Preview blocked: potential secrets were detected inside the uploaded archive.",
+			result.Findings,
+			result.Stripped,
+		))
+		return
+	}
+	guarantees := make([]httpapi.AgentPackagePreviewChatResponseSandboxGuarantees, 0, len(result.SandboxGuarantees))
+	for _, g := range result.SandboxGuarantees {
+		guarantees = append(guarantees, httpapi.AgentPackagePreviewChatResponseSandboxGuarantees(g))
+	}
+	c.JSON(http.StatusOK, httpapi.AgentPackagePreviewChatResponse{
+		ManifestSummary:   publicManifestSummary(result.Manifest),
+		Reply:             result.Reply,
+		TurnIndex:         result.TurnIndex,
+		RemainingTurns:    result.RemainingTurns,
+		MaxTurns:          result.MaxTurns,
+		SandboxGuarantees: guarantees,
+	})
 }
 
 func (a *App) rejectExternalNonOwnerAgentContext(c *gin.Context, auth agentauth.Authorization, action string) bool {
@@ -541,8 +661,7 @@ func cliBlockedResponse(
 	}
 }
 
-func publicImportResponse(outcome agentpackage.ImportOutcome) httpapi.AgentPackageImportResponse {
-	m := outcome.Parsed.Manifest
+func publicManifestSummary(m agentpackage.Manifest) httpapi.AgentPackageManifestSummary {
 	summary := httpapi.AgentPackageManifestSummary{
 		SchemaVersion:   m.SchemaVersion,
 		PackageKind:     m.PackageKind,
@@ -554,10 +673,23 @@ func publicImportResponse(outcome agentpackage.ImportOutcome) httpapi.AgentPacka
 		SchedulesCount:  m.Includes.SchedulesCount,
 		McpServersCount: m.Includes.MCPServersCount,
 	}
+	if m.Agent.Tagline != "" {
+		tl := m.Agent.Tagline
+		summary.Tagline = &tl
+	}
+	if len(m.Agent.DemoPrompts) > 0 {
+		prompts := append([]string(nil), m.Agent.DemoPrompts...)
+		summary.DemoPrompts = &prompts
+	}
 	if m.Agent.AvatarKey != "" {
 		ak := m.Agent.AvatarKey
 		summary.AvatarKey = &ak
 	}
+	return summary
+}
+
+func publicImportResponse(outcome agentpackage.ImportOutcome) httpapi.AgentPackageImportResponse {
+	summary := publicManifestSummary(outcome.Parsed.Manifest)
 	comes := make([]httpapi.AgentPackagePlanItem, 0, len(outcome.Parsed.Plan.Comes))
 	for _, item := range outcome.Parsed.Plan.Comes {
 		comes = append(comes, httpapi.AgentPackagePlanItem{
@@ -622,6 +754,14 @@ func cliImportResponse(outcome agentpackage.ImportOutcome) api.AgentPackageImpor
 		Skills:          nonNilSlice(m.Includes.Skills),
 		SchedulesCount:  m.Includes.SchedulesCount,
 		McpServersCount: m.Includes.MCPServersCount,
+	}
+	if m.Agent.Tagline != "" {
+		tl := m.Agent.Tagline
+		summary.Tagline = &tl
+	}
+	if len(m.Agent.DemoPrompts) > 0 {
+		prompts := append([]string(nil), m.Agent.DemoPrompts...)
+		summary.DemoPrompts = &prompts
 	}
 	if m.Agent.AvatarKey != "" {
 		ak := m.Agent.AvatarKey

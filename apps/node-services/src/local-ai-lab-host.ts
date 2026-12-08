@@ -11,8 +11,10 @@ import {
 import type { HttpHost } from "./http-host.js";
 import {
   createHybridRouterApp,
+  createHybridRouterRuntimeBridge,
   createHybridTaskRouter,
   createSavingsLedger,
+  type HybridRouterRuntimeBridge,
 } from "./hybrid-router/index.js";
 import {
   BlindBattleManager,
@@ -22,16 +24,19 @@ import {
   DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
   normalizeLoopbackChatCompletionsUrl,
   SelfRefineRunner,
+  type LocalLlmCaller,
 } from "./local-arena/index.js";
 import {
   BaseVsLoraSandbox,
   createHostMemoryProbe,
+  createHostTelemetryProbe,
   createLoraForgeApp,
   createNodeProcessRunner,
   IdleGateMonitor,
   LoraAdapterRegistry,
   LoraTrainer,
   type LocalProcessRunner,
+  type TelemetryProvider,
 } from "./lora-forge/index.js";
 import { mirrorHome } from "./paths.js";
 
@@ -70,11 +75,18 @@ export interface MountLocalAiLabOptions {
   readonly signal?: AbortSignal;
   /** Optional process runner override for deterministic testing. */
   readonly processRunner?: LocalProcessRunner;
+  /** Optional host telemetry override for deterministic testing. */
+  readonly telemetryProvider?: TelemetryProvider;
+  /** Optional host physical unified memory override in bytes (defaults to `os.totalmem()`). */
+  readonly hostTotalMemoryBytes?: number;
+  /** Optional Airlock-protected cloud LLM caller for hybrid `/jury` debates. */
+  readonly cloudLlmCaller?: LocalLlmCaller;
   /** Bounded wait for active LoRA jobs and requests to drain on stop(). */
   readonly stopTimeoutMs?: number;
 }
 
 export interface LocalAiLabHandle {
+  readonly runtimeBridge: HybridRouterRuntimeBridge;
   stop(): Promise<void>;
 }
 
@@ -107,15 +119,28 @@ export async function mountLocalAiLabRoutes(
   const forgeDir = path.join(rootDir, "lora-forge");
   const routerDir = path.join(rootDir, "hybrid-router");
 
-  const llmCaller = createLoopbackLlmCaller({
+  const rawLlmCaller = createLoopbackLlmCaller({
     baseUrl: resolveLocalAiLabLlmUrl({
       loopbackLlmUrl: options.loopbackLlmUrl,
       environment: env,
     }),
   });
+  let activeLocalInferenceSlots = 0;
+  const llmCaller: LocalLlmCaller = async (request, signal) => {
+    activeLocalInferenceSlots += 1;
+    try {
+      return await rawLlmCaller(request, signal);
+    } finally {
+      activeLocalInferenceSlots = Math.max(0, activeLocalInferenceSlots - 1);
+    }
+  };
 
   const debateOrchestrator = new CyberDebateOrchestrator({
     llmCaller,
+    ...(options.cloudLlmCaller
+      ? { cloudLlmCaller: options.cloudLlmCaller }
+      : {}),
+    hostTotalMemoryBytes: options.hostTotalMemoryBytes ?? os.totalmem(),
     logger: options.logger.child({ role: "local-arena" }),
   });
   const blindBattle = new BlindBattleManager({
@@ -130,17 +155,14 @@ export async function mountLocalAiLabRoutes(
   });
 
   const hostMemoryProbe = createHostMemoryProbe();
+  const hostTelemetryProbe = createHostTelemetryProbe({
+    memoryProbe: hostMemoryProbe,
+    totalMemoryBytes: () => options.hostTotalMemoryBytes ?? os.totalmem(),
+    getActiveInferenceSlots: () => activeLocalInferenceSlots,
+  });
   const idleGateMonitor = new IdleGateMonitor({
-    telemetryProvider: async () => ({
-      powerSource: "ac",
-      activeInferenceSlots: 0,
-      activeUserSessions: 0,
-      userIdleSeconds: 600,
-      thermalState: "nominal",
-      freeMemoryBytes: await hostMemoryProbe.readAvailableMemoryBytes(),
-      totalMemoryBytes: os.totalmem(),
-      observedAt: new Date().toISOString(),
-    }),
+    telemetryProvider:
+      options.telemetryProvider ?? (() => hostTelemetryProbe.readSnapshot()),
     logger: options.logger.child({ role: "lora-forge" }),
   });
   const adapterRegistry = new LoraAdapterRegistry({
@@ -198,6 +220,17 @@ export async function mountLocalAiLabRoutes(
     stateFilePath: path.join(routerDir, "savings-ledger.json"),
     logger: options.logger.child({ role: "hybrid-router" }),
   });
+  await savingsLedger.load();
+  const runtimeBridge = createHybridRouterRuntimeBridge({
+    router: hybridRouter,
+    ledger: savingsLedger,
+    logger: options.logger.child({ role: "hybrid-router" }),
+    onAvailabilityChange: (snapshot) => {
+      debateOrchestrator.setActiveLocalModelBytes(
+        snapshot.activeLocalModelBytes,
+      );
+    },
+  });
 
   const arenaApp = createLocalArenaApp(
     {
@@ -224,7 +257,7 @@ export async function mountLocalAiLabRoutes(
     LORA_FORGE_PREFIX,
   );
   const routerApp = createHybridRouterApp(
-    { router: hybridRouter, ledger: savingsLedger },
+    { router: hybridRouter, ledger: savingsLedger, runtimeBridge },
     HYBRID_ROUTER_PREFIX,
   );
 
@@ -287,6 +320,7 @@ export async function mountLocalAiLabRoutes(
   let stopPromise: Promise<void> | undefined;
 
   return {
+    runtimeBridge,
     stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
@@ -297,6 +331,7 @@ export async function mountLocalAiLabRoutes(
         }
         const drain = Promise.allSettled([
           trainer.stop(stopTimeoutMs),
+          runtimeBridge.flush(),
           ...[...inFlightRequests],
         ]).then(() => undefined);
         let timer: ReturnType<typeof setTimeout> | undefined;

@@ -164,7 +164,14 @@ func makeFakeKitPythonAndModuleFiles(t *testing.T, cfg fakeKitPythonConfig) (pyt
 		)
 	}
 	if cfg.MigrateJSON == "" && cfg.MigrateExit == 0 {
-		cfg.MigrateJSON = `{"migrated":[],"skipped_running":[],"errors":[]}`
+		ver := cfg.ToolVersion
+		if ver == "" {
+			ver = "0.1.0.dev120"
+		}
+		cfg.MigrateJSON = fmt.Sprintf(
+			`{"schema":"localmodels.kit-migrate/v1","tool_version":%q,"python":"/kit/python/bin/python3.12","python_minor":"3.12","ok":true,"migrated":[],"skipped_running":[],"unchanged":[],"foundations":[],"errors":[]}`,
+			ver,
+		)
 	}
 
 	if runtime.GOOS == "windows" {
@@ -322,7 +329,95 @@ func TestRunKitSmokeTestsSuccessAndFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("runKitMigrate parses migrated and skipped_running", func(t *testing.T) {
+	t.Run("runKitMigrate parses localmodels.kit-migrate/v1 object entries", func(t *testing.T) {
+		logFile := filepath.Join(t.TempDir(), "migrate.log")
+		py, mod := createRunnableStagedKitDir(t, t.TempDir(), fakeKitPythonConfig{
+			MigrateJSON: `{
+				"schema": "localmodels.kit-migrate/v1",
+				"tool_version": "0.1.0.dev114",
+				"python": "/tools/dev114/python/bin/python3.12",
+				"python_minor": "3.12",
+				"ok": true,
+				"migrated": [
+					{
+						"kind": "deployment",
+						"name": "demo-dep",
+						"path": "/models/deployments/demo-dep",
+						"previous_python": "/tools/dev111/python/bin/python3.12",
+						"target_python": "/tools/dev114/python/bin/python3.12"
+					},
+					{
+						"kind": "frontend",
+						"name": "whisper-venv",
+						"path": "/models/frontends/whisper-venv",
+						"previous_python": null,
+						"target_python": "/tools/dev114/python/bin/python3.12"
+					}
+				],
+				"skipped_running": [
+					{
+						"kind": "deployment",
+						"name": "running-llm",
+						"path": "/models/deployments/running-llm",
+						"reason": "process active"
+					}
+				],
+				"unchanged": [
+					{
+						"kind": "deployment",
+						"name": "already-migrated",
+						"path": "/models/deployments/already-migrated",
+						"reason": "already targeting current kit Python"
+					}
+				],
+				"foundations": [
+					{
+						"root": "/state/foundations",
+						"running": false,
+						"unit_path": null,
+						"unit_python": null,
+						"worker_python": null,
+						"stale_python_ref": false
+					}
+				],
+				"errors": []
+			}`,
+			MigrateLogFile: logFile,
+		})
+		tool := &Tool{
+			Python:          py,
+			ModuleDirectory: mod,
+			StateDirectory:  t.TempDir(),
+			BaseDirectory:   t.TempDir(),
+		}
+		res, err := runKitMigrate(context.Background(), tool, nil, "", 10*time.Second)
+		if err != nil {
+			t.Fatalf("runKitMigrate: %v", err)
+		}
+		if res.Schema != kitMigrateSchema || res.ToolVersion != "0.1.0.dev114" || !res.isOK() {
+			t.Fatalf("unexpected migrate envelope: %+v", res)
+		}
+		if len(res.Migrated) != 2 || res.Migrated[0].Kind != "deployment" || res.Migrated[0].Name != "demo-dep" {
+			t.Fatalf("unexpected migrated entries: %+v", res.Migrated)
+		}
+		if res.Migrated[0].PreviousPython == nil || *res.Migrated[0].PreviousPython != "/tools/dev111/python/bin/python3.12" {
+			t.Fatalf("unexpected previous_python: %+v", res.Migrated[0])
+		}
+		if res.Migrated[1].PreviousPython != nil {
+			t.Fatalf("expected nil previous_python for second migrated entry, got %q", *res.Migrated[1].PreviousPython)
+		}
+		if len(res.SkippedRunning) != 1 || res.SkippedRunning[0].Name != "running-llm" || res.SkippedRunning[0].Reason != "process active" {
+			t.Fatalf("unexpected skipped_running: %+v", res.SkippedRunning)
+		}
+		if len(res.Unchanged) != 1 || len(res.Foundations) != 1 || len(res.Errors) != 0 {
+			t.Fatalf("unexpected migrate result counts: %+v", res)
+		}
+		if raw, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(raw), "--base-dir "+tool.BaseDirectory) {
+			t.Fatalf("expected migrate log with --base-dir, got %q err=%v", string(raw), err)
+		}
+	})
+
+	t.Run("runKitMigrate parses legacy string entries", func(t *testing.T) {
 		logFile := filepath.Join(t.TempDir(), "migrate.log")
 		py, mod := createRunnableStagedKitDir(t, t.TempDir(), fakeKitPythonConfig{
 			MigrateJSON:    `{"migrated":["m1"],"skipped_running":["m2"],"errors":[]}`,
@@ -336,13 +431,251 @@ func TestRunKitSmokeTestsSuccessAndFailures(t *testing.T) {
 		}
 		res, err := runKitMigrate(context.Background(), tool, nil, "", 10*time.Second)
 		if err != nil {
-			t.Fatalf("runKitMigrate: %v", err)
+			t.Fatalf("runKitMigrate legacy strings: %v", err)
 		}
-		if len(res.Migrated) != 1 || res.Migrated[0] != "m1" || len(res.SkippedRunning) != 1 || res.SkippedRunning[0] != "m2" {
-			t.Fatalf("unexpected migrate result: %+v", res)
+		if !res.isOK() {
+			t.Fatalf("expected legacy migrate result with empty errors to report ok, got %+v", res)
+		}
+		if len(res.Migrated) != 1 || res.Migrated[0].String() != "m1" || len(res.SkippedRunning) != 1 || res.SkippedRunning[0].String() != "m2" {
+			t.Fatalf("unexpected legacy migrate result: %+v", res)
 		}
 		if raw, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(raw), "--base-dir "+tool.BaseDirectory) {
 			t.Fatalf("expected migrate log with --base-dir, got %q err=%v", string(raw), err)
+		}
+	})
+
+	t.Run("runKitMigrate parses structured localmodels.kit-migrate/v1 objects", func(t *testing.T) {
+		payload := `{
+			"schema": "localmodels.kit-migrate/v1",
+			"tool_version": "0.1.0.dev114",
+			"ok": true,
+			"migrated": [
+				{"kind": "deployment", "name": "qwen3-4b-18100", "path": "/tmp/models/deployments/qwen3-4b-18100", "message": "updated manifest"}
+			],
+			"skipped_running": [
+				{
+					"kind": "deployment",
+					"name": "ornith-1.5-9b-18101",
+					"path": "/tmp/models/deployments/ornith-1.5-9b-18101",
+					"reason": "deployment ornith-1.5-9b-18101 is running"
+				}
+			],
+			"unchanged": [{"kind": "deployment", "name": "idle-model"}],
+			"foundations": [],
+			"errors": [
+				{"kind": "deployment", "name": "broken-1", "error": "permission denied"},
+				{"custom_id": 42}
+			]
+		}`
+		py, mod := createRunnableStagedKitDir(t, t.TempDir(), fakeKitPythonConfig{
+			MigrateJSON: payload,
+		})
+		tool := &Tool{
+			Python:          py,
+			ModuleDirectory: mod,
+			StateDirectory:  t.TempDir(),
+			BaseDirectory:   t.TempDir(),
+		}
+		res, err := runKitMigrate(context.Background(), tool, nil, "", 10*time.Second)
+		if err != nil {
+			t.Fatalf("runKitMigrate structured objects: %v", err)
+		}
+		if res.Schema != kitMigrateSchema || res.ToolVersion != "0.1.0.dev114" || res.OK == nil || !*res.OK {
+			t.Fatalf("unexpected migrate metadata: %+v", res)
+		}
+		if len(res.Migrated) != 1 || res.Migrated[0].String() != "deployment:qwen3-4b-18100 (updated manifest)" {
+			t.Fatalf("unexpected migrated entries: %+v", res.Migrated)
+		}
+		if len(res.SkippedRunning) != 1 ||
+			res.SkippedRunning[0].Kind != "deployment" ||
+			res.SkippedRunning[0].Name != "ornith-1.5-9b-18101" ||
+			res.SkippedRunning[0].String() != "deployment:ornith-1.5-9b-18101 (deployment ornith-1.5-9b-18101 is running)" {
+			t.Fatalf("unexpected skipped_running entries: %+v", res.SkippedRunning)
+		}
+		if len(res.Errors) != 2 ||
+			res.Errors[0].String() != "deployment:broken-1 (permission denied)" ||
+			res.Errors[1].String() != `{"custom_id":42}` {
+			t.Fatalf("unexpected error entries: %+v", res.Errors)
+		}
+	})
+
+	t.Run("runKitMigrate accepts empty localmodels.kit-migrate/v1 payload", func(t *testing.T) {
+		payload := `{"schema":"localmodels.kit-migrate/v1","tool_version":"0.1.0.dev114","ok":true,"migrated":[],"skipped_running":[],"unchanged":[],"foundations":[],"errors":[]}`
+		py, mod := createRunnableStagedKitDir(t, t.TempDir(), fakeKitPythonConfig{
+			MigrateJSON: payload,
+		})
+		tool := &Tool{
+			Python:          py,
+			ModuleDirectory: mod,
+			StateDirectory:  t.TempDir(),
+			BaseDirectory:   t.TempDir(),
+		}
+		res, err := runKitMigrate(context.Background(), tool, nil, "", 10*time.Second)
+		if err != nil {
+			t.Fatalf("runKitMigrate empty structured payload: %v", err)
+		}
+		if len(res.Migrated) != 0 || len(res.SkippedRunning) != 0 || len(res.Errors) != 0 {
+			t.Fatalf("expected empty arrays, got %+v", res)
+		}
+	})
+
+	t.Run("runKitMigrate rejects unexpected schema, ok=false, and invalid item types", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			payload     string
+			wantErrPart string
+		}{
+			{
+				name:        "unexpected_schema",
+				payload:     `{"schema":"localmodels.wrong/v99","ok":true,"migrated":[],"skipped_running":[],"errors":[]}`,
+				wantErrPart: "unexpected schema",
+			},
+			{
+				name:        "ok_false_with_structured_error",
+				payload:     `{"schema":"localmodels.kit-migrate/v1","ok":false,"migrated":[],"skipped_running":[],"errors":[{"kind":"deployment","name":"m1","error":"disk full"}]}`,
+				wantErrPart: "ok=false: deployment:m1 (disk full)",
+			},
+			{
+				name:        "ok_false_without_errors",
+				payload:     `{"schema":"localmodels.kit-migrate/v1","ok":false,"migrated":[],"skipped_running":[],"errors":[]}`,
+				wantErrPart: "ok=false",
+			},
+			{
+				name:        "non_string_non_object_entry",
+				payload:     `{"schema":"localmodels.kit-migrate/v1","ok":true,"migrated":[123],"skipped_running":[],"errors":[]}`,
+				wantErrPart: "invalid JSON",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				py, mod := createRunnableStagedKitDir(t, t.TempDir(), fakeKitPythonConfig{
+					MigrateJSON: tc.payload,
+				})
+				tool := &Tool{
+					Python:          py,
+					ModuleDirectory: mod,
+					StateDirectory:  t.TempDir(),
+					BaseDirectory:   t.TempDir(),
+				}
+				_, err := runKitMigrate(context.Background(), tool, nil, "", 10*time.Second)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
+					t.Fatalf("runKitMigrate(%s) error = %v, want substring %q", tc.name, err, tc.wantErrPart)
+				}
+			})
+		}
+	})
+
+	t.Run("runKitMigrate surfaces structured errors on exit code 1 with empty stderr", func(t *testing.T) {
+		py, mod := createRunnableStagedKitDir(t, t.TempDir(), fakeKitPythonConfig{
+			MigrateExit: 1,
+			MigrateJSON: `{
+				"schema": "localmodels.kit-migrate/v1",
+				"tool_version": "0.1.0.dev114",
+				"python": "/tools/dev114/python/bin/python3.12",
+				"python_minor": "3.12",
+				"ok": false,
+				"migrated": [],
+				"skipped_running": [],
+				"unchanged": [],
+				"foundations": [],
+				"errors": [
+					{
+						"kind": "deployment",
+						"name": "broken-dep",
+						"path": "/models/deployments/broken-dep",
+						"code": "DEPLOYMENT_JSON_INVALID",
+						"detail": "deployment.json is missing, unreadable, or invalid JSON"
+					}
+				]
+			}`,
+		})
+		tool := &Tool{
+			Python:          py,
+			ModuleDirectory: mod,
+			StateDirectory:  t.TempDir(),
+			BaseDirectory:   t.TempDir(),
+		}
+		res, err := runKitMigrate(context.Background(), tool, nil, "", 10*time.Second)
+		if err == nil {
+			t.Fatal("expected error when kit migrate exits with code 1")
+		}
+		if !strings.Contains(err.Error(), "DEPLOYMENT_JSON_INVALID") || !strings.Contains(err.Error(), "deployment/broken-dep") {
+			t.Fatalf("expected structured error detail in message, got %v", err)
+		}
+		if res.Schema != kitMigrateSchema || len(res.Errors) != 1 || res.Errors[0].Code != "DEPLOYMENT_JSON_INVALID" {
+			t.Fatalf("expected parsed error report alongside error, got %+v", res)
+		}
+	})
+
+	t.Run("parseKitMigrateOutput reports field, expected, and actual on schema mismatch", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			payload      string
+			wantContains []string
+		}{
+			{
+				name:         "string element in migrated array",
+				payload:      `{"schema":"localmodels.kit-migrate/v1","ok":true,"migrated":["m1"],"skipped_running":[],"errors":[]}`,
+				wantContains: []string{`field "migrated`, "expected object (kitMigrateEntry)", "got string"},
+			},
+			{
+				name:         "object instead of array for migrated",
+				payload:      `{"schema":"localmodels.kit-migrate/v1","ok":true,"migrated":{"name":"m1"},"skipped_running":[],"errors":[]}`,
+				wantContains: []string{`field "migrated"`, "expected array of objects (kitMigrateEntry)", "got object"},
+			},
+			{
+				name:         "wrong nested field type",
+				payload:      `{"schema":"localmodels.kit-migrate/v1","ok":true,"migrated":[{"kind":123}],"skipped_running":[],"errors":[]}`,
+				wantContains: []string{`field "migrated`, `.kind"`, "expected string", "got number"},
+			},
+			{
+				name:         "unsupported schema version",
+				payload:      `{"schema":"localmodels.kit-migrate/v2","ok":true,"migrated":[],"skipped_running":[],"errors":[]}`,
+				wantContains: []string{`field "schema"`, `expected "localmodels.kit-migrate/v1"`, `got "localmodels.kit-migrate/v2"`},
+			},
+			{
+				name:         "missing schema",
+				payload:      `{"ok":true,"migrated":[],"skipped_running":[],"errors":[]}`,
+				wantContains: []string{`field "schema"`, `expected "localmodels.kit-migrate/v1"`, "got missing"},
+			},
+			{
+				name:         "missing ok field",
+				payload:      `{"schema":"localmodels.kit-migrate/v1","migrated":[],"skipped_running":[],"errors":[]}`,
+				wantContains: []string{`field "ok"`, "expected boolean", "got missing"},
+			},
+			{
+				name:         "null migrated array",
+				payload:      `{"schema":"localmodels.kit-migrate/v1","ok":true,"migrated":null,"skipped_running":[],"errors":[]}`,
+				wantContains: []string{`field "migrated"`, "expected array of objects (kitMigrateEntry)", "got null"},
+			},
+			{
+				name:         "top-level null",
+				payload:      `null`,
+				wantContains: []string{`field "<root>"`, "expected object (kitMigrateResult)", "got null"},
+			},
+			{
+				name:         "top-level array",
+				payload:      `[]`,
+				wantContains: []string{`field "<root>"`, "expected object", "got array"},
+			},
+			{
+				name:         "truncated JSON syntax",
+				payload:      `{"schema":`,
+				wantContains: []string{"invalid JSON syntax", "offset"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parseKitMigrateOutput([]byte(tc.payload))
+				if err == nil {
+					t.Fatalf("expected parse error for %s", tc.name)
+				}
+				for _, want := range tc.wantContains {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error %q missing %q", err.Error(), want)
+					}
+				}
+			})
 		}
 	})
 }

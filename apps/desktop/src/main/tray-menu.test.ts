@@ -127,7 +127,7 @@ describe("trayMenu", () => {
     });
     expect(items(true)[2]).toEqual({
       kind: "label",
-      label: "Updating to 0.17.0 When Tasks Finish",
+      label: "Waiting for Idle to Auto-Update (0.17.0)",
     });
   });
 
@@ -469,7 +469,7 @@ describe("the tray in Chinese", () => {
         })[2],
       ).toEqual({
         kind: "label",
-        label: "Will Update Services When Tasks Finish",
+        label: "Waiting for Idle to Auto-Update Services",
       });
       expect(
         menu({
@@ -521,7 +521,7 @@ describe("the tray in Chinese", () => {
       update: { kind: "waiting", version: "0.3.4" },
     });
     expect(waitingShell.slice(2, 5)).toEqual([
-      { kind: "label", label: "Updating to 0.3.4 When Tasks Finish" },
+      { kind: "label", label: "Waiting for Idle to Auto-Update (0.3.4)" },
       {
         kind: "action",
         action: "install-update-now",
@@ -541,7 +541,7 @@ describe("the tray in Chinese", () => {
       update: { kind: "waiting", version: "0.3.4", scope: "backend" },
     });
     expect(waitingService.slice(2, 5)).toEqual([
-      { kind: "label", label: "Will Update Services When Tasks Finish" },
+      { kind: "label", label: "Waiting for Idle to Auto-Update Services" },
       {
         kind: "action",
         action: "install-update-now",
@@ -553,5 +553,32 @@ describe("the tray in Chinese", () => {
         label: "Cancel Waiting",
       },
     ]);
+
+    // When auto-install-when-idle is explicitly disabled, waiting copy reflects manual queue.
+    const manualWaitingShell = menu({
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
+      preventSleep: false,
+      enrolled: true,
+      autoInstallUpdatesWhenIdle: false,
+      update: { kind: "waiting", version: "0.3.4" },
+    });
+    expect(manualWaitingShell[2]).toEqual({
+      kind: "label",
+      label: "Updating to 0.3.4 When Tasks Finish",
+    });
+
+    const zhAutoWaiting = trayMenu(
+      {
+        status: { tone: "busy", label: "Running 1 Task", running: 1 },
+        preventSleep: false,
+        enrolled: true,
+        update: { kind: "waiting", version: "0.3.4" },
+      },
+      zh,
+    );
+    expect(zhAutoWaiting[2]).toEqual({
+      kind: "label",
+      label: zhCN.tray.autoWaiting.replace("{version}", "0.3.4"),
+    });
   });
 });

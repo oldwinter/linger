@@ -9,10 +9,11 @@ interface DesktopLanguage {
 }
 
 function desktopLanguage(): DesktopLanguage | undefined {
-  return typeof window === "undefined"
-    ? undefined
-    : (window as { lingerDesktop?: { language?: DesktopLanguage } })
-        .lingerDesktop?.language;
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { language?: DesktopLanguage } }
+  ).lingerDesktop?.language;
+  return typeof candidate?.set === "function" ? candidate : undefined;
 }
 
 /**
@@ -26,7 +27,7 @@ export function reportLanguageToDesktop(): () => void {
   if (!api) return () => {};
   const report = () => {
     // An app that cannot take it keeps its current language.
-    api.set(getLanguage()).catch(() => {});
+    void Promise.resolve(api.set(getLanguage())).catch(() => {});
   };
   if (storedLanguage()) report();
   // Each switch on screen is a choice: Settings › Language here or in

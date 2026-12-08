@@ -30,10 +30,12 @@ func IsOMLXLocalEngine(engine string) bool {
 	return normalized == "omlx" || normalized == "mlx"
 }
 
-// IsOMLXPiModel reports whether model names an oMLX- or MLX-backed Pi model ID.
+// IsOMLXPiModel reports whether model names a direct local oMLX- or MLX-backed
+// Pi model ID. Models routed via extgw-magpie/* return false so direct loopback
+// oMLX headers (X-oMLX-Cache-Store: off) are never sent through external gateways.
 func IsOMLXPiModel(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
-	if lower == "" {
+	if lower == "" || IsExternalGatewayPiModel(lower) {
 		return false
 	}
 	lower = strings.TrimPrefix(lower, "localmodels-library/")

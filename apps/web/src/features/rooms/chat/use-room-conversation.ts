@@ -25,6 +25,7 @@ import type { RoomMessageSender } from "./room-message-sender";
 
 import {
   roomPinsQueryOptions,
+  roomQueuedMessagesQueryKey,
   teamHubQueryRoot,
   tenantAgentsQueryOptions,
   tenantRoomActivityQueryKey,
@@ -258,6 +259,9 @@ export function useRoomConversation({
     onMessageCommitted: () => {
       void queryClient.invalidateQueries({
         queryKey: tenantRoomActivityQueryKey(tenantId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: roomQueuedMessagesQueryKey(tenantId, roomId),
       });
     },
     onMessagePresented,

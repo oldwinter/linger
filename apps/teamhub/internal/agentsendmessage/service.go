@@ -431,6 +431,13 @@ func resolveTarget(
 		if !agentauth.AllowsRoomTarget(identity, row.ParentRoomID) {
 			return resolvedTarget{}, ErrForbidden
 		}
+		archivedAt, err := queries.GetEffectiveRoomArchivedAt(ctx, row.RoomID)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && archivedAt.Valid) {
+			return resolvedTarget{}, ErrInboxUnavailable
+		}
+		if err != nil {
+			return resolvedTarget{}, err
+		}
 		return resolvedTarget{
 			inboxID: target.raw, roomID: row.RoomID, tenantID: row.TenantID,
 			collaborationRoomID: row.ParentRoomID,
@@ -463,6 +470,13 @@ func resolveTarget(
 		authority.AgentID != identity.AgentActorID || authority.AgentKind != "agent" ||
 		!authority.AgentCreatedAt.Valid {
 		return resolvedTarget{}, ErrInboxUnavailable
+	}
+	archivedAt, err := queries.GetEffectiveRoomArchivedAt(ctx, roomID)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && archivedAt.Valid) {
+		return resolvedTarget{}, ErrInboxUnavailable
+	}
+	if err != nil {
+		return resolvedTarget{}, err
 	}
 	return resolvedTarget{
 		inboxID: target.raw, roomID: roomID, tenantID: identity.TenantID,

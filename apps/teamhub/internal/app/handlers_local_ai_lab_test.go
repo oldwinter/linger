@@ -898,3 +898,139 @@ func TestLocalAiLabProxyRejectsOversizedNonAudioResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var failDispatch atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if r.URL.Path != "/v1/tenants/tenant_space/owners/actor_alice/local-computers/comp_online/local-ai-control" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if req["action"] != "local_media_status" {
+			t.Errorf("action=%v want local_media_status", req["action"])
+		}
+		if failDispatch.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"available":        true,
+				"installed":        true,
+				"running":          true,
+				"attached":         false,
+				"active_model":     "flux2-klein-4b",
+				"idle_ttl_seconds": 60,
+				"gateway_url":      "http://127.0.0.1:49152",
+				"preset_availability": map[string]bool{
+					"flux2-klein-4b": true,
+					"z-image-turbo":  true,
+				},
+				"video": map[string]any{
+					"installed":    false,
+					"running":      false,
+					"attached":     false,
+					"active_model": "",
+				},
+				"arbiter": map[string]any{
+					"safe_budget_bytes":       16642998272,
+					"host_total_memory_bytes": 25769803776,
+					"pinned_bytes":            1395864371,
+					"loaded_llm_bytes":        0,
+					"active_multimodal_bytes": 11274289152,
+					"yielded_to_modality":     "image",
+					"yielded_models":          []string{"Qwen3.5-9B-MLX-4bit"},
+					"active_leases":           1,
+					"exclusive_active":        false,
+					"queued_waiters":          2,
+				},
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	now := time.Now().UTC()
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_online": {
+			ComputerID: "comp_online",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+		"comp_offline": {
+			ComputerID: "comp_offline",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	// 1. Online owned computer projects live arbiter + image + video status and strips gateway_url.
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_online"}}
+	c, rec := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-status", nil, params)
+	application.getLocalComputerMultimodalStatus(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("online status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "gateway_url") {
+		t.Fatalf("response must strip internal gateway_url: %s", rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if body["online"] != true || body["available"] != true {
+		t.Fatalf("expected online=true available=true, got %+v", body)
+	}
+	arbiter, ok := body["arbiter"].(map[string]any)
+	if !ok || arbiter["yielded_to_modality"] != "image" || arbiter["queued_waiters"] != float64(2) {
+		t.Fatalf("unexpected arbiter payload: %+v", body["arbiter"])
+	}
+	image, ok := body["image"].(map[string]any)
+	if !ok || image["installed"] != true || image["active_model"] != "flux2-klein-4b" {
+		t.Fatalf("unexpected image payload: %+v", body["image"])
+	}
+
+	// 2. Online computer gracefully falls back to available=false on dispatch error.
+	failDispatch.Store(true)
+	c, rec = localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-status", nil, params)
+	application.getLocalComputerMultimodalStatus(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dispatch fallback status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	body = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal fallback: %v", err)
+	}
+	if body["online"] != true || body["available"] != false {
+		t.Fatalf("expected online=true available=false, got %+v", body)
+	}
+	hitsBeforeOffline := upstreamHits.Load()
+
+	// 3. Offline computer returns online=false, available=false without touching upstream.
+	offlineParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_offline"}}
+	c, rec = localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_offline/local-models/multimodal-status", nil, offlineParams)
+	application.getLocalComputerMultimodalStatus(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("offline status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if upstreamHits.Load() != hitsBeforeOffline {
+		t.Fatalf("offline computer should not call upstream")
+	}
+
+	// 4. Non-owner tenant member is forbidden (403).
+	bobSession := localAiTestSessionFor("account_bob", "actor_bob", "tenant_space")
+	c, rec = localAiTestContextWithSession(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_online/local-models/multimodal-status", nil, params, bobSession)
+	application.getLocalComputerMultimodalStatus(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-owner status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}

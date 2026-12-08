@@ -48,12 +48,12 @@ export function WikiCollectionPage() {
   const { collection, tenantId = "" } = useParams();
   const t = useT();
   if (!collection) return <WikiHomePage />;
-  // Profile is the Wiki home's default tab.
+  // Open the Profile tab explicitly even when the Wiki already has published pages.
   if (collection === "profile")
     return (
       <Navigate
         replace
-        to={`/t/${encodeURIComponent(tenantId)}/library/wiki`}
+        to={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=profile`}
       />
     );
   if (collection === "writing") return <WikiWritingWalk />;

@@ -115,6 +115,7 @@ var mobileRoutes = []struct {
 	{"PUT", "/v0/tenants/:/sidebar-organization"},
 	{"POST", "/v0/tenants/:/rooms"},
 	{"PATCH", "/v0/rooms/:"},
+	{"PUT", "/v0/rooms/:/archive"},
 	{"PUT", "/v0/rooms/:/pin"},
 	{"GET", "/v0/rooms/:/pins"},
 	{"PUT", "/v0/rooms/:/messages/:/pin"},
@@ -161,6 +162,24 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/local-computers/:/privacy-router"},
 	{"PATCH", "/v0/tenants/:/local-computers/:/privacy-router/policy"},
 	{"POST", "/v0/tenants/:/local-computers/:/privacy-router/decisions/:"},
+	// Personal Pinned Live Cards synced between Web, Desktop, and Mobile companion.
+	{"GET", "/v0/tenants/:/pinned-widgets"},
+	{"POST", "/v0/tenants/:/pinned-widgets"},
+	{"PATCH", "/v0/tenants/:/pinned-widgets/:"},
+	{"DELETE", "/v0/tenants/:/pinned-widgets/:"},
+	// Stateless 3-turn Agent package blind-box trial (export/import remain blocked on mobile).
+	{"POST", "/v0/tenants/:/agents/package-preview-chat"},
+	// Personal Life Waste Alchemy (#05 light): monthly stubs, single slow flashback, and 14-day undercurrent actions.
+	{"GET", "/v0/tenants/:/life-alchemy/overview"},
+	{"POST", "/v0/tenants/:/life-alchemy/tickets/generate"},
+	{"PATCH", "/v0/tenants/:/life-alchemy/tickets/:"},
+	{"POST", "/v0/tenants/:/life-alchemy/flashback/action"},
+	{"POST", "/v0/tenants/:/life-alchemy/undercurrents/:/action"},
+	// Local Jury 24 GB guard, debate orchestration, and single-card room verdict post
+	// (battles, scoreboard, and self-refine routes remain blocked on mobile).
+	{"GET", "/v0/local-arena/guard"},
+	{"POST", "/v0/local-arena/debates"},
+	{"POST", "/v0/rooms/:/jury-verdicts"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {

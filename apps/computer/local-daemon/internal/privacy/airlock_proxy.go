@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,6 +32,55 @@ const (
 // (for example, prompting a local Decision Card or consulting a cached choice).
 type DecisionResolver func(ctx context.Context, sessionID string, decision PolicyDecision) DecisionChoice
 
+type airlockContextKey int
+
+const (
+	contextKeyWireProtocol airlockContextKey = iota + 1
+	contextKeyAuditEndpoint
+)
+
+// WithWireProtocol attaches an explicit WireProtocol to ctx so custom upstream
+// paths rewritten by a reverse proxy cannot bypass Privacy Airlock inspection.
+func WithWireProtocol(ctx context.Context, proto WireProtocol) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, contextKeyWireProtocol, proto)
+}
+
+// WireProtocolFromContext extracts an explicit WireProtocol attached via WithWireProtocol.
+func WireProtocolFromContext(ctx context.Context) (WireProtocol, bool) {
+	if ctx == nil {
+		return ProtocolUnknown, false
+	}
+	proto, ok := ctx.Value(contextKeyWireProtocol).(WireProtocol)
+	if !ok || proto == "" || proto == ProtocolUnknown {
+		return ProtocolUnknown, false
+	}
+	return proto, true
+}
+
+// WithAuditEndpoint attaches a secret-free logical endpoint path to ctx for audit
+// records and pending decision metadata.
+func WithAuditEndpoint(ctx context.Context, endpoint string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, contextKeyAuditEndpoint, endpoint)
+}
+
+// AuditEndpointFromContext extracts the logical endpoint path attached via WithAuditEndpoint.
+func AuditEndpointFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	ep, ok := ctx.Value(contextKeyAuditEndpoint).(string)
+	if !ok || strings.TrimSpace(ep) == "" {
+		return "", false
+	}
+	return ep, true
+}
+
 // AirlockConfig configures the HTTP Privacy Airlock middleware and RoundTripper.
 type AirlockConfig struct {
 	Detector         *HybridDetector
@@ -40,8 +90,12 @@ type AirlockConfig struct {
 	Logger           *slog.Logger
 	DecisionResolver DecisionResolver
 	SessionIDFunc    func(r *http.Request) string
-	MaxPayloadBytes  int64
-	Clock            func() time.Time
+	// DefaultProtocol provides an explicit fallback WireProtocol for POST requests
+	// targeting custom non-standard upstream paths whose suffix does not match
+	// /chat/completions, /responses, or /messages.
+	DefaultProtocol WireProtocol
+	MaxPayloadBytes int64
+	Clock           func() time.Time
 }
 
 type airlockCore struct {
@@ -52,6 +106,7 @@ type airlockCore struct {
 	logger           *slog.Logger
 	decisionResolver DecisionResolver
 	sessionIDFunc    func(r *http.Request) string
+	defaultProtocol  WireProtocol
 	maxPayloadBytes  int64
 	now              func() time.Time
 	seq              atomic.Uint64
@@ -90,6 +145,7 @@ func newAirlockCore(cfg AirlockConfig) *airlockCore {
 		logger:           logger,
 		decisionResolver: cfg.DecisionResolver,
 		sessionIDFunc:    cfg.SessionIDFunc,
+		defaultProtocol:  cfg.DefaultProtocol,
 		maxPayloadBytes:  maxBytes,
 		now:              clock,
 	}
@@ -105,10 +161,20 @@ func (c *airlockCore) resolveSessionID(r *http.Request) string {
 			return id
 		}
 	}
-	if id := strings.TrimSpace(r.Header.Get(HeaderSessionID)); id != "" {
-		return id
-	}
+	// Never trust client-supplied X-Linger-Privacy-Session headers to prevent
+	// cross-session Vault exfiltration; isolate each request when no trusted
+	// SessionIDFunc is configured.
 	return "req-" + c.nextRecordID()
+}
+
+func (c *airlockCore) resolveAuditEndpoint(r *http.Request) string {
+	if ep, ok := AuditEndpointFromContext(r.Context()); ok {
+		return ep
+	}
+	if r != nil && r.URL != nil {
+		return r.URL.Path
+	}
+	return ""
 }
 
 func detectWireProtocol(path string) WireProtocol {
@@ -117,26 +183,70 @@ func detectWireProtocol(path string) WireProtocol {
 		return ProtocolOpenAIChat
 	case strings.HasSuffix(path, "/responses"):
 		return ProtocolOpenAIResponses
-	case strings.HasSuffix(path, "/messages"):
+	case strings.HasSuffix(path, "/messages"), strings.HasSuffix(path, "/messages/count_tokens"):
 		return ProtocolAnthropicMessages
 	default:
 		return ProtocolUnknown
 	}
 }
 
-func shouldInspectRequest(r *http.Request) (WireProtocol, bool) {
+func (c *airlockCore) resolveWireProtocol(r *http.Request) WireProtocol {
 	if r == nil || r.Method != http.MethodPost {
-		return ProtocolUnknown, false
+		return ProtocolUnknown
 	}
-	proto := detectWireProtocol(r.URL.Path)
-	if proto == ProtocolUnknown {
-		return ProtocolUnknown, false
+	if proto, ok := WireProtocolFromContext(r.Context()); ok {
+		return proto
 	}
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if ct != "" && !strings.Contains(ct, "application/json") {
-		return proto, false
+	if r.URL != nil {
+		if proto := detectWireProtocol(r.URL.Path); proto != ProtocolUnknown {
+			return proto
+		}
 	}
-	return proto, true
+	if c.defaultProtocol != "" && c.defaultProtocol != ProtocolUnknown {
+		return c.defaultProtocol
+	}
+	return ProtocolUnknown
+}
+
+func isJSONContentType(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(mediaType)
+	return lower == "application/json" || strings.HasSuffix(lower, "+json")
+}
+
+type airlockRejection struct {
+	status int
+	code   string
+	msg    string
+	reason string
+}
+
+func (c *airlockCore) buildRejectionResponse(inspected *inspectedRequest, rej *airlockRejection) (int, []byte, map[string]string) {
+	payload := map[string]any{
+		"error": map[string]any{
+			"code":    rej.code,
+			"message": rej.msg,
+			"details": map[string]any{
+				"session_id": inspected.sessionID,
+				"reason":     rej.reason,
+			},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	headers := map[string]string{
+		"Content-Type":         "application/json",
+		HeaderAirlockAction:    string(ActionBlock),
+		HeaderSessionID:        inspected.sessionID,
+		"X-Linger-Privacy-Msg": rej.reason,
+	}
+	return rej.status, body, headers
 }
 
 type inspectedRequest struct {
@@ -152,35 +262,79 @@ type inspectedRequest struct {
 	classifierDegraded bool
 }
 
-func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Request, proto WireProtocol) (*inspectedRequest, error) {
+func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Request, proto WireProtocol) (*inspectedRequest, *airlockRejection, error) {
 	sessionID := c.resolveSessionID(r)
-	if r.Body == nil {
-		return &inspectedRequest{
+	endpoint := c.resolveAuditEndpoint(r)
+
+	reject := func(status int, code, msg, reason string) (*inspectedRequest, *airlockRejection, error) {
+		inspected := &inspectedRequest{
 			sessionID: sessionID,
 			protocol:  proto,
-			endpoint:  r.URL.Path,
-			action:    ActionAllow,
+			endpoint:  endpoint,
+			action:    ActionBlock,
+			resolved: ResolvedDecision{
+				Action:  ActionBlock,
+				Aborted: true,
+				Reason:  reason,
+			},
+		}
+		return inspected, &airlockRejection{
+			status: status,
+			code:   code,
+			msg:    msg,
+			reason: reason,
 		}, nil
+	}
+
+	// Fail closed when Airlock is active: reject compressed payloads and non-JSON
+	// Content-Type so uninspected content can never bypass detection.
+	if strings.TrimSpace(r.Header.Get("Content-Encoding")) != "" {
+		return reject(
+			http.StatusUnsupportedMediaType,
+			"PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING",
+			"Compressed request payloads cannot be inspected while Privacy Airlock is active.",
+			"unsupported_content_encoding",
+		)
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		return reject(
+			http.StatusUnsupportedMediaType,
+			"PRIVACY_AIRLOCK_UNSUPPORTED_MEDIA_TYPE",
+			"Only application/json request payloads are permitted while Privacy Airlock is active.",
+			"unsupported_content_type",
+		)
+	}
+	if r.Body == nil {
+		return reject(
+			http.StatusBadRequest,
+			"PRIVACY_AIRLOCK_INVALID_JSON",
+			"Request payload must be a valid JSON object while Privacy Airlock is active.",
+			"invalid_json",
+		)
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, c.maxPayloadBytes+1))
 	_ = r.Body.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if int64(len(rawBody)) > c.maxPayloadBytes {
-		return nil, fmt.Errorf("request payload exceeds airlock limit of %d bytes", c.maxPayloadBytes)
+		return reject(
+			http.StatusRequestEntityTooLarge,
+			"PRIVACY_AIRLOCK_PAYLOAD_TOO_LARGE",
+			"Request payload exceeds the Privacy Airlock inspection limit.",
+			"payload_too_large",
+		)
 	}
 
 	var doc map[string]any
-	if err := json.Unmarshal(rawBody, &doc); err != nil {
-		// Pass malformed JSON upstream unchanged rather than hiding syntax errors.
-		return &inspectedRequest{ //nolint:nilerr // malformed JSON is forwarded upstream unchanged
-			sessionID:     sessionID,
-			protocol:      proto,
-			endpoint:      r.URL.Path,
-			rewrittenBody: rawBody,
-			action:        ActionAllow,
-		}, nil
+	if err := json.Unmarshal(rawBody, &doc); err != nil || doc == nil {
+		// Fail closed on malformed or non-object JSON while Airlock is active.
+		return reject(
+			http.StatusBadRequest,
+			"PRIVACY_AIRLOCK_INVALID_JSON",
+			"Request payload must be a valid JSON object while Privacy Airlock is active.",
+			"invalid_json",
+		)
 	}
 
 	// Collect all prompt text slots and inspect each one.
@@ -211,14 +365,15 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	// choices may only come from the Daemon's authenticated DecisionResolver.
 	var choice DecisionChoice
 	if decision.Action == ActionBlock && c.decisionResolver != nil {
-		choice = c.decisionResolver(ctx, sessionID, decision)
+		decisionCtx := WithAuditEndpoint(ctx, endpoint)
+		choice = c.decisionResolver(decisionCtx, sessionID, decision)
 	}
 	resolved := c.policy.ApplyDecision(decision, choice)
 
 	out := &inspectedRequest{
 		sessionID:          sessionID,
 		protocol:           proto,
-		endpoint:           r.URL.Path,
+		endpoint:           endpoint,
 		rewrittenBody:      rawBody,
 		action:             resolved.Action,
 		decision:           decision,
@@ -255,11 +410,11 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		out.maskedCount = totalMasked
 		encoded, err := json.Marshal(doc)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out.rewrittenBody = encoded
 	}
-	return out, nil
+	return out, nil, nil
 }
 
 func (c *airlockCore) emitAudit(inspected *inspectedRequest, rehydratedCount int) {
@@ -393,39 +548,88 @@ func NewAirlockRoundTripper(next http.RoundTripper, cfg AirlockConfig) *AirlockR
 	}
 }
 
+func isSafeReadOnlyMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *airlockCore) rejectUnsupportedProtocol(r *http.Request) (*inspectedRequest, *airlockRejection) {
+	sessionID := c.resolveSessionID(r)
+	endpoint := c.resolveAuditEndpoint(r)
+	reason := "unsupported_protocol"
+	msg := "Wire protocol is not supported by Privacy Airlock; forwarding blocked fail-closed."
+	if strings.HasPrefix(strings.ToLower(endpoint), "/v1beta/") || strings.EqualFold(endpoint, "/v1beta") {
+		reason = "unsupported_protocol_gemini"
+		msg = "Privacy Airlock does not yet support the Gemini wire protocol; forwarding blocked fail-closed."
+	}
+	inspected := &inspectedRequest{
+		sessionID: sessionID,
+		protocol:  ProtocolUnknown,
+		endpoint:  endpoint,
+		action:    ActionBlock,
+		resolved: ResolvedDecision{
+			Action:  ActionBlock,
+			Aborted: true,
+			Reason:  reason,
+		},
+	}
+	rej := &airlockRejection{
+		status: http.StatusForbidden,
+		code:   "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL",
+		msg:    msg,
+		reason: reason,
+	}
+	return inspected, rej
+}
+
 // RoundTrip implements http.RoundTripper.
 func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	proto, inspect := shouldInspectRequest(req)
-	if !inspect {
-		return t.next.RoundTrip(req)
+	if t.core.policy.Config().Mode == PolicyModeOff {
+		outReq := req.Clone(req.Context())
+		outReq.Header.Del(HeaderSessionID)
+		outReq.Header.Del(HeaderDecisionChoice)
+		return t.next.RoundTrip(outReq)
+	}
+	proto := t.core.resolveWireProtocol(req)
+	if proto == ProtocolUnknown {
+		if isSafeReadOnlyMethod(req.Method) {
+			outReq := req.Clone(req.Context())
+			outReq.Header.Del(HeaderSessionID)
+			outReq.Header.Del(HeaderDecisionChoice)
+			return t.next.RoundTrip(outReq)
+		}
+		inspected, rej := t.core.rejectUnsupportedProtocol(req)
+		t.core.emitAudit(inspected, 0)
+		status, body, headers := t.core.buildRejectionResponse(inspected, rej)
+		return buildSyntheticResponse(req, status, body, headers), nil
 	}
 
-	inspected, err := t.core.inspectAndRewriteRequest(req.Context(), req, proto)
+	inspected, rej, err := t.core.inspectAndRewriteRequest(req.Context(), req, proto)
 	if err != nil {
 		return nil, err
+	}
+	if rej != nil {
+		t.core.emitAudit(inspected, 0)
+		status, body, headers := t.core.buildRejectionResponse(inspected, rej)
+		return buildSyntheticResponse(req, status, body, headers), nil
 	}
 
 	if inspected.action == ActionBlock {
 		t.core.emitAudit(inspected, 0)
 		status, body, headers := t.core.buildBlockedResponse(inspected)
-		hdr := make(http.Header, len(headers))
-		for k, v := range headers {
-			hdr.Set(k, v)
-		}
-		return &http.Response{
-			StatusCode:    status,
-			Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
-			Header:        hdr,
-			Body:          io.NopCloser(bytes.NewReader(body)),
-			ContentLength: int64(len(body)),
-			Request:       req,
-		}, nil
+		return buildSyntheticResponse(req, status, body, headers), nil
 	}
 
 	outReq := req.Clone(req.Context())
-	// Strip internal airlock decision headers before forwarding to third-party cloud endpoints.
+	// Strip internal airlock headers and client Accept-Encoding so Go's Transport
+	// transparently decompresses upstream responses for placeholder re-hydration.
 	outReq.Header.Del(HeaderSessionID)
 	outReq.Header.Del(HeaderDecisionChoice)
+	outReq.Header.Del("Accept-Encoding")
 	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
 	outReq.ContentLength = int64(len(inspected.rewrittenBody))
 	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
@@ -496,17 +700,63 @@ func NewAirlockHandler(next http.Handler, cfg AirlockConfig) *AirlockHandler {
 	}
 }
 
+func buildSyntheticResponse(req *http.Request, status int, body []byte, headers map[string]string) *http.Response {
+	hdr := make(http.Header, len(headers))
+	for k, v := range headers {
+		hdr.Set(k, v)
+	}
+	return &http.Response{
+		StatusCode:    status,
+		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:        hdr,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       req,
+	}
+}
+
 // ServeHTTP implements http.Handler.
 func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	proto, inspect := shouldInspectRequest(r)
-	if !inspect {
-		h.next.ServeHTTP(w, r)
+	if h.core.policy.Config().Mode == PolicyModeOff {
+		outReq := r.Clone(r.Context())
+		outReq.Header.Del(HeaderSessionID)
+		outReq.Header.Del(HeaderDecisionChoice)
+		h.next.ServeHTTP(w, outReq)
+		return
+	}
+	proto := h.core.resolveWireProtocol(r)
+	if proto == ProtocolUnknown {
+		if isSafeReadOnlyMethod(r.Method) {
+			outReq := r.Clone(r.Context())
+			outReq.Header.Del(HeaderSessionID)
+			outReq.Header.Del(HeaderDecisionChoice)
+			h.next.ServeHTTP(w, outReq)
+			return
+		}
+		inspected, rej := h.core.rejectUnsupportedProtocol(r)
+		h.core.emitAudit(inspected, 0)
+		status, body, headers := h.core.buildRejectionResponse(inspected, rej)
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
 		return
 	}
 
-	inspected, err := h.core.inspectAndRewriteRequest(r.Context(), r, proto)
+	inspected, rej, err := h.core.inspectAndRewriteRequest(r.Context(), r, proto)
 	if err != nil {
 		http.Error(w, "invalid privacy airlock payload", http.StatusBadRequest)
+		return
+	}
+	if rej != nil {
+		h.core.emitAudit(inspected, 0)
+		status, body, headers := h.core.buildRejectionResponse(inspected, rej)
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
 		return
 	}
 
@@ -524,6 +774,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq := r.Clone(r.Context())
 	outReq.Header.Del(HeaderSessionID)
 	outReq.Header.Del(HeaderDecisionChoice)
+	outReq.Header.Del("Accept-Encoding")
 	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
 	outReq.ContentLength = int64(len(inspected.rewrittenBody))
 	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))

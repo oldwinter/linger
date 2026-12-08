@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Delete02Icon } from "@hugeicons/core-free-icons";
+import { Archive02Icon, Delete02Icon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useEffect, useRef } from "react";
 import { useNavigate } from "react-router";
@@ -18,6 +18,7 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { roomDialogMessages as m } from "./room-dialogs.messages";
 import { roomQueryKey, tenantRoomsQueryKey } from "./room-queries";
+import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 
 export function RoomDeleteDialog({
   onClose,
@@ -78,10 +79,14 @@ export function RoomDeleteDialog({
       await navigate(`/t/${tenantId}/rooms`, { replace: true });
     },
   });
+  const archiveRoom = useRoomArchive(tenantId);
+  const canArchiveInstead = !room.archived_at && isArchivableRoom(room);
+  const busy = deleteRoom.isPending || archiveRoom.isPending;
   // TeamHub's own message is shown as it is; an unknown outcome is worded here.
-  const failure = deleteRoom.error
-    ? deleteRoom.error instanceof TeamHubError
-      ? deleteRoom.error.message
+  const activeError = deleteRoom.error ?? archiveRoom.error;
+  const failure = activeError
+    ? activeError instanceof TeamHubError
+      ? activeError.message
       : t(m.deleteUnconfirmed)
     : undefined;
   const descriptionMessage =
@@ -103,7 +108,7 @@ export function RoomDeleteDialog({
         />
       }
       onClose={() => {
-        if (!deleteRoom.isPending) {
+        if (!busy) {
           onClose();
         }
       }}
@@ -111,11 +116,29 @@ export function RoomDeleteDialog({
       title={t(m.deleteRoom)}
       footer={
         <>
-          <Button disabled={deleteRoom.isPending} onClick={onClose}>
+          <Button disabled={busy} onClick={onClose}>
             {t(commonMessages.cancel)}
           </Button>
+          {canArchiveInstead ? (
+            <Button
+              data-voice-risk="never"
+              disabled={busy}
+              loading={archiveRoom.isPending}
+              onClick={() =>
+                archiveRoom.mutate(
+                  { archived: true, roomId: room.id, roomName: room.name },
+                  { onSuccess: () => onClose() },
+                )
+              }
+              tone="secondary"
+            >
+              <Icon icon={Archive02Icon} size={16} />
+              {t(m.archiveInstead)}
+            </Button>
+          ) : null}
           <Button
             data-voice-risk="never"
+            disabled={busy}
             loading={deleteRoom.isPending}
             onClick={() => deleteRoom.mutate()}
             tone="danger"
@@ -126,6 +149,11 @@ export function RoomDeleteDialog({
         </>
       }
     >
+      {canArchiveInstead ? (
+        <p className="px-5 pt-3 text-xs leading-5 text-app-muted">
+          {t(m.archiveInsteadHint)}
+        </p>
+      ) : null}
       {failure ? (
         <p className="px-5 py-4 text-sm text-app-danger" role="alert">
           {failure}

@@ -7,6 +7,7 @@ import type {
   TeamHubDocument,
   TeamHubMessage,
   TeamHubMessagePinList,
+  TeamHubRoomQueuedMessageList,
   TeamHubRunStatusList,
 } from "@/features/teamhub/teamhub-types";
 
@@ -88,6 +89,16 @@ export function roomRunStatusesQueryKey(tenantId: string, roomId: string) {
     "room",
     roomId,
     "run-statuses",
+  ] as const;
+}
+
+export function roomQueuedMessagesQueryKey(tenantId: string, roomId: string) {
+  return [
+    ...teamHubQueryRoot,
+    tenantId,
+    "room",
+    roomId,
+    "queued-messages",
   ] as const;
 }
 
@@ -319,6 +330,27 @@ export function roomRunStatusesQueryOptions(
   });
 }
 
+export function roomQueuedMessagesQueryOptions(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  roomId: string,
+) {
+  return queryOptions({
+    queryFn: async () =>
+      requireQueuedMessageListScope(
+        await teamHubData(
+          client.api.GET("/v0/rooms/{roomId}/queued-messages", {
+            params: { path: { roomId } },
+          }),
+        ),
+        tenantId,
+        roomId,
+      ),
+    queryKey: roomQueuedMessagesQueryKey(tenantId, roomId),
+    staleTime: 500,
+  });
+}
+
 export function roomMessageRunStatusesQueryOptions(
   client: Pick<TeamHubClient, "listRoomRuntimePresentationRuns">,
   tenantId: string,
@@ -390,6 +422,19 @@ function requireRunStatusListScope(
   void tenantId;
   return requireScope(
     list.items.every((runStatus) => runStatus.room_id === roomId),
+    list,
+  );
+}
+
+function requireQueuedMessageListScope(
+  list: TeamHubRoomQueuedMessageList,
+  tenantId: string,
+  roomId: string,
+) {
+  return requireScope(
+    list.items.every(
+      (item) => item.room_id === roomId && item.author.tenant_id === tenantId,
+    ),
     list,
   );
 }

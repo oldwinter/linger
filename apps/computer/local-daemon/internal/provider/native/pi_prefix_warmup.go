@@ -28,8 +28,12 @@ type StrataPinSpec struct {
 
 // PiOMLXWarmupOptions configures an oMLX standard OpenAI max_tokens=1 Pi prefix
 // warm-up turn so its deferred MCP exposure matches real Runs on the model.
+// Prompt optionally sets the user turn message (default "."); hybrid GDN models
+// (Qwen3.5/Qwen3.6) run two forked prompts ("a" and "b") against the identical
+// static system prompt to establish a shared boundary snapshot (CD-10).
 type PiOMLXWarmupOptions struct {
 	ContextWindow int
+	Prompt        string
 }
 
 // WarmupPiPrefix runs one tool-0-matching Pi RPC turn with prefill-only KV
@@ -47,7 +51,7 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, map[string]string{
 		piStrataPinEnvKey:  string(pinJSON),
 		piOMLXWarmupEnvKey: "",
-	}, pin.PrefillOnly)
+	}, pin.PrefillOnly, ".")
 }
 
 // WarmupPiOMLXPrefix runs one tool-0-matching Pi RPC turn for oMLX using
@@ -59,13 +63,19 @@ func WarmupPiOMLXPrefix(ctx context.Context, profile Profile, dir, instructionsF
 		piOMLXWarmupEnvKey: "1",
 		piStrataPinEnvKey:  "",
 	}
-	if len(opts) > 0 && opts[0].ContextWindow > 0 && opts[0].ContextWindow <= piMinimalSkillsMaxContextWindow {
-		extraEnv[piDeferExternalMCPEnvKey] = "1"
+	prompt := "."
+	if len(opts) > 0 {
+		if opts[0].ContextWindow > 0 && opts[0].ContextWindow <= piMinimalSkillsMaxContextWindow {
+			extraEnv[piDeferExternalMCPEnvKey] = "1"
+		}
+		if trimmed := strings.TrimSpace(opts[0].Prompt); trimmed != "" {
+			prompt = trimmed
+		}
 	}
 	if strings.TrimSpace(profile.LocalEngine) == "" {
 		profile.LocalEngine = "omlx"
 	}
-	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, extraEnv, true)
+	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, extraEnv, true, prompt)
 }
 
 func warmupPiPrefixCore(
@@ -75,6 +85,7 @@ func warmupPiPrefixCore(
 	mcpConfig json.RawMessage,
 	extraEnv map[string]string,
 	prefillOnly bool,
+	prompt string,
 ) error {
 	if err := piCheckExtension(profile.ManagedMCPExtension); err != nil {
 		return err
@@ -171,7 +182,10 @@ func warmupPiPrefixCore(
 	if err := proc.bind(turn); err != nil {
 		return err
 	}
-	go turn.drive(".")
+	if strings.TrimSpace(prompt) == "" {
+		prompt = "."
+	}
+	go turn.drive(prompt)
 	for range turn.events {
 	}
 	outcome := <-turn.outcome

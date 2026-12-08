@@ -672,6 +672,7 @@ JOIN active_room_members member
 WHERE room.id = $2::text
   AND room.tenant_id = $3::text
   AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL
 `
 
 type ValidateWebhookTargetRoomParams struct {

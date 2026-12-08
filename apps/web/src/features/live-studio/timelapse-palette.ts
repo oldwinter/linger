@@ -1,7 +1,10 @@
+import { CINEMA_PALETTE } from "./handoff-lanes";
+
 /**
- * Dynamic Town Light/Dark palette resolved live from CSS custom properties on
- * `document.documentElement` so canvas frames match the active theme without
- * hardcoded clashing colors.
+ * Independent 2.5D Day-Night Cinema Palette for the 10-second overnight
+ * timelapse canvas. Uses the unified WCAG AA/AAA visual dictionary so Town Light
+ * never washes midnight frames into a white-paper fog, while keeping active web
+ * font stacks synchronized with the root document.
  */
 export interface TimelapseThemePalette {
   readonly isDark: boolean;
@@ -21,6 +24,33 @@ export interface TimelapseThemePalette {
   readonly primaryForeground: string;
   readonly fontSans: string;
   readonly fontSlab: string;
+  // 2.0 Cinema Day-Night & Wood Architecture tokens
+  readonly shellBg: string;
+  readonly nightSkyTop: string;
+  readonly nightSkyMid: string;
+  readonly nightSkyHorizon: string;
+  readonly preDawnTop: string;
+  readonly preDawnMid: string;
+  readonly preDawnHorizon: string;
+  readonly dawnSkyTop: string;
+  readonly dawnSkyMid: string;
+  readonly dawnSkyHorizon: string;
+  readonly dawnBeam: string;
+  readonly dawnMote: string;
+  readonly woodFloor: string;
+  readonly woodFloorPlank: string;
+  readonly woodFloorSeam: string;
+  readonly deskSurface: string;
+  readonly deskBevel: string;
+  readonly deskExtrusion: string;
+  readonly cardBg: string;
+  readonly cardBgAlpha: string;
+  readonly ivoryBg: string;
+  readonly ivoryPrimary: string;
+  readonly ivorySecondary: string;
+  readonly ivoryAmber: string;
+  readonly protocolCopper: string;
+  readonly floorShadow: string;
 }
 
 function readToken(
@@ -32,23 +62,11 @@ function readToken(
   return value && value.length > 0 ? value : fallback;
 }
 
-function readHslToken(
-  styles: CSSStyleDeclaration | null,
-  property: string,
-  fallbackTriplet: string,
-  alpha?: number,
-): string {
-  const triplet = readToken(styles, property, fallbackTriplet);
-  if (triplet.startsWith("hsl(") || triplet.startsWith("rgb(")) {
-    return triplet;
-  }
-  return alpha === undefined ? `hsl(${triplet})` : `hsl(${triplet} / ${alpha})`;
-}
-
 /**
- * Reads all timelapse canvas palette colors from the live root CSS variables.
- * Uses Town Light / Town Dark HSL defaults only when computed styles are empty
- * (for example in unit tests without stylesheets mounted).
+ * Resolves the unified 2.5D Day-Night Cinema Palette for Canvas rendering.
+ * Preserves live root typography (`--app-font-sans`, `--app-font-slab`) and
+ * theme flag while guaranteeing identical cinema-grade night-to-dawn contrast
+ * in both Town Light and Town Dark.
  */
 export function readTimelapseThemePalette(
   root: HTMLElement | null = typeof document !== "undefined"
@@ -63,43 +81,23 @@ export function readTimelapseThemePalette(
       ? window.getComputedStyle(root)
       : null;
 
-  const bgTriplet = isDark ? "60 4.8% 8.2%" : "60 20% 99%";
-  const cardTriplet = isDark ? "60 5.3% 11.2%" : "0 0% 100%";
-  const mutedTriplet = isDark ? "60 5.6% 14.1%" : "60 16% 95%";
-  const fgTriplet = isDark ? "50 11.5% 89.8%" : "60 8% 9.4%";
-  const mutedFgTriplet = isDark ? "53 4.7% 62.2%" : "55 6% 42.5%";
-  const borderTriplet = isDark ? "60 4.5% 17.3%" : "72 9% 92%";
-  const infoTriplet = isDark ? "207 90% 62%" : "207 92% 42%";
-  const successTriplet = isDark ? "102 45% 54%" : "98 48% 35%";
-  const warningTriplet = isDark ? "39 95% 58%" : "37 100% 39%";
-  const dangerTriplet = isDark ? "12 85% 60%" : "14 89% 41%";
-  const primaryFgTriplet = isDark ? "60 4.8% 8.2%" : "0 0% 100%";
-
   return {
-    // Curated mascot avatar backgrounds are saturated dark/mid tones in both themes,
-    // so crisp white guarantees AA/AAA initial legibility in Town Light and Town Dark.
     avatarInitialForeground: "hsl(0 0% 100%)",
-    border: readToken(
-      styles,
-      "--app-border",
-      readHslToken(styles, "--town-border", borderTriplet),
-    ),
-    canvas: readToken(
-      styles,
-      "--app-canvas",
-      readHslToken(styles, "--town-background", bgTriplet),
-    ),
-    danger: readToken(
-      styles,
-      "--app-status-danger-text",
-      readHslToken(styles, "--town-destructive", dangerTriplet),
-    ),
-    dawnGlow: readHslToken(
-      styles,
-      "--town-warning",
-      warningTriplet,
-      isDark ? 0.16 : 0.14,
-    ),
+    border: CINEMA_PALETTE.cardBorder,
+    canvas: CINEMA_PALETTE.shellBg,
+    cardBg: CINEMA_PALETTE.cardBg,
+    cardBgAlpha: CINEMA_PALETTE.cardBgAlpha,
+    danger: CINEMA_PALETTE.stateError,
+    dawnBeam: CINEMA_PALETTE.dawnBeam,
+    dawnGlow: CINEMA_PALETTE.dawnBeam,
+    dawnMote: CINEMA_PALETTE.dawnMote,
+    dawnSkyHorizon: CINEMA_PALETTE.dawnSkyHorizon,
+    dawnSkyMid: CINEMA_PALETTE.dawnSkyMid,
+    dawnSkyTop: CINEMA_PALETTE.dawnSkyTop,
+    deskBevel: CINEMA_PALETTE.deskBevel,
+    deskExtrusion: CINEMA_PALETTE.deskExtrusion,
+    deskSurface: CINEMA_PALETTE.deskSurface,
+    floorShadow: CINEMA_PALETTE.floorShadow,
     fontSans: readToken(
       styles,
       "--app-font-sans",
@@ -108,67 +106,37 @@ export function readTimelapseThemePalette(
     fontSlab: readToken(
       styles,
       "--app-font-slab",
-      'Georgia, "Times New Roman", serif',
+      'ui-serif, Georgia, Cambria, "Times New Roman", serif',
     ),
-    info: readToken(
-      styles,
-      "--app-info",
-      readHslToken(styles, "--town-info", infoTriplet),
-    ),
-    ink: readToken(
-      styles,
-      "--app-ink",
-      readHslToken(styles, "--town-foreground", fgTriplet),
-    ),
+    info: CINEMA_PALETTE.stateWorking,
+    ink: CINEMA_PALETTE.textPrimary,
     isDark,
-    muted: readToken(
-      styles,
-      "--app-muted",
-      readHslToken(styles, "--town-muted-foreground", mutedFgTriplet),
-    ),
-    nightVeil: readHslToken(
-      styles,
-      "--town-info",
-      infoTriplet,
-      isDark ? 0.14 : 0.08,
-    ),
-    primaryForeground: readHslToken(
-      styles,
-      "--town-primary-foreground",
-      primaryFgTriplet,
-    ),
-    success: readToken(
-      styles,
-      "--app-status-success-text",
-      readHslToken(styles, "--town-success", successTriplet),
-    ),
-    surface: readToken(
-      styles,
-      "--app-surface",
-      readHslToken(styles, "--town-card", cardTriplet),
-    ),
-    surfaceSoft: readToken(
-      styles,
-      "--app-surface-soft",
-      readHslToken(styles, "--town-muted", mutedTriplet),
-    ),
-    warning: readToken(
-      styles,
-      "--app-status-warning-text",
-      readHslToken(styles, "--town-warning", warningTriplet),
-    ),
+    ivoryAmber: CINEMA_PALETTE.ivoryAmber,
+    ivoryBg: CINEMA_PALETTE.ivoryBg,
+    ivoryPrimary: CINEMA_PALETTE.ivoryPrimary,
+    ivorySecondary: CINEMA_PALETTE.ivorySecondary,
+    muted: CINEMA_PALETTE.textSecondary,
+    nightSkyHorizon: CINEMA_PALETTE.nightSkyHorizon,
+    nightSkyMid: CINEMA_PALETTE.nightSkyMid,
+    nightSkyTop: CINEMA_PALETTE.nightSkyTop,
+    nightVeil: "rgba(18, 23, 38, 0.38)",
+    preDawnHorizon: CINEMA_PALETTE.preDawnHorizon,
+    preDawnMid: CINEMA_PALETTE.preDawnMid,
+    preDawnTop: CINEMA_PALETTE.preDawnTop,
+    primaryForeground: CINEMA_PALETTE.textPrimary,
+    protocolCopper: CINEMA_PALETTE.protocolCopper,
+    shellBg: CINEMA_PALETTE.shellBg,
+    success: CINEMA_PALETTE.stateDone,
+    surface: CINEMA_PALETTE.cardBg,
+    surfaceSoft: "#232838",
+    warning: CINEMA_PALETTE.stateNeedsYou,
+    woodFloor: CINEMA_PALETTE.woodFloor,
+    woodFloorPlank: CINEMA_PALETTE.woodFloorPlank,
+    woodFloorSeam: CINEMA_PALETTE.woodFloorSeam,
   };
 }
 
-function readThemeSignature(root: HTMLElement): string {
-  return `${root.getAttribute("data-theme") ?? ""}|${root.classList.contains("dark") ? "1" : "0"}`;
-}
-
-/**
- * Observes theme attribute/class changes on `document.documentElement` so the
- * timelapse canvas repaints immediately when switching between Town Light and
- * Town Dark without reacting to unrelated inline style or layout mutations.
- */
+/** Observes `<html data-theme>` changes so the replay canvas repaints live on theme toggle. */
 export function subscribeThemePaletteChanges(onChange: () => void): () => void {
   if (
     typeof document === "undefined" ||
@@ -176,16 +144,16 @@ export function subscribeThemePaletteChanges(onChange: () => void): () => void {
   ) {
     return () => {};
   }
-  const root = document.documentElement;
-  let lastSignature = readThemeSignature(root);
-  const observer = new MutationObserver(() => {
-    const nextSignature = readThemeSignature(root);
-    if (nextSignature === lastSignature) return;
-    lastSignature = nextSignature;
-    onChange();
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.attributeName === "data-theme") {
+        onChange();
+        return;
+      }
+    }
   });
-  observer.observe(root, {
-    attributeFilter: ["data-theme", "class"],
+  observer.observe(document.documentElement, {
+    attributeFilter: ["data-theme"],
     attributes: true,
   });
   return () => observer.disconnect();

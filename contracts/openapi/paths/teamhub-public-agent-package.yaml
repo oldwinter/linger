@@ -118,3 +118,54 @@ importAgentPackage:
           application/json:
             schema:
               $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+
+previewChatAgentPackage:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: previewChatTenantAgentPackage
+    summary: Run one stateless, zero-permission sandbox trial turn against a .linger-agent.zip package.
+    description: >-
+      Validates and secret-scans a v1.0 or v1.1 .linger-agent.zip archive in memory,
+      enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED
+      when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback
+      inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence,
+      zero tools, zero MCP servers, and zero personal memory or knowledge access.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-package.yaml#/components/schemas/AgentPackagePreviewChatRequest"
+    responses:
+      "200":
+        description: Stateless sandbox trial reply and remaining turn counters.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackagePreviewChatResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Preview refused because the archive contains detected credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+      "429":
+        $ref: "../components/common.yaml#/components/responses/TooManyRequests"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

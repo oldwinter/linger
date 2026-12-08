@@ -22,6 +22,7 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v0/decisions/dec_1"},
 		{"GET", "/v0/tenants"},
 		{"GET", "/v0/tenants/tenant_1/room-activity"},
+		{"PUT", "/v0/rooms/room_1/archive"},
 		// Top 3 mobile routes (/v1/voice-companion/* and /v0/*).
 		{"GET", "/v1/voice-companion/briefings/latest"},
 		{"POST", "/v1/voice-companion/briefings/generate"},
@@ -39,6 +40,23 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"GET", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router"},
 		{"PATCH", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router/policy"},
 		{"POST", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router/decisions/dec_1"},
+		// Personal Pinned Live Cards mobile routes.
+		{"GET", "/v0/tenants/tenant_1/pinned-widgets"},
+		{"POST", "/v0/tenants/tenant_1/pinned-widgets"},
+		{"PATCH", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
+		{"DELETE", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
+		// Stateless 3-turn Agent package blind-box trial (export/import remain blocked).
+		{"POST", "/v0/tenants/tenant_1/agents/package-preview-chat"},
+		// Personal Life Waste Alchemy (#05 light) mobile routes.
+		{"GET", "/v0/tenants/tenant_1/life-alchemy/overview"},
+		{"POST", "/v0/tenants/tenant_1/life-alchemy/tickets/generate"},
+		{"PATCH", "/v0/tenants/tenant_1/life-alchemy/tickets/lt_1"},
+		{"POST", "/v0/tenants/tenant_1/life-alchemy/flashback/action"},
+		{"POST", "/v0/tenants/tenant_1/life-alchemy/undercurrents/lue_1/action"},
+		// Local Jury mobile routes (guard, debate, and single-card verdict post).
+		{"GET", "/v0/local-arena/guard"},
+		{"POST", "/v0/local-arena/debates"},
+		{"POST", "/v0/rooms/room_1/jury-verdicts"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -61,16 +79,23 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v0/me/desktop/handoff-state"},
 		{"POST", "/v0/tenants/ten_1/agents/ag_1/export-package"},
 		{"POST", "/v0/tenants/ten_1/agents/import-package"},
+		{"GET", "/v0/tenants/ten_1/agents/package-preview-chat"},
+		{"POST", "/v0/tenants/ten_1/agents/package-preview-chat/extra"},
 		// Sensitive Privacy Router sibling routes remain blocked on mobile.
 		{"PUT", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/glossary"},
 		{"DELETE", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/sessions/s1/vault"},
 		{"PATCH", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/routing/chat"},
 		{"PUT", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/savings/reference-model"},
 		// Local AI Lab admin / arena / training / compute-mesh routes remain blocked.
-		{"POST", "/v0/local-arena/debates"},
+		{"GET", "/v0/local-arena/debates"},
+		{"POST", "/v0/local-arena/guard"},
+		{"GET", "/v0/rooms/room_1/jury-verdicts"},
+		{"POST", "/v0/rooms/room_1/jury-verdicts/extra"},
 		{"POST", "/v0/local-arena/battles"},
+		{"POST", "/v0/local-arena/battles/battle_1/vote"},
 		{"GET", "/v0/local-arena/scoreboard"},
 		{"GET", "/v0/local-arena/self-refine/proposals"},
+		{"POST", "/v0/local-arena/self-refine/run"},
 		{"GET", "/v0/lora-forge/overview"},
 		{"GET", "/v0/local-benchmarks/leaderboard"},
 		{"GET", "/v0/local-computers/comp_1/compute-mesh"},
@@ -82,6 +107,15 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v1/voice-companion/meeting-coach/mode"},
 		{"POST", "/v1/voice-companion/meeting-coach/cards/c1/pin"},
 		{"DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"},
+		// Unexpected methods or nested paths under pinned-widgets stay blocked.
+		{"PUT", "/v0/tenants/ten_1/pinned-widgets/pw_1"},
+		{"GET", "/v0/tenants/ten_1/pinned-widgets/pw_1/extra"},
+		{"DELETE", "/v0/tenants/ten_1/pinned-widgets"},
+		// Unexpected methods or nested paths under life-alchemy stay blocked.
+		{"DELETE", "/v0/tenants/ten_1/life-alchemy/tickets/lt_1"},
+		{"GET", "/v0/tenants/ten_1/life-alchemy/tickets/lt_1/raw"},
+		{"POST", "/v0/tenants/ten_1/life-alchemy/overview"},
+		{"DELETE", "/v0/tenants/ten_1/life-alchemy/undercurrents/lue_1/action"},
 		// Path traversal, duplicate slashes, trailing slashes, encoded delimiters, and control chars.
 		{"GET", "///v0/me///"},
 		{"GET", "/v0/me/"},

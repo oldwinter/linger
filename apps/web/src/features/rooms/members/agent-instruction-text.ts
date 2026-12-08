@@ -1,7 +1,9 @@
 import { GENERAL_AGENT_INSTRUCTIONS } from "@linger/service-kit/agent-defaults";
 
+import { agentInfoMessages } from "./agent-info.messages";
+
 export const UNSET_AGENT_INSTRUCTIONS =
-  "Instructions haven't been set yet. They'll be written from the first conversation.";
+  agentInfoMessages.instructionsUnset.source;
 
 export function presentAgentInstructions(instructions: string) {
   const text = instructions.trim();

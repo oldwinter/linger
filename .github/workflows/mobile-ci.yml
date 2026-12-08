@@ -119,6 +119,9 @@ jobs:
             libgl1-mesa-dev libwayland-dev libxkbcommon-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev \
             pkg-config fonts-noto-cjk
+      - name: Go format check
+        working-directory: mobile
+        run: make fmt-check
       - name: Go vet
         working-directory: mobile
         run: make vet

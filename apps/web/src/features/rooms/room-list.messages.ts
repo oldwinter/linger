@@ -179,6 +179,10 @@ export const roomListMessages = defineMessages("roomList", {
   sectionPinned: "Pinned",
   sectionGroupRooms: "Group Rooms",
   sectionSpecialistAgents: "Specialist Agents",
+  sectionArchived: "Archived",
+  archiveRoomAction: "Archive Room",
+  restoreRoomAction: "Restore Room",
+  archivedSectionToggle: "Archived ({count})",
   newSection: "New section",
   sectionEmptyDropHint: "Drag chats here or move from a row menu",
   sectionActions: "Section actions for {name}",
@@ -204,4 +208,9 @@ export const roomListMessages = defineMessages("roomList", {
   deleteSectionTitle: "Delete “{name}”?",
   deleteSectionDescription:
     "Chats in this section will return to their default list. No chats or messages will be deleted.",
+  shadowActionNotify: "tell now",
+  shadowActionSilent: "stay silent",
+  shadowActionTrack: "follow up later",
+  shadowLineSummary:
+    "{matter}: a shadow rule would {shadowAction}; Another Me chose to {takenAction}",
 });

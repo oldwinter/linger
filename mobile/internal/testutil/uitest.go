@@ -81,6 +81,18 @@ func SettleAnimations(tt *ui.Tester) {
 	}
 	if advanced && !tt.FramePending() {
 		tt.Frame()
+		if !tt.FramePending() {
+			tt.Frame()
+		}
+		for range 4 {
+			if !tt.FramePending() {
+				break
+			}
+			tt.Advance(500 * time.Millisecond)
+		}
+		if !tt.FramePending() {
+			tt.Frame()
+		}
 	}
 }
 

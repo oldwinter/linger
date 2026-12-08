@@ -687,8 +687,26 @@ func (ctl *Controller) viewRoomActionSheet(c *ui.Context, snap state.Snapshot) {
 				if err := ctl.store.AssignRoomToCustomSection(rm.ID, ""); err == nil {
 					ctl.mu.Lock()
 					ctl.inlineNotice = i18n.T("rooms.org.toast_removed_section")
+					ctl.inlineUndoRoomID = ""
+					ctl.inlineUndoRoomName = ""
 					ctl.mu.Unlock()
 				}
+			},
+		})
+	}
+
+	if canManageRoomArchive(snap, &rm, nil) {
+		isArchived := rm.ArchivedAt != nil
+		lbl := i18n.T("rooms.action.archive")
+		if isArchived {
+			lbl = i18n.T("rooms.action.restore")
+		}
+		displayName := roomDisplayName(rm)
+		actions = append(actions, mobile.Action{
+			Label: lbl,
+			OnTap: func() {
+				components.HapticLight()
+				ctl.setRoomArchiveAsync(rm.ID, displayName, !isArchived, false)
 			},
 		})
 	}
@@ -740,6 +758,8 @@ func (ctl *Controller) viewRoomMoveSectionSheet(c *ui.Context, snap state.Snapsh
 				if err := ctl.store.AssignRoomToCustomSection(rm.ID, ""); err == nil {
 					ctl.mu.Lock()
 					ctl.inlineNotice = i18n.T("rooms.org.toast_removed_section")
+					ctl.inlineUndoRoomID = ""
+					ctl.inlineUndoRoomName = ""
 					ctl.mu.Unlock()
 				}
 			},

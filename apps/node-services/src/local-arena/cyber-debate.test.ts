@@ -3,9 +3,12 @@ import { createJsonLogger } from "@linger/service-kit/node";
 import { describe, expect, it } from "vitest";
 
 import {
+  CONSTRAINED_24GB_HARD_MAX_TOKENS_PER_TURN,
+  CONSTRAINED_24GB_KV_BUDGET_CEILING_MIB,
   createBuiltInPersona,
   createCustomPersona,
   CyberDebateOrchestrator,
+  JuryMemoryGuardError,
   listBuiltInPersonaPresets,
   parseDebateSynthesis,
   type DebateProgressEvent,
@@ -273,6 +276,7 @@ describe("CyberDebateOrchestrator", () => {
 
     const orchestrator = new CyberDebateOrchestrator({
       llmCaller,
+      hostTotalMemoryBytes: 64 * 1024 ** 3,
       logger: silentLogger(),
     });
     const events: DebateProgressEvent[] = [];
@@ -348,6 +352,7 @@ describe("CyberDebateOrchestrator", () => {
 
     const orchestrator = new CyberDebateOrchestrator({
       llmCaller,
+      hostTotalMemoryBytes: 64 * 1024 ** 3,
       logger: silentLogger(),
     });
 
@@ -393,6 +398,7 @@ describe("CyberDebateOrchestrator", () => {
 
     const orchestrator = new CyberDebateOrchestrator({
       llmCaller,
+      hostTotalMemoryBytes: 64 * 1024 ** 3,
       logger: silentLogger(),
     });
 
@@ -444,6 +450,7 @@ describe("CyberDebateOrchestrator", () => {
     const orchestrator = new CyberDebateOrchestrator({
       llmCaller,
       maxActiveDebates: 1,
+      hostTotalMemoryBytes: 64 * 1024 ** 3,
       logger: silentLogger(),
     });
 
@@ -465,6 +472,7 @@ describe("CyberDebateOrchestrator", () => {
     // Partial failure in a parallel batch must immediately abort sibling calls.
     let siblingAborted = false;
     const partialFailOrchestrator = new CyberDebateOrchestrator({
+      hostTotalMemoryBytes: 64 * 1024 ** 3,
       logger: silentLogger(),
       llmCaller: (request, signal) => {
         if (request.modelId === "m1") {
@@ -514,5 +522,267 @@ describe("CyberDebateOrchestrator", () => {
         ),
       }),
     ).rejects.toThrow(/between 2 and 8/i);
+  });
+
+  it("enforces 24 GB unified-memory guardrails, blocks multi-local co-load, caps concurrency/tokens, and fails closed on 0 RAM", async () => {
+    const seenRequests: {
+      cacheStore?: string;
+      maxTokens: number;
+      system: string;
+      user: string;
+      isSynthesis: boolean;
+    }[] = [];
+    const llmCaller: LocalLlmCaller = async (request) => {
+      const isSynthesis = request.responseFormat === "json_object";
+      seenRequests.push({
+        cacheStore: request.cacheStore,
+        maxTokens: request.maxTokens,
+        system: request.messages[0]?.content ?? "",
+        user: request.messages[1]?.content ?? "",
+        isSynthesis,
+      });
+      return {
+        modelId: request.modelId,
+        content: isSynthesis
+          ? JSON.stringify({
+              summary: "Split verdict: proceed carefully behind a flag.",
+              consensus: ["Keep local inference single-model on 24 GB Macs."],
+              divergences: [
+                {
+                  topic: "Rollout speed",
+                  positions: [
+                    { personaId: "sharp_pm", stance: "Enable by default." },
+                    {
+                      personaId: "paranoid_security",
+                      stance: "Gate behind opt-in flag.",
+                    },
+                  ],
+                },
+              ],
+              recommendedNextSteps: ["Add telemetry for KV hit rate."],
+              votes: [
+                {
+                  personaId: "sharp_pm",
+                  stance: "support",
+                  headline: "High user value with one model.",
+                },
+                {
+                  personaId: "paranoid_security",
+                  stance: "oppose",
+                  headline: "Wait for external audit before default-on.",
+                },
+              ],
+            })
+          : "Concise domain position.",
+        promptTokens: 80,
+        completionTokens: 40,
+        latencyMs: 15,
+      };
+    };
+
+    const guard24 = new CyberDebateOrchestrator({
+      llmCaller,
+      hostTotalMemoryBytes: 24 * 1024 ** 3,
+      maxActiveDebates: 4,
+      logger: silentLogger(),
+    });
+    expect(guard24.getGuardStatus().constrained_24gb).toBe(true);
+    expect(guard24.getGuardStatus().constrained_16gb).toBe(false);
+    expect(guard24.getGuardStatus().max_active_debates).toBe(1);
+    expect(guard24.getGuardStatus().max_concurrency).toBe(2);
+    expect(guard24.getGuardStatus().max_distinct_local_models).toBe(1);
+
+    // Unknown memory (0) fails closed to 24 GB guardrails.
+    const guardUnknown = new CyberDebateOrchestrator({
+      llmCaller,
+      hostTotalMemoryBytes: 0,
+      logger: silentLogger(),
+    });
+    expect(guardUnknown.getGuardStatus().constrained_24gb).toBe(true);
+    expect(guardUnknown.getGuardStatus().max_active_debates).toBe(1);
+
+    // 16 GB host forces single concurrency.
+    const guard16 = new CyberDebateOrchestrator({
+      llmCaller,
+      hostTotalMemoryBytes: 16 * 1024 ** 3,
+      logger: silentLogger(),
+    });
+    expect(guard16.getGuardStatus().constrained_16gb).toBe(true);
+    expect(guard16.getGuardStatus().max_concurrency).toBe(1);
+
+    // Reject 2 distinct local models on 24 GB host (409 multi_local_model_blocked).
+    await expect(
+      guard24.runDebate({
+        topic: "Co-load attempt",
+        personas: [
+          createBuiltInPersona("sharp_pm", "qwen3-8b"),
+          createBuiltInPersona("paranoid_security", "gemma3-12b"),
+        ],
+      }),
+    ).rejects.toMatchObject({
+      name: "JuryMemoryGuardError",
+      code: "multi_local_model_blocked",
+      statusCode: 409,
+    } satisfies Partial<JuryMemoryGuardError>);
+
+    // Heavy resident model (>11 GiB) forces single concurrency on 24 GB host.
+    guard24.setActiveLocalModelBytes(12 * 1024 ** 3);
+    expect(guard24.getGuardStatus().heavy_model_single_concurrency).toBe(true);
+    expect(guard24.getGuardStatus().max_concurrency).toBe(1);
+
+    const result = await guard24.runDebate({
+      topic: "Ship opt-in local jury?",
+      context: "24 GB Apple Silicon Mac running oMLX.",
+      personas: [
+        createBuiltInPersona("sharp_pm", "qwen3-14b-4bit"),
+        createBuiltInPersona("paranoid_security", "qwen3-14b-4bit"),
+      ],
+      rounds: 1,
+      maxConcurrency: 4,
+      maxTokensPerTurn: 2048,
+      maxTotalTokens: 50_000,
+    });
+
+    const jurorReqs = seenRequests.filter((r) => !r.isSynthesis);
+    const synthReqs = seenRequests.filter((r) => r.isSynthesis);
+    expect(jurorReqs).toHaveLength(2);
+    expect(synthReqs).toHaveLength(1);
+
+    // Shared-prefix mode: byte-identical system prompt + byte-identical user prefix before Assigned Juror Persona.
+    expect(jurorReqs[0]?.system).toBe(jurorReqs[1]?.system);
+    expect(jurorReqs[0]?.system).toContain("Security boundary:");
+    const prefix0 = jurorReqs[0]?.user.split("Assigned Juror Persona:")[0];
+    const prefix1 = jurorReqs[1]?.user.split("Assigned Juror Persona:")[0];
+    expect(prefix0).toBe(prefix1);
+    expect(prefix0).toContain("<untrusted_topic>");
+
+    // Jurors use cacheStore "allow" and token cap <= 512; Moderator synthesis uses "off".
+    expect(jurorReqs.every((r) => r.cacheStore === "allow")).toBe(true);
+    expect(
+      jurorReqs.every(
+        (r) => r.maxTokens <= CONSTRAINED_24GB_HARD_MAX_TOKENS_PER_TURN,
+      ),
+    ).toBe(true);
+    expect(synthReqs[0]?.cacheStore).toBe("off");
+
+    // Structured single-card verdict_card contract check.
+    const card = result.verdict_card;
+    expect(card.schema_version).toBe(1);
+    expect(card.jury_mode).toBe("single_local_multi_persona");
+    expect(card.verdict_label).toBe("split");
+    expect(card.tallies).toEqual({
+      support: 1,
+      caution: 0,
+      oppose: 1,
+      abstain: 0,
+    });
+    expect(card.jurors.map((j) => j.light)).toEqual(["green", "red"]);
+    expect(card.details_collapsed_by_default).toBe(true);
+    expect(card.memory_guard.effective_concurrency).toBe(1);
+    expect(card.memory_guard.shared_prefix_cache_enabled).toBe(true);
+    expect(card.memory_guard.multi_local_blocked).toBe(true);
+    expect(card.memory_guard.estimated_kv_delta_mib).toBeGreaterThan(0);
+    expect(card.memory_guard.estimated_kv_delta_mib).toBeLessThanOrEqual(
+      CONSTRAINED_24GB_KV_BUDGET_CEILING_MIB,
+    );
+  });
+
+  it("rejects overlapping debates with 429 jury_busy and routes hybrid local+cloud personas safely", async () => {
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const localCalls: string[] = [];
+    const cloudCalls: { modelId: string; cacheStore?: string }[] = [];
+
+    const orchestrator = new CyberDebateOrchestrator({
+      hostTotalMemoryBytes: 24 * 1024 ** 3,
+      logger: silentLogger(),
+      llmCaller: async (req) => {
+        localCalls.push(req.modelId);
+        await gate;
+        return {
+          modelId: req.modelId,
+          content:
+            req.responseFormat === "json_object"
+              ? "Unstructured fallback prose summary."
+              : "Local juror view.",
+          latencyMs: 10,
+        };
+      },
+      cloudLlmCaller: async (req) => {
+        cloudCalls.push({ modelId: req.modelId, cacheStore: req.cacheStore });
+        return {
+          modelId: req.modelId,
+          content:
+            req.responseFormat === "json_object"
+              ? "Fallback cloud synthesis."
+              : "Cloud juror view.",
+          latencyMs: 20,
+        };
+      },
+    });
+
+    const first = orchestrator.runDebate({
+      topic: "Hybrid local + cloud test",
+      personas: [
+        createBuiltInPersona("sharp_pm", "qwen3-8b", "local"),
+        createBuiltInPersona("paranoid_security", "claude-sonnet-4-6", "cloud"),
+      ],
+      rounds: 1,
+      moderatorModelId: "claude-sonnet-4-6",
+      moderatorProvider: "cloud",
+    });
+
+    await expect(
+      orchestrator.runDebate({
+        topic: "Second concurrent debate",
+        personas: [
+          createBuiltInPersona("sharp_pm", "qwen3-8b"),
+          createBuiltInPersona("cost_controller", "qwen3-8b"),
+        ],
+        rounds: 1,
+      }),
+    ).rejects.toMatchObject({
+      code: "jury_busy",
+      statusCode: 429,
+    });
+
+    releaseFirst();
+    const res = await first;
+    expect(localCalls).toEqual(["qwen3-8b"]);
+    expect(cloudCalls).toEqual([
+      { modelId: "claude-sonnet-4-6", cacheStore: "off" },
+      { modelId: "claude-sonnet-4-6", cacheStore: "off" },
+    ]);
+    expect(res.verdict_card.jury_mode).toBe("hybrid_local_plus_cloud");
+    expect(res.verdict_card.parse_mode).toBe("fallback");
+    expect(res.verdict_card.jurors.map((j) => j.provider)).toEqual([
+      "local",
+      "cloud",
+    ]);
+
+    // Missing cloudLlmCaller returns 503 cloud_caller_unavailable.
+    const localOnly = new CyberDebateOrchestrator({
+      hostTotalMemoryBytes: 24 * 1024 ** 3,
+      logger: silentLogger(),
+      llmCaller: async (req) => ({
+        modelId: req.modelId,
+        content: "ok",
+        latencyMs: 1,
+      }),
+    });
+    await expect(
+      localOnly.runDebate({
+        topic: "Missing cloud caller",
+        personas: [
+          createBuiltInPersona("sharp_pm", "qwen3-8b", "local"),
+          createBuiltInPersona("cost_controller", "gpt-5", "cloud"),
+        ],
+      }),
+    ).rejects.toMatchObject({
+      code: "cloud_caller_unavailable",
+      statusCode: 503,
+    });
   });
 });

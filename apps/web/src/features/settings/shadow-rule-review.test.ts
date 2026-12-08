@@ -123,4 +123,34 @@ describe("shadow rule review", () => {
       zhCN.myRules.reviewLeftAllInShadow.other.replace("{count}", "2"),
     );
   });
+
+  it("handles missing rule-book arrays and unknown action enums safely", () => {
+    const malformed = {} as unknown as TeamHubProactiveRuleBook;
+    expect(shadowRuleIds(malformed)).toEqual([]);
+    expect(newestShadowDivergence(malformed, "rule_1")).toBeUndefined();
+
+    expect(
+      shadowDivergenceLine({
+        id: "psd_unknown",
+        rule_id: "rule_1",
+        guideline_version: 2,
+        matter: "Billing notice",
+        shadow_action: "future_action" as "notify",
+        taken_action: "toString" as "track",
+        created_at: "2026-11-04T08:00:00Z",
+      }),
+    ).toBe("Billing notice: would future_action, Another Me chose to toString");
+
+    expect(
+      shadowDivergenceLine({
+        id: "psd_empty",
+        rule_id: "rule_1",
+        guideline_version: 2,
+        matter: "Blank notice",
+        shadow_action: undefined as unknown as "notify",
+        taken_action: null as unknown as "track",
+        created_at: "2026-11-04T08:00:00Z",
+      }),
+    ).toBe("Blank notice: would unknown, Another Me chose to unknown");
+  });
 });

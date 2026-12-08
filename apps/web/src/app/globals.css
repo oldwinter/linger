@@ -484,13 +484,13 @@ a[href][aria-disabled="true"],
 
 .auth-brand-wordmark {
   display: block;
-  width: 8rem;
+  width: 9.6rem;
   height: auto;
   color: #141414;
 }
 
 .auth-brand-wordmark-dot {
-  fill: #fda946;
+  fill: #38bdf8;
 }
 
 .linger-brand-mark {
@@ -1597,14 +1597,27 @@ a[href][aria-disabled="true"],
 :root[data-desktop-chrome="inset"] .app-navigation {
   padding-top: var(--desktop-inset-top);
 }
-:root[data-desktop-chrome="inset"] body::before {
-  content: "";
-  position: fixed;
+:root[data-desktop-chrome="inset"] .app-primary-navigation-drag-cap {
+  position: absolute;
   inset: 0 0 auto;
-  z-index: 50;
-  height: var(--desktop-drag-height);
-  pointer-events: none;
+  height: var(--desktop-inset-top);
+  pointer-events: auto;
+}
+:root[data-desktop-chrome="inset"]
+  :is(
+    .app-primary-navigation-drag-cap,
+    .room-secondary-navigation-header,
+    .app-room-surface > .room-header,
+    .room-chat-loading > .room-header,
+    .panel-sidebar-body > :first-child,
+    .panel-tab-scroll,
+    .desktop-frame-bar,
+    .library-desktop-bar
+  ) {
   -webkit-app-region: drag;
+  app-region: drag;
+  -webkit-user-select: none;
+  user-select: none;
 }
 :root[data-desktop-chrome="inset"]
   :is(
@@ -1619,9 +1632,10 @@ a[href][aria-disabled="true"],
     [role="combobox"],
     [role="menuitem"],
     [role="tab"],
-    [tabindex]:not([tabindex="-1"])
+    [data-desktop-no-drag]
   ) {
   -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 
 /* Desktop app window layout (html[data-desktop-shell], set by the web app when
@@ -1650,22 +1664,106 @@ a[href][aria-disabled="true"],
 :root[data-desktop-shell][data-desktop-chrome="inset"] .app-primary-navigation {
   padding-top: var(--desktop-inset-top);
 }
-/* The list header starts under the traffic lights, so its title moves clear. */
+/* The list header sits beside the macOS traffic lights, so reserve inset padding
+   matching the persistent fixed-anchor toggle button at x = rail + 16px. */
 :root[data-desktop-shell][data-desktop-chrome="inset"]
   .room-secondary-navigation-header {
   padding-left: 16px;
 }
-.primary-navigation-list-toggle {
-  display: flex;
-  justify-content: center;
-  margin-top: 10px;
+.app-primary-navigation-drag-cap {
+  display: none;
 }
-.room-secondary-navigation-title {
-  min-width: 0;
-  flex: 1;
-  color: var(--app-ink);
-  font-size: 14px;
-  font-weight: 600;
+:root[data-desktop-chrome="inset"] .app-primary-navigation-drag-cap {
+  display: block;
+}
+@media (min-width: 48rem) {
+  .secondary-navigation-viewport {
+    position: relative;
+    display: flex;
+    min-height: 0;
+    flex-shrink: 0;
+    overflow: clip;
+  }
+  .secondary-navigation-viewport > .app-secondary-navigation {
+    flex-shrink: 0;
+    margin-left: 0;
+    transition: margin-left var(--app-emphasized-duration)
+      var(--app-emphasized-curve);
+  }
+  .secondary-navigation-viewport[data-open="false"]
+    > .app-secondary-navigation {
+    margin-left: calc(-1 * var(--sidebar-width));
+    pointer-events: none;
+  }
+  :root[data-desktop-shell]
+    .secondary-navigation-viewport[data-open="false"]
+    > .app-secondary-navigation {
+    margin-left: calc(-1 * (var(--sidebar-width) + 20px));
+  }
+  .secondary-navigation-viewport > .app-secondary-navigation > * {
+    transition: opacity var(--app-emphasized-duration)
+      var(--app-emphasized-curve);
+  }
+  .secondary-navigation-viewport[data-open="false"]
+    > .app-secondary-navigation
+    > * {
+    opacity: 0;
+    transition: opacity 0.1s cubic-bezier(0.3, 0, 0.8, 0.15);
+  }
+  .app-navigation[data-resizing="true"],
+  .app-navigation[data-resizing="true"]
+    .secondary-navigation-viewport
+    > .app-secondary-navigation {
+    transition: none;
+  }
+  .chat-list-persistent-toggle {
+    position: absolute;
+    top: calc((var(--app-header-height) - 32px) / 2);
+    left: calc(
+      var(--effective-rail-width, var(--app-rail-width)) +
+        var(--chat-list-toggle-inset-x, 10px)
+    );
+    z-index: 45;
+    pointer-events: auto;
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+    transition:
+      left var(--app-emphasized-duration) var(--app-emphasized-curve),
+      background-color var(--app-micro-duration) var(--app-emphasized-curve),
+      color var(--app-micro-duration) var(--app-emphasized-curve),
+      box-shadow var(--app-micro-duration) var(--app-emphasized-curve);
+  }
+  .app-shell:has(.app-navigation[data-expanded="true"])
+    .chat-list-persistent-toggle,
+  .app-navigation[data-expanded="true"] .chat-list-persistent-toggle {
+    --effective-rail-width: 220px;
+  }
+  :root[data-desktop-shell][data-desktop-chrome="inset"]
+    .chat-list-persistent-toggle {
+    --chat-list-toggle-inset-x: 16px;
+  }
+  .app-shell:has(.app-navigation:not([data-secondary-navigation]))
+    .room-header-list-toggle-slot {
+    display: inline-block;
+    margin-left: 2px;
+  }
+  :root[data-desktop-shell][data-desktop-chrome="inset"]
+    .app-shell:has(.app-navigation:not([data-secondary-navigation]))
+    .room-header-list-toggle-slot {
+    margin-left: 8px;
+  }
+  .app-shell:has(.panel-sidebar[data-maximized="true"])
+    .chat-list-persistent-toggle {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .secondary-navigation-viewport > .app-secondary-navigation,
+  .secondary-navigation-viewport > .app-secondary-navigation > *,
+  .chat-list-persistent-toggle,
+  :root[data-desktop-shell] .room-surface-card {
+    transition: none;
+  }
 }
 @media (min-width: 48rem) {
   :root[data-desktop-shell] .app-shell {
@@ -1866,18 +1964,25 @@ a[href][aria-disabled="true"],
       var(--desktop-card-reach) var(--card-clip-right) var(--desktop-card-reach)
         var(--card-clip-left)
     );
+    transition:
+      border-top-left-radius var(--app-emphasized-duration)
+        var(--app-emphasized-curve),
+      border-bottom-left-radius var(--app-emphasized-duration)
+        var(--app-emphasized-curve),
+      border-left-color var(--app-emphasized-duration)
+        var(--app-emphasized-curve);
   }
   :root[data-desktop-shell]
-    .app-shell:has(.app-secondary-navigation)
+    .app-shell:has(.app-navigation[data-secondary-navigation])
     .app-room-surface
     > .room-header,
   :root[data-desktop-shell]
-    .app-shell:has(.app-secondary-navigation)
+    .app-shell:has(.app-navigation[data-secondary-navigation])
     .room-surface-card {
     border-left: 1px solid var(--desktop-seam);
   }
   :root[data-desktop-shell]
-    .app-shell:has(.app-secondary-navigation)
+    .app-shell:has(.app-navigation[data-secondary-navigation])
     .room-surface-card {
     --card-clip-left: 0;
     border-top-left-radius: 0;
@@ -1993,6 +2098,10 @@ a[href][aria-disabled="true"],
   outline: none;
 }
 
+:root[data-desktop-shell] .sidebar-resize-handle {
+  top: var(--app-header-height);
+}
+
 .sidebar-resize-handle-left {
   right: auto;
   left: -4px;
@@ -2067,6 +2176,7 @@ a[href][aria-disabled="true"],
     right: 0;
     left: auto;
     margin: 0;
+    transform: none;
   }
 }
 
@@ -2501,7 +2611,7 @@ a[href][aria-disabled="true"],
 }
 
 /* Four 24px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
-.room-message-card[data-has-read-aloud="true"] {
+.room-message-card[data-has-reply="true"] {
   --message-actions-room: 112px;
 }
 
@@ -2571,6 +2681,22 @@ a[href][aria-disabled="true"],
 
 .room-message-body-line {
   position: relative;
+}
+
+/* Shrink non-bubbled message lines (cards, standalone files) to their content
+   width so side actions hug the card instead of floating at the lane edge. */
+.room-message-body-line:has(> .message-row-actions) {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-body-line:has(> .message-row-actions) {
+  margin-left: auto;
+}
+
+.room-message-body-main {
+  max-width: 100%;
 }
 
 .room-message-bubble {
@@ -2653,20 +2779,15 @@ a[href][aria-disabled="true"],
   color: inherit;
 }
 
-/* Actions sit beside the Message, top aligned with its first line of text,
+/* Actions sit beside the Message, vertically centered on its bubble or card,
    without changing its width or wrapping. */
 .room-message-body-line > .message-row-actions,
 .room-message-bubble > .message-row-actions {
   position: absolute;
-  top: 0;
+  top: 50%;
   left: 100%;
   margin: 0 0 0 4px;
   background: var(--app-surface);
-}
-
-/* Beside a bubble, the actions center on the bubble's height. */
-.room-message-bubble > .message-row-actions {
-  top: 50%;
   transform: translateY(-50%);
 }
 
@@ -4291,9 +4412,7 @@ button.question-choice:focus-visible {
 }
 
 .message-row:hover .message-row-actions,
-.message-row:focus-within .message-row-actions,
-.message-row[data-selected-context="true"] .message-row-actions,
-.message-row[data-reading-aloud="true"] .message-row-actions {
+.message-row:focus-within .message-row-actions {
   pointer-events: auto;
   opacity: 1;
 }
@@ -4304,60 +4423,6 @@ button.question-choice:focus-visible {
 .message-row-actions[data-text-copy-status] {
   pointer-events: auto;
   opacity: 1;
-}
-
-.message-row[data-reading-aloud="true"] .room-message-bubble {
-  box-shadow:
-    inset 2.5px 0 0 var(--app-info),
-    0 0 0 1px hsl(var(--town-info) / 0.24);
-  background: color-mix(
-    in srgb,
-    var(--room-bubble-background) 93%,
-    var(--app-info) 7%
-  );
-}
-
-.message-row-actions .message-inline-action-button.message-read-aloud-active {
-  background: hsl(var(--town-info) / 0.12);
-  color: var(--app-info);
-}
-
-.message-row-actions
-  .message-inline-action-button.message-read-aloud-active:hover {
-  background: hsl(var(--town-info) / 0.18);
-  color: var(--app-info);
-}
-
-@keyframes read-aloud-wave {
-  0%,
-  100% {
-    transform: scaleY(0.38);
-  }
-  50% {
-    transform: scaleY(1);
-  }
-}
-
-.read-aloud-wave-bar {
-  transform-origin: center bottom;
-}
-
-.read-aloud-wave-animated .read-aloud-wave-bar:nth-child(1) {
-  animation: read-aloud-wave 0.9s ease-in-out infinite;
-}
-
-.read-aloud-wave-animated .read-aloud-wave-bar:nth-child(2) {
-  animation: read-aloud-wave 0.9s ease-in-out 0.18s infinite;
-}
-
-.read-aloud-wave-animated .read-aloud-wave-bar:nth-child(3) {
-  animation: read-aloud-wave 0.9s ease-in-out 0.36s infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .read-aloud-wave-animated .read-aloud-wave-bar {
-    animation: none;
-  }
 }
 
 .room-message-author:hover {
@@ -4431,10 +4496,6 @@ button.question-choice:focus-visible {
   display: none;
 }
 
-.room-message-card[data-selected-context="true"] {
-  box-shadow: inset 0 0 0 1px var(--app-border-strong);
-}
-
 /* Reclaim the side action gutter whenever the chat column itself is narrow
    (for example at 1024px with expanded navigation or in a 3-column split with
    the right panel open), placing row actions below the message instead of
@@ -4442,6 +4503,10 @@ button.question-choice:focus-visible {
 @container (max-width: 560px) {
   .room-message-card,
   .room-message-card[data-has-read-aloud="true"] {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-card[data-has-reply="true"] {
     --message-actions-room: 0px;
   }
 
@@ -4470,11 +4535,13 @@ button.question-choice:focus-visible {
     right: 0;
     left: auto;
     margin: 0;
+    transform: none;
   }
 
   .room-message-body-line:has(> .message-row-actions) {
     flex-direction: column;
     align-items: flex-start;
+    width: 100%;
   }
 
   .room-message-card[data-current-actor="true"]
@@ -4645,7 +4712,7 @@ button.question-choice:focus-visible {
   }
 
   .room-message-card,
-  .room-message-card[data-has-read-aloud="true"] {
+  .room-message-card[data-has-reply="true"] {
     --message-actions-room: 0px;
   }
 
@@ -4673,6 +4740,7 @@ button.question-choice:focus-visible {
   .room-message-body-line:has(> .message-row-actions) {
     flex-direction: column;
     align-items: flex-start;
+    width: 100%;
   }
 
   .room-message-card[data-current-actor="true"]
@@ -4788,15 +4856,6 @@ button.question-choice:focus-visible {
     inset: 6px;
     border-radius: 8px;
     content: "";
-  }
-
-  .message-row-actions .message-inline-action-button.message-read-aloud-active {
-    color: var(--app-info);
-  }
-
-  .message-row-actions
-    .message-inline-action-button.message-read-aloud-active::before {
-    background: hsl(var(--town-info) / 0.14);
   }
 
   .message-row-actions
@@ -5251,7 +5310,7 @@ button.question-choice:focus-visible {
 }
 .xs-nav-btn:focus-visible,
 .xs-nav-search:focus-visible,
-.room-secondary-navigation-collapse:focus-visible {
+.chat-list-persistent-toggle:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--app-ring);
 }
@@ -5766,44 +5825,76 @@ button.question-choice:focus-visible {
   line-height: 18px;
 }
 
+/* Keep a crisp 28x16px visual pill track inside a 44x40px mobile / 44x36px desktop hit target. */
 .agent-connector-switch {
   appearance: none;
   position: relative;
-  width: 28px;
-  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 40px;
+  margin: -12px -8px;
+  padding: 0;
   flex-shrink: 0;
-  border: 2px solid transparent;
+  border: 0;
   border-radius: 999px;
-  background: hsl(var(--town-input));
-  box-shadow: var(--town-shadow-sm);
+  background: transparent;
   cursor: pointer;
-  transition: background-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+@media (min-width: 768px) {
+  .agent-connector-switch {
+    height: 36px;
+    margin-block: -10px;
+  }
 }
 .agent-connector-switch::before {
   content: "";
   position: absolute;
-  top: 0;
-  left: 0;
+  top: 50%;
+  left: 50%;
+  width: 28px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: hsl(var(--town-input));
+  box-shadow: var(--town-shadow-sm);
+  transition: background-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.agent-connector-switch::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
   width: 12px;
   height: 12px;
+  transform: translate(calc(-50% - 6px), -50%);
   border-radius: 50%;
   background: hsl(var(--town-background));
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.15);
   transition: transform 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-.agent-connector-switch:checked {
+.agent-connector-switch:checked::before {
   background: hsl(var(--town-primary));
 }
-.agent-connector-switch:checked::before {
-  transform: translateX(12px);
+.agent-connector-switch:checked::after {
+  transform: translate(calc(-50% + 6px), -50%);
 }
 .agent-connector-switch:focus-visible {
   outline: none;
+}
+.agent-connector-switch:focus-visible::before {
   box-shadow: 0 0 0 2px var(--app-ring);
 }
 .agent-connector-switch:disabled {
   cursor: default;
   opacity: 0.5;
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-connector-switch::before,
+  .agent-connector-switch::after {
+    transition: none;
+  }
 }
 
 .voice-range-slider {
@@ -6247,8 +6338,8 @@ button.question-choice:focus-visible {
   border-color: hsl(var(--town-border));
 }
 
-/* Keep the Linger wordmark letterforms light in Town Dark without inverting the
-   warm amber brand dot (#fda946). */
+/* Keep the LingerX wordmark letterforms light in Town Dark without inverting the
+   electric cyan brand dot (#38bdf8). */
 :root[data-theme="dark"] .auth-brand-wordmark {
   color: var(--app-ink);
 }

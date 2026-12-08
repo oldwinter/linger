@@ -1,7 +1,5 @@
 import { defineMessages } from "@/i18n/messages";
 
-import { UNSET_AGENT_INSTRUCTIONS } from "./agent-instruction-text";
-
 /** The Agent info panel, its edit dialogs, and a Human's profile panel. */
 export const agentInfoMessages = defineMessages("agentInfo", {
   // The panel's tabs and the identity header.
@@ -32,7 +30,8 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   agentInstructions: "Agent instructions",
   editInstructions: "Edit instructions",
   instructionsContent: "Instructions content",
-  instructionsUnset: UNSET_AGENT_INSTRUCTIONS,
+  instructionsUnset:
+    "Instructions haven't been set yet. They'll be written from the first conversation.",
   showMore: "Show more",
   showLess: "Show less",
 
