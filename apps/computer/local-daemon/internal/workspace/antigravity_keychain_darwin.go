@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 func antigravityKeychainMetadataArgs() []string {
@@ -31,7 +33,9 @@ func probeAntigravityKeychainMetadataPlatform(ctx context.Context) (AntigravityK
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "security", antigravityKeychainMetadataArgs()...).Output()
+	cmd := exec.CommandContext(cmdCtx, "security", antigravityKeychainMetadataArgs()...)
+	process.Prepare(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		if cmdCtx.Err() != nil {
 			return AntigravityKeychainMetadata{}, AntigravityKeychainUnavailable, cmdCtx.Err()
@@ -54,14 +58,16 @@ func readAntigravityKeychainSecretPlatform(ctx context.Context) ([]byte, bool, e
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(
+	cmd := exec.CommandContext(
 		cmdCtx,
 		"security",
 		"find-generic-password",
 		"-s", AntigravityKeychainService,
 		"-a", AntigravityKeychainAccount,
 		"-w",
-	).Output()
+	)
+	process.Prepare(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		if cmdCtx.Err() != nil {
 			return nil, false, cmdCtx.Err()
@@ -101,6 +107,7 @@ func writeAntigravityKeychainSecretPlatform(ctx context.Context, payload []byte)
 	)
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(cmdCtx, "security", "-i")
+	process.Prepare(cmd)
 	cmd.Stdin = strings.NewReader(commandLine)
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -122,13 +129,15 @@ func deleteAntigravityKeychainSecretPlatform(ctx context.Context) error {
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
 	defer cancel()
-	err := exec.CommandContext(
+	cmd := exec.CommandContext(
 		cmdCtx,
 		"security",
 		"delete-generic-password",
 		"-s", AntigravityKeychainService,
 		"-a", AntigravityKeychainAccount,
-	).Run()
+	)
+	process.Prepare(cmd)
+	err := cmd.Run()
 	if err != nil {
 		if cmdCtx.Err() != nil {
 			return cmdCtx.Err()
