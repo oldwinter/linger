@@ -19,10 +19,11 @@ const rejectedModelTTL = 24 * time.Hour
 // or the time limit makes the model selectable again; a restarted Daemon
 // offers every model again.
 type RejectedModels struct {
-	mu          sync.Mutex
-	now         func() time.Time
-	fingerprint func(runtimeType string) string
-	rejected    map[string]map[string]modelRejection
+	mu                 sync.Mutex
+	now                func() time.Time
+	fingerprint        func(runtimeType string) string
+	customFingerprints map[string]func() string
+	rejected           map[string]map[string]modelRejection
 }
 
 type modelRejection struct {
@@ -46,8 +47,38 @@ func NewRejectedModels(credentialFiles map[string]string) *RejectedModels {
 			}
 			return fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
 		},
-		rejected: make(map[string]map[string]modelRejection),
+		rejected:           make(map[string]map[string]modelRejection),
+		customFingerprints: make(map[string]func() string),
 	}
+}
+
+// SetFingerprint registers a custom credential fingerprint function for
+// runtimeType (for example, macOS Keychain zero-prompt metadata revision for
+// Antigravity). Passing nil removes the custom override.
+func (r *RejectedModels) SetFingerprint(runtimeType string, fn func() string) {
+	if r == nil || runtimeType == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.customFingerprints == nil {
+		r.customFingerprints = make(map[string]func() string)
+	}
+	if fn == nil {
+		delete(r.customFingerprints, runtimeType)
+		return
+	}
+	r.customFingerprints[runtimeType] = fn
+}
+
+func (r *RejectedModels) fingerprintLocked(runtimeType string) string {
+	if fn := r.customFingerprints[runtimeType]; fn != nil {
+		return fn()
+	}
+	if r.fingerprint != nil {
+		return r.fingerprint(runtimeType)
+	}
+	return ""
 }
 
 func (r *RejectedModels) Reject(runtimeType, modelID string) {
@@ -59,7 +90,7 @@ func (r *RejectedModels) Reject(runtimeType, modelID string) {
 	if r.rejected[runtimeType] == nil {
 		r.rejected[runtimeType] = make(map[string]modelRejection)
 	}
-	r.rejected[runtimeType][modelID] = modelRejection{at: r.now(), fingerprint: r.fingerprint(runtimeType)}
+	r.rejected[runtimeType][modelID] = modelRejection{at: r.now(), fingerprint: r.fingerprintLocked(runtimeType)}
 }
 
 // Filter returns the diagnostics without models the current login refused. A
@@ -102,7 +133,7 @@ func (r *RejectedModels) current(runtimeType string) map[string]bool {
 	if len(entries) == 0 {
 		return nil
 	}
-	fingerprint := r.fingerprint(runtimeType)
+	fingerprint := r.fingerprintLocked(runtimeType)
 	current := make(map[string]bool, len(entries))
 	for modelID, rejection := range entries {
 		if rejection.fingerprint != fingerprint || r.now().Sub(rejection.at) >= rejectedModelTTL {

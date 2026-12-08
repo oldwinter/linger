@@ -995,6 +995,24 @@ func TestRuntimeCredentialFilesIncludesAntigravity(t *testing.T) {
 	if len(emptyFiles) != 0 {
 		t.Fatalf("unexpected credential files when home is empty: %+v", emptyFiles)
 	}
+
+	isolatedHome := filepath.Join(t.TempDir(), "agy-isolated")
+	isolatedFiles := runtimeCredentialFiles(map[string]string{"HOME": home, "ANTIGRAVITY_HOME": isolatedHome})
+	wantIsolated := filepath.Join(isolatedHome, "antigravity-oauth-token")
+	if isolatedFiles["antigravity"] != wantIsolated {
+		t.Fatalf("antigravity ANTIGRAVITY_HOME credential file = %q, want %q", isolatedFiles["antigravity"], wantIsolated)
+	}
+
+	explicitAppData := filepath.Join(t.TempDir(), "agy-appdata")
+	appDataFiles := runtimeCredentialFiles(map[string]string{
+		"HOME":                     home,
+		"ANTIGRAVITY_HOME":         isolatedHome,
+		"ANTIGRAVITY_APP_DATA_DIR": explicitAppData,
+	})
+	wantAppData := filepath.Join(explicitAppData, "antigravity-oauth-token")
+	if appDataFiles["antigravity"] != wantAppData {
+		t.Fatalf("antigravity ANTIGRAVITY_APP_DATA_DIR credential file = %q, want %q", appDataFiles["antigravity"], wantAppData)
+	}
 }
 
 func TestAntigravityExecutableTrackerDetectsPathChanges(t *testing.T) {

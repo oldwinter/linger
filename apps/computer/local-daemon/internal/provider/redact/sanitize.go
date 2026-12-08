@@ -96,7 +96,7 @@ func credentialName(name string) bool {
 	case "auth", "authorization", "proxy_authorization", "cookie", "set_cookie", "password", "passwd", "secret", "token", "credentials", "credential", "database_url", "db_url", "redis_url", "private_key", "gateway_key", "magpie_key", "caller_key", "callerkey":
 		return true
 	}
-	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_password", "_private_key", "_gateway_key", "_magpie_key", "_caller_key", "_callerkey"} {
+	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_id_token", "_password", "_private_key", "_gateway_key", "_magpie_key", "_caller_key", "_callerkey"} {
 		if strings.HasSuffix("_"+name, suffix) {
 			return true
 		}

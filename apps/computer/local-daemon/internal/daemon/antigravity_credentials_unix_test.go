@@ -192,4 +192,27 @@ func TestUpdateRuntimeInventoryAntigravityCredentialTransitions(t *testing.T) {
 			t.Fatal("unrelated Codex prepare was canceled by InvalidateAntigravityResidents")
 		}
 	})
+
+	t.Run("credentials_changed_clears_antigravity_quota_cooldown_only", func(t *testing.T) {
+		d, _, _ := newCredDaemon(t, antigravityDiagJSON("ready", "1.5.26"))
+		future := time.Now().UTC().Add(2 * time.Hour)
+		d.executor.QuotaCooldown.Record("antigravity:auth:abc123:bucket:3p", provider.QuotaLimitEvent{
+			Runtime:     "antigravity",
+			ModelBucket: provider.AntigravityQuotaBucket3P,
+			ResetsAt:    future,
+		})
+		d.executor.QuotaCooldown.Record("codex", provider.QuotaLimitEvent{
+			Runtime:  "codex",
+			ResetsAt: future,
+		})
+
+		d.InvalidateAntigravityResidents("credentials_changed")
+
+		if _, active := d.executor.QuotaCooldown.Active("antigravity:auth:abc123:bucket:3p"); active {
+			t.Fatal("antigravity quota cooldown survived credentials_changed invalidation")
+		}
+		if _, active := d.executor.QuotaCooldown.Active("codex"); !active {
+			t.Fatal("unrelated codex quota cooldown was cleared by Antigravity invalidation")
+		}
+	})
 }

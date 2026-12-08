@@ -185,8 +185,18 @@ type Executor struct {
 	// QuotaCooldown tracks account-level quota cooldowns for single-account
 	// subscription runtimes so burst dispatches fail fast during cooldown.
 	QuotaCooldown *QuotaCooldownTracker
+	// AntigravityCredentialFingerprint overrides zero-prompt Antigravity
+	// credential revision lookup for QuotaCooldown scoping in tests.
+	AntigravityCredentialFingerprint func(map[string]string) string
 	// Now overrides time.Now for deterministic quota reset parsing in tests.
 	Now func() time.Time
+}
+
+func (e Executor) antigravityCredentialFingerprint() func(map[string]string) string {
+	if e.AntigravityCredentialFingerprint != nil {
+		return e.AntigravityCredentialFingerprint
+	}
+	return localworkspace.AntigravityCredentialRevision
 }
 
 func (e Executor) currentTime() time.Time {
@@ -463,8 +473,8 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		return exec, err
 	}
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
-		scopeKey := quotaCooldownScopeKey(spec)
-		if active, cooling := e.QuotaCooldown.Active(scopeKey); cooling {
+		scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint())
+		if cooling {
 			blockedCount, shouldLog := e.QuotaCooldown.NoteBlocked(scopeKey)
 			if shouldLog {
 				logger := e.Logger
@@ -474,6 +484,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 				retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
 				logger.Warn("runner.quota_cooldown.active",
 					"provider", spec.Provider,
+					"model_bucket", active.ModelBucket,
 					"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
 					"retry_after_seconds", retryAfterSec,
 					"blocked_count", blockedCount,
@@ -491,6 +502,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 				CooldownBlocked: true,
 				QuotaLimit: &QuotaLimitEvent{
 					Runtime:           spec.Provider,
+					ModelBucket:       active.ModelBucket,
 					ResetsAt:          active.ResetsAt,
 					ParsedResetTime:   active.ParsedResetTime,
 					RawMessage:        reason,
@@ -513,12 +525,14 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 	if logger == nil {
 		logger = slog.Default()
 	}
-	firstProfile, ok := e.SubscriptionPool.SelectHealthy(spec.Provider)
+	targetModel := effectiveQuotaModel(spec)
+	targetBucket := QuotaModelBucket(spec.Provider, targetModel)
+	firstProfile, ok := e.SubscriptionPool.SelectHealthyForModel(spec.Provider, targetModel)
 	if !ok {
 		resultCh := make(chan Result, 1)
 		execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
 		execution.markReady()
-		if earliest, hasReset := e.SubscriptionPool.EarliestReset(spec.Provider); hasReset {
+		if earliest, hasReset := e.SubscriptionPool.EarliestResetForModel(spec.Provider, targetModel); hasReset {
 			reason := FormatQuotaWaitReason(spec.Provider, *earliest)
 			resultCh <- Result{
 				Status:          "failed",
@@ -528,6 +542,7 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 				CooldownBlocked: true,
 				QuotaLimit: &QuotaLimitEvent{
 					Runtime:           spec.Provider,
+					ModelBucket:       targetBucket,
 					ResetsAt:          *earliest,
 					ParsedResetTime:   true,
 					RawMessage:        reason,
@@ -609,12 +624,16 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 				event, isQuota = classifyQuotaFailure(spec.Provider, currentProfile.ID, result, e.currentTime())
 			}
 			if isQuota {
-				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimited(currentProfile.ID, event.ResetsAt, event.RawMessage)
+				failureModel := effectiveQuotaFailureModel(spec, result)
+				failureBucket := QuotaModelBucket(spec.Provider, failureModel)
+				event.ModelBucket = failureBucket
+				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimitedForModel(currentProfile.ID, failureModel, event.ResetsAt, event.RawMessage)
 				tried = append(tried, currentProfile.ID)
 				if fallbackAvail && !emittedText.Load() && ctx.Err() == nil {
-					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthy(spec.Provider, tried...); hasNext {
+					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthyForModel(spec.Provider, targetModel, tried...); hasNext {
 						logger.Info("runtime.subscription.failover",
 							"runtime", spec.Provider,
+							"model_bucket", failureBucket,
 							"from_profile_id", currentProfile.ID,
 							"to_profile_id", nextProfile.ID,
 							"resets_at", event.ResetsAt.Format(time.RFC3339),
@@ -623,7 +642,7 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 						continue
 					}
 				}
-				if earliest, hasReset := e.SubscriptionPool.EarliestReset(spec.Provider); hasReset && earliest.Before(event.ResetsAt) {
+				if earliest, hasReset := e.SubscriptionPool.EarliestResetForModel(spec.Provider, targetModel); hasReset && earliest.Before(event.ResetsAt) {
 					event.ResetsAt = *earliest
 				}
 				event.FallbackAvailable = false
@@ -641,7 +660,7 @@ func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationS
 				_, fallbackAvail, _ := e.SubscriptionPool.MarkAuthExpired(currentProfile.ID, rawErr)
 				tried = append(tried, currentProfile.ID)
 				if fallbackAvail && !emittedText.Load() && ctx.Err() == nil {
-					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthy(spec.Provider, tried...); hasNext {
+					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthyForModel(spec.Provider, targetModel, tried...); hasNext {
 						logger.Info("runtime.subscription.auth_failover",
 							"runtime", spec.Provider,
 							"from_profile_id", currentProfile.ID,
@@ -1383,16 +1402,23 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			useSingleAccountCooldown := spec.ExternalGateway == nil && e.QuotaCooldown != nil && (e.SubscriptionPool == nil || !e.SubscriptionPool.HasProfiles(spec.Provider))
 			if result.Status == "completed" {
 				if useSingleAccountCooldown {
-					e.QuotaCooldown.Clear(quotaCooldownScopeKey(spec))
+					credFn := e.antigravityCredentialFingerprint()
+					bucket := quotaCooldownBucketForSpec(spec)
+					e.QuotaCooldown.Clear(quotaCooldownScopeKeyFor(spec, credFn, bucket))
+					if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && bucket != AntigravityQuotaBucketAll {
+						e.QuotaCooldown.Clear(quotaCooldownScopeKeyFor(spec, credFn, AntigravityQuotaBucketAll))
+					}
 				}
 			} else if event, isQuota := classifyQuotaFailure(spec.Provider, "", result, e.currentTime()); isQuota {
+				bucket := quotaCooldownBucketForFailure(spec, result)
+				event.ModelBucket = bucket
 				result.FailureCode = "rate_limited"
 				result.QuotaLimit = &event
 				if strings.TrimSpace(result.PublicDetail) == "" {
 					result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
 				}
 				if useSingleAccountCooldown {
-					scopeKey := quotaCooldownScopeKey(spec)
+					scopeKey := quotaCooldownScopeKeyFor(spec, e.antigravityCredentialFingerprint(), bucket)
 					if entered, active := e.QuotaCooldown.Record(scopeKey, event); entered {
 						logger := e.Logger
 						if logger == nil {
@@ -1401,6 +1427,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 						retryAfterSec := max(int64(0), int64(active.ResetsAt.Sub(e.currentTime()).Round(time.Second)/time.Second))
 						logger.Warn("runner.quota_cooldown.entered",
 							"provider", spec.Provider,
+							"model_bucket", active.ModelBucket,
 							"cooldown_until", active.ResetsAt.UTC().Format(time.RFC3339),
 							"retry_after_seconds", retryAfterSec,
 							"parsed_reset_time", active.ParsedResetTime,

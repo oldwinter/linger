@@ -663,11 +663,20 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 }
 
 // InvalidateAntigravityResidents cancels in-flight Antigravity provider
-// prepares and session compactions, and stops parked Antigravity residents
-// for reason.
+// prepares and session compactions, stops parked Antigravity residents, and
+// clears single-account quota cooldowns and background model sessions when
+// credentials change.
 func (d *Daemon) InvalidateAntigravityResidents(reason string) {
 	d.cancelProviderPrepares(providerPrepareForRuntime("antigravity"), reason)
 	d.cancelSessionCompacts(sessionCompactForRuntime("antigravity"), reason)
+	if reason == "credentials_changed" || reason == "account_switched" {
+		if d.executor.QuotaCooldown != nil {
+			d.executor.QuotaCooldown.ClearRuntime("antigravity")
+		}
+		if closer, ok := d.modelInvoker.(interface{ CloseAntigravitySessions() }); ok {
+			closer.CloseAntigravitySessions()
+		}
+	}
 	if err := native.StopParkedAntigravityResidentsForCredentials(); err != nil {
 		slog.Warn("runner.resident.stop_failed", "provider", "antigravity", "reason", reason, "error", err)
 	}
