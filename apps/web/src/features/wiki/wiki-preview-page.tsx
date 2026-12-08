@@ -142,7 +142,6 @@ export function WikiPreviewPage() {
       </main>
     );
   }
-  const fileName = path.split("/").at(-1) ?? path;
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
       <main className="room-document-main flex min-h-0 min-w-0 flex-1 flex-col bg-app-surface">
@@ -151,7 +150,7 @@ export function WikiPreviewPage() {
             {mobileTreeButton}
             <div className="room-document-header-file">
               <span className="truncate text-sm font-semibold text-app-ink">
-                {fileName.charAt(0).toUpperCase() + fileName.slice(1)}
+                {page.name}
               </span>
               <span
                 className="room-document-header-updated inline-flex items-center gap-1.5"

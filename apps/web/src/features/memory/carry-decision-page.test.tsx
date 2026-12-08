@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { CarryDecisionPage } from "./carry-decision-page";
 import { MeetingReader } from "./meeting-reader";
@@ -140,5 +141,54 @@ describe("Carry a decision", () => {
     expect(
       `${router.state.location.pathname}${router.state.location.search}`,
     ).toBe("/t/tenant-northstar/library/carry-decision?entry=meeting-launch");
+  });
+
+  it("shows a retryable alert when loading fails instead of falling through to missing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failed = true;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => {
+      if (failed) {
+        return teamHubErrorResponse(500, "UNAVAILABLE", "Down");
+      }
+      return { items: query.get("kind") === "meeting" ? [entry] : [] };
+    });
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/memory/{entryId}",
+      () => entry,
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <CarryDecisionPage />,
+          path: "/t/:tenantId/library/carry-decision",
+        },
+      ],
+      {
+        initialEntries: [
+          "/t/tenant-northstar/library/carry-decision?entry=meeting-launch",
+        ],
+      },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load this meeting.",
+    );
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("radio", { name: "Keep the launch room." }),
+    ).toBeVisible();
   });
 });

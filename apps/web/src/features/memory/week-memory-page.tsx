@@ -2,12 +2,14 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { Link, useParams } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { dayKey } from "@/lib/date-format";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { libraryWeekPath } from "@/features/library/library-week";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -63,6 +65,38 @@ export function WeekMemoryPage() {
     return describeWeek(memory, t, locale);
   }, [dailies.data, daySet, days, locale, meetings.data, notes.data, t]);
 
+  const anyPending = meetings.isPending || dailies.isPending || notes.isPending;
+  const allError = meetings.isError && dailies.isError && notes.isError;
+  const failedSections = [
+    ...(meetings.isError
+      ? [
+          {
+            id: "meetings",
+            message: m.meetingsLoadFailed,
+            retry: () => void meetings.refetch(),
+          },
+        ]
+      : []),
+    ...(dailies.isError
+      ? [
+          {
+            id: "dailies",
+            message: m.reportLoadFailed,
+            retry: () => void dailies.refetch(),
+          },
+        ]
+      : []),
+    ...(notes.isError
+      ? [
+          {
+            id: "notes",
+            message: m.pocketLoadFailed,
+            retry: () => void notes.refetch(),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <LibrarySubpageShell
       backLabel={t(m.backToMeetings)}
@@ -82,16 +116,49 @@ export function WeekMemoryPage() {
       title={t(m.weekMemoryTitle)}
       viewTabs={<MemoryTimelineTabs active="week" tenantId={tenantId} />}
     >
-      {meetings.isPending || dailies.isPending || notes.isPending ? (
+      {anyPending ? (
         <p className="text-sm text-muted-foreground" role="status">
           {t(m.loadingWeek)}
         </p>
-      ) : meetings.isError || dailies.isError || notes.isError ? (
-        <p className="text-sm text-destructive" role="alert">
-          {t(m.weekLoadFailed)}
-        </p>
+      ) : allError ? (
+        <div className="flex flex-col items-start gap-3" role="alert">
+          <p className="text-sm text-destructive">{t(m.weekLoadFailed)}</p>
+          <Button
+            onClick={() => {
+              void meetings.refetch();
+              void dailies.refetch();
+              void notes.refetch();
+            }}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : (
         <>
+          {failedSections.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              {failedSections.map((section) => (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3.5 py-2.5 text-sm text-(--app-status-danger-text)"
+                  key={section.id}
+                  role="alert"
+                >
+                  <span>{t(section.message)}</span>
+                  <Button
+                    onClick={section.retry}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    {t(commonMessages.retry)}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : null}
           <p className="text-sm text-foreground" role="status">
             {picture.summary}
           </p>

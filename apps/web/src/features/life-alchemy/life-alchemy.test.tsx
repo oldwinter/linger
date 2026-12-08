@@ -99,6 +99,7 @@ function renderLifeAlchemy(runtime = createTestTeamHubRuntime()) {
 }
 
 afterEach(() => {
+  window.localStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -141,6 +142,19 @@ describe("LifeAlchemyPage (#05 light)", () => {
     expect(screen.getByTestId("life-alchemy-undercurrent")).toHaveTextContent(
       "6 / 14 days",
     );
+    expect(screen.getByRole("link", { name: "Back to Wiki" })).toHaveAttribute(
+      "href",
+      `/t/${TENANT_ID}/library/wiki?tab=wiki`,
+    );
+    // Cross-browser month switcher uses buttons + Select combobox instead of <input type="month">.
+    expect(document.querySelector('input[type="month"]')).toBeNull();
+    expect(
+      screen.getByRole("combobox", { name: "Target month" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Previous month" }),
+    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Next month" })).toBeDisabled();
   });
 
   it("requires inline two-step confirmation before switching to redact=false without window.confirm", async () => {
@@ -402,7 +416,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
     expect(screen.getByLabelText("Margin reflection")).toBeVisible();
     expect(screen.getByText("Saved to this stub.")).toBeVisible();
 
-    // Undercurrent try -> mute.
+    // Undercurrent try -> mute -> restore.
     const uc = screen.getByTestId("life-alchemy-undercurrent");
     fireEvent.click(
       within(uc).getByRole("button", { name: "Try for 14 days" }),
@@ -413,6 +427,120 @@ describe("LifeAlchemyPage (#05 light)", () => {
     fireEvent.click(within(uc).getByRole("button", { name: "Mute" }));
     await waitFor(() => {
       expect(uc).toHaveTextContent("muted");
+    });
+    const restoreBtn = within(uc).getByRole("button", {
+      name: "Restore observations",
+    });
+    fireEvent.click(restoreBtn);
+    await waitFor(() => {
+      expect(uc).toHaveTextContent("2026-12-21");
+    });
+  });
+
+  it("preserves unsaved reflection draft across flips and locks only the saving ticket card", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveFirstSave!: () => void;
+    const firstSaveGate = new Promise<void>((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    const ticketOne = makeSampleTicket({
+      flipped_note: "",
+      id: "lt_one",
+      is_sample: false,
+      month_key: "2026-12",
+      serial_no: "LX-202612-10",
+      stamp_kind: "paper",
+      title: "Month receipt · 2026-12",
+    });
+    const ticketTwo = makeSampleTicket({
+      flipped_note: "",
+      id: "lt_two",
+      is_sample: false,
+      month_key: "2026-11",
+      serial_no: "LX-202611-08",
+      stamp_kind: "lantern",
+      title: "Month receipt · 2026-11",
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/life-alchemy/overview",
+      (): LifeAlchemyOverview => ({
+        max_tickets: 36,
+        redacted: true,
+        reference_day: "2026-12-07",
+        sample_preview: false,
+        tickets: [ticketOne, ticketTwo],
+        undercurrent: {
+          evidence_days: 6,
+          required_days: 14,
+          status: "collecting",
+        },
+      }),
+    );
+
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/life-alchemy/tickets/{ticketId}",
+      async ({ body, params }) => {
+        if (params.ticketId === "lt_one") {
+          await firstSaveGate;
+        }
+        const parsed = body as {
+          flipped_note?: string;
+          stamp_kind?: LifeTicket["stamp_kind"];
+        };
+        const base = params.ticketId === "lt_one" ? ticketOne : ticketTwo;
+        return {
+          ...base,
+          flipped_note: parsed.flipped_note ?? base.flipped_note,
+          stamp_kind: parsed.stamp_kind ?? base.stamp_kind,
+        };
+      },
+    );
+
+    renderLifeAlchemy(runtime);
+
+    const cardOne = await screen.findByTestId("life-ticket-2026-12");
+    const cardTwo = screen.getByTestId("life-ticket-2026-11");
+
+    // Flip card one, edit reflection and stamp, flip back to front -> draft preserved + dot shown.
+    fireEvent.click(within(cardOne).getByRole("button", { name: "Flip stub" }));
+    fireEvent.click(within(cardOne).getByRole("button", { name: "Compass" }));
+    fireEvent.change(within(cardOne).getByLabelText("Margin reflection"), {
+      target: { value: "Unsaved draft note" },
+    });
+    fireEvent.click(
+      within(cardOne).getByRole("button", { name: "Show front" }),
+    );
+    expect(within(cardOne).getByTestId("ticket-unsaved-dot")).toBeVisible();
+
+    // Flip back to back -> draft note & stamp are still intact.
+    fireEvent.click(within(cardOne).getByRole("button", { name: /Flip stub/ }));
+    expect(within(cardOne).getByLabelText("Margin reflection")).toHaveValue(
+      "Unsaved draft note",
+    );
+    expect(
+      within(cardOne).getByRole("button", { name: "Compass" }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    // Flip card two as well, start saving card one -> only card one is disabled!
+    fireEvent.click(within(cardTwo).getByRole("button", { name: "Flip stub" }));
+    fireEvent.click(within(cardOne).getByRole("button", { name: "Save back" }));
+
+    await waitFor(() => {
+      expect(
+        within(cardOne).getByRole("button", { name: "Saving…" }),
+      ).toBeDisabled();
+    });
+    expect(
+      within(cardTwo).getByRole("button", { name: "Save back" }),
+    ).toBeEnabled();
+    expect(within(cardTwo).getByLabelText("Margin reflection")).toBeEnabled();
+
+    resolveFirstSave();
+    await waitFor(() => {
+      expect(within(cardOne).getByText("Saved to this stub.")).toBeVisible();
     });
   });
 

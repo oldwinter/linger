@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 
@@ -172,5 +173,50 @@ describe("DayShapePage", () => {
       screen.getByRole("heading", { name: "Shape of Wed, Sep 30" }),
     ).toBeVisible();
     expect(screen.queryByRole("heading", { name: /Oct 2/u })).toBeNull();
+  });
+
+  it("displays meeting titles when available and retries when loading fails", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failed = true;
+    const titled = meeting(
+      "meeting_titled",
+      "Meetings/2026/10/01/Meeting 09-05-00",
+    );
+    titled.meeting!.title = "Design critique";
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => {
+      if (failed) {
+        return teamHubErrorResponse(500, "UNAVAILABLE", "Down");
+      }
+      return { items: query.get("kind") === "meeting" ? [titled] : [] };
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: <DayShapePage />,
+          path: "/t/:tenantId/library/day-shape",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library/day-shape"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Meetings could not be loaded.",
+    );
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("link", { name: "Design critique" }),
+    ).toBeVisible();
   });
 });

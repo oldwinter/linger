@@ -57,6 +57,7 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   dispatching: "Dispatching…",
   dispatchFailed: "Could not dispatch to the selected Agent.",
   dispatchSuccess: "Dispatched to {agent}.",
+  dispatchWorkItemIdLine: "Work Item ID: {id}",
   dispatchOpenChat: "Open chat",
 
   // Evolution timeline & diff viewer.

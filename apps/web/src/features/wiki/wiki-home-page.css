@@ -433,6 +433,15 @@
   background: var(--la-warn-bg);
   color: var(--la-warn-ink);
 }
+.life-alchemy-unsaved-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: var(--la-stamp-lantern);
+  flex-shrink: 0;
+}
 
 .life-alchemy-confirm-strip,
 .life-alchemy-sample-note {

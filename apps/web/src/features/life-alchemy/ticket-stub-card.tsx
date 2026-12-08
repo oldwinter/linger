@@ -161,13 +161,20 @@ export function TicketStubCard({
   const { t } = useTranslation();
   const noteInputId = useId();
   const [flipped, setFlipped] = useState(false);
-  const [draftNote, setDraftNote] = useState(ticket.flipped_note);
-  const [draftStamp, setDraftStamp] = useState<LifeTicketStampKind>(
-    ticket.stamp_kind,
+  const [draftNoteOverride, setDraftNoteOverride] = useState<string | null>(
+    null,
   );
+  const [draftStampOverride, setDraftStampOverride] =
+    useState<LifeTicketStampKind | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [exporting, setExporting] = useState(false);
+
+  const draftNote = draftNoteOverride ?? ticket.flipped_note;
+  const draftStamp = draftStampOverride ?? ticket.stamp_kind;
+  const isDirty =
+    !ticket.is_sample &&
+    (draftNote !== ticket.flipped_note || draftStamp !== ticket.stamp_kind);
 
   const monthCode = ticket.month_key.replace("-", ".");
   const finishedTotal =
@@ -186,10 +193,6 @@ export function TicketStubCard({
   function handleToggleFlip() {
     setSaveError(null);
     setSaveSuccess(false);
-    if (!flipped) {
-      setDraftNote(ticket.flipped_note);
-      setDraftStamp(ticket.stamp_kind);
-    }
     setFlipped((prev) => !prev);
   }
 
@@ -203,6 +206,8 @@ export function TicketStubCard({
         stampKind: draftStamp,
         ticketId: ticket.id,
       });
+      setDraftNoteOverride(null);
+      setDraftStampOverride(null);
       setSaveSuccess(true);
     } catch (error) {
       setSaveError(
@@ -409,7 +414,13 @@ export function TicketStubCard({
                     className={`life-alchemy-stamp-option ${selected ? "is-selected" : ""}`}
                     disabled={ticket.is_sample}
                     key={kind}
-                    onClick={() => setDraftStamp(kind)}
+                    onClick={() => {
+                      setDraftStampOverride(
+                        kind === ticket.stamp_kind ? null : kind,
+                      );
+                      setSaveSuccess(false);
+                      setSaveError(null);
+                    }}
                     type="button"
                   >
                     <StampEmblem kind={kind} size={26} />
@@ -441,7 +452,10 @@ export function TicketStubCard({
               id={noteInputId}
               maxLength={MAX_REFLECTION_LENGTH}
               onChange={(event) => {
-                setDraftNote(event.target.value);
+                const nextValue = event.target.value;
+                setDraftNoteOverride(
+                  nextValue === ticket.flipped_note ? null : nextValue,
+                );
                 setSaveSuccess(false);
                 setSaveError(null);
               }}
@@ -498,9 +512,22 @@ export function TicketStubCard({
             aria-pressed={flipped}
             className="life-alchemy-btn life-alchemy-btn--ghost"
             onClick={handleToggleFlip}
+            title={!flipped && isDirty ? t(m.unsavedDraftIndicator) : undefined}
             type="button"
           >
-            {flipped ? t(m.flipToFront) : t(m.flipToBack)}
+            <span>{flipped ? t(m.flipToFront) : t(m.flipToBack)}</span>
+            {!flipped && isDirty ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="life-alchemy-unsaved-dot"
+                  data-testid="ticket-unsaved-dot"
+                />
+                <span className="sr-only">
+                  {` (${t(m.unsavedDraftIndicator)})`}
+                </span>
+              </>
+            ) : null}
           </button>
         </div>
       </footer>

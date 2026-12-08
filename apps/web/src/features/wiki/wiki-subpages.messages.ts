@@ -57,6 +57,7 @@ export const wikiSubpagesMessages = defineMessages("wikiSubpages", {
   lifeSubtitle:
     "The years Another Me remembers, from the earliest, as lines you could say out loud.",
   loadingLife: "Loading your life.",
+  lifeLoadFailed: "Could not load your life.",
   noLifeYet: "Another Me has not written a life yet.",
   lifeChapter: "Life chapter",
   thatsTheLife: "That's the life Another Me would tell.",

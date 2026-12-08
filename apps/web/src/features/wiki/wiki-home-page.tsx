@@ -171,6 +171,7 @@ export function useWikiCollectionPages(tenantId: string) {
     hiddenOf,
     of,
     pages,
+    refetch: () => void documents.refetch(),
     restore: display.restore,
     restoreMany: display.restoreMany,
     /** The collection's cards with the running refresh's pages in place. */

@@ -6,10 +6,12 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import {
   SettingsGroup,
   SettingsRow,
@@ -249,6 +251,7 @@ export function AgentLookAroundSection({
   const queryClient = useQueryClient();
   const { language, t } = useTranslation();
   const timestampLocale = formatLocale(language);
+  const inRouter = useInRouterContext();
   const formId = useId();
   const [statusFilter, setStatusFilter] =
     useState<SuggestionStatusFilter>("open");
@@ -414,6 +417,8 @@ export function AgentLookAroundSection({
     },
   });
 
+  const mountedRef = useRef(true);
+
   const dismissMutation = useMutation({
     mutationFn: (suggestionId: string) =>
       teamHubData(
@@ -425,10 +430,11 @@ export function AgentLookAroundSection({
         ),
       ),
     onSuccess: async () => {
-      setActionError(null);
+      if (mountedRef.current) setActionError(null);
       await invalidateAll();
     },
     onError: (err) => {
+      if (!mountedRef.current) return;
       setActionError(
         err instanceof Error && err.message.trim()
           ? err.message
@@ -438,6 +444,25 @@ export function AgentLookAroundSection({
   });
 
   const commitDismiss = dismissMutation.mutate;
+  const pendingDismissRef = useRef(pendingDismiss);
+  const commitDismissRef = useRef(commitDismiss);
+
+  useEffect(() => {
+    pendingDismissRef.current = pendingDismiss;
+    commitDismissRef.current = commitDismiss;
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const pending = pendingDismissRef.current;
+      if (pending) {
+        pendingDismissRef.current = null;
+        commitDismissRef.current(pending.item.id);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!pendingDismiss) return;
@@ -451,6 +476,7 @@ export function AgentLookAroundSection({
         return;
       }
       const targetId = pendingDismiss.item.id;
+      pendingDismissRef.current = null;
       setPendingDismiss(null);
       commitDismiss(targetId);
     }, 1000);
@@ -462,12 +488,15 @@ export function AgentLookAroundSection({
     if (pendingDismiss && pendingDismiss.item.id !== item.id) {
       commitDismiss(pendingDismiss.item.id);
     }
-    setPendingDismiss({ item, secondsLeft: DISMISS_UNDO_SECONDS });
+    const nextPending = { item, secondsLeft: DISMISS_UNDO_SECONDS };
+    pendingDismissRef.current = nextPending;
+    setPendingDismiss(nextPending);
   }
 
   function handleFilterChange(nextFilter: SuggestionStatusFilter) {
     if (pendingDismiss && nextFilter !== statusFilter) {
       const targetId = pendingDismiss.item.id;
+      pendingDismissRef.current = null;
       setPendingDismiss(null);
       commitDismiss(targetId);
     }
@@ -768,26 +797,33 @@ export function AgentLookAroundSection({
             onSubmit={handleSave}
           >
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1 text-xs">
-                <span className="font-medium text-foreground">
+              <div className="flex flex-col gap-1 text-xs">
+                <label
+                  className="font-medium text-foreground"
+                  htmlFor={`${formId}-preset`}
+                >
                   {t(m.cadenceLabel)}
-                </span>
-                <select
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                </label>
+                <Select
+                  aria-label={t(m.cadenceLabel)}
+                  className="h-8 text-xs"
                   id={`${formId}-preset`}
-                  onChange={(event) =>
+                  onValueChange={(value) =>
                     patchDraft({
-                      cadencePreset: event.target
-                        .value as LookAroundCadencePreset,
+                      cadencePreset: value as LookAroundCadencePreset,
                     })
                   }
                   value={draft.cadencePreset}
                 >
-                  <option value="weekdays_4h">{t(m.presetWeekdays4h)}</option>
-                  <option value="daily">{t(m.presetDaily)}</option>
-                  <option value="custom_hours">{t(m.presetCustomHours)}</option>
-                </select>
-              </label>
+                  <SelectItem value="weekdays_4h">
+                    {t(m.presetWeekdays4h)}
+                  </SelectItem>
+                  <SelectItem value="daily">{t(m.presetDaily)}</SelectItem>
+                  <SelectItem value="custom_hours">
+                    {t(m.presetCustomHours)}
+                  </SelectItem>
+                </Select>
+              </div>
 
               <label className="flex flex-col gap-1 text-xs">
                 <span className="font-medium text-foreground">
@@ -1062,7 +1098,10 @@ export function AgentLookAroundSection({
               {t(m.undoDismissSeconds, { seconds: pendingDismiss.secondsLeft })}
             </span>
             <Button
-              onClick={() => setPendingDismiss(null)}
+              onClick={() => {
+                pendingDismissRef.current = null;
+                setPendingDismiss(null);
+              }}
               size="compact"
               tone="secondary"
               type="button"
@@ -1123,7 +1162,7 @@ export function AgentLookAroundSection({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${priorityToneClass(item.priority)}`}
+                          className={`rounded-full px-2 py-0.5 text-xs font-semibold ${priorityToneClass(item.priority)}`}
                         >
                           {resolveEnumLabel(
                             PRIORITY_LABELS,
@@ -1132,7 +1171,7 @@ export function AgentLookAroundSection({
                             m.priorityMedium,
                           )}
                         </span>
-                        <span className="rounded-full bg-sidebar-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                        <span className="rounded-full bg-sidebar-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
                           {resolveEnumLabel(
                             CATEGORY_LABELS,
                             item.category,
@@ -1141,12 +1180,12 @@ export function AgentLookAroundSection({
                           )}
                         </span>
                         {isFeatured ? (
-                          <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+                          <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
                             {t(m.featuredBadge)}
                           </span>
                         ) : null}
                         {item.status !== "open" ? (
-                          <span className="rounded-full bg-sidebar-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                          <span className="rounded-full bg-sidebar-muted px-2 py-0.5 text-xs text-muted-foreground">
                             {resolveEnumLabel(
                               SUGGESTION_STATUS_LABELS,
                               item.status,
@@ -1194,13 +1233,25 @@ export function AgentLookAroundSection({
                       ) : null}
                       {item.status === "promoted" &&
                       item.promoted_work_item_id ? (
-                        <span className="rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 font-medium text-[var(--app-status-success-text)]">
-                          {workItemNumber
-                            ? t(m.promotedLink, { number: workItemNumber })
-                            : t(m.promotedIdBadge, {
-                                id: item.promoted_work_item_id,
-                              })}
-                        </span>
+                        inRouter ? (
+                          <Link
+                            className="rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 font-medium text-[var(--app-status-success-text)] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(item.promoted_work_item_id)}`}
+                          >
+                            {workItemNumber
+                              ? t(m.promotedLink, { number: workItemNumber })
+                              : t(m.promotedIdBadge)}
+                          </Link>
+                        ) : (
+                          <a
+                            className="rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 font-medium text-[var(--app-status-success-text)] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            href={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(item.promoted_work_item_id)}`}
+                          >
+                            {workItemNumber
+                              ? t(m.promotedLink, { number: workItemNumber })
+                              : t(m.promotedIdBadge)}
+                          </a>
+                        )
                       ) : null}
                     </div>
 

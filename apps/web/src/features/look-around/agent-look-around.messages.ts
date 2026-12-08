@@ -77,7 +77,7 @@ export const agentLookAroundMessages = defineMessages("agentLookAround", {
   snoozeButton: "Snooze 24h",
   dismissButton: "Dismiss",
   promotedLink: "Work Item #{number}",
-  promotedIdBadge: "Promoted ({id})",
+  promotedIdBadge: "View Work Item",
   snoozedUntil: "Snoozed until {time}",
   openSource: "Open source",
   actionFailed: "Action failed. Try again.",

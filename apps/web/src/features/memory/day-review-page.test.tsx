@@ -121,8 +121,11 @@ describe("This day", () => {
       }),
     ).toBeTruthy();
     expect(
-      screen.getByRole("link", { name: "Back to Library" }),
-    ).toHaveAttribute("href", "/t/tenant-northstar/library");
+      screen.getByRole("link", { name: "Back to meetings" }),
+    ).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/library?tab=meetings&meetings=7d",
+    );
     expect(
       screen.getByRole("link", { name: "Shape of today" }),
     ).toHaveAttribute(
@@ -380,8 +383,8 @@ describe("This day", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(textarea).toHaveValue("Unsaved draft text");
 
-    // Attempt to navigate back to Library -> blocked, then confirmed to discard.
-    fireEvent.click(screen.getByRole("link", { name: "Back to Library" }));
+    // Attempt to navigate back to meetings -> blocked, then confirmed to discard.
+    fireEvent.click(screen.getByRole("link", { name: "Back to meetings" }));
     const backGuard = await screen.findByRole("dialog", {
       name: "Discard unsaved changes?",
     });
@@ -389,5 +392,83 @@ describe("This day", () => {
       within(backGuard).getByRole("button", { name: "Discard changes" }),
     );
     expect(await screen.findByText("Library home")).toBeVisible();
+  });
+
+  it("shows human meeting titles instead of raw audio filenames and offers Retry on section load errors", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failPocket = true;
+    let failMeetings = true;
+    let failReports = true;
+    const titledMeeting: TeamHubMemoryEntry = {
+      ...meeting(),
+      meeting: {
+        ...meeting().meeting!,
+        title: "Weekly product sync",
+      },
+    };
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => {
+      if (failPocket) {
+        return teamHubErrorResponse(500, "UNAVAILABLE", "Pocket down");
+      }
+      return {
+        items: [
+          {
+            date: "2026-11-14",
+            text: "Recovered note",
+            updated_at: "2026-11-14T08:00:00Z",
+          },
+        ],
+        page: { has_more: false },
+        today: "2026-11-14",
+      };
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => {
+      if (query.get("kind") === "meeting") {
+        if (failMeetings) {
+          return teamHubErrorResponse(500, "UNAVAILABLE", "Meetings down");
+        }
+        return { items: [titledMeeting] };
+      }
+      if (query.get("kind") === "daily") {
+        if (failReports) {
+          return teamHubErrorResponse(500, "UNAVAILABLE", "Reports down");
+        }
+        return { items: [daily("2026-11-14", "Recovered report.")] };
+      }
+      return { items: [] };
+    });
+    const router = createMemoryRouter(
+      [{ element: <DayReviewPage />, path: "/t/:tenantId/library/day" }],
+      { initialEntries: ["/t/tenant-northstar/library/day?date=2026-11-14"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(3);
+    failPocket = false;
+    failMeetings = false;
+    failReports = false;
+    for (const retryBtn of screen.getAllByRole("button", { name: "Retry" })) {
+      fireEvent.click(retryBtn);
+    }
+
+    expect(
+      await screen.findByRole("link", { name: "Weekly product sync" }),
+    ).toBeVisible();
+    expect(screen.queryByText("stand-up.m4a")).toBeNull();
+    expect(await screen.findByText("Recovered report.")).toBeVisible();
+    expect(await screen.findByLabelText("Today's Pocket Note")).toHaveValue(
+      "Recovered note",
+    );
   });
 });

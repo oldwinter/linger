@@ -10,7 +10,8 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubVoiceCaptureQuestion } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { meetingQuestionsKey } from "./ask-meeting";
 import { useMeetings } from "./memory-queries";
@@ -22,7 +23,8 @@ import { meetingsTabPath } from "./meetings-panel";
 export function AskMeetingPage() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const entryId = useSearchParams()[0].get("entry") ?? "";
   const meetings = useMeetings(tenantId);
@@ -104,15 +106,23 @@ export function AskMeetingPage() {
   }
 
   const when = meetingWhen(meeting.path);
-  const name = when
-    ? t(m.meetingHeading, { when: formatMeetingWhen(when.date, when.time) })
-    : meeting.title;
+  const name =
+    meeting.meeting.title?.trim() ||
+    (when
+      ? t(m.meetingHeading, {
+          when: formatMeetingWhen(when.date, when.time, t, locale),
+        })
+      : meeting.title);
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function submitQuestion() {
     const text = question.trim();
     if (!text || ask.isPending) return;
     ask.mutate(text);
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    submitQuestion();
   }
 
   const saved = questions.data?.items ?? [];
@@ -167,6 +177,15 @@ export function AskMeetingPage() {
             id={questionId}
             maxLength={1000}
             onChange={(event) => setQuestion(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                return;
+              }
+              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                event.preventDefault();
+                submitQuestion();
+              }
+            }}
             ref={questionRef}
             value={question}
           />

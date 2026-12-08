@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router";
 
@@ -7,6 +7,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LibraryWeekPage } from "./library-week-page";
 
@@ -94,5 +95,40 @@ describe("LibraryWeekPage", () => {
     ).toHaveAttribute("href", "/t/tenant-northstar/documents/document-brief");
     expect(screen.queryByRole("link", { name: /Old plan\.md/ })).toBeNull();
     expect(screen.queryByText(/more changes/)).toBeNull();
+  });
+
+  it("offers a Retry button when library documents fail to load", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failed = true;
+    runtime.server.on("GET", "/v0/library/documents", () => {
+      if (failed) {
+        return teamHubErrorResponse(500, "UNAVAILABLE", "Library down");
+      }
+      return { items: [], page: { has_more: false } };
+    });
+    const router = createMemoryRouter(
+      [{ element: <LibraryWeekPage />, path: "/t/:tenantId/library/changed" }],
+      { initialEntries: ["/t/tenant-northstar/library/changed"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The library could not be loaded.",
+    );
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText("The library was quiet this week."),
+    ).toBeVisible();
   });
 });
