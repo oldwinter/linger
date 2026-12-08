@@ -29,15 +29,18 @@ import (
 const AntigravityHookTimeout = 15 * time.Second
 
 const (
-	maxAntigravityHookBytes                = 1 << 20
-	antigravityHookDenyToolsArg            = "--deny-tools"
-	antigravityHookDenyToolsAllowFinishArg = "--deny-tools-allow-finish"
-	antigravityDefaultPreToolUseMatcher    = "run_command"
-	antigravityReadOnlyPreToolUseMatcher   = "*"
-	antigravityHookRecentEndedTTL          = 60 * time.Second
-	antigravityHookMaxRecentEnded          = 256
-	antigravityHookUnmatchedTTL            = 10 * time.Minute
-	antigravityHookMaxUnmatched            = 512
+	maxAntigravityHookBytes                   = 1 << 20
+	antigravityHookDenyToolsArg               = "--deny-tools"
+	antigravityHookDenyToolsAllowFinishArg    = "--deny-tools-allow-finish"
+	antigravityDefaultPreToolUseMatcher       = "run_command"
+	antigravityReadOnlyPreToolUseMatcher      = "*"
+	antigravityHookRecentEndedTTL             = 5 * time.Minute
+	antigravityHookMaxRecentEnded             = 256
+	antigravityHookUnmatchedTTL               = 10 * time.Minute
+	antigravityHookMaxUnmatched               = 512
+	antigravityHookUnmatchedWarnWindow        = 60 * time.Second
+	antigravityHookUnmatchedWarnBurst         = 5
+	antigravityHookUnmatchedPreToolUseMaxWarn = 20
 )
 
 // antigravityHookClientTimeout bounds the HTTP forwarding call made by
@@ -91,17 +94,21 @@ type AntigravityHookHandler func(context.Context, AntigravityHookRequest) Antigr
 // AntigravityHookEndpoint hosts the Daemon-wide loopback callback server and
 // managed .agents/hooks.json directory passed to `agy acp --add-dir`.
 type AntigravityHookEndpoint struct {
-	dir           string
-	canonicalDir  string
-	removeRoot    func() error
-	url           string
-	listener      net.Listener
-	server        *http.Server
-	mu            sync.Mutex
-	handlers      map[string]*antigravityHookRegistration
-	childBindings map[string]*antigravityHookRegistration
-	recentEnded   map[string]time.Time
-	unmatchedSeen map[string]*antigravityHookUnmatchedRecord
+	dir                   string
+	canonicalDir          string
+	removeRoot            func() error
+	url                   string
+	listener              net.Listener
+	server                *http.Server
+	now                   func() time.Time
+	mu                    sync.Mutex
+	handlers              map[string]*antigravityHookRegistration
+	childBindings         map[string]*antigravityHookRegistration
+	recentEnded           map[string]time.Time
+	recentEndedStoreRoots map[string]time.Time
+	unmatchedSeen         map[antigravityHookUnmatchedKey]*antigravityHookUnmatchedRecord
+	unmatchedWarnBudget   antigravityHookWarnBudget
+	unmatchedToolBudget   antigravityHookWarnBudget
 }
 
 type antigravityHookScope struct {
@@ -121,9 +128,27 @@ type antigravityHookRegistration struct {
 	children          []string
 }
 
+type antigravityHookUnmatchedKey struct {
+	convID     string
+	preToolUse bool
+}
+
 type antigravityHookUnmatchedRecord struct {
 	lastSeen   time.Time
 	suppressed int
+}
+
+type antigravityHookWarnBudget struct {
+	windowStart time.Time
+	emitted     int
+	suppressed  int
+}
+
+type antigravityHookUnmatchedDecision struct {
+	warn                 bool
+	suppressed           int
+	prevWindowSuppressed int
+	rateLimited          bool
 }
 
 var (
@@ -247,15 +272,17 @@ func newAntigravityHookEndpointWithMatcher(daemonExecutable, baseDir, preToolUse
 	path := "/antigravity-hook/" + token
 	url := "http://" + listener.Addr().String() + path
 	endpoint := &AntigravityHookEndpoint{
-		dir:           dir,
-		canonicalDir:  canonicalAntigravityHookPath(dir),
-		removeRoot:    removeRoot,
-		url:           url,
-		listener:      listener,
-		handlers:      map[string]*antigravityHookRegistration{},
-		childBindings: map[string]*antigravityHookRegistration{},
-		recentEnded:   map[string]time.Time{},
-		unmatchedSeen: map[string]*antigravityHookUnmatchedRecord{},
+		dir:                   dir,
+		canonicalDir:          canonicalAntigravityHookPath(dir),
+		removeRoot:            removeRoot,
+		url:                   url,
+		listener:              listener,
+		now:                   time.Now,
+		handlers:              map[string]*antigravityHookRegistration{},
+		childBindings:         map[string]*antigravityHookRegistration{},
+		recentEnded:           map[string]time.Time{},
+		recentEndedStoreRoots: map[string]time.Time{},
+		unmatchedSeen:         map[antigravityHookUnmatchedKey]*antigravityHookUnmatchedRecord{},
 	}
 	hooksFile := filepath.Join(agentsDir, "hooks.json")
 	if err := writeAntigravityHooksFile(hooksFile, daemonExecutable, url, preToolUseMatcher); err != nil {
@@ -334,22 +361,30 @@ func (e *AntigravityHookEndpoint) RegisterWithScope(sessionID string, handler An
 	e.mu.Lock()
 	e.ensureMapsLocked()
 	if prev := e.handlers[normID]; prev != nil {
-		e.detachChildrenLocked(prev, time.Now(), false)
+		e.detachChildrenLocked(prev, e.nowTime(), false)
 	}
 	e.handlers[normID] = entry
 	delete(e.recentEnded, normID)
-	delete(e.unmatchedSeen, normID)
+	e.clearUnmatchedLocked(normID)
 	e.mu.Unlock()
 	return func() {
-		now := time.Now()
+		now := e.nowTime()
 		e.mu.Lock()
 		if e.handlers[normID] == entry {
 			delete(e.handlers, normID)
 			e.recordRecentEndedLocked(normID, now)
+			e.recordRecentEndedStoreRootLocked(entry.isolatedStoreRoot, now)
 			e.detachChildrenLocked(entry, now, true)
 		}
 		e.mu.Unlock()
 	}
+}
+
+func (e *AntigravityHookEndpoint) nowTime() time.Time {
+	if e != nil && e.now != nil {
+		return e.now()
+	}
+	return time.Now()
 }
 
 func (e *AntigravityHookEndpoint) ensureMapsLocked() {
@@ -362,9 +397,17 @@ func (e *AntigravityHookEndpoint) ensureMapsLocked() {
 	if e.recentEnded == nil {
 		e.recentEnded = map[string]time.Time{}
 	}
-	if e.unmatchedSeen == nil {
-		e.unmatchedSeen = map[string]*antigravityHookUnmatchedRecord{}
+	if e.recentEndedStoreRoots == nil {
+		e.recentEndedStoreRoots = map[string]time.Time{}
 	}
+	if e.unmatchedSeen == nil {
+		e.unmatchedSeen = map[antigravityHookUnmatchedKey]*antigravityHookUnmatchedRecord{}
+	}
+}
+
+func (e *AntigravityHookEndpoint) clearUnmatchedLocked(normID string) {
+	delete(e.unmatchedSeen, antigravityHookUnmatchedKey{convID: normID, preToolUse: false})
+	delete(e.unmatchedSeen, antigravityHookUnmatchedKey{convID: normID, preToolUse: true})
 }
 
 func (e *AntigravityHookEndpoint) detachChildrenLocked(entry *antigravityHookRegistration, now time.Time, markRecent bool) {
@@ -386,16 +429,31 @@ func (e *AntigravityHookEndpoint) recordRecentEndedLocked(normID string, now tim
 	e.pruneRecentEndedLocked(now)
 	e.recentEnded[normID] = now
 	if len(e.recentEnded) > antigravityHookMaxRecentEnded {
-		var oldestKey string
-		var oldestAt time.Time
-		for key, at := range e.recentEnded {
-			if oldestKey == "" || at.Before(oldestAt) {
-				oldestKey, oldestAt = key, at
-			}
+		pruneOldestTimestampEntry(e.recentEnded)
+	}
+}
+
+func (e *AntigravityHookEndpoint) recordRecentEndedStoreRootLocked(storeRoot string, now time.Time) {
+	if storeRoot == "" {
+		return
+	}
+	e.pruneRecentEndedLocked(now)
+	e.recentEndedStoreRoots[storeRoot] = now
+	if len(e.recentEndedStoreRoots) > antigravityHookMaxRecentEnded {
+		pruneOldestTimestampEntry(e.recentEndedStoreRoots)
+	}
+}
+
+func pruneOldestTimestampEntry(entries map[string]time.Time) {
+	var oldestKey string
+	var oldestAt time.Time
+	for key, at := range entries {
+		if oldestKey == "" || at.Before(oldestAt) {
+			oldestKey, oldestAt = key, at
 		}
-		if oldestKey != "" {
-			delete(e.recentEnded, oldestKey)
-		}
+	}
+	if oldestKey != "" {
+		delete(entries, oldestKey)
 	}
 }
 
@@ -406,34 +464,91 @@ func (e *AntigravityHookEndpoint) pruneRecentEndedLocked(now time.Time) {
 			delete(e.recentEnded, key)
 		}
 	}
+	for key, at := range e.recentEndedStoreRoots {
+		if at.Before(cutoff) {
+			delete(e.recentEndedStoreRoots, key)
+		}
+	}
 }
 
-func (e *AntigravityHookEndpoint) recordUnmatchedLocked(normID string, now time.Time) (firstWarn bool, suppressed int) {
+func (e *AntigravityHookEndpoint) isRecentEndedLocked(normID, parentNorm string, storeCandidates []string) bool {
+	if _, ok := e.recentEnded[normID]; ok {
+		return true
+	}
+	if parentNorm != "" {
+		if _, ok := e.recentEnded[parentNorm]; ok {
+			return true
+		}
+	}
+	if len(storeCandidates) > 0 && len(e.recentEndedStoreRoots) > 0 {
+		for storeRoot := range e.recentEndedStoreRoots {
+			for _, candidate := range storeCandidates {
+				if antigravityPathWithinDir(candidate, storeRoot) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (e *AntigravityHookEndpoint) recordUnmatchedLocked(normID string, preToolUse bool, now time.Time) antigravityHookUnmatchedDecision {
 	cutoff := now.Add(-antigravityHookUnmatchedTTL)
 	for key, rec := range e.unmatchedSeen {
 		if rec.lastSeen.Before(cutoff) {
 			delete(e.unmatchedSeen, key)
 		}
 	}
-	if rec, ok := e.unmatchedSeen[normID]; ok {
+	budget := &e.unmatchedWarnBudget
+	burstLimit := antigravityHookUnmatchedWarnBurst
+	if preToolUse {
+		budget = &e.unmatchedToolBudget
+		burstLimit = antigravityHookUnmatchedPreToolUseMaxWarn
+	}
+	key := antigravityHookUnmatchedKey{convID: normID, preToolUse: preToolUse}
+	if rec, ok := e.unmatchedSeen[key]; ok {
 		rec.lastSeen = now
 		rec.suppressed++
-		return false, rec.suppressed
+		budget.suppressed++
+		return antigravityHookUnmatchedDecision{
+			warn:       false,
+			suppressed: rec.suppressed,
+		}
 	}
 	if len(e.unmatchedSeen) >= antigravityHookMaxUnmatched {
-		var oldestKey string
+		var oldestKey antigravityHookUnmatchedKey
 		var oldestAt time.Time
-		for key, rec := range e.unmatchedSeen {
-			if oldestKey == "" || rec.lastSeen.Before(oldestAt) {
-				oldestKey, oldestAt = key, rec.lastSeen
+		hasOldest := false
+		for k, rec := range e.unmatchedSeen {
+			if !hasOldest || rec.lastSeen.Before(oldestAt) {
+				oldestKey, oldestAt, hasOldest = k, rec.lastSeen, true
 			}
 		}
-		if oldestKey != "" {
+		if hasOldest {
 			delete(e.unmatchedSeen, oldestKey)
 		}
 	}
-	e.unmatchedSeen[normID] = &antigravityHookUnmatchedRecord{lastSeen: now}
-	return true, 0
+	e.unmatchedSeen[key] = &antigravityHookUnmatchedRecord{lastSeen: now}
+	if budget.windowStart.IsZero() || now.Sub(budget.windowStart) >= antigravityHookUnmatchedWarnWindow {
+		prevSuppressed := budget.suppressed
+		budget.windowStart = now
+		budget.emitted = 1
+		budget.suppressed = 0
+		return antigravityHookUnmatchedDecision{
+			warn:                 true,
+			prevWindowSuppressed: prevSuppressed,
+		}
+	}
+	if budget.emitted < burstLimit {
+		budget.emitted++
+		return antigravityHookUnmatchedDecision{warn: true}
+	}
+	budget.suppressed++
+	return antigravityHookUnmatchedDecision{
+		warn:        false,
+		suppressed:  budget.suppressed,
+		rateLimited: true,
+	}
 }
 
 type canonicalAntigravityHookPaths struct {
@@ -441,7 +556,7 @@ type canonicalAntigravityHookPaths struct {
 	workspaceCandidates []string
 }
 
-func (e *AntigravityHookEndpoint) canonicalizeRequestPaths(req AntigravityHookRequest) canonicalAntigravityHookPaths {
+func (e *AntigravityHookEndpoint) canonicalizeStorePaths(req AntigravityHookRequest) canonicalAntigravityHookPaths {
 	var paths canonicalAntigravityHookPaths
 	if p := canonicalAntigravityHookPath(req.TranscriptPath); p != "" {
 		paths.storeCandidates = append(paths.storeCandidates, p)
@@ -449,11 +564,16 @@ func (e *AntigravityHookEndpoint) canonicalizeRequestPaths(req AntigravityHookRe
 	if p := canonicalAntigravityHookPath(req.ArtifactDirectoryPath); p != "" {
 		paths.storeCandidates = append(paths.storeCandidates, p)
 	}
-	if p := canonicalAntigravityHookPath(req.CWD); p != "" && p != e.canonicalDir {
+	return paths
+}
+
+func (e *AntigravityHookEndpoint) canonicalizeRequestPaths(req AntigravityHookRequest) canonicalAntigravityHookPaths {
+	paths := e.canonicalizeStorePaths(req)
+	if p := canonicalAntigravityHookPath(req.CWD); p != "" && !antigravityPathWithinDir(p, e.canonicalDir) {
 		paths.workspaceCandidates = append(paths.workspaceCandidates, p)
 	}
 	for _, raw := range req.WorkspacePaths {
-		if p := canonicalAntigravityHookPath(raw); p != "" && p != e.canonicalDir {
+		if p := canonicalAntigravityHookPath(raw); p != "" && !antigravityPathWithinDir(p, e.canonicalDir) {
 			paths.workspaceCandidates = append(paths.workspaceCandidates, p)
 		}
 	}
@@ -481,7 +601,7 @@ func (e *AntigravityHookEndpoint) lookupFastLocked(normID, parentNorm string) (e
 			e.childBindings[normID] = parent
 			parent.children = append(parent.children, normID)
 			delete(e.recentEnded, normID)
-			delete(e.unmatchedSeen, normID)
+			e.clearUnmatchedLocked(normID)
 			return parent, parent.childHandler, "parent_id", true
 		}
 	}
@@ -501,7 +621,7 @@ func (e *AntigravityHookEndpoint) lookupByPathsLocked(normID string, paths canon
 	e.childBindings[normID] = parent
 	parent.children = append(parent.children, normID)
 	delete(e.recentEnded, normID)
-	delete(e.unmatchedSeen, normID)
+	e.clearUnmatchedLocked(normID)
 	return parent, parent.childHandler, kind, true
 }
 
@@ -537,7 +657,7 @@ func (e *AntigravityHookEndpoint) uniqueWorkspaceMatchLocked(candidates []string
 			continue
 		}
 		for _, candidate := range candidates {
-			if candidate == entry.workspaceDir {
+			if antigravityPathWithinDir(candidate, entry.workspaceDir) {
 				if matched != nil && matched != entry {
 					return nil
 				}
@@ -652,16 +772,17 @@ func (e *AntigravityHookEndpoint) serve(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	parentNorm := normalizeAntigravityConversationID(req.ParentConversationID)
-	now := time.Now()
+	isPreToolUse := req.HookEventName == "PreToolUse"
+	now := e.nowTime()
 	e.mu.Lock()
 	entry, handler, matchKind, logInfo := e.lookupFastLocked(normID, parentNorm)
 	hasActive := len(e.handlers) > 0
+	hasRecentEndedStores := len(e.recentEndedStoreRoots) > 0
 	var (
-		endedRecently  bool
-		firstUnmatched bool
-		suppressed     int
-		activeCount    int
-		parentID       string
+		endedRecently bool
+		unmatched     antigravityHookUnmatchedDecision
+		activeCount   int
+		parentID      string
 	)
 	if entry != nil {
 		parentID = entry.sessionID
@@ -669,9 +790,12 @@ func (e *AntigravityHookEndpoint) serve(w http.ResponseWriter, r *http.Request) 
 	e.mu.Unlock()
 	if entry == nil {
 		var paths canonicalAntigravityHookPaths
-		if hasActive && (strings.TrimSpace(req.TranscriptPath) != "" || strings.TrimSpace(req.ArtifactDirectoryPath) != "" ||
-			strings.TrimSpace(req.CWD) != "" || len(req.WorkspacePaths) > 0) {
+		hasStorePath := strings.TrimSpace(req.TranscriptPath) != "" || strings.TrimSpace(req.ArtifactDirectoryPath) != ""
+		hasWorkspacePath := strings.TrimSpace(req.CWD) != "" || len(req.WorkspacePaths) > 0
+		if hasActive && (hasStorePath || hasWorkspacePath) {
 			paths = e.canonicalizeRequestPaths(req)
+		} else if hasRecentEndedStores && hasStorePath {
+			paths = e.canonicalizeStorePaths(req)
 		}
 		e.mu.Lock()
 		entry, handler, matchKind, logInfo = e.lookupFastLocked(normID, parentNorm)
@@ -681,9 +805,9 @@ func (e *AntigravityHookEndpoint) serve(w http.ResponseWriter, r *http.Request) 
 		if entry == nil {
 			activeCount = len(e.handlers)
 			e.pruneRecentEndedLocked(now)
-			_, endedRecently = e.recentEnded[normID]
+			endedRecently = e.isRecentEndedLocked(normID, parentNorm, paths.storeCandidates)
 			if !endedRecently {
-				firstUnmatched, suppressed = e.recordUnmatchedLocked(normID, now)
+				unmatched = e.recordUnmatchedLocked(normID, isPreToolUse, now)
 			}
 		} else {
 			parentID = entry.sessionID
@@ -698,19 +822,27 @@ func (e *AntigravityHookEndpoint) serve(w http.ResponseWriter, r *http.Request) 
 				"conversation_id", req.ConversationID,
 				"active_registrations", activeCount,
 			)
-		case firstUnmatched:
-			slog.Warn("antigravity.hook.unmatched",
+		case unmatched.warn:
+			attrs := []any{
 				"hook_event_name", req.HookEventName,
 				"conversation_id", req.ConversationID,
 				"has_transcript_path", strings.TrimSpace(req.TranscriptPath) != "",
 				"has_cwd", strings.TrimSpace(req.CWD) != "",
 				"active_registrations", activeCount,
-			)
+			}
+			if isPreToolUse {
+				attrs = append(attrs, "fail_closed", true)
+			}
+			if unmatched.prevWindowSuppressed > 0 {
+				attrs = append(attrs, "suppressed_in_prev_window", unmatched.prevWindowSuppressed)
+			}
+			slog.Warn("antigravity.hook.unmatched", attrs...)
 		default:
 			slog.Debug("antigravity.hook.unmatched",
 				"hook_event_name", req.HookEventName,
 				"conversation_id", req.ConversationID,
-				"suppressed_count", suppressed,
+				"suppressed_count", unmatched.suppressed,
+				"rate_limited", unmatched.rateLimited,
 				"active_registrations", activeCount,
 			)
 		}
