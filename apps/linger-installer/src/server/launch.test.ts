@@ -7,6 +7,9 @@ import { launchInstaller } from "./launch.js";
 // DACL that the Windows private-path tests check.
 const posixModes = process.platform !== "win32";
 const clean: Array<() => Promise<unknown>> = [];
+async function readJson<T>(response: Response): Promise<T> {
+  return (await response.json()) as T;
+}
 afterEach(async () => {
   for (const fn of clean.splice(0).reverse()) await fn();
 });
@@ -79,7 +82,7 @@ test("reopening mints fresh session bootstrap and preserves existing manager and
     body: JSON.stringify({ token: first.bootstrapToken }),
   });
   const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
-  const job = await (
+  const job = await readJson<{ id: string }>(
     await fetch(`${first.origin}/api/jobs`, {
       method: "POST",
       headers: {
@@ -88,8 +91,8 @@ test("reopening mints fresh session bootstrap and preserves existing manager and
         Cookie: cookie,
       },
       body: JSON.stringify({ instance: "default" }),
-    })
-  ).json();
+    }),
+  );
   const second = await launchInstaller(options);
   expect(second.reused).toBe(true);
   expect(second.origin).toBe(first.origin);
@@ -117,11 +120,11 @@ test("reopening mints fresh session bootstrap and preserves existing manager and
     ).status,
   ).toBe(401);
   const freshCookie = fresh.headers.get("set-cookie")!.split(";")[0]!;
-  const current = await (
+  const current = await readJson<{ id: string; state: string }>(
     await fetch(`${first.origin}/api/jobs/${job.id}`, {
       headers: { Cookie: freshCookie },
-    })
-  ).json();
+    }),
+  );
   expect(current.id).toBe(job.id);
   expect(current.state).toBe("running");
   expect(runs).toBe(1);
@@ -297,7 +300,7 @@ test("after a failed attempt the desktop's next launch replaces the idle manager
     body: JSON.stringify({ token: native.bootstrapToken }),
   });
   const cookie = session.headers.get("set-cookie")!.split(";")[0]!;
-  const job = await (
+  const job = await readJson<{ id: string }>(
     await fetch(`${native.origin}/api/jobs`, {
       method: "POST",
       headers: {
@@ -306,8 +309,8 @@ test("after a failed attempt the desktop's next launch replaces the idle manager
         Cookie: cookie,
       },
       body: JSON.stringify({ instance: "desktop" }),
-    })
-  ).json();
+    }),
+  );
   // A running job is never interrupted, and the reason says so.
   await expect(
     launchInstaller({ ...options, sourceRepo: "/source/two" }),
@@ -318,11 +321,11 @@ test("after a failed attempt the desktop's next launch replaces the idle manager
   });
   release();
   for (;;) {
-    const current = await (
+    const current = await readJson<{ state: string }>(
       await fetch(`${native.origin}/api/jobs/${job.id}`, {
         headers: { Cookie: cookie },
-      })
-    ).json();
+      }),
+    );
     if (current.state === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
