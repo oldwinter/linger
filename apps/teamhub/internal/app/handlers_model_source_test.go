@@ -3,12 +3,14 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
@@ -304,5 +306,118 @@ func TestResolveDefaultSubscriptionRuntimeUsesReadyHostRuntime(t *testing.T) {
 	}
 	if got := resolveDefaultSubscriptionRuntime(byokStatus, codexOnly); got.Runtime != httpapi.ModelSourceRuntimePi {
 		t.Fatalf("non-subscription status modified: got %q", got.Runtime)
+	}
+}
+
+func TestModelSourceAppliedMatchesRequestVerifiesSubscriptionRuntime(t *testing.T) {
+	claude := httpapi.ModelSourceRuntimeClaude
+	codex := httpapi.ModelSourceRuntimeCodex
+	antigravity := httpapi.ModelSourceRuntimeAntigravity
+	pi := httpapi.ModelSourceRuntimePi
+
+	cases := []struct {
+		name    string
+		request httpapi.ModelSourceSwitchRequest
+		status  httpapi.ModelSourceStatus
+		want    bool
+	}{
+		{
+			name:    "subscription matching runtime",
+			request: httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeSubscription, Runtime: &codex},
+			status:  httpapi.ModelSourceStatus{Mode: httpapi.ModelSourceModeSubscription, Runtime: codex},
+			want:    true,
+		},
+		{
+			name:    "subscription matching BYOR runtime",
+			request: httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeSubscription, Runtime: &antigravity},
+			status:  httpapi.ModelSourceStatus{Mode: httpapi.ModelSourceModeSubscription, Runtime: antigravity},
+			want:    true,
+		},
+		{
+			name:    "subscription mismatched runtime",
+			request: httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeSubscription, Runtime: &codex},
+			status:  httpapi.ModelSourceStatus{Mode: httpapi.ModelSourceModeSubscription, Runtime: claude},
+			want:    false,
+		},
+		{
+			name:    "mode mismatch",
+			request: httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeSubscription, Runtime: &claude},
+			status:  httpapi.ModelSourceStatus{Mode: httpapi.ModelSourceModeLocal, Runtime: pi},
+			want:    false,
+		},
+		{
+			name:    "direct-Pi BYOK remapped runtime matches",
+			request: httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Runtime: &claude},
+			status:  httpapi.ModelSourceStatus{Mode: httpapi.ModelSourceModeByok, Runtime: pi},
+			want:    true,
+		},
+	}
+	for _, tc := range cases {
+		if got := modelSourceAppliedMatchesRequest(tc.request, tc.status); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAcquireModelSourceSwitchLockSerializesSameComputerAndCleansUp(t *testing.T) {
+	a := &App{}
+
+	release1, err := a.acquireModelSourceSwitchLock(t.Context(), "comp-1")
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+
+	// A different Computer acquires without waiting.
+	releaseOther, err := a.acquireModelSourceSwitchLock(t.Context(), "comp-2")
+	if err != nil {
+		t.Fatalf("other computer acquire: %v", err)
+	}
+	releaseOther()
+
+	// A second caller for the same Computer waits until release1 runs.
+	secondAcquired := make(chan func(), 1)
+	secondErr := make(chan error, 1)
+	go func() {
+		release, acquireErr := a.acquireModelSourceSwitchLock(t.Context(), "comp-1")
+		if acquireErr != nil {
+			secondErr <- acquireErr
+			return
+		}
+		secondAcquired <- release
+	}()
+
+	// A canceled third caller returns deadline exceeded without leaking a lock
+	// reference.
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancelWait()
+	if _, err := a.acquireModelSourceSwitchLock(waitCtx, "comp-1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded while locked, got %v", err)
+	}
+
+	select {
+	case <-secondAcquired:
+		t.Fatal("second caller acquired lock before first released")
+	default:
+	}
+
+	// Double release is safe and wakes the second caller.
+	release1()
+	release1()
+
+	var release2 func()
+	select {
+	case err := <-secondErr:
+		t.Fatalf("second acquire failed: %v", err)
+	case release2 = <-secondAcquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second caller to acquire lock")
+	}
+	release2()
+
+	a.modelSourceSwitchMu.Lock()
+	remaining := len(a.modelSourceSwitchLocks)
+	a.modelSourceSwitchMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected lock map to clean up after releases, got %d entries", remaining)
 	}
 }

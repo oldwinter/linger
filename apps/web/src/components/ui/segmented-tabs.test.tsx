@@ -41,7 +41,24 @@ describe("SegmentedTabs", () => {
     fireEvent.keyDown(screen.getByRole("tab", { name: "Accounts" }), {
       key: "ArrowLeft",
     });
+    const anotherAi = screen.getByRole("tab", { name: "Another AI" });
+    expect(anotherAi).toHaveFocus();
+
+    fireEvent.keyDown(anotherAi, { key: "Home" });
+    expect(screen.getByRole("tab", { name: "Accounts" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "Accounts" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    fireEvent.keyDown(screen.getByRole("tab", { name: "Accounts" }), {
+      key: "End",
+    });
     expect(screen.getByRole("tab", { name: "Another AI" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "Another AI" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 
   it("does not change selection from a click or arrow key while disabled", () => {

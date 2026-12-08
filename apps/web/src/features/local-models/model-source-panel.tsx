@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -8,6 +8,7 @@ import { SegmentedTabs } from "@/components/ui/segmented-tabs";
 import { Hint } from "@/features/local-computer/computer-hint";
 import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import {
+  anotherMeQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
 } from "@/features/rooms/room-queries";
@@ -18,6 +19,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  type ModelSourceFailure,
   modelSourceFailureCopy,
   modelSourceModeLabels,
   modelSourceRuntimeLabels,
@@ -57,6 +59,14 @@ export interface ModelSourceSwitcher {
   saveRevision: number;
 }
 
+interface SwitchMutationVariables {
+  body: ModelSourceSwitchRequest;
+  computerId: string;
+  seq: number;
+  targetKey: string;
+  tenantId: string;
+}
+
 /**
  * Switching may take minutes while the Computer installs a Runtime or starts
  * its gateway. When Agents are working, the owner chooses whether to end
@@ -67,18 +77,22 @@ export function useModelSourceSwitch({
   computerId,
   computerName,
   currentStatus,
+  offline = false,
   onSwitched,
   tenantId,
 }: {
   computerId: string;
   computerName: string;
   currentStatus?: ModelSourceStatus;
+  offline?: boolean;
   onSwitched?: () => void;
   tenantId: string;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const targetKey = `${tenantId}:${computerId}`;
+  const [stateTargetKey, setStateTargetKey] = useState(targetKey);
   const [busy, setBusy] = useState<{
     agents: string[];
     body: ModelSourceSwitchRequest;
@@ -87,67 +101,177 @@ export function useModelSourceSwitch({
     useState<ModelSourceSwitchRequest | null>(null);
   // The answer to the last switch, kept so its notice follows the language.
   const [switched, setSwitched] = useState<ModelSourceView | null>(null);
+  const [failureError, setFailureError] = useState<ModelSourceFailure | null>(
+    null,
+  );
+  const [pendingBody, setPendingBody] = useState<
+    ModelSourceSwitchRequest | undefined
+  >(undefined);
   const [saveRevision, setSaveRevision] = useState(0);
+
+  if (stateTargetKey !== targetKey) {
+    setStateTargetKey(targetKey);
+    setBusy(null);
+    setLeaveSubscription(null);
+    setSwitched(null);
+    setFailureError(null);
+    setPendingBody(undefined);
+  }
+
+  // Synchronous guards prevent double-submit clicks in the same tick and stop
+  // late responses from a previous Computer or unmounted view from overwriting
+  // local feedback state.
+  const mountedRef = useRef(true);
+  const activeTargetKeyRef = useRef(targetKey);
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const onSwitchedRef = useRef(onSwitched);
+  useEffect(() => {
+    onSwitchedRef.current = onSwitched;
+  });
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const mutation = useMutation({
-    mutationFn: (body: ModelSourceSwitchRequest) =>
-      switchModelSource(client, tenantId, computerId, body),
-    onError: (error, body) => {
+    mutationFn: (vars: SwitchMutationVariables) =>
+      switchModelSource(client, vars.tenantId, vars.computerId, vars.body),
+    onError: (error, vars) => {
       if (
         error instanceof TeamHubError &&
         error.code === "LOCAL_COMPUTER_OFFLINE"
       ) {
-        void invalidateOfflineComputer(queryClient, tenantId, computerId);
+        void invalidateOfflineComputer(
+          queryClient,
+          vars.tenantId,
+          vars.computerId,
+        );
       } else {
         // A switch can fail after the Computer changed (work started meanwhile,
-        // or no answer in time), so show what it serves now.
-        void queryClient.invalidateQueries({
-          queryKey: modelSourceQueryKey(tenantId, computerId),
-        });
+        // runtime auth expired, or no answer in time), so converge all related
+        // caches to the authoritative backend state.
+        void Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: modelSourceQueryKey(vars.tenantId, vars.computerId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: tenantLocalModelsQueryKey(vars.tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: localComputersQueryKey(vars.tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: tenantAgentsQueryKey(vars.tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: tenantAgentAvailabilityQueryKey(vars.tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: anotherMeQueryKey(vars.tenantId),
+          }),
+        ]);
       }
+      if (
+        !mountedRef.current ||
+        activeTargetKeyRef.current !== vars.targetKey ||
+        requestSeqRef.current !== vars.seq
+      ) {
+        return;
+      }
+      inFlightRef.current = false;
+      setPendingBody(undefined);
       if (
         error instanceof TeamHubError &&
         error.code === "AGENT_HAS_ACTIVE_RUNS"
-      )
+      ) {
+        setFailureError(null);
         setBusy({
           agents: (error.details ?? []).map((detail) => detail.reason),
-          body,
+          body: vars.body,
         });
+      } else {
+        setFailureError(error instanceof TeamHubError ? error : {});
+      }
     },
-    onMutate: () => setSwitched(null),
-    onSuccess: (view) => {
-      queryClient.setQueryData(modelSourceQueryKey(tenantId, computerId), view);
-      setSwitched(view);
-      setSaveRevision((current) => current + 1);
-      onSwitched?.();
+    onSuccess: (view, vars) => {
+      queryClient.setQueryData(
+        modelSourceQueryKey(vars.tenantId, vars.computerId),
+        view,
+      );
       void Promise.all([
         queryClient.invalidateQueries({
-          queryKey: tenantLocalModelsQueryKey(tenantId),
+          queryKey: tenantLocalModelsQueryKey(vars.tenantId),
         }),
         queryClient.invalidateQueries({
-          queryKey: localComputersQueryKey(tenantId),
+          queryKey: localComputersQueryKey(vars.tenantId),
         }),
         queryClient.invalidateQueries({
-          queryKey: tenantAgentsQueryKey(tenantId),
+          queryKey: tenantAgentsQueryKey(vars.tenantId),
         }),
         queryClient.invalidateQueries({
-          queryKey: tenantAgentAvailabilityQueryKey(tenantId),
+          queryKey: tenantAgentAvailabilityQueryKey(vars.tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: anotherMeQueryKey(vars.tenantId),
         }),
       ]);
+      if (
+        !mountedRef.current ||
+        activeTargetKeyRef.current !== vars.targetKey ||
+        requestSeqRef.current !== vars.seq
+      ) {
+        return;
+      }
+      inFlightRef.current = false;
+      setPendingBody(undefined);
+      setFailureError(null);
+      setBusy(null);
+      setLeaveSubscription(null);
+      setSwitched(view);
+      setSaveRevision((current) => current + 1);
+      onSwitchedRef.current?.();
     },
   });
-  const failureError =
-    mutation.error instanceof TeamHubError ? mutation.error : undefined;
+
+  const { reset: resetMutation } = mutation;
+  useEffect(() => {
+    if (activeTargetKeyRef.current === targetKey) return;
+    activeTargetKeyRef.current = targetKey;
+    requestSeqRef.current += 1;
+    inFlightRef.current = false;
+    resetMutation();
+  }, [resetMutation, targetKey]);
+
+  function submit(body: ModelSourceSwitchRequest) {
+    if (inFlightRef.current || offline) return;
+    inFlightRef.current = true;
+    requestSeqRef.current += 1;
+    const seq = requestSeqRef.current;
+    setSwitched(null);
+    setFailureError(null);
+    setPendingBody(body);
+    mutation.mutate({
+      body,
+      computerId,
+      seq,
+      targetKey,
+      tenantId,
+    });
+  }
+
   const switcher: ModelSourceSwitcher = {
     clearFeedback: () => {
       setSwitched(null);
+      setFailureError(null);
       if (mutation.isError) mutation.reset();
     },
-    failure:
-      mutation.isError && failureError?.code !== "AGENT_HAS_ACTIVE_RUNS"
-        ? modelSourceFailureCopy(failureError, t)
-        : undefined,
-    pending: mutation.isPending ? mutation.variables : undefined,
+    failure: failureError ? modelSourceFailureCopy(failureError, t) : undefined,
+    pending: pendingBody,
     request: (body) => {
+      if (inFlightRef.current || offline) return;
       if (
         currentStatus?.mode === "subscription" &&
         body.mode !== "subscription" &&
@@ -156,7 +280,7 @@ export function useModelSourceSwitch({
         setLeaveSubscription(body);
         return;
       }
-      mutation.mutate(body);
+      submit(body);
     },
     saveRevision,
   };
@@ -172,11 +296,13 @@ export function useModelSourceSwitch({
       {leaveSubscription && currentStatus ? (
         <LeaveSubscriptionDialog
           computerName={computerName}
+          confirmDisabled={offline || pendingBody !== undefined}
           onClose={() => setLeaveSubscription(null)}
           onConfirm={() => {
+            if (inFlightRef.current || offline) return;
             const body = leaveSubscription;
             setLeaveSubscription(null);
-            mutation.mutate(body);
+            submit(body);
           }}
           piScoped={isPiScopedSwitch(
             leaveSubscription.mode,
@@ -190,10 +316,13 @@ export function useModelSourceSwitch({
         <TerminateTasksDialog
           agents={busy.agents}
           computerName={computerName}
+          confirmDisabled={offline || pendingBody !== undefined}
           onClose={() => setBusy(null)}
           onConfirm={() => {
-            mutation.mutate({ ...busy.body, force_terminate: true });
+            if (inFlightRef.current || offline) return;
+            const nextBody = { ...busy.body, force_terminate: true };
             setBusy(null);
+            submit(nextBody);
           }}
           piScoped={isPiScopedSwitch(
             busy.body.mode,
@@ -232,6 +361,7 @@ function switchedNotice(view: ModelSourceView, t: Translate) {
 
 function LeaveSubscriptionDialog({
   computerName,
+  confirmDisabled = false,
   onClose,
   onConfirm,
   piScoped,
@@ -239,6 +369,7 @@ function LeaveSubscriptionDialog({
   targetLabel,
 }: {
   computerName: string;
+  confirmDisabled?: boolean;
   onClose: () => void;
   onConfirm: () => void;
   piScoped: boolean;
@@ -253,7 +384,12 @@ function LeaveSubscriptionDialog({
           <Button onClick={onClose} size="compact" tone="secondary">
             {t(commonMessages.cancel)}
           </Button>
-          <Button onClick={onConfirm} size="compact" tone="primary">
+          <Button
+            disabled={confirmDisabled}
+            onClick={onConfirm}
+            size="compact"
+            tone="primary"
+          >
             {t(m.leaveSubscriptionConfirm)}
           </Button>
         </>
@@ -281,12 +417,14 @@ function LeaveSubscriptionDialog({
 function TerminateTasksDialog({
   agents,
   computerName,
+  confirmDisabled = false,
   onClose,
   onConfirm,
   piScoped,
 }: {
   agents: string[];
   computerName: string;
+  confirmDisabled?: boolean;
   onClose: () => void;
   onConfirm: () => void;
   piScoped: boolean;
@@ -297,7 +435,7 @@ function TerminateTasksDialog({
       footer={
         <>
           <Button onClick={onClose}>{t(commonMessages.cancel)}</Button>
-          <Button onClick={onConfirm} tone="danger">
+          <Button disabled={confirmDisabled} onClick={onConfirm} tone="danger">
             {t(m.terminateConfirm)}
           </Button>
         </>
