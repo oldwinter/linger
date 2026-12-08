@@ -22,18 +22,19 @@
     "node": ">=26.5.0 <27"
   },
   "dependencies": {
-    "@livekit/agents": "1.7.1",
-    "@livekit/rtc-node": "0.13.34",
     "@linger/service-kit": "workspace:*",
     "@linger/wire-contracts": "workspace:*",
+    "@livekit/agents": "1.7.1",
+    "@livekit/local-inference": "0.2.7",
+    "@livekit/rtc-node": "0.13.34",
     "ws": "8.18.3",
-    "zod": "4.4.3",
-    "@livekit/local-inference": "0.2.7"
+    "zod": "4.4.3"
   },
   "devDependencies": {
     "@playwright/test": "1.61.1",
     "@types/node": "26.0.1",
     "@types/ws": "8.18.1",
+    "fast-check": "4.11.0",
     "livekit-client": "2.22.2",
     "tsx": "4.22.4",
     "typescript": "6.0.3",

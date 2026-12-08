@@ -37,6 +37,7 @@ require (
 require github.com/ledongthuc/pdf v0.0.0-20250511090121-5959a4027728
 
 require (
+	github.com/flynn/noise v1.1.0
 	github.com/klauspost/compress v1.18.6
 	github.com/livekit/protocol v1.49.0
 	github.com/livekit/server-sdk-go/v2 v2.18.1
@@ -47,6 +48,7 @@ require (
 	github.com/vektah/gqlparser/v2 v2.5.64
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa
 	google.golang.org/grpc v1.81.1
+	pgregory.net/rapid v1.3.0
 )
 
 require (
@@ -60,7 +62,6 @@ require (
 	github.com/bep/debounce v1.2.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dennwc/iters v1.2.2 // indirect
-	github.com/flynn/noise v1.1.0 // indirect
 	github.com/frostbyte73/core v0.1.1 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/gammazero/deque v1.2.1 // indirect

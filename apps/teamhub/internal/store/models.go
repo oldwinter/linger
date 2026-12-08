@@ -1600,6 +1600,8 @@ type Message struct {
 	Continues               bool               `json:"continues"`
 	TeamProtocolSnapshot    []byte             `json:"team_protocol_snapshot"`
 	DeliveryMode            string             `json:"delivery_mode"`
+	ExternalTrigger         bool               `json:"external_trigger"`
+	ExternalNonOwner        bool               `json:"external_non_owner"`
 }
 
 type MessageCard struct {

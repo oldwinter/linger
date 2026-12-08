@@ -46,6 +46,115 @@ func (q *Queries) BeginRoomDeletion(ctx context.Context, arg BeginRoomDeletionPa
 	return id, err
 }
 
+const canHumanSteerRoomInbox = `-- name: CanHumanSteerRoomInbox :one
+WITH target_contexts AS (
+    SELECT ctx.context_key, ctx.agent_actor_id
+    FROM agent_execution_contexts ctx
+    JOIN active_room_members agent_member
+      ON agent_member.room_id = ctx.room_id
+     AND agent_member.tenant_id = ctx.tenant_id
+     AND agent_member.actor_id = ctx.agent_actor_id
+     AND agent_member.membership_epoch_id = ctx.membership_epoch_id
+    WHERE ctx.tenant_id = $2::text
+      AND ctx.context_kind = 'meta'
+      AND ctx.room_id = $1::text
+      AND ctx.terminal_reason IS NULL
+      AND (
+          cardinality($4::text[]) = 0
+          OR ctx.agent_actor_id = ANY($4::text[])
+      )
+),
+matching_running AS (
+    SELECT ctx.context_key, run.run_id
+    FROM target_contexts ctx
+    JOIN agent_local_runs run
+      ON run.context_key = ctx.context_key
+     AND run.status = 'running'
+     AND NOT run.cancellation_requested
+    WHERE agent_local_run_matches_inbox(run.run_id, $5::text)
+)
+SELECT (
+    EXISTS (
+        SELECT 1
+        FROM active_room_members member
+        WHERE member.room_id = $1::text
+          AND member.tenant_id = $2::text
+          AND member.actor_id = $3::text
+          AND member.role = 'owner'
+    )
+    OR EXISTS (
+        SELECT 1
+        FROM rooms direct_room
+        WHERE direct_room.id = $1::text
+          AND direct_room.tenant_id = $2::text
+          AND direct_room.direct_human_actor_id = $3::text
+    )
+    OR (
+        EXISTS (
+            SELECT 1
+            FROM target_contexts ctx
+            JOIN agent_registrations reg
+              ON reg.actor_id = ctx.agent_actor_id
+             AND reg.tenant_id = $2::text
+             AND reg.status = 'active'
+             AND (
+                 reg.created_by_actor_id = $3::text
+                 OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = $3::text)
+             )
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM matching_running mr
+            WHERE NOT agent_actor_can_steer_run(
+                $2::text,
+                mr.context_key,
+                mr.run_id,
+                $3::text
+            )
+        )
+    )
+    OR (
+        EXISTS (SELECT 1 FROM matching_running)
+        AND NOT EXISTS (
+            SELECT 1
+            FROM matching_running mr
+            WHERE NOT agent_actor_can_steer_run(
+                $2::text,
+                mr.context_key,
+                mr.run_id,
+                $3::text
+            )
+        )
+    )
+)::boolean
+`
+
+type CanHumanSteerRoomInboxParams struct {
+	RoomID            string   `json:"room_id"`
+	TenantID          string   `json:"tenant_id"`
+	CallerActorID     string   `json:"caller_actor_id"`
+	MentionedAgentIds []string `json:"mentioned_agent_ids"`
+	InboxID           string   `json:"inbox_id"`
+}
+
+// Reports whether caller_actor_id may submit delivery_mode='steer' in inbox_id
+// of collaboration room_id. Room owners and 1:1 Direct Room humans retain
+// steer privilege; other members may steer only when targeting a sponsored
+// Agent or their own active running Run on the exact same Inbox, and never
+// when an unauthorized running Run serves that Inbox.
+func (q *Queries) CanHumanSteerRoomInbox(ctx context.Context, arg CanHumanSteerRoomInboxParams) (bool, error) {
+	row := q.db.QueryRow(ctx, canHumanSteerRoomInbox,
+		arg.RoomID,
+		arg.TenantID,
+		arg.CallerActorID,
+		arg.MentionedAgentIds,
+		arg.InboxID,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countRoomOwners = `-- name: CountRoomOwners :one
 SELECT count(*) FROM active_room_members WHERE room_id=$1 AND role='owner'
 `
@@ -59,11 +168,11 @@ func (q *Queries) CountRoomOwners(ctx context.Context, roomID string) (int64, er
 
 const createMessage = `-- name: CreateMessage :one
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, delivery_mode, local_run_id, notice, card_title, card_kind, created_at,
-                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues)
+                     reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues, external_trigger, external_non_owner)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce(nullif($10::text,''),'queue'), $9, $11::jsonb, $12, $13, clock_timestamp(),
         $14, coalesce($15::text[],'{}'),
         coalesce($16::jsonb,'[]'::jsonb), $17, $18,
-        $19::boolean, $20::boolean)
+        $19::boolean, $20::boolean, $21::boolean, $22::boolean)
 RETURNING id, tenant_id, room_id, author_actor_id, body, segments,
           card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title
 `
@@ -89,6 +198,8 @@ type CreateMessageParams struct {
 	FiredRoutineInstruction pgtype.Text `json:"fired_routine_instruction"`
 	HumanWaiting            bool        `json:"human_waiting"`
 	Continues               bool        `json:"continues"`
+	ExternalTrigger         bool        `json:"external_trigger"`
+	ExternalNonOwner        bool        `json:"external_non_owner"`
 }
 
 type CreateMessageRow struct {
@@ -130,6 +241,8 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (C
 		arg.FiredRoutineInstruction,
 		arg.HumanWaiting,
 		arg.Continues,
+		arg.ExternalTrigger,
+		arg.ExternalNonOwner,
 	)
 	var i CreateMessageRow
 	err := row.Scan(

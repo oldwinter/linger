@@ -22,12 +22,13 @@
     "node": ">=26.5.0 <27"
   },
   "dependencies": {
-    "@linger/service-kit": "workspace:*",
     "@blocknote/core": "^0.51.4",
+    "@linger/service-kit": "workspace:*",
     "@noble/hashes": "2.2.0",
     "yjs": "13.6.31"
   },
   "devDependencies": {
+    "fast-check": "4.11.0",
     "typescript": "6.0.3",
     "vitest": "4.1.9"
   }

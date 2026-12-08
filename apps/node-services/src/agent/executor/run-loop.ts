@@ -51,6 +51,7 @@ import {
 } from "../prompt/inbox-notification.js";
 import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { allowsSteerDelivery, runKind } from "./run-kind.js";
+import { TeamHubRuntimeStateError } from "./teamhub-runtime-state-client.js";
 
 /** The Run's own agent in `agent.model_request`; a sub-agent logs its id. */
 const MAIN_AGENT = "main";
@@ -711,7 +712,11 @@ export class RunLoop {
         : undefined;
     if (preempt) {
       preempt.intent.preemption.abort(new LocalRunPreemptedError());
-    } else if (steerAllowed) {
+    } else if (
+      steerAllowed &&
+      (expectedSourceInboxId === undefined ||
+        intent?.sourceInboxIds.has(expectedSourceInboxId))
+    ) {
       // Raised before the steer waits for the Provider, so a Run still
       // waiting for its place waits as what the steer needs.
       intent?.priority.raise(
@@ -2425,10 +2430,9 @@ export class RunLoop {
       !target ||
       !target.acceptingSteers ||
       stopSignal.aborted ||
-      // A Meta chat steers the Run whichever Inbox it reads.
+      // Enforce same-Inbox isolation: never steer across Room / Thread inboxes.
       (expectedSourceInboxId !== undefined &&
-        !target.sourceInboxIds.has(expectedSourceInboxId) &&
-        !this.#isMetaChat(messages))
+        !target.sourceInboxIds.has(expectedSourceInboxId))
     ) {
       if (expectedSourceInboxId === undefined) await intent.finished;
       await this.#enqueueSteer(groupId, messages);
@@ -2456,7 +2460,26 @@ export class RunLoop {
     messages: NonEmptyReadonlyArray<Message>,
     stopSignal: AbortSignal,
   ): Promise<void> {
-    await this.#commit(() => this.#state.assignSteerRun(groupId, target.runId));
+    try {
+      await this.#commit(() =>
+        this.#state.assignSteerRun(groupId, target.runId),
+      );
+    } catch (error) {
+      if (
+        error instanceof TeamHubRuntimeStateError &&
+        error.status === 409 &&
+        error.code === "AGENT_RUNTIME_CONFLICT"
+      ) {
+        await this.#enqueueSteer(groupId, messages);
+        this.#logger.log("warn", "local_run.trusted_steer_enqueued", {
+          groupId,
+          runId: target.runId,
+          error,
+        });
+        return;
+      }
+      throw error;
+    }
     const provenance = provenanceOf(messages);
     const signal = AbortSignal.any([stopSignal, target.controller.signal]);
     let attempted = false;

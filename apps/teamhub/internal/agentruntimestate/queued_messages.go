@@ -11,6 +11,10 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+// ErrSteerForbidden reports that the caller lacks authority to interrupt or
+// steer the active running Run serving the target Inbox.
+var ErrSteerForbidden = errors.New("caller is not authorized to steer the active run")
+
 // QueuedMessageSteerResult reports the outcome of promoting an unclaimed queued
 // Room or Thread Message into steering on active running Runs.
 type QueuedMessageSteerResult struct {
@@ -26,12 +30,15 @@ type QueuedMessageCancelResult struct {
 }
 
 // PromoteQueuedRoomMessageToSteer moves unclaimed queued inbox inputs for
-// messageID into status='steering' for every Meta Context that currently has an
-// active running Run. Any queued Local Run left with zero remaining inputs is
-// silently canceled with status_room_id cleared so no spurious canceled banner
-// appears in the Room timeline.
-func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID, roomID, messageID string) (QueuedMessageSteerResult, error) {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(roomID) == "" || strings.TrimSpace(messageID) == "" {
+// messageID into status='steering' for every Meta Context that currently has a
+// taint-compatible active running Run on the exact same Inbox that
+// callerActorID is authorized to steer (Room Owner, Direct Room human, Agent
+// Sponsor, or active Run trigger author). Any queued Local Run left with zero
+// remaining inputs is silently canceled with status_room_id cleared so no
+// spurious canceled banner appears in the Room timeline.
+func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID, roomID, callerActorID, messageID string) (QueuedMessageSteerResult, error) {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(roomID) == "" ||
+		strings.TrimSpace(callerActorID) == "" || strings.TrimSpace(messageID) == "" {
 		return QueuedMessageSteerResult{}, ErrInvalid
 	}
 	return executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (QueuedMessageSteerResult, error) {
@@ -47,6 +54,7 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 		}
 
 		steeredCount := 0
+		sawForbidden := false
 		sawNotRunning := false
 		sawClaimed := false
 		for _, contextKey := range contextKeys {
@@ -63,28 +71,34 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 			if err != nil {
 				return QueuedMessageSteerResult{}, err
 			}
-			checkedRunning := false
-			hasRunning := false
 			touchedQueuedRuns := make(map[string]struct{})
 			contextChanged := false
 			for _, input := range inputs {
 				if isQueuedPromotableInput(input) {
-					if !checkedRunning {
-						hasRunning, err = queries.HasActiveRunningRunInContext(ctx, contextKey)
-						if err != nil {
-							return QueuedMessageSteerResult{}, err
-						}
-						checkedRunning = true
-					}
-					if !hasRunning {
+					if strings.TrimSpace(input.SourceInboxID) == "" {
 						sawNotRunning = true
 						continue
 					}
-					if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
+					activeRun, err := queries.GetActiveRunningRunForInboxSteer(ctx, store.GetActiveRunningRunForInboxSteerParams{
+						TenantID:   tenantID,
+						ActorID:    callerActorID,
 						ContextKey: contextKey,
-						InputID:    input.InputID,
-					}); err != nil {
+						InboxID:    input.SourceInboxID,
+					})
+					if isNoRows(err) {
+						sawNotRunning = true
+						continue
+					}
+					if err != nil {
 						return QueuedMessageSteerResult{}, err
+					}
+					if !activeRun.ActorAllowed {
+						sawForbidden = true
+						continue
+					}
+					if !activeRun.TaintCompatible {
+						sawNotRunning = true
+						continue
 					}
 					changed, err := queries.PromoteQueuedInboxInputToSteer(ctx, store.PromoteQueuedInboxInputToSteerParams{
 						SteerGroupID: ids.Prefixed("steer-"),
@@ -95,6 +109,12 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 						return QueuedMessageSteerResult{}, err
 					}
 					if changed > 0 {
+						if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
+							ContextKey: contextKey,
+							InputID:    input.InputID,
+						}); err != nil {
+							return QueuedMessageSteerResult{}, err
+						}
 						touchedQueuedRuns[input.LinkedRunID] = struct{}{}
 						contextChanged = true
 						steeredCount += int(changed)
@@ -136,6 +156,9 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 				return QueuedMessageSteerResult{}, err
 			}
 			return QueuedMessageSteerResult{Status: "steered", SteeredCount: steeredCount}, nil
+		}
+		if sawForbidden {
+			return QueuedMessageSteerResult{}, ErrSteerForbidden
 		}
 		if sawNotRunning {
 			return QueuedMessageSteerResult{Status: "not_running"}, nil
@@ -189,12 +212,6 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 			contextChanged := false
 			for _, input := range inputs {
 				if isQueuedPromotableInput(input) {
-					if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
-						ContextKey: contextKey,
-						InputID:    input.InputID,
-					}); err != nil {
-						return QueuedMessageCancelResult{}, err
-					}
 					changed, err := queries.MarkQueuedInboxInputCanceled(ctx, store.MarkQueuedInboxInputCanceledParams{
 						ContextKey: contextKey,
 						InputID:    input.InputID,
@@ -203,6 +220,12 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 						return QueuedMessageCancelResult{}, err
 					}
 					if changed > 0 {
+						if _, err := queries.DeleteAgentLocalRunInputByMessage(ctx, store.DeleteAgentLocalRunInputByMessageParams{
+							ContextKey: contextKey,
+							InputID:    input.InputID,
+						}); err != nil {
+							return QueuedMessageCancelResult{}, err
+						}
 						if err := queries.InsertRoomAgentMessageCancellation(ctx, store.InsertRoomAgentMessageCancellationParams{
 							TenantID:     tenantID,
 							RoomID:       roomID,

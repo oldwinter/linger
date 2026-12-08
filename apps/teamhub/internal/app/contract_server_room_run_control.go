@@ -136,7 +136,11 @@ func (a *App) steerRoomQueuedMessage(c *gin.Context) {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the message author or a room owner can steer a queued message")
 		return
 	}
-	outcome, err := a.agentRuntimeState.PromoteQueuedRoomMessageToSteer(c.Request.Context(), authority.TenantID, authority.RoomID, authority.MessageID)
+	outcome, err := a.agentRuntimeState.PromoteQueuedRoomMessageToSteer(c.Request.Context(), authority.TenantID, authority.RoomID, authority.CallerActorID, authority.MessageID)
+	if errors.Is(err, agentruntimestate.ErrSteerForbidden) {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only a room owner, the agent sponsor, or the active run's author can steer a running run")
+		return
+	}
 	if err != nil {
 		a.internalError(c, "promote queued Room Message to steer", err)
 		return

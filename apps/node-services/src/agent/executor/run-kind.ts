@@ -10,8 +10,12 @@ interface QueuedMessageOrigin {
   readonly firedRoutine?: boolean;
   /** A Human acted through this hidden Message and waits for the answer. */
   readonly humanWaiting?: boolean;
-  /** Delivery mode requested for a conversation Message ('queue' default, 'steer' explicit). */
+  /** Delivery mode requested for a Message ('queue' default, 'steer' explicit). */
   readonly deliveryMode?: "queue" | "steer";
+  /** Message originated from an external channel bridge or inbound webhook. */
+  readonly externalTrigger?: boolean;
+  /** Message originated from a non-Owner external asker and must never steer an untainted Run. */
+  readonly externalNonOwner?: boolean;
 }
 
 function messageRunKind(origin: QueuedMessageOrigin): RunKind {
@@ -72,30 +76,74 @@ export function runKind(
   return highestKind(messages.flatMap(inputRunKinds));
 }
 
+function originAllowsSteer(origin: QueuedMessageOrigin): boolean {
+  if (origin.externalNonOwner === true || origin.externalTrigger === true) {
+    return false;
+  }
+  if (origin.deliveryMode === "queue") {
+    return false;
+  }
+  if (origin.messageKind === "conversation") {
+    return origin.deliveryMode === "steer";
+  }
+  if (origin.messageKind === "agent_runtime") {
+    return origin.humanWaiting === true || origin.deliveryMode === "steer";
+  }
+  if (origin.messageKind === "task_terminal_notice") {
+    return true;
+  }
+  return origin.deliveryMode === "steer";
+}
+
 /**
  * Whether an Inbox notification may preempt a waiting Meta Run or steer into an
- * active Run. Conversation Messages default to `"queue"` and steer only when
- * explicitly marked `deliveryMode: "steer"`. Non-conversation inputs (hidden
- * `agent_runtime` card answers with `humanWaiting`, `taskmeta:` callbacks, and
- * internal trusted notifications) preserve immediate steering semantics.
+ * active Run. External channel triggers, external non-Owner inputs, and any
+ * `deliveryMode: "queue"` input always fail closed (`false`). Conversation
+ * Messages steer only when explicitly marked `deliveryMode: "steer"`. Internal
+ * system callbacks (`taskmeta:`, `task_terminal_notice`, `agent_runtime` card
+ * answers with `humanWaiting: true`, and non-notification internal inputs)
+ * keep immediate steering semantics.
  */
 export function allowsSteerDelivery(messages: readonly Message[]): boolean {
-  let sawConversation = false;
-  let explicitSteer = false;
+  if (messages.length === 0) return false;
   for (const message of messages) {
-    const notification = (message as unknown as Record<string, unknown>)
-      .acceptedNotification;
-    if (!isRecord(notification) || !Array.isArray(notification.messages)) {
+    const record = message as unknown as Record<string, unknown>;
+    const notification = record.acceptedNotification;
+    if (!isRecord(notification)) {
+      if (
+        record.externalNonOwner === true ||
+        record.externalTrigger === true ||
+        record.deliveryMode === "queue"
+      ) {
+        return false;
+      }
       continue;
     }
-    for (const origin of notification.messages as readonly QueuedMessageOrigin[]) {
-      if (origin.messageKind === "conversation") {
-        sawConversation = true;
-        if (origin.deliveryMode === "steer") {
-          explicitSteer = true;
+    if (isTaskCallbackInput(message)) {
+      if (Array.isArray(notification.messages)) {
+        for (const origin of notification.messages as readonly QueuedMessageOrigin[]) {
+          if (
+            origin.externalNonOwner === true ||
+            origin.externalTrigger === true ||
+            origin.deliveryMode === "queue"
+          ) {
+            return false;
+          }
         }
+      }
+      continue;
+    }
+    if (
+      !Array.isArray(notification.messages) ||
+      notification.messages.length === 0
+    ) {
+      return false;
+    }
+    for (const origin of notification.messages as readonly QueuedMessageOrigin[]) {
+      if (!originAllowsSteer(origin)) {
+        return false;
       }
     }
   }
-  return !sawConversation || explicitSteer;
+  return true;
 }

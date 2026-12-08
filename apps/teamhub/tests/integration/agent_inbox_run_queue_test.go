@@ -89,8 +89,8 @@ func TestInboxMessagesQueueRunsInTheirTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A chat steers the running Run whatever Inbox it reads; other targeted
-	// input steers only the Run that reads its Inbox.
+	// Same-Inbox isolation: even an explicit steer chat does NOT steer a running
+	// Run that reads a different (or no) Inbox; it queues separately instead.
 	if _, err := env.service.CancelLocalRun(t.Context(), agentruntimestate.CancelLocalRunInput{ContextKey: env.contextKey, Epoch: env.epoch, RunID: after.RunID}); err != nil {
 		t.Fatal(err)
 	}
@@ -101,8 +101,8 @@ func TestInboxMessagesQueueRunsInTheirTransaction(t *testing.T) {
 		t.Fatalf("claim trusted Run=%+v err=%v", other, err)
 	}
 	chat := queueRuntimeInboxMessageWithMode(t, env, "queue-chat-beside", "7", "beside", true, "steer")
-	if chat.Status != "steering" || chat.SteerGroupID == "" {
-		t.Fatalf("explicit steer chat beside a Run that does not read the Inbox did not steer: %+v", chat)
+	if chat.Status != "handled" || chat.SteerGroupID != "" || chat.RunID == "" || chat.RunID == trusted.RunID {
+		t.Fatalf("explicit steer chat beside a Run that does not read the Inbox steered cross-Inbox: %+v", chat)
 	}
 	wake := queueRuntimeWakeMessage(t, env, "queue-wake-beside", "8", false)
 	if wake.Status != "handled" || wake.RunID == "" || wake.RunID == trusted.RunID {

@@ -1313,17 +1313,10 @@ func (s *Service) routeVerifiedPayload(
 	if err != nil {
 		return InboundOutcome{}, err
 	}
-	created, err := messagecreation.Create(ctx, txQueries, messagecreation.Draft{
-		TenantID: binding.TenantID,
-		RoomID:   targetRoomID,
-		Author:   sponsor,
-		Content:  content,
-		Kind:     "agent_runtime",
-	})
-	if err != nil {
-		return InboundOutcome{}, err
-	}
-
+	messageID := idgen.New("message")
+	// Upsert the external conversation link BEFORE creating and publishing the
+	// Message so room_events -> place_agent_inbox_input observes the updated
+	// triggered_by_owner flag in the same transaction without any race window.
 	linkRow, err := txQueries.UpsertExternalConversationLink(ctx, store.UpsertExternalConversationLinkParams{
 		ID:                    idgen.New("ecl"),
 		TenantID:              binding.TenantID,
@@ -1334,11 +1327,25 @@ func (s *Service) routeVerifiedPayload(
 		ChannelID:             parsed.ChannelID,
 		ThreadID:              parsed.ThreadID,
 		RoomID:                targetRoomID,
-		ThreadRootMessageID:   pgtype.Text{String: created.Message.ID, Valid: true},
+		ThreadRootMessageID:   pgtype.Text{String: messageID, Valid: true},
 		TriggerExternalUserID: parsed.ExternalUserID,
 		TriggerDisplayName:    askerDisplayName,
 		TriggeredByOwner:      isOwner,
 		ExternalUrl:           safeExternalURL,
+	})
+	if err != nil {
+		return InboundOutcome{}, err
+	}
+	created, err := messagecreation.Create(ctx, txQueries, messagecreation.Draft{
+		ID:               messageID,
+		TenantID:         binding.TenantID,
+		RoomID:           targetRoomID,
+		Author:           sponsor,
+		Content:          content,
+		Kind:             "agent_runtime",
+		DeliveryMode:     "queue",
+		ExternalTrigger:  true,
+		ExternalNonOwner: !isOwner,
 	})
 	if err != nil {
 		return InboundOutcome{}, err
