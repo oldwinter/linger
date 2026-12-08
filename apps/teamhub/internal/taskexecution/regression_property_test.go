@@ -860,7 +860,7 @@ func TestPropertyClassifyAttemptStopPrecedenceAndMetaCallbackSuppression(t *test
 				!outcome.notifyMeta || outcome.workItemState != "" {
 				t.Fatalf("timedOut precedence violated: outcome=%+v stopped=%v", outcome, stopped)
 			}
-		case runs.failed && runs.terminalCode == "rate_limited":
+		case runs.failed && !runs.canceled && runs.terminalCode == "rate_limited":
 			if !stopped || outcome.status != "idle" || outcome.workItemState != "waiting" ||
 				outcome.stopReason != QuotaStopReasonCode || outcome.wakeSource != QuotaWakeSource ||
 				outcome.notifyMeta || outcome.quotaRuntime != runs.runtimeType {

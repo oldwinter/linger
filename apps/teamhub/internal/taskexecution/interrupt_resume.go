@@ -63,11 +63,15 @@ type InterruptRecoveryInfo struct {
 
 // ClassifyAttemptInterrupt determines whether a non-timed-out, non-rate-limited
 // Attempt stop came from an infrastructure, update, restart, or reconnect
-// interruption that is safe to auto-resume. Explicit user/Meta task stops never
-// reach attempt reconciliation because StopTask moves the Task out of running
-// status synchronously with reason_code="stopped"; permanent runtime or
-// parameter failures are deliberately excluded.
+// interruption that is safe to auto-resume. Explicit Run cancellations
+// (such as Desktop "Quit and Stop Tasks", "Stop All Computer Use", manual Run
+// cancellation, or StopTask) always produce runs.canceled and are never
+// classified as recoverable interrupts; permanent runtime or parameter failures
+// are also excluded.
 func ClassifyAttemptInterrupt(runs currentAttemptRuns) (InterruptRecoveryInfo, bool) {
+	if runs.canceled {
+		return InterruptRecoveryInfo{}, false
+	}
 	if runs.failed {
 		code := strings.ToLower(strings.TrimSpace(runs.terminalCode))
 		if code == "rate_limited" {
@@ -107,13 +111,6 @@ func ClassifyAttemptInterrupt(runs currentAttemptRuns) (InterruptRecoveryInfo, b
 			}
 		}
 		return InterruptRecoveryInfo{}, false
-	}
-	if runs.canceled {
-		return InterruptRecoveryInfo{
-			Reason:  "agent_run_canceled",
-			Code:    "agent_run_canceled",
-			Message: "the Run was canceled",
-		}, true
 	}
 	return InterruptRecoveryInfo{}, false
 }
@@ -330,10 +327,16 @@ type InterruptFactRecord struct {
 }
 
 type interruptFactPayloadView struct {
-	AutoResumeEligible  bool   `json:"auto_resume_eligible"`
-	InterruptAutoResume bool   `json:"interrupt_auto_resume"`
-	InterruptReason     string `json:"interrupt_reason"`
-	ResumeAfter         string `json:"resume_after"`
+	AutoResumeEligible    bool   `json:"auto_resume_eligible"`
+	InterruptAutoResume   bool   `json:"interrupt_auto_resume"`
+	InterruptReason       string `json:"interrupt_reason"`
+	InterruptTerminalCode string `json:"interrupt_terminal_code"`
+	ResumeAfter           string `json:"resume_after"`
+}
+
+func isExplicitCancelInterruptPayload(view interruptFactPayloadView) bool {
+	return strings.EqualFold(strings.TrimSpace(view.InterruptReason), "agent_run_canceled") ||
+		strings.EqualFold(strings.TrimSpace(view.InterruptTerminalCode), "agent_run_canceled")
 }
 
 // CountConsecutiveAutoInterruptResumes counts how many consecutive automatic
@@ -389,7 +392,7 @@ func IsLatestFactAutoResumeEligible(facts []InterruptFactRecord) (interruptFactP
 		return interruptFactPayloadView{}, false
 	}
 	var view interruptFactPayloadView
-	if json.Unmarshal(latest.Payload, &view) != nil || !view.AutoResumeEligible {
+	if json.Unmarshal(latest.Payload, &view) != nil || !view.AutoResumeEligible || isExplicitCancelInterruptPayload(view) {
 		return interruptFactPayloadView{}, false
 	}
 	return view, true

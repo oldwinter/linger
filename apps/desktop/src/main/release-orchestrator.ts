@@ -279,6 +279,14 @@ export class ReleaseOrchestratorModule implements Module {
     this.#prepareShutdownPromise = undefined;
     this.#clearIdleDebounceTimer();
     this.#waitingSource = undefined;
+    const onRuntimeActivity = (count: number): void => {
+      if (this.#shuttingDown || this.#state.kind !== "waiting") return;
+      if (count > 0 || this.#hooks.activeOperations() > 0) {
+        this.#clearIdleDebounceTimer();
+        return;
+      }
+      this.#scheduleIdleApply(this.#state.version);
+    };
     this.#unsubscribe.push(
       ctx.bus.on("bundle.staged", (appVersion) => {
         void this.onBundleStaged(appVersion).catch((err) => {
@@ -288,14 +296,8 @@ export class ReleaseOrchestratorModule implements Module {
           });
         });
       }),
-      ctx.bus.on("runtime.activity", (running) => {
-        if (this.#shuttingDown || this.#state.kind !== "waiting") return;
-        if (running > 0) {
-          this.#clearIdleDebounceTimer();
-          return;
-        }
-        this.#scheduleIdleApply(this.#state.version);
-      }),
+      ctx.bus.on("runtime.activity", onRuntimeActivity),
+      ctx.bus.on("runtime.model_activity", onRuntimeActivity),
     );
     if (!this.#hooks.deferStartupRecovery) {
       await this.recoverInterruptedPending();

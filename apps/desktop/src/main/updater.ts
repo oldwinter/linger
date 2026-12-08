@@ -1483,7 +1483,7 @@ export class UpdaterModule implements Module {
   readonly #announced = new Set<string>();
   readonly #autoInstallDismissedVersions = new Set<string>();
   readonly #unsubscribe: (() => void)[] = [];
-  #waitOff: (() => void) | undefined;
+  readonly #waitOffs: (() => void)[] = [];
   #idleDebounceTimer: NodeJS.Timeout | undefined;
   #waitingSource: "auto" | "manual" | undefined;
   #cooldownTimer: NodeJS.Timeout | undefined;
@@ -1606,15 +1606,20 @@ export class UpdaterModule implements Module {
     this.#idleDebounceTimer = undefined;
   }
 
+  #activeWorkCount(runtime: ComputerDaemonModule): number {
+    const modelInvokes =
+      typeof runtime.modelInvokes === "function" ? runtime.modelInvokes() : 0;
+    return runtime.running() + modelInvokes;
+  }
+
   #clearWaitListener(): void {
     clearTimeout(this.#cooldownTimer);
     this.#cooldownTimer = undefined;
-    const off = this.#waitOff;
-    if (!off) return;
-    this.#waitOff = undefined;
-    off();
-    const index = this.#unsubscribe.indexOf(off);
-    if (index >= 0) this.#unsubscribe.splice(index, 1);
+    for (const off of this.#waitOffs.splice(0)) {
+      off();
+      const index = this.#unsubscribe.indexOf(off);
+      if (index >= 0) this.#unsubscribe.splice(index, 1);
+    }
   }
 
   #clearWaitState(): void {
@@ -1651,7 +1656,7 @@ export class UpdaterModule implements Module {
       return;
     }
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (runtime.running() > 0) return;
+    if (this.#activeWorkCount(runtime) > 0) return;
     if (this.#options.isVoiceIdle) {
       const voiceIdle = await Promise.resolve(this.#options.isVoiceIdle())
         .then(Boolean)
@@ -1670,7 +1675,7 @@ export class UpdaterModule implements Module {
         this.#setState({ kind: "ready", version });
         return;
       }
-      if (runtime.running() > 0) return;
+      if (this.#activeWorkCount(runtime) > 0) return;
       if (!voiceIdle) {
         this.#scheduleIdleInstall(
           version,
@@ -1707,24 +1712,31 @@ export class UpdaterModule implements Module {
     if (this.#state.kind !== "waiting" || this.#state.version !== version) {
       this.#setState({ kind: "waiting", version });
     }
-    const off = this.#ctx.bus.on("runtime.activity", (running) => {
+    const onActivity = (): void => {
       if (
         this.#stopped ||
+        !this.#ctx ||
         this.#state.kind !== "waiting" ||
         this.#state.version !== version
       ) {
         return;
       }
-      if (running > 0) {
+      const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+      if (this.#activeWorkCount(runtime) > 0) {
         this.#clearIdleDebounceTimer();
         return;
       }
       this.#scheduleIdleInstall(version);
-    });
-    this.#waitOff = off;
-    this.#unsubscribe.push(off);
+    };
+    const offActivity = this.#ctx.bus.on("runtime.activity", onActivity);
+    const offModelActivity = this.#ctx.bus.on(
+      "runtime.model_activity",
+      onActivity,
+    );
+    this.#waitOffs.push(offActivity, offModelActivity);
+    this.#unsubscribe.push(offActivity, offModelActivity);
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (runtime.running() === 0) {
+    if (this.#activeWorkCount(runtime) === 0) {
       this.#scheduleIdleInstall(version);
     }
   }
@@ -1750,6 +1762,10 @@ export class UpdaterModule implements Module {
         this.#ctx.log.info("update.auto_install_waiting", {
           version,
           running: runtime.running(),
+          model_invokes:
+            typeof runtime.modelInvokes === "function"
+              ? runtime.modelInvokes()
+              : 0,
           debounce_ms: this.#idleDebounceMs(),
         });
         this.#enterWaiting(version, "auto");
@@ -1908,14 +1924,11 @@ export class UpdaterModule implements Module {
       ) {
         return;
       }
-      if (runtime.running() > 0 || voiceBusy) {
+      const activeWork = this.#activeWorkCount(runtime);
+      if (activeWork > 0 || voiceBusy) {
         if (this.#state.kind === "waiting") {
           this.#waitingSource = "manual";
-          if (
-            runtime.running() === 0 &&
-            voiceBusy &&
-            !this.#idleDebounceTimer
-          ) {
+          if (activeWork === 0 && voiceBusy && !this.#idleDebounceTimer) {
             this.#scheduleIdleInstall(
               version,
               Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
@@ -1924,7 +1937,7 @@ export class UpdaterModule implements Module {
           return;
         }
         this.#enterWaiting(version, "manual");
-        if (runtime.running() === 0 && voiceBusy && !this.#idleDebounceTimer) {
+        if (activeWork === 0 && voiceBusy && !this.#idleDebounceTimer) {
           this.#scheduleIdleInstall(
             version,
             Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
@@ -1949,11 +1962,18 @@ export class UpdaterModule implements Module {
       ...(force ? { forced: true } : {}),
     });
     let interruptedRuns = 0;
-    if (force && runtime.running() > 0 && this.#options.stopTasksBeforeUpdate) {
+    if (
+      force &&
+      this.#activeWorkCount(runtime) > 0 &&
+      this.#options.stopTasksBeforeUpdate
+    ) {
       const runningCount = runtime.running();
+      const modelInvokeCount =
+        typeof runtime.modelInvokes === "function" ? runtime.modelInvokes() : 0;
       this.#ctx.log.info("update.stopping_tasks_for_force_install", {
         version,
         running: runningCount,
+        model_invokes: modelInvokeCount,
         reason: "update_install",
       });
       const stopResult = await this.#options
@@ -2317,6 +2337,10 @@ export class UpdaterModule implements Module {
         ctx.log.info("update.auto_install_waiting", {
           version,
           running: runtime.running(),
+          model_invokes:
+            typeof runtime.modelInvokes === "function"
+              ? runtime.modelInvokes()
+              : 0,
           debounce_ms: this.#idleDebounceMs(),
         });
         this.#enterWaiting(version, "auto");

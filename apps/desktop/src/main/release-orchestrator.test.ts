@@ -2981,4 +2981,88 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("defers auto-apply while runtime.model_activity reports active local model invocations and applies once idle", async () => {
+    const home = await makeTempDir("linger-orch-model-activity-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      autoInstallUpdatesWhenIdle: true,
+    });
+    const bus = new EventBus();
+
+    let running = 1;
+    let modelInvokes = 1;
+    const committed: string[] = [];
+    bus.on("release.committed", (version) => committed.push(version));
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => running + modelInvokes,
+      idleDebounceMs: 35,
+      restartServices: async () => {},
+      buildHealthProbes: () => [{ name: "healthz", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.4.0"));
+      await store.beginPending({
+        appVersion: "0.4.0",
+        releaseFile: "releases/0.4.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("0.4.1", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.4.1");
+      expect(orch.state().kind).toBe("waiting");
+
+      // Tasks drop to 0, but local model inference is still active -> must stay waiting.
+      running = 0;
+      bus.emit("runtime.activity", 0);
+      await new Promise((resolve) => setTimeout(resolve, 55));
+      expect(committed).toEqual([]);
+      expect(orch.state().kind).toBe("waiting");
+
+      // Local model finishes, then another starts inside the debounce window -> cancels timer.
+      modelInvokes = 0;
+      bus.emit("runtime.model_activity", 0);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      modelInvokes = 1;
+      bus.emit("runtime.model_activity", 1);
+      await new Promise((resolve) => setTimeout(resolve, 55));
+      expect(committed).toEqual([]);
+      expect(orch.state().kind).toBe("waiting");
+
+      // Local model finishes and stays idle past debounce window -> applies automatically.
+      modelInvokes = 0;
+      bus.emit("runtime.model_activity", 0);
+      await vi.waitFor(() => {
+        expect(committed).toEqual(["0.4.1"]);
+      });
+      expect((await store.readCurrent())?.appVersion).toBe("0.4.1");
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

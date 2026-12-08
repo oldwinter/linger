@@ -131,7 +131,9 @@ type attemptStopOutcome struct {
 // quota limits pause for quota-reset recovery, while infrastructure, update,
 // restart, and reconnect interruptions pause in waiting state with
 // wake_source="interrupt_recovery" for bounded automatic recovery without
-// waking the Meta. Permanent failures notify the Meta immediately.
+// waking the Meta. Explicitly canceled Runs settle as canceled without waking
+// the Meta and are never auto-resumed; permanent failures notify the Meta
+// immediately.
 func classifyAttemptStop(timedOut bool, runs currentAttemptRuns) (attemptStopOutcome, bool) {
 	return classifyAttemptStopAt(timedOut, runs, time.Now().UTC())
 }
@@ -145,7 +147,7 @@ func classifyAttemptStopAt(timedOut bool, runs currentAttemptRuns, now time.Time
 			failureMessage: "the Run did not finish within its time limit",
 			notifyMeta:     true,
 		}, true
-	case runs.failed && runs.terminalCode == "rate_limited":
+	case runs.failed && !runs.canceled && runs.terminalCode == "rate_limited":
 		resetsAt := parseQuotaResetsAt(runs.quotaResetsAt, now)
 		waitReason := FormatQuotaWaitReason(runs.runtimeType, resetsAt)
 		return attemptStopOutcome{

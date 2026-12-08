@@ -1509,9 +1509,10 @@ describe("WindowManagerModule", () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { value: "linux" });
     try {
-      const { host } = setup({ serverUrl: "http://localhost:3000" });
+      const { host, manager } = setup({ serverUrl: "http://localhost:3000" });
       await host.start();
       const content = contentView().webContents;
+      expect(manager.hasVoiceWindow()).toBe(false);
 
       const makeVoiceChild = () => {
         const childContents = Object.assign(new EventEmitter(), {
@@ -1546,10 +1547,12 @@ describe("WindowManagerModule", () => {
       content.emit("did-create-window", first.child, {
         frameName: "linger-voice-window-1",
       });
+      expect(manager.hasVoiceWindow()).toBe(true);
       const wmCloseEvent = { preventDefault: vi.fn() };
       first.child.emit("close", wmCloseEvent);
       expect(wmCloseEvent.preventDefault).toHaveBeenCalledOnce();
       expect(first.child.destroy).toHaveBeenCalledOnce();
+      expect(manager.hasVoiceWindow()).toBe(false);
       expect(content.send).toHaveBeenCalledTimes(1);
       expect(content.send).toHaveBeenCalledWith(
         IPC.voiceWindowClosed,

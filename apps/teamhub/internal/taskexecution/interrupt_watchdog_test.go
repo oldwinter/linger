@@ -63,11 +63,6 @@ func TestClassifyAttemptInterruptDistinguishesInfraAndPermanentErrors(t *testing
 			runs:       currentAttemptRuns{failed: true, terminalCode: "update_restart", failureMessage: "updating"},
 			wantReason: "update_restart",
 		},
-		{
-			name:       "runtime canceled run while task was still running",
-			runs:       currentAttemptRuns{canceled: true},
-			wantReason: "agent_run_canceled",
-		},
 	}
 	for _, tc := range recoverable {
 		t.Run("recoverable/"+tc.name, func(t *testing.T) {
@@ -110,6 +105,18 @@ func TestClassifyAttemptInterruptDistinguishesInfraAndPermanentErrors(t *testing
 			runs: currentAttemptRuns{failed: true, failureMessage: "provider quota exceeded"},
 		},
 		{
+			name: "explicitly canceled run (quit and stop tasks / stop all computer use / manual cancel)",
+			runs: currentAttemptRuns{canceled: true},
+		},
+		{
+			name: "canceled run paired with process_interrupted failure",
+			runs: currentAttemptRuns{canceled: true, failed: true, terminalCode: "interrupted", failureMessage: "process_interrupted"},
+		},
+		{
+			name: "canceled run paired with agent_moved failure",
+			runs: currentAttemptRuns{canceled: true, failed: true, terminalCode: "agent_moved", failureMessage: "The Agent no longer runs on this Computer"},
+		},
+		{
 			name: "succeeded turn",
 			runs: currentAttemptRuns{allTerminal: true, allSucceeded: true},
 		},
@@ -148,6 +155,36 @@ func TestCountConsecutiveAutoInterruptResumesAndEligibilityGuards(t *testing.T) 
 	}
 	if _, ok := IsLatestFactAutoResumeEligible(userCausedInterruptFacts); ok {
 		t.Fatal("actor-caused pause must not be auto-resumed")
+	}
+
+	canceledReasonPayload, _ := json.Marshal(map[string]any{
+		"auto_resume_eligible": true,
+		"interrupt_reason":     "agent_run_canceled",
+		"resume_after":         "2026-12-08T00:01:00Z",
+	})
+	if _, ok := IsLatestFactAutoResumeEligible([]InterruptFactRecord{
+		{ExecutionStatus: "running"},
+		{ExecutionStatus: "idle", ReasonCode: InterruptStopReasonCode, Payload: canceledReasonPayload},
+	}); ok {
+		t.Fatal("agent_run_canceled interrupt payload must never be eligible for auto-resume")
+	}
+	canceledCodePayload, _ := json.Marshal(map[string]any{
+		"auto_resume_eligible":    true,
+		"interrupt_reason":        "process_interrupted",
+		"interrupt_terminal_code": "agent_run_canceled",
+		"resume_after":            "2026-12-08T00:01:00Z",
+	})
+	if _, ok := IsLatestFactAutoResumeEligible([]InterruptFactRecord{
+		{ExecutionStatus: "running"},
+		{ExecutionStatus: "idle", ReasonCode: InterruptStopReasonCode, Payload: canceledCodePayload},
+	}); ok {
+		t.Fatal("interrupt payload with agent_run_canceled terminal code must never be eligible for auto-resume")
+	}
+	if _, _, ok := ResolveInterruptResumeAfter(InterruptedTaskCandidate{
+		TaskID:                     "task_legacy_canceled",
+		LatestInterruptFactPayload: canceledReasonPayload,
+	}, DefaultInterruptRecoveryGrace); ok {
+		t.Fatal("watchdog must treat legacy agent_run_canceled payloads as ineligible")
 	}
 
 	streakFacts := []InterruptFactRecord{
@@ -330,6 +367,19 @@ func TestInterruptedTaskWatchdogResumesWhenComputerOnlineAndHonorsGrace(t *testi
 					Generation:                 1,
 					ComputerID:                 "comp_1",
 					ComputerStatus:             "online",
+					LatestInterruptFactPayload: makeInterruptFactPayload(t, "process_interrupted", true, base),
+				},
+			},
+			"task_legacy_canceled": {
+				status:   "waiting",
+				revision: 3,
+				candidate: InterruptedTaskCandidate{
+					TaskID:                     "task_legacy_canceled",
+					TenantID:                   "tenant_1",
+					Title:                      "Legacy Canceled Task",
+					Generation:                 1,
+					ComputerID:                 "comp_1",
+					ComputerStatus:             "online",
 					LatestInterruptFactPayload: makeInterruptFactPayload(t, "agent_run_canceled", true, base),
 				},
 			},
@@ -385,6 +435,12 @@ func TestInterruptedTaskWatchdogResumesWhenComputerOnlineAndHonorsGrace(t *testi
 	if st.tasks["task_stopped"].status != "waiting" || st.tasks["task_stopped"].resumesDone != 0 {
 		t.Fatalf("explicitly stopped task was modified: %+v", st.tasks["task_stopped"])
 	}
+	if st.tasks["task_legacy_canceled"].status != "waiting" || st.tasks["task_legacy_canceled"].resumesDone != 0 {
+		t.Fatalf("legacy agent_run_canceled task must never be resumed: %+v", st.tasks["task_legacy_canceled"])
+	}
+	if stats.Skipped != 1 {
+		t.Fatalf("due sweep stats=%+v, want Skipped=1 for legacy agent_run_canceled task", stats)
+	}
 }
 
 func TestInterruptedTaskWatchdogCircuitBreakerAtMaxThreeResumes(t *testing.T) {
@@ -403,7 +459,7 @@ func TestInterruptedTaskWatchdogCircuitBreakerAtMaxThreeResumes(t *testing.T) {
 					Generation:                 1,
 					ComputerID:                 "comp_1",
 					ComputerStatus:             "online",
-					LatestInterruptFactPayload: makeInterruptFactPayload(t, "agent_run_canceled", true, base),
+					LatestInterruptFactPayload: makeInterruptFactPayload(t, "agent_moved", true, base),
 				},
 			},
 		},

@@ -137,7 +137,7 @@ func ResolveInterruptResumeAfter(candidate InterruptedTaskCandidate, grace time.
 		var payload interruptFactPayloadView
 		if json.Unmarshal(candidate.LatestInterruptFactPayload, &payload) == nil {
 			reason = strings.TrimSpace(payload.InterruptReason)
-			if !payload.AutoResumeEligible {
+			if !payload.AutoResumeEligible || isExplicitCancelInterruptPayload(payload) {
 				return time.Time{}, reason, false
 			}
 			if ts, ok := parseRFC3339Optional(payload.ResumeAfter); ok {
