@@ -5,6 +5,7 @@ import {
   constants as fsConstants,
   createReadStream,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -12,6 +13,7 @@ import {
   realpathSync,
   renameSync,
   statSync,
+  type Stats,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -86,6 +88,9 @@ export type SpawnDaemon = (
 
 export interface AttachDesktopSocketOptions {
   readonly connectTimeoutMs?: number;
+  readonly features?: readonly string[];
+  readonly expectedUid?: number;
+  readonly stopGraceMs?: number;
 }
 export type AttachDesktopSocket = (
   socketPath: string,
@@ -227,40 +232,171 @@ export const DAEMON_HOST_RESTART_SHUTDOWN_REASON = "host_restart";
 export const DAEMON_BINARY_ROTATION_SHUTDOWN_REASON = "desktop_binary_rotation";
 
 export const DESKTOP_BRIDGE_SOCKET_NAME = "desktop-bridge.sock";
+export const DESKTOP_BRIDGE_TOKEN_NAME = "desktop-bridge.token";
+const DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES = 100;
+const DESKTOP_BRIDGE_FALLBACK_DIR_PREFIX = "lx-db-";
+const DESKTOP_BRIDGE_HOME_DIR_PREFIX = ".lx-db-";
+const DESKTOP_BRIDGE_DIGEST_HEX_LEN = 16;
+const DESKTOP_BRIDGE_TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 export const ATTACH_CONNECT_TIMEOUT_MS = 1_500;
 export const ATTACH_STATUS_TIMEOUT_MS = 2_000;
 export const SPAWN_SOCKET_CONNECT_TIMEOUT_MS = 15_000;
+const SPAWN_SOCKET_MAX_RECONNECT_ATTEMPTS = 5;
+const SPAWN_SOCKET_RECONNECT_BASE_DELAY_MS = 100;
 export const DETACH_FLUSH_TIMEOUT_MS = 300;
 const DETACHED_LOG_MAX_BYTES = 10 * 1024 * 1024;
 const DETACHED_LOG_MAX_ROTATIONS = 3;
 
+export interface DesktopBridgeSocketPathOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly uid?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly tmpDir?: string;
+}
+
+export function desktopBridgeTokenPath(socketPath: string): string {
+  return path.join(
+    path.dirname(path.resolve(socketPath)),
+    DESKTOP_BRIDGE_TOKEN_NAME,
+  );
+}
+
+function defaultEffectiveUid(): number {
+  return process.geteuid?.() ?? process.getuid?.() ?? 0;
+}
+
+function hasControlChars(value: string): boolean {
+  return value.includes("\0") || value.includes("\r") || value.includes("\n");
+}
+
+function validatePrivateOwnedBaseDir(
+  rawDir: string | undefined,
+  expectedUid: number,
+  requireOwnerOnly: boolean,
+): string | undefined {
+  if (!rawDir || hasControlChars(rawDir) || !path.isAbsolute(rawDir)) {
+    return undefined;
+  }
+  const cleaned = path.resolve(rawDir);
+  if (cleaned === path.dirname(cleaned)) return undefined;
+  let info: Stats;
+  try {
+    info = lstatSync(cleaned);
+  } catch {
+    return undefined;
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) return undefined;
+  if (info.uid !== expectedUid) return undefined;
+  const mask = requireOwnerOnly ? 0o077 : 0o022;
+  if ((info.mode & mask) !== 0) return undefined;
+  return cleaned;
+}
+
+function validateSafeFallbackTmpRoot(
+  rawTmp: string | undefined,
+  expectedUid: number,
+): string | undefined {
+  if (!rawTmp || hasControlChars(rawTmp) || !path.isAbsolute(rawTmp)) {
+    return undefined;
+  }
+  const cleaned = path.resolve(rawTmp);
+  if (cleaned === path.dirname(cleaned)) return undefined;
+  let info: Stats;
+  try {
+    info = statSync(cleaned);
+  } catch {
+    return undefined;
+  }
+  if (!info.isDirectory()) return undefined;
+  const ownerPrivate = info.uid === expectedUid && (info.mode & 0o077) === 0;
+  const stickyDir = (info.mode & 0o1000) !== 0;
+  if (!ownerPrivate && !stickyDir) return undefined;
+  return cleaned;
+}
+
+function isReusablePrivateSubdir(dir: string, expectedUid: number): boolean {
+  let info: Stats;
+  try {
+    info = lstatSync(dir);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) return false;
+  if (info.uid !== expectedUid) return false;
+  return (info.mode & 0o077) === 0;
+}
+
 // Computes the private Unix domain socket path for Desktop <-> Daemon control.
-// Uses `<stateDir>/desktop-bridge.sock` when within the 100-byte sun_path
-// budget, falling back to a deterministic per-UID `/tmp` path otherwise.
+// Mirrors Go's desktopBridgeSocketPath() priority chain and digest format:
+// 1. <stateDir>/desktop-bridge.sock when within the 100-byte sun_path budget
+// 2. $XDG_RUNTIME_DIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
+// 3. $TMPDIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
+// 4. $HOME/.lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, non-group/world-writable)
+// 5. Last-resort sticky/private tmpDir/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock
+//    when the subdirectory either does not exist or is an owned 0700 non-symlink directory.
 export function desktopBridgeSocketPath(
   stateDirectory: string,
-  options?: {
-    readonly platform?: NodeJS.Platform;
-    readonly uid?: number;
-    readonly tmpDir?: string;
-  },
+  options?: DesktopBridgeSocketPathOptions,
 ): string | undefined {
   const platform = options?.platform ?? process.platform;
   if (platform === "win32") return undefined;
   const absolute = path.resolve(stateDirectory);
   const colocated = path.join(absolute, DESKTOP_BRIDGE_SOCKET_NAME);
-  if (Buffer.byteLength(colocated) <= 100) return colocated;
+  if (Buffer.byteLength(colocated) <= DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES) {
+    return colocated;
+  }
+  const uid = options?.uid ?? defaultEffectiveUid();
+  if (!Number.isInteger(uid) || uid < 0) return undefined;
+  const env = options?.env ?? process.env;
   const digest = createHash("sha256")
     .update(absolute)
     .digest("hex")
-    .slice(0, 24);
-  const uid = options?.uid ?? process.getuid?.() ?? 0;
-  const tmpRoot = options?.tmpDir ?? "/tmp";
-  return path.join(
-    tmpRoot,
-    `lx-db-${String(uid)}-${digest}`,
-    DESKTOP_BRIDGE_SOCKET_NAME,
-  );
+    .slice(0, DESKTOP_BRIDGE_DIGEST_HEX_LEN);
+  const subDir = `${DESKTOP_BRIDGE_FALLBACK_DIR_PREFIX}${String(uid)}-${digest}`;
+  const homeSubDir = `${DESKTOP_BRIDGE_HOME_DIR_PREFIX}${String(uid)}-${digest}`;
+
+  const xdgDir = validatePrivateOwnedBaseDir(env.XDG_RUNTIME_DIR, uid, true);
+  if (xdgDir) {
+    const candidate = path.join(xdgDir, subDir, DESKTOP_BRIDGE_SOCKET_NAME);
+    if (Buffer.byteLength(candidate) <= DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES) {
+      return candidate;
+    }
+  }
+  const privateTmpDir = validatePrivateOwnedBaseDir(env.TMPDIR, uid, true);
+  if (privateTmpDir) {
+    const candidate = path.join(
+      privateTmpDir,
+      subDir,
+      DESKTOP_BRIDGE_SOCKET_NAME,
+    );
+    if (Buffer.byteLength(candidate) <= DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES) {
+      return candidate;
+    }
+  }
+  const homeDir = validatePrivateOwnedBaseDir(env.HOME, uid, false);
+  if (homeDir) {
+    const candidate = path.join(
+      homeDir,
+      homeSubDir,
+      DESKTOP_BRIDGE_SOCKET_NAME,
+    );
+    if (Buffer.byteLength(candidate) <= DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES) {
+      return candidate;
+    }
+  }
+
+  const tmpRoot = validateSafeFallbackTmpRoot(options?.tmpDir ?? "/tmp", uid);
+  if (tmpRoot) {
+    const candidateParent = path.join(tmpRoot, subDir);
+    const candidate = path.join(candidateParent, DESKTOP_BRIDGE_SOCKET_NAME);
+    if (
+      Buffer.byteLength(candidate) <= DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES &&
+      isReusablePrivateSubdir(candidateParent, uid)
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
 }
 
 interface ParsedDaemonStatus {
@@ -296,7 +432,9 @@ function parseStatusFrame(line: string): ParsedDaemonStatus | undefined {
       ...(parsed.computer_use_apps !== undefined
         ? { computer_use_apps: parsed.computer_use_apps }
         : {}),
-      ...(typeof parsed.pid === "number" && Number.isFinite(parsed.pid)
+      ...(typeof parsed.pid === "number" &&
+      Number.isFinite(parsed.pid) &&
+      Math.trunc(parsed.pid) > 1
         ? { pid: Math.trunc(parsed.pid) }
         : {}),
       ...(typeof parsed.executable_path === "string"
@@ -341,24 +479,166 @@ async function computeFileSha256(
   });
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+function isSafeExecutablePath(
+  filePath: string | undefined,
+): filePath is string {
+  if (typeof filePath !== "string") return false;
+  if (
+    filePath.length === 0 ||
+    filePath.length > 4096 ||
+    hasControlChars(filePath)
+  ) {
+    return false;
+  }
+  if (!path.isAbsolute(filePath)) return false;
+  return !filePath.split(/[\\/]/).includes("..");
+}
+
+function isSafeKillableChildPid(pid: number | undefined): pid is number {
+  return (
+    typeof pid === "number" &&
+    Number.isInteger(pid) &&
+    pid > 1 &&
+    pid !== process.pid
+  );
+}
+
+export type PrivateSocketValidation =
+  | { readonly ok: true; readonly parentDir: string }
+  | { readonly ok: false; readonly reason: string; readonly code?: string };
+
+export function validatePrivateSocketPath(
+  socketPath: string,
+  expectedUid = defaultEffectiveUid(),
+): PrivateSocketValidation {
+  if (!socketPath || hasControlChars(socketPath)) {
+    return { ok: false, reason: "invalid socket path" };
+  }
+  const resolvedSocket = path.resolve(socketPath);
+  const parentDir = path.dirname(resolvedSocket);
+  let parentInfo: Stats;
   try {
-    process.kill(pid, 0);
-    return true;
+    parentInfo = lstatSync(parentDir);
   } catch (error) {
-    return (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === "EPERM"
-    );
+    const code = (error as NodeJS.ErrnoException).code;
+    return {
+      ok: false,
+      reason: "socket parent directory inaccessible",
+      ...(code ? { code } : {}),
+    };
+  }
+  if (parentInfo.isSymbolicLink()) {
+    return {
+      ok: false,
+      reason: "socket parent directory must not be a symlink",
+    };
+  }
+  if (!parentInfo.isDirectory()) {
+    return { ok: false, reason: "socket parent path is not a directory" };
+  }
+  if (parentInfo.uid !== expectedUid) {
+    return {
+      ok: false,
+      reason: "socket parent directory is not owned by current user",
+    };
+  }
+  if ((parentInfo.mode & 0o077) !== 0) {
+    return {
+      ok: false,
+      reason: "socket parent directory permissions are too broad",
+    };
+  }
+
+  let sockInfo: Stats;
+  try {
+    sockInfo = lstatSync(resolvedSocket);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return {
+      ok: false,
+      reason: "socket inaccessible",
+      ...(code ? { code } : {}),
+    };
+  }
+  if (sockInfo.isSymbolicLink()) {
+    return { ok: false, reason: "socket path must not be a symlink" };
+  }
+  if (!sockInfo.isSocket()) {
+    return { ok: false, reason: "socket path is not a Unix domain socket" };
+  }
+  if (sockInfo.uid !== expectedUid) {
+    return { ok: false, reason: "socket is not owned by current user" };
+  }
+  if ((sockInfo.mode & 0o077) !== 0) {
+    return { ok: false, reason: "socket permissions are too broad" };
+  }
+  return { ok: true, parentDir };
+}
+
+export function readDesktopBridgeToken(
+  tokenPath: string,
+  expectedUid = defaultEffectiveUid(),
+): string | undefined {
+  if (!tokenPath || hasControlChars(tokenPath)) return undefined;
+  const resolvedToken = path.resolve(tokenPath);
+  const parentDir = path.dirname(resolvedToken);
+  try {
+    const parentInfo = lstatSync(parentDir);
+    if (
+      parentInfo.isSymbolicLink() ||
+      !parentInfo.isDirectory() ||
+      parentInfo.uid !== expectedUid ||
+      (parentInfo.mode & 0o077) !== 0
+    ) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+
+  let fd: number | undefined;
+  try {
+    const flags =
+      fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(resolvedToken, flags);
+    const info = fstatSync(fd);
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.uid !== expectedUid ||
+      (info.mode & 0o077) !== 0 ||
+      info.size <= 0 ||
+      info.size > 4096
+    ) {
+      return undefined;
+    }
+    const buf = Buffer.alloc(info.size);
+    const bytesRead = readSync(fd, buf, 0, info.size, 0);
+    if (bytesRead <= 0) return undefined;
+    const token = buf.subarray(0, bytesRead).toString("utf8").trim();
+    if (!DESKTOP_BRIDGE_TOKEN_PATTERN.test(token)) return undefined;
+    return token;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
-async function waitForPidExit(pid: number, timeoutMs: number): Promise<void> {
+async function waitForSocketRemoval(
+  socketPath: string,
+  timeoutMs: number,
+): Promise<void> {
   const deadline = Date.now() + Math.max(0, timeoutMs);
-  while (isProcessAlive(pid) && Date.now() < deadline) {
+  while (Date.now() < deadline) {
+    try {
+      lstatSync(socketPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      return;
+    }
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, 25);
       timer.unref?.();
@@ -366,10 +646,13 @@ async function waitForPidExit(pid: number, timeoutMs: number): Promise<void> {
   }
 }
 
-function removeStaleSocketQuietly(socketPath: string): void {
+function removeStaleSocketQuietly(
+  socketPath: string,
+  expectedUid = defaultEffectiveUid(),
+): void {
+  if (!validatePrivateSocketPath(socketPath, expectedUid).ok) return;
   try {
-    const info = lstatSync(socketPath);
-    if (info.isSocket()) unlinkSync(socketPath);
+    unlinkSync(socketPath);
   } catch {
     // Already removed or inaccessible.
   }
@@ -410,20 +693,25 @@ function flushDetachAndClose(socket: Socket): Promise<void> {
 }
 
 // Connects to an already-running Daemon's private Unix control socket.
-// Cleans up a confirmed stale socket (ECONNREFUSED) and returns undefined
-// whenever no healthy Daemon is listening.
+// Strictly validates parent directory and socket ownership/permissions and
+// authenticates with the 0600 handshake token file before returning a handle.
+// Cleans up a verified stale socket (ECONNREFUSED) and returns undefined
+// whenever no healthy authorized Daemon is listening.
 export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
   socketPath,
   options,
 ) => {
-  if (!existsSync(socketPath)) return undefined;
-  try {
-    const info = lstatSync(socketPath);
-    if (!info.isSocket()) return undefined;
-  } catch {
-    return undefined;
-  }
+  const expectedUid = options?.expectedUid ?? defaultEffectiveUid();
+  if (!validatePrivateSocketPath(socketPath, expectedUid).ok) return undefined;
+  const authToken = readDesktopBridgeToken(
+    desktopBridgeTokenPath(socketPath),
+    expectedUid,
+  );
+  if (!authToken) return undefined;
+
   const timeoutMs = options?.connectTimeoutMs ?? ATTACH_CONNECT_TIMEOUT_MS;
+  const stopGraceMs = options?.stopGraceMs ?? STOP_GRACE_MS;
+  const features = options?.features ? [...options.features] : [];
   const socket = await new Promise<Socket | undefined>((resolve) => {
     let settled = false;
     const conn = createConnection(socketPath);
@@ -438,7 +726,9 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
     const onConnect = (): void => finish(conn);
     const onError = (error: NodeJS.ErrnoException): void => {
       conn.destroy();
-      if (error.code === "ECONNREFUSED") removeStaleSocketQuietly(socketPath);
+      if (error.code === "ECONNREFUSED") {
+        removeStaleSocketQuietly(socketPath, expectedUid);
+      }
       finish(undefined);
     };
     const timer = setTimeout(() => {
@@ -458,7 +748,6 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
   let stopping = false;
   let shutdownSent = false;
   let exited: { code: number | null; reason?: string } | undefined;
-  let daemonPid: number | undefined;
 
   const notifyExit = (code: number | null, reason?: string): void => {
     if (exited || detached) return;
@@ -472,8 +761,6 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
   rl.on("line", (line) => {
     if (detached) return;
     if (line.startsWith("{")) {
-      const status = parseStatusFrame(line);
-      if (status?.pid && status.pid > 0) daemonPid = status.pid;
       if (lines.length === 0) queuedLines.push(line);
       else for (const listener of [...lines]) listener(line);
     }
@@ -482,17 +769,18 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
     rl.close();
     if (detached) return;
     if (stopping) {
-      if (daemonPid && isProcessAlive(daemonPid)) {
-        void waitForPidExit(daemonPid, STOP_GRACE_MS).finally(() =>
-          notifyExit(0),
-        );
-      } else {
-        notifyExit(0);
-      }
+      void waitForSocketRemoval(socketPath, stopGraceMs).finally(() =>
+        notifyExit(0),
+      );
       return;
     }
     notifyExit(null, "desktop bridge socket closed");
   });
+
+  // Authenticate immediately on connect before the Daemon promotes this peer.
+  socket.write(
+    `${JSON.stringify({ type: "hello", auth_token: authToken, features })}\n`,
+  );
 
   return {
     mode: "socket",
@@ -524,31 +812,22 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
         socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
       }
       if (socket.destroyed) {
-        if (daemonPid && isProcessAlive(daemonPid)) {
-          void waitForPidExit(daemonPid, STOP_GRACE_MS).finally(() =>
-            notifyExit(0),
-          );
-        } else {
-          notifyExit(0);
-        }
+        void waitForSocketRemoval(socketPath, stopGraceMs).finally(() =>
+          notifyExit(0),
+        );
       }
     },
     kill: () => {
+      // Never send OS signals to a self-reported PID learned from an attached
+      // socket; request shutdown over the authenticated channel and close it.
       if (detached) return;
       stopping = true;
+      if (!shutdownSent && !socket.destroyed && socket.writable) {
+        shutdownSent = true;
+        socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
+      }
       rl.close();
       if (!socket.destroyed) socket.destroy();
-      if (daemonPid && daemonPid > 0) {
-        try {
-          process.kill(-daemonPid, "SIGKILL");
-        } catch {
-          try {
-            process.kill(daemonPid, "SIGKILL");
-          } catch {
-            // Already exited.
-          }
-        }
-      }
       notifyExit(null);
     },
     detach: async () => {
@@ -1150,18 +1429,23 @@ export class ComputerDaemonModule implements Module {
   async #isAttachedBinaryOutdated(
     status: ParsedDaemonStatus,
   ): Promise<boolean> {
-    if (
-      status.app_version &&
-      this.#expectedAppVersion &&
-      status.app_version !== this.#expectedAppVersion
-    ) {
-      return true;
+    if (this.#expectedAppVersion) {
+      const reportedVersion = status.app_version?.trim() ?? "";
+      if (!reportedVersion || reportedVersion !== this.#expectedAppVersion) {
+        return true;
+      }
     }
-    if (status.binary_sha256) {
-      const expectedSha = await this.#resolveExpectedBinarySha256();
-      if (expectedSha && status.binary_sha256 !== expectedSha) return true;
+    const expectedSha = await this.#resolveExpectedBinarySha256();
+    if (expectedSha) {
+      const reportedSha = status.binary_sha256?.trim().toLowerCase() ?? "";
+      if (!reportedSha || reportedSha !== expectedSha.trim().toLowerCase()) {
+        return true;
+      }
     }
-    if (status.executable_path && this.#expectedDaemonExecutable) {
+    if (this.#expectedDaemonExecutable) {
+      if (!isSafeExecutablePath(status.executable_path)) {
+        return true;
+      }
       if (
         canonicalPath(status.executable_path) !==
         canonicalPath(this.#expectedDaemonExecutable)
@@ -1184,7 +1468,9 @@ export class ComputerDaemonModule implements Module {
     const attach = this.#options.attachSocket ?? attachDesktopBridgeSocket;
     let attached: DaemonChild | undefined;
     try {
-      attached = await attach(socketPath);
+      attached = await attach(socketPath, {
+        features: this.#options.permissions ? DAEMON_FEATURES : [],
+      });
     } catch (error) {
       this.#ctx?.log.warn("computer_daemon.attach_failed", {
         error: String(error),
@@ -1236,7 +1522,7 @@ export class ComputerDaemonModule implements Module {
     attached.onExit(() => {
       if (!settledFirst) finishFirst(undefined);
     });
-    if (this.#options.permissions) {
+    if (this.#options.permissions && this.#options.attachSocket) {
       this.#send(attached, { type: "hello", features: DAEMON_FEATURES });
     }
 
@@ -1256,9 +1542,20 @@ export class ComputerDaemonModule implements Module {
       await attached.detach?.();
       return { outcome: "fallback" };
     }
-    if (firstStatus.computer_id && firstStatus.computer_id !== computerId) {
+    const reportedComputerId = firstStatus.computer_id?.trim() ?? "";
+    if (!reportedComputerId) {
+      this.#ctx?.log.warn("computer_daemon.attach_missing_computer_id", {
+        expected_computer_id: computerId,
+      });
+      await attached.detach?.();
+      if (this.#stopping || generation !== this.#launchGeneration) {
+        return { outcome: "aborted" };
+      }
+      return { outcome: "fallback" };
+    }
+    if (reportedComputerId !== computerId) {
       this.#ctx?.log.info("computer_daemon.attach_computer_mismatch", {
-        daemon_computer_id: firstStatus.computer_id,
+        daemon_computer_id: reportedComputerId,
         expected_computer_id: computerId,
       });
       await this.#terminateHandle(attached, "computer_changed");
@@ -1728,6 +2025,14 @@ export interface SpawnDaemonOptions extends RotatingLogStreamOptions {
   readonly platform?: NodeJS.Platform;
   // Child process spawner override for unit tests; defaults to node:child_process.spawn.
   readonly spawnProcess?: typeof spawn;
+  // Bounds initial detached socket connection polling; defaults to SPAWN_SOCKET_CONNECT_TIMEOUT_MS.
+  readonly connectTimeoutMs?: number;
+  // Bounds automatic reconnect attempts after an unexpected socket close.
+  readonly maxReconnectAttempts?: number;
+  // Initial exponential backoff delay between automatic socket reconnect attempts.
+  readonly reconnectBaseDelayMs?: number;
+  // Expected UID override for socket/token ownership validation in unit tests.
+  readonly expectedUid?: number;
 }
 
 function windowsSystemRoot(
@@ -1768,8 +2073,14 @@ function readDetachedLogReason(
 ): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(logFile, fsConstants.O_RDONLY);
-    const size = statSync(logFile).size;
+    const flags =
+      fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(logFile, flags);
+    const info = fstatSync(fd);
+    if (!info.isFile()) return undefined;
+    const size = info.size;
     if (size <= startOffset) return undefined;
     const maxRead = 64 * 1024;
     const readFrom = Math.max(startOffset, size - maxRead);
@@ -1805,24 +2116,33 @@ function spawnDetachedSocketDaemon(
   logOptions?: SpawnDaemonOptions,
 ): DaemonChild {
   const spawnProcess = logOptions?.spawnProcess ?? spawn;
+  const expectedUid = logOptions?.expectedUid ?? defaultEffectiveUid();
+  const connectTimeoutMs =
+    logOptions?.connectTimeoutMs ?? SPAWN_SOCKET_CONNECT_TIMEOUT_MS;
+  const maxReconnectAttempts =
+    logOptions?.maxReconnectAttempts ?? SPAWN_SOCKET_MAX_RECONNECT_ATTEMPTS;
+  const reconnectBaseDelayMs =
+    logOptions?.reconnectBaseDelayMs ?? SPAWN_SOCKET_RECONNECT_BASE_DELAY_MS;
+  const tokenPath = desktopBridgeTokenPath(desktopSocket);
+
   mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
   rotateDetachedLogIfNeeded(
     logFile,
     logOptions?.maxFileBytes,
     logOptions?.maxRotations,
   );
-  let logOffset = 0;
-  try {
-    logOffset = statSync(logFile).size;
-  } catch {
-    logOffset = 0;
-  }
   const openFlags =
     fsConstants.O_WRONLY |
     fsConstants.O_CREAT |
     fsConstants.O_APPEND |
     (fsConstants.O_NOFOLLOW ?? 0);
   const logFd = openSync(logFile, openFlags, 0o600);
+  let logOffset = 0;
+  try {
+    logOffset = fstatSync(logFd).size;
+  } catch {
+    logOffset = 0;
+  }
   let child: ReturnType<typeof spawn>;
   try {
     child = spawnProcess(
@@ -1845,6 +2165,7 @@ function spawnDetachedSocketDaemon(
   const queuedLines: string[] = [];
   const exits: ((code: number | null, reason?: string) => void)[] = [];
   const pendingWrites: string[] = [];
+  let helloFeatures: string[] = [];
   let socket: Socket | undefined;
   let rl: ReturnType<typeof createInterface> | undefined;
   let connectTimer: NodeJS.Timeout | undefined;
@@ -1852,6 +2173,8 @@ function spawnDetachedSocketDaemon(
   let detached = false;
   let stopping = false;
   let shutdownSent = false;
+  let hasConnected = false;
+  let reconnectAttempts = 0;
   let exited: { code: number | null; reason?: string } | undefined;
   let spawnError: string | undefined;
 
@@ -1891,10 +2214,56 @@ function spawnDetachedSocketDaemon(
   child.once("error", onChildError);
   child.once("exit", onChildExit);
 
-  const connectDeadline = Date.now() + SPAWN_SOCKET_CONNECT_TIMEOUT_MS;
+  const connectDeadline = Date.now() + connectTimeoutMs;
+
+  const scheduleNextConnect = (delayMs: number): void => {
+    if (detached || exited || connectTimer !== undefined) return;
+    connectTimer = setTimeout(() => {
+      connectTimer = undefined;
+      attemptConnect();
+    }, delayMs);
+    connectTimer.unref?.();
+  };
+
+  const handleReconnectOrFail = (reason: string): void => {
+    if (detached || exited || stopping) return;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      notifyExit(child.exitCode, reason);
+      return;
+    }
+    if (!hasConnected) {
+      if (Date.now() > connectDeadline) {
+        notifyExit(null, "desktop bridge socket connect timeout");
+        return;
+      }
+      scheduleNextConnect(50);
+      return;
+    }
+    reconnectAttempts += 1;
+    if (reconnectAttempts > maxReconnectAttempts) {
+      notifyExit(null, reason);
+      return;
+    }
+    const backoffMs =
+      reconnectBaseDelayMs * 2 ** Math.max(0, reconnectAttempts - 1);
+    scheduleNextConnect(backoffMs);
+  };
+
   const attemptConnect = (): void => {
     if (detached || exited) return;
-    if (Date.now() > connectDeadline) return;
+    if (!hasConnected && Date.now() > connectDeadline) {
+      if (!stopping) notifyExit(null, "desktop bridge socket connect timeout");
+      return;
+    }
+    if (!validatePrivateSocketPath(desktopSocket, expectedUid).ok) {
+      handleReconnectOrFail("desktop bridge socket unavailable");
+      return;
+    }
+    const authToken = readDesktopBridgeToken(tokenPath, expectedUid);
+    if (!authToken) {
+      handleReconnectOrFail("desktop bridge auth token unavailable");
+      return;
+    }
     const conn = createConnection(desktopSocket);
     let settled = false;
     conn.once("connect", () => {
@@ -1914,6 +2283,10 @@ function spawnDetachedSocketDaemon(
       rl.on("line", (line) => {
         if (detached || exited) return;
         if (line.startsWith("{")) {
+          if (parseStatusFrame(line)) {
+            hasConnected = true;
+            reconnectAttempts = 0;
+          }
           if (lines.length === 0) queuedLines.push(line);
           else for (const listener of [...lines]) listener(line);
         }
@@ -1921,8 +2294,20 @@ function spawnDetachedSocketDaemon(
       conn.once("close", () => {
         rl?.close();
         rl = undefined;
-        if (socket === conn) socket = undefined;
+        const wasCurrent = socket === conn;
+        if (wasCurrent) socket = undefined;
+        if (detached || stopping || exited || !wasCurrent) return;
+        handleReconnectOrFail("desktop bridge socket closed");
       });
+      if (conn.writable) {
+        conn.write(
+          `${JSON.stringify({
+            type: "hello",
+            auth_token: authToken,
+            features: helloFeatures,
+          })}\n`,
+        );
+      }
       for (const queued of pendingWrites.splice(0)) {
         if (conn.writable) conn.write(`${queued}\n`);
       }
@@ -1936,11 +2321,7 @@ function spawnDetachedSocketDaemon(
       settled = true;
       conn.destroy();
       if (detached || exited) return;
-      connectTimer = setTimeout(() => {
-        connectTimer = undefined;
-        attemptConnect();
-      }, 50);
-      connectTimer.unref?.();
+      handleReconnectOrFail("desktop bridge socket closed");
     });
   };
   attemptConnect();
@@ -1959,15 +2340,27 @@ function spawnDetachedSocketDaemon(
     },
     write: (line) => {
       if (detached || exited) return;
+      let isHello = false;
       try {
-        const parsed = JSON.parse(line) as { type?: unknown };
+        const parsed = JSON.parse(line) as {
+          type?: unknown;
+          features?: unknown;
+        };
         if (parsed.type === "shutdown") shutdownSent = true;
+        if (parsed.type === "hello") {
+          isHello = true;
+          if (Array.isArray(parsed.features)) {
+            helloFeatures = parsed.features.filter(
+              (feature): feature is string => typeof feature === "string",
+            );
+          }
+        }
       } catch {
         // Forward non-JSON line as-is.
       }
       if (socket && !socket.destroyed && socket.writable) {
         socket.write(`${line}\n`);
-      } else {
+      } else if (!isHello) {
         pendingWrites.push(line);
       }
     },
@@ -1991,7 +2384,8 @@ function spawnDetachedSocketDaemon(
         preConnectStopTimer = undefined;
         if (detached || exited || socket) return;
         try {
-          if (child.pid) process.kill(-child.pid, "SIGTERM");
+          if (isSafeKillableChildPid(child.pid))
+            process.kill(-child.pid, "SIGTERM");
           else child.kill("SIGTERM");
         } catch {
           try {
@@ -2009,7 +2403,8 @@ function spawnDetachedSocketDaemon(
       rl?.close();
       if (socket && !socket.destroyed) socket.destroy();
       try {
-        if (child.pid) process.kill(-child.pid, "SIGKILL");
+        if (isSafeKillableChildPid(child.pid))
+          process.kill(-child.pid, "SIGKILL");
         else child.kill("SIGKILL");
       } catch {
         try {
@@ -2211,7 +2606,7 @@ export const spawnDaemon =
           return;
         }
         try {
-          if (child.pid) {
+          if (isSafeKillableChildPid(child.pid)) {
             process.kill(-child.pid, "SIGKILL");
           } else {
             child.kill("SIGKILL");
