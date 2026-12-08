@@ -172,8 +172,23 @@ func TestMailCanvasCardRenderAndActions(t *testing.T) {
 	}
 	tt.Click("Send Email")
 	tt.Frame()
+	if sent {
+		t.Fatal("expected first Send Email tap to arm confirmation before dispatching external email")
+	}
+	if !tt.HasText("Confirm Send") || !tt.HasText("Cancel") {
+		t.Fatalf("expected MailCanvas confirmation step, texts=%v", tt.Texts())
+	}
+	tt.Click("Cancel")
+	tt.Frame()
+	if sent || tt.HasText("Confirm Send") {
+		t.Fatalf("expected Cancel to disarm mail confirmation cleanly, sent=%v texts=%v", sent, tt.Texts())
+	}
+	tt.Click("Send Email")
+	tt.Frame()
+	tt.Click("Confirm Send")
+	tt.Frame()
 	if !sent {
-		t.Fatal("expected Send Email click to invoke OnSend")
+		t.Fatal("expected Confirm Send click to invoke OnSend")
 	}
 	tt.Click("Don't send")
 	tt.Frame()
@@ -836,5 +851,75 @@ func TestDecisionCardRendersRuntimeScriptAndEnforcesHighRiskTwoStepConfirm(t *te
 	tt.Frame()
 	if submitCount != 1 || gotReq.Decision != "approve" || gotReq.ExpectedVersion != 3 {
 		t.Fatalf("expected 1 approve submission after 2-step confirm, count=%d req=%+v", submitCount, gotReq)
+	}
+}
+
+func TestDecisionCardRequiredDenyReasonValidation(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	rawRoom, _ := json.Marshal(api.RoomCreationDecisionView{
+		Name:      "Ops Escalation",
+		MemberIDs: []string{"act_1"},
+	})
+	card := api.DecisionRequestedMessageCard{
+		DecisionID:   "dec_room_create_1",
+		Kind:         "room_creation",
+		Status:       "pending",
+		Title:        "Create Ops Escalation",
+		Version:      1,
+		RoomCreation: rawRoom,
+	}
+
+	var gotReq api.DecisionRequest
+	submitCount := 0
+	st := &components.DecisionCardState{}
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+			ui.Column(c).FillWidth().Padding(10, 10).Children(func() {
+				components.DecisionCardView(c, "room_1", "Product Launch", card, st, components.DecisionCardCallbacks{
+					OnDecide: func(_, _ string, req api.DecisionRequest) {
+						submitCount++
+						gotReq = req
+					},
+				})
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// Denying room_creation with an empty reason expands the required input and shows inline validation error.
+	if err := tt.Click("Deny"); err != nil {
+		t.Fatalf("click Deny: %v", err)
+	}
+	tt.Frame()
+	if submitCount != 0 {
+		t.Fatalf("expected Deny with empty required reason to block submission, count=%d", submitCount)
+	}
+	if !tt.HasText(i18n.T("decision.reason_required_label")) {
+		t.Fatalf("expected required deny reason label, texts=%v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("decision.reason_required_error")) {
+		t.Fatalf("expected inline validation error when deny reason is blank, texts=%v", tt.Texts())
+	}
+
+	// Entering a reason clears validation error and allows Deny to submit with Comment.
+	info, ok := tt.AccessByRole(ui.RoleTextField, i18n.T("decision.reason_required_label"))
+	if !ok {
+		t.Fatalf("missing required deny reason input field, texts=%v", tt.Texts())
+	}
+	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+	tt.Type("Duplicate room")
+	tt.Frame()
+	if tt.HasText(i18n.T("decision.reason_required_error")) {
+		t.Fatalf("expected validation error cleared once reason entered, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Deny"); err != nil {
+		t.Fatalf("click Deny after typing reason: %v", err)
+	}
+	tt.Frame()
+	if submitCount != 1 || gotReq.Decision != "deny" || gotReq.Comment == nil || *gotReq.Comment != "Duplicate room" {
+		t.Fatalf("expected deny submission with comment, count=%d req=%+v", submitCount, gotReq)
 	}
 }

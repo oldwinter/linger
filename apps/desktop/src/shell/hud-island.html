@@ -262,11 +262,19 @@
       }
 
       .pill-text {
-        flex: 1;
+        flex: 0 1 auto;
         min-width: 0;
+        max-width: 100%;
         display: flex;
         align-items: center;
         gap: 6px;
+      }
+
+      .island[data-state="ambient"] .pill-text,
+      .island[data-state="live_pulse"] .pill-text,
+      .island[data-state="needs_you"][data-expanded="false"] .pill-text {
+        -webkit-app-region: no-drag;
+        cursor: pointer;
       }
 
       .pill-primary {
@@ -654,12 +662,14 @@
         flex: none;
         margin: 0;
         font-size: 13px;
-        line-height: 1.45;
+        line-height: 1.4;
         font-weight: 600;
         color: var(--hud-ink);
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
         overflow: hidden;
         text-overflow: ellipsis;
-        white-space: nowrap;
       }
 
       .ny-summary {
@@ -671,10 +681,16 @@
         border: 1px solid var(--hud-border);
         color: var(--hud-body);
         font-size: 11.5px;
-        line-height: 1.4;
+        line-height: 1.38;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
         overflow: hidden;
         text-overflow: ellipsis;
-        white-space: nowrap;
+      }
+
+      .needs-you-panel[data-risk="low"] .ny-summary {
+        -webkit-line-clamp: 1;
       }
 
       .high-risk-banner {
@@ -1126,8 +1142,11 @@
       const DROP_ERROR_COLLAPSE_MS = 3_000;
       const DECISION_CONFIRM_MS = 1_200;
       const MAX_DROP_TARGET_PILLS = 5;
+      const PILL_CLICK_MAX_DELTA_PX = 4;
 
       const island = document.getElementById("island");
+      const pillRow = document.getElementById("pill-row");
+      const pillText = pillRow.querySelector(".pill-text");
       const statusDot = document.getElementById("status-dot");
       const agentBadge = document.getElementById("agent-badge");
       const pillPrimary = document.getElementById("pill-primary");
@@ -1394,18 +1413,35 @@
       };
 
       const computeNeedsYouHeight = (item) => {
-        const hasSummary =
-          Boolean(item.actionSummary) &&
-          (item.riskTier === "medium" || item.riskTier === "high");
+        const hasSummary = Boolean(
+          typeof item.actionSummary === "string" && item.actionSummary.trim(),
+        );
         const hasStatus = !nyStatus.hidden && Boolean(nyStatus.textContent);
+        const longTitle =
+          typeof item.title === "string" && item.title.trim().length > 36;
+        const titleExtra = longTitle ? 18 : 0;
         if (isHighRiskItem(item)) {
-          if (hasSummary) return hasStatus ? 296 : 284;
-          return hasStatus ? 268 : 252;
+          const base = hasSummary
+            ? hasStatus
+              ? 296
+              : 288
+            : hasStatus
+              ? 276
+              : 260;
+          return Math.min(296, base + titleExtra);
         }
         if (hasSummary) {
-          return hasStatus ? 260 : 240;
+          const base =
+            item.riskTier === "low"
+              ? hasStatus
+                ? 256
+                : 238
+              : hasStatus
+                ? 276
+                : 256;
+          return Math.min(296, base + titleExtra);
         }
-        return hasStatus ? 236 : 216;
+        return Math.min(296, (hasStatus ? 236 : 216) + titleExtra);
       };
 
       const render = () => {
@@ -1442,6 +1478,13 @@
         toggleExpandBtn.hidden = state !== "needs_you" || !item;
         openDropBtn.hidden = state !== "ambient" && state !== "live_pulse";
         resetPosBtn.hidden = !snapshot.hasCustomPosition;
+        if (pillText) {
+          if (state === "ambient" || state === "live_pulse") {
+            pillText.setAttribute("title", t("openInLinger"));
+          } else {
+            pillText.removeAttribute("title");
+          }
+        }
 
         if (state === "handoff_ghost") {
           statusDot.dataset.tone = "offline";
@@ -1564,11 +1607,13 @@
         nyPagerCount.textContent = `${activeIndex + 1} / ${total}`;
 
         nyTitle.textContent = item.title;
-        const showSummary =
-          Boolean(item.actionSummary) &&
-          (item.riskTier === "medium" || item.riskTier === "high");
+        const summaryText =
+          typeof item.actionSummary === "string"
+            ? item.actionSummary.trim()
+            : "";
+        const showSummary = Boolean(summaryText);
         nyActionSummary.hidden = !showSummary;
-        nyActionSummary.textContent = showSummary ? item.actionSummary : "";
+        nyActionSummary.textContent = showSummary ? summaryText : "";
 
         nyHighRiskBanner.hidden = !highRisk;
 
@@ -1702,9 +1747,70 @@
         render();
       };
 
-      // User interactions (explicit click focuses the HUD).
+      // User interactions (explicit click focuses the HUD; short-click on
+      // silent/active pill focuses/opens the LingerX main window).
       island.addEventListener("mousedown", () => {
         window.lingerHudIsland?.focusSelf?.();
+      });
+
+      let pillPressStart = null;
+      const isInsidePillControls = (target) =>
+        Boolean(
+          target &&
+          typeof target.closest === "function" &&
+          target.closest(".pill-controls"),
+        );
+
+      const beginPillPress = (event) => {
+        if (typeof event.button === "number" && event.button !== 0) return;
+        if (isInsidePillControls(event.target)) {
+          pillPressStart = null;
+          return;
+        }
+        pillPressStart = {
+          clientX: Number(event.clientX) || 0,
+          clientY: Number(event.clientY) || 0,
+          screenX: Number(event.screenX) || 0,
+          screenY: Number(event.screenY) || 0,
+        };
+      };
+
+      const finishPillPress = (event) => {
+        if (!pillPressStart) return;
+        if (typeof event.button === "number" && event.button !== 0) return;
+        const start = pillPressStart;
+        pillPressStart = null;
+        if (isInsidePillControls(event.target)) return;
+        const clientDelta = Math.hypot(
+          (Number(event.clientX) || 0) - start.clientX,
+          (Number(event.clientY) || 0) - start.clientY,
+        );
+        const screenDelta = Math.hypot(
+          (Number(event.screenX) || 0) - start.screenX,
+          (Number(event.screenY) || 0) - start.screenY,
+        );
+        if (Math.max(clientDelta, screenDelta) >= PILL_CLICK_MAX_DELTA_PX) {
+          return;
+        }
+        if (snapshot.state === "ambient" || snapshot.state === "live_pulse") {
+          window.lingerHudIsland?.openInLinger?.();
+        } else if (
+          snapshot.state === "needs_you" &&
+          currentItem() &&
+          userCollapsedNeedsYou
+        ) {
+          expandNeedsYou();
+        }
+      };
+
+      pillRow.addEventListener("pointerdown", beginPillPress);
+      pillRow.addEventListener("mousedown", (event) => {
+        if (!pillPressStart) beginPillPress(event);
+      });
+      pillRow.addEventListener("pointerup", finishPillPress);
+      pillRow.addEventListener("mouseup", finishPillPress);
+      pillRow.addEventListener("pointercancel", () => {
+        pillPressStart = null;
       });
 
       toggleExpandBtn.addEventListener("click", () => {

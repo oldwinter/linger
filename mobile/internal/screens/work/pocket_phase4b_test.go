@@ -158,10 +158,15 @@ func TestPocketNoteOptimisticConflictResolution(t *testing.T) {
 		t.Fatalf("expected conflict banner controls, texts=%v", tt.Texts())
 	}
 
-	// Clicking "Keep My Version" overwrites cleanly without expected_updated_at and transitions to Saved.
+	// Clicking "Keep My Version" opens the confirmation ActionSheet, then overwrites cleanly and transitions to Saved.
 	if err := tt.Click("Keep My Version"); err != nil {
 		t.Fatalf("click Keep My Version: %v", err)
 	}
+	testutil.SettleAnimations(tt)
+	if err := tt.Click("Overwrite with My Version"); err != nil {
+		t.Fatalf("confirm Overwrite with My Version: %v (texts=%v)", err, tt.Texts())
+	}
+	testutil.SettleAnimations(tt)
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -253,10 +258,15 @@ func TestPocketNoteConflictSurvivesRefreshAndReloadLatest(t *testing.T) {
 		t.Fatalf("server text changed unexpectedly: %q", srv.PocketNoteText(0))
 	}
 
-	// Clicking "Reload Latest" explicitly resolves conflict with Desktop's text and updates SQLite cache.
+	// Clicking "Reload Latest" and confirming explicitly resolves conflict with Desktop's text and updates SQLite cache.
 	if err := tt.Click("Reload Latest"); err != nil {
 		t.Fatalf("click Reload Latest: %v", err)
 	}
+	testutil.SettleAnimations(tt)
+	if err := tt.Click("Discard Local & Reload"); err != nil {
+		t.Fatalf("confirm Discard Local & Reload: %v (texts=%v)", err, tt.Texts())
+	}
+	testutil.SettleAnimations(tt)
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -347,10 +357,15 @@ func TestPocketNoteRestartedOfflineConflictPreservesDraftForKeepMine(t *testing.
 		t.Fatalf("Path B regression: Refresh overwrote restarted offline draft: ok=%v value=%q", ok, info.Value)
 	}
 
-	// Clicking "Keep My Version" must persist the offline draft, NOT Desktop's text.
+	// Clicking "Keep My Version" and confirming must persist the offline draft, NOT Desktop's text.
 	if err := tt.Click("Keep My Version"); err != nil {
 		t.Fatalf("click Keep My Version: %v", err)
 	}
+	testutil.SettleAnimations(tt)
+	if err := tt.Click("Overwrite with My Version"); err != nil {
+		t.Fatalf("confirm Overwrite with My Version: %v (texts=%v)", err, tt.Texts())
+	}
+	testutil.SettleAnimations(tt)
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -856,10 +871,15 @@ func TestPocketNoteRefreshDoesNotAdvanceServerUpdatedAtBeforeUIDrain(t *testing.
 		t.Fatalf("expected conflict banner actions after UI drain, texts=%v", tt.Texts())
 	}
 
-	// Step 5: Once the user reloads and a subsequent Refresh IS drained into UI, saving succeeds cleanly.
+	// Step 5: Once the user reloads (confirming the conflict ActionSheet) and a subsequent Refresh IS drained into UI, saving succeeds cleanly.
 	if err := tt.Click("Reload Latest"); err != nil {
 		t.Fatalf("click Reload Latest: %v", err)
 	}
+	testutil.SettleAnimations(tt)
+	if err := tt.Click("Discard Local & Reload"); err != nil {
+		t.Fatalf("confirm Discard Local & Reload: %v (texts=%v)", err, tt.Texts())
+	}
+	testutil.SettleAnimations(tt)
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()

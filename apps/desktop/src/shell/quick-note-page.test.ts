@@ -34,6 +34,7 @@ function mountQuickNote(options: MountOptions = {}) {
   );
   const cancel = vi.fn();
   const cancelAutoClose = vi.fn();
+  const setAutoClosePaused = vi.fn();
   let langListener: ((payload: ResolvedPageMessages) => void) | undefined;
 
   Object.defineProperty(window, "lingerQuickNote", {
@@ -43,6 +44,7 @@ function mountQuickNote(options: MountOptions = {}) {
       submit,
       cancel,
       cancelAutoClose,
+      setAutoClosePaused,
       onLanguageChanged: (cb: (payload: ResolvedPageMessages) => void) => {
         langListener = cb;
         return () => {
@@ -84,6 +86,7 @@ function mountQuickNote(options: MountOptions = {}) {
     submit,
     cancel,
     cancelAutoClose,
+    setAutoClosePaused,
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(quickNoteMessages, nextLang));
     },
@@ -184,7 +187,7 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
     expect(textarea.value).toBe("");
     expect(localStorage.getItem("linger.quick-note.draft:v1")).toBeNull();
 
-    // Typing a second note immediately cancels the 900ms auto-close timer.
+    // Typing a second note immediately cancels the auto-close timer.
     textarea.value = "Second note in progress";
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
     expect(mounted.cancelAutoClose).toHaveBeenCalledOnce();
@@ -222,5 +225,50 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
 
     saveBtn.click();
     expect(mounted.submit).not.toHaveBeenCalled();
+  });
+
+  it("clarifies Save draft & close vs Clear button and pauses auto-close while hovering after save", async () => {
+    const mounted = mountQuickNote({ platform: "darwin", language: "en" });
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    const cancelBtn = document.getElementById("cancel") as HTMLButtonElement;
+    const clearBtn = document.getElementById("clear") as HTMLButtonElement;
+    const saveBtn = document.getElementById("save") as HTMLButtonElement;
+    const mainEl = document.querySelector("main")!;
+
+    expect(cancelBtn.textContent).toBe("Save draft & close");
+    expect(clearBtn.hidden).toBe(true);
+
+    // Typing shows the lightweight Clear action; clicking it genuinely discards the draft.
+    textarea.value = "Temporary scratch text";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(clearBtn.hidden).toBe(false);
+    expect(clearBtn.textContent).toBe("Clear");
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBe(
+      "Temporary scratch text",
+    );
+
+    clearBtn.click();
+    expect(textarea.value).toBe("");
+    expect(clearBtn.hidden).toBe(true);
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBeNull();
+
+    // Saving succeeds -> hovering pauses auto-close, leaving resumes it.
+    textarea.value = "Confirmed thought";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    saveBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(clearBtn.hidden).toBe(true);
+
+    mainEl.dispatchEvent(new MouseEvent("mouseenter"));
+    expect(mounted.setAutoClosePaused).toHaveBeenLastCalledWith(true);
+
+    mainEl.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(mounted.setAutoClosePaused).toHaveBeenLastCalledWith(false);
+
+    // zh-CN localizes Save draft & close and Clear cleanly.
+    mounted.pushLanguage("zh-CN");
+    expect(cancelBtn.textContent).toBe(zhCN.quickNote.cancel);
+    expect(clearBtn.textContent).toBe(zhCN.quickNote.clearDraft);
   });
 });

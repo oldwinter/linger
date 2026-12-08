@@ -32,13 +32,14 @@ type DecisionCardCallbacks struct {
 
 // DecisionCardState holds per-decision interactive form & busy state across frames.
 type DecisionCardState struct {
-	mu           sync.Mutex
-	busyAction   string // "", "approve", "deny", "submit", "connected", "done", "skipped"
-	errorMsg     string
-	denyExpanded bool
-	denyReason   string
-	selectedConn string
-	linksInput   string
+	mu            sync.Mutex
+	busyAction    string // "", "approve", "deny", "submit", "connected", "done", "skipped"
+	errorMsg      string
+	denyExpanded  bool
+	denyReason    string
+	denyReasonErr bool
+	selectedConn  string
+	linksInput    string
 	// Question card answers keyed by question ID.
 	singleChoice map[string]string
 	multiChoice  map[string]map[string]bool
@@ -1180,7 +1181,17 @@ func renderApproveDenyBarWithBusy(
 		return
 	}
 	if st.denyExpanded {
-		FormField(c, i18n.T("decision.reason_label"), i18n.T("decision.reason_placeholder"), &st.denyReason, false)
+		reasonLbl := i18n.T("decision.reason_label")
+		if requireDenyReason {
+			reasonLbl = i18n.T("decision.reason_required_label")
+		}
+		field := FormField(c, reasonLbl, i18n.T("decision.reason_placeholder"), &st.denyReason, false)
+		if field.Changed() && strings.TrimSpace(st.denyReason) != "" {
+			st.denyReasonErr = false
+		}
+		if st.denyReasonErr && requireDenyReason && strings.TrimSpace(st.denyReason) == "" {
+			ui.Text(c, i18n.T("decision.reason_required_error")).FontSize(12).FontWeight(500).TextColor(c.Theme().Danger).Role(ui.RoleAlert)
+		}
 	}
 	ui.Row(c).FillWidth().Gap(8).Children(func() {
 		appTxt := approveLabel
@@ -1209,9 +1220,12 @@ func renderApproveDenyBarWithBusy(
 			st.mu.Unlock()
 			reason := strings.TrimSpace(st.denyReason)
 			if requireDenyReason && reason == "" {
+				HapticWarning()
 				st.denyExpanded = true
+				st.denyReasonErr = true
 				return
 			}
+			st.denyReasonErr = false
 			HapticWarning()
 			st.SetBusy("deny")
 			var commentPtr *string

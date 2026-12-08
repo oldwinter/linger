@@ -325,6 +325,13 @@ func (s *Screen) saveTicketBackAsync(ticketID string, note string, stamp api.Lif
 			}
 			s.alchemy.overview = &cp
 		}
+		if dp := s.alchemy.draftNoteByID[ticketID]; dp != nil {
+			*dp = updated.FlippedNote
+		}
+		if s.alchemy.draftStampByID == nil {
+			s.alchemy.draftStampByID = map[string]api.LifeTicketStampKind{}
+		}
+		s.alchemy.draftStampByID[ticketID] = api.NormalizeLifeTicketStampKind(updated.StampKind)
 		s.alchemy.flippedByID[ticketID] = false
 		s.mu.Unlock()
 		if s.deps.ShowToast != nil {
@@ -482,10 +489,6 @@ func (s *Screen) viewLifeAlchemyMemoryCard(c *ui.Context) {
 	fbBusy := s.alchemy.flashbackBusy
 	s.mu.Unlock()
 
-	if ov == nil {
-		return
-	}
-
 	card := ui.Column(c.Key("alchemy_mem_card")).FillWidth().
 		Background(pal.FlashbackBg).Radius(16).
 		Border(1, pal.FlashbackBdr).
@@ -495,21 +498,24 @@ func (s *Screen) viewLifeAlchemyMemoryCard(c *ui.Context) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Row(c).Grow(1).Basis(0).AlignItems(ui.Center).Gap(6).Children(func() {
 				stamp := api.LifeTicketStampPaper
-				if len(ov.Tickets) > 0 {
+				if ov != nil && len(ov.Tickets) > 0 {
 					stamp = ov.Tickets[0].StampKind
 				}
 				drawAlchemyStampEmblem(c, pal, stamp, 24)
 				ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
 					label := i18n.T("alchemy.entry_title")
-					if ov.SlowFlashback != nil {
+					if ov != nil && ov.SlowFlashback != nil {
 						label = i18n.T("alchemy.flashback_kicker")
 					}
 					ui.Text(c, label).FontSize(13.5).FontWeight(600).TextColor(pal.Ink).MaxLines(1)
-					if ov.SlowFlashback != nil {
+					if ov != nil && ov.SlowFlashback != nil {
 						meta := fmt.Sprintf("%s · %s", flashbackDistanceLabel(ov.SlowFlashback.DistanceKind), ov.SlowFlashback.SourceDate)
 						ui.Text(c, meta).FontSize(11).TextColor(pal.InkMuted).MaxLines(1)
-					} else {
+					} else if ov != nil {
 						ui.Text(c, i18n.Tf("alchemy.entry_subtitle", map[string]any{"count": len(ov.Tickets)})).
+							FontSize(11.5).TextColor(pal.InkMuted).MaxLines(1)
+					} else {
+						ui.Text(c, i18n.T("alchemy.sheet_subtitle")).
 							FontSize(11.5).TextColor(pal.InkMuted).MaxLines(1)
 					}
 				})
@@ -530,7 +536,8 @@ func (s *Screen) viewLifeAlchemyMemoryCard(c *ui.Context) {
 			}
 		})
 
-		if fb := ov.SlowFlashback; fb != nil {
+		if ov != nil && ov.SlowFlashback != nil {
+			fb := ov.SlowFlashback
 			ui.Text(c, "“"+strings.TrimSpace(fb.Excerpt)+"”").
 				FontSize(13.5).LineHeight(1.42).TextColor(pal.Ink).MaxLines(3)
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(8).Children(func() {
@@ -975,8 +982,6 @@ func (s *Screen) viewTicketStubCard(c *ui.Context, pal theme.AlchemyPalette, tic
 							})
 							if flipBtn.Clicked() {
 								s.mu.Lock()
-								*draftPtr = ticket.FlippedNote
-								s.alchemy.draftStampByID[ticket.ID] = api.NormalizeLifeTicketStampKind(ticket.StampKind)
 								delete(s.alchemy.ticketErrByID, ticket.ID)
 								s.alchemy.flippedByID[ticket.ID] = true
 								s.mu.Unlock()
@@ -1062,7 +1067,7 @@ func (s *Screen) viewTicketStubCard(c *ui.Context, pal theme.AlchemyPalette, tic
 								}
 								ui.Text(c, fmt.Sprintf("%d/%d", cnt, api.MaxLifeAlchemyNoteRunes)).FontSize(10.5).TextColor(cntColor)
 							})
-							ui.TextInput(c, draftPtr).FillWidth().MinHeight(theme.TouchTarget).Radius(10).
+							ui.TextArea(c.Key("alch_note_"+ticket.ID), draftPtr).FillWidth().MinHeight(84).Radius(10).
 								Placeholder(i18n.T("alchemy.reflection_placeholder")).
 								Label(i18n.T("alchemy.reflection_label")).
 								Disabled(ticket.IsSample || saving)

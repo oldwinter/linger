@@ -276,3 +276,78 @@ func TestPackageTrialThreeTurnLifecycleBlockedAndWipe(t *testing.T) {
 		t.Fatal("expected archive wiped on ResetForHostChange")
 	}
 }
+
+func TestPackageTrialBottomSafeAreaPadding(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	t.Cleanup(store.Disconnect)
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	ctl := NewController(store, NavigationHooks{})
+	t.Cleanup(ctl.Close)
+
+	zipRaw := makeTrialTestZip(t, `{
+		"schema_version": "1.1",
+		"package_kind": "linger-agent",
+		"agent": { "name": "Safe Inset Fox", "tagline": "Verifies bottom safe area." },
+		"includes": { "memory": false, "skills": [] }
+	}`)
+	if err := ctl.LoadPackageTrialBytes("fox.linger-agent.zip", zipRaw); err != nil {
+		t.Fatalf("LoadPackageTrialBytes: %v", err)
+	}
+
+	vp := testutil.StandardMobileViewports[1] // 390x844
+	const safeBottom = float32(34)
+	snap := store.Snapshot()
+
+	// Active composer bar must stay clear of the home indicator inset.
+	ttInput := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ctl.ViewPackageTrialContent(c, snap, true)
+	}, vp)
+	ttInput.SetInsets(59, 0, safeBottom, 0)
+	ttInput.Frame()
+
+	inpInfo, ok := ttInput.AccessByRole(ui.RoleTextField, i18n.T("trial.input_placeholder"))
+	if !ok {
+		t.Fatalf("missing package trial input field %q", i18n.T("trial.input_placeholder"))
+	}
+	maxSafeY := float32(vp.Height) - safeBottom
+	if inpInfo.Bounds.Y+inpInfo.Bounds.H > maxSafeY {
+		t.Fatalf("package trial input overlaps bottom safe area: bottom=%.1f > maxSafeY=%.1f", inpInfo.Bounds.Y+inpInfo.Bounds.H, maxSafeY)
+	}
+
+	// Completion footer must also clear the home indicator inset.
+	ctl.mu.Lock()
+	ctl.pkgTrial.remainingTurns = 0
+	ctl.pkgTrial.turnIndex = 3
+	ctl.mu.Unlock()
+	ttDone := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ctl.ViewPackageTrialContent(c, snap, true)
+	}, vp)
+	ttDone.SetInsets(59, 0, safeBottom, 0)
+	ttDone.Frame()
+
+	resetRect, ok := ttDone.Find(i18n.T("trial.reset_btn"))
+	if !ok {
+		t.Fatalf("missing completion footer button %q", i18n.T("trial.reset_btn"))
+	}
+	if resetRect.Y+resetRect.H > maxSafeY {
+		t.Fatalf("package trial completion footer overlaps bottom safe area: bottom=%.1f > maxSafeY=%.1f", resetRect.Y+resetRect.H, maxSafeY)
+	}
+}

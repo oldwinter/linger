@@ -572,14 +572,35 @@ func TestTerminalsDetailLiveReaderControlBarAndConfirmations(t *testing.T) {
 		return tt.HasText("Auto Poll")
 	})
 
-	// Send Ctrl+C quick key.
-	if err := tt.Click("Ctrl+C"); err != nil {
-		t.Fatalf("click Ctrl+C: %v", err)
+	// Send a non-destructive quick key (Esc) immediately.
+	if err := tt.Click("Esc"); err != nil {
+		t.Fatalf("click Esc: %v", err)
 	}
 	waitUntil(t, 2*time.Second, func() bool {
 		fb.mu.Lock()
 		defer fb.mu.Unlock()
-		return len(fb.keysReqs) == 1 && fb.keysReqs[0].Keys[0] == "ctrl+c"
+		return len(fb.keysReqs) == 1 && fb.keysReqs[0].Keys[0] == "esc"
+	})
+
+	// Quick-key Ctrl+C must route through Interrupt confirmation ActionSheet (no accidental graze kill).
+	if err := tt.Click("Ctrl+C"); err != nil {
+		t.Fatalf("click Ctrl+C: %v", err)
+	}
+	settle(tt)
+	if !tt.HasText("Interrupt Terminal") {
+		t.Fatalf("expected Ctrl+C to open Interrupt confirmation ActionSheet, texts=%v", tt.Texts())
+	}
+	fb.mu.Lock()
+	if len(fb.interruptReqs) != 0 || len(fb.keysReqs) != 1 {
+		t.Fatalf("Ctrl+C dispatched before confirmation: keys=%+v interrupts=%+v", fb.keysReqs, fb.interruptReqs)
+	}
+	fb.mu.Unlock()
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("cancel Ctrl+C confirmation: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		settle(tt)
+		return !tt.HasText("Interrupt Terminal")
 	})
 
 	// Type and send a prompt from the bottom command bar.
@@ -1473,4 +1494,78 @@ func TestTerminalDetail390pxTouchTargetsAndNoClipping(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTerminalsDetailHighRiskEnterAndCtrlCConfirmation(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	fb := newFakeHerdrBackend(t)
+	scr, _ := newTestTerminalsScreen(t, fb)
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownDark())
+		scr.View(c)
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// Open high-risk blocked terminal vps/t7 ("Approve running database migration?").
+	scr.OpenTerminal("vps/t7")
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Approve running database migration?")
+	})
+
+	// 1. Tapping Enter on a high-risk prompt opens confirmation ActionSheet instead of sending immediately.
+	if err := tt.Click("Enter"); err != nil {
+		t.Fatalf("click Enter: %v", err)
+	}
+	settle(tt)
+	if !tt.HasText("Confirm High-Risk Action") || !tt.HasText("Send Enter to Approve") {
+		t.Fatalf("expected high-risk Enter confirmation sheet, texts=%v", tt.Texts())
+	}
+	fb.mu.Lock()
+	if len(fb.keysReqs) != 0 {
+		t.Fatalf("high-risk Enter sent before confirmation: %+v", fb.keysReqs)
+	}
+	fb.mu.Unlock()
+
+	if err := tt.Click("Send Enter to Approve"); err != nil {
+		t.Fatalf("confirm high-risk Enter: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		settle(tt)
+		fb.mu.Lock()
+		defer fb.mu.Unlock()
+		return len(fb.keysReqs) == 1 && fb.keysReqs[0].Keys[0] == "enter" && !tt.HasText("Send Enter to Approve")
+	})
+
+	// 2. Tapping Ctrl+C quick key requires confirmation before interrupting the terminal.
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		btn, ok := tt.AccessByRole(ui.RoleButton, "Ctrl+C")
+		return ok && !btn.Disabled
+	})
+	if err := tt.Click("Ctrl+C"); err != nil {
+		t.Fatalf("click Ctrl+C: %v", err)
+	}
+	settle(tt)
+	if !tt.HasText("Interrupt Terminal") {
+		t.Fatalf("expected Ctrl+C to open Interrupt Terminal confirmation sheet, texts=%v", tt.Texts())
+	}
+	fb.mu.Lock()
+	if len(fb.interruptReqs) != 0 {
+		t.Fatalf("interrupt sent before confirmation: %+v", fb.interruptReqs)
+	}
+	fb.mu.Unlock()
+
+	if err := tt.Click("Interrupt Terminal"); err != nil {
+		t.Fatalf("confirm Ctrl+C interrupt: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		settle(tt)
+		fb.mu.Lock()
+		defer fb.mu.Unlock()
+		return len(fb.interruptReqs) == 1 && fb.interruptReqs[0].Address == "vps/t7"
+	})
 }

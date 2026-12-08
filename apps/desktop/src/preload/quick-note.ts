@@ -14,6 +14,8 @@ const api: LingerQuickNoteApi = {
     ipcRenderer.invoke(QUICK_NOTE_IPC.submit, text) as Promise<QuickNoteResult>,
   cancel: () => ipcRenderer.send(QUICK_NOTE_IPC.cancel),
   cancelAutoClose: () => ipcRenderer.send(QUICK_NOTE_IPC.cancelAutoClose),
+  setAutoClosePaused: (paused) =>
+    ipcRenderer.send(QUICK_NOTE_IPC.setAutoClosePaused, paused),
   onLanguageChanged: (callback) => {
     const listener = (_event: unknown, payload: QuickNoteLocalePayload): void =>
       callback(payload);

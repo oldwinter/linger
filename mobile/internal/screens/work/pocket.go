@@ -30,6 +30,8 @@ type pocketOutboxPayload struct {
 
 var errPocketNoteConflict = errors.New("pocket note conflict")
 
+const pocketSaveDebounce = 600 * time.Millisecond
+
 func cloneStringPtr(p *string) *string {
 	if p == nil {
 		return nil
@@ -45,6 +47,7 @@ func (s *Screen) isPocketProtectedLocked(syncErr error) bool {
 		s.pocketState == PocketStateSaving ||
 		s.pocketState == PocketStateError ||
 		s.pocketPending != nil ||
+		s.pocketDebouncePending ||
 		s.outboxPending > 0 ||
 		len(s.memOutbox) > 0 ||
 		s.pocketDirtyFlag
@@ -83,6 +86,7 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 	s.mu.Lock()
 	state := s.pocketState
 	lastErr := s.pocketLastErr
+	serverTxt := s.pocketServerTxt
 	outboxCount := s.outboxPending + len(s.memOutbox)
 	notes := append([]api.PocketNoteRecord(nil), s.pocketNotes...)
 	todayDate := s.pocketToday
@@ -110,15 +114,59 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 					}, func() {
 						if state == PocketStateConflict {
 							components.StatusBanner(c, components.ToneWarning,
-								i18n.T("work.pocket.conflict_banner"),
-								i18n.T("work.pocket.reload_latest"), func() {
-									s.reloadLatestPocketNote()
-								})
-							keepBtn := components.SecondaryTouchButton(c, i18n.T("work.pocket.keep_mine"), false)
-							keepBtn.FillWidth()
-							if keepBtn.Clicked() {
-								s.forceSavePocketNote(s.pocketDraft)
+								i18n.T("work.pocket.conflict_banner"), "", nil)
+
+							previewToggleLbl := i18n.T("work.pocket.conflict_preview_show")
+							if s.pocketConflictPreviewOpen {
+								previewToggleLbl = i18n.T("work.pocket.conflict_preview_hide")
 							}
+							previewRow := ui.Row(c.Key("pocket_conflict_preview_toggle")).FillWidth().MinHeight(theme.TouchTarget).
+								Padding(8, 12).Radius(12).Background(theme.Extra(t).MutedBg).Border(0.75, theme.Extra(t).SubtleBorder).
+								AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+								Role(ui.RoleButton).Label(previewToggleLbl)
+							if previewRow.Pressed() {
+								previewRow.Background(t.SurfacePressed)
+							}
+							previewRow.Children(func() {
+								ui.Text(c, previewToggleLbl).FontSize(12.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+								chev := theme.IconChevronRight
+								if s.pocketConflictPreviewOpen {
+									chev = theme.IconChevronDown
+								}
+								theme.IconBox(c, 13, t.TextMuted, chev)
+							})
+							if previewRow.Clicked() {
+								components.HapticLight()
+								s.pocketConflictPreviewOpen = !s.pocketConflictPreviewOpen
+							}
+							if s.pocketConflictPreviewOpen {
+								previewBody := strings.TrimSpace(serverTxt)
+								if previewBody == "" {
+									previewBody = i18n.T("work.pocket.conflict_server_empty")
+								}
+								ui.Column(c.Key("pocket_conflict_preview_body")).FillWidth().Padding(10, 12).Radius(12).
+									Background(theme.Extra(t).MutedBg).Border(0.75, theme.Extra(t).SubtleBorder).Gap(4).Children(func() {
+									ui.Text(c, i18n.T("work.pocket.conflict_server_label")).FontSize(11).FontWeight(600).TextColor(theme.Extra(t).TextSubtle)
+									ui.Text(c, previewBody).FontSize(12.5).LineHeight(1.4).TextColor(t.Text)
+								})
+							}
+
+							ui.Row(c).FillWidth().Gap(8).Children(func() {
+								reloadBtn := components.SecondaryTouchButton(c, i18n.T("work.pocket.reload_latest"), false)
+								reloadBtn.Grow(1).Basis(0)
+								if reloadBtn.Clicked() {
+									components.HapticWarning()
+									s.pocketConflictConfirmKind = "reload"
+									s.pocketConflictConfirmOpen = true
+								}
+								keepBtn := components.DangerTouchButton(c, i18n.T("work.pocket.keep_mine"), false)
+								keepBtn.Grow(1).Basis(0)
+								if keepBtn.Clicked() {
+									components.HapticWarning()
+									s.pocketConflictConfirmKind = "keep_mine"
+									s.pocketConflictConfirmOpen = true
+								}
+							})
 						} else if state == PocketStateError && lastErr != "" {
 							components.StatusBanner(c, components.ToneDanger,
 								i18n.Tf("work.pocket.couldnt_save", map[string]any{"err": lastErr}),
@@ -143,7 +191,7 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 						if ta.Changed() {
 							s.pocketDirty = true
 							s.pocketStructured = nil
-							s.queuePocketSave(s.pocketDraft)
+							s.queuePocketSaveDebounced(s.pocketDraft)
 						}
 
 						// Scenario A: On-device voice/scratchpad structured preview panel.
@@ -186,6 +234,7 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 							sendBtn := components.SecondaryTouchButton(c, sendLabel, s.pocketSendBusy || strings.TrimSpace(s.pocketDraft) == "")
 							sendBtn.FillWidth()
 							if sendBtn.Clicked() {
+								s.flushPocketDebounce()
 								s.sendPocketToAnotherMe(s.pocketDraft)
 							}
 						})
@@ -372,6 +421,70 @@ func (s *Screen) queuePocketSave(text string) {
 	s.queuePocketSaveInternal(text, false)
 }
 
+func (s *Screen) queuePocketSaveDebounced(text string) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.pocketSaveSeq++
+	seq := s.pocketSaveSeq
+	s.pocketDebounceText = text
+	s.pocketDebouncePending = true
+	s.pocketDirtyFlag = true
+	s.pocketState = PocketStateSaving
+	s.pocketLastErr = ""
+	if s.pocketDebounceTimer != nil {
+		s.pocketDebounceTimer.Stop()
+	}
+	s.pocketDebounceTimer = time.AfterFunc(pocketSaveDebounce, func() {
+		s.flushPocketDebounceForSeq(seq)
+	})
+	s.mu.Unlock()
+}
+
+func (s *Screen) flushPocketDebounce() {
+	s.flushPocketDebounceForSeq(0)
+}
+
+func (s *Screen) flushPocketDebounceForSeq(expectedSeq uint64) {
+	s.mu.Lock()
+	if s.closed || !s.pocketDebouncePending {
+		s.mu.Unlock()
+		return
+	}
+	if expectedSeq != 0 && s.pocketSaveSeq != expectedSeq {
+		s.mu.Unlock()
+		return
+	}
+	if s.pocketDebounceTimer != nil {
+		s.pocketDebounceTimer.Stop()
+		s.pocketDebounceTimer = nil
+	}
+	text := s.pocketDebounceText
+	seq := s.pocketSaveSeq
+	s.pocketDebouncePending = false
+	s.mu.Unlock()
+
+	tenantID := s.tenantID()
+	s.mu.Lock()
+	if s.closed || s.pocketSaveSeq != seq {
+		s.mu.Unlock()
+		return
+	}
+	s.pocketPending = &pocketSaveReq{seq: seq, tenantID: tenantID, text: text, forceOverwrite: false}
+	s.pocketState = PocketStateSaving
+	s.pocketDirtyFlag = true
+	s.pocketLastErr = ""
+	wake := s.pocketWake
+	s.mu.Unlock()
+
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Screen) forceSavePocketNote(text string) {
 	s.queuePocketSaveInternal(text, true)
 }
@@ -383,6 +496,11 @@ func (s *Screen) queuePocketSaveInternal(text string, forceOverwrite bool) {
 		s.mu.Unlock()
 		return
 	}
+	if s.pocketDebounceTimer != nil {
+		s.pocketDebounceTimer.Stop()
+		s.pocketDebounceTimer = nil
+	}
+	s.pocketDebouncePending = false
 	s.pocketSaveSeq++
 	seq := s.pocketSaveSeq
 	s.pocketPending = &pocketSaveReq{seq: seq, tenantID: tenantID, text: text, forceOverwrite: forceOverwrite}
@@ -448,6 +566,11 @@ func (s *Screen) reloadLatestPocketNote() {
 			_ = cs.UpsertPocketNotes(ctx, tenantID, conv)
 		}
 		s.mu.Lock()
+		if s.pocketDebounceTimer != nil {
+			s.pocketDebounceTimer.Stop()
+			s.pocketDebounceTimer = nil
+		}
+		s.pocketDebouncePending = false
 		s.pocketSaveSeq++
 		s.pocketPending = nil
 		s.pocketNotes = np.Items
@@ -542,6 +665,7 @@ func (s *Screen) persistPocketSave(ctx context.Context, req pocketSaveReq) {
 			// Retain the conflicted draft in the outbox with its original precondition so
 			// restarts or Refresh() never lose local edits or silently overwrite Desktop.
 			s.enqueuePocketOutbox(ctx, req.tenantID, today, req.text, expected)
+			s.refreshConflictServerPreview(ctx, client, req.tenantID, today)
 			s.mu.Lock()
 			if s.pocketSaveSeq == req.seq {
 				s.pocketState = PocketStateConflict
@@ -667,6 +791,9 @@ func (s *Screen) SyncPocketOutbox(ctx context.Context) error {
 		})
 		s.refreshOutboxCount(ctx)
 		if err != nil {
+			if isPocketNoteConflict(err) {
+				s.refreshConflictServerPreview(ctx, client, s.tenantID(), s.todayDate())
+			}
 			s.mu.Lock()
 			if isPocketNoteConflict(err) {
 				s.pocketState = PocketStateConflict
@@ -692,6 +819,9 @@ func (s *Screen) SyncPocketOutbox(ctx context.Context) error {
 		}
 		saved, err := client.PutTodayPocketNoteWithExpected(ctx, tid, job.Payload.Text, job.Payload.ExpectedUpdatedAt)
 		if err != nil {
+			if isPocketNoteConflict(err) {
+				s.refreshConflictServerPreview(ctx, client, tid, s.todayDate())
+			}
 			s.mu.Lock()
 			if isPocketNoteConflict(err) {
 				s.pocketState = PocketStateConflict
@@ -866,6 +996,64 @@ func (s *Screen) sendPocketToAnotherMe(text string) {
 			}
 		})
 	}()
+}
+
+func (s *Screen) refreshConflictServerPreview(ctx context.Context, client *api.Client, tenantID, today string) {
+	if client == nil || tenantID == "" {
+		return
+	}
+	np, err := client.ListPocketNotesC2(ctx, tenantID, 10, "")
+	if err != nil {
+		return
+	}
+	targetDate := np.Today
+	if targetDate == "" {
+		targetDate = today
+	}
+	var latest string
+	for _, it := range np.Items {
+		if it.Date == targetDate || (targetDate == "" && it.Date != "") {
+			latest = it.Text
+			break
+		}
+	}
+	s.mu.Lock()
+	s.pocketServerTxt = latest
+	s.mu.Unlock()
+}
+
+func (s *Screen) viewPocketConflictConfirmSheet(c *ui.Context) {
+	kind := s.pocketConflictConfirmKind
+	if kind != "reload" && kind != "keep_mine" {
+		s.pocketConflictConfirmOpen = false
+		return
+	}
+	title := i18n.T("work.pocket.confirm_reload_title")
+	body := i18n.T("work.pocket.confirm_reload_body")
+	actionLbl := i18n.T("work.pocket.confirm_reload_btn")
+	if kind == "keep_mine" {
+		title = i18n.T("work.pocket.confirm_keep_title")
+		body = i18n.T("work.pocket.confirm_keep_body")
+		actionLbl = i18n.T("work.pocket.confirm_keep_btn")
+	}
+	components.ActionSheet(c, &s.pocketConflictConfirmOpen, mobile.ActionSheetOptions{
+		Title:   title,
+		Message: body,
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       actionLbl,
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			s.pocketConflictPreviewOpen = false
+			s.pocketConflictConfirmKind = ""
+			if kind == "reload" {
+				s.reloadLatestPocketNote()
+			} else {
+				s.forceSavePocketNote(s.pocketDraft)
+			}
+		},
+	})
 }
 
 func (s *Screen) viewPocketDeleteActionSheet(c *ui.Context) {

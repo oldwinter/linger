@@ -585,11 +585,13 @@ func (ctl *Controller) ViewPackageTrialContent(c *ui.Context, snap state.Snapsho
 			})
 		})
 
+		footerPadBottom := max(float32(14), m.SafeBottom+10)
+
 		// Pinned completion footer once all 3 stateless turns are consumed.
 		if manifest != nil && blocked == nil && remaining <= 0 {
 			components.InsetDivider(c, 0)
 			layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
-				ui.Column(c).FillWidth().Padding(12, 16, 16, 16).Background(t.Surface).Children(func() {
+				ui.Column(c).FillWidth().Padding(12, 16, footerPadBottom, 16).Background(t.Surface).Children(func() {
 					doneCard := ui.Column(c).FillWidth().Background(ex.BrandTint).Radius(16).
 						Padding(12, 14).Gap(8).Border(1, ex.Brand.Alpha(0.22))
 					doneCard.Children(func() {
@@ -617,7 +619,7 @@ func (ctl *Controller) ViewPackageTrialContent(c *ui.Context, snap state.Snapsho
 		if manifest != nil && blocked == nil && remaining > 0 {
 			components.InsetDivider(c, 0)
 			layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
-				ui.Column(c).FillWidth().Padding(10, 14, 14, 14).Gap(6).Background(t.Surface).Children(func() {
+				ui.Column(c).FillWidth().Padding(10, 14, footerPadBottom, 14).Gap(6).Background(t.Surface).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						inp := ui.TextInput(c, &ctl.pkgTrial.draft).
 							Grow(1).Basis(0).MinHeight(theme.TouchTarget).Radius(12).

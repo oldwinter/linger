@@ -8,6 +8,7 @@ import { configuredUpdateFeedUrl } from "./config.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { EnrollmentModule } from "./enrollment.js";
 import type { GlobalShortcutModule } from "./global-shortcut.js";
+import type { HudIslandModule } from "./hud-island.js";
 import type { LanguageModule } from "./language.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -42,6 +43,8 @@ export interface AppMenuActions {
   readonly reconnect?: () => void;
   readonly togglePreventSleep?: () => void;
   readonly mobileCompanion: () => void;
+  readonly toggleHudIsland?: () => void;
+  readonly resetHudPosition?: () => void;
   readonly showLogs: () => void;
   readonly saveDiagnostics: () => void;
   readonly sendDiagnostics?: () => void;
@@ -55,6 +58,8 @@ export interface MacAppMenuOptions {
   readonly t: Translate;
   readonly enrolled?: boolean;
   readonly preventSleep?: boolean;
+  readonly hudIslandVisible?: boolean;
+  readonly hudIslandCustomPosition?: boolean;
   readonly quickNoteAccelerator?: string | null;
 }
 
@@ -159,6 +164,8 @@ export function buildMacAppMenuTemplate({
   t,
   enrolled = false,
   preventSleep = false,
+  hudIslandVisible = false,
+  hudIslandCustomPosition = false,
   quickNoteAccelerator = DEFAULT_QUICK_NOTE_ACCELERATOR,
 }: MacAppMenuOptions): MenuItemConstructorOptions[] {
   const helpSubmenu: MenuItemConstructorOptions[] = [
@@ -222,6 +229,25 @@ export function buildMacAppMenuTemplate({
           label: t(tm.mobileCompanion),
           click: () => actions.mobileCompanion(),
         },
+        ...(actions.toggleHudIsland
+          ? [
+              {
+                type: "checkbox" as const,
+                label: t(tm.hudIsland),
+                checked: hudIslandVisible,
+                click: () => actions.toggleHudIsland?.(),
+              },
+            ]
+          : []),
+        ...(actions.resetHudPosition &&
+        (hudIslandVisible || hudIslandCustomPosition)
+          ? [
+              {
+                label: t(tm.resetHudPosition),
+                click: () => actions.resetHudPosition?.(),
+              },
+            ]
+          : []),
         { type: "separator" },
         { role: "services", label: t(am.services) },
         { type: "separator" },
@@ -306,6 +332,7 @@ export class AppMenuModule implements Module {
   readonly dependsOn = ["Language", "Updater", "QuickNote", "Diagnostics"];
   readonly stopDependsOn = [
     "MobileCompanion",
+    "HudIsland",
     "WindowManager",
     "GlobalShortcut",
     "PowerGuard",
@@ -336,6 +363,7 @@ export class AppMenuModule implements Module {
       ctx.bus.on("bundle.update_changed", onUpdateChanged),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
+      ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("computer.changed", () => this.#refresh()),
     );
     this.#refresh();
@@ -408,6 +436,7 @@ export class AppMenuModule implements Module {
     const updater = ctx.get<UpdaterModule>("Updater");
     const diagnostics = ctx.get<DiagnosticsModule>("Diagnostics");
     const power = this.#optional<PowerGuardModule>("PowerGuard");
+    const hudIsland = this.#optional<HudIslandModule>("HudIsland");
     const enrollment = this.#optional<EnrollmentModule>("Enrollment");
     const shortcutState =
       this.#optional<GlobalShortcutModule>("GlobalShortcut")?.state();
@@ -419,6 +448,8 @@ export class AppMenuModule implements Module {
       t,
       enrolled: Boolean(ctx.config.get().computerId),
       preventSleep: power?.alwaysOn() ?? false,
+      hudIslandVisible: hudIsland?.isEnabled() ?? false,
+      hudIslandCustomPosition: hudIsland?.hasCustomPosition() ?? false,
       quickNoteAccelerator: shortcutState
         ? shortcutState.enabled
           ? shortcutState.accelerator
@@ -479,6 +510,12 @@ export class AppMenuModule implements Module {
           : {}),
         mobileCompanion: () =>
           this.#optional<MobileCompanionModule>("MobileCompanion")?.show(),
+        ...(hudIsland
+          ? {
+              toggleHudIsland: () => hudIsland.toggle(),
+              resetHudPosition: () => hudIsland.resetPosition(),
+            }
+          : {}),
         showLogs: () =>
           void diagnostics.openLogs().catch((error: unknown) =>
             ctx.log.warn("app_menu.diagnostics_failed", {
