@@ -280,7 +280,10 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(screen.queryByTestId("studio-overflow-badge")).toBeNull();
     expect(screen.queryByTestId("studio-roster-strip")).toBeNull();
     const grid = screen.getByTestId("studio-desk-grid");
-    expect(within(grid).getAllByRole("button")).toHaveLength(8);
+    expect(grid.querySelectorAll("[data-actor-id]")).toHaveLength(8);
+    expect(
+      grid.querySelectorAll('[data-testid^="studio-desk-whip-"]'),
+    ).toHaveLength(8);
     expect(screen.getByTestId("studio-desk-actor-idle")).toBeVisible();
     expect(screen.getByTestId("studio-desk-actor-quota")).toBeVisible();
     expect(screen.getByTestId("studio-desk-actor-done")).toBeVisible();

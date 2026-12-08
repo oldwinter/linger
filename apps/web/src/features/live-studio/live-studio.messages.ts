@@ -186,4 +186,44 @@ export const liveStudioMessages = defineMessages("liveStudio", {
   sampleQuotaRedacted: "Waited in night-light quota cooldown",
   sampleDoneLabel: "Finished overnight checks cleanly",
   sampleDoneRedacted: "Completed overnight verification pass",
+
+  // Supervisor Whip interactive nudge
+  whipModePickUp: "Pick up whip",
+  whipModePutDown: "Put down whip",
+  whipModePickUpAria:
+    "Pick up supervisor whip to nudge Agents by clicking desks",
+  whipModePutDownAria:
+    "Put down supervisor whip and return to normal inspect mode",
+  whipModeHint: "Click any desk to crack · Esc to put down",
+  whipSoundOnAria: "Mute whip crack sound",
+  whipSoundOffAria: "Unmute whip crack sound",
+  whipDeskQuickLabel: "Crack whip",
+  whipDeskQuickAria: "Crack whip on {name} to nudge them faster",
+  whipDeskQuickCooldownAria:
+    "Crack whip on {name} for visual boost (next real nudge in {seconds}s)",
+  whipDeskCardWhipAria: "{name}, {state}. Click to crack whip and nudge",
+  whipCrackStamp: "CRACK!",
+  whipOverdriveBadge: "Turbo",
+  whipOverdriveComboBadge: "Turbo ×{count}",
+  whipCooldownTag: "{seconds}s cooldown",
+  whipBadgeSending: "Nudging…",
+  whipBadgeSteered: "Steer sent",
+  whipBadgeWoken: "Woken up",
+  whipBadgeRecovered: "Recovery nudged",
+  whipBadgeVisualOnly: "Visual boost",
+  whipBubbleBoosted: "On it! Kicking into high gear ⚡",
+  whipBubbleWake: "Wide awake! Back on it ⚡",
+  whipBubbleRecover: "Copy that — inspecting and recovering! 🔧",
+  whipBubbleCombo2: "Typing as fast as I can! 💨",
+  whipBubbleOverdrive: "Overdrive ×{count}! Shipping soon 🔥",
+  whipBubbleNeedsYou: "Waiting on your approval — hit approve first! 😅",
+  whipBubbleQuota: "Quota cooling down — sprinting the second it lifts! ⏳",
+  whipBubbleNoRoom: "Visual boost on (no active Room to message) ⚡",
+  whipBubbleSendFailed: "Could not send nudge — visual boost active ⚡",
+  whipPromptSteer:
+    "Please pick up the pace on the current task—focus on the critical path, verify thoroughly, and deliver promptly.",
+  whipPromptWake:
+    "Please check open follow-ups and continue pushing the next step forward.",
+  whipPromptRecover:
+    "Please inspect the recent error, recover or propose a concrete workaround, and continue.",
 });
