@@ -457,7 +457,7 @@ describe("useResolvedAgentModelDisplay", () => {
       title: "PolyStrata 0.2.20-poly.9 · Metal",
     });
     expect(result.current.display.tooltip).toBe(
-      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Loaded",
+      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K",
     );
     expect(result.current.fullLabel).toBe("Inkling 2 Mini · PolyStrata");
   });

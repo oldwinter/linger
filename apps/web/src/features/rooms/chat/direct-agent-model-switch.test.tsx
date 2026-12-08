@@ -1005,7 +1005,7 @@ describe("Direct Agent runtime settings", () => {
     expect(trigger).not.toHaveTextContent("Medium");
     expect(trigger).toHaveAttribute(
       "title",
-      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Loaded · Thinking: Medium",
+      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Thinking: Medium",
     );
   });
 
