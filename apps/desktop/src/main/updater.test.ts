@@ -135,6 +135,7 @@ const setup = async (
   const downloads = path.join(root, "updates");
   const logs = path.join(root, "logs");
   let running = 0;
+  let modelInvokes = 0;
   let restarts = 0;
   let quits = 0;
   const opened: string[] = [];
@@ -142,6 +143,7 @@ const setup = async (
   const runtime = {
     ...stubModule("ComputerDaemon"),
     running: () => running,
+    modelInvokes: () => modelInvokes,
   } as unknown as ComputerDaemonModule;
   const updater = new UpdaterModule({
     version: "0.16.7",
@@ -181,6 +183,10 @@ const setup = async (
     running = n;
     host.ctx.bus.emit("runtime.activity", n);
   };
+  const setModelInvokes = (n: number) => {
+    modelInvokes = n;
+    host.ctx.bus.emit("runtime.model_activity", n);
+  };
   return {
     host,
     updater,
@@ -189,6 +195,7 @@ const setup = async (
     downloads,
     logs,
     setRunning,
+    setModelInvokes,
     opened,
     announced,
     restarts: () => restarts,
@@ -5072,6 +5079,41 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
 
       voiceIdle = true;
+      await waitFor(() => restarts() === 1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("waits for active local model invocations before auto-installing or installing without force", async () => {
+    const feed = release("0.18.0");
+    const { updater, host, setModelInvokes, restarts } = await setup(
+      feed,
+      { idleDebounceMs: 35 },
+      { autoInstallUpdatesWhenIdle: true },
+    );
+    try {
+      setModelInvokes(1);
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+      await new Promise((resolve) => setTimeout(resolve, 55));
+      expect(restarts()).toBe(0);
+
+      // Non-forced install also stays waiting while model invocations run.
+      await updater.install();
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+      expect(restarts()).toBe(0);
+
+      // Model invocations drop to 0, then resume mid-debounce -> cancels timer.
+      setModelInvokes(0);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      setModelInvokes(2);
+      await new Promise((resolve) => setTimeout(resolve, 55));
+      expect(restarts()).toBe(0);
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.18.0" });
+
+      // Once local model invocations stay 0 past the quiet window, install runs.
+      setModelInvokes(0);
       await waitFor(() => restarts() === 1);
     } finally {
       await host.stop("quit");
