@@ -602,10 +602,18 @@ SELECT agent_context_active_external_taint(sqlc.arg(context_key)::text)::jsonb A
 SELECT agent_local_run_matches_inbox(sqlc.arg(run_id)::text, sqlc.arg(inbox_id)::text)::boolean;
 
 -- name: GetMessageSteerSafety :one
-SELECT message_kind, delivery_mode, external_trigger, external_non_owner
+SELECT message_kind, delivery_mode, human_waiting, external_trigger, external_non_owner, author_actor_id
 FROM messages
 WHERE id = sqlc.arg(message_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: CanAgentActorSteerRun :one
+SELECT agent_actor_can_steer_run(
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(context_key)::text,
+    sqlc.arg(run_id)::text,
+    sqlc.arg(actor_id)::text
+)::boolean;
 
 -- name: CompleteAgentRuntimeSteerInput :execrows
 UPDATE agent_runtime_inputs
