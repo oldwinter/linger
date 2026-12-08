@@ -75,6 +75,10 @@ type Wake struct {
 	// Urgent marks an outside event that bypasses quiet hours and orders ahead
 	// of ordinary due wakes in the same delivery batch.
 	Urgent bool
+	// ExternalTrigger marks a wake originated from an external webhook or
+	// external event source so its delivered Message always queues rather than
+	// steering an active Run.
+	ExternalTrigger bool
 }
 
 // AnotherMeRoom reports the AnotherMe of a Human's direct Room, if roomID is one.
@@ -138,11 +142,12 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, wake Wake) error {
 	if wake.DeliverAt != nil {
 		deliverAt = pgtype.Timestamptz{Time: wake.DeliverAt.UTC(), Valid: true}
 	}
+	externalTrigger := wakeIsExternalTrigger(wake.ExternalTrigger, wake.Source, wake.WebhookEndpointID)
 	if err := store.New(tx).InsertPendingWake(ctx, store.InsertPendingWakeParams{
 		ID: id, TenantID: wake.TenantID, RoomID: wake.RoomID, AuthorActorID: wake.Author.ID,
 		ConnectionGrant: grant, LocalComputerID: computer, WebhookEndpointID: webhookEndpoint, AgentActorID: wake.Agent.ID, Body: wake.Body, TrackingItemID: tracking, Source: wake.Source,
 		FiredRoutineID: firedRoutineID, FiredRoutineInstruction: firedRoutineInstruction,
-		DeliverAt: deliverAt, Urgent: wake.Urgent,
+		DeliverAt: deliverAt, Urgent: wake.Urgent, ExternalTrigger: externalTrigger,
 	}); err != nil {
 		return err
 	}
@@ -355,7 +360,12 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 		return err
 	}
 	draft := messagecreation.Draft{
-		TenantID: wake.TenantID, RoomID: wake.RoomID, Author: author, Content: content, Kind: "agent_runtime",
+		TenantID:        wake.TenantID,
+		RoomID:          wake.RoomID,
+		Author:          author,
+		Content:         content,
+		Kind:            "agent_runtime",
+		ExternalTrigger: wakeIsExternalTrigger(wake.ExternalTrigger, wake.Source, wake.WebhookEndpointID.String),
 	}
 	if wake.FiredRoutineID.Valid {
 		draft.FiredRoutine = &messagecreation.FiredRoutine{ID: wake.FiredRoutineID.String, Instruction: wake.FiredRoutineInstruction.String}
@@ -365,4 +375,8 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 		return err
 	}
 	return queries.MarkWakeDelivered(ctx, store.MarkWakeDeliveredParams{ID: wake.ID, MessageID: created.Message.ID})
+}
+
+func wakeIsExternalTrigger(explicit bool, source, webhookEndpointID string) bool {
+	return explicit || source == SourceEvent || strings.TrimSpace(webhookEndpointID) != ""
 }
