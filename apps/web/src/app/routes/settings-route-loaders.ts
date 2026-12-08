@@ -12,6 +12,7 @@ export type SettingsRouteKey =
   | "models"
   | "phones"
   | "voice"
+  | "services"
   | "system"
   | "privacy-router"
   | "ambient-recall"
@@ -77,6 +78,11 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/voice-settings/voice-settings-page")
         ).VoiceSettingsPage,
+      };
+    case "services":
+      return {
+        Component: (await import("@/features/settings/services-settings-page"))
+          .ServicesSettingsPage,
       };
     case "system":
       return {

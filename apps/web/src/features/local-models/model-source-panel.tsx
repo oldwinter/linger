@@ -324,40 +324,34 @@ function TerminateTasksDialog({
   );
 }
 
-/** UI-only tab union for Settings → Models & Keys; Agent LLM ModelSourceMode stays orthogonal. */
-export type ModelsPageTab = ModelSourceMode | "voice" | "keys";
+/** UI-only tab union for Settings → Models; Agent LLM ModelSourceMode stays orthogonal. */
+export type ModelsPageTab = ModelSourceMode | "voice";
 
 /** What the Voice tab's dot says: local speech is in use, or its model failed to load. */
 export type ModelsVoiceTabStatus = "in-use" | "failed";
 
-/** The offered model sources (and optional service API keys) as a segmented control. */
+/** The offered model sources as a segmented control; a dot marks the one in use. */
 export function ModelSourceTabs({
   active,
   activeSummary,
-  keysLabel,
   onChange,
-  showKeysTab = false,
-  showSourceTabs = true,
   showVoiceTab = false,
   value,
   voiceLabel,
   voiceStatus,
 }: {
-  active?: ModelSourceMode;
+  active: ModelSourceMode;
   activeSummary?: string;
-  keysLabel?: string;
   onChange: (mode: ModelsPageTab) => void;
-  showKeysTab?: boolean;
-  showSourceTabs?: boolean;
   showVoiceTab?: boolean;
   value: ModelsPageTab;
   voiceLabel?: string;
   voiceStatus?: ModelsVoiceTabStatus;
 }) {
   const t = useT();
-  const visibleTabs: ModelsPageTab[] = showSourceTabs ? [...modes] : ["local"];
-  if (showSourceTabs && showVoiceTab) visibleTabs.push("voice");
-  if (showKeysTab) visibleTabs.push("keys");
+  const visibleTabs: readonly ModelsPageTab[] = showVoiceTab
+    ? [...modes, "voice"]
+    : modes;
 
   return (
     <div className="flex flex-wrap items-center gap-3">
@@ -365,11 +359,7 @@ export function ModelSourceTabs({
         items={visibleTabs.map((mode) => {
           const voiceFailed = mode === "voice" && voiceStatus === "failed";
           const hasActiveDot =
-            mode === "keys"
-              ? false
-              : mode === "voice"
-                ? voiceStatus === "in-use"
-                : active !== undefined && mode === active;
+            mode === "voice" ? voiceStatus === "in-use" : mode === active;
           return {
             id: mode,
             label: (
@@ -387,11 +377,9 @@ export function ModelSourceTabs({
                     role="img"
                   />
                 ) : null}
-                {mode === "keys"
-                  ? (keysLabel ?? t(m.tabApiKeys))
-                  : mode === "voice"
-                    ? (voiceLabel ?? t(m.modeVoice))
-                    : t(modelSourceModeLabels[mode])}
+                {mode === "voice"
+                  ? (voiceLabel ?? t(m.modeVoice))
+                  : t(modelSourceModeLabels[mode])}
               </>
             ),
             wrap:

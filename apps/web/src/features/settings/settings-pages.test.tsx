@@ -37,7 +37,7 @@ import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page
 
 import { DisconnectAccountDialog } from "./account-disconnect-dialogs";
 import { AccountSettingsPage } from "./account-settings-page";
-import { ApiKeysSettings } from "./api-keys-settings";
+import { ServicesSettingsPage } from "./services-settings-page";
 import { SettingsLayout } from "./settings-page";
 import { ShortcutsSettingsPage } from "./shortcuts-settings-page";
 
@@ -208,6 +208,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/models",
       "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
     ]);
     expect(
@@ -447,6 +448,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/models",
       "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/services",
       "/t/tenant-northstar/settings/system",
     ]);
     for (const link of links) {
@@ -690,6 +692,50 @@ describe("Browser preferences", () => {
     ).toBeEnabled();
   });
 
+  it("lists Models, Voice, Services and System under AI & Voice and opens Services at its own address", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const settingsNav = await screen.findByRole("complementary", {
+      name: "Settings navigation",
+    });
+    const aiAndVoice =
+      within(settingsNav).getByText("AI & Voice").parentElement!;
+    expect(
+      within(aiAndVoice)
+        .getAllByRole("link")
+        .map((link) => link.textContent),
+    ).toEqual(["Models", "Voice", "Services", "System"]);
+    const services = within(aiAndVoice).getByRole("link", { name: "Services" });
+    expect(services).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/services",
+    );
+
+    fireEvent.click(services);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Services" }),
+    ).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-northstar/settings/services",
+    );
+    expect(services).toHaveAttribute("aria-current", "page");
+  });
+
+  it("shows the Services heading above the service API keys list", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime, "/t/tenant-northstar/settings/services");
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Services" }),
+    ).toBeVisible();
+    const keys = await screen.findByRole("region", { name: "API keys" });
+    expect(await within(keys).findByText("Composio")).toBeVisible();
+    expect(
+      within(keys).queryByRole("heading", { name: "API keys" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("scrolls Settings sections in block flow instead of a flex column that shrinks child pages", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
@@ -757,7 +803,7 @@ describe("Voice API keys", () => {
         saved = true;
         return { source: "stored", can_save: true };
       });
-    renderSettings(runtime, "/t/tenant-northstar/settings/models");
+    renderSettings(runtime, "/t/tenant-northstar/settings/services");
 
     const addSoniox = await screen.findByRole("button", {
       name: "Add Soniox key",
@@ -787,7 +833,7 @@ describe("Voice API keys", () => {
     ).toBeVisible();
   });
 
-  it("saves a Soniox key in Models & Keys settings without overwriting local-only speech_provider when voice_media_supported stays false", async () => {
+  it("saves a Soniox key on the Services page without overwriting local-only speech_provider when voice_media_supported stays false", async () => {
     const runtime = await testRuntime();
     let saved = false;
     runtime.server
@@ -809,7 +855,7 @@ describe("Voice API keys", () => {
         saved = true;
         return { source: "stored", can_save: true };
       });
-    renderSettings(runtime, "/t/tenant-northstar/settings/models");
+    renderSettings(runtime, "/t/tenant-northstar/settings/services");
 
     fireEvent.click(
       await screen.findByRole("button", { name: "Add Soniox key" }),
@@ -837,7 +883,7 @@ describe("Voice API keys", () => {
       "/v0/tenants/{tenantId}/voice-media-policy",
       () => ({ voice_available: false, voice_media_supported: false }),
     );
-    renderSettings(runtime, "/t/tenant-northstar/settings/models");
+    renderSettings(runtime, "/t/tenant-northstar/settings/services");
 
     expect(await screen.findByText("Composio")).toBeVisible();
     await act(async () => undefined);
@@ -858,7 +904,7 @@ describe("Voice API keys", () => {
         provider_key: { can_save: true, source: "none" },
       };
     });
-    renderSettings(runtime, "/t/tenant-northstar/settings/models");
+    renderSettings(runtime, "/t/tenant-northstar/settings/services");
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not load Composio key status. Try again.",
@@ -984,9 +1030,10 @@ function renderSettings(
               {
                 children: [
                   { element: <AccountSettingsPage />, path: "general" },
-                  { element: <ApiKeysSettings hideHeading />, path: "models" },
+                  { element: <p>Models page</p>, path: "models" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <VoiceSettingsPage />, path: "voice" },
+                  { element: <ServicesSettingsPage />, path: "services" },
                   {
                     element: (
                       <ModelArenaForgePage availableModels={["qwen3-8b-q4"]} />

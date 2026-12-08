@@ -970,7 +970,6 @@ describe("ModelsPage Magpie placement without adding a 5th top-level tab", () =>
       "Local model",
       "Subscription",
       "BYOK",
-      "API keys",
     ]);
     // Local tab stays quiet when Magpie is not installed.
     expect(document.querySelector('[data-gateway="extgw-magpie"]')).toBeNull();
@@ -1094,7 +1093,7 @@ describe("ModelsPage Magpie placement without adding a 5th top-level tab", () =>
       await screen.findByText("Magpie detected · 9 chat models"),
     ).toBeInTheDocument();
     const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(4);
+    expect(tabs).toHaveLength(3);
   });
 
   it("omits Go to local models on Local tab, shows it on Subscription tab, and preserves offline restore feedback after banner unmount", async () => {

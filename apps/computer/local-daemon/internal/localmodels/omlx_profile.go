@@ -259,7 +259,7 @@ func OMLXThinkingLevelMap(efforts []string) map[string]*string {
 		}
 		withNone = append(withNone, normalized)
 	}
-	return piThinkingLevelMap(withNone)
+	return piThinkingLevelMap(withNone, false)
 }
 
 // ParseOMLXProfileModelID splits an oMLX `<model>:<profile>` identifier into
@@ -359,7 +359,7 @@ func thinkingLevelMapForSpec(spec DirectPiModelSpec) map[string]*string {
 	if isOMLXSpec(spec) {
 		return OMLXThinkingLevelMap(spec.Efforts)
 	}
-	return piThinkingLevelMap(spec.Efforts)
+	return piThinkingLevelMap(spec.Efforts, false)
 }
 
 func maxTokensForSpec(spec DirectPiModelSpec, contextWindow uint64) uint64 {

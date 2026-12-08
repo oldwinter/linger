@@ -179,9 +179,9 @@ async function renderPage(
 }
 
 function cards() {
-  return within(
-    screen.getByRole("region", { name: "Models & Keys" }),
-  ).getAllByRole("article");
+  return within(screen.getByRole("region", { name: "Models" })).getAllByRole(
+    "article",
+  );
 }
 
 function card(name: string) {
@@ -190,20 +190,34 @@ function card(name: string) {
   )!;
 }
 
-/** Each card as "name: status line", in page order. */
+/** Each card as "name: status line", or the name alone without one, in page order. */
 function statuses() {
   return cards().map((item) => {
     const toggle = within(item).getAllByRole("button")[0]!;
     const name = toggle.getAttribute("aria-label")!;
-    const statusText =
-      item.querySelector("[data-status-line]")?.textContent ??
-      toggle.textContent.slice(name.length);
-    return `${name}: ${statusText}`;
+    const statusText = item.querySelector("[data-status-line]")?.textContent;
+    return statusText ? `${name}: ${statusText}` : name;
   });
 }
 
+/** The text on a card's info icon, and the issue tone that colors it. */
+function infoOf(name: string) {
+  const item = card(name);
+  return {
+    text: item.querySelector('[role="tooltip"]')?.textContent ?? "",
+    tone: item.querySelector("[data-issue]")?.getAttribute("data-issue"),
+  };
+}
+
+/** Opens the disclosure of models this computer cannot download. */
+function openBlocked() {
+  fireEvent.click(
+    screen.getByRole("button", { name: /^Not available on this computer/ }),
+  );
+}
+
 async function findModels() {
-  return screen.findByRole("region", { name: "Models & Keys" });
+  return screen.findByRole("region", { name: "Models" });
 }
 
 function publishSnapshot(fixture: Fixture, view: LocalModelsView) {
@@ -221,7 +235,7 @@ function publishSnapshot(fixture: Fixture, view: LocalModelsView) {
 /** One card's status line, without its model name. */
 function statusOf(name: string) {
   return statuses()
-    .find((line) => line.startsWith(`${name}: `))!
+    .find((line) => line === name || line.startsWith(`${name}: `))!
     .slice(name.length + 2);
 }
 
@@ -286,24 +300,42 @@ describe("LocalModelsPage", () => {
     await renderPage(setup());
     await findModels();
 
-    expect(statuses()).toEqual([
-      "Qwen3 Coder 30B: Loaded · GPU 0 · 21.4 GB",
-      "Gemma 3 27B: Standby",
-      "GPT-OSS 20B: 12.1 GB",
-      "Gemma 3 4B: 3.3 GB",
-      "Llama 3.3 70B: 42.5 GB · runs slower",
-      "Llama 3.1 405B: Can't download · needs 230 GB",
-    ]);
     expect(
-      within(card("Qwen3 Coder 30B")).getByText("Installed"),
+      screen.getByRole("heading", { level: 2, name: "My Models" }),
     ).toBeVisible();
-    expect(within(card("Gemma 3 27B")).getByText("Installed")).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Model Market" }),
+    ).toBeVisible();
+    // Installed models first; what can be downloaded needs no status line.
+    expect(statuses()).toEqual([
+      "Qwen3 Coder 30B: Running",
+      "Gemma 3 27B: Stopped",
+      "GPT-OSS 20B",
+      "Gemma 3 4B",
+      "Llama 3.3 70B",
+    ]);
     expect(within(card("GPT-OSS 20B")).getByText("Recommended")).toBeVisible();
     expect(screen.queryByText("Sample data")).not.toBeInTheDocument();
-    // A model that can't be downloaded is dimmed inline under Available with no download action.
+
+    // A model this computer can never hold waits, dimmed and without an
+    // action, behind a collapsed disclosure.
+    const disclosure = screen.getByRole("button", {
+      name: "Not available on this computer (1)",
+    });
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    openBlocked();
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect(statuses()).toContain("Llama 3.1 405B");
+    // Only its name, which opens the details; no action.
     expect(within(card("Llama 3.1 405B")).getAllByRole("button")).toHaveLength(
       1,
     );
+    expect(infoOf("Llama 3.1 405B").text).toBe(
+      "Needs 230 GB of memory; this computer has 102.4 GB for models.",
+    );
+    openBlocked();
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    expect(statuses()).not.toContain("Llama 3.1 405B");
   });
 
   it("marks the model the Computer recommends, whatever its fit", async () => {
@@ -341,10 +373,7 @@ describe("LocalModelsPage", () => {
     ]);
     await renderPage(fixture, "?computer=computer-mac");
     await findModels();
-    expect(statuses()).toEqual([
-      "Spark-X2.6 4B: 2.6 GB",
-      "Qwen3.8 27B: 2.6 GB",
-    ]);
+    expect(statuses()).toEqual(["Spark-X2.6 4B", "Qwen3.8 27B"]);
     expect(
       within(card("Spark-X2.6 4B")).getByText("Recommended"),
     ).toBeVisible();
@@ -352,33 +381,51 @@ describe("LocalModelsPage", () => {
 
     cleanup();
     await renderPage(fixture, "?computer=computer-win");
-    await waitFor(() => expect(statuses()).toEqual(["Qwen3.5 9B: 2.6 GB"]));
+    await waitFor(() => expect(statuses()).toEqual(["Qwen3.5 9B"]));
     expect(within(card("Qwen3.5 9B")).getByText("Recommended")).toBeVisible();
   });
 
-  it("expands one row at a time to show a model's details", async () => {
+  it("expands each row on its own to show a model's key figures", async () => {
     await renderPage(setup());
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+    const coder = screen.getByRole("button", { name: "Qwen3 Coder 30B" });
+    fireEvent.click(coder);
+    expect(coder).toHaveAttribute("aria-expanded", "true");
     const details = screen.getByRole("region", {
       name: "Qwen3 Coder 30B details",
     });
-    expect(details).toHaveTextContent("21.4 GB on GPU 0 · RTX 4090");
-    expect(details).toHaveTextContent("Research agent, Code reviewer");
-    expect(details).toHaveTextContent("http://127.0.0.1:18100/v1");
-    expect(details).toHaveTextContent("46 tokens/s");
-    expect(details).toHaveTextContent("128K tokens");
+    for (const [label, value] of [
+      ["Memory", "21.4 GB"],
+      ["On disk", "18.6 GB"],
+      ["Context", "128K"],
+    ]) {
+      expect(details).toHaveTextContent(`${value}${label}`);
+    }
+    // The API address stays hidden until asked for.
+    expect(details).not.toHaveTextContent("http://127.0.0.1:18100/v1");
+    fireEvent.click(
+      within(details).getByRole("button", { name: "Show API address" }),
+    );
+    expect(details).toHaveTextContent("API addresshttp://127.0.0.1:18100/v1");
+    expect(details).not.toHaveTextContent("Qwen3 Coder 30B for tests.");
 
-    fireEvent.click(screen.getByRole("button", { name: "Llama 3.1 405B" }));
+    // The chevron opens a row too, and opening one leaves the others open.
+    fireEvent.click(card("Gemma 3 4B").querySelector("button[aria-hidden]")!);
+    const small = screen.getByRole("region", { name: "Gemma 3 4B details" });
+    expect(small).toHaveTextContent("3.3 GBDownload");
+    expect(
+      screen.getByRole("region", { name: "Qwen3 Coder 30B details" }),
+    ).toBeVisible();
+
+    fireEvent.click(coder);
+    expect(coder).toHaveAttribute("aria-expanded", "false");
     expect(
       screen.queryByRole("region", { name: "Qwen3 Coder 30B details" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("region", { name: "Llama 3.1 405B details" }),
-    ).toHaveTextContent(
-      "Needs 230 GB of memory; this computer has 102.4 GB for models.",
-    );
+      screen.getByRole("region", { name: "Gemma 3 4B details" }),
+    ).toBeVisible();
   });
 
   it("shows the Computer's pools and hardware in Details", async () => {
@@ -441,13 +488,13 @@ describe("LocalModelsPage", () => {
       }),
     );
     await waitFor(() =>
-      expect(statuses()).toContain("GPT-OSS 20B: Downloading · 32%"),
+      expect(
+        screen.getByRole("progressbar", {
+          name: "GPT-OSS 20B download progress",
+        }),
+      ).toHaveAttribute("aria-valuenow", "32"),
     );
-    expect(
-      screen.getByRole("progressbar", {
-        name: "GPT-OSS 20B download progress",
-      }),
-    ).toHaveAttribute("aria-valuenow", "32");
+    expect(statusOf("GPT-OSS 20B")).toBe("Downloading · 32%");
 
     publishSnapshot(
       fixture,
@@ -457,8 +504,13 @@ describe("LocalModelsPage", () => {
       }),
     );
     await waitFor(() =>
-      expect(statuses()).toContain("GPT-OSS 20B: Downloading · checking file"),
+      expect(
+        screen.getByRole("progressbar", {
+          name: "GPT-OSS 20B download progress",
+        }),
+      ).toHaveAttribute("aria-valuenow", "100"),
     );
+    expect(statusOf("GPT-OSS 20B")).toBe("Downloading");
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel GPT-OSS 20B" }));
     await waitFor(() =>
@@ -473,10 +525,12 @@ describe("LocalModelsPage", () => {
       }),
     );
     await waitFor(() =>
-      expect(statuses()).toContain(
-        "GPT-OSS 20B: Standby · no room to load yet",
-      ),
+      expect(statuses()).toContain("GPT-OSS 20B: Not enough memory"),
     );
+    expect(infoOf("GPT-OSS 20B")).toEqual({
+      text: "It downloaded, but there wasn't enough free GPU 1 to start it. Start it when there is room.",
+      tone: "warning",
+    });
   });
 
   it.each([
@@ -494,16 +548,14 @@ describe("LocalModelsPage", () => {
       await renderPage(fixture);
       await findModels();
 
-      expect(statusOf("Llama 3.3 70B")).toBe(
-        code === "NETWORK_UNAVAILABLE"
-          ? "Download stopped · network unavailable"
-          : code === "DISK_INSUFFICIENT"
-            ? "Download stopped · not enough disk"
-            : "Download stopped",
-      );
+      expect(statusOf("Llama 3.3 70B")).toBe("Download failed");
+      expect(infoOf("Llama 3.3 70B").tone).toBe("danger");
       expect(
         screen.queryByRole("button", { name: "Retry Llama 3.3 70B" }),
       ).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "Resume download Llama 3.3 70B" }),
+      ).toHaveTextContent("Retry");
       fireEvent.click(
         screen.getByRole("button", { name: "Resume download Llama 3.3 70B" }),
       );
@@ -575,6 +627,9 @@ describe("LocalModelsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel GPT-OSS 20B" }));
     await waitFor(() => expect(statusOf("GPT-OSS 20B")).toBe("Cancelling"));
     expect(
+      screen.queryByRole("button", { name: "Cancel GPT-OSS 20B" }),
+    ).toBeNull();
+    expect(
       card("GPT-OSS 20B").querySelector(".town-shimmer-text"),
     ).not.toBeNull();
 
@@ -597,7 +652,7 @@ describe("LocalModelsPage", () => {
 
     publishSnapshot(fixture, labView());
     answer();
-    await waitFor(() => expect(statusOf("GPT-OSS 20B")).toBe("12.1 GB"));
+    await waitFor(() => expect(statuses()).toContain("GPT-OSS 20B"));
   });
 
   it("discards a stopped download instead of removing it", async () => {
@@ -613,7 +668,8 @@ describe("LocalModelsPage", () => {
     const details = screen.getByRole("region", {
       name: "Llama 3.3 70B details",
     });
-    expect(details).toHaveTextContent("Last download");
+    // A partial file is not on the computer yet.
+    expect(details).toHaveTextContent("42.5 GBDownload");
     expect(
       within(details).queryByRole("button", { name: "Remove from computer" }),
     ).toBeNull();
@@ -635,11 +691,11 @@ describe("LocalModelsPage", () => {
   it.each([
     [
       "/home/ana/.local/share/localmodels/tools/gateway-home",
-      "It loaded, but Agents couldn't be given access to it: the folder /home/ana/.local/share/localmodels/tools/gateway-home belongs to another account. Quit LingerX, rename that folder, then open LingerX and load the model again.",
+      "It started, but Agents couldn't be given access to it: the folder /home/ana/.local/share/localmodels/tools/gateway-home belongs to another account. Quit LingerX, rename that folder, then open LingerX and start the model again.",
     ],
     [
       undefined,
-      "It loaded, but Agents couldn't be given access to it: a LingerX folder on the computer belongs to another account.",
+      "It started, but Agents couldn't be given access to it: a LingerX folder on the computer belongs to another account.",
     ],
   ])(
     "explains a gateway folder another account owns (path %s)",
@@ -658,16 +714,12 @@ describe("LocalModelsPage", () => {
       );
       await findModels();
 
-      fireEvent.click(screen.getByRole("button", { name: "Llama 3.3 70B" }));
-      const details = screen.getByRole("region", {
-        name: "Llama 3.3 70B details",
-      });
-      expect(details).toHaveTextContent(copy);
-      expect(details).not.toHaveTextContent("raw gateway detail");
+      expect(infoOf("Llama 3.3 70B")).toEqual({ text: copy, tone: "danger" });
+      expect(card("Llama 3.3 70B")).not.toHaveTextContent("raw gateway detail");
     },
   );
 
-  it("retries a model that failed to load with a load and still offers Remove", async () => {
+  it("retries a model that failed to start with a load and still offers Remove", async () => {
     const fixture = setup([
       withModel(macView(), "llama3.3-70b:Q4_K_M", {
         error: { code: "ENGINE_START_FAILED" },
@@ -677,14 +729,15 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture);
     await findModels();
 
-    expect(statusOf("Llama 3.3 70B")).toBe(
-      "Couldn't load · engine didn't start",
-    );
+    expect(statusOf("Llama 3.3 70B")).toBe("Failed to start");
+    expect(infoOf("Llama 3.3 70B")).toEqual({
+      text: "The model engine didn't start.",
+      tone: "danger",
+    });
     fireEvent.click(screen.getByRole("button", { name: "Llama 3.3 70B" }));
     const details = screen.getByRole("region", {
       name: "Llama 3.3 70B details",
     });
-    expect(details).toHaveTextContent("Last load");
     expect(
       within(details).getByRole("button", { name: "Remove from computer" }),
     ).toBeEnabled();
@@ -711,7 +764,7 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture);
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Load Gemma 3 27B" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Gemma 3 27B" }));
     await waitFor(() =>
       expect(fixture.actions).toEqual([
         {
@@ -729,39 +782,22 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture, "?computer=computer-mac");
     await findModels();
 
-    expect(statuses()).toContain(
-      "Llama 3.3 70B: Couldn't load · not enough free memory",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Llama 3.3 70B" }));
-    const details = screen.getByRole("region", {
-      name: "Llama 3.3 70B details",
-    });
-    expect(details).toHaveTextContent(
-      "There wasn't enough free memory to load it.",
+    expect(statuses()).toContain("Llama 3.3 70B: Failed to start");
+    expect(infoOf("Llama 3.3 70B").text).toBe(
+      "There wasn't enough free memory to start it.",
     );
     // Diagnostic text from the Computer is never shown.
-    expect(details).not.toHaveTextContent("need 46 GiB");
+    expect(card("Llama 3.3 70B")).not.toHaveTextContent("need 46 GiB");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    expect(dialog).toHaveTextContent(
-      "Llama 3.3 70B needs 46 GB on Unified memory; 36.9 GB is free.",
-    );
-    const gptOss = within(dialog).getByRole("checkbox", {
-      name: /GPT-OSS 20B/,
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Llama 3.3 70B?",
     });
-    expect(gptOss).toBeChecked();
-    expect(dialog).toHaveTextContent(
-      "Another Me will move to standby and load on next message once memory is free.",
-    );
-
-    fireEvent.click(gptOss);
-    expect(within(dialog).getByRole("button", { name: "Load" })).toBeDisabled();
-    fireEvent.click(gptOss);
+    expect(dialog).toHaveTextContent("This stops GPT-OSS 20B (14.3 GB).");
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     );
 
     await waitFor(() =>
@@ -799,14 +835,16 @@ describe("LocalModelsPage", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    const dialog = screen.getByRole("dialog", { name: "Not enough memory" });
     expect(dialog).toHaveTextContent(
-      "Llama 3.3 70B needs more than all 40 GB of Unified memory, so it can't load there.",
+      "Llama 3.3 70B needs 46 GB; 40 GB is free. Close some apps and try again.",
     );
-    expect(within(dialog).getByRole("button", { name: "Load" })).toBeDisabled();
+    expect(
+      within(dialog).queryByRole("button", { name: "Start" }),
+    ).not.toBeInTheDocument();
   });
 
-  it("names the apps holding the memory instead of calling the model too big", async () => {
+  it("asks to close apps when a model fits the empty pool but not its free memory", async () => {
     const lab = labView();
     const qwen = localModel({
       id: "qwen3-14b:Q4_K_M",
@@ -831,27 +869,17 @@ describe("LocalModelsPage", () => {
     );
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Load Qwen3 14B" }));
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    fireEvent.click(screen.getByRole("button", { name: "Start Qwen3 14B" }));
+    const dialog = screen.getByRole("dialog", { name: "Not enough memory" });
     expect(dialog).toHaveTextContent(
-      "Qwen3 14B needs 8.9 GB on GPU 0 · RTX 4090; 7 GB is free.",
+      "Qwen3 14B needs 8.9 GB; 7 GB is free. Close some apps and try again.",
     );
-    expect(dialog).not.toHaveTextContent("empty");
-    const inUse = within(dialog).getByRole("list", {
-      name: "Also using this memory",
-    });
     expect(
-      within(inUse)
-        .getAllByRole("listitem")
-        .map((item) => item.textContent),
-    ).toEqual(["Other apps8 GB", "Qwen3 Embedding1 GB"]);
-    expect(dialog).toHaveTextContent(
-      "Other apps are using 8 GB. Close other apps that use GPU 0, then click Recheck memory.",
-    );
-    expect(within(dialog).getByRole("button", { name: "Load" })).toBeDisabled();
+      within(dialog).queryByRole("button", { name: "Start" }),
+    ).not.toBeInTheDocument();
   });
 
-  it("lists other apps when unloading every model still isn't enough", async () => {
+  it("offers no unload when unloading every model still isn't enough", async () => {
     const lab = labView();
     const pool = gpuPool(0, 24, [
       { gb: 10, id: "qwen3-coder-30b:Q4_K_M", name: "Qwen3 Coder 30B" },
@@ -871,19 +899,15 @@ describe("LocalModelsPage", () => {
     );
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Load Gemma 3 27B" }));
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    expect(
-      within(dialog).getByRole("checkbox", { name: /Qwen3 Coder 30B/ }),
-    ).not.toBeChecked();
-    expect(
-      within(
-        within(dialog).getByRole("list", { name: "Also using this memory" }),
-      ).getByRole("listitem"),
-    ).toHaveTextContent("Other apps12 GB");
+    fireEvent.click(screen.getByRole("button", { name: "Start Gemma 3 27B" }));
+    const dialog = screen.getByRole("dialog", { name: "Not enough memory" });
     expect(dialog).toHaveTextContent(
-      "Other apps are using 12 GB. Close other apps that use GPU 0, then click Recheck memory.",
+      "Gemma 3 27B needs 13 GB; 2 GB is free. Close some apps and try again.",
     );
+    expect(dialog).not.toHaveTextContent("Qwen3 Coder 30B");
+    expect(
+      within(dialog).queryByRole("button", { name: "Stop and start" }),
+    ).not.toBeInTheDocument();
   });
 
   it("asks before unloading a model an Agent uses, and not otherwise", async () => {
@@ -891,21 +915,22 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture);
     await findModels();
 
-    expect(
-      within(card("Qwen3 Coder 30B")).getByText("2 Agents"),
-    ).toHaveAttribute("title", "Used by Research agent, Code reviewer");
+    // Who uses a model shows where it matters: before unloading it.
+    expect(within(card("Qwen3 Coder 30B")).queryByText("2 Agents")).toBeNull();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Unload Qwen3 Coder 30B" }),
+      await screen.findByRole("button", { name: "Stop Qwen3 Coder 30B" }),
     );
     const dialog = screen.getByRole("dialog", {
-      name: "Unload Qwen3 Coder 30B?",
+      name: "Stop Qwen3 Coder 30B?",
     });
     expect(dialog).toHaveTextContent(
-      "Research agent, Code reviewer use this model. Unloading moves it to standby to free memory now; it loads automatically on next message when memory is free.",
+      "Frees up 21.4 GB of memory immediately. It automatically starts again when an Agent uses it.",
     );
+    // The title warns, since unloading reaches those Agents.
+    expect(dialog.querySelector(".text-app-warning")).not.toBeNull();
     expect(fixture.actions).toEqual([]);
-    fireEvent.click(within(dialog).getByRole("button", { name: "Unload" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Stop" }));
     await waitFor(() =>
       expect(fixture.actions).toEqual([
         {
@@ -921,17 +946,9 @@ describe("LocalModelsPage", () => {
       models: labView().models.map((item) => ({ ...item, used_by: [] })),
       observed_at: "2026-11-13T10:00:05.000Z",
     });
-    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
-    await waitFor(() =>
-      expect(
-        screen.getByRole("region", { name: "Qwen3 Coder 30B details" }),
-      ).toHaveTextContent("No Agent yet"),
-    );
-    expect(
-      within(card("Qwen3 Coder 30B")).queryByText(/^\d+ Agents?$/),
-    ).not.toBeInTheDocument();
+    // The Stop button returns once the new snapshot settles the request.
     fireEvent.click(
-      screen.getByRole("button", { name: "Unload Qwen3 Coder 30B" }),
+      await screen.findByRole("button", { name: "Stop Qwen3 Coder 30B" }),
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await waitFor(() => expect(fixture.actions).toHaveLength(2));
@@ -952,10 +969,10 @@ describe("LocalModelsPage", () => {
       name: "Remove Qwen3 Coder 30B?",
     });
     expect(dialog).toHaveTextContent(
-      "Unloads it, deletes its files and frees 18.6 GB of disk on lab-118.",
+      "Deletes its files and frees 18.6 GB of disk.",
     );
     expect(dialog).toHaveTextContent(
-      "Research agent, Code reviewer use this model and can't answer until you choose another model for them.",
+      "Agents that use it will need another model.",
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     await waitFor(() =>
@@ -982,14 +999,16 @@ describe("LocalModelsPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Gemma 3 27B" }));
     const details = screen.getByRole("region", { name: "Gemma 3 27B details" });
-    expect(details).toHaveTextContent("Used byWriter");
+    // The row says it starts again on its own; the details repeat nothing.
+    expect(statusOf("Gemma 3 27B")).toBe("Stopped · starts when needed");
+    expect(details).not.toHaveTextContent("Writer");
     fireEvent.click(
       within(details).getByRole("button", { name: "Remove from computer" }),
     );
     const dialog = screen.getByRole("dialog", { name: "Remove Gemma 3 27B?" });
     expect(dialog).toHaveTextContent("Deletes its files");
     expect(dialog).toHaveTextContent(
-      "Writer uses this model and can't answer until you choose another model for it.",
+      "Agents that use it will need another model.",
     );
   });
 
@@ -1000,15 +1019,15 @@ describe("LocalModelsPage", () => {
     await findModels();
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
-      "Models & Keys",
+      "Models",
     );
     expect(
       screen.getByText(
-        "Only the person who connected lab-118 can download, load or remove its models.",
+        "Only the person who connected lab-118 can download, start or remove its models.",
       ),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Unload Qwen3 Coder 30B" }),
+      screen.getByRole("button", { name: "Stop Qwen3 Coder 30B" }),
     ).toBeDisabled();
     expect(screen.getByText(/Address search:/)).toHaveTextContent(
       "?computer=computer-lab",
@@ -1027,13 +1046,13 @@ describe("LocalModelsPage", () => {
     expect(card("Qwen3 Coder 30B")).toBeVisible();
     expect(
       screen.getByText(
-        "Only the person who connected lab-118 can download, load or remove its models.",
+        "Only the person who connected lab-118 can download, start or remove its models.",
       ),
     ).toBeVisible();
   });
 
   it.each([
-    ["Unload Qwen3 Coder 30B", "Unload Qwen3 Coder 30B?", "Unload"],
+    ["Stop Qwen3 Coder 30B", "Stop Qwen3 Coder 30B?", "Stop"],
     ["Remove from computer", "Remove Qwen3 Coder 30B?", "Remove"],
   ])(
     "disables an open %s confirmation once the Computer goes offline",
@@ -1062,15 +1081,15 @@ describe("LocalModelsPage", () => {
     },
   );
 
-  it("disables an open Unload confirmation once the model is no longer loaded", async () => {
+  it("disables an open Stop confirmation once the model stops running", async () => {
     const fixture = setup([labView()]);
     await renderPage(fixture);
     await findModels();
     fireEvent.click(
-      screen.getByRole("button", { name: "Unload Qwen3 Coder 30B" }),
+      screen.getByRole("button", { name: "Stop Qwen3 Coder 30B" }),
     );
     const dialog = await screen.findByRole("dialog", {
-      name: "Unload Qwen3 Coder 30B?",
+      name: "Stop Qwen3 Coder 30B?",
     });
 
     publishSnapshot(
@@ -1082,7 +1101,7 @@ describe("LocalModelsPage", () => {
     );
     await waitFor(() =>
       expect(
-        within(dialog).getByRole("button", { name: "Unload" }),
+        within(dialog).getByRole("button", { name: "Stop" }),
       ).toBeDisabled(),
     );
   });
@@ -1098,11 +1117,11 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture);
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Load Gemma 3 27B" }));
-    await waitFor(() => expect(statusOf("Gemma 3 27B")).toMatch(/^Loading/));
+    fireEvent.click(screen.getByRole("button", { name: "Start Gemma 3 27B" }));
+    await waitFor(() => expect(statusOf("Gemma 3 27B")).toMatch(/^Starting/));
     const row = card("Gemma 3 27B");
     expect(
-      within(row).queryByRole("button", { name: "Load Gemma 3 27B" }),
+      within(row).queryByRole("button", { name: "Start Gemma 3 27B" }),
     ).toBeNull();
     expect(row.querySelector(".town-shimmer-text")).not.toBeNull();
 
@@ -1110,35 +1129,34 @@ describe("LocalModelsPage", () => {
     const readsBefore = reads;
     answer();
     await waitFor(() => expect(reads).toBeGreaterThan(readsBefore));
-    expect(statusOf("Gemma 3 27B")).toMatch(/^Loading/);
+    expect(statusOf("Gemma 3 27B")).toMatch(/^Starting/);
 
     publishSnapshot(
       fixture,
       withModel(labView(), "gemma3-27b:Q4_K_M", { state: "loaded" }),
     );
-    await waitFor(() => expect(statusOf("Gemma 3 27B")).toMatch(/^Loaded/));
+    await waitFor(() => expect(statusOf("Gemma 3 27B")).toMatch(/^Running/));
   });
 
-  it("spins and disables the row's button while an unload is sent", async () => {
+  it("says Stopping instead of the row's button while an unload is sent", async () => {
     const fixture = setup();
     const answer = holdActions(fixture, () => accepted("unload"));
     await renderPage(fixture);
     await findModels();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Unload Qwen3 Coder 30B" }),
+      screen.getByRole("button", { name: "Stop Qwen3 Coder 30B" }),
     );
     fireEvent.click(
       within(
-        screen.getByRole("dialog", { name: "Unload Qwen3 Coder 30B?" }),
-      ).getByRole("button", { name: "Unload" }),
+        screen.getByRole("dialog", { name: "Stop Qwen3 Coder 30B?" }),
+      ).getByRole("button", { name: "Stop" }),
     );
-    const unload = await screen.findByRole("button", {
-      name: "Unload Qwen3 Coder 30B",
-    });
-    await waitFor(() => expect(unload).toHaveAttribute("aria-busy", "true"));
-    expect(unload).toBeDisabled();
-    expect(statusOf("Qwen3 Coder 30B")).toBe("Unloading");
+    await waitFor(() => expect(statusOf("Qwen3 Coder 30B")).toBe("Stopping"));
+    // The status says what is under way; the button would only repeat it.
+    expect(
+      screen.queryByRole("button", { name: "Stop Qwen3 Coder 30B" }),
+    ).toBeNull();
 
     answer();
     publishSnapshot(
@@ -1146,11 +1164,36 @@ describe("LocalModelsPage", () => {
       withModel(labView(), "qwen3-coder-30b:Q4_K_M", { state: "idle" }),
     );
     await waitFor(() =>
-      expect(statusOf("Qwen3 Coder 30B")).toMatch(/^Standby/),
+      expect(statusOf("Qwen3 Coder 30B")).toBe("Stopped · starts when needed"),
     );
+    // Its Agents still use it, so it resumes rather than starts.
     expect(
-      screen.getByRole("button", { name: "Load Qwen3 Coder 30B" }),
+      screen.getByRole("button", { name: "Resume Qwen3 Coder 30B" }),
     ).toBeEnabled();
+  });
+
+  it("offers Start, not Resume, for a stopped model its Agents use that lacks memory", async () => {
+    await renderPage(
+      setup([
+        withModel(labView(), "qwen3-coder-30b:Q4_K_M", {
+          availability: {
+            downloadable: true,
+            reason: { code: "MEMORY_INSUFFICIENT", need_bytes: gb(40) },
+          },
+          state: "idle",
+        }),
+      ]),
+    );
+    await findModels();
+
+    // Its info icon says to free memory and click Start, so the button agrees.
+    expect(statusOf("Qwen3 Coder 30B")).toBe("Not enough memory");
+    expect(
+      await screen.findByRole("button", { name: "Start Qwen3 Coder 30B" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Resume Qwen3 Coder 30B" }),
+    ).toBeNull();
   });
 
   it("puts the row back and explains when the Computer refuses", async () => {
@@ -1161,16 +1204,16 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture);
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Load Gemma 3 27B" }));
-    await waitFor(() => expect(statusOf("Gemma 3 27B")).toMatch(/^Loading/));
+    fireEvent.click(screen.getByRole("button", { name: "Start Gemma 3 27B" }));
+    await waitFor(() => expect(statusOf("Gemma 3 27B")).toMatch(/^Starting/));
 
     answer();
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Gemma 3 27B: There isn't enough free memory to load it. Close memory-heavy apps or unload another model, then recheck memory.",
+      "Gemma 3 27B: There isn't enough free memory to start it. Close memory-heavy apps or stop another model, then recheck memory.",
     );
-    expect(statusOf("Gemma 3 27B")).toMatch(/^Standby/);
+    expect(statusOf("Gemma 3 27B")).toBe("Stopped");
     expect(
-      screen.getByRole("button", { name: "Load Gemma 3 27B" }),
+      screen.getByRole("button", { name: "Start Gemma 3 27B" }),
     ).toBeEnabled();
   });
 
@@ -1182,9 +1225,9 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture);
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Load Gemma 3 27B" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Gemma 3 27B" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Gemma 3 27B: There isn't enough free memory to load it. Close memory-heavy apps or unload another model, then recheck memory.",
+      "Gemma 3 27B: There isn't enough free memory to start it. Close memory-heavy apps or stop another model, then recheck memory.",
     );
     expect(screen.queryByText(/raw refusal detail/)).not.toBeInTheDocument();
   });
@@ -1207,7 +1250,7 @@ describe("LocalModelsPage", () => {
       "lab-118 is offline (last seen 3 hours ago). This is what it last reported. Reconnect it in Computers to manage its models.",
     );
     expect(
-      screen.getByRole("button", { name: "Load Gemma 3 27B" }),
+      screen.getByRole("button", { name: "Start Gemma 3 27B" }),
     ).toBeDisabled();
     expect(
       screen.getByRole("button", { name: "Download GPT-OSS 20B" }),
@@ -1225,10 +1268,10 @@ describe("LocalModelsPage", () => {
     await findModels();
 
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Only the person who connected lab-118 can download, load or remove its models.",
+      "Only the person who connected lab-118 can download, start or remove its models.",
     );
     expect(
-      screen.getByRole("button", { name: "Unload Qwen3 Coder 30B" }),
+      screen.getByRole("button", { name: "Stop Qwen3 Coder 30B" }),
     ).toBeDisabled();
     expect(
       screen.getByRole("button", { name: "Download GPT-OSS 20B" }),
@@ -1269,7 +1312,7 @@ describe("LocalModelsPage", () => {
       expect(empty).toHaveTextContent(body);
       expect(empty).not.toHaveTextContent("raw tool output");
       expect(
-        screen.queryByRole("region", { name: "Models & Keys" }),
+        screen.queryByRole("region", { name: "Models" }),
       ).not.toBeInTheDocument();
       expect(
         screen.queryByRole("button", { name: "Details" }),
@@ -1294,16 +1337,12 @@ describe("LocalModelsPage", () => {
     await renderPage(setup());
     await findModels();
 
-    expect(statuses()).toContain(
-      "Llama 3.1 405B: Can't download · needs 230 GB",
-    );
+    openBlocked();
+    expect(statuses()).toContain("Llama 3.1 405B");
     fireEvent.click(screen.getByRole("button", { name: "Llama 3.1 405B" }));
-    const memory = within(
+    expect(
       screen.getByRole("region", { name: "Llama 3.1 405B details" }),
-    )
-      .getByText("Memory")
-      .closest("div")!;
-    expect(memory).toHaveTextContent(/^Memory230 GBRuntime memory$/);
+    ).toHaveTextContent("230 GBMemory220 GBDownload128KContext");
   });
 
   it("shows a loaded model's endpoint without a gateway model id", async () => {
@@ -1317,17 +1356,21 @@ describe("LocalModelsPage", () => {
     );
     await findModels();
 
-    expect(statuses()[0]).toBe("Qwen3 Coder 30B: Loaded · GPU 0 · 21.4 GB");
+    expect(statuses()[0]).toBe("Qwen3 Coder 30B: Running");
     fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
-    expect(
-      screen.getByRole("region", { name: "Qwen3 Coder 30B details" }),
-    ).toHaveTextContent("http://127.0.0.1:18100/v1");
+    const details = screen.getByRole("region", {
+      name: "Qwen3 Coder 30B details",
+    });
+    fireEvent.click(
+      within(details).getByRole("button", { name: "Show API address" }),
+    );
+    expect(details).toHaveTextContent("http://127.0.0.1:18100/v1");
   });
 
   it("keeps the chosen Computer in the address", async () => {
     await renderPage(setup(), "?computer=computer-mac");
     await findModels();
-    expect(statuses()[0]).toBe("GPT-OSS 20B: Loaded · Memory · 14.3 GB");
+    expect(statuses()[0]).toBe("GPT-OSS 20B: Running");
 
     fireEvent.click(screen.getByRole("combobox", { name: "Computer" }));
     fireEvent.click(await screen.findByRole("option", { name: "lab-118" }));
@@ -1337,9 +1380,7 @@ describe("LocalModelsPage", () => {
         screen.getByText("Address search: ?computer=computer-lab"),
       ).toBeVisible(),
     );
-    await waitFor(() =>
-      expect(statuses()[0]).toBe("Qwen3 Coder 30B: Loaded · GPU 0 · 21.4 GB"),
-    );
+    await waitFor(() => expect(statuses()[0]).toBe("Qwen3 Coder 30B: Running"));
   });
 
   it("opens the desktop app's own Computer when the address names none", async () => {
@@ -1363,9 +1404,7 @@ describe("LocalModelsPage", () => {
         screen.getByRole("combobox", { name: "Computer" }),
       ).toHaveTextContent("Mac Studio"),
     );
-    await waitFor(() =>
-      expect(statuses()[0]).toBe("GPT-OSS 20B: Loaded · Memory · 14.3 GB"),
-    );
+    await waitFor(() => expect(statuses()[0]).toBe("GPT-OSS 20B: Running"));
   });
 
   it("prefers the saved browser choice over the desktop app's own Computer when both are present", async () => {
@@ -1393,9 +1432,7 @@ describe("LocalModelsPage", () => {
         screen.getByRole("combobox", { name: "Computer" }),
       ).toHaveTextContent("Mac Studio"),
     );
-    await waitFor(() =>
-      expect(statuses()[0]).toBe("GPT-OSS 20B: Loaded · Memory · 14.3 GB"),
-    );
+    await waitFor(() => expect(statuses()[0]).toBe("GPT-OSS 20B: Running"));
   });
 
   it("remembers the last selected Computer in browser storage and reopens it when returning without a query param", async () => {
@@ -1411,9 +1448,7 @@ describe("LocalModelsPage", () => {
     // Switching to Mac Studio persists the choice for this tenant.
     fireEvent.click(screen.getByRole("combobox", { name: "Computer" }));
     fireEvent.click(await screen.findByRole("option", { name: "Mac Studio" }));
-    await waitFor(() =>
-      expect(statuses()[0]).toBe("GPT-OSS 20B: Loaded · Memory · 14.3 GB"),
-    );
+    await waitFor(() => expect(statuses()[0]).toBe("GPT-OSS 20B: Running"));
     expect(
       window.localStorage.getItem(`linger.models.lastComputer:${tenantId}`),
     ).toBe("computer-mac");
@@ -1425,7 +1460,7 @@ describe("LocalModelsPage", () => {
     expect(
       screen.getByRole("combobox", { name: "Computer" }),
     ).toHaveTextContent("Mac Studio");
-    expect(statuses()[0]).toBe("GPT-OSS 20B: Loaded · Memory · 14.3 GB");
+    expect(statuses()[0]).toBe("GPT-OSS 20B: Running");
 
     // A stale stored ID that is no longer owned falls back to the first online Computer.
     cleanup();
@@ -1468,7 +1503,7 @@ describe("LocalModelsPage", () => {
     ).toBe("computer-mac");
   });
 
-  it("shows rich model card icons and keeps metadata in expanded details", async () => {
+  it("shows rich model card icons and only key figures in expanded details", async () => {
     const richLab = withModel(labView(), "qwen3-coder-30b:Q4_K_M", {
       active_parameters: "3B",
       architecture: "moe",
@@ -1493,12 +1528,8 @@ describe("LocalModelsPage", () => {
     expect(qwenTile).toBeInTheDocument();
     expect(qwenTile).toHaveAttribute("data-brand", "qwen");
     expect(qwenTile?.querySelector("img")).toBeInTheDocument();
-    expect(within(coderCard).getByText("2 Agents")).toBeVisible();
+    expect(within(coderCard).queryByText("2 Agents")).toBeNull();
     expect(within(coderCard).queryByText("3B active")).not.toBeInTheDocument();
-    expect(coderCard.querySelector("button[aria-hidden]")).toHaveAttribute(
-      "tabindex",
-      "-1",
-    );
 
     const gemmaCard = card("Gemma 3 4B");
     expect(gemmaCard).toHaveAttribute("data-status", "available");
@@ -1506,26 +1537,17 @@ describe("LocalModelsPage", () => {
     expect(gemmaTile).toBeInTheDocument();
     expect(gemmaTile).toHaveAttribute("data-brand", "gemma");
     expect(gemmaTile?.querySelector("img")).toBeInTheDocument();
-    expect(within(gemmaCard).queryByText("128K")).not.toBeInTheDocument();
+    expect(gemmaCard.firstElementChild).not.toHaveTextContent("128K");
 
     fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
     const details = screen.getByRole("region", {
       name: "Qwen3 Coder 30B details",
     });
-    expect(details).toHaveTextContent("PublisherAlibaba Cloud");
-    expect(details).toHaveTextContent("Parameters30B · 3B active (MoE)");
-    expect(details).toHaveTextContent("Coding");
-    expect(details).toHaveTextContent("46 tokens/s · 613 prompt tokens/s");
-    expect(details).toHaveTextContent("LicenseApache-2.0");
-    const link = within(details).getByRole("link", {
-      name: "huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct",
-    });
-    expect(link).toHaveAttribute(
-      "href",
-      "https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct",
-    );
-    expect(link).toHaveAttribute("target", "_blank");
-    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    // Details carry the key figures only; the catalog metadata stays out.
+    expect(details).toHaveTextContent("30BParameters21.4 GBMemory");
+    expect(details).not.toHaveTextContent("Alibaba Cloud");
+    expect(details).not.toHaveTextContent("Apache-2.0");
+    expect(within(details).queryByRole("link")).not.toBeInTheDocument();
   });
 
   it("distinguishes card states and keeps a single-node responsive header without competing utilities", async () => {
@@ -1564,33 +1586,12 @@ describe("LocalModelsPage", () => {
     const failedCard = card("Gemma 3 27B");
     expect(failedCard).toHaveAttribute("data-status", "failed");
 
+    openBlocked();
     const unavailableCard = card("Llama 3.1 405B");
     expect(unavailableCard).toHaveAttribute("data-status", "unavailable");
   });
 
-  it("shows live download rate and ETA when bytes_per_second is reported", async () => {
-    const mb = 1024 * 1024;
-    await renderPage(
-      setup([
-        withModel(labView(), "gpt-oss-20b:Q4_K_M", {
-          download: {
-            bytes_per_second: 50 * mb,
-            done_bytes: 5_000 * mb,
-            step: "download",
-            total_bytes: 20_000 * mb,
-          },
-          state: "downloading",
-        }),
-      ]),
-    );
-    await findModels();
-
-    expect(statuses()).toContain(
-      "GPT-OSS 20B: Downloading · 25% · 50 MB/s · 5m left",
-    );
-  });
-
-  it("shows direct Pi readiness above Endpoint on an expanded loaded model", async () => {
+  it("keeps a ready loaded model quiet about Pi and shows its API address on request", async () => {
     const view = labView();
     const computer = {
       ...inventoryComputer(view),
@@ -1616,23 +1617,27 @@ describe("LocalModelsPage", () => {
     const details = screen.getByRole("region", {
       name: "Qwen3 Coder 30B details",
     });
-    expect(details).toHaveTextContent("ConnectionReady · Direct (Pi)");
-    expect(details).toHaveTextContent("Endpointhttp://127.0.0.1:18100/v1");
+    // Agents can use it, so nothing about Pi shows.
+    expect(
+      screen.getByRole("button", { name: "Qwen3 Coder 30B" }),
+    ).not.toHaveAccessibleDescription();
+    expect(details).not.toHaveTextContent("Pi");
+    fireEvent.click(
+      within(details).getByRole("button", { name: "Show API address" }),
+    );
+    expect(details).toHaveTextContent("API addresshttp://127.0.0.1:18100/v1");
   });
 
-  it("reflects Pi runtime setup, catalog registration, and failure states in the Connection row", async () => {
+  it("says on the info icon when Agents cannot use a loaded model yet", async () => {
     const fixture = setup([labView()]);
     await renderPage(fixture);
     await findModels();
 
     fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
-    const details = screen.getByRole("region", {
-      name: "Qwen3 Coder 30B details",
-    });
-    expect(details).toHaveTextContent("ConnectionDirect · Pi not installed");
-    expect(
-      screen.queryByRole("button", { name: /Use Qwen3 Coder 30B with/u }),
-    ).toBeNull();
+    const row = screen.getByRole("button", { name: "Qwen3 Coder 30B" });
+    expect(row).toHaveAccessibleDescription(
+      "Agents can't use this model right now.",
+    );
 
     const computer = fixture.runtime.seed.localComputers[0]!;
     computer.runtimes = [
@@ -1652,11 +1657,10 @@ describe("LocalModelsPage", () => {
       type: "resource.invalidated",
     });
     await waitFor(() =>
-      expect(details).toHaveTextContent("ConnectionDirect · Setting up Pi…"),
+      expect(row).toHaveAccessibleDescription(
+        "Getting this model ready for Agents…",
+      ),
     );
-    expect(
-      screen.queryByRole("button", { name: /Use Qwen3 Coder 30B with/u }),
-    ).toBeNull();
 
     computer.runtimes = computer.runtimes.map((runtime) =>
       runtime.type === "pi"
@@ -1672,15 +1676,10 @@ describe("LocalModelsPage", () => {
       type: "resource.invalidated",
     });
     await waitFor(() =>
-      expect(details).toHaveTextContent(
-        "ConnectionDirect · Registering with Pi…",
+      expect(row).toHaveAccessibleDescription(
+        "Getting this model ready for Agents…",
       ),
     );
-    expect(
-      await screen.findByRole("button", {
-        name: "Use Qwen3 Coder 30B with Jenny's Delegate",
-      }),
-    ).toBeVisible();
 
     computer.runtimes = computer.runtimes.map((runtime) =>
       runtime.type === "pi" ? { ...runtime, status: "error" } : runtime,
@@ -1694,124 +1693,10 @@ describe("LocalModelsPage", () => {
       type: "resource.invalidated",
     });
     await waitFor(() =>
-      expect(details).toHaveTextContent("ConnectionDirect · Pi unavailable"),
+      expect(row).toHaveAccessibleDescription(
+        "Agents can't use this model right now.",
+      ),
     );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", { name: /Use Qwen3 Coder 30B with/u }),
-      ).toBeNull(),
-    );
-  });
-
-  it("switches Another Me to a loaded model in one click and opens its chat", async () => {
-    const fixture = setup();
-    enableReadyPi(fixture);
-    acceptTenantAgentUpdates(fixture.runtime);
-    await renderPage(fixture);
-    await findModels();
-
-    const useButton = await screen.findByRole("button", {
-      name: "Use Qwen3 Coder 30B with Jenny's Delegate",
-    });
-    fireEvent.click(useButton);
-
-    await waitFor(() =>
-      expect(
-        fixture.runtime.server.requestsTo(
-          "PATCH",
-          "/v0/tenants/{tenantId}/agents/{agentId}",
-        ),
-      ).toHaveLength(1),
-    );
-    const openChat = await screen.findByRole("link", { name: "Open chat" });
-    expect(openChat).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/rooms/room-another-me/chat",
-    );
-    expect(
-      within(card("Qwen3 Coder 30B")).getByText("3 Agents"),
-    ).toHaveAttribute(
-      "title",
-      "Used by Research agent, Code reviewer, Jenny's Delegate",
-    );
-
-    fireEvent.click(openChat);
-    expect(await screen.findByText("Another Me room")).toBeVisible();
-  });
-
-  it("lets the Sponsor switch other Agents from Used by while disabling busy ones", async () => {
-    const fixture = setup();
-    enableReadyPi(fixture);
-    acceptTenantAgentUpdates(fixture.runtime);
-    fixture.runtime.seed.tenantAgents = fixture.runtime.seed.tenantAgents.map(
-      (agent) =>
-        agent.actor.id === "actor-codex"
-          ? {
-              ...agent,
-              availability: {
-                active_task_count: 1,
-                label: "Working",
-                status: "online",
-              },
-            }
-          : agent,
-    );
-    await renderPage(fixture);
-    await findModels();
-
-    await screen.findByRole("button", {
-      name: "Use Qwen3 Coder 30B with Jenny's Delegate",
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
-    const details = screen.getByRole("region", {
-      name: "Qwen3 Coder 30B details",
-    });
-    const switcher = within(details).getByRole("combobox", {
-      name: "Switch an Agent to Qwen3 Coder 30B",
-    });
-    fireEvent.click(switcher);
-    const busyCodex = await screen.findByRole("option", {
-      name: "Codex · Working",
-    });
-    expect(busyCodex).toBeDisabled();
-
-    // Finish Codex's active turn, then switch Codex from Used by.
-    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
-    fixture.runtime.seed.tenantAgents = fixture.runtime.seed.tenantAgents.map(
-      (agent) =>
-        agent.actor.id === "actor-codex"
-          ? {
-              ...agent,
-              availability: {
-                active_task_count: 0,
-                label: "Online",
-                status: "online",
-              },
-            }
-          : agent,
-    );
-    fixture.runtime.events.emitSignal({
-      hint: { id: "actor-codex", resource: "agents", tenant_id: tenantId },
-      type: "resource.invalidated",
-    });
-
-    fireEvent.click(
-      within(details).getByRole("combobox", {
-        name: "Switch an Agent to Qwen3 Coder 30B",
-      }),
-    );
-    fireEvent.click(await screen.findByRole("option", { name: "Codex" }));
-
-    await waitFor(() =>
-      expect(
-        fixture.runtime.server.requestsTo(
-          "PATCH",
-          "/v0/tenants/{tenantId}/agents/{agentId}",
-        ),
-      ).toHaveLength(1),
-    );
-    expect(details).toHaveTextContent("Codex");
   });
 
   it("hands affected Agents over automatically once a Make room replacement model loads", async () => {
@@ -1844,14 +1729,15 @@ describe("LocalModelsPage", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    const handoff = within(dialog).getByRole("checkbox", {
-      name: "Switch Jenny's Delegate to Llama 3.3 70B once loaded",
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Llama 3.3 70B?",
     });
-    expect(handoff).toBeChecked();
+    expect(dialog).toHaveTextContent(
+      "This stops GPT-OSS 20B (14.3 GB). Agents will use Llama 3.3 70B once it starts.",
+    );
 
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     );
     await waitFor(() => expect(fixture.actions).toHaveLength(1));
     expect(
@@ -1876,11 +1762,6 @@ describe("LocalModelsPage", () => {
           "/v0/tenants/{tenantId}/agents/{agentId}",
         ),
       ).toHaveLength(1),
-    );
-    await waitFor(() =>
-      expect(
-        within(card("Llama 3.3 70B")).getByText("1 Agent"),
-      ).toHaveAttribute("title", "Used by Jenny's Delegate"),
     );
   });
 
@@ -1940,9 +1821,11 @@ describe("LocalModelsPage", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Llama 3.3 70B?",
+    });
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     );
     await waitFor(() => expect(fixture.actions).toHaveLength(1));
 
@@ -2010,17 +1893,14 @@ describe("LocalModelsPage", () => {
     await renderPage(fixture, "?computer=computer-mac");
     await findModels();
 
-    const useQwen = await screen.findByRole("button", {
-      name: "Use Qwen3 Coder 30B with Jenny's Delegate",
-    });
-    expect(useQwen).toBeEnabled();
-
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Llama 3.3 70B?",
+    });
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     );
     await waitFor(() => expect(fixture.actions).toHaveLength(1));
 
@@ -2038,11 +1918,22 @@ describe("LocalModelsPage", () => {
             }
           : agent,
     );
+    const agentReads = fixture.runtime.server.requestsTo(
+      "GET",
+      "/v0/tenants/{tenantId}/agent-availability",
+    ).length;
     fixture.runtime.events.emitSignal({
       hint: { id: "actor-delegate", resource: "agents", tenant_id: tenantId },
       type: "resource.invalidated",
     });
-    await waitFor(() => expect(useQwen).toBeDisabled());
+    await waitFor(() =>
+      expect(
+        fixture.runtime.server.requestsTo(
+          "GET",
+          "/v0/tenants/{tenantId}/agent-availability",
+        ).length,
+      ).toBeGreaterThan(agentReads),
+    );
 
     publishSnapshot(
       fixture,
@@ -2065,7 +1956,7 @@ describe("LocalModelsPage", () => {
     ).toHaveLength(0);
   });
 
-  it("hides the Make room handoff checkbox when Pi is not ready for Agent switching", async () => {
+  it("leaves Agents on their model after Make room when Pi is not ready for Agent switching", async () => {
     const mac = withModel(macView(), "llama3.3-70b:Q4_K_M", {
       pi_model: "localmodels-library/llama3.3-70b",
     });
@@ -2093,12 +1984,29 @@ describe("LocalModelsPage", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    expect(
-      within(dialog).queryByRole("checkbox", {
-        name: /Switch Jenny's Delegate/u,
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Llama 3.3 70B?",
+    });
+    expect(dialog).not.toHaveTextContent("Jenny's Delegate");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Stop and start" }),
+    );
+    await waitFor(() => expect(fixture.actions).toHaveLength(1));
+
+    publishSnapshot(
+      fixture,
+      withModel(mac, "llama3.3-70b:Q4_K_M", {
+        endpoint: { base_url: "http://127.0.0.1:18100/v1" },
+        state: "loaded",
       }),
-    ).toBeNull();
+    );
+    await waitFor(() => expect(statusOf("Llama 3.3 70B")).toBe("Running"));
+    expect(
+      fixture.runtime.server.requestsTo(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}",
+      ),
+    ).toHaveLength(0);
   });
 });
 
@@ -2833,12 +2741,12 @@ describe("Model source", () => {
     await findModels();
 
     const switchButton = within(card("Qwen3 Coder 30B")).getByRole("button", {
-      name: "Switch to Qwen3 Coder 30B",
+      name: "Use Qwen3 Coder 30B",
     });
     expect(switchButton).toBeVisible();
     expect(
       within(card("Gemma 3 27B")).getByRole("button", {
-        name: "Switch to Gemma 3 27B",
+        name: "Use Gemma 3 27B",
       }),
     ).toBeVisible();
     fireEvent.click(switchButton);
@@ -2849,7 +2757,7 @@ describe("Model source", () => {
     );
   });
 
-  it("rechecks memory from Make room to load on unified Macs and surfaces refresh failures", async () => {
+  it("refreshes memory when Make room opens, loads once a snapshot shows room, and surfaces refresh failures", async () => {
     const busyMac = macView({
       models: [
         modelView(
@@ -2882,13 +2790,9 @@ describe("Model source", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    expect(dialog).toHaveTextContent("Other apps are using 20 GB.");
-
-    await waitFor(() => expect(fixture.refreshes).toEqual(["computer-mac"]));
-    fixture.refreshes.length = 0;
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Recheck memory" }),
+    const dialog = screen.getByRole("dialog", { name: "Not enough memory" });
+    expect(dialog).toHaveTextContent(
+      "Llama 3.3 70B needs 46 GB; 31.2 GB is free. Close some apps and try again.",
     );
     await waitFor(() => expect(fixture.refreshes).toEqual(["computer-mac"]));
 
@@ -2911,7 +2815,8 @@ describe("Model source", () => {
         "Enough memory is free now (51.2 GB available).",
       ),
     );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Load" }));
+    expect(dialog).toHaveAccessibleName("Free up memory for Llama 3.3 70B?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start" }));
     await waitFor(() =>
       expect(fixture.actions).toEqual([
         {
@@ -2934,7 +2839,7 @@ describe("Model source", () => {
     ).toBeInTheDocument();
   });
 
-  it("clears preselected agent unloads after Recheck memory shows enough room", async () => {
+  it("drops the automatic unload once a refreshed snapshot shows enough room", async () => {
     const busyMac = macView({
       models: [
         macView().models[0]!,
@@ -2971,23 +2876,14 @@ describe("Model source", () => {
     await renderPage(fixture);
     await findModels();
 
-    fireEvent.click(screen.getByRole("button", { name: "Load Gemma 3 27B" }));
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    fireEvent.click(screen.getByRole("button", { name: "Start Gemma 3 27B" }));
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Gemma 3 27B?",
+    });
+    expect(dialog).toHaveTextContent("This stops GPT-OSS 20B (14.3 GB).");
     expect(
-      within(dialog).getByRole("checkbox", { name: /GPT-OSS 20B/ }),
-    ).toBeChecked();
-    expect(dialog).toHaveTextContent(
-      "Another Me will move to standby and load on next message once memory is free.",
-    );
-    expect(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     ).toBeEnabled();
-
-    await waitFor(() => expect(fixture.refreshes).toEqual(["computer-mac"]));
-    fixture.refreshes.length = 0;
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Recheck memory" }),
-    );
     await waitFor(() => expect(fixture.refreshes).toEqual(["computer-mac"]));
 
     // Closing the external app frees 20 GB so 36.9 GB is free without unloading GPT-OSS 20B.
@@ -3017,8 +2913,8 @@ describe("Model source", () => {
         "Enough memory is free now (36.9 GB available).",
       ),
     );
-    expect(dialog).not.toHaveTextContent("Another Me will move to standby");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Load" }));
+    expect(dialog).not.toHaveTextContent("This stops");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start" }));
     await waitFor(() =>
       expect(fixture.actions).toEqual([
         {
@@ -3030,7 +2926,7 @@ describe("Model source", () => {
     );
   });
 
-  it("shows Switch on loaded and idle local models when BYOK is active and keeps Load/Unload controls", async () => {
+  it("shows Switch on loaded and idle local models when BYOK is active and keeps Start/Stop controls", async () => {
     const small = localModel({
       id: "spark-4b:Q4_K_M",
       memory_bytes: gb(4),
@@ -3066,21 +2962,21 @@ describe("Model source", () => {
 
     expect(
       within(card("Spark 4B")).getByRole("button", {
-        name: "Switch to Spark 4B",
+        name: "Use Spark 4B",
       }),
     ).toBeVisible();
     expect(within(card("Spark 4B")).queryByText("Selected")).toBeNull();
     expect(
-      within(card("Spark 4B")).getByRole("button", { name: "Unload Spark 4B" }),
+      within(card("Spark 4B")).getByRole("button", { name: "Stop Spark 4B" }),
     ).toBeVisible();
     expect(
       within(card("Qwen3.8 27B")).getByRole("button", {
-        name: "Switch to Qwen3.8 27B",
+        name: "Use Qwen3.8 27B",
       }),
     ).toBeVisible();
     expect(
       within(card("Qwen3.8 27B")).getByRole("button", {
-        name: "Load Qwen3.8 27B",
+        name: "Start Qwen3.8 27B",
       }),
     ).toBeVisible();
   });
@@ -3202,12 +3098,10 @@ describe("Model source", () => {
     await renderPage(fixture);
     await findModels();
 
-    // Service API keys stay reachable while the Computer is offline, while
-    // model-source switching (BYOK) waits until status loads online.
+    // Model-source switching (BYOK) waits until status loads online.
     expect(
-      screen.queryByRole("tab", { name: /BYOK/u }),
+      screen.queryByRole("tablist", { name: "Model source" }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "API keys" })).toBeVisible();
 
     online = true;
     publishSnapshot(fixture, labView());
@@ -3313,11 +3207,6 @@ describe("Model source", () => {
     expect(
       screen.queryByRole("option", { name: /^vendor\/model/u }),
     ).not.toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "For security, saved keys are only reused for the original endpoint host. Enter a key for the new host.",
-      ),
-    ).toBeVisible();
     expect(screen.getByLabelText("API key")).not.toHaveAttribute("placeholder");
 
     fireEvent.click(screen.getByRole("button", { name: "Test" }));
@@ -3351,108 +3240,6 @@ describe("Model source", () => {
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
     expect(listings).toHaveLength(1);
-  });
-
-  it("assigns Another Me to a newly loaded local model on direct-Pi while BYOK is active and refreshes Tenant Agents", async () => {
-    const idleSmall = localModel({
-      id: "spark-4b:Q4_K_M",
-      memory_bytes: gb(4),
-      name: "Spark 4B",
-      pi_model: "localmodels-lib-spark-4b/Spark-4B",
-      pool: "gpu:0",
-      state: "idle",
-    });
-    const loadedLarge = localModel({
-      id: "qwen3.8-27b:IQ3_S",
-      memory_bytes: gb(16),
-      name: "Qwen3.8 27B",
-      pi_model: "localmodels-lib-qwen3-8-27b/Qwen3.8-27B",
-      pool: "gpu:0",
-      state: "loaded",
-    });
-    const fixture = setup([labView({ models: [modelView(idleSmall)] })]);
-    enableReadyPi(fixture);
-    withSource(fixture, {
-      ...byokStatus,
-      direct_pi: true,
-      mode: "byok",
-      runtime: "pi",
-      runtime_model: "localmodels-byok/vendor/model",
-    });
-    let agentReads = 0;
-    const patches: unknown[] = [];
-    fixture.runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => {
-      agentReads += 1;
-      return {
-        items: fixture.runtime.seed.tenantAgents,
-        page: { has_more: false },
-      };
-    });
-    fixture.runtime.server.on(
-      "PATCH",
-      "/v0/tenants/{tenantId}/agents/{agentId}",
-      ({ body, params }) => {
-        patches.push(body);
-        const existing = fixture.runtime.seed.tenantAgents.find(
-          (item) => item.actor.id === params.agentId,
-        )!;
-        return {
-          ...existing,
-          configuration_revision: existing.configuration_revision + 1,
-          runtime: (body as { runtime: typeof existing.runtime }).runtime,
-        };
-      },
-    );
-    await renderPage(fixture);
-
-    fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
-    await findModels();
-
-    // On a direct-Pi Computer, expanding a newly loaded local model lets the
-    // owner assign an individual Agent even while BYOK is active.
-    publishSnapshot(
-      fixture,
-      labView({
-        models: [modelView(idleSmall), modelView(loadedLarge)],
-        observed_at: "2026-11-13T10:08:00.000Z",
-      }),
-    );
-    const readsBeforeAssign = agentReads;
-    const largeCard = await waitFor(() => {
-      const element = card("Qwen3.8 27B");
-      expect(element).toBeDefined();
-      return element;
-    });
-    fireEvent.click(
-      within(largeCard).getByRole("button", {
-        name: "Qwen3.8 27B",
-      }),
-    );
-    const details = await screen.findByRole("region", {
-      name: "Qwen3.8 27B details",
-    });
-    fireEvent.click(
-      within(details).getByRole("combobox", {
-        name: "Switch an Agent to Qwen3.8 27B",
-      }),
-    );
-    fireEvent.click(
-      await screen.findByRole("option", {
-        name: "Jenny's Delegate",
-      }),
-    );
-    await waitFor(() => expect(patches).toHaveLength(1));
-    expect(patches[0]).toMatchObject({
-      runtime: {
-        model: "localmodels-lib-qwen3-8-27b/Qwen3.8-27B",
-        placement: {
-          computer_id: "computer-lab",
-          runtime_type: "pi",
-          type: "local",
-        },
-      },
-    });
-    await waitFor(() => expect(agentReads).toBeGreaterThan(readsBeforeAssign));
   });
 
   it("offers Remove for damaged files, warns for unloaded models with Agents, and recovers from missing Computers or TOOL_FAILED", async () => {
@@ -3502,7 +3289,11 @@ describe("Model source", () => {
       screen.getByRole("combobox", { name: "Computer" }),
     ).toHaveTextContent("Workstation");
 
-    expect(statusOf("Broken 6B")).toBe("Couldn't load · files damaged");
+    expect(statusOf("Broken 6B")).toBe("Failed to start");
+    expect(infoOf("Broken 6B")).toEqual({
+      text: "The downloaded files were damaged. Remove the model and download it again.",
+      tone: "danger",
+    });
     expect(
       screen.getByRole("button", { name: "Remove Broken 6B" }),
     ).toBeEnabled();
@@ -3510,13 +3301,11 @@ describe("Model source", () => {
       screen.queryByRole("button", { name: "Retry Broken 6B" }),
     ).toBeNull();
 
-    expect(statusOf("Idle Used 8B")).toBe("Standby · loads automatically");
+    expect(statusOf("Idle Used 8B")).toBe("Stopped · starts when needed");
     fireEvent.click(screen.getByRole("button", { name: "Idle Used 8B" }));
     expect(
       screen.getByRole("region", { name: "Idle Used 8B details" }),
-    ).toHaveTextContent(
-      "Research agent uses this model. Unloaded to save memory; loads automatically on next message when memory is free.",
-    );
+    ).not.toHaveTextContent("Research agent");
 
     // Details modal includes Other apps in the legend when external apps hold memory.
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
@@ -3555,7 +3344,7 @@ describe("Model source", () => {
     await waitFor(() => expect(fixture.refreshes).toEqual(["computer-online"]));
   });
 
-  it("clears optimistic action state when a snapshot lands before 202 and drops externally unloaded models from Make room", async () => {
+  it("clears optimistic action state when a snapshot lands before 202 and picks Make room unloads from the latest snapshot", async () => {
     const baseMac = macView();
     const fixture = setup([baseMac]);
     let releaseAction!: () => void;
@@ -3576,20 +3365,13 @@ describe("Model source", () => {
     await renderPage(fixture);
     await findModels();
 
-    // Open Make room for Llama 3.3 70B (needs 46 GB, GPT-OSS 20B preselected).
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    const checkbox = within(dialog).getByRole("checkbox", {
-      name: /GPT-OSS 20B/u,
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Llama 3.3 70B?",
     });
-    // Unchecking shows the shortfall hint cleanly.
-    fireEvent.click(checkbox);
-    expect(dialog).toHaveTextContent(
-      "Select at least 9.1 GB more to unload before loading Llama 3.3 70B.",
-    );
-    fireEvent.click(checkbox);
+    expect(dialog).toHaveTextContent("This stops GPT-OSS 20B (14.3 GB).");
 
     // Another model is unloaded externally, leaving another loaded model on the pool.
     const extraLoaded = localModel({
@@ -3616,15 +3398,13 @@ describe("Model source", () => {
         },
       ],
     });
-    const extraCheck = await within(dialog).findByRole("checkbox", {
-      name: /Extra 12B/u,
-    });
-    fireEvent.click(extraCheck);
+    await waitFor(() =>
+      expect(dialog).toHaveTextContent("This stops Extra 12B (12 GB)."),
+    );
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     );
     await waitFor(() => expect(fixture.actions).toHaveLength(1));
-    // GPT-OSS 20B (no longer loaded) was filtered out of unload_first.
     expect(fixture.actions[0]).toEqual({
       body: { action: "load", unload_first: ["extra:Q4"] },
       computerId: "computer-mac",
@@ -3639,11 +3419,9 @@ describe("Model source", () => {
     });
     releaseAction();
 
-    // Row does not stay stuck on "Loading" because observedAt was captured at click time.
+    // Row does not stay stuck on "Starting" because observedAt was captured at click time.
     await waitFor(() =>
-      expect(statusOf("Llama 3.3 70B")).toBe(
-        "Couldn't load · not enough free memory",
-      ),
+      expect(statusOf("Llama 3.3 70B")).toBe("Failed to start"),
     );
     expect(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
@@ -3680,13 +3458,15 @@ describe("Model source", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Llama 3.3 70B?",
+    });
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     );
     expect(
       await screen.findByText(
-        "Will switch Jenny's Delegate, Codex to Llama 3.3 70B once it finishes loading.",
+        "Will switch Jenny's Delegate, Codex to Llama 3.3 70B once it starts.",
       ),
     ).toBeVisible();
 
@@ -3739,278 +3519,6 @@ describe("Model source", () => {
         "Couldn't switch Codex to Llama 3.3 70B while working. Switch once the current turn finishes.",
       ),
     ).toBeVisible();
-  });
-
-  it("preserves unsaved BYOK draft across tab switches, scopes memory controls to Local model, and clears API key after saving", async () => {
-    const fixture = setup([labView()]);
-    const { switches } = withSource(fixture, {
-      byok: { configured: false, key_saved: false },
-      mode: "local",
-      runtime: "pi",
-      runtime_model: "localmodels-library/qwen3-coder-30b",
-    });
-    fixture.runtime.server
-      .on("POST", modelsPath, () =>
-        Response.json({
-          models: [],
-          url: "https://draft.example.com/v1/models",
-        }),
-      )
-      .on("POST", switchPath, ({ body }) => {
-        switches.push(body);
-        const { byok, runtime } = body as {
-          byok: { base_url: string; model_id: string };
-          runtime: string;
-        };
-        return Response.json({
-          computer_id: "computer-lab",
-          online: true,
-          status: {
-            byok: {
-              base_url: byok.base_url,
-              configured: true,
-              key_saved: true,
-              model_id: byok.model_id,
-              protocol: "openai-chat",
-            },
-            mode: "byok",
-            runtime,
-            runtime_model: "localmodels-byok",
-          },
-          viewer_is_owner: true,
-        });
-      });
-    await renderPage(fixture);
-    await findModels();
-
-    // Local model tab shows Recheck memory and Details controls.
-    expect(
-      screen.getByRole("button", { name: "Recheck memory" }),
-    ).toBeVisible();
-    expect(screen.getByRole("button", { name: "Details" })).toBeVisible();
-
-    fireEvent.click(await screen.findByRole("tab", { name: /BYOK/u }));
-
-    // BYOK tab hides local memory controls.
-    expect(
-      screen.queryByRole("button", { name: "Recheck memory" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Details" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText("API URL"), {
-      target: { value: "https://draft.example.com/v1" },
-    });
-    fireEvent.change(screen.getByLabelText("API key"), {
-      target: { value: "sk-unsaved-secret" },
-    });
-    fireEvent.change(screen.getByLabelText("Model"), {
-      target: { value: "draft/model-1" },
-    });
-
-    // Switching to Local model and back preserves every unsaved BYOK field.
-    fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
-    expect(
-      screen.getByRole("button", { name: "Recheck memory" }),
-    ).toBeVisible();
-    fireEvent.click(screen.getByRole("tab", { name: /BYOK/u }));
-
-    expect(screen.getByLabelText("API URL")).toHaveValue(
-      "https://draft.example.com/v1",
-    );
-    expect(screen.getByLabelText("API key")).toHaveValue("sk-unsaved-secret");
-    expect(screen.getByLabelText("Model")).toHaveValue("draft/model-1");
-
-    // Saving returns to the saved card and clears the entered API key cleanly.
-    fireEvent.click(
-      screen.getByRole("button", { name: "Save & Switch to BYOK" }),
-    );
-    await waitFor(() => expect(switches).toHaveLength(1));
-    expect(
-      await screen.findByRole("heading", { name: "draft/model-1" }),
-    ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    fireEvent.click(screen.getByRole("button", { name: "Change" }));
-    expect(screen.getByLabelText("API key")).toHaveValue("");
-  });
-
-  it("disables the Computer picker and shows a spinner during an active model-source switch", async () => {
-    const fixture = setup([labView(), macView()]);
-    withSource(fixture, byokStatus);
-    let releaseSwitch!: () => void;
-    fixture.runtime.server.on(
-      "POST",
-      switchPath,
-      () =>
-        new Promise((resolve) => {
-          releaseSwitch = () =>
-            resolve(
-              Response.json(
-                {
-                  error: {
-                    code: "AGENT_HAS_ACTIVE_RUNS",
-                    details: [
-                      {
-                        code: "AGENT_HAS_ACTIVE_RUNS",
-                        field: "agent",
-                        reason: "Research agent",
-                      },
-                    ],
-                    message: "busy",
-                    request_id: "test-busy-switch",
-                  },
-                },
-                { status: 409 },
-              ),
-            );
-        }),
-    );
-    await renderPage(fixture);
-
-    fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
-    const picker = screen.getByRole("combobox", { name: "Computer" });
-    expect(picker).toBeEnabled();
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to Qwen3 Coder 30B" }),
-    );
-
-    await waitFor(() => expect(picker).toBeDisabled());
-    const switchingStatus = screen.getByText(
-      /Switching lab-118\. This can take a few minutes the first time\./,
-    );
-    expect(switchingStatus).toBeVisible();
-    expect(switchingStatus.querySelector(".town-spinner")).not.toBeNull();
-
-    releaseSwitch();
-    expect(
-      await screen.findByRole("dialog", { name: "End running tasks?" }),
-    ).toBeVisible();
-    await waitFor(() => expect(picker).toBeEnabled());
-  });
-
-  it("warns on both Local model and BYOK tabs when switching away from Subscription, and uses uniform BYOK field button sizes", async () => {
-    const fixture = setup([labView()]);
-    withSource(fixture, {
-      ...byokStatus,
-      mode: "subscription",
-      runtime: "claude",
-      runtime_model: "claude-sonnet",
-    });
-    await renderPage(fixture);
-
-    expect(
-      await screen.findByRole("tab", {
-        name: /Subscription/u,
-        selected: true,
-      }),
-    ).toBeVisible();
-
-    fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
-    expect(
-      await screen.findByText(
-        /This computer currently uses Subscription \(Claude Code\)\. You can switch back anytime from the Subscription tab\./u,
-      ),
-    ).toBeVisible();
-
-    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
-    expect(
-      screen.getByText(
-        /This computer currently uses Subscription \(Claude Code\)\. You can switch back anytime from the Subscription tab\./u,
-      ),
-    ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    for (const label of ["List models", "Test"]) {
-      const btn = screen.getByRole("button", { name: label });
-      expect(btn).toHaveClass("h-10");
-    }
-    expect(
-      screen.getByRole("button", { name: "Save & Switch to BYOK" }),
-    ).toBeVisible();
-  });
-
-  it("renders skeleton rows while loading models, uses alert and status roles for model diagnostics, and reports endpoint copy results", async () => {
-    const writeText = vi
-      .fn<() => Promise<void>>()
-      .mockResolvedValueOnce()
-      .mockRejectedValueOnce(new Error("denied"));
-    defineGlobalProperty(navigator, "clipboard", {
-      value: { writeText },
-    });
-    defineGlobalProperty(document, "execCommand", {
-      value: vi.fn(() => false),
-    });
-
-    const pendingView = withModel(
-      withModel(labView(), "gemma3-27b:Q4_K_M", {
-        error: { code: "ENGINE_START_FAILED" },
-        note: { code: "NO_ROOM_TO_LOAD" },
-        state: "failed",
-      }),
-      "qwen3-coder-30b:Q4_K_M",
-      {
-        endpoint: { base_url: "http://127.0.0.1:18100/v1" },
-        state: "loaded",
-      },
-    );
-    const fixture = setup([pendingView]);
-    let releaseModels!: () => void;
-    fixture.runtime.server.on(
-      "GET",
-      viewPath,
-      () =>
-        new Promise((resolve) => {
-          releaseModels = () => resolve(Response.json(pendingView));
-        }),
-    );
-
-    await renderPage(fixture);
-    const loadingRegion = await screen.findByRole("status", {
-      name: "Loading models",
-    });
-    expect(loadingRegion).toHaveAttribute("aria-busy", "true");
-    expect(
-      loadingRegion.querySelectorAll(".town-skeleton").length,
-    ).toBeGreaterThanOrEqual(6);
-
-    releaseModels();
-    await findModels();
-
-    // ModelFacts danger/warning diagnostics expose alert and status roles.
-    fireEvent.click(screen.getByRole("button", { name: "Gemma 3 27B" }));
-    const failedDetails = screen.getByRole("region", {
-      name: "Gemma 3 27B details",
-    });
-    expect(within(failedDetails).getByRole("alert")).toHaveTextContent(
-      "Last load ·",
-    );
-    expect(within(failedDetails).getByRole("status")).toHaveTextContent(
-      "It downloaded, but there wasn't enough free",
-    );
-
-    // CopyEndpoint reports Copied and Copy failed through writeClipboardText.
-    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
-    const loadedDetails = screen.getByRole("region", {
-      name: "Qwen3 Coder 30B details",
-    });
-    const copyButton = within(loadedDetails).getByRole("button", {
-      name: "Copy Qwen3 Coder 30B endpoint",
-    });
-    fireEvent.click(copyButton);
-    expect(await within(loadedDetails).findByRole("status")).toHaveTextContent(
-      "Copied",
-    );
-    expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:18100/v1");
-
-    fireEvent.click(
-      within(loadedDetails).getByRole("button", {
-        name: "Copied Qwen3 Coder 30B endpoint",
-      }),
-    );
-    expect(await within(loadedDetails).findByRole("alert")).toHaveTextContent(
-      "Copy failed",
-    );
   });
 
   it("surfaces BYOK gateway and endpoint failure details when switching fails", async () => {
@@ -4177,7 +3685,10 @@ describe("Model source", () => {
       "Local models need an NVIDIA GPU or Apple Silicon Mac",
     );
     expect(banner).toHaveTextContent("AMD GPU");
-    expect(statusOf("Qwen3.8 27B")).toBe("Can't download · GPU not supported");
+    // The banner explains it; the model waits dimmed in the collapsed list.
+    openBlocked();
+    expect(statuses()).toEqual(["Qwen3.8 27B"]);
+    expect(infoOf("Qwen3.8 27B").text).toContain("AMD GPUs");
 
     fireEvent.click(
       within(banner).getByRole("button", { name: "Switch to BYOK" }),
@@ -4266,9 +3777,8 @@ describe("Model source", () => {
       name: "Local model requirements",
     });
     expect(runtimeBanner).toHaveTextContent("libgomp.so.1");
-    expect(statusOf("Qwen3.8 27B")).toBe(
-      "Can't download · missing runtime library",
-    );
+    openBlocked();
+    expect(infoOf("Qwen3.8 27B").text).toContain("libgomp.so.1");
 
     cleanup();
     const ramShortView = labView({
@@ -4294,12 +3804,15 @@ describe("Model source", () => {
     });
     await renderPage(setup([ramShortView]));
     await findModels();
-    expect(statusOf("Qwen3.8 27B")).toBe("Can't download · needs 16 GB RAM");
-    fireEvent.click(screen.getByRole("button", { name: "Qwen3.8 27B" }));
-    expect(
-      screen.getByRole("region", { name: "Qwen3.8 27B details" }),
-    ).toHaveTextContent(
-      "Needs 16 GB of system memory (RAM); this computer has 8 GB available.",
+    openBlocked();
+    expect(statuses()).toEqual(["Qwen3.8 27B"]);
+    // A dimmed row keeps its info icon neutral.
+    expect(infoOf("Qwen3.8 27B")).toEqual({
+      text: "Needs 16 GB of system memory (RAM); this computer has 8 GB available.",
+      tone: "danger",
+    });
+    expect(card("Qwen3.8 27B").querySelector("[data-issue]")).not.toHaveClass(
+      "text-app-danger",
     );
   });
 
@@ -4702,6 +4215,191 @@ describe("Model source", () => {
     });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("preserves unsaved BYOK draft across tab switches, scopes memory controls to Local model, and clears API key after saving", async () => {
+    const fixture = setup([labView()]);
+    const { switches } = withSource(fixture, {
+      byok: { configured: false, key_saved: false },
+      mode: "local",
+      runtime: "pi",
+      runtime_model: "localmodels-library/qwen3-coder-30b",
+    });
+    fixture.runtime.server
+      .on("POST", modelsPath, () =>
+        Response.json({
+          models: [],
+          url: "https://draft.example.com/v1/models",
+        }),
+      )
+      .on("POST", switchPath, ({ body }) => {
+        switches.push(body);
+        const { byok, runtime } = body as {
+          byok: { base_url: string; model_id: string };
+          runtime: string;
+        };
+        return Response.json({
+          computer_id: "computer-lab",
+          online: true,
+          status: {
+            byok: {
+              base_url: byok.base_url,
+              configured: true,
+              key_saved: true,
+              model_id: byok.model_id,
+              protocol: "openai-chat",
+            },
+            mode: "byok",
+            runtime,
+            runtime_model: "localmodels-byok",
+          },
+          viewer_is_owner: true,
+        });
+      });
+    await renderPage(fixture);
+    await findModels();
+
+    expect(
+      screen.getByRole("button", { name: "Recheck memory" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Details" })).toBeVisible();
+
+    fireEvent.click(await screen.findByRole("tab", { name: /BYOK/u }));
+
+    expect(
+      screen.queryByRole("button", { name: "Recheck memory" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Details" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("API URL"), {
+      target: { value: "https://draft.example.com/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: "sk-unsaved-secret" },
+    });
+    fireEvent.change(screen.getByLabelText("Model"), {
+      target: { value: "draft/model-1" },
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
+    expect(
+      screen.getByRole("button", { name: "Recheck memory" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /BYOK/u }));
+
+    expect(screen.getByLabelText("API URL")).toHaveValue(
+      "https://draft.example.com/v1",
+    );
+    expect(screen.getByLabelText("API key")).toHaveValue("sk-unsaved-secret");
+    expect(screen.getByLabelText("Model")).toHaveValue("draft/model-1");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save & Switch to BYOK" }),
+    );
+    await waitFor(() => expect(switches).toHaveLength(1));
+    expect(
+      await screen.findByRole("heading", { name: "draft/model-1" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    expect(screen.getByLabelText("API key")).toHaveValue("");
+  });
+
+  it("disables the Computer picker and shows a spinner during an active model-source switch", async () => {
+    const fixture = setup([labView(), macView()]);
+    withSource(fixture, byokStatus);
+    let releaseSwitch!: () => void;
+    fixture.runtime.server.on(
+      "POST",
+      switchPath,
+      () =>
+        new Promise((resolve) => {
+          releaseSwitch = () =>
+            resolve(
+              Response.json(
+                {
+                  error: {
+                    code: "AGENT_HAS_ACTIVE_RUNS",
+                    details: [
+                      {
+                        code: "AGENT_HAS_ACTIVE_RUNS",
+                        field: "agent",
+                        reason: "Research agent",
+                      },
+                    ],
+                    message: "busy",
+                    request_id: "test-busy-switch",
+                  },
+                },
+                { status: 409 },
+              ),
+            );
+        }),
+    );
+    await renderPage(fixture);
+
+    fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
+    const picker = screen.getByRole("combobox", { name: "Computer" });
+    expect(picker).toBeEnabled();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Use Qwen3 Coder 30B" }),
+    );
+
+    await waitFor(() => expect(picker).toBeDisabled());
+    const switchingStatus = screen.getByText(
+      /Switching lab-118\. This can take a few minutes the first time\./,
+    );
+    expect(switchingStatus).toBeVisible();
+    expect(switchingStatus.querySelector(".town-spinner")).not.toBeNull();
+
+    releaseSwitch();
+    expect(
+      await screen.findByRole("dialog", { name: "End running tasks?" }),
+    ).toBeVisible();
+    await waitFor(() => expect(picker).toBeEnabled());
+  });
+
+  it("warns on both Local model and BYOK tabs when switching away from Subscription, and uses uniform BYOK field button sizes", async () => {
+    const fixture = setup([labView()]);
+    withSource(fixture, {
+      ...byokStatus,
+      mode: "subscription",
+      runtime: "claude",
+      runtime_model: "claude-sonnet",
+    });
+    await renderPage(fixture);
+
+    expect(
+      await screen.findByRole("tab", {
+        name: /Subscription/u,
+        selected: true,
+      }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
+    expect(
+      await screen.findByText(
+        /This computer currently uses Subscription \(Claude Code\)\. You can switch back anytime from the Subscription tab\./u,
+      ),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
+    expect(
+      screen.getByText(
+        /This computer currently uses Subscription \(Claude Code\)\. You can switch back anytime from the Subscription tab\./u,
+      ),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    for (const label of ["List models", "Test"]) {
+      const btn = screen.getByRole("button", { name: label });
+      expect(btn).toHaveClass("h-10");
+    }
+    expect(
+      screen.getByRole("button", { name: "Save & Switch to BYOK" }),
+    ).toBeVisible();
+  });
 });
 
 describe("Featured Inkling 2 Mini spotlight", () => {
@@ -4750,7 +4448,8 @@ describe("Featured Inkling 2 Mini spotlight", () => {
 
     const spotlight = spotlightRegion();
     expect(spotlight).toHaveAttribute("data-in-catalog", "true");
-    expect(spotlight).toHaveTextContent("Featured · Thinking Machines");
+    expect(spotlight).toHaveTextContent("Featured");
+    expect(spotlight).not.toHaveTextContent("Thinking Machines");
     expect(spotlight).toHaveTextContent("Inkling 2 Mini");
 
     const announcement = within(spotlight).getByRole("link", {
@@ -4773,17 +4472,20 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     expect(huggingFace).toHaveAttribute("target", "_blank");
     expect(huggingFace).toHaveAttribute("rel", "noopener noreferrer");
 
-    // Inkling 2 Mini renders once inside the spotlight at the top of Models,
-    // without duplicating controls or a second row below.
+    // Inkling 2 Mini renders once inside the spotlight at the top of the
+    // Model Market, without duplicating controls or a second row below.
     expect(statuses()).toEqual([
-      "Inkling 2 Mini: 16.5 GB",
-      "Qwen3 Coder 30B: Loaded · GPU 0 · 21.4 GB",
-      "Gemma 3 27B: Standby",
-      "GPT-OSS 20B: 12.1 GB",
-      "Gemma 3 4B: 3.3 GB",
-      "Llama 3.3 70B: 42.5 GB · runs slower",
-      "Llama 3.1 405B: Can't download · needs 230 GB",
+      "Qwen3 Coder 30B: Running",
+      "Gemma 3 27B: Stopped",
+      "Inkling 2 Mini",
+      "GPT-OSS 20B",
+      "Gemma 3 4B",
+      "Llama 3.3 70B",
     ]);
+    const market = screen.getByRole("heading", {
+      name: "Model Market",
+    }).parentElement!;
+    expect(market.children[1]).toBe(spotlight);
     expect(
       screen.getAllByRole("button", { name: "Download Inkling 2 Mini" }),
     ).toHaveLength(1);
@@ -4826,19 +4528,17 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       }),
     );
     await waitFor(() =>
-      expect(spotlight).toHaveTextContent(
-        "Downloading · 25% · 50 MB/s · 5m left",
-      ),
+      expect(
+        within(spotlight).getByRole("progressbar", {
+          name: "Inkling 2 Mini download progress",
+        }),
+      ).toHaveAttribute("aria-valuenow", "25"),
     );
+    expect(statusOf("Inkling 2 Mini")).toBe("Downloading · 25%");
     expect(within(spotlight).getByRole("article")).toHaveAttribute(
       "data-status",
       "downloading",
     );
-    expect(
-      within(spotlight).getByRole("progressbar", {
-        name: "Inkling 2 Mini download progress",
-      }),
-    ).toHaveAttribute("aria-valuenow", "25");
 
     fireEvent.click(
       within(spotlight).getByRole("button", { name: "Cancel Inkling 2 Mini" }),
@@ -4863,7 +4563,13 @@ describe("Featured Inkling 2 Mini spotlight", () => {
         observed_at: "2026-11-13T10:02:00.000Z",
       }),
     );
-    await waitFor(() => expect(statusOf("Inkling 2 Mini")).toBe("16.5 GB"));
+    await waitFor(() =>
+      expect(within(spotlight).getByRole("article")).toHaveAttribute(
+        "data-status",
+        "available",
+      ),
+    );
+    expect(statusOf("Inkling 2 Mini")).toBe("");
     const recommendedRow = within(spotlight).getByRole("article");
     expect(recommendedRow).toHaveAttribute("data-featured", "true");
     expect(recommendedRow).toHaveAttribute("data-recommended", "true");
@@ -4881,21 +4587,25 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await renderPage(fixture);
     await findModels();
 
-    const spotlight = spotlightRegion();
-    expect(within(spotlight).getByRole("article")).toHaveAttribute(
-      "data-status",
-      "idle",
-    );
+    // Once installed, Inkling 2 Mini is an ordinary row in My Models.
+    expect(
+      screen.queryByRole("region", { name: "Featured model: Inkling 2 Mini" }),
+    ).toBeNull();
+    expect(statuses().slice(0, 3)).toEqual([
+      "Qwen3 Coder 30B: Running",
+      "Inkling 2 Mini: Stopped",
+      "Gemma 3 27B: Stopped",
+    ]);
+    const inkling = card("Inkling 2 Mini");
+    expect(inkling).toHaveAttribute("data-status", "idle");
+    expect(within(inkling).getByText("Featured")).toBeVisible();
     fireEvent.click(
-      within(spotlight).getByRole("button", { name: "Load Inkling 2 Mini" }),
+      within(inkling).getByRole("button", { name: "Start Inkling 2 Mini" }),
     );
     await waitFor(() =>
-      expect(within(spotlight).getByRole("article")).toHaveAttribute(
-        "data-status",
-        "loading",
-      ),
+      expect(card("Inkling 2 Mini")).toHaveAttribute("data-status", "loading"),
     );
-    expect(spotlight).toHaveTextContent("Loading · GPU 1");
+    expect(statusOf("Inkling 2 Mini")).toBe("Starting");
     await waitFor(() =>
       expect(fixture.actions).toEqual([
         {
@@ -4928,22 +4638,19 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await renderPage(macFixture);
     await findModels();
 
-    const macSpotlight = spotlightRegion();
-    expect(within(macSpotlight).getByRole("article")).toHaveAttribute(
-      "data-status",
-      "failed",
-    );
-    expect(macSpotlight).toHaveTextContent(
-      "Couldn't load · not enough free memory",
-    );
+    const macInkling = card("Inkling 2 Mini");
+    expect(macInkling).toHaveAttribute("data-status", "failed");
+    expect(statusOf("Inkling 2 Mini")).toBe("Failed to start");
     fireEvent.click(
-      within(macSpotlight).getByRole("button", {
+      within(macInkling).getByRole("button", {
         name: "Retry Inkling 2 Mini",
       }),
     );
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    const dialog = screen.getByRole("dialog", {
+      name: "Free up memory for Inkling 2 Mini?",
+    });
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unload and load" }),
+      within(dialog).getByRole("button", { name: "Stop and start" }),
     );
     await waitFor(() =>
       expect(macFixture.actions).toEqual([
@@ -4956,7 +4663,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     );
   });
 
-  it("shows Loaded state with per-agent assignment and Open chat actions without a Switch button", async () => {
+  it("offers no per-Agent Use with or Open chat on a loaded Inkling 2 Mini", async () => {
     const loadedView = labView({
       models: [
         ...labView().models,
@@ -4971,84 +4678,21 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     });
     const fixture = setup([loadedView]);
     enableReadyPi(fixture);
-    const patches: unknown[] = [];
-    fixture.runtime.server.on(
-      "PATCH",
-      "/v0/tenants/{tenantId}/agents/{agentId}",
-      ({ body, params }) => {
-        patches.push(body);
-        const existing = fixture.runtime.seed.tenantAgents.find(
-          (item) => item.actor.id === params.agentId,
-        )!;
-        return {
-          ...existing,
-          configuration_revision: existing.configuration_revision + 1,
-          runtime: (body as { runtime: typeof existing.runtime }).runtime,
-        };
-      },
-    );
-
     await renderPage(fixture);
     await findModels();
 
-    const spotlight = spotlightRegion();
-    expect(within(spotlight).getByRole("article")).toHaveAttribute(
-      "data-status",
-      "loaded",
-    );
-    expect(spotlight).toHaveTextContent("Loaded · GPU 1 · 19.2 GB");
+    const inkling = card("Inkling 2 Mini");
+    expect(inkling).toHaveAttribute("data-status", "loaded");
+    expect(statusOf("Inkling 2 Mini")).toBe("Running");
     expect(
-      within(spotlight).queryByRole("button", { name: /^Switch/u }),
+      within(inkling).queryByRole("button", { name: /with/u }),
     ).not.toBeInTheDocument();
-    const useButton = await within(spotlight).findByRole("button", {
-      name: "Use Inkling 2 Mini with Jenny's Delegate",
-    });
-    fireEvent.click(useButton);
-    await waitFor(() =>
-      expect(patches).toEqual([
-        expect.objectContaining({
-          runtime: expect.objectContaining({
-            model: "localmodels-library/inkling-2-mini",
-          }),
-        }),
-      ]),
-    );
-
-    // When Another Me is already using loaded Inkling 2 Mini, spotlight offers Open chat.
-    cleanup();
-    const chatFixture = setup([loadedView]);
-    enableReadyPi(chatFixture);
-    chatFixture.runtime.seed.tenantAgents =
-      chatFixture.runtime.seed.tenantAgents.map((agent) =>
-        agent.actor.id === "actor-delegate"
-          ? {
-              ...agent,
-              runtime: {
-                model: "localmodels-library/inkling-2-mini",
-                placement: {
-                  computer_id: "computer-lab",
-                  runtime_type: "pi",
-                  type: "local",
-                  workspace_grant_id: "grant-linger-workspace",
-                },
-              },
-            }
-          : agent,
-      );
-    await renderPage(chatFixture);
-    await findModels();
-
-    const chatSpotlight = spotlightRegion();
-    const openChat = await within(chatSpotlight).findByRole("link", {
-      name: "Open chat",
-    });
-    expect(openChat).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/rooms/room-another-me/chat",
-    );
+    expect(
+      within(inkling).queryByRole("link", { name: "Open chat" }),
+    ).not.toBeInTheDocument();
   });
 
-  it("handles unavailable, offline, read-only, multi-variant, org-prefixed, and absent-from-catalog states cleanly", async () => {
+  it("handles unavailable, offline, read-only, grouped, org-prefixed, and absent-from-catalog states cleanly", async () => {
     // 1. Absent from catalog.
     await renderPage(setup([labView()]));
     await findModels();
@@ -5104,8 +4748,10 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       "data-status",
       "unavailable",
     );
-    expect(unavailableSpotlight).toHaveTextContent(
-      "Can't download · needs 20 GB",
+    // Unlike a dimmed row in the list, the featured card says why.
+    expect(statusOf("Inkling 2 Mini")).toBe("Too large for this computer");
+    expect(infoOf("Inkling 2 Mini").text).toBe(
+      "Needs 20 GB of memory; this computer has 12 GB for models.",
     );
     expect(
       within(unavailableSpotlight).queryByRole("button", {
@@ -5159,7 +4805,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       }),
     ).toBeVisible();
 
-    // 5. Multiple sibling quant entries group into one spotlight card with an inline version switcher.
+    // 5. Multiple sibling quant entries group into one spotlight card.
     cleanup();
     const multiFixture = setup([
       labView({
@@ -5180,12 +4826,14 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await renderPage(multiFixture);
     await findModels();
 
-    expect(statuses()).toEqual(["Inkling 2 Mini: 16.5 GB"]);
-    expect(screen.queryByText("Featured")).not.toBeInTheDocument();
-    const versionPicker = within(spotlightRegion()).getByRole("combobox", {
-      name: "Choose version for Inkling 2 Mini",
-    });
-    expect(versionPicker).toHaveTextContent("UD-Q4_K_M");
+    expect(statuses()).toEqual(["Inkling 2 Mini"]);
+    // The spotlight says Featured once, in its header, not again on the row.
+    expect(
+      within(card("Inkling 2 Mini")).queryByText("Featured"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(spotlightRegion()).queryByRole("combobox"),
+    ).not.toBeInTheDocument();
     fireEvent.click(
       within(spotlightRegion()).getByRole("button", {
         name: "Download Inkling 2 Mini",
@@ -5200,12 +4848,6 @@ describe("Featured Inkling 2 Mini spotlight", () => {
         },
       ]),
     );
-    fireEvent.click(versionPicker);
-    const iq3Option = await screen.findByRole("option", {
-      name: /UD-IQ3_XXS/u,
-    });
-    fireEvent.click(iq3Option);
-    expect(statuses()).toEqual(["Inkling 2 Mini: 11.4 GB"]);
 
     // 6. On a 16 GB GPU where Q4 is unavailable, spotlight defaults to sibling IQ3_XXS.
     cleanup();
@@ -5249,12 +4891,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       "available",
     );
     expect(gpu16Spotlight).toHaveTextContent("Inkling 2 Mini");
-    expect(
-      within(gpu16Spotlight).getByRole("combobox", {
-        name: "Choose version for Inkling 2 Mini",
-      }),
-    ).toHaveTextContent("UD-IQ3_XXS");
-    expect(gpu16Spotlight).toHaveTextContent("11.4 GB");
+    expect(gpu16Spotlight).toHaveTextContent("11.4 GBDownload");
     fireEvent.click(
       within(gpu16Spotlight).getByRole("button", {
         name: "Download Inkling 2 Mini (IQ3_XXS)",
@@ -5294,140 +4931,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     ).toBeEnabled();
   });
 
-  it("displays structured engine pills and expanded engine, concurrency, and hybrid system memory facts", async () => {
-    const polyModel = localModel({
-      concurrency: 1,
-      engine: "polystrata",
-      engine_label: "PolyStrata 0.2.19-poly.1 · CUDA",
-      host_ram_bytes: gb(19.8),
-      id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
-      memory_bytes: gb(16.5),
-      name: "Inkling 2 Mini (UD-Q4_K_XL)",
-      pi_model: "localmodels-library/inkling-2-mini-q4-poly",
-      quant: "UD-Q4_K_XL",
-      state: "loaded",
-    });
-    const llamaModel = localModel({
-      concurrency: 2,
-      engine: "llama.cpp",
-      engine_label: "llama.cpp b12588-mix-c0c3de8 · CUDA",
-      id: "inkling-2-mini:UD-Q4_K_M",
-      memory_bytes: gb(21.4),
-      name: "Inkling 2 Mini (UD-Q4_K_M)",
-      quant: "UD-Q4_K_M",
-      recommended: true,
-      state: "absent",
-    });
-    const legacyModel = localModel({
-      id: "qwen3.8-27b:UD-Q4_K_M",
-      name: "Qwen 3.8 27B",
-      quant: "UD-Q4_K_M",
-      state: "absent",
-    });
-    const view = labView({
-      models: [
-        modelView(polyModel),
-        modelView(llamaModel),
-        modelView(legacyModel),
-      ],
-    });
-    view.computer.host!.engine_label =
-      "llama.cpp b11370 · CUDA + PolyStrata 0.2.19-poly.1 · CUDA";
-
-    await renderPage(setup([view]));
-    await findModels();
-
-    // PolyStrata and llama.cpp Inkling variants group into one Spotlight card with a version switcher.
-    const inklingCard = card("Inkling 2 Mini");
-    const legacyCard = card("Qwen 3.8 27B");
-
-    const polyBadge = within(inklingCard).getByText("PolyStrata");
-    expect(polyBadge).toHaveAttribute("data-engine", "polystrata");
-    expect(polyBadge).not.toHaveAttribute("title");
-    const polyHintWrapper = polyBadge.parentElement as HTMLElement;
-    expect(polyHintWrapper).toHaveAttribute("tabindex", "0");
-    expect(within(polyHintWrapper).getByRole("tooltip").textContent).toContain(
-      "PolyStrata 0.2.19-poly.1 · CUDA",
-    );
-
-    expect(within(legacyCard).queryByText("PolyStrata")).toBeNull();
-    expect(within(legacyCard).queryByText("llama.cpp")).toBeNull();
-
-    // Expand PolyStrata row: Engine, Concurrency, and System memory are shown.
-    fireEvent.click(
-      within(inklingCard).getByRole("button", {
-        name: "Inkling 2 Mini",
-      }),
-    );
-    expect(inklingCard).toHaveTextContent("Engine");
-    expect(inklingCard).toHaveTextContent("PolyStrata 0.2.19-poly.1 · CUDA");
-    expect(inklingCard).toHaveTextContent("Hybrid GPU + RAM expert offload");
-    expect(inklingCard).toHaveTextContent("Concurrency");
-    expect(inklingCard).toHaveTextContent("1 request at a time");
-    expect(inklingCard).toHaveTextContent("System memory");
-    expect(inklingCard).toHaveTextContent("19.8 GB");
-
-    // Switching to the sibling llama.cpp variant keeps details open and updates engine facts.
-    // The collapsed pill trigger stays compact (quant only) while dropdown options list both engine & VRAM/RAM.
-    expect(statusOf("Inkling 2 Mini")).toBe(
-      "Loaded · GPU 0 · 16.5 GB VRAM + 19.8 GB RAM",
-    );
-    const versionPicker = within(inklingCard).getByRole("combobox", {
-      name: "Choose version for Inkling 2 Mini",
-    });
-    expect(versionPicker).toHaveTextContent("UD-Q4_K_XL");
-    fireEvent.click(versionPicker);
-    expect(
-      await screen.findByRole("option", {
-        name: /UD-Q4_K_XL · PolyStrata · Loaded · 16\.5 GB VRAM \+ 19\.8 GB RAM/u,
-      }),
-    ).toBeVisible();
-    fireEvent.click(
-      await screen.findByRole("option", {
-        name: /UD-Q4_K_M · llama\.cpp · 10 GB · Recommended/u,
-      }),
-    );
-    const llamaBadge = within(inklingCard).getByText("llama.cpp");
-    expect(llamaBadge).toHaveAttribute("data-engine", "llama.cpp");
-    expect(llamaBadge).toHaveAttribute(
-      "title",
-      "llama.cpp b12588-mix-c0c3de8 · CUDA",
-    );
-    expect(inklingCard).toHaveTextContent(
-      "llama.cpp b12588-mix-c0c3de8 · CUDA",
-    );
-    expect(inklingCard).toHaveTextContent("All-in-VRAM native engine");
-    expect(inklingCard).toHaveTextContent("2 concurrent requests");
-    expect(within(inklingCard).queryByText("System memory")).toBeNull();
-
-    // Chinese locale keeps product engine names and translates labels and hints.
-    await reactAct(async () => {
-      await setLanguage("zh-CN");
-    });
-    expect(inklingCard).toHaveTextContent(zhCN.localModels.engineHintLlamaCpp);
-    expect(inklingCard).toHaveTextContent(
-      zhCN.localModels.concurrencyMultiple.replace("{count}", "2"),
-    );
-    fireEvent.click(
-      within(inklingCard).getByRole("combobox", {
-        name: zhCN.localModels.chooseVersion.replace(
-          "{name}",
-          "Inkling 2 Mini",
-        ),
-      }),
-    );
-    fireEvent.click(
-      await screen.findByRole("option", { name: /UD-Q4_K_XL · PolyStrata/u }),
-    );
-    expect(inklingCard).toHaveTextContent(zhCN.localModels.factEngine);
-    expect(inklingCard).toHaveTextContent(
-      zhCN.localModels.engineHintPolystrata,
-    );
-    expect(inklingCard).toHaveTextContent(zhCN.localModels.concurrencySingle);
-    expect(inklingCard).toHaveTextContent(zhCN.localModels.factSystemMemory);
-  });
-
-  it("presents 16 GB Mac with Ornith 1.5 9B Recommended first, unavailable Spotlight below, and collapsed needs-more-memory disclosure", async () => {
+  it("presents a 16 GB Mac with the featured card first in the Market, Ornith Recommended, and the model too large for it collapsed", async () => {
     const mac16 = macView({
       models: [
         modelView(
@@ -5520,24 +5024,30 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await renderPage(setup([mac16]));
     await findModels();
 
-    // Recommended Ornith appears first, followed by Spark and dimmed unavailable Qwen3.8 under one Available section.
+    // The featured card leads the Market even when it cannot be downloaded;
+    // Ornith, the recommended model, leads the list under it.
     expect(statuses()).toEqual([
-      "Ornith 1.5 9B: 6.2 GB",
-      "Spark-X2.6 4B: 3.3 GB",
-      "Qwen3.8 27B: Can't download · needs 21.8 GB",
-      "Inkling 2 Mini: Can't download · needs 16.2 GB",
+      "Inkling 2 Mini: Too large for this computer",
+      "Ornith 1.5 9B",
+      "Spark-X2.6 4B",
     ]);
     const ornithCard = card("Ornith 1.5 9B");
     expect(within(ornithCard).getByText("Recommended")).toBeVisible();
-    expect(within(ornithCard).queryByText("128K")).not.toBeInTheDocument();
+    expect(ornithCard.firstElementChild).not.toHaveTextContent("128K");
     expect(within(ornithCard).queryByRole("combobox")).not.toBeInTheDocument();
     expect(screen.queryByText("llama.cpp")).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "1 model needs more memory" }),
-    ).not.toBeInTheDocument();
+
+    openBlocked();
+    expect(statuses()).toEqual([
+      "Inkling 2 Mini: Too large for this computer",
+      "Ornith 1.5 9B",
+      "Spark-X2.6 4B",
+      "Qwen3.8 27B",
+    ]);
+    expect(card("Qwen3.8 27B")).toHaveAttribute("data-status", "unavailable");
   });
 
-  it("groups multi-quant models on a 128 GB Mac into single cards with smooth in-place version switching", async () => {
+  it("groups multi-quant models on a 128 GB Mac into single cards that download their default version", async () => {
     const qwen27Repo = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF";
     const fixture = setup([
       macView({
@@ -5621,34 +5131,25 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await renderPage(fixture);
     await findModels();
 
-    // Only 2 grouped cards (Spotlight Inkling + Qwen3.8 27B), zero duplicate Featured rows, zero llama.cpp noise.
-    expect(statuses()).toEqual([
-      "Inkling 2 Mini: Loaded · Memory · 27 GB",
-      "Qwen3.8 27B: 16.2 GB",
-    ]);
+    // Only 2 grouped cards (installed Inkling + Qwen3.8 27B), zero duplicate
+    // Featured rows, no version picker, zero llama.cpp noise.
+    expect(statuses()).toEqual(["Inkling 2 Mini: Running", "Qwen3.8 27B"]);
     expect(screen.queryByText("llama.cpp")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("combobox", { name: /^Choose version/u }),
+    ).toBeNull();
 
-    // Expanding Qwen3.8 27B and switching its version keeps details open and targets the selected quant on Download.
+    // Expanding Qwen3.8 27B shows its default version, which Download targets.
     const qwenCard = card("Qwen3.8 27B");
     fireEvent.click(
       within(qwenCard).getByRole("button", { name: "Qwen3.8 27B" }),
     );
     expect(
       screen.getByRole("region", { name: "Qwen3.8 27B (UD-Q4_K_M) details" }),
-    ).toHaveTextContent("21.8 GB");
-    fireEvent.click(
-      within(qwenCard).getByRole("combobox", {
-        name: "Choose version for Qwen3.8 27B",
-      }),
-    );
-    fireEvent.click(await screen.findByRole("option", { name: /UD-IQ3_S/u }));
-    expect(
-      screen.getByRole("region", { name: "Qwen3.8 27B (UD-IQ3_S) details" }),
-    ).toHaveTextContent("17.5 GB");
-    expect(statusOf("Qwen3.8 27B")).toBe("12.1 GB");
+    ).toHaveTextContent("21.8 GBMemory");
     fireEvent.click(
       within(qwenCard).getByRole("button", {
-        name: "Download Qwen3.8 27B (UD-IQ3_S)",
+        name: "Download Qwen3.8 27B (UD-Q4_K_M)",
       }),
     );
     await waitFor(() =>
@@ -5656,262 +5157,10 @@ describe("Featured Inkling 2 Mini spotlight", () => {
         {
           body: { action: "download" },
           computerId: "computer-mac",
-          modelId: "qwen3.8-27b-iq3s:UD-IQ3_S",
+          modelId: "qwen3.8-27b:UD-Q4_K_M",
         },
       ]),
     );
-  });
-
-  it("shows hybrid VRAM + RAM footprints on Windows/Linux NVIDIA PolyStrata rows and actionable driver-upgrade spotlights", async () => {
-    const win24 = labView({
-      computer: {
-        ...labView().computer,
-        computer_id: "computer-win24",
-        display_name: "Win RTX 4090",
-        host: {
-          ...labView().computer.host!,
-          engine_label:
-            "llama.cpp b12588 · CUDA + PolyStrata 0.2.19-poly.1 · CUDA",
-          gpus: [
-            {
-              free_bytes: gb(23),
-              index: 0,
-              name: "RTX 4090",
-              total_bytes: gb(24),
-            },
-          ],
-          os_label: "Windows 11",
-          platform: "windows",
-          ram_total_bytes: gb(64),
-        },
-      },
-      models: [
-        modelView(
-          localModel({
-            active_parameters: "3.4B",
-            capabilities: ["vision"],
-            concurrency: 1,
-            context_tokens: 131_072,
-            download_bytes: gb(17),
-            engine: "polystrata",
-            engine_label: "PolyStrata 0.2.19-poly.1 · CUDA",
-            fit: "gpu",
-            host_ram_bytes: gb(5.7),
-            id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
-            memory_bytes: gb(21.1),
-            name: "Inkling 2 Mini (UD-Q4_K_XL)",
-            pool: "gpu:0",
-            quant: "UD-Q4_K_XL",
-            recommended: true,
-            source_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
-            vision: true,
-          }),
-        ),
-        modelView(
-          localModel({
-            active_parameters: "3.4B",
-            capabilities: ["vision"],
-            concurrency: 2,
-            context_tokens: 131_072,
-            download_bytes: gb(16.5),
-            engine: "llama.cpp",
-            engine_label: "llama.cpp b12588 · CUDA",
-            fit: "gpu",
-            id: "inkling-2-mini:UD-Q4_K_M",
-            memory_bytes: gb(22),
-            name: "Inkling 2 Mini (UD-Q4_K_M)",
-            pool: "gpu:0",
-            quant: "UD-Q4_K_M",
-            source_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
-            vision: true,
-          }),
-        ),
-        modelView(
-          localModel({
-            capabilities: ["vision"],
-            context_tokens: 131_072,
-            download_bytes: gb(16.2),
-            engine: "llama.cpp",
-            family: "qwen",
-            fit: "gpu",
-            id: "qwen3.8-27b:UD-Q4_K_M",
-            memory_bytes: gb(21.7),
-            name: "Qwen3.8 27B (UD-Q4_K_M)",
-            parameters: "27B",
-            pool: "gpu:0",
-            quant: "UD-Q4_K_M",
-            source_url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF",
-            vision: true,
-          }),
-        ),
-        modelView(
-          localModel({
-            context_tokens: 199_680,
-            download_bytes: gb(4.2),
-            engine: "llama.cpp",
-            family: "other",
-            fit: "gpu",
-            id: "spark-x2.6-4b:Q8_0",
-            memory_bytes: gb(8.9),
-            name: "Spark-X2.6 4B (Q8_0)",
-            parameters: "4B",
-            pool: "gpu:0",
-            quant: "Q8_0",
-            source_url: "https://huggingface.co/unsloth/Spark-X2.6-4B-GGUF",
-          }),
-        ),
-      ],
-      pools: [gpuPool(0, 24), memoryPool("system", 51.2)],
-    });
-
-    await renderPage(setup([win24]));
-    await findModels();
-
-    expect(statuses()).toEqual([
-      "Inkling 2 Mini: 17 GB",
-      "Qwen3.8 27B: 16.2 GB",
-      "Spark-X2.6 4B: 4.2 GB",
-    ]);
-    const inklingCard = card("Inkling 2 Mini");
-    expect(within(inklingCard).getByText("Recommended")).toBeVisible();
-    expect(within(inklingCard).getByText("PolyStrata")).toBeVisible();
-    const picker = within(inklingCard).getByRole("combobox", {
-      name: "Choose version for Inkling 2 Mini",
-    });
-    expect(picker).toHaveTextContent("UD-Q4_K_XL");
-    fireEvent.click(picker);
-    expect(
-      await screen.findByRole("option", {
-        name: /UD-Q4_K_XL · PolyStrata · 17 GB · Recommended/u,
-      }),
-    ).toBeVisible();
-    expect(
-      await screen.findByRole("option", {
-        name: /UD-Q4_K_M · llama\.cpp · 16\.5 GB/u,
-      }),
-    ).toBeVisible();
-
-    // 12 GB Windows on CUDA 12.8: Spark 4B recommended first, unavailable Spotlight
-    // surfaces actionable driver-update PolyStrata Q3 below, and disclosure shows VRAM shortfalls.
-    cleanup();
-    const win12Old = labView({
-      computer: {
-        ...labView().computer,
-        computer_id: "computer-win12",
-        display_name: "Win RTX 3060",
-        host: {
-          ...labView().computer.host!,
-          gpus: [
-            {
-              free_bytes: gb(11),
-              index: 0,
-              name: "RTX 3060",
-              total_bytes: gb(12),
-            },
-          ],
-          os_label: "Windows 11",
-          platform: "windows",
-          ram_total_bytes: gb(32),
-        },
-      },
-      models: [
-        modelView(
-          localModel({
-            context_tokens: 199_680,
-            download_bytes: gb(4.2),
-            engine: "llama.cpp",
-            fit: "gpu",
-            id: "spark-x2.6-4b:Q8_0",
-            memory_bytes: gb(8.9),
-            name: "Spark-X2.6 4B (Q8_0)",
-            parameters: "4B",
-            pool: "gpu:0",
-            quant: "Q8_0",
-            recommended: true,
-            source_url: "https://huggingface.co/unsloth/Spark-X2.6-4B-GGUF",
-          }),
-        ),
-        modelView(
-          localModel({
-            availability: {
-              downloadable: false,
-              reason: {
-                code: "DRIVER_UPDATE_REQUIRED",
-                detected_cuda: "12.8",
-                required_cuda: "13.0",
-              },
-            },
-            engine: "polystrata",
-            fit: "none",
-            id: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
-            memory_bytes: gb(5),
-            name: "Inkling 2 Mini (UD-Q3_K_XL)",
-            pool: undefined,
-            quant: "UD-Q3_K_XL",
-            source_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
-          }),
-        ),
-        modelView(
-          localModel({
-            availability: {
-              downloadable: false,
-              reason: {
-                code: "MEMORY_INSUFFICIENT",
-                have_bytes: gb(11),
-                memory_kind: "vram",
-                need_bytes: gb(13.7),
-              },
-            },
-            engine: "llama.cpp",
-            fit: "none",
-            id: "inkling-2-mini-iq3xxs:UD-IQ3_XXS",
-            memory_bytes: gb(13.7),
-            name: "Inkling 2 Mini (UD-IQ3_XXS)",
-            pool: undefined,
-            quant: "UD-IQ3_XXS",
-            source_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
-          }),
-        ),
-        modelView(
-          localModel({
-            availability: {
-              downloadable: false,
-              reason: {
-                code: "MEMORY_INSUFFICIENT",
-                have_bytes: gb(11),
-                memory_kind: "vram",
-                need_bytes: gb(13.4),
-              },
-            },
-            engine: "llama.cpp",
-            family: "qwen",
-            fit: "none",
-            id: "qwen3.8-27b-iq3s:UD-IQ3_S",
-            memory_bytes: gb(13.4),
-            name: "Qwen3.8 27B (UD-IQ3_S)",
-            parameters: "27B",
-            pool: undefined,
-            quant: "UD-IQ3_S",
-            source_url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF",
-          }),
-        ),
-      ],
-      pools: [gpuPool(0, 12), memoryPool("system", 25.6)],
-    });
-
-    await renderPage(setup([win12Old]));
-    await findModels();
-
-    expect(statuses()).toEqual([
-      "Spark-X2.6 4B: 4.2 GB",
-      "Qwen3.8 27B: Can't download · needs 13.4 GB VRAM",
-      "Inkling 2 Mini: Can't download · driver update needed",
-    ]);
-    expect(
-      within(spotlightRegion()).getByRole("combobox", {
-        name: "Choose version for Inkling 2 Mini",
-      }),
-    ).toHaveTextContent("UD-Q3_K_XL");
   });
 
   it("supports keyboard arrow switching on ModelSourceTabs and hides manual download source controls across Local model, BYOK, and Voice tabs", async () => {
@@ -6058,7 +5307,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("shows probing max concurrency label while a loading model runs its post-load probe", async () => {
+  it("reads Starting while a loading model runs its one-time concurrency probe", async () => {
     const probingModel = localModel({
       concurrency_probing: true,
       engine: "llama.cpp",
@@ -6090,21 +5339,13 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     const probingCard = card("Qwen3 Coder 30B");
     const plainCard = card("Qwen3 4B");
 
-    expect(probingCard).toHaveTextContent("Probing max concurrency");
-    expect(within(probingCard).queryByText("Loading")).toBeNull();
-    expect(plainCard).toHaveTextContent("Loading");
-    expect(within(plainCard).queryByText("Probing max concurrency")).toBeNull();
-
-    await reactAct(async () => {
-      await setLanguage("zh-CN");
-    });
-    expect(probingCard).toHaveTextContent(
-      zhCN.localModels.statusProbingConcurrency,
-    );
-    expect(plainCard).toHaveTextContent(zhCN.localModels.statusLoading);
+    // The one-time concurrency probe is part of loading to the user.
+    expect(probingCard).toHaveTextContent("Starting");
+    expect(probingCard).not.toHaveTextContent("Probing");
+    expect(plainCard).toHaveTextContent("Starting");
   });
 
-  it("features the hardware-fitting Inkling driver-blocked variant and opens UpdateDriverDialog with recheck", async () => {
+  it("features the hardware-fitting Inkling driver-blocked variant and explains the driver update on its info icon", async () => {
     const q4TooBig = localModel({
       availability: {
         downloadable: false,
@@ -6192,43 +5433,27 @@ describe("Featured Inkling 2 Mini spotlight", () => {
 
     const spotlight = spotlightRegion();
     expect(spotlight).toHaveTextContent("Inkling 2 Mini");
-    expect(spotlight).toHaveTextContent("UD-Q3_K_XL");
-    expect(spotlight).not.toHaveTextContent("UD-Q4_K_XL");
+    // The variant this GPU could hold is featured, not the larger Q4.
+    expect(within(spotlight).getByRole("article")).toHaveTextContent(
+      "8 GBMemory",
+    );
+    expect(
+      within(spotlight).queryByRole("button", { name: /^Download/u }),
+    ).toBeNull();
 
-    // Expand the spotlight row to check engine-scoped guidance and ready-alternatives hint.
+    // The info icon carries the engine-scoped driver guidance.
+    expect(infoOf("Inkling 2 Mini")).toEqual({
+      text: "PolyStrata requires NVIDIA driver 580+ (CUDA 13.0). Your driver supports CUDA 12.8 — only the graphics driver needs an update, not CUDA Toolkit.",
+      tone: "warning",
+    });
     fireEvent.click(
       within(spotlight).getByRole("button", {
         name: "Inkling 2 Mini",
       }),
     );
-    expect(spotlight).toHaveTextContent(
-      "PolyStrata requires NVIDIA driver 580+ (CUDA 13.0). Your driver supports CUDA 12.8 — only the graphics driver needs an update, not CUDA Toolkit.",
-    );
-
-    // Expanded details keep the actionable Update driver button alongside the row action.
     expect(
-      within(spotlight).getByRole("button", { name: "Update driver…" }),
-    ).toBeInTheDocument();
-
-    // Clicking the compact Update driver action opens the guided dialog.
-    fireEvent.click(
-      within(spotlight).getByRole("button", {
-        name: "Update NVIDIA driver for Inkling 2 Mini (UD-Q3_K_XL)",
-      }),
-    );
-    const dialog = screen.getByRole("dialog", {
-      name: "Update NVIDIA driver",
-    });
-    expect(dialog).toHaveTextContent("NVIDIA GeForce RTX 5060");
-    expect(dialog).toHaveTextContent("Driver 572.83 · CUDA 12.8");
-    expect(dialog).toHaveTextContent("Driver 580+ · CUDA 13.0");
-
-    await waitFor(() => expect(fixture.refreshes).toEqual(["computer-lab"]));
-    fixture.refreshes.length = 0;
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Check again" }),
-    );
-    await waitFor(() => expect(fixture.refreshes).toEqual(["computer-lab"]));
+      within(spotlight).queryByRole("button", { name: /Update.*driver/u }),
+    ).toBeNull();
   });
 
   it("shows post-reboot driver completion banner with direct model download and dismisses cleanly", async () => {
@@ -6321,6 +5546,2022 @@ describe("Featured Inkling 2 Mini spotlight", () => {
         (window as { lingerDesktop?: unknown }).lingerDesktop = previousDesktop;
       }
     }
+  });
+
+  it("keeps downloadable and disk-short models in full color in the Market and dims only models this computer cannot hold", async () => {
+    const constrainedPool = {
+      ...memoryPool("unified", 14.5),
+      used_bytes: gb(11.9),
+    };
+    const bigModel = localModel({
+      download_bytes: gb(6.2),
+      fit: "unified",
+      id: "ornith-9b:Q4_K_M",
+      memory_bytes: gb(10.4),
+      name: "Ornith 1.5 9B",
+      pool: "unified",
+    });
+    const smallModel = localModel({
+      download_bytes: gb(1.4),
+      fit: "unified",
+      id: "ling-tiny:Q4_K_M",
+      memory_bytes: gb(2.0),
+      name: "Ling 3.0 tiny",
+      pool: "unified",
+    });
+    const unavailableModel = localModel({
+      availability: {
+        downloadable: false,
+        reason: {
+          code: "MEMORY_INSUFFICIENT",
+          have_bytes: gb(14.5),
+          need_bytes: gb(21.8),
+        },
+      },
+      download_bytes: gb(16.2),
+      family: "qwen",
+      fit: "none",
+      id: "qwen3.8-27b:UD-IQ3_S",
+      memory_bytes: gb(21.8),
+      name: "Qwen3.8 27B",
+      pool: undefined,
+    });
+    // Freeing disk space would let this one download, so it stays in the Market.
+    const diskShortModel = localModel({
+      availability: {
+        downloadable: false,
+        reason: {
+          code: "DISK_INSUFFICIENT",
+          have_bytes: gb(3),
+          need_bytes: gb(6.2),
+        },
+      },
+      download_bytes: gb(6.2),
+      fit: "unified",
+      id: "spark-x2.6-4b:Q4_K_M",
+      memory_bytes: gb(4),
+      name: "Spark-X2.6 4B",
+      pool: "unified",
+    });
+    await renderPage(
+      setup([
+        macView({
+          models: [
+            modelView(bigModel),
+            modelView(smallModel),
+            modelView(unavailableModel),
+            modelView(diskShortModel),
+          ],
+          pools: [constrainedPool],
+        }),
+      ]),
+    );
+    await findModels();
+
+    expect(statuses()).toEqual([
+      "Ornith 1.5 9B",
+      "Ling 3.0 tiny",
+      "Spark-X2.6 4B: Not enough disk space",
+    ]);
+    const bigCard = card("Ornith 1.5 9B");
+    // Memory that other apps hold right now does not stop a download.
+    expect(
+      within(bigCard).getByRole("button", { name: "Download Ornith 1.5 9B" }),
+    ).toBeEnabled();
+    expect(
+      within(bigCard).getByRole("button", { name: "Ornith 1.5 9B" }),
+    ).not.toHaveClass("opacity-55");
+    expect(bigCard.querySelector("img")).not.toHaveClass("grayscale");
+
+    const smallCard = card("Ling 3.0 tiny");
+    expect(
+      within(smallCard).queryByText(/Needs .* free/u),
+    ).not.toBeInTheDocument();
+    expect(
+      within(smallCard).getByRole("button", { name: "Ling 3.0 tiny" }),
+    ).not.toHaveClass("opacity-55");
+    expect(smallCard.querySelector("img")).not.toHaveClass("grayscale");
+
+    const diskCard = card("Spark-X2.6 4B");
+    expect(diskCard).toHaveAttribute("data-status", "unavailable");
+    expect(
+      within(diskCard).getByRole("button", { name: "Spark-X2.6 4B" }),
+    ).not.toHaveClass("opacity-55");
+    expect(
+      within(diskCard).queryByRole("button", { name: /^Download/u }),
+    ).toBeNull();
+    expect(infoOf("Spark-X2.6 4B").tone).toBe("danger");
+    expect(diskCard.querySelector("[data-issue]")).toHaveClass(
+      "text-app-danger",
+    );
+
+    openBlocked();
+    const blockedCard = card("Qwen3.8 27B");
+    expect(
+      within(blockedCard).getByRole("button", { name: "Qwen3.8 27B" }),
+    ).toHaveClass("opacity-55");
+    expect(blockedCard.querySelector("img")).toHaveClass("grayscale");
+
+    fireEvent.click(
+      within(bigCard).getByRole("button", { name: "Ornith 1.5 9B" }),
+    );
+    const details = screen.getByRole("region", {
+      name: "Ornith 1.5 9B details",
+    });
+    expect(details).not.toHaveTextContent("Close memory-heavy apps");
+    expect(details).toHaveTextContent("10.4 GBMemory");
+  });
+
+  it("shows no model folder or file path, even to the owner on the local Desktop", async () => {
+    const modelsDir =
+      "C:\\Users\\Alice\\.simplexai\\runtime\\localmodels\\models\\models";
+    const primaryPath = `${modelsDir}\\Qwen3-Coder-30B-Q4_K_M.gguf`;
+    const mmprojPath = `${modelsDir}\\assets\\mmproj-Qwen3-Coder.gguf`;
+    const openFolder = vi.fn(async () => ({ ok: true as const }));
+    const revealPath = vi.fn(async () => ({ ok: true as const }));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        getStatus: vi.fn(async () => ({
+          activeOperations: 0,
+          bridge: "online",
+          computerId: "computer-lab",
+          preventSleep: false,
+          runtime: "ready",
+        })),
+        onStatus: vi.fn(() => () => {}),
+      },
+      localModelsStorage: { openFolder, revealPath },
+      platform: "win32",
+    };
+
+    const base = labView();
+    const withStorage = labView({
+      computer: {
+        ...base.computer,
+        host: {
+          ...base.computer.host!,
+          models_dir: modelsDir,
+          models_dir_exists: true,
+        },
+      },
+      models: base.models.map((item) =>
+        item.model.id === "qwen3-coder-30b:Q4_K_M"
+          ? {
+              ...item,
+              model: {
+                ...item.model,
+                storage: {
+                  dedicated_dir: false,
+                  dir: modelsDir,
+                  disk_bytes: gb(19.2),
+                  files: [
+                    {
+                      path: primaryPath,
+                      present: true,
+                      role: "weights",
+                      shared: false,
+                      size_bytes: gb(18.6),
+                    },
+                    {
+                      path: mmprojPath,
+                      present: true,
+                      role: "mmproj",
+                      shared: true,
+                      size_bytes: gb(0.6),
+                    },
+                  ],
+                  files_present: true,
+                  primary_path: primaryPath,
+                },
+              },
+            }
+          : item,
+      ),
+    });
+
+    await renderPage(setup([withStorage]));
+    await findModels();
+
+    expect(screen.queryByText("Model storage")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Open in File Explorer" }),
+    ).toBeNull();
+    expect(screen.queryByText(modelsDir)).toBeNull();
+
+    // Expanded model facts count On disk from storage and show no file path.
+    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+    const details = screen.getByRole("region", {
+      name: "Qwen3 Coder 30B details",
+    });
+    expect(details).toHaveTextContent("19.2 GB");
+    expect(within(details).queryByText(primaryPath)).toBeNull();
+    expect(openFolder).not.toHaveBeenCalled();
+  });
+
+  it("explains memory pressure, then degradation, on the info icon without a pill", async () => {
+    const model = localModel({
+      degraded: true,
+      degradation_reason: "reduced_context",
+      effective_posture: { context_tokens: 32_768, slots: 1 },
+      fit: "unified",
+      id: "qwen3-8b:Q4_K_M",
+      memory_bytes: gb(8),
+      memory_pressure_warning: {
+        budget_bytes: gb(12),
+        free_bytes: gb(1.5),
+        level: "soft",
+        pool: "unified",
+      },
+      minimum_memory_bytes: gb(5),
+      name: "Qwen3 8B",
+      pool: "unified",
+      requested_posture: { context_tokens: 65_536, slots: 2 },
+      state: "loaded",
+    });
+    const fixture = setup([
+      macView({
+        models: [modelView(model)],
+        pools: [
+          memoryPool("unified", 16, [
+            { gb: 8, id: model.id, name: model.name },
+          ]),
+        ],
+      }),
+    ]);
+    await renderPage(fixture);
+    await findModels();
+
+    const row = card("Qwen3 8B");
+    // The info icon explains it; the row carries no posture pill.
+    expect(within(row).queryByText(/Low-memory mode/u)).toBeNull();
+    expect(infoOf("Qwen3 8B")).toEqual({
+      text: "Running under tight memory — closing unused apps improves responsiveness.",
+      tone: "warning",
+    });
+
+    cleanup();
+    const { memory_pressure_warning: _pressure, ...relaxed } = model;
+    await renderPage(
+      setup([
+        macView({
+          models: [modelView(relaxed)],
+          pools: [
+            memoryPool("unified", 16, [
+              { gb: 8, id: model.id, name: model.name },
+            ]),
+          ],
+        }),
+      ]),
+    );
+    await findModels();
+    expect(infoOf("Qwen3 8B")).toEqual({
+      text: "Running in low-memory mode (1 slot · 32K instead of 2 slots · 64K) to fit current memory.",
+      tone: "info",
+    });
+  });
+
+  it("explains a LOAD_NO_ROOM shortfall on the info icon and leaves Start anyway off the row", async () => {
+    const forceable = localModel({
+      error: {
+        can_force: true,
+        code: "LOAD_NO_ROOM",
+        free_bytes: gb(6),
+        need_bytes: gb(10),
+        pool: "unified",
+        shortfall_bytes: gb(4),
+      },
+      fit: "unified",
+      id: "forceable:Q4",
+      memory_bytes: gb(10),
+      minimum_memory_bytes: gb(10),
+      name: "Forceable 14B",
+      pool: "unified",
+      state: "failed",
+    });
+    const unforceable = localModel({
+      error: {
+        can_force: false,
+        code: "LOAD_NO_ROOM",
+        free_bytes: gb(2),
+        need_bytes: gb(10),
+        pool: "gpu:0",
+        shortfall_bytes: gb(8),
+      },
+      fit: "gpu",
+      id: "unforceable:Q4",
+      memory_bytes: gb(10),
+      minimum_memory_bytes: gb(10),
+      name: "Unforceable 14B",
+      pool: "gpu:0",
+      state: "failed",
+    });
+    const fixture = setup([
+      macView({
+        models: [modelView(forceable), modelView(unforceable)],
+        pools: [{ ...memoryPool("unified", 16), used_bytes: gb(10) }],
+      }),
+    ]);
+    await renderPage(fixture);
+    await findModels();
+
+    expect(statusOf("Forceable 14B")).toBe("Failed to start");
+    expect(infoOf("Forceable 14B")).toEqual({
+      text: "Needs 4 GB more free memory (6 GB free, 10 GB minimum required).",
+      tone: "danger",
+    });
+    for (const name of ["Forceable 14B", "Unforceable 14B"]) {
+      expect(
+        within(card(name)).queryByRole("button", { name: /anyway/u }),
+      ).toBeNull();
+      expect(
+        within(card(name)).getByRole("button", { name: `Retry ${name}` }),
+      ).toBeEnabled();
+    }
+    expect(fixture.actions).toEqual([]);
+  });
+
+  it("lets elastic models load when minimum_memory_bytes fits and offers Start anyway in Make Room", async () => {
+    const elastic = localModel({
+      fit: "unified",
+      id: "elastic:Q4",
+      memory_bytes: gb(14),
+      minimum_memory_bytes: gb(6),
+      name: "Elastic 14B",
+      pool: "unified",
+      state: "idle",
+    });
+    const tight = localModel({
+      fit: "unified",
+      id: "tight:Q4",
+      memory_bytes: gb(14),
+      minimum_memory_bytes: gb(10),
+      name: "Tight 14B",
+      pool: "unified",
+      state: "idle",
+    });
+    const fixture = setup([
+      macView({
+        models: [modelView(elastic), modelView(tight)],
+        // 8 GB free out of 16 GB unified memory: fits elastic (6 GB min), short for tight (10 GB min).
+        pools: [{ ...memoryPool("unified", 16), used_bytes: gb(8) }],
+      }),
+    ]);
+    await renderPage(fixture);
+    await findModels();
+
+    // Elastic model loads directly without Make Room modal.
+    fireEvent.click(screen.getByRole("button", { name: "Start Elastic 14B" }));
+    await waitFor(() =>
+      expect(fixture.actions).toContainEqual({
+        body: { action: "load" },
+        computerId: "computer-mac",
+        modelId: "elastic:Q4",
+      }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Tight model opens Make Room with the exact shortfall and a Start anyway escape hatch.
+    fireEvent.click(screen.getByRole("button", { name: "Start Tight 14B" }));
+    const dialog = screen.getByRole("dialog", { name: "Not enough memory" });
+    expect(dialog).toHaveTextContent(
+      "Tight 14B needs 10 GB; 8 GB is free. Close some apps and try again. Starting anyway may slow the computer down.",
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Start anyway" }),
+    );
+    await waitFor(() =>
+      expect(fixture.actions).toContainEqual({
+        body: { action: "load", force: true },
+        computerId: "computer-mac",
+        modelId: "tight:Q4",
+      }),
+    );
+  });
+
+  it("hides Start anyway in Make Room for legacy Computers without admission-v2 metadata", async () => {
+    const legacy = localModel({
+      fit: "unified",
+      id: "legacy:Q4",
+      memory_bytes: gb(10),
+      name: "Legacy 14B",
+      pool: "unified",
+      state: "idle",
+    });
+    const fixture = setup([
+      macView({
+        models: [modelView(legacy)],
+        pools: [{ ...memoryPool("unified", 16), used_bytes: gb(8) }],
+      }),
+    ]);
+    await renderPage(fixture);
+    await findModels();
+
+    fireEvent.click(screen.getByRole("button", { name: "Start Legacy 14B" }));
+    const dialog = screen.getByRole("dialog", { name: "Not enough memory" });
+    expect(dialog).not.toHaveTextContent("Starting anyway");
+    expect(
+      within(dialog).queryByRole("button", { name: "Start anyway" }),
+    ).toBeNull();
+  });
+
+  it("prewarms bundled Pi only for active local/BYOK sources or explicit Pi actions on the local Desktop computer, never for Subscription, Voice, or remote computers", async () => {
+    const installDesktopBridge = (options: {
+      computerId: string;
+      prewarm?: ReturnType<typeof vi.fn>;
+    }) => {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        computer: {
+          enroll: vi.fn(),
+          getStatus: vi.fn(async () => ({
+            activeOperations: 0,
+            bridge: "connected",
+            computerId: options.computerId,
+            preventSleep: false,
+            runtime: "ready",
+          })),
+          onStatus: vi.fn(() => () => {}),
+          unenroll: vi.fn(),
+        },
+        ...(options.prewarm ? { piRuntime: { prewarm: options.prewarm } } : {}),
+        platform: "win32",
+        version: "0.17.0",
+      };
+    };
+
+    const withSourceMode = (
+      fixture: Fixture,
+      mode: "local" | "byok" | "subscription",
+      options: { localSpeechEnabled?: boolean } = {},
+    ) => {
+      fixture.runtime.server
+        .on("GET", modelSourcePath, ({ params }) =>
+          Response.json({
+            computer_id: params.computerId,
+            online: true,
+            status: {
+              byok:
+                mode === "byok"
+                  ? {
+                      base_url: "https://api.example.com",
+                      configured: true,
+                      endpoint: "/chat/completions",
+                      has_api_key: true,
+                      key_saved: true,
+                      model_id: "gpt-4.1",
+                      path: "/v1",
+                      protocol: "openai-chat",
+                    }
+                  : { configured: false, key_saved: false },
+              mode,
+              runtime: mode === "subscription" ? "codex" : "pi",
+            },
+            viewer_is_owner: true,
+          }),
+        )
+        .on("POST", modelSourcePath, ({ params }) =>
+          Response.json({
+            computer_id: params.computerId,
+            online: true,
+            status: {
+              byok: { configured: false, key_saved: false },
+              mode: "local",
+              runtime: "pi",
+            },
+            viewer_is_owner: true,
+          }),
+        );
+      if (options.localSpeechEnabled) {
+        fixture.runtime.server
+          .on("GET", "/v0/tenants/{tenantId}/voice-media-policy", () =>
+            Response.json({
+              active_speech_provider: "local",
+              cloud_speech_configured: false,
+              local_speech_enabled: true,
+              local_speech_ready: false,
+              voice_mode_available: false,
+            }),
+          )
+          .on(
+            "GET",
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
+            ({ params }) =>
+              Response.json({
+                available: true,
+                computer: {
+                  computer_id: params.computerId,
+                  display_name: "Lab",
+                  status: "online",
+                },
+                config: {
+                  keep_loaded_seconds: 900,
+                  language: "auto",
+                  model_id: "sensevoice-small",
+                  use_gpu: true,
+                },
+                models: [],
+                observed_at: "2026-12-02T00:00:00Z",
+                runtime: {
+                  active_model: null,
+                  active_sessions: 0,
+                  effective_device: "cpu",
+                  engine: "sherpa-onnx",
+                  fallback_detail: null,
+                  fallback_reason: null,
+                  idle_remaining_seconds: 0,
+                  keep_loaded_seconds: 900,
+                  ram_used_bytes: 0,
+                  requested_device: "gpu",
+                  running: false,
+                  state: "idle",
+                  vram_used_bytes: 0,
+                },
+                viewer_is_owner: true,
+              }),
+          );
+      }
+    };
+
+    // 1. Subscription (Codex/Claude) opening Settings › Models and visiting Voice
+    //    or running non-adoptive actions (Recheck memory) never prewarms Pi.
+    const subscriptionPrewarm = vi.fn(async () => {});
+    installDesktopBridge({
+      computerId: "computer-lab",
+      prewarm: subscriptionPrewarm,
+    });
+    const subFixture = setup([labView()]);
+    withSourceMode(subFixture, "subscription", { localSpeechEnabled: true });
+    await renderPage(subFixture);
+    const voiceTab = await screen.findByRole("tab", { name: "Voice" });
+    expect(subscriptionPrewarm).not.toHaveBeenCalled();
+
+    // Visiting Voice, returning to Local model, unloading a model, or rechecking
+    // memory still never prewarms Pi.
+    fireEvent.click(voiceTab);
+    fireEvent.click(screen.getByRole("tab", { name: "Local model" }));
+    await findModels();
+    fireEvent.click(
+      within(card("Qwen3 Coder 30B")).getByRole("button", {
+        name: "Stop Qwen3 Coder 30B",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Recheck memory" }));
+    await waitFor(() => expect(subFixture.refreshes.length).toBeGreaterThan(0));
+    expect(subscriptionPrewarm).not.toHaveBeenCalled();
+
+    // Explicitly clicking the BYOK tab prewarms Pi once with "byok".
+    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
+    await waitFor(() =>
+      expect(subscriptionPrewarm).toHaveBeenCalledExactlyOnceWith("byok"),
+    );
+    cleanup();
+
+    // 2. Subscription user explicitly downloading a local model prewarms Pi once with "local".
+    const downloadPrewarm = vi.fn(async () => {});
+    installDesktopBridge({
+      computerId: "computer-lab",
+      prewarm: downloadPrewarm,
+    });
+    const downloadFixture = setup([labView()]);
+    withSourceMode(downloadFixture, "subscription");
+    await renderPage(downloadFixture);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
+    await findModels();
+    expect(downloadPrewarm).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Download GPT-OSS 20B" }),
+    );
+    await waitFor(() =>
+      expect(downloadPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
+    );
+    cleanup();
+
+    // 3. Subscription user explicitly loading an idle local model prewarms Pi once with "local".
+    const loadPrewarm = vi.fn(async () => {});
+    installDesktopBridge({
+      computerId: "computer-mac",
+      prewarm: loadPrewarm,
+    });
+    const idleModel = localModel({
+      fit: "unified",
+      id: "ready-local:Q4",
+      memory_bytes: gb(6),
+      name: "Ready Local 8B",
+      pool: "unified",
+      state: "idle",
+    });
+    const loadFixture = setup([
+      macView({
+        models: [modelView(idleModel)],
+        pools: [memoryPool("unified", 16)],
+      }),
+    ]);
+    withSourceMode(loadFixture, "subscription");
+    await renderPage(loadFixture);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
+    await findModels();
+    expect(loadPrewarm).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start Ready Local 8B" }),
+    );
+    await waitFor(() =>
+      expect(loadPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
+    );
+    cleanup();
+
+    // 4. Subscription user explicitly switching to an installed local model prewarms Pi once with "local".
+    const switchPrewarm = vi.fn(async () => {});
+    installDesktopBridge({
+      computerId: "computer-lab",
+      prewarm: switchPrewarm,
+    });
+    const switchFixture = setup([labView()]);
+    withSourceMode(switchFixture, "subscription");
+    await renderPage(switchFixture);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
+    await findModels();
+    expect(switchPrewarm).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(card("Qwen3 Coder 30B")).getByRole("button", {
+        name: "Use Qwen3 Coder 30B",
+      }),
+    );
+    await waitFor(() =>
+      expect(switchPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
+    );
+    cleanup();
+
+    // 4. Local Desktop computer already in "local" mode prewarms once with "local".
+    const localPrewarm = vi.fn(async () => {});
+    installDesktopBridge({
+      computerId: "computer-lab",
+      prewarm: localPrewarm,
+    });
+    const localFixture = setup([labView()]);
+    withSourceMode(localFixture, "local");
+    await renderPage(localFixture);
+    await waitFor(() =>
+      expect(localPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
+    expect(localPrewarm).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    // 5. Local Desktop computer already in "byok" mode prewarms once with "byok".
+    const byokPrewarm = vi.fn(async () => {});
+    installDesktopBridge({
+      computerId: "computer-lab",
+      prewarm: byokPrewarm,
+    });
+    const byokFixture = setup([labView()]);
+    withSourceMode(byokFixture, "byok");
+    await renderPage(byokFixture);
+    await waitFor(() =>
+      expect(byokPrewarm).toHaveBeenCalledExactlyOnceWith("byok"),
+    );
+    cleanup();
+
+    // 6. Remote computer (isLocalDesktop === false) never triggers prewarm even on BYOK or Download.
+    const remotePrewarm = vi.fn(async () => {});
+    installDesktopBridge({
+      computerId: "computer-other",
+      prewarm: remotePrewarm,
+    });
+    const remoteFixture = setup([labView()]);
+    withSourceMode(remoteFixture, "local");
+    await renderPage(remoteFixture);
+    await findModels();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Download GPT-OSS 20B" }),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
+    expect(remotePrewarm).not.toHaveBeenCalled();
+    cleanup();
+
+    // 7. Older desktop shell without piRuntime renders safely without error.
+    installDesktopBridge({ computerId: "computer-lab" });
+    const legacyFixture = setup([labView()]);
+    withSourceMode(legacyFixture, "local");
+    await renderPage(legacyFixture);
+    await screen.findByRole("tab", { name: "BYOK" });
+  });
+
+  it("shows Remove with detail for retired INVALID_STATE models", async () => {
+    const view = labView({
+      models: [
+        modelView(
+          localModel({
+            id: "inkling-2-mini:Q4_K_M",
+            name: "Inkling 2 Mini",
+            quant: "Q4_K_M",
+            state: "loaded",
+          }),
+        ),
+        modelView(
+          localModel({
+            id: "inkling-2-mini:Q8_0",
+            name: "Inkling 2 Mini",
+            quant: "Q8_0",
+            state: "idle",
+          }),
+        ),
+        modelView(
+          localModel({
+            error: {
+              code: "INVALID_STATE",
+              detail: "Model is retired; remove it to free disk space.",
+            },
+            id: "retired-old:Q4_K_M",
+            name: "Retired Old",
+            quant: "Q4_K_M",
+            state: "failed",
+          }),
+        ),
+      ],
+    });
+    const fixture = setup([view]);
+    await renderPage(fixture);
+    await findModels();
+
+    const retiredCard = card("Retired Old");
+    expect(infoOf("Retired Old")).toEqual({
+      text: "Model is retired; remove it to free disk space.",
+      tone: "danger",
+    });
+    expect(
+      within(retiredCard).getByRole("button", { name: "Remove Retired Old" }),
+    ).toBeInTheDocument();
+    expect(
+      within(retiredCard).queryByRole("button", { name: "Retry Retired Old" }),
+    ).toBeNull();
+    // No quant tag on collapsed installed rows.
+    expect(document.querySelector("[data-row-quant]")).toBeNull();
+  });
+
+  it("supports simultaneous llama.cpp and PolyStrata on Apple Silicon unified memory with plain dialogs and Use via MakeRoom", async () => {
+    const inklingRepo =
+      "https://huggingface.co/ThinkingMachines/Inkling-2-Mini-GGUF";
+    const llamaModel = localModel({
+      active_parameters: "3.4B",
+      capabilities: ["vision"],
+      concurrency: 2,
+      context_tokens: 204_800,
+      download_bytes: gb(17.2),
+      engine: "llama.cpp",
+      engine_label: "llama.cpp b12588 · Metal",
+      fit: "unified",
+      id: "inkling-2-mini:UD-Q4_K_M",
+      memory_bytes: gb(26.2),
+      minimum_memory_bytes: gb(20),
+      name: "Inkling 2 Mini (UD-Q4_K_M)",
+      parameters: "26.4B",
+      pi_model: "localmodels-lib-inkling-2-mini/Inkling-2-Mini",
+      pool: "unified",
+      quant: "UD-Q4_K_M",
+      source_url: inklingRepo,
+      state: "loaded",
+      vision: true,
+    });
+    const polyModel = localModel({
+      active_parameters: "3.4B",
+      capabilities: ["vision"],
+      concurrency: 1,
+      context_tokens: 204_800,
+      download_bytes: gb(18.1),
+      engine: "polystrata",
+      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
+      fit: "unified",
+      // Defensive check: unified models must never render hybrid VRAM + RAM or System memory.
+      host_ram_bytes: gb(12),
+      id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
+      memory_bytes: gb(26.2),
+      minimum_memory_bytes: gb(20),
+      name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+      parameters: "26.4B",
+      pi_model: "localmodels-lib-inkling-2-mini-q4-poly/Inkling-2-Mini",
+      pool: "unified",
+      quant: "UD-Q4_K_XL",
+      source_url: inklingRepo,
+      state: "idle",
+      vision: true,
+    });
+    const initialMac = macView({
+      models: [modelView(llamaModel, ["Another Me"]), modelView(polyModel)],
+      pools: [
+        {
+          holders: [
+            {
+              bytes: gb(26.2),
+              id: llamaModel.id,
+              kind: "model",
+              name: llamaModel.name,
+            },
+          ],
+          id: "unified",
+          kind: "unified",
+          total_bytes: gb(36),
+          used_bytes: gb(26.2),
+        },
+      ],
+    });
+    const fixture = setup([initialMac]);
+    const switches: unknown[] = [];
+    fixture.runtime.server.on("GET", modelSourcePath, () => ({
+      computer_id: "computer-mac",
+      online: true,
+      status: {
+        direct_pi: true,
+        mode: "local",
+        runtime: "pi",
+        runtime_model: llamaModel.pi_model,
+      },
+      viewer_is_owner: true,
+    }));
+    fixture.runtime.server.on("POST", modelSourcePath, ({ body }) => {
+      switches.push(body);
+      return Response.json({
+        computer_id: "computer-mac",
+        online: true,
+        status: {
+          direct_pi: true,
+          mode: "local",
+          runtime: "pi",
+          runtime_model: polyModel.pi_model,
+        },
+        viewer_is_owner: true,
+      });
+    });
+
+    await renderPage(fixture);
+    await findModels();
+
+    // Both installed variants stay visible as their own cards, without row
+    // engine or quant pills.
+    const allCards = cards();
+    expect(allCards).toHaveLength(2);
+    const [llamaCard, polyCard] = allCards as [HTMLElement, HTMLElement];
+    expect(llamaCard).toHaveAttribute("data-status", "loaded");
+    expect(polyCard).toHaveAttribute("data-status", "idle");
+    expect(document.querySelector("[data-row-quant]")).toBeNull();
+    expect(within(llamaCard).queryByText("llama.cpp")).toBeNull();
+    expect(within(polyCard).queryByText("PolyStrata")).toBeNull();
+
+    // Unified-memory PolyStrata details never show VRAM + RAM.
+    fireEvent.click(
+      within(polyCard).getByRole("button", { name: "Inkling 2 Mini" }),
+    );
+    expect(polyCard).not.toHaveTextContent("VRAM + RAM");
+
+    // Dialogs name the model without an engine badge or suffix.
+    fireEvent.click(
+      within(polyCard).getByRole("button", { name: "Remove from computer" }),
+    );
+    const removeDialog = screen.getByRole("dialog", {
+      name: "Remove Inkling 2 Mini?",
+    });
+    expect(removeDialog).not.toHaveTextContent("PolyStrata");
+    fireEvent.click(
+      within(removeDialog).getByRole("button", { name: "Cancel" }),
+    );
+
+    fireEvent.click(
+      within(llamaCard).getByRole("button", {
+        name: "Stop Inkling 2 Mini (UD-Q4_K_M)",
+      }),
+    );
+    const unloadDialog = screen.getByRole("dialog", {
+      name: "Stop Inkling 2 Mini?",
+    });
+    expect(unloadDialog).not.toHaveTextContent("llama.cpp");
+    fireEvent.click(
+      within(unloadDialog).getByRole("button", { name: "Cancel" }),
+    );
+
+    // Clicking Use on idle PolyStrata when llama.cpp fills unified memory opens MakeRoomDialog instead of failing.
+    fireEvent.click(
+      within(polyCard).getByRole("button", {
+        name: "Use Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+      }),
+    );
+    const makeRoomDialog = screen.getByRole("dialog", {
+      name: "Free up memory for Inkling 2 Mini?",
+    });
+    expect(makeRoomDialog).toHaveTextContent(
+      "This stops Inkling 2 Mini (26.2 GB). Agents will use Inkling 2 Mini once it starts.",
+    );
+    expect(makeRoomDialog).not.toHaveTextContent("PolyStrata");
+    expect(makeRoomDialog).not.toHaveTextContent("llama.cpp");
+    expect(switches).toEqual([]);
+
+    fireEvent.click(
+      within(makeRoomDialog).getByRole("button", { name: "Stop and start" }),
+    );
+    await waitFor(() =>
+      expect(fixture.actions).toEqual([
+        {
+          body: {
+            action: "load",
+            unload_first: [llamaModel.id],
+          },
+          computerId: "computer-mac",
+          modelId: polyModel.id,
+        },
+      ]),
+    );
+
+    // Once PolyStrata finishes loading, the model source switches automatically.
+    publishSnapshot(
+      fixture,
+      macView({
+        models: [
+          modelView({ ...llamaModel, state: "idle" }),
+          modelView({ ...polyModel, state: "loaded" }),
+        ],
+        observed_at: "2026-11-13T10:10:00.000Z",
+        pools: [
+          {
+            holders: [
+              {
+                bytes: gb(26.2),
+                id: polyModel.id,
+                kind: "model",
+                name: polyModel.name,
+              },
+            ],
+            id: "unified",
+            kind: "unified",
+            total_bytes: gb(36),
+            used_bytes: gb(26.2),
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() =>
+      expect(switches).toEqual([
+        { local_model_id: polyModel.id, mode: "local" },
+      ]),
+    );
+
+    // Loaded unified PolyStrata never renders VRAM + RAM even with host_ram_bytes.
+    const reloadedPolyCard = cards().find(
+      (item) =>
+        within(item).queryByRole("button", {
+          name: "Stop Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+        }) !== null,
+    )!;
+    // The row says only the model's own state; the Agents' model offers no Use.
+    expect(
+      reloadedPolyCard.querySelector("[data-status-line]"),
+    ).toHaveTextContent("Running");
+    expect(
+      within(reloadedPolyCard).queryByRole("button", { name: /^Use /u }),
+    ).toBeNull();
+    expect(reloadedPolyCard).not.toHaveTextContent("VRAM");
+  });
+
+  it("keeps failed split-out cards visible and clears stale pendingSwitch on a later manual Switch", async () => {
+    const inklingRepo =
+      "https://huggingface.co/ThinkingMachines/Inkling-2-Mini-GGUF";
+    const llamaModel = localModel({
+      download_bytes: gb(17.2),
+      engine: "llama.cpp",
+      engine_label: "llama.cpp b12588 · Metal",
+      fit: "unified",
+      id: "inkling-2-mini:UD-Q4_K_M",
+      memory_bytes: gb(20),
+      name: "Inkling 2 Mini (UD-Q4_K_M)",
+      pi_model: "localmodels-lib-inkling-2-mini/Inkling-2-Mini",
+      pool: "unified",
+      quant: "UD-Q4_K_M",
+      source_url: inklingRepo,
+      state: "loaded",
+    });
+    const polyFailedModel = localModel({
+      download_bytes: gb(18.1),
+      engine: "polystrata",
+      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
+      error: { code: "LOAD_NO_ROOM", detail: "need 26.2 GB" },
+      fit: "unified",
+      id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
+      memory_bytes: gb(26.2),
+      name: "Inkling 2 Mini (UD-Q4_K_XL)",
+      pi_model: "localmodels-lib-inkling-2-mini-q4-poly/Inkling-2-Mini",
+      pool: "unified",
+      quant: "UD-Q4_K_XL",
+      source_url: inklingRepo,
+      state: "failed",
+    });
+    const polyIdleModel = localModel({
+      download_bytes: gb(13.5),
+      engine: "polystrata",
+      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
+      fit: "unified",
+      id: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
+      memory_bytes: gb(20),
+      name: "Inkling 2 Mini (UD-Q3_K_XL)",
+      pi_model: "localmodels-lib-inkling-2-mini-q3-poly/Inkling-2-Mini",
+      pool: "unified",
+      quant: "UD-Q3_K_XL",
+      source_url: inklingRepo,
+      state: "idle",
+    });
+    const otherLoaded = localModel({
+      download_bytes: gb(4),
+      engine: "llama.cpp",
+      engine_label: "llama.cpp b12588 · Metal",
+      fit: "unified",
+      id: "spark-4b:Q4_K_M",
+      memory_bytes: gb(5),
+      name: "Spark 4B (Q4_K_M)",
+      pi_model: "localmodels-lib-spark-4b/Spark-4B",
+      pool: "unified",
+      quant: "Q4_K_M",
+      state: "loaded",
+    });
+    const initialMac = macView({
+      models: [
+        modelView(llamaModel),
+        modelView(polyFailedModel),
+        modelView(polyIdleModel),
+        modelView(otherLoaded),
+      ],
+      pools: [
+        {
+          holders: [
+            {
+              bytes: gb(20),
+              id: llamaModel.id,
+              kind: "model",
+              name: llamaModel.name,
+            },
+            {
+              bytes: gb(5),
+              id: otherLoaded.id,
+              kind: "model",
+              name: otherLoaded.name,
+            },
+          ],
+          id: "unified",
+          kind: "unified",
+          total_bytes: gb(36),
+          used_bytes: gb(25),
+        },
+      ],
+    });
+    const fixture = setup([initialMac]);
+    const switches: unknown[] = [];
+    fixture.runtime.server.on("GET", modelSourcePath, () => ({
+      computer_id: "computer-mac",
+      online: true,
+      status: {
+        direct_pi: true,
+        mode: "local",
+        runtime: "pi",
+        runtime_model: llamaModel.pi_model,
+      },
+      viewer_is_owner: true,
+    }));
+    fixture.runtime.server.on("POST", modelSourcePath, ({ body }) => {
+      switches.push(body);
+      return Response.json({
+        computer_id: "computer-mac",
+        online: true,
+        status: {
+          direct_pi: true,
+          mode: "local",
+          runtime: "pi",
+          runtime_model: otherLoaded.pi_model,
+        },
+        viewer_is_owner: true,
+      });
+    });
+
+    await renderPage(fixture);
+    await findModels();
+
+    const variantCard = (buttonName: string) =>
+      cards().find(
+        (item) =>
+          within(item).queryByRole("button", { name: buttonName }) !== null,
+      );
+    // The split-out failed variant keeps its own card in My Models.
+    const failedPolyCard = variantCard("Retry Inkling 2 Mini (UD-Q4_K_XL)");
+    expect(failedPolyCard).toHaveAttribute("data-status", "failed");
+
+    // Start Switch via MakeRoom on idle PolyStrata Q3.
+    const idlePolyCard = variantCard("Use Inkling 2 Mini (UD-Q3_K_XL)")!;
+    fireEvent.click(
+      within(idlePolyCard).getByRole("button", {
+        name: "Use Inkling 2 Mini (UD-Q3_K_XL)",
+      }),
+    );
+    const makeRoomDialog = screen.getByRole("dialog", {
+      name: "Free up memory for Inkling 2 Mini?",
+    });
+    fireEvent.click(
+      within(makeRoomDialog).getByRole("button", { name: "Stop and start" }),
+    );
+    await waitFor(() => expect(fixture.actions).toHaveLength(1));
+
+    // Before PolyStrata finishes loading, manually switch to already-loaded Spark 4B.
+    fireEvent.click(
+      within(card("Spark 4B")).getByRole("button", {
+        name: "Use Spark 4B (Q4_K_M)",
+      }),
+    );
+    await waitFor(() =>
+      expect(switches).toEqual([
+        { local_model_id: otherLoaded.id, mode: "local" },
+      ]),
+    );
+
+    // When PolyStrata Q3 finishes loading later, the stale pendingSwitch must NOT overwrite Spark 4B.
+    publishSnapshot(
+      fixture,
+      macView({
+        models: [
+          modelView({ ...llamaModel, state: "idle" }),
+          modelView(polyFailedModel),
+          modelView({ ...polyIdleModel, state: "loaded" }),
+          modelView(otherLoaded),
+        ],
+        observed_at: "2026-11-13T10:15:00.000Z",
+        pools: [
+          {
+            holders: [
+              {
+                bytes: gb(20),
+                id: polyIdleModel.id,
+                kind: "model",
+                name: polyIdleModel.name,
+              },
+              {
+                bytes: gb(5),
+                id: otherLoaded.id,
+                kind: "model",
+                name: otherLoaded.name,
+              },
+            ],
+            id: "unified",
+            kind: "unified",
+            total_bytes: gb(36),
+            used_bytes: gb(25),
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() =>
+      expect(
+        variantCard("Stop Inkling 2 Mini (UD-Q3_K_XL)")?.querySelector(
+          "[data-status-line]",
+        ),
+      ).toHaveTextContent("Running"),
+    );
+    expect(switches).toEqual([
+      { local_model_id: otherLoaded.id, mode: "local" },
+    ]);
+  });
+
+  function setupCrowdedDualEngineFixture(withModelSourceStatus: boolean) {
+    const polyLoaded = localModel({
+      engine: "polystrata",
+      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
+      fit: "unified",
+      id: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
+      memory_bytes: gb(16.4),
+      name: "Inkling 2 Mini (UD-Q3_K_XL)",
+      pi_model: "localmodels-lib-inkling-2-mini-q3-poly/Inkling-2-Mini",
+      pool: "unified",
+      quant: "UD-Q3_K_XL",
+      state: "loaded",
+    });
+    const llamaLoaded = localModel({
+      engine: "llama.cpp",
+      engine_label: "llama.cpp b12757 · Metal",
+      fit: "unified",
+      id: "inkling-2-mini-iq3xxs:UD-IQ3_XXS",
+      memory_bytes: gb(26.5),
+      name: "Inkling 2 Mini (UD-IQ3_XXS)",
+      pi_model: "localmodels-lib-inkling-2-mini-iq3xxs/Inkling-2-Mini",
+      pool: "unified",
+      quant: "UD-IQ3_XXS",
+      state: "loaded",
+    });
+    const availableModel = localModel({
+      engine: "llama.cpp",
+      engine_label: "llama.cpp b12757 · Metal",
+      fit: "unified",
+      id: "qwen3.8-27b:UD-Q4_K_M",
+      memory_bytes: gb(16.2),
+      name: "Qwen3.8 27B (UD-Q4_K_M)",
+      pool: "unified",
+      quant: "UD-Q4_K_M",
+      state: "absent",
+    });
+    const fixture = setup([
+      macView({
+        models: [
+          modelView(polyLoaded),
+          modelView(llamaLoaded),
+          modelView(availableModel),
+        ],
+      }),
+    ]);
+    const macComputer = fixture.runtime.seed.localComputers[0]!;
+    macComputer.runtimes = [
+      {
+        models: [
+          {
+            allowed_reasoning_effort: [],
+            id: polyLoaded.pi_model!,
+            label: polyLoaded.name,
+          },
+          {
+            allowed_reasoning_effort: [],
+            id: llamaLoaded.pi_model!,
+            label: llamaLoaded.name,
+          },
+        ],
+        status: "ready",
+        type: "pi",
+      },
+    ];
+    const delegate = fixture.runtime.seed.tenantAgents.find(
+      (agent) => agent.agent_type === "anotherme",
+    )!;
+    delegate.runtime = {
+      model: llamaLoaded.pi_model!,
+      placement: {
+        computer_id: macComputer.computer_id,
+        runtime_type: "pi",
+        type: "local",
+        workspace_grant_id: macComputer.workspace_grants[0]!.grant_id,
+      },
+    };
+    if (withModelSourceStatus) {
+      fixture.runtime.server.on("GET", modelSourcePath, ({ params }) => ({
+        computer_id: params.computerId,
+        online: true,
+        status: {
+          direct_pi: true,
+          mode: "local",
+          runtime: "pi",
+          runtime_model: llamaLoaded.pi_model,
+        },
+        viewer_is_owner: true,
+      }));
+    }
+    return fixture;
+  }
+
+  it("stacks metadata pills under a row that also offers Use", async () => {
+    // With an active local model-source status on llama.cpp, PolyStrata offers
+    // Use and the llama.cpp model in use says so on its status line.
+    await renderPage(setupCrowdedDualEngineFixture(true));
+    await findModels();
+
+    const byButton = (name: string) =>
+      cards().find(
+        (card) => within(card).queryByRole("button", { name }) !== null,
+      )!;
+    const featuredPills = (card: HTMLElement) =>
+      within(card).getByText("Featured").parentElement;
+    const polySwitchCard = byButton("Use Inkling 2 Mini (UD-Q3_K_XL)");
+    expect(featuredPills(polySwitchCard)).not.toHaveClass("@2xl:row-start-1");
+    // The available model has no pills at all: no engine pill on rows.
+    expect(card("Qwen3.8 27B").querySelector(".pl-11")).toBeNull();
+  });
+
+  it("keeps catalog v2 presentation off the row, shows the description on the info icon, and keeps the Recommended pill once loaded", async () => {
+    const view = labView({
+      models: [
+        modelView(
+          localModel({
+            baseline_comparison: {
+              context_delta_tokens: 0,
+              download_saved_bytes: gb(5.8),
+              memory_saved_bytes: gb(5.1),
+              reference_quant: "UD-Q4_K_XL",
+            },
+            best_for_host: true,
+            bits_per_weight: 3.5,
+            concurrency: 2,
+            context_tokens: 131_072,
+            description:
+              "Fast local coding and reasoning model tuned for desktop GPUs.",
+            display_name: "Inkling 2 Mini",
+            download_bytes: gb(10.6),
+            engine: "polystrata",
+            engine_display_name: "PolyStrata",
+            engine_label: "PolyStrata 0.2.20-poly.9 · CUDA",
+            estimated_tokens_per_second: 96,
+            fit: "gpu",
+            fits_now: true,
+            group_id: "inkling-2-mini",
+            id: "inkling-2-mini-gsq-iq3s-poly:GSQ-RCO-IQ3_S",
+            memory_bytes: gb(8.9),
+            name: "Inkling 2 Mini (GSQ-RCO-IQ3_S) · PolyStrata",
+            offload_mode: "gpu_resident",
+            pool: "gpu:0",
+            publisher: "Thinking Machines",
+            quant: "GSQ-RCO-IQ3_S",
+            quant_fidelity: "high_fidelity_compact",
+            quant_method: "gsq_rco",
+            recommendation_reasons: [
+              "best_quality_for_hardware",
+              "polystrata_engine",
+              "high_fidelity_compact_quant",
+              "smaller_footprint",
+            ],
+            recommended: true,
+            state: "absent",
+            suitability_rank: 1,
+          }),
+        ),
+        modelView(
+          localModel({
+            concurrency: 2,
+            context_tokens: 131_072,
+            display_name: "Inkling 2 Mini",
+            download_bytes: gb(16.4),
+            engine: "llama.cpp",
+            engine_display_name: "llama.cpp",
+            engine_label: "llama.cpp b12757 · CUDA",
+            fit: "gpu",
+            fits_now: true,
+            group_id: "inkling-2-mini",
+            id: "inkling-2-mini:UD-Q4_K_M",
+            memory_bytes: gb(14),
+            name: "Inkling 2 Mini (UD-Q4_K_M)",
+            offload_mode: "gpu_resident",
+            pool: "gpu:0",
+            publisher: "Thinking Machines",
+            quant: "UD-Q4_K_M",
+            quant_fidelity: "near_lossless",
+            state: "absent",
+            suitability_rank: 2,
+          }),
+        ),
+      ],
+      pools: [gpuPool(0, 16), memoryPool("system", 32)],
+    });
+
+    await renderPage(setup([view]));
+    await findModels();
+
+    // The spotlight carries no recommendation strip, and the row neither
+    // quant fidelity, engine pills, savings, nor a version picker.
+    const spotlight = spotlightRegion();
+    expect(spotlight.querySelector("[data-recommendation-strip]")).toBeNull();
+    expect(spotlight).not.toHaveTextContent("Best for this computer");
+    const inklingCard = card("Inkling 2 Mini");
+    expect(inklingCard.querySelector("[data-quant-fidelity]")).toBeNull();
+    expect(inklingCard.querySelector("[data-engine]")).toBeNull();
+    expect(inklingCard).not.toHaveTextContent("Saves 5.8 GB");
+    expect(within(inklingCard).queryByRole("combobox")).toBeNull();
+    expect(statusOf("Inkling 2 Mini")).toBe("");
+
+    // With nothing wrong, the info icon shows the description, which the
+    // details no longer repeat.
+    expect(infoOf("Inkling 2 Mini")).toEqual({
+      text: "Fast local coding and reasoning model tuned for desktop GPUs.",
+      tone: undefined,
+    });
+    fireEvent.click(
+      within(inklingCard).getByRole("button", { name: "Inkling 2 Mini" }),
+    );
+    const details = within(inklingCard).getByRole("region");
+    expect(details).not.toHaveTextContent(
+      "Fast local coding and reasoning model tuned for desktop GPUs.",
+    );
+    expect(details).not.toHaveTextContent("GSQ-RCO-IQ3_S");
+    expect(details).not.toHaveTextContent("tokens/s");
+
+    // Once loaded, best_for_host keeps the same Recommended pill.
+    cleanup();
+    const loadedView = labView({
+      models: [
+        modelView({
+          ...view.models[0]!.model,
+          recommended: false,
+          state: "loaded",
+        }),
+      ],
+      pools: [gpuPool(0, 16), memoryPool("system", 32)],
+    });
+    await renderPage(setup([loadedView]));
+    await findModels();
+    const loadedCard = card("Inkling 2 Mini");
+    expect(
+      loadedCard.querySelector('[data-best-for-host="true"]'),
+    ).toHaveTextContent(/^Recommended$/u);
+  });
+
+  it("renders the availability states: ready, memory busy, standby without room, short of disk, and too large or legacy blocked", async () => {
+    const readyModel = localModel({
+      availability: { downloadable: true },
+      download_bytes: gb(3.3),
+      fit: "gpu",
+      id: "gemma3-4b:Q4_K_M",
+      memory_bytes: gb(4.1),
+      name: "Gemma 3 4B",
+      pool: "gpu:0",
+      recommended: true,
+      state: "absent",
+    });
+    // Memory in use right now: still a plain download.
+    const memoryBusyModel = localModel({
+      availability: {
+        downloadable: true,
+        reason: {
+          code: "MEMORY_INSUFFICIENT",
+          have_bytes: gb(3),
+          memory_kind: "vram",
+          need_bytes: gb(6),
+        },
+      },
+      download_bytes: gb(4.6),
+      fit: "gpu",
+      id: "qwen3-8b:Q4_K_M",
+      memory_bytes: gb(6),
+      name: "Qwen3 8B",
+      pool: "gpu:0",
+      state: "absent",
+    });
+    // Larger than this computer could ever hold, though the Computer would download it.
+    const tooLargeModel = localModel({
+      availability: {
+        downloadable: true,
+        reason: {
+          code: "MEMORY_INSUFFICIENT",
+          have_bytes: gb(8),
+          memory_kind: "vram",
+          need_bytes: gb(21.4),
+        },
+      },
+      download_bytes: gb(18.6),
+      fit: "none",
+      id: "qwen3-coder-30b:Q4_K_M",
+      memory_bytes: gb(21.4),
+      name: "Qwen3 Coder 30B",
+      pool: undefined,
+      state: "absent",
+    });
+    const standbyNoRoomModel = localModel({
+      availability: {
+        downloadable: true,
+        reason: {
+          code: "MEMORY_INSUFFICIENT",
+          have_bytes: gb(8),
+          memory_kind: "vram",
+          need_bytes: gb(18.6),
+        },
+      },
+      download_bytes: gb(14.2),
+      fit: "none",
+      id: "qwen3.8-27b:UD-IQ3_S",
+      memory_bytes: gb(18.6),
+      name: "Qwen3.8 27B",
+      note: { code: "NO_ROOM_TO_LOAD" },
+      pi_model: "localmodels-library/qwen3.8-27b",
+      pool: undefined,
+      state: "idle",
+    });
+    const diskBlockedModel = localModel({
+      availability: {
+        downloadable: false,
+        reason: {
+          code: "DISK_INSUFFICIENT",
+          have_bytes: gb(22),
+          need_bytes: gb(48),
+        },
+      },
+      download_bytes: gb(42.5),
+      fit: "system",
+      id: "llama3.3-70b:Q4_K_M",
+      memory_bytes: gb(20),
+      name: "Llama 3.3 70B",
+      pool: "system",
+      state: "absent",
+    });
+    // Legacy <= dev111 backend returning downloadable: false for MEMORY_INSUFFICIENT.
+    const legacyMemoryBlocked = localModel({
+      availability: {
+        downloadable: false,
+        reason: {
+          code: "MEMORY_INSUFFICIENT",
+          have_bytes: gb(8),
+          memory_kind: "vram",
+          need_bytes: gb(72),
+        },
+      },
+      download_bytes: gb(68),
+      fit: "none",
+      id: "mistral-large-123b:Q4_K_M",
+      memory_bytes: gb(72),
+      name: "Mistral Large 123B",
+      pool: undefined,
+      state: "absent",
+    });
+
+    const fixture = setup([
+      labView({
+        models: [
+          modelView(standbyNoRoomModel),
+          modelView(readyModel),
+          modelView(memoryBusyModel),
+          modelView(tooLargeModel),
+          modelView(diskBlockedModel),
+          modelView(legacyMemoryBlocked),
+        ],
+        pools: [gpuPool(0, 8), memoryPool("system", 25.6)],
+      }),
+    ]);
+    fixture.runtime.server.on("GET", modelSourcePath, ({ params }) =>
+      Response.json({
+        computer_id: params.computerId,
+        online: true,
+        status: { direct_pi: true, mode: "local", runtime: "pi" },
+        viewer_is_owner: true,
+      }),
+    );
+
+    await renderPage(fixture);
+    await findModels();
+
+    expect(statuses()).toEqual([
+      "Qwen3.8 27B: Not enough memory",
+      "Gemma 3 4B",
+      "Qwen3 8B",
+      "Llama 3.3 70B: Not enough disk space",
+    ]);
+
+    // 1. Ready model: the recommended one gets the primary Download.
+    const readyCard = card("Gemma 3 4B");
+    expect(readyCard).toHaveAttribute("data-availability", "ready");
+    expect(readyCard).toHaveAttribute("data-status", "available");
+    expect(
+      within(readyCard).getByRole("button", { name: "Download Gemma 3 4B" }),
+    ).toHaveClass("bg-primary");
+
+    // 2. Memory busy right now: an ordinary, subtle Download.
+    const busyCard = card("Qwen3 8B");
+    expect(busyCard).toHaveAttribute("data-availability", "ready");
+    const busyDownload = within(busyCard).getByRole("button", {
+      name: "Download Qwen3 8B",
+    });
+    expect(busyDownload).toHaveTextContent("Download");
+    expect(busyDownload).not.toHaveClass("bg-primary");
+    fireEvent.click(busyDownload);
+    await waitFor(() =>
+      expect(fixture.actions).toContainEqual({
+        body: { action: "download" },
+        computerId: "computer-lab",
+        modelId: "qwen3-8b:Q4_K_M",
+      }),
+    );
+    await waitFor(() =>
+      expect(card("Qwen3 8B")).toHaveAttribute("data-status", "downloading"),
+    );
+
+    // 3. Installed standby without room: one short label, the shortfall on
+    // the info icon, a Start action, no Switch, and Remove in details.
+    const standbyCard = card("Qwen3.8 27B");
+    expect(standbyCard).toHaveAttribute("data-availability", "standby_no_room");
+    expect(standbyCard).toHaveAttribute("data-status", "idle");
+    expect(infoOf("Qwen3.8 27B")).toEqual({
+      text: "Downloaded and not running — needs 18.6 GB of GPU memory (VRAM), 8 GB available. Free VRAM, then click Start.",
+      tone: "warning",
+    });
+    expect(
+      within(standbyCard).queryByRole("button", {
+        name: "Use Qwen3.8 27B",
+      }),
+    ).toBeNull();
+    expect(
+      within(standbyCard).getByRole("button", { name: "Start Qwen3.8 27B" }),
+    ).toBeEnabled();
+    fireEvent.click(
+      within(standbyCard).getByRole("button", { name: "Qwen3.8 27B" }),
+    );
+    expect(
+      within(
+        screen.getByRole("region", { name: "Qwen3.8 27B details" }),
+      ).getByRole("button", { name: "Remove from computer" }),
+    ).toBeEnabled();
+
+    // 4. Short of disk: stays in the Market at full color, without Download.
+    const diskCard = card("Llama 3.3 70B");
+    expect(diskCard).toHaveAttribute("data-availability", "blocked");
+    expect(
+      within(diskCard).getByRole("button", { name: "Llama 3.3 70B" }),
+    ).not.toHaveClass("opacity-55");
+    expect(
+      within(diskCard).queryByRole("button", { name: /^Download/u }),
+    ).toBeNull();
+
+    // 5. Too large, even if the Computer would download it, and the legacy
+    // dev111 memory block: dimmed in the collapsed list, no status, no action.
+    expect(
+      screen.getByRole("button", {
+        name: "Not available on this computer (2)",
+      }),
+    ).toHaveAttribute("aria-expanded", "false");
+    openBlocked();
+    for (const blockedName of ["Qwen3 Coder 30B", "Mistral Large 123B"]) {
+      const blockedCard = card(blockedName);
+      expect(blockedCard).toHaveAttribute("data-availability", "blocked");
+      expect(blockedCard).toHaveAttribute("data-status", "unavailable");
+      expect(blockedCard.querySelector("[data-status-line]")).toBeNull();
+      expect(
+        within(blockedCard).getByRole("button", { name: blockedName }),
+      ).toHaveClass("opacity-55");
+      expect(
+        within(blockedCard).queryByRole("button", { name: /Download/i }),
+      ).toBeNull();
+    }
+  });
+
+  it("shows exact shortfall error and Retry when loading a standby model that still lacks VRAM, then loads once memory frees", async () => {
+    const standbyModel = localModel({
+      availability: {
+        downloadable: true,
+        reason: {
+          code: "MEMORY_INSUFFICIENT",
+          have_bytes: gb(8),
+          memory_kind: "vram",
+          need_bytes: gb(18.6),
+        },
+      },
+      download_bytes: gb(14.2),
+      fit: "none",
+      id: "qwen3.8-27b:UD-IQ3_S",
+      memory_bytes: gb(18.6),
+      name: "Qwen3.8 27B",
+      note: { code: "NO_ROOM_TO_LOAD" },
+      pi_model: "localmodels-library/qwen3.8-27b",
+      pool: undefined,
+      state: "idle",
+    });
+    const baseView = labView({
+      models: [modelView(standbyModel)],
+      pools: [gpuPool(0, 8)],
+    });
+    const fixture = setup([baseView]);
+    let loadAttempts = 0;
+    fixture.runtime.server.on("POST", actionPath, ({ body, params }) => {
+      fixture.actions.push({
+        body,
+        computerId: params.computerId!,
+        modelId: params.modelId!,
+      });
+      loadAttempts += 1;
+      if (loadAttempts === 1) {
+        return Response.json(
+          {
+            error: {
+              code: "LOCAL_MODEL_MEMORY_INSUFFICIENT",
+              details: [
+                { field: "need_bytes", reason: String(gb(18.6)) },
+                { field: "free_bytes", reason: String(gb(8)) },
+                { field: "shortfall_bytes", reason: String(gb(10.6)) },
+              ],
+              message:
+                "The Computer does not have enough memory for this model",
+              request_id: "test-memory-insufficient",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      return Response.json(
+        {
+          action: "load",
+          computer_id: params.computerId,
+          model_id: params.modelId,
+        },
+        { status: 202 },
+      );
+    });
+
+    await renderPage(fixture);
+    await findModels();
+
+    fireEvent.click(
+      within(card("Qwen3.8 27B")).getByRole("button", {
+        name: "Start Qwen3.8 27B",
+      }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Qwen3.8 27B: Needs 10.6 GB more free memory (8 GB free, 18.6 GB minimum required).",
+    );
+
+    // Retrying from the inline banner sends another live load attempt.
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(loadAttempts).toBe(2));
+
+    publishSnapshot(
+      fixture,
+      withModel(baseView, "qwen3.8-27b:UD-IQ3_S", {
+        availability: { downloadable: true },
+        endpoint: { base_url: "http://127.0.0.1:18100/v1" },
+        fit: "gpu",
+        note: undefined,
+        pool: "gpu:0",
+        state: "loaded",
+      }),
+    );
+    await waitFor(() =>
+      expect(card("Qwen3.8 27B")).toHaveAttribute("data-status", "loaded"),
+    );
+  });
+
+  it("renders the sections and short status labels in Simplified Chinese", async () => {
+    await setLanguage("zh-CN");
+    const standbyNoRoom = localModel({
+      id: "qwen3.8-27b:UD-IQ3_S",
+      memory_bytes: gb(18.6),
+      name: "Qwen3.8 27B",
+      note: { code: "NO_ROOM_TO_LOAD" },
+      pool: "gpu:0",
+      state: "idle",
+    });
+    const diskShort = localModel({
+      availability: {
+        downloadable: false,
+        reason: { code: "DISK_INSUFFICIENT", need_bytes: gb(20) },
+      },
+      id: "qwen3-coder-30b:Q4_K_M",
+      name: "Qwen3 Coder 30B",
+      pool: "gpu:0",
+    });
+    const tooLarge = localModel({
+      fit: "none",
+      id: "mistral-large-123b:Q4_K_M",
+      memory_bytes: gb(72),
+      name: "Mistral Large 123B",
+      pool: undefined,
+    });
+    await renderPage(
+      setup([
+        labView({
+          models: [
+            modelView(standbyNoRoom),
+            modelView(diskShort),
+            modelView(tooLarge),
+          ],
+          pools: [gpuPool(0, 8)],
+        }),
+      ]),
+    );
+    const region = await screen.findByRole("region", {
+      name: zhCN.localModels.title,
+    });
+
+    expect(
+      within(region).getByRole("heading", {
+        name: zhCN.localModels.sectionMyModels,
+      }),
+    ).toBeVisible();
+    expect(
+      within(region).getByRole("heading", {
+        name: zhCN.localModels.sectionModelMarket,
+      }),
+    ).toBeVisible();
+    const rows = within(region).getAllByRole("article");
+    expect(
+      rows.map((row) => row.querySelector("[data-status-line]")?.textContent),
+    ).toEqual([
+      zhCN.localModels.statusNotEnoughMemory,
+      zhCN.localModels.blockedDisk,
+    ]);
+    expect(
+      within(region).getByRole("button", {
+        name: zhCN.localModels.sectionBlocked.replace("{count}", "1"),
+      }),
+    ).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("explains an async MEMORY_INSUFFICIENT load error on the info icon without a row Start anyway action", async () => {
+    const failedMemoryModel = localModel({
+      availability: { downloadable: true },
+      error: {
+        can_force: true,
+        code: "MEMORY_INSUFFICIENT",
+        free_bytes: gb(8),
+        need_bytes: gb(18.6),
+        shortfall_bytes: gb(10.6),
+      },
+      fit: "none",
+      id: "standby-27b:Q4",
+      memory_bytes: gb(18.6),
+      name: "Standby 27B",
+      pool: undefined,
+      state: "failed",
+    });
+    const fixture = setup([
+      labView({
+        models: [modelView(failedMemoryModel)],
+        pools: [gpuPool(0, 8)],
+      }),
+    ]);
+
+    await renderPage(fixture);
+    await findModels();
+    expect(statusOf("Standby 27B")).toBe("Failed to start");
+    expect(infoOf("Standby 27B")).toEqual({
+      text: "Needs 10.6 GB more free memory (8 GB free, 18.6 GB minimum required).",
+      tone: "danger",
+    });
+    expect(
+      within(card("Standby 27B")).queryByRole("button", { name: /anyway/u }),
+    ).toBeNull();
+    expect(
+      within(card("Standby 27B")).getByRole("button", {
+        name: "Retry Standby 27B",
+      }),
+    ).toBeEnabled();
+    expect(fixture.actions).toEqual([]);
+  });
+
+  it("does not show a ready-to-download driver resume CTA when the target model is too large for this computer", async () => {
+    const previousDesktop = (window as { lingerDesktop?: unknown })
+      .lingerDesktop;
+    const clearInstallState = vi.fn(async () => ({ phase: "idle" }));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        enroll: vi.fn(),
+        getStatus: vi.fn(async () => ({
+          computerId: "computer-lab",
+          daemonRunning: true,
+          enrolled: true,
+        })),
+        onStatus: vi.fn(() => () => {}),
+        unenroll: vi.fn(),
+      },
+      driverUpdate: {
+        clearInstallState,
+        getCapabilities: vi.fn(async () => ({
+          directInstallSupported: true,
+          nvidiaApp: "nvidia_app",
+          platform: "win32",
+        })),
+        getInstallState: vi.fn(async () => ({
+          phase: "completed",
+          resumeModelId: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
+          version: "621.24",
+        })),
+        onInstallState: vi.fn(() => () => {}),
+        openGuide: vi.fn(),
+        openNvidiaApp: vi.fn(),
+        openOfficialDownload: vi.fn(),
+        startInstall: vi.fn(),
+      },
+      platform: "win32",
+      version: "0.16.20",
+    };
+
+    try {
+      const tooLargeInkling = localModel({
+        availability: {
+          downloadable: true,
+          reason: {
+            code: "MEMORY_INSUFFICIENT",
+            have_bytes: gb(8),
+            memory_kind: "vram",
+            need_bytes: gb(24),
+          },
+        },
+        engine: "polystrata",
+        engine_label: "PolyStrata 0.2.19-poly.1",
+        fit: "none",
+        id: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
+        memory_bytes: gb(24),
+        name: "Inkling 2 Mini (UD-Q3_K_XL)",
+        pool: undefined,
+        quant: "UD-Q3_K_XL",
+        state: "absent",
+      });
+      const fixture = setup([
+        labView({
+          models: [modelView(tooLargeInkling)],
+          pools: [gpuPool(0, 8)],
+        }),
+      ]);
+      await renderPage(fixture);
+      await findModels();
+
+      const banner = await screen.findByRole("complementary", {
+        name: "NVIDIA driver update status",
+      });
+      expect(banner).toHaveTextContent("NVIDIA driver 621.24 is ready");
+      expect(banner).not.toHaveTextContent("is ready to download");
+      expect(
+        within(banner).queryByRole("button", {
+          name: "Download Inkling 2 Mini (UD-Q3_K_XL)",
+        }),
+      ).toBeNull();
+    } finally {
+      if (previousDesktop === undefined) {
+        delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+      } else {
+        (window as { lingerDesktop?: unknown }).lingerDesktop = previousDesktop;
+      }
+    }
+  });
+
+  it("offers no API keys tab on the Models page with or without a Computer", async () => {
+    await renderPage(setup([labView()]));
+    await findModels();
+    // Without a model source to switch, the page shows no tabs at all.
+    expect(
+      screen.queryByRole("tablist", { name: "Model source" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: "API keys" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "API keys" }),
+    ).not.toBeInTheDocument();
+
+    cleanup();
+    await renderPage(setup([], []));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Models" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("region", { name: "No computers yet" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+  });
+
+  it("renders skeleton rows while loading models and reports endpoint copy results via writeClipboardText", async () => {
+    const writeText = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce()
+      .mockRejectedValueOnce(new Error("denied"));
+    defineGlobalProperty(navigator, "clipboard", {
+      value: { writeText },
+    });
+    defineGlobalProperty(document, "execCommand", {
+      value: vi.fn(() => false),
+    });
+
+    const pendingView = withModel(labView(), "qwen3-coder-30b:Q4_K_M", {
+      endpoint: { base_url: "http://127.0.0.1:18100/v1" },
+      state: "loaded",
+    });
+    const fixture = setup([pendingView]);
+    let releaseModels!: () => void;
+    fixture.runtime.server.on(
+      "GET",
+      viewPath,
+      () =>
+        new Promise((resolve) => {
+          releaseModels = () => resolve(Response.json(pendingView));
+        }),
+    );
+
+    await renderPage(fixture);
+    const loadingRegion = await screen.findByRole("status", {
+      name: "Loading models",
+    });
+    expect(loadingRegion).toHaveAttribute("aria-busy", "true");
+    expect(
+      loadingRegion.querySelectorAll(".town-skeleton").length,
+    ).toBeGreaterThanOrEqual(6);
+
+    releaseModels();
+    await findModels();
+
+    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+    const loadedDetails = screen.getByRole("region", {
+      name: "Qwen3 Coder 30B details",
+    });
+    fireEvent.click(
+      within(loadedDetails).getByRole("button", { name: "Show API address" }),
+    );
+    const copyButton = within(loadedDetails).getByRole("button", {
+      name: "Copy Qwen3 Coder 30B API address",
+    });
+    fireEvent.click(copyButton);
+    expect(await within(loadedDetails).findByRole("status")).toHaveTextContent(
+      "Copied",
+    );
+    expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:18100/v1");
+
+    fireEvent.click(
+      within(loadedDetails).getByRole("button", {
+        name: "Copied Qwen3 Coder 30B API address",
+      }),
+    );
+    expect(await within(loadedDetails).findByRole("alert")).toHaveTextContent(
+      "Copy failed",
+    );
   });
 
   it("shows disk storage summary, low-disk warning, and unused model cleanup confirmation", async () => {
@@ -6522,91 +7763,6 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("keeps downloadable models in full color and dims only unavailable models inside the single Available section", async () => {
-    const constrainedPool = {
-      ...memoryPool("unified", 14.5),
-      used_bytes: gb(11.9),
-    };
-    const bigModel = localModel({
-      download_bytes: gb(6.2),
-      fit: "unified",
-      id: "ornith-9b:Q4_K_M",
-      memory_bytes: gb(10.4),
-      name: "Ornith 1.5 9B",
-      pool: "unified",
-    });
-    const smallModel = localModel({
-      download_bytes: gb(1.4),
-      fit: "unified",
-      id: "ling-tiny:Q4_K_M",
-      memory_bytes: gb(2.0),
-      name: "Ling 3.0 tiny",
-      pool: "unified",
-    });
-    const unavailableModel = localModel({
-      availability: {
-        downloadable: false,
-        reason: {
-          code: "MEMORY_INSUFFICIENT",
-          have_bytes: gb(14.5),
-          need_bytes: gb(21.8),
-        },
-      },
-      download_bytes: gb(16.2),
-      family: "qwen",
-      fit: "none",
-      id: "qwen3.8-27b:UD-IQ3_S",
-      memory_bytes: gb(21.8),
-      name: "Qwen3.8 27B",
-      pool: undefined,
-    });
-    await renderPage(
-      setup([
-        macView({
-          models: [
-            modelView(bigModel),
-            modelView(smallModel),
-            modelView(unavailableModel),
-          ],
-          pools: [constrainedPool],
-        }),
-      ]),
-    );
-    await findModels();
-
-    const bigCard = card("Ornith 1.5 9B");
-    expect(within(bigCard).getByText("Needs 10.4 GB free")).toBeVisible();
-    expect(
-      within(bigCard).getByRole("button", { name: "Ornith 1.5 9B" }),
-    ).not.toHaveClass("opacity-55");
-    expect(bigCard.querySelector("img")).not.toHaveClass("grayscale");
-
-    const smallCard = card("Ling 3.0 tiny");
-    expect(
-      within(smallCard).queryByText(/Needs .* free/u),
-    ).not.toBeInTheDocument();
-    expect(
-      within(smallCard).getByRole("button", { name: "Ling 3.0 tiny" }),
-    ).not.toHaveClass("opacity-55");
-    expect(smallCard.querySelector("img")).not.toHaveClass("grayscale");
-
-    const blockedCard = card("Qwen3.8 27B");
-    expect(
-      within(blockedCard).getByRole("button", { name: "Qwen3.8 27B" }),
-    ).toHaveClass("opacity-55");
-    expect(blockedCard.querySelector("img")).toHaveClass("grayscale");
-
-    fireEvent.click(
-      within(bigCard).getByRole("button", { name: "Ornith 1.5 9B" }),
-    );
-    const details = screen.getByRole("region", {
-      name: "Ornith 1.5 9B details",
-    });
-    expect(details).not.toHaveTextContent("Close memory-heavy apps");
-    expect(details).toHaveTextContent("10.4 GB");
-    expect(details).toHaveTextContent("Unified memory");
-  });
-
   it("distinguishes Best for this Mac vs Fits right now and never marks an oversized 27B model Recommended on a tight 24 GB Mac", async () => {
     const mac24Tight = (usedGb: number) =>
       macView({
@@ -6671,7 +7827,6 @@ describe("Featured Inkling 2 Mini spotlight", () => {
         ],
       });
 
-    // 13 GB of 19.2 GB in use -> 6.2 GB free.
     const fixture = setup([mac24Tight(13)]);
     await renderPage(fixture, "?computer=computer-mac-24");
     await findModels();
@@ -6682,10 +7837,6 @@ describe("Featured Inkling 2 Mini spotlight", () => {
 
     expect(within(qwenCard).queryByText("Recommended")).not.toBeInTheDocument();
     expect(qwenCard).not.toHaveAttribute("data-recommended");
-    expect(statusOf("Qwen3.8 27B")).toBe("12.1 GB · needs 20.8 GB");
-    expect(
-      within(qwenCard).queryByText(/Needs .* free/u),
-    ).not.toBeInTheDocument();
 
     expect(within(inklingCard).getByText("Best for this Mac")).toBeVisible();
     expect(inklingCard).toHaveAttribute(
@@ -6693,23 +7844,11 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       "best_for_hardware",
     );
     expect(inklingCard).not.toHaveAttribute("data-recommended");
-    expect(within(inklingCard).getByText("Needs 14.9 GB free")).toBeVisible();
 
     expect(within(sparkCard).getByText("Fits right now")).toBeVisible();
     expect(sparkCard).toHaveAttribute("data-recommendation", "fits_now");
     expect(sparkCard).not.toHaveAttribute("data-recommended");
 
-    // Expanding the oversized 27B row explains that it exceeds the 19.2 GB pool.
-    fireEvent.click(
-      within(qwenCard).getByRole("button", { name: "Qwen3.8 27B" }),
-    );
-    expect(
-      screen.getByRole("region", { name: "Qwen3.8 27B (UD-IQ3_S) details" }),
-    ).toHaveTextContent(
-      "Qwen3.8 27B (UD-IQ3_S) needs more than all 19.2 GB of Unified memory, so it can't load there.",
-    );
-
-    // Chinese locale renders matching translated recommendation labels.
     await reactAct(async () => {
       await setLanguage("zh-CN");
     });
@@ -6723,8 +7862,6 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       resetLanguageForTest();
     });
 
-    // Once memory frees up (3 GB of 19.2 GB used -> 16.2 GB free), Inkling 2 Mini
-    // fits both the Mac and live memory and becomes Recommended.
     publishSnapshot(fixture, mac24Tight(3));
     await waitFor(() =>
       expect(card("Inkling 2 Mini")).toHaveAttribute(
@@ -6738,2169 +7875,5 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     expect(
       within(card("Spark-X2.6 4B")).queryByText("Fits right now"),
     ).not.toBeInTheDocument();
-  });
-
-  it("shows model storage paths for owners with local Desktop Open/Reveal, hides them for non-owners, and preserves offline host storage", async () => {
-    const modelsDir =
-      "C:\\Users\\Alice\\.simplexai\\runtime\\localmodels\\models\\models";
-    const primaryPath = `${modelsDir}\\Qwen3-Coder-30B-Q4_K_M.gguf`;
-    const mmprojPath = `${modelsDir}\\assets\\mmproj-Qwen3-Coder.gguf`;
-    const openFolder = vi.fn(async () => ({ ok: true as const }));
-    const revealPath = vi.fn(async () => ({ ok: true as const }));
-    (window as { lingerDesktop?: unknown }).lingerDesktop = {
-      computer: {
-        getStatus: vi.fn(async () => ({
-          activeOperations: 0,
-          bridge: "online",
-          computerId: "computer-lab",
-          preventSleep: false,
-          runtime: "ready",
-        })),
-        onStatus: vi.fn(() => () => {}),
-      },
-      localModelsStorage: { openFolder, revealPath },
-      platform: "win32",
-    };
-
-    const base = labView();
-    const withStorage = labView({
-      computer: {
-        ...base.computer,
-        host: {
-          ...base.computer.host!,
-          models_dir: modelsDir,
-          models_dir_exists: true,
-        },
-      },
-      models: base.models.map((item) =>
-        item.model.id === "qwen3-coder-30b:Q4_K_M"
-          ? {
-              ...item,
-              model: {
-                ...item.model,
-                storage: {
-                  dedicated_dir: false,
-                  dir: modelsDir,
-                  disk_bytes: gb(19.2),
-                  files: [
-                    {
-                      path: primaryPath,
-                      present: true,
-                      role: "weights",
-                      shared: false,
-                      size_bytes: gb(18.6),
-                    },
-                    {
-                      path: mmprojPath,
-                      present: true,
-                      role: "mmproj",
-                      shared: true,
-                      size_bytes: gb(0.6),
-                    },
-                  ],
-                  files_present: true,
-                  primary_path: primaryPath,
-                },
-              },
-            }
-          : item,
-      ),
-    });
-
-    await renderPage(setup([withStorage]));
-    await findModels();
-
-    // The page's storage entry only opens the folder; the path stays in Details.
-    expect(screen.getByText("Model storage")).toBeVisible();
-    expect(screen.queryByText(modelsDir)).not.toBeInTheDocument();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Open in File Explorer" }),
-    );
-    await waitFor(() => expect(openFolder).toHaveBeenCalledOnce());
-
-    // AdvancedDialog -> Hardware also shows Model storage beside Free disk.
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
-    const dialog = screen.getByRole("dialog", { name: "lab-118 details" });
-    expect(within(dialog).getByText("Model storage")).toBeVisible();
-    expect(within(dialog).getByText(modelsDir)).toBeVisible();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-
-    // Expanded model facts show actual disk_bytes (19.2 GB), primary_path, Reveal button, and 2 files toggle.
-    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
-    const details = screen.getByRole("region", {
-      name: "Qwen3 Coder 30B details",
-    });
-    expect(details).toHaveTextContent("19.2 GB");
-    expect(within(details).getByText(primaryPath)).toBeInTheDocument();
-    fireEvent.click(
-      within(details).getByRole("button", { name: "Show in File Explorer" }),
-    );
-    await waitFor(() =>
-      expect(revealPath).toHaveBeenCalledExactlyOnceWith(primaryPath),
-    );
-    fireEvent.click(within(details).getByRole("button", { name: "2 files" }));
-    expect(details).toHaveTextContent("assets\\mmproj-Qwen3-Coder.gguf");
-
-    // A remote computer viewed inside Desktop has no folder to open here.
-    cleanup();
-    const remoteDir = "/Users/bob/.simplexai/runtime/localmodels/models/models";
-    const remoteView = macView({
-      computer: {
-        ...macView().computer,
-        host: {
-          ...macView().computer.host!,
-          models_dir: remoteDir,
-          models_dir_exists: true,
-        },
-        status: "offline",
-      },
-    });
-    await renderPage(
-      setup([withStorage, remoteView]),
-      "?computer=computer-mac",
-    );
-    await findModels();
-    expect(screen.queryByText("Model storage")).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Open in File Explorer" }),
-    ).not.toBeInTheDocument();
-
-    // Non-owner sees neither global storage nor per-model storage.
-    cleanup();
-    const nonOwnerView = {
-      ...withStorage,
-      viewer_is_owner: false,
-    };
-    await renderPage(setup([nonOwnerView]), "?computer=computer-lab", {});
-    await findModels();
-    expect(screen.queryByText(modelsDir)).not.toBeInTheDocument();
-  });
-
-  it("shows degraded posture pill, tight memory indicator, and details banners", async () => {
-    const model = localModel({
-      degraded: true,
-      degradation_reason: "reduced_context",
-      effective_posture: { context_tokens: 32_768, slots: 1 },
-      fit: "unified",
-      id: "qwen3-8b:Q4_K_M",
-      memory_bytes: gb(8),
-      memory_pressure_warning: {
-        budget_bytes: gb(12),
-        free_bytes: gb(1.5),
-        level: "soft",
-        pool: "unified",
-      },
-      minimum_memory_bytes: gb(5),
-      name: "Qwen3 8B",
-      pool: "unified",
-      requested_posture: { context_tokens: 65_536, slots: 2 },
-      state: "loaded",
-    });
-    const fixture = setup([
-      macView({
-        models: [modelView(model)],
-        pools: [
-          memoryPool("unified", 16, [
-            { gb: 8, id: model.id, name: model.name },
-          ]),
-        ],
-      }),
-    ]);
-    await renderPage(fixture);
-    await findModels();
-
-    const row = card("Qwen3 8B");
-    expect(
-      within(row).getByText("Low-memory mode · 1 slot · 32K"),
-    ).toBeVisible();
-    expect(within(row).getByText("Tight memory")).toBeVisible();
-
-    fireEvent.click(within(row).getByRole("button", { name: "Qwen3 8B" }));
-    const details = screen.getByRole("region", { name: "Qwen3 8B details" });
-    expect(details).toHaveTextContent(
-      "Running in low-memory mode (1 slot · 32K instead of 2 slots · 64K) to fit current memory.",
-    );
-    expect(details).toHaveTextContent(
-      "Loaded under tight memory — closing unused apps improves responsiveness.",
-    );
-  });
-
-  it("shows LOAD_NO_ROOM shortfall and Load Anyway only when can_force is true", async () => {
-    const forceable = localModel({
-      error: {
-        can_force: true,
-        code: "LOAD_NO_ROOM",
-        free_bytes: gb(6),
-        need_bytes: gb(10),
-        pool: "unified",
-        shortfall_bytes: gb(4),
-      },
-      fit: "unified",
-      id: "forceable:Q4",
-      memory_bytes: gb(10),
-      minimum_memory_bytes: gb(10),
-      name: "Forceable 14B",
-      pool: "unified",
-      state: "failed",
-    });
-    const unforceable = localModel({
-      error: {
-        can_force: false,
-        code: "LOAD_NO_ROOM",
-        free_bytes: gb(2),
-        need_bytes: gb(10),
-        pool: "gpu:0",
-        shortfall_bytes: gb(8),
-      },
-      fit: "gpu",
-      id: "unforceable:Q4",
-      memory_bytes: gb(10),
-      minimum_memory_bytes: gb(10),
-      name: "Unforceable 14B",
-      pool: "gpu:0",
-      state: "failed",
-    });
-    const fixture = setup([
-      macView({
-        models: [modelView(forceable), modelView(unforceable)],
-        pools: [{ ...memoryPool("unified", 16), used_bytes: gb(10) }],
-      }),
-    ]);
-    await renderPage(fixture);
-    await findModels();
-
-    const forceRow = card("Forceable 14B");
-    expect(forceRow).toHaveTextContent(
-      "Couldn't load · needs 4 GB more free memory",
-    );
-    const forceButton = within(forceRow).getByRole("button", {
-      name: "Load Forceable 14B anyway",
-    });
-    expect(forceButton).toBeVisible();
-
-    const unforceRow = card("Unforceable 14B");
-    expect(
-      within(unforceRow).queryByRole("button", {
-        name: "Load Unforceable 14B anyway",
-      }),
-    ).toBeNull();
-
-    fireEvent.click(forceButton);
-    await waitFor(() =>
-      expect(fixture.actions).toContainEqual({
-        body: { action: "load", force: true },
-        computerId: "computer-mac",
-        modelId: "forceable:Q4",
-      }),
-    );
-  });
-
-  it("lets elastic models load when minimum_memory_bytes fits and offers Load Anyway in Make Room", async () => {
-    const elastic = localModel({
-      fit: "unified",
-      id: "elastic:Q4",
-      memory_bytes: gb(14),
-      minimum_memory_bytes: gb(6),
-      name: "Elastic 14B",
-      pool: "unified",
-      state: "idle",
-    });
-    const tight = localModel({
-      fit: "unified",
-      id: "tight:Q4",
-      memory_bytes: gb(14),
-      minimum_memory_bytes: gb(10),
-      name: "Tight 14B",
-      pool: "unified",
-      state: "idle",
-    });
-    const fixture = setup([
-      macView({
-        models: [modelView(elastic), modelView(tight)],
-        // 8 GB free out of 16 GB unified memory: fits elastic (6 GB min), short for tight (10 GB min).
-        pools: [{ ...memoryPool("unified", 16), used_bytes: gb(8) }],
-      }),
-    ]);
-    await renderPage(fixture);
-    await findModels();
-
-    // Elastic model loads directly without Make Room modal.
-    fireEvent.click(screen.getByRole("button", { name: "Load Elastic 14B" }));
-    await waitFor(() =>
-      expect(fixture.actions).toContainEqual({
-        body: { action: "load" },
-        computerId: "computer-mac",
-        modelId: "elastic:Q4",
-      }),
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
-
-    // Tight model opens Make Room with exact shortfall and secondary Load Anyway escape hatch.
-    fireEvent.click(screen.getByRole("button", { name: "Load Tight 14B" }));
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    expect(dialog).toHaveTextContent(
-      "Tight 14B needs 10 GB on Unified memory; 8 GB is free.",
-    );
-    expect(dialog).toHaveTextContent(
-      "Forcing a load overrides the memory safety guard and may cause heavy system swap or slowdown.",
-    );
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Load Anyway" }),
-    );
-    await waitFor(() =>
-      expect(fixture.actions).toContainEqual({
-        body: { action: "load", force: true },
-        computerId: "computer-mac",
-        modelId: "tight:Q4",
-      }),
-    );
-  });
-
-  it("hides Load Anyway in Make Room for legacy Computers without admission-v2 metadata", async () => {
-    const legacy = localModel({
-      fit: "unified",
-      id: "legacy:Q4",
-      memory_bytes: gb(10),
-      name: "Legacy 14B",
-      pool: "unified",
-      state: "idle",
-    });
-    const fixture = setup([
-      macView({
-        models: [modelView(legacy)],
-        pools: [{ ...memoryPool("unified", 16), used_bytes: gb(8) }],
-      }),
-    ]);
-    await renderPage(fixture);
-    await findModels();
-
-    fireEvent.click(screen.getByRole("button", { name: "Load Legacy 14B" }));
-    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
-    expect(
-      within(dialog).queryByRole("button", { name: "Load Anyway" }),
-    ).toBeNull();
-  });
-
-  it("prewarms bundled Pi only for active local/BYOK sources or explicit Pi actions on the local Desktop computer, never for Subscription, Voice, or remote computers", async () => {
-    const installDesktopBridge = (options: {
-      computerId: string;
-      prewarm?: ReturnType<typeof vi.fn>;
-    }) => {
-      (window as { lingerDesktop?: unknown }).lingerDesktop = {
-        computer: {
-          enroll: vi.fn(),
-          getStatus: vi.fn(async () => ({
-            activeOperations: 0,
-            bridge: "connected",
-            computerId: options.computerId,
-            preventSleep: false,
-            runtime: "ready",
-          })),
-          onStatus: vi.fn(() => () => {}),
-          unenroll: vi.fn(),
-        },
-        ...(options.prewarm ? { piRuntime: { prewarm: options.prewarm } } : {}),
-        platform: "win32",
-        version: "0.17.0",
-      };
-    };
-
-    const withSourceMode = (
-      fixture: Fixture,
-      mode: "local" | "byok" | "subscription",
-      options: { localSpeechEnabled?: boolean } = {},
-    ) => {
-      fixture.runtime.server
-        .on("GET", modelSourcePath, ({ params }) =>
-          Response.json({
-            computer_id: params.computerId,
-            online: true,
-            status: {
-              byok:
-                mode === "byok"
-                  ? {
-                      base_url: "https://api.example.com",
-                      configured: true,
-                      endpoint: "/chat/completions",
-                      has_api_key: true,
-                      key_saved: true,
-                      model_id: "gpt-4.1",
-                      path: "/v1",
-                      protocol: "openai-chat",
-                    }
-                  : { configured: false, key_saved: false },
-              mode,
-              runtime: mode === "subscription" ? "codex" : "pi",
-            },
-            viewer_is_owner: true,
-          }),
-        )
-        .on("POST", modelSourcePath, ({ params }) =>
-          Response.json({
-            computer_id: params.computerId,
-            online: true,
-            status: {
-              byok: { configured: false, key_saved: false },
-              mode: "local",
-              runtime: "pi",
-            },
-            viewer_is_owner: true,
-          }),
-        );
-      if (options.localSpeechEnabled) {
-        fixture.runtime.server
-          .on("GET", "/v0/tenants/{tenantId}/voice-media-policy", () =>
-            Response.json({
-              active_speech_provider: "local",
-              cloud_speech_configured: false,
-              local_speech_enabled: true,
-              local_speech_ready: false,
-              voice_mode_available: false,
-            }),
-          )
-          .on(
-            "GET",
-            "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
-            ({ params }) =>
-              Response.json({
-                available: true,
-                computer: {
-                  computer_id: params.computerId,
-                  display_name: "Lab",
-                  status: "online",
-                },
-                config: {
-                  keep_loaded_seconds: 900,
-                  language: "auto",
-                  model_id: "sensevoice-small",
-                  use_gpu: true,
-                },
-                models: [],
-                observed_at: "2026-12-02T00:00:00Z",
-                runtime: {
-                  active_model: null,
-                  active_sessions: 0,
-                  effective_device: "cpu",
-                  engine: "sherpa-onnx",
-                  fallback_detail: null,
-                  fallback_reason: null,
-                  idle_remaining_seconds: 0,
-                  keep_loaded_seconds: 900,
-                  ram_used_bytes: 0,
-                  requested_device: "gpu",
-                  running: false,
-                  state: "idle",
-                  vram_used_bytes: 0,
-                },
-                viewer_is_owner: true,
-              }),
-          );
-      }
-    };
-
-    // 1. Subscription (Codex/Claude) opening Settings › Models and visiting Voice
-    //    or running non-adoptive actions (Recheck memory) never prewarms Pi.
-    const subscriptionPrewarm = vi.fn(async () => {});
-    installDesktopBridge({
-      computerId: "computer-lab",
-      prewarm: subscriptionPrewarm,
-    });
-    const subFixture = setup([labView()]);
-    withSourceMode(subFixture, "subscription", { localSpeechEnabled: true });
-    await renderPage(subFixture);
-    const voiceTab = await screen.findByRole("tab", { name: "Voice" });
-    expect(subscriptionPrewarm).not.toHaveBeenCalled();
-
-    // Visiting Voice, returning to Local model, unloading a model, or rechecking
-    // memory still never prewarms Pi.
-    fireEvent.click(voiceTab);
-    fireEvent.click(screen.getByRole("tab", { name: "Local model" }));
-    await findModels();
-    fireEvent.click(
-      within(card("Qwen3 Coder 30B")).getByRole("button", {
-        name: "Unload Qwen3 Coder 30B",
-      }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Recheck memory" }));
-    await waitFor(() => expect(subFixture.refreshes.length).toBeGreaterThan(0));
-    expect(subscriptionPrewarm).not.toHaveBeenCalled();
-
-    // Explicitly clicking the BYOK tab prewarms Pi once with "byok".
-    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
-    await waitFor(() =>
-      expect(subscriptionPrewarm).toHaveBeenCalledExactlyOnceWith("byok"),
-    );
-    cleanup();
-
-    // 2. Subscription user explicitly downloading a local model prewarms Pi once with "local".
-    const downloadPrewarm = vi.fn(async () => {});
-    installDesktopBridge({
-      computerId: "computer-lab",
-      prewarm: downloadPrewarm,
-    });
-    const downloadFixture = setup([labView()]);
-    withSourceMode(downloadFixture, "subscription");
-    await renderPage(downloadFixture);
-    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
-    await findModels();
-    expect(downloadPrewarm).not.toHaveBeenCalled();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Download GPT-OSS 20B" }),
-    );
-    await waitFor(() =>
-      expect(downloadPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
-    );
-    cleanup();
-
-    // 3. Subscription user explicitly loading an idle local model prewarms Pi once with "local".
-    const loadPrewarm = vi.fn(async () => {});
-    installDesktopBridge({
-      computerId: "computer-mac",
-      prewarm: loadPrewarm,
-    });
-    const idleModel = localModel({
-      fit: "unified",
-      id: "ready-local:Q4",
-      memory_bytes: gb(6),
-      name: "Ready Local 8B",
-      pool: "unified",
-      state: "idle",
-    });
-    const loadFixture = setup([
-      macView({
-        models: [modelView(idleModel)],
-        pools: [memoryPool("unified", 16)],
-      }),
-    ]);
-    withSourceMode(loadFixture, "subscription");
-    await renderPage(loadFixture);
-    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
-    await findModels();
-    expect(loadPrewarm).not.toHaveBeenCalled();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Load Ready Local 8B" }),
-    );
-    await waitFor(() =>
-      expect(loadPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
-    );
-    cleanup();
-
-    // 4. Subscription user explicitly switching to an installed local model prewarms Pi once with "local".
-    const switchPrewarm = vi.fn(async () => {});
-    installDesktopBridge({
-      computerId: "computer-lab",
-      prewarm: switchPrewarm,
-    });
-    const switchFixture = setup([labView()]);
-    withSourceMode(switchFixture, "subscription");
-    await renderPage(switchFixture);
-    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
-    await findModels();
-    expect(switchPrewarm).not.toHaveBeenCalled();
-    fireEvent.click(
-      within(card("Qwen3 Coder 30B")).getByRole("button", {
-        name: "Switch to Qwen3 Coder 30B",
-      }),
-    );
-    await waitFor(() =>
-      expect(switchPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
-    );
-    cleanup();
-
-    // 4. Local Desktop computer already in "local" mode prewarms once with "local".
-    const localPrewarm = vi.fn(async () => {});
-    installDesktopBridge({
-      computerId: "computer-lab",
-      prewarm: localPrewarm,
-    });
-    const localFixture = setup([labView()]);
-    withSourceMode(localFixture, "local");
-    await renderPage(localFixture);
-    await waitFor(() =>
-      expect(localPrewarm).toHaveBeenCalledExactlyOnceWith("local"),
-    );
-    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
-    expect(localPrewarm).toHaveBeenCalledTimes(1);
-    cleanup();
-
-    // 5. Local Desktop computer already in "byok" mode prewarms once with "byok".
-    const byokPrewarm = vi.fn(async () => {});
-    installDesktopBridge({
-      computerId: "computer-lab",
-      prewarm: byokPrewarm,
-    });
-    const byokFixture = setup([labView()]);
-    withSourceMode(byokFixture, "byok");
-    await renderPage(byokFixture);
-    await waitFor(() =>
-      expect(byokPrewarm).toHaveBeenCalledExactlyOnceWith("byok"),
-    );
-    cleanup();
-
-    // 6. Remote computer (isLocalDesktop === false) never triggers prewarm even on BYOK or Download.
-    const remotePrewarm = vi.fn(async () => {});
-    installDesktopBridge({
-      computerId: "computer-other",
-      prewarm: remotePrewarm,
-    });
-    const remoteFixture = setup([labView()]);
-    withSourceMode(remoteFixture, "local");
-    await renderPage(remoteFixture);
-    await findModels();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Download GPT-OSS 20B" }),
-    );
-    fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
-    expect(remotePrewarm).not.toHaveBeenCalled();
-    cleanup();
-
-    // 7. Older desktop shell without piRuntime renders safely without error.
-    installDesktopBridge({ computerId: "computer-lab" });
-    const legacyFixture = setup([labView()]);
-    withSourceMode(legacyFixture, "local");
-    await renderPage(legacyFixture);
-    await screen.findByRole("tab", { name: "BYOK" });
-  });
-
-  it("shows Remove with detail for retired INVALID_STATE models and shows quant badges on collapsed installed rows", async () => {
-    const view = labView({
-      models: [
-        modelView(
-          localModel({
-            id: "inkling-2-mini:Q4_K_M",
-            name: "Inkling 2 Mini",
-            quant: "Q4_K_M",
-            state: "loaded",
-          }),
-        ),
-        modelView(
-          localModel({
-            id: "inkling-2-mini:Q8_0",
-            name: "Inkling 2 Mini",
-            quant: "Q8_0",
-            state: "idle",
-          }),
-        ),
-        modelView(
-          localModel({
-            error: {
-              code: "INVALID_STATE",
-              detail: "Model is retired; remove it to free disk space.",
-            },
-            id: "retired-old:Q4_K_M",
-            name: "Retired Old",
-            quant: "Q4_K_M",
-            state: "failed",
-          }),
-        ),
-      ],
-    });
-    const fixture = setup([view]);
-    await renderPage(fixture);
-    await findModels();
-
-    const retiredCard = card("Retired Old");
-    expect(retiredCard).toHaveTextContent(
-      "Model is retired; remove it to free disk space.",
-    );
-    expect(
-      within(retiredCard).getByRole("button", { name: "Remove Retired Old" }),
-    ).toBeInTheDocument();
-    expect(
-      within(retiredCard).queryByRole("button", { name: "Retry Retired Old" }),
-    ).toBeNull();
-
-    const quantBadges = Array.from(
-      document.querySelectorAll("[data-row-quant]"),
-    ).map((el) => el.textContent);
-    expect(quantBadges).toEqual(expect.arrayContaining(["Q4_K_M", "Q8_0"]));
-  });
-
-  it("supports simultaneous llama.cpp and PolyStrata on Apple Silicon unified memory with engine hints, quant pills, dialogs, and Switch via MakeRoom", async () => {
-    const inklingRepo =
-      "https://huggingface.co/ThinkingMachines/Inkling-2-Mini-GGUF";
-    const llamaModel = localModel({
-      active_parameters: "3.4B",
-      capabilities: ["vision"],
-      concurrency: 2,
-      context_tokens: 204_800,
-      download_bytes: gb(17.2),
-      engine: "llama.cpp",
-      engine_label: "llama.cpp b12588 · Metal",
-      fit: "unified",
-      id: "inkling-2-mini:UD-Q4_K_M",
-      memory_bytes: gb(26.2),
-      minimum_memory_bytes: gb(20),
-      name: "Inkling 2 Mini (UD-Q4_K_M)",
-      parameters: "26.4B",
-      pi_model: "localmodels-lib-inkling-2-mini/Inkling-2-Mini",
-      pool: "unified",
-      quant: "UD-Q4_K_M",
-      source_url: inklingRepo,
-      state: "loaded",
-      vision: true,
-    });
-    const polyModel = localModel({
-      active_parameters: "3.4B",
-      capabilities: ["vision"],
-      concurrency: 1,
-      context_tokens: 204_800,
-      download_bytes: gb(18.1),
-      engine: "polystrata",
-      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
-      fit: "unified",
-      // Defensive check: unified models must never render hybrid VRAM + RAM or System memory.
-      host_ram_bytes: gb(12),
-      id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
-      memory_bytes: gb(26.2),
-      minimum_memory_bytes: gb(20),
-      name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
-      parameters: "26.4B",
-      pi_model: "localmodels-lib-inkling-2-mini-q4-poly/Inkling-2-Mini",
-      pool: "unified",
-      quant: "UD-Q4_K_XL",
-      source_url: inklingRepo,
-      state: "idle",
-      vision: true,
-    });
-    const initialMac = macView({
-      models: [modelView(llamaModel, ["Another Me"]), modelView(polyModel)],
-      pools: [
-        {
-          holders: [
-            {
-              bytes: gb(26.2),
-              id: llamaModel.id,
-              kind: "model",
-              name: llamaModel.name,
-            },
-          ],
-          id: "unified",
-          kind: "unified",
-          total_bytes: gb(36),
-          used_bytes: gb(26.2),
-        },
-      ],
-    });
-    const fixture = setup([initialMac]);
-    const switches: unknown[] = [];
-    fixture.runtime.server.on("GET", modelSourcePath, () => ({
-      computer_id: "computer-mac",
-      online: true,
-      status: {
-        direct_pi: true,
-        mode: "local",
-        runtime: "pi",
-        runtime_model: llamaModel.pi_model,
-      },
-      viewer_is_owner: true,
-    }));
-    fixture.runtime.server.on("POST", modelSourcePath, ({ body }) => {
-      switches.push(body);
-      return Response.json({
-        computer_id: "computer-mac",
-        online: true,
-        status: {
-          direct_pi: true,
-          mode: "local",
-          runtime: "pi",
-          runtime_model: polyModel.pi_model,
-        },
-        viewer_is_owner: true,
-      });
-    });
-
-    await renderPage(fixture);
-    await findModels();
-
-    const allCards = cards();
-    expect(allCards).toHaveLength(2);
-    const llamaCard = allCards.find(
-      (item) => within(item).queryByText("llama.cpp") !== null,
-    )!;
-    const polyCard = allCards.find(
-      (item) => within(item).queryByText("PolyStrata") !== null,
-    )!;
-    expect(llamaCard).toBeDefined();
-    expect(polyCard).toBeDefined();
-
-    // Split-out single-variant installed cards show both quant pill and engine pill.
-    expect(llamaCard.querySelector("[data-row-quant]")?.textContent).toBe(
-      "UD-Q4_K_M",
-    );
-    expect(polyCard.querySelector("[data-row-quant]")?.textContent).toBe(
-      "UD-Q4_K_XL",
-    );
-
-    // Unified-memory PolyStrata details show Apple Silicon Metal acceleration and never VRAM + RAM or System memory.
-    fireEvent.click(
-      within(polyCard).getByRole("button", { name: "Inkling 2 Mini" }),
-    );
-    expect(polyCard).toHaveTextContent("PolyStrata 0.2.20-poly.9 · Metal");
-    expect(polyCard).toHaveTextContent("Apple Silicon Metal acceleration");
-    expect(polyCard).not.toHaveTextContent("Hybrid GPU + RAM expert offload");
-    expect(polyCard).not.toHaveTextContent("VRAM + RAM");
-    expect(within(polyCard).queryByText("System memory")).toBeNull();
-
-    // Remove dialog shows the PolyStrata engine badge on dual-engine hosts.
-    fireEvent.click(
-      within(polyCard).getByRole("button", { name: "Remove from computer" }),
-    );
-    const removeDialog = screen.getByRole("dialog", {
-      name: "Remove Inkling 2 Mini (UD-Q4_K_XL)?",
-    });
-    expect(within(removeDialog).getByText("PolyStrata")).toHaveAttribute(
-      "data-engine",
-      "polystrata",
-    );
-    expect(removeDialog.textContent).not.toContain("· PolyStrata");
-    fireEvent.click(
-      within(removeDialog).getByRole("button", { name: "Cancel" }),
-    );
-
-    // Unload dialog on llama.cpp shows the llama.cpp engine badge on dual-engine hosts.
-    fireEvent.click(
-      within(llamaCard).getByRole("button", {
-        name: "Unload Inkling 2 Mini (UD-Q4_K_M)",
-      }),
-    );
-    const unloadDialog = screen.getByRole("dialog", {
-      name: "Unload Inkling 2 Mini (UD-Q4_K_M)?",
-    });
-    expect(within(unloadDialog).getByText("llama.cpp")).toHaveAttribute(
-      "data-engine",
-      "llama.cpp",
-    );
-    fireEvent.click(
-      within(unloadDialog).getByRole("button", { name: "Cancel" }),
-    );
-
-    // Clicking Switch on idle PolyStrata when llama.cpp fills unified memory opens MakeRoomDialog instead of failing.
-    fireEvent.click(
-      within(polyCard).getByRole("button", {
-        name: "Switch to Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
-      }),
-    );
-    const makeRoomDialog = screen.getByRole("dialog", {
-      name: "Make room to load",
-    });
-    expect(within(makeRoomDialog).getByText("PolyStrata")).toHaveAttribute(
-      "data-engine",
-      "polystrata",
-    );
-    expect(within(makeRoomDialog).getByText("llama.cpp")).toHaveAttribute(
-      "data-engine",
-      "llama.cpp",
-    );
-    expect(switches).toEqual([]);
-
-    fireEvent.click(
-      within(makeRoomDialog).getByRole("button", { name: "Unload and load" }),
-    );
-    await waitFor(() =>
-      expect(fixture.actions).toEqual([
-        {
-          body: {
-            action: "load",
-            unload_first: [llamaModel.id],
-          },
-          computerId: "computer-mac",
-          modelId: polyModel.id,
-        },
-      ]),
-    );
-
-    // Once PolyStrata finishes loading, the model source switches automatically.
-    publishSnapshot(
-      fixture,
-      macView({
-        models: [
-          modelView({ ...llamaModel, state: "idle" }),
-          modelView({ ...polyModel, state: "loaded" }),
-        ],
-        observed_at: "2026-11-13T10:10:00.000Z",
-        pools: [
-          {
-            holders: [
-              {
-                bytes: gb(26.2),
-                id: polyModel.id,
-                kind: "model",
-                name: polyModel.name,
-              },
-            ],
-            id: "unified",
-            kind: "unified",
-            total_bytes: gb(36),
-            used_bytes: gb(26.2),
-          },
-        ],
-      }),
-    );
-
-    await waitFor(() =>
-      expect(switches).toEqual([
-        { local_model_id: polyModel.id, mode: "local" },
-      ]),
-    );
-
-    // Loaded unified PolyStrata never renders VRAM + RAM in status line even with host_ram_bytes.
-    const reloadedPolyCard = cards().find(
-      (item) => within(item).queryByText("PolyStrata") !== null,
-    )!;
-    expect(reloadedPolyCard).toHaveTextContent("Loaded · Memory · 26.2 GB");
-    expect(reloadedPolyCard).not.toHaveTextContent("VRAM");
-  });
-
-  it("keeps quant pills on failed split-out cards and clears stale pendingSwitch on a later manual Switch", async () => {
-    const inklingRepo =
-      "https://huggingface.co/ThinkingMachines/Inkling-2-Mini-GGUF";
-    const llamaModel = localModel({
-      download_bytes: gb(17.2),
-      engine: "llama.cpp",
-      engine_label: "llama.cpp b12588 · Metal",
-      fit: "unified",
-      id: "inkling-2-mini:UD-Q4_K_M",
-      memory_bytes: gb(20),
-      name: "Inkling 2 Mini (UD-Q4_K_M)",
-      pi_model: "localmodels-lib-inkling-2-mini/Inkling-2-Mini",
-      pool: "unified",
-      quant: "UD-Q4_K_M",
-      source_url: inklingRepo,
-      state: "loaded",
-    });
-    const polyFailedModel = localModel({
-      download_bytes: gb(18.1),
-      engine: "polystrata",
-      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
-      error: { code: "LOAD_NO_ROOM", detail: "need 26.2 GB" },
-      fit: "unified",
-      id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
-      memory_bytes: gb(26.2),
-      name: "Inkling 2 Mini (UD-Q4_K_XL)",
-      pi_model: "localmodels-lib-inkling-2-mini-q4-poly/Inkling-2-Mini",
-      pool: "unified",
-      quant: "UD-Q4_K_XL",
-      source_url: inklingRepo,
-      state: "failed",
-    });
-    const polyIdleModel = localModel({
-      download_bytes: gb(13.5),
-      engine: "polystrata",
-      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
-      fit: "unified",
-      id: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
-      memory_bytes: gb(20),
-      name: "Inkling 2 Mini (UD-Q3_K_XL)",
-      pi_model: "localmodels-lib-inkling-2-mini-q3-poly/Inkling-2-Mini",
-      pool: "unified",
-      quant: "UD-Q3_K_XL",
-      source_url: inklingRepo,
-      state: "idle",
-    });
-    const otherLoaded = localModel({
-      download_bytes: gb(4),
-      engine: "llama.cpp",
-      engine_label: "llama.cpp b12588 · Metal",
-      fit: "unified",
-      id: "spark-4b:Q4_K_M",
-      memory_bytes: gb(5),
-      name: "Spark 4B (Q4_K_M)",
-      pi_model: "localmodels-lib-spark-4b/Spark-4B",
-      pool: "unified",
-      quant: "Q4_K_M",
-      state: "loaded",
-    });
-    const initialMac = macView({
-      models: [
-        modelView(llamaModel),
-        modelView(polyFailedModel),
-        modelView(polyIdleModel),
-        modelView(otherLoaded),
-      ],
-      pools: [
-        {
-          holders: [
-            {
-              bytes: gb(20),
-              id: llamaModel.id,
-              kind: "model",
-              name: llamaModel.name,
-            },
-            {
-              bytes: gb(5),
-              id: otherLoaded.id,
-              kind: "model",
-              name: otherLoaded.name,
-            },
-          ],
-          id: "unified",
-          kind: "unified",
-          total_bytes: gb(36),
-          used_bytes: gb(25),
-        },
-      ],
-    });
-    const fixture = setup([initialMac]);
-    const switches: unknown[] = [];
-    fixture.runtime.server.on("GET", modelSourcePath, () => ({
-      computer_id: "computer-mac",
-      online: true,
-      status: {
-        direct_pi: true,
-        mode: "local",
-        runtime: "pi",
-        runtime_model: llamaModel.pi_model,
-      },
-      viewer_is_owner: true,
-    }));
-    fixture.runtime.server.on("POST", modelSourcePath, ({ body }) => {
-      switches.push(body);
-      return Response.json({
-        computer_id: "computer-mac",
-        online: true,
-        status: {
-          direct_pi: true,
-          mode: "local",
-          runtime: "pi",
-          runtime_model: otherLoaded.pi_model,
-        },
-        viewer_is_owner: true,
-      });
-    });
-
-    await renderPage(fixture);
-    await findModels();
-
-    // Split-out failed active card retains its quantization pill.
-    const failedPolyCard = cards().find(
-      (item) =>
-        item.querySelector("[data-row-quant]")?.textContent === "UD-Q4_K_XL",
-    );
-    expect(failedPolyCard).toBeDefined();
-    expect(within(failedPolyCard!).getByText("PolyStrata")).toBeVisible();
-
-    // Start Switch via MakeRoom on idle PolyStrata Q3.
-    const idlePolyCard = cards().find(
-      (item) =>
-        item.querySelector("[data-row-quant]")?.textContent === "UD-Q3_K_XL",
-    )!;
-    fireEvent.click(
-      within(idlePolyCard).getByRole("button", {
-        name: "Switch to Inkling 2 Mini (UD-Q3_K_XL)",
-      }),
-    );
-    const makeRoomDialog = screen.getByRole("dialog", {
-      name: "Make room to load",
-    });
-    fireEvent.click(
-      within(makeRoomDialog).getByRole("button", { name: "Unload and load" }),
-    );
-    await waitFor(() => expect(fixture.actions).toHaveLength(1));
-
-    // Before PolyStrata finishes loading, manually switch to already-loaded Spark 4B.
-    fireEvent.click(
-      within(card("Spark 4B")).getByRole("button", {
-        name: "Switch to Spark 4B (Q4_K_M)",
-      }),
-    );
-    await waitFor(() =>
-      expect(switches).toEqual([
-        { local_model_id: otherLoaded.id, mode: "local" },
-      ]),
-    );
-
-    // When PolyStrata Q3 finishes loading later, the stale pendingSwitch must NOT overwrite Spark 4B.
-    publishSnapshot(
-      fixture,
-      macView({
-        models: [
-          modelView({ ...llamaModel, state: "idle" }),
-          modelView(polyFailedModel),
-          modelView({ ...polyIdleModel, state: "loaded" }),
-          modelView(otherLoaded),
-        ],
-        observed_at: "2026-11-13T10:15:00.000Z",
-        pools: [
-          {
-            holders: [
-              {
-                bytes: gb(20),
-                id: polyIdleModel.id,
-                kind: "model",
-                name: polyIdleModel.name,
-              },
-              {
-                bytes: gb(5),
-                id: otherLoaded.id,
-                kind: "model",
-                name: otherLoaded.name,
-              },
-            ],
-            id: "unified",
-            kind: "unified",
-            total_bytes: gb(36),
-            used_bytes: gb(25),
-          },
-        ],
-      }),
-    );
-
-    await waitFor(() =>
-      expect(
-        cards().find(
-          (item) =>
-            item.querySelector("[data-row-quant]")?.textContent ===
-            "UD-Q3_K_XL",
-        ),
-      ).toHaveTextContent("Loaded"),
-    );
-    expect(switches).toEqual([
-      { local_model_id: otherLoaded.id, mode: "local" },
-    ]);
-  });
-
-  function setupCrowdedDualEngineFixture(withModelSourceStatus: boolean) {
-    const polyLoaded = localModel({
-      engine: "polystrata",
-      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
-      fit: "unified",
-      id: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
-      memory_bytes: gb(16.4),
-      name: "Inkling 2 Mini (UD-Q3_K_XL)",
-      pi_model: "localmodels-lib-inkling-2-mini-q3-poly/Inkling-2-Mini",
-      pool: "unified",
-      quant: "UD-Q3_K_XL",
-      state: "loaded",
-    });
-    const llamaLoaded = localModel({
-      engine: "llama.cpp",
-      engine_label: "llama.cpp b12757 · Metal",
-      fit: "unified",
-      id: "inkling-2-mini-iq3xxs:UD-IQ3_XXS",
-      memory_bytes: gb(26.5),
-      name: "Inkling 2 Mini (UD-IQ3_XXS)",
-      pi_model: "localmodels-lib-inkling-2-mini-iq3xxs/Inkling-2-Mini",
-      pool: "unified",
-      quant: "UD-IQ3_XXS",
-      state: "loaded",
-    });
-    const availableModel = localModel({
-      engine: "llama.cpp",
-      engine_label: "llama.cpp b12757 · Metal",
-      fit: "unified",
-      id: "qwen3.8-27b:UD-Q4_K_M",
-      memory_bytes: gb(16.2),
-      name: "Qwen3.8 27B (UD-Q4_K_M)",
-      pool: "unified",
-      quant: "UD-Q4_K_M",
-      state: "absent",
-    });
-    const fixture = setup([
-      macView({
-        models: [
-          modelView(polyLoaded),
-          modelView(llamaLoaded),
-          modelView(availableModel),
-        ],
-      }),
-    ]);
-    const macComputer = fixture.runtime.seed.localComputers[0]!;
-    macComputer.runtimes = [
-      {
-        models: [
-          {
-            allowed_reasoning_effort: [],
-            id: polyLoaded.pi_model!,
-            label: polyLoaded.name,
-          },
-          {
-            allowed_reasoning_effort: [],
-            id: llamaLoaded.pi_model!,
-            label: llamaLoaded.name,
-          },
-        ],
-        status: "ready",
-        type: "pi",
-      },
-    ];
-    const delegate = fixture.runtime.seed.tenantAgents.find(
-      (agent) => agent.agent_type === "anotherme",
-    )!;
-    delegate.runtime = {
-      model: llamaLoaded.pi_model!,
-      placement: {
-        computer_id: macComputer.computer_id,
-        runtime_type: "pi",
-        type: "local",
-        workspace_grant_id: macComputer.workspace_grants[0]!.grant_id,
-      },
-    };
-    if (withModelSourceStatus) {
-      fixture.runtime.server.on("GET", modelSourcePath, ({ params }) => ({
-        computer_id: params.computerId,
-        online: true,
-        status: {
-          direct_pi: true,
-          mode: "local",
-          runtime: "pi",
-          runtime_model: llamaLoaded.pi_model,
-        },
-        viewer_is_owner: true,
-      }));
-    }
-    return fixture;
-  }
-
-  it("stacks metadata pills on crowded Switch and Open chat rows while keeping non-crowded rows inline", async () => {
-    // With an active local model-source status on llama.cpp and Another Me on llama.cpp,
-    // PolyStrata renders Switch and llama.cpp renders Open chat.
-    await renderPage(setupCrowdedDualEngineFixture(true));
-    await findModels();
-
-    const byQuant = (quant: string) =>
-      cards().find(
-        (card) => card.querySelector("[data-row-quant]")?.textContent === quant,
-      )!;
-    const polySwitchCard = byQuant("UD-Q3_K_XL");
-    const llamaOpenChatCard = byQuant("UD-IQ3_XXS");
-    const availableCard = cards().find((card) =>
-      card.textContent?.includes("Qwen3.8 27B"),
-    )!;
-
-    expect(
-      within(polySwitchCard).getByRole("button", { name: /Switch to/i }),
-    ).toBeVisible();
-    expect(
-      within(polySwitchCard).getByText("PolyStrata").parentElement,
-    ).not.toHaveClass("@2xl:row-start-1");
-    expect(
-      within(llamaOpenChatCard).getByRole("link", { name: "Open chat" }),
-    ).toBeVisible();
-    expect(
-      within(llamaOpenChatCard).getByText("llama.cpp").parentElement,
-    ).not.toHaveClass("@2xl:row-start-1");
-    expect(
-      within(availableCard).getByText("llama.cpp").parentElement,
-    ).toHaveClass("@2xl:row-start-1");
-  });
-
-  it("stacks metadata pills on crowded Use with rows when model-source status is absent", async () => {
-    // Without model-source status, Switch is omitted so PolyStrata renders the
-    // primary assign button ("Use with <Another Me>") while llama.cpp renders Open chat.
-    await renderPage(setupCrowdedDualEngineFixture(false));
-    await findModels();
-
-    const byQuant = (quant: string) =>
-      cards().find(
-        (card) => card.querySelector("[data-row-quant]")?.textContent === quant,
-      )!;
-    const polyAssignCard = byQuant("UD-Q3_K_XL");
-    const llamaOpenChatCard = byQuant("UD-IQ3_XXS");
-    const availableCard = cards().find((card) =>
-      card.textContent?.includes("Qwen3.8 27B"),
-    )!;
-
-    expect(
-      within(polyAssignCard).getByRole("button", {
-        name: /Use Inkling 2 Mini \(UD-Q3_K_XL\) with /i,
-      }),
-    ).toBeVisible();
-    expect(
-      within(polyAssignCard).getByText("PolyStrata").parentElement,
-    ).not.toHaveClass("@2xl:row-start-1");
-    expect(
-      within(llamaOpenChatCard).getByRole("link", { name: "Open chat" }),
-    ).toBeVisible();
-    expect(
-      within(llamaOpenChatCard).getByText("llama.cpp").parentElement,
-    ).not.toHaveClass("@2xl:row-start-1");
-    expect(
-      within(availableCard).getByText("llama.cpp").parentElement,
-    ).toHaveClass("@2xl:row-start-1");
-  });
-
-  it("surfaces catalog v2 quant fidelity, baseline savings, grouped PolyStrata variant picker, spotlight recommendation strip, description, and post-load best_for_host badge", async () => {
-    const view = labView({
-      models: [
-        modelView(
-          localModel({
-            baseline_comparison: {
-              context_delta_tokens: 0,
-              download_saved_bytes: gb(5.8),
-              memory_saved_bytes: gb(5.1),
-              reference_quant: "UD-Q4_K_XL",
-            },
-            best_for_host: true,
-            bits_per_weight: 3.5,
-            concurrency: 2,
-            context_tokens: 131_072,
-            description:
-              "Fast local coding and reasoning model tuned for desktop GPUs.",
-            display_name: "Inkling 2 Mini",
-            download_bytes: gb(10.6),
-            engine: "polystrata",
-            engine_display_name: "PolyStrata",
-            engine_label: "PolyStrata 0.2.20-poly.9 · CUDA",
-            estimated_tokens_per_second: 96,
-            fit: "gpu",
-            fits_now: true,
-            group_id: "inkling-2-mini",
-            id: "inkling-2-mini-gsq-iq3s-poly:GSQ-RCO-IQ3_S",
-            memory_bytes: gb(8.9),
-            name: "Inkling 2 Mini (GSQ-RCO-IQ3_S) · PolyStrata",
-            offload_mode: "gpu_resident",
-            pool: "gpu:0",
-            publisher: "Thinking Machines",
-            quant: "GSQ-RCO-IQ3_S",
-            quant_fidelity: "high_fidelity_compact",
-            quant_method: "gsq_rco",
-            recommendation_reasons: [
-              "best_quality_for_hardware",
-              "polystrata_engine",
-              "high_fidelity_compact_quant",
-              "smaller_footprint",
-            ],
-            recommended: true,
-            state: "absent",
-            suitability_rank: 1,
-          }),
-        ),
-        modelView(
-          localModel({
-            concurrency: 2,
-            context_tokens: 131_072,
-            display_name: "Inkling 2 Mini",
-            download_bytes: gb(16.4),
-            engine: "llama.cpp",
-            engine_display_name: "llama.cpp",
-            engine_label: "llama.cpp b12757 · CUDA",
-            fit: "gpu",
-            fits_now: true,
-            group_id: "inkling-2-mini",
-            id: "inkling-2-mini:UD-Q4_K_M",
-            memory_bytes: gb(14),
-            name: "Inkling 2 Mini (UD-Q4_K_M)",
-            offload_mode: "gpu_resident",
-            pool: "gpu:0",
-            publisher: "Thinking Machines",
-            quant: "UD-Q4_K_M",
-            quant_fidelity: "near_lossless",
-            state: "absent",
-            suitability_rank: 2,
-          }),
-        ),
-      ],
-      pools: [gpuPool(0, 16), memoryPool("system", 32)],
-    });
-
-    await renderPage(setup([view]));
-    await findModels();
-
-    const spotlight = document.querySelector(
-      '[data-featured-spotlight="inkling-2-mini"]',
-    ) as HTMLElement;
-    expect(spotlight).not.toBeNull();
-    const strip = spotlight.querySelector(
-      "[data-recommendation-strip]",
-    ) as HTMLElement;
-    expect(strip).not.toBeNull();
-    expect(strip.textContent).toContain("Best for this computer");
-    expect(strip.textContent).toContain("High-fidelity compact");
-    expect(strip.textContent).toContain("PolyStrata acceleration");
-    expect(strip.textContent).toContain(
-      "Saves 5.8 GB download · 5.1 GB VRAM vs UD-Q4_K_XL",
-    );
-
-    const inklingCard = card("Inkling 2 Mini");
-    const fidelityPill = inklingCard.querySelector(
-      '[data-quant-fidelity="high_fidelity_compact"]',
-    ) as HTMLElement;
-    expect(fidelityPill).toHaveTextContent("High-fidelity compact");
-    expect(fidelityPill).not.toHaveAttribute("title");
-    expect(fidelityPill.parentElement).toHaveAttribute("tabindex", "0");
-    expect(
-      within(fidelityPill.parentElement as HTMLElement).getByRole("tooltip")
-        .textContent,
-    ).toContain("High-fidelity compact · GSQ-RCO-IQ3_S");
-    expect(inklingCard.textContent).not.toContain("Near-lossless");
-    const polyPill = inklingCard.querySelector(
-      '[data-engine="polystrata"]',
-    ) as HTMLElement;
-    expect(polyPill).toHaveAttribute("data-accelerated", "true");
-    expect(polyPill).not.toHaveAttribute("title");
-    expect(polyPill.parentElement).toHaveAttribute("tabindex", "0");
-    expect(
-      within(polyPill.parentElement as HTMLElement).getByRole("tooltip")
-        .textContent,
-    ).toContain("PolyStrata 0.2.20-poly.9 · CUDA");
-    expect(statusOf("Inkling 2 Mini")).toContain(
-      "Saves 5.8 GB download · 5.1 GB VRAM vs UD-Q4_K_XL",
-    );
-    expect(statusOf("Inkling 2 Mini")).toContain("Full GPU · 2 slots");
-
-    // Version picker groups PolyStrata · Recommended ahead of llama.cpp and displays fidelity + savings.
-    const picker = within(inklingCard).getByRole("combobox", {
-      name: "Choose version for Inkling 2 Mini",
-    });
-    fireEvent.click(picker);
-    const groups = Array.from(
-      document.querySelectorAll("[data-select-group]"),
-    ).map((el) => el.textContent);
-    expect(groups).toEqual(["PolyStrata · Recommended", "llama.cpp"]);
-    expect(
-      await screen.findByRole("option", {
-        name: /High-fidelity compact · GSQ-RCO-IQ3_S · PolyStrata · 10\.6 GB · Saves 5\.8 GB download · 5\.1 GB VRAM vs UD-Q4_K_XL · Recommended/u,
-      }),
-    ).toBeVisible();
-    fireEvent.keyDown(document, { key: "Escape" });
-
-    // Expanding ModelFacts shows description, Quantization + bits, Memory mode, and estimated speed.
-    fireEvent.click(
-      within(inklingCard).getByRole("button", { name: "Inkling 2 Mini" }),
-    );
-    expect(
-      inklingCard.querySelector("[data-model-description]"),
-    ).toHaveTextContent(
-      "Fast local coding and reasoning model tuned for desktop GPUs.",
-    );
-    expect(inklingCard).toHaveTextContent(
-      "High-fidelity compact · GSQ-RCO-IQ3_S · 3.5 bpw",
-    );
-    expect(inklingCard).toHaveTextContent("Full GPU · 2 slots");
-    expect(inklingCard).toHaveTextContent("≈ 96 tokens/s est.");
-
-    // Post-load: best_for_host keeps the softer "Recommended · Loaded" badge.
-    cleanup();
-    const loadedView = labView({
-      models: [
-        modelView({
-          ...view.models[0]!.model,
-          recommended: false,
-          state: "loaded",
-        }),
-      ],
-      pools: [gpuPool(0, 16), memoryPool("system", 32)],
-    });
-    await renderPage(setup([loadedView]));
-    await findModels();
-    const loadedCard = card("Inkling 2 Mini");
-    expect(
-      loadedCard.querySelector('[data-best-for-host="true"]'),
-    ).toHaveTextContent("Recommended · Loaded");
-
-    // Chinese locale translates fidelity, savings, offload mode, and post-load badge.
-    await reactAct(async () => {
-      await setLanguage("zh-CN");
-    });
-    expect(
-      loadedCard.querySelector('[data-best-for-host="true"]'),
-    ).toHaveTextContent(zhCN.localModels.recommendedLoaded);
-    expect(
-      loadedCard.querySelector('[data-quant-fidelity="high_fidelity_compact"]'),
-    ).toHaveTextContent(zhCN.localModels.quantFidelityHighFidelityCompact);
-  });
-
-  it("orders version-picker engine groups by top-ranked host fit and marks only the recommended available engine", async () => {
-    const llamaBest = localModel({
-      best_for_host: true,
-      display_name: "Inkling 2 Mini",
-      download_bytes: gb(16),
-      engine: "llama.cpp",
-      engine_display_name: "llama.cpp",
-      engine_label: "llama.cpp b11370 · CUDA",
-      fit: "gpu",
-      group_id: "inkling-2-mini",
-      id: "inkling-2-mini:UD-Q4_K_XL",
-      memory_bytes: gb(14),
-      name: "Inkling 2 Mini (UD-Q4_K_XL)",
-      offload_mode: "gpu_resident",
-      quant: "UD-Q4_K_XL",
-      quant_fidelity: "near_lossless",
-      recommended: true,
-      state: "absent",
-      suitability_rank: 1,
-    });
-    const polyUnavailable = localModel({
-      availability: {
-        downloadable: false,
-        reason: { code: "DRIVER_UPDATE_REQUIRED" },
-      },
-      best_for_host: true,
-      display_name: "Inkling 2 Mini",
-      download_bytes: gb(10.6),
-      engine: "polystrata",
-      engine_display_name: "PolyStrata",
-      engine_label: "PolyStrata 0.2.20-poly.9 · CUDA",
-      fit: "gpu",
-      group_id: "inkling-2-mini",
-      id: "inkling-2-mini-gsq-iq3s-poly:GSQ-RCO-IQ3_S",
-      memory_bytes: gb(8.9),
-      name: "Inkling 2 Mini (GSQ-RCO-IQ3_S)",
-      offload_mode: "hybrid_gpu_ram",
-      quant: "GSQ-RCO-IQ3_S",
-      quant_fidelity: "high_fidelity_compact",
-      recommended: true,
-      state: "absent",
-      suitability_rank: 2,
-    });
-    const view = labView({
-      models: [modelView(polyUnavailable), modelView(llamaBest)],
-      pools: [gpuPool(0, 16), memoryPool("system", 32)],
-    });
-
-    await renderPage(setup([view]));
-    await findModels();
-
-    const inklingCard = card("Inkling 2 Mini");
-    // The card selects the available llama.cpp build; its engine pill keeps native title without <Hint>.
-    const llamaPill = inklingCard.querySelector(
-      '[data-engine="llama.cpp"]',
-    ) as HTMLElement;
-    expect(llamaPill).toHaveAttribute("title", "llama.cpp b11370 · CUDA");
-
-    const picker = within(inklingCard).getByRole("combobox", {
-      name: "Choose version for Inkling 2 Mini",
-    });
-    fireEvent.click(picker);
-    const groups = Array.from(
-      document.querySelectorAll("[data-select-group]"),
-    ).map((el) => el.textContent);
-    expect(groups).toEqual(["llama.cpp · Recommended", "PolyStrata"]);
-    fireEvent.keyDown(document, { key: "Escape" });
-
-    // When PolyStrata is available but ranked lower than llama.cpp, llama.cpp still leads.
-    cleanup();
-    const polyLower = localModel({
-      ...polyUnavailable,
-      availability: { downloadable: true },
-      best_for_host: false,
-      recommended: false,
-      suitability_rank: 2,
-    });
-    await renderPage(
-      setup([
-        labView({
-          models: [modelView(polyLower), modelView(llamaBest)],
-          pools: [gpuPool(0, 16), memoryPool("system", 32)],
-        }),
-      ]),
-    );
-    await findModels();
-    fireEvent.click(
-      within(card("Inkling 2 Mini")).getByRole("combobox", {
-        name: "Choose version for Inkling 2 Mini",
-      }),
-    );
-    expect(
-      Array.from(document.querySelectorAll("[data-select-group]")).map(
-        (el) => el.textContent,
-      ),
-    ).toEqual(["llama.cpp · Recommended", "PolyStrata"]);
-    fireEvent.keyDown(document, { key: "Escape" });
-
-    // On Apple Silicon, an unavailable fit="none" PolyStrata row keeps unified Metal hint wording.
-    cleanup();
-    const macUnavailablePoly = localModel({
-      availability: {
-        downloadable: false,
-        reason: { code: "MEMORY_INSUFFICIENT", need_bytes: gb(26.2) },
-      },
-      display_name: "Inkling 2 Mini",
-      download_bytes: gb(17),
-      engine: "polystrata",
-      engine_display_name: "PolyStrata",
-      engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
-      fit: "none",
-      group_id: "inkling-2-mini",
-      id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
-      memory_bytes: gb(26.2),
-      name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
-      pool: undefined,
-      quant: "UD-Q4_K_XL",
-      state: "absent",
-    });
-    const darwinView = labView({
-      models: [modelView(macUnavailablePoly)],
-      pools: [memoryPool("unified", 16)],
-    });
-    darwinView.computer.host = {
-      ...darwinView.computer.host!,
-      platform: "darwin",
-    };
-    await renderPage(setup([darwinView]));
-    await findModels();
-    const darwinPolyBadge = card("Inkling 2 Mini").querySelector(
-      '[data-engine="polystrata"]',
-    ) as HTMLElement;
-    const darwinTooltip = within(
-      darwinPolyBadge.parentElement as HTMLElement,
-    ).getByRole("tooltip").textContent;
-    expect(darwinTooltip).toContain("Apple Silicon Metal acceleration");
-    expect(darwinTooltip).not.toContain("hybrid GPU + RAM");
-  });
-
-  it("renders all 4 availability states: ready, download-only amber warning, standby Load retry, and blocked/legacy non-downloadable", async () => {
-    const readyModel = localModel({
-      availability: { downloadable: true },
-      download_bytes: gb(3.3),
-      fit: "gpu",
-      id: "gemma3-4b:Q4_K_M",
-      memory_bytes: gb(4.1),
-      name: "Gemma 3 4B",
-      pool: "gpu:0",
-      recommended: true,
-      state: "absent",
-    });
-    const downloadOnlyModel = localModel({
-      availability: {
-        downloadable: true,
-        reason: {
-          code: "MEMORY_INSUFFICIENT",
-          have_bytes: gb(8),
-          memory_kind: "vram",
-          need_bytes: gb(21.4),
-        },
-      },
-      download_bytes: gb(18.6),
-      fit: "none",
-      id: "qwen3-coder-30b:Q4_K_M",
-      memory_bytes: gb(21.4),
-      name: "Qwen3 Coder 30B",
-      pool: undefined,
-      state: "absent",
-    });
-    const standbyNoRoomModel = localModel({
-      availability: {
-        downloadable: true,
-        reason: {
-          code: "MEMORY_INSUFFICIENT",
-          have_bytes: gb(8),
-          memory_kind: "vram",
-          need_bytes: gb(18.6),
-        },
-      },
-      download_bytes: gb(14.2),
-      fit: "none",
-      id: "qwen3.8-27b:UD-IQ3_S",
-      memory_bytes: gb(18.6),
-      name: "Qwen3.8 27B",
-      note: { code: "NO_ROOM_TO_LOAD" },
-      pi_model: "localmodels-library/qwen3.8-27b",
-      pool: undefined,
-      state: "idle",
-    });
-    const diskBlockedModel = localModel({
-      availability: {
-        downloadable: false,
-        reason: {
-          code: "DISK_INSUFFICIENT",
-          have_bytes: gb(22),
-          need_bytes: gb(48),
-        },
-      },
-      download_bytes: gb(42.5),
-      fit: "none",
-      id: "llama3.3-70b:Q4_K_M",
-      memory_bytes: gb(46),
-      name: "Llama 3.3 70B",
-      pool: undefined,
-      state: "absent",
-    });
-    // Legacy <= dev111 backend returning downloadable: false for MEMORY_INSUFFICIENT.
-    const legacyMemoryBlocked = localModel({
-      availability: {
-        downloadable: false,
-        reason: {
-          code: "MEMORY_INSUFFICIENT",
-          have_bytes: gb(8),
-          memory_kind: "vram",
-          need_bytes: gb(72),
-        },
-      },
-      download_bytes: gb(68),
-      fit: "none",
-      id: "mistral-large-123b:Q4_K_M",
-      memory_bytes: gb(72),
-      name: "Mistral Large 123B",
-      pool: undefined,
-      state: "absent",
-    });
-
-    const fixture = setup([
-      labView({
-        models: [
-          modelView(standbyNoRoomModel),
-          modelView(readyModel),
-          modelView(downloadOnlyModel),
-          modelView(diskBlockedModel),
-          modelView(legacyMemoryBlocked),
-        ],
-        pools: [gpuPool(0, 8), memoryPool("system", 25.6)],
-      }),
-    ]);
-    fixture.runtime.server.on("GET", modelSourcePath, ({ params }) =>
-      Response.json({
-        computer_id: params.computerId,
-        online: true,
-        status: { direct_pi: true, mode: "local", runtime: "pi" },
-        viewer_is_owner: true,
-      }),
-    );
-
-    await renderPage(fixture);
-    await findModels();
-
-    // 1. Ready model: normal Download CTA.
-    const readyCard = card("Gemma 3 4B");
-    expect(readyCard).toHaveAttribute("data-availability", "ready");
-    expect(readyCard).toHaveAttribute("data-status", "available");
-    expect(
-      within(readyCard).getByRole("button", { name: "Download Gemma 3 4B" }),
-    ).toHaveTextContent("Download");
-
-    // 2. Download-only model: amber warning + clickable "Download only" CTA.
-    const downloadOnlyCard = card("Qwen3 Coder 30B");
-    expect(downloadOnlyCard).toHaveAttribute(
-      "data-availability",
-      "download_only",
-    );
-    expect(downloadOnlyCard).toHaveAttribute("data-status", "download_only");
-    expect(downloadOnlyCard).toHaveTextContent("Needs 21.4 GB VRAM to load");
-    expect(downloadOnlyCard).toHaveTextContent(
-      "18.6 GB · downloads to standby",
-    );
-    expect(
-      within(downloadOnlyCard).getByRole("button", { name: "Qwen3 Coder 30B" }),
-    ).not.toHaveClass("opacity-55");
-
-    const downloadOnlyButton = within(downloadOnlyCard).getByRole("button", {
-      name: "Download Qwen3 Coder 30B only",
-    });
-    expect(downloadOnlyButton).toHaveTextContent("Download only");
-
-    // Expanding shows amber warning banner (not red error) with VRAM shortfall details.
-    fireEvent.click(
-      within(downloadOnlyCard).getByRole("button", { name: "Qwen3 Coder 30B" }),
-    );
-    const dlDetails = screen.getByRole("region", {
-      name: "Qwen3 Coder 30B details",
-    });
-    const dlWarning = dlDetails.querySelector("[data-download-only-warning]");
-    expect(dlWarning).not.toBeNull();
-    expect(dlWarning).toHaveTextContent(
-      "Not enough GPU memory (VRAM) right now (needs 21.4 GB, 8 GB available). Downloads to standby — free VRAM to load it later.",
-    );
-
-    // Clicking "Download only" triggers download and shows optimistic Downloading state.
-    fireEvent.click(downloadOnlyButton);
-    await waitFor(() =>
-      expect(fixture.actions).toContainEqual({
-        body: { action: "download" },
-        computerId: "computer-lab",
-        modelId: "qwen3-coder-30b:Q4_K_M",
-      }),
-    );
-    await waitFor(() =>
-      expect(card("Qwen3 Coder 30B")).toHaveAttribute(
-        "data-status",
-        "downloading",
-      ),
-    );
-
-    // 3. Installed standby (NO_ROOM_TO_LOAD / fit: "none"): clear Load action, no Switch, Remove in details.
-    const standbyCard = card("Qwen3.8 27B");
-    expect(standbyCard).toHaveAttribute("data-availability", "standby_no_room");
-    expect(standbyCard).toHaveAttribute("data-status", "idle");
-    expect(standbyCard).toHaveTextContent("Standby");
-    expect(standbyCard).toHaveTextContent("Needs 18.6 GB VRAM to load");
-    expect(
-      within(standbyCard).queryByRole("button", {
-        name: "Switch to Qwen3.8 27B",
-      }),
-    ).toBeNull();
-    expect(
-      within(standbyCard).getByRole("button", { name: "Load Qwen3.8 27B" }),
-    ).toBeEnabled();
-
-    fireEvent.click(
-      within(standbyCard).getByRole("button", { name: "Qwen3.8 27B" }),
-    );
-    const standbyDetails = screen.getByRole("region", {
-      name: "Qwen3.8 27B details",
-    });
-    expect(
-      standbyDetails.querySelector("[data-standby-shortfall]"),
-    ).toHaveTextContent(
-      "Downloaded and waiting in standby — needs 18.6 GB of GPU memory (VRAM), 8 GB available. Free VRAM, then click Load.",
-    );
-    expect(
-      within(standbyDetails).getByRole("button", {
-        name: "Remove from computer",
-      }),
-    ).toBeEnabled();
-
-    // 4. Truly non-downloadable (disk & legacy dev111 memory block): dimmed Can't download, no Download button.
-    for (const blockedName of ["Llama 3.3 70B", "Mistral Large 123B"]) {
-      const blockedCard = card(blockedName);
-      expect(blockedCard).toHaveAttribute("data-availability", "blocked");
-      expect(blockedCard).toHaveAttribute("data-status", "unavailable");
-      expect(blockedCard).toHaveTextContent("Can't download");
-      expect(
-        within(blockedCard).queryByRole("button", { name: /Download/i }),
-      ).toBeNull();
-    }
-  });
-
-  it("shows exact shortfall error and Retry when loading a standby model that still lacks VRAM, then loads once memory frees", async () => {
-    const standbyModel = localModel({
-      availability: {
-        downloadable: true,
-        reason: {
-          code: "MEMORY_INSUFFICIENT",
-          have_bytes: gb(8),
-          memory_kind: "vram",
-          need_bytes: gb(18.6),
-        },
-      },
-      download_bytes: gb(14.2),
-      fit: "none",
-      id: "qwen3.8-27b:UD-IQ3_S",
-      memory_bytes: gb(18.6),
-      name: "Qwen3.8 27B",
-      note: { code: "NO_ROOM_TO_LOAD" },
-      pi_model: "localmodels-library/qwen3.8-27b",
-      pool: undefined,
-      state: "idle",
-    });
-    const baseView = labView({
-      models: [modelView(standbyModel)],
-      pools: [gpuPool(0, 8)],
-    });
-    const fixture = setup([baseView]);
-    let loadAttempts = 0;
-    fixture.runtime.server.on("POST", actionPath, ({ body, params }) => {
-      fixture.actions.push({
-        body,
-        computerId: params.computerId!,
-        modelId: params.modelId!,
-      });
-      loadAttempts += 1;
-      if (loadAttempts === 1) {
-        return Response.json(
-          {
-            error: {
-              code: "LOCAL_MODEL_MEMORY_INSUFFICIENT",
-              details: [
-                { field: "need_bytes", reason: String(gb(18.6)) },
-                { field: "free_bytes", reason: String(gb(8)) },
-                { field: "shortfall_bytes", reason: String(gb(10.6)) },
-              ],
-              message:
-                "The Computer does not have enough memory for this model",
-              request_id: "test-memory-insufficient",
-            },
-          },
-          { status: 409 },
-        );
-      }
-      return Response.json(
-        {
-          action: "load",
-          computer_id: params.computerId,
-          model_id: params.modelId,
-        },
-        { status: 202 },
-      );
-    });
-
-    await renderPage(fixture);
-    await findModels();
-
-    fireEvent.click(
-      within(card("Qwen3.8 27B")).getByRole("button", {
-        name: "Load Qwen3.8 27B",
-      }),
-    );
-
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(
-      "Qwen3.8 27B: Needs 10.6 GB more free memory (8 GB free, 18.6 GB minimum required).",
-    );
-
-    // Retrying from the inline banner sends another live load attempt.
-    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(loadAttempts).toBe(2));
-
-    publishSnapshot(
-      fixture,
-      withModel(baseView, "qwen3.8-27b:UD-IQ3_S", {
-        availability: { downloadable: true },
-        endpoint: { base_url: "http://127.0.0.1:18100/v1" },
-        fit: "gpu",
-        note: undefined,
-        pool: "gpu:0",
-        state: "loaded",
-      }),
-    );
-    await waitFor(() =>
-      expect(card("Qwen3.8 27B")).toHaveAttribute("data-status", "loaded"),
-    );
-  });
-
-  it("renders download-only and standby copy in Simplified Chinese", async () => {
-    await setLanguage("zh-CN");
-    const downloadOnlyModel = localModel({
-      availability: {
-        downloadable: true,
-        reason: {
-          code: "MEMORY_INSUFFICIENT",
-          have_bytes: gb(8),
-          memory_kind: "vram",
-          need_bytes: gb(21.4),
-        },
-      },
-      download_bytes: gb(18.6),
-      fit: "none",
-      id: "qwen3-coder-30b:Q4_K_M",
-      memory_bytes: gb(21.4),
-      name: "Qwen3 Coder 30B",
-      pool: undefined,
-      state: "absent",
-    });
-    const fixture = setup([
-      labView({
-        models: [modelView(downloadOnlyModel)],
-        pools: [gpuPool(0, 8)],
-      }),
-    ]);
-
-    await renderPage(fixture);
-    const region = await screen.findByRole("region", {
-      name: zhCN.localModels.title,
-    });
-
-    const dlCard = within(region)
-      .getAllByRole("article")
-      .find((item) => item.textContent?.includes("Qwen3 Coder 30B"))!;
-    expect(dlCard).toBeDefined();
-    expect(dlCard).toHaveTextContent("21.4 GB");
-    expect(dlCard).toHaveTextContent(zhCN.localModels.downloadsToStandby);
-    expect(
-      within(dlCard).getByRole("button", {
-        name: zhCN.localModels.downloadOnlyModel.replace(
-          "{name}",
-          "Qwen3 Coder 30B",
-        ),
-      }),
-    ).toHaveTextContent(zhCN.localModels.actionDownloadOnly);
-  });
-
-  it("shows shortfall copy and collapsed Load anyway CTA for async MEMORY_INSUFFICIENT load errors", async () => {
-    const failedMemoryModel = localModel({
-      availability: { downloadable: true },
-      error: {
-        can_force: true,
-        code: "MEMORY_INSUFFICIENT",
-        free_bytes: gb(8),
-        need_bytes: gb(18.6),
-        shortfall_bytes: gb(10.6),
-      },
-      fit: "none",
-      id: "standby-27b:Q4",
-      memory_bytes: gb(18.6),
-      name: "Standby 27B",
-      pool: undefined,
-      state: "failed",
-    });
-    const fixture = setup([
-      labView({
-        models: [modelView(failedMemoryModel)],
-        pools: [gpuPool(0, 8)],
-      }),
-    ]);
-
-    await renderPage(fixture);
-    const region = await findModels();
-    const card = within(region)
-      .getAllByRole("article")
-      .find((item) => item.textContent?.includes("Standby 27B"))!;
-    expect(card).toBeDefined();
-    expect(card).toHaveTextContent("needs 10.6 GB more free memory");
-
-    const forceButton = within(card).getByRole("button", {
-      name: "Load Standby 27B anyway",
-    });
-    expect(forceButton).toHaveTextContent("Load Anyway");
-    fireEvent.click(forceButton);
-    await waitFor(() =>
-      expect(fixture.actions).toContainEqual({
-        body: { action: "load", force: true },
-        computerId: "computer-lab",
-        modelId: "standby-27b:Q4",
-      }),
-    );
-  });
-
-  it("does not show a ready-to-download driver resume CTA when the target model is download_only", async () => {
-    const previousDesktop = (window as { lingerDesktop?: unknown })
-      .lingerDesktop;
-    const clearInstallState = vi.fn(async () => ({ phase: "idle" }));
-    (window as { lingerDesktop?: unknown }).lingerDesktop = {
-      computer: {
-        enroll: vi.fn(),
-        getStatus: vi.fn(async () => ({
-          computerId: "computer-lab",
-          daemonRunning: true,
-          enrolled: true,
-        })),
-        onStatus: vi.fn(() => () => {}),
-        unenroll: vi.fn(),
-      },
-      driverUpdate: {
-        clearInstallState,
-        getCapabilities: vi.fn(async () => ({
-          directInstallSupported: true,
-          nvidiaApp: "nvidia_app",
-          platform: "win32",
-        })),
-        getInstallState: vi.fn(async () => ({
-          phase: "completed",
-          resumeModelId: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
-          version: "621.24",
-        })),
-        onInstallState: vi.fn(() => () => {}),
-        openGuide: vi.fn(),
-        openNvidiaApp: vi.fn(),
-        openOfficialDownload: vi.fn(),
-        startInstall: vi.fn(),
-      },
-      platform: "win32",
-      version: "0.16.20",
-    };
-
-    try {
-      const downloadOnlyInkling = localModel({
-        availability: {
-          downloadable: true,
-          reason: {
-            code: "MEMORY_INSUFFICIENT",
-            have_bytes: gb(8),
-            memory_kind: "vram",
-            need_bytes: gb(24),
-          },
-        },
-        engine: "polystrata",
-        engine_label: "PolyStrata 0.2.19-poly.1",
-        fit: "none",
-        id: "inkling-2-mini-q3-poly:UD-Q3_K_XL",
-        memory_bytes: gb(24),
-        name: "Inkling 2 Mini (UD-Q3_K_XL)",
-        pool: undefined,
-        quant: "UD-Q3_K_XL",
-        state: "absent",
-      });
-      const fixture = setup([
-        labView({
-          models: [modelView(downloadOnlyInkling)],
-          pools: [gpuPool(0, 8)],
-        }),
-      ]);
-      await renderPage(fixture);
-      await findModels();
-
-      const banner = await screen.findByRole("complementary", {
-        name: "NVIDIA driver update status",
-      });
-      expect(banner).toHaveTextContent("NVIDIA driver 621.24 is ready");
-      expect(banner).not.toHaveTextContent("is ready to download");
-      expect(
-        within(banner).queryByRole("button", {
-          name: "Download Inkling 2 Mini (UD-Q3_K_XL)",
-        }),
-      ).toBeNull();
-    } finally {
-      if (previousDesktop === undefined) {
-        delete (window as { lingerDesktop?: unknown }).lingerDesktop;
-      } else {
-        (window as { lingerDesktop?: unknown }).lingerDesktop = previousDesktop;
-      }
-    }
-  });
-
-  it("exposes service API keys on the API keys tab with and without computers, and honors ?tab=keys", async () => {
-    await renderPage(setup([labView()]), "?tab=keys");
-    const keysTab = await screen.findByRole("tab", {
-      name: "API keys",
-      selected: true,
-    });
-    expect(keysTab).toBeVisible();
-    const keysRegion = await screen.findByRole("region", { name: "API keys" });
-    expect(within(keysRegion).getByText("Composio")).toBeVisible();
-    expect(
-      within(keysRegion).queryByRole("heading", { name: "API keys" }),
-    ).not.toBeInTheDocument();
-
-    // Switching back to Local model reveals the model list and clears ?tab=keys.
-    fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
-    expect(await findModels()).toBeVisible();
-    expect(screen.getByText(/Address search:/)).not.toHaveTextContent(
-      "tab=keys",
-    );
-
-    // Service API keys stay synced in URL across computer switches and in-page navigation.
-    cleanup();
-    const router = await renderPage(setup([labView(), macView()]), "?tab=keys");
-    await screen.findByRole("tab", { name: "API keys", selected: true });
-    // Leave API keys -> switch computer: stays on Local model instead of bouncing back.
-    fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
-    await findModels();
-    await reactAct(async () => {
-      await router.navigate(
-        `/t/${tenantId}/settings/models?computer=computer-mac`,
-      );
-    });
-    await findModels();
-    expect(screen.getByRole("tab", { name: "API keys" })).toHaveAttribute(
-      "aria-selected",
-      "false",
-    );
-
-    // Enter API keys -> URL gains ?tab=keys and survives switching back to lab.
-    fireEvent.click(screen.getByRole("tab", { name: "API keys" }));
-    await screen.findByRole("tab", { name: "API keys", selected: true });
-    expect(screen.getByText(/Address search:/)).toHaveTextContent("tab=keys");
-    fireEvent.click(screen.getByRole("combobox", { name: "Computer" }));
-    fireEvent.click(await screen.findByRole("option", { name: /lab-118/u }));
-    expect(
-      await screen.findByRole("tab", { name: "API keys", selected: true }),
-    ).toBeVisible();
-
-    // Navigating away and back to ?tab=keys while mounted reflects the URL.
-    await reactAct(async () => {
-      await router.navigate(
-        `/t/${tenantId}/settings/models?computer=computer-lab`,
-      );
-    });
-    await findModels();
-    await reactAct(async () => {
-      await router.navigate(
-        `/t/${tenantId}/settings/models?computer=computer-lab&tab=keys`,
-      );
-    });
-    expect(
-      await screen.findByRole("tab", { name: "API keys", selected: true }),
-    ).toBeVisible();
-
-    // Service API keys stay reachable even when zero computers are connected.
-    cleanup();
-    await renderPage(setup([], []));
-    fireEvent.click(await screen.findByRole("tab", { name: "API keys" }));
-    expect(
-      await within(
-        await screen.findByRole("region", { name: "API keys" }),
-      ).findByText("Composio"),
-    ).toBeVisible();
-    expect(screen.getByText(/Address search:/)).toHaveTextContent("tab=keys");
   });
 });

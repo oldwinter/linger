@@ -1,6 +1,7 @@
 import {
   Alert02Icon,
   ArrowDown01Icon,
+  ArrowRight01Icon,
   InformationCircleIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
@@ -29,9 +30,9 @@ import {
   useSearchParams,
 } from "react-router";
 
-import { AutoHeight } from "@/components/ui/auto-height";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { AutoHeight } from "@/components/ui/auto-height";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -51,7 +52,6 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
-import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { VoiceLocalModelsSection } from "@/features/voice-settings/voice-local-models-section";
 import { VoiceLocalTtsModelsSection } from "@/features/voice-settings/voice-tts-section";
@@ -86,7 +86,6 @@ import {
 import { AdvancedDialog } from "./local-model-details";
 import { LocalModelsKitUpdateBanner } from "./local-models-kit-update";
 import { ModelRow } from "./local-model-row";
-import { ModelStorageSummaryRow } from "./model-storage-location";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
 import { useAutoDownloadSource } from "./use-auto-download-source";
@@ -131,6 +130,7 @@ import {
   type LocalModelsView,
 } from "./local-models-queries";
 import {
+  blockedReason,
   buildModelGroups,
   diskStorageSummary,
   downloadStopped,
@@ -244,23 +244,6 @@ export function ModelsPage() {
   );
   const desktop = useDesktopComputer();
   const [searchParams, setSearchParams] = useSearchParams();
-  const keysTabActive = searchParams.get("tab") === "keys";
-  const setKeysTabInUrl = useCallback(
-    (active: boolean) => {
-      setSearchParams(
-        (current) => {
-          const hasKeys = current.get("tab") === "keys";
-          if (hasKeys === active) return current;
-          const next = new URLSearchParams(current);
-          if (active) next.set("tab", "keys");
-          else next.delete("tab");
-          return next;
-        },
-        { replace: true },
-      );
-    },
-    [setSearchParams],
-  );
   const computers = inventory.items;
   const linkedId = searchParams.get("computer");
   const requestedTab = parseModelsTab(searchParams.get("tab"));
@@ -312,8 +295,6 @@ export function ModelsPage() {
           computerId={sharedId}
           defaultComputerName={defaultComputer?.display_name}
           key={sharedId}
-          keysTabActive={keysTabActive}
-          onKeysTabChange={setKeysTabInUrl}
           onOpenDefaultComputer={
             defaultComputer
               ? () => select(defaultComputer.computer_id)
@@ -334,8 +315,6 @@ export function ModelsPage() {
             desktop.status.computerId === computer.computer_id,
           )}
           key={computer.computer_id}
-          keysTabActive={keysTabActive}
-          onKeysTabChange={setKeysTabInUrl}
           onSelectComputer={select}
           ownedComputers={computers}
           requestedTab={requestedTab}
@@ -344,36 +323,16 @@ export function ModelsPage() {
       ) : (
         <>
           <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
-          <div
-            className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
-            data-models-toolbar=""
-          >
-            <div className="flex min-h-8.5 items-center">
-              <ModelSourceTabs
-                keysLabel={t(m.tabApiKeys)}
-                onChange={(next) => setKeysTabInUrl(next === "keys")}
-                showKeysTab
-                showSourceTabs={false}
-                value={keysTabActive ? "keys" : "local"}
-              />
-            </div>
-          </div>
-          {keysTabActive ? (
-            <div className="mt-5">
-              <ApiKeysSettings hideHeading />
-            </div>
-          ) : (
-            <EmptyState title={t(m.noComputersTitle)}>
-              <RichMessage
-                message={m.noComputersBody}
-                tags={{
-                  link: (text) => (
-                    <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
-                  ),
-                }}
-              />
-            </EmptyState>
-          )}
+          <EmptyState title={t(m.noComputersTitle)}>
+            <RichMessage
+              message={m.noComputersBody}
+              tags={{
+                link: (text) => (
+                  <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+                ),
+              }}
+            />
+          </EmptyState>
         </>
       )}
     </div>
@@ -504,8 +463,6 @@ function ComputerModels({
   defaultComputerName,
   displayName,
   isLocalDesktop = false,
-  keysTabActive,
-  onKeysTabChange,
   onOpenDefaultComputer,
   onSelectComputer,
   ownedComputers,
@@ -518,8 +475,6 @@ function ComputerModels({
   /** Absent for a Computer outside the viewer's own inventory. */
   displayName?: string;
   isLocalDesktop?: boolean;
-  keysTabActive: boolean;
-  onKeysTabChange: (active: boolean) => void;
   onOpenDefaultComputer?: () => void;
   onSelectComputer: (computerId: string) => void;
   ownedComputers: readonly InventoryComputer[];
@@ -640,7 +595,7 @@ function ComputerModels({
           voicePolicy.local_speech_ready
         ? "in-use"
         : undefined;
-  const [tab, setTab] = useState<Exclude<ModelsPageTab, "keys"> | null>(null);
+  const [tab, setTab] = useState<ModelsPageTab | null>(null);
   const [lastRequestedTab, setLastRequestedTab] = useState(requestedTab);
   if (lastRequestedTab !== requestedTab) {
     setLastRequestedTab(requestedTab);
@@ -650,15 +605,14 @@ function ComputerModels({
   const [gatewayRestored, setGatewayRestored] = useState(false);
   const effectiveRequestedTab =
     requestedTab === "voice" && !localSpeechEnabled ? undefined : requestedTab;
-  const shownTab: ModelsPageTab = keysTabActive
-    ? "keys"
-    : (tab ??
-      effectiveRequestedTab ??
-      (status?.mode === "byok"
-        ? "byok"
-        : status?.mode === "subscription"
-          ? "subscription"
-          : "local"));
+  const shownTab: ModelsPageTab =
+    tab ??
+    effectiveRequestedTab ??
+    (status?.mode === "byok"
+      ? "byok"
+      : status?.mode === "subscription"
+        ? "subscription"
+        : "local");
   const piPrewarmedRef = useRef(false);
   const triggerPiPrewarm = useCallback(
     (reason: "byok" | "local") => {
@@ -869,12 +823,7 @@ function ComputerModels({
 
   function changeTab(next: ModelsPageTab) {
     if (shownTab === "byok" || next === "byok") setByokVisited(true);
-    if (next === "keys") {
-      onKeysTabChange(true);
-    } else {
-      setTab(next);
-      onKeysTabChange(false);
-    }
+    setTab(next);
     setRefreshError(null);
     setGatewayRestored(false);
     switcher.clearFeedback();
@@ -988,49 +937,42 @@ function ComputerModels({
         ) : null}
       </header>
 
-      <div
-        className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
-        data-models-toolbar=""
-      >
-        <div className="flex min-h-8.5 items-center">
-          {status ? (
-            <ModelSourceTabs
-              active={status.mode}
-              activeSummary={
-                resolvedSubscription?.activeRuntimeReady
-                  ? activeSourceLabel(status, t)
-                  : undefined
-              }
-              keysLabel={t(m.tabApiKeys)}
-              onChange={changeTab}
-              showKeysTab
-              showVoiceTab={localSpeechEnabled}
-              value={shownTab}
-              voiceLabel={t(voiceSettingsMessages.modelsTabVoice)}
-              voiceStatus={voiceStatus}
-            />
-          ) : showTabsSkeleton ? (
-            <div aria-hidden className="flex" data-model-source-tabs-loading="">
-              <div className="inline-flex h-8 items-center gap-0.5 rounded-lg bg-muted p-0.5">
-                <Skeleton className="h-7 w-[88px] rounded-md" />
-                <Skeleton className="h-7 w-[58px] rounded-md opacity-50" />
+      {status || showTabsSkeleton ? (
+        <div
+          className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
+          data-models-toolbar=""
+        >
+          <div className="flex min-h-8.5 items-center">
+            {status ? (
+              <ModelSourceTabs
+                active={status.mode}
+                activeSummary={
+                  resolvedSubscription?.activeRuntimeReady
+                    ? activeSourceLabel(status, t)
+                    : undefined
+                }
+                onChange={changeTab}
+                showVoiceTab={localSpeechEnabled}
+                value={shownTab}
+                voiceLabel={t(voiceSettingsMessages.modelsTabVoice)}
+                voiceStatus={voiceStatus}
+              />
+            ) : (
+              <div
+                aria-hidden
+                className="flex"
+                data-model-source-tabs-loading=""
+              >
+                <div className="inline-flex h-8 items-center gap-0.5 rounded-lg bg-muted p-0.5">
+                  <Skeleton className="h-7 w-[88px] rounded-md" />
+                  <Skeleton className="h-7 w-[58px] rounded-md opacity-50" />
+                </div>
               </div>
-            </div>
-          ) : (
-            <ModelSourceTabs
-              keysLabel={t(m.tabApiKeys)}
-              onChange={changeTab}
-              showKeysTab
-              showSourceTabs={false}
-              value={shownTab === "keys" ? "keys" : "local"}
-            />
-          )}
+            )}
+          </div>
         </div>
-      </div>
-      {shownTab !== "keys" &&
-      source.isError &&
-      !switcher.failure &&
-      !offline ? (
+      ) : null}
+      {source.isError && !switcher.failure && !offline ? (
         <div className="mt-4">
           <FormFeedback tone="danger">
             <span className="flex flex-wrap items-center gap-2">
@@ -1054,19 +996,19 @@ function ComputerModels({
           </FormFeedback>
         </div>
       ) : null}
-      {shownTab !== "keys" && switcher.failure ? (
+      {switcher.failure ? (
         <div className="mt-4">
           <FormFeedback tone="danger">{switcher.failure}</FormFeedback>
         </div>
       ) : null}
-      {shownTab !== "keys" && refreshError ? (
+      {refreshError ? (
         <div className="mt-4">
           <FormFeedback tone="danger">
             {actionErrorCopy(refreshError, t)}
           </FormFeedback>
         </div>
       ) : null}
-      {shownTab !== "keys" && switching ? (
+      {switching ? (
         <p
           className="mt-4 flex items-center gap-2 text-sm text-muted-foreground"
           role="status"
@@ -1075,15 +1017,15 @@ function ComputerModels({
           {t(m.switchingComputer, { computer: computerName })}
         </p>
       ) : null}
-      {shownTab !== "keys" ? feedback : null}
-      {shownTab !== "keys" && gatewayRestored ? (
+      {feedback}
+      {gatewayRestored ? (
         <div className="mt-4">
           <FormFeedback tone="success">
             {t(magpieGatewayMessages.restoredNotice)}
           </FormFeedback>
         </div>
       ) : null}
-      {promoteGatewayBanner && shownTab !== "voice" && shownTab !== "keys" ? (
+      {promoteGatewayBanner && shownTab !== "voice" ? (
         <MagpieGatewayCard
           computerId={computerId}
           computerName={computerName}
@@ -1100,11 +1042,7 @@ function ComputerModels({
           viewerIsOwner={hasOwnedSource}
         />
       ) : null}
-      {shownTab === "keys" ? (
-        <div className="mt-5">
-          <ApiKeysSettings hideHeading />
-        </div>
-      ) : status && shownTab === "voice" ? (
+      {status && shownTab === "voice" ? (
         <div className="mt-5 space-y-6">
           <VoiceLocalModelsSection
             compact
@@ -1220,7 +1158,6 @@ function ComputerModels({
             offline={offline}
             tenantId={tenantId}
           />
-          <ModelStorageSummaryRow isLocalDesktop={isLocalDesktop} view={view} />
           {status?.mode === "subscription" ? (
             <div className="mt-5">
               <FormFeedback tone="info">
@@ -1265,20 +1202,11 @@ function ComputerModels({
         <EmptyState
           action={
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-              {status ? (
-                <Button
-                  onClick={() => changeTab("byok")}
-                  size="compact"
-                  tone="primary"
-                >
-                  {t(m.switchToByok)}
-                </Button>
-              ) : null}
               {onOpenDefaultComputer ? (
                 <Button
-                  onClick={() => guardComputerSwitch(onOpenDefaultComputer)}
+                  onClick={onOpenDefaultComputer}
                   size="compact"
-                  tone={status ? "secondary" : "primary"}
+                  tone="primary"
                 >
                   {defaultComputerName
                     ? t(m.openComputer, { name: defaultComputerName })
@@ -1395,21 +1323,18 @@ function Library({
   const canManageAgents = !readOnly;
   const piReady =
     !computer ||
-    (Array.isArray(computer.runtimes) &&
-      computer.runtimes.some(
-        (runtime) => runtime.type === "pi" && runtime.status === "ready",
-      ));
+    computer.runtimes.some(
+      (runtime) => runtime.type === "pi" && runtime.status === "ready",
+    );
   const canSwitchAgents =
     !offline &&
     canManageAgents &&
     piReady &&
     (status?.direct_pi === true || !status?.mode || status.mode === "local");
-  const [expandedKey, setExpandedKey] = useState<string | null>(null);
-  const [selectedVariants, setSelectedVariants] = useState<
-    Record<string, string>
-  >({});
-  const [cleanupOpen, setCleanupOpen] = useState(false);
-  const cleanupPanelId = useId();
+  // Each row opens and closes on its own.
+  const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [failure, setFailure] = useState<{
     code?: string;
     modelId: string;
@@ -1456,20 +1381,9 @@ function Library({
     ...tenantAgentAvailabilityQueryOptions(client, tenantId),
     enabled: canManageAgents,
   });
-  const multimodalStatusQuery = useQuery({
-    ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
-    enabled: Boolean(
-      view.available &&
-      view.viewer_is_owner &&
-      !offline &&
-      hasUnifiedMultimodalHost(view),
-    ),
-  });
-  const currentActorId = Array.isArray(identityQuery.data?.actors)
-    ? identityQuery.data.actors.find(
-        (candidate) => candidate.tenant_id === tenantId,
-      )?.id
-    : undefined;
+  const currentActorId = identityQuery.data?.actors.find(
+    (candidate) => candidate.tenant_id === tenantId,
+  )?.id;
   const assignableAgents = useMemo(
     () =>
       canManageAgents
@@ -1492,13 +1406,14 @@ function Library({
       currentActorId,
     ],
   );
-  const anotherMeChatHref = anotherMeQuery.data?.room_id
-    ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(anotherMeQuery.data.room_id)}/chat`
-    : undefined;
   const entries = useMemo(
     () => (view.available ? modelEntries(view) : []),
     [view],
   );
+  const sections = useMemo(() => buildModelGroups(entries), [entries]);
+  const [blockedOpen, setBlockedOpen] = useState(false);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const cleanupPanelId = useId();
   const storage = useMemo(
     () =>
       diskStorageSummary(
@@ -1509,15 +1424,10 @@ function Library({
       ),
     [assignableAgents, computerId, entries, view],
   );
-  const sections = useMemo(() => buildModelGroups(entries), [entries]);
-  const availableCatalog = useMemo(
-    () => [
-      ...sections.available,
-      ...sections.downloadOnly,
-      ...sections.unavailable,
-    ],
-    [sections.available, sections.downloadOnly, sections.unavailable],
-  );
+  const multimodalStatusQuery = useQuery({
+    ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
+    enabled: Boolean(view.available && hasUnifiedMultimodalHost(view)),
+  });
   const find = (modelId: string) =>
     entries.find((entry) => entry.model.id === modelId);
   const mutationKey = localModelActionMutationKey(tenantId, computerId);
@@ -1651,29 +1561,26 @@ function Library({
             placement.runtime_type === "pi";
           return {
             ...current,
-            models: (Array.isArray(current.models) ? current.models : []).map(
-              (item) => {
-                const usedBy = Array.isArray(item.used_by) ? item.used_by : [];
-                const without = usedBy.filter(
-                  (user) => user.agent_id !== updated.agent_management_id,
-                );
-                const matches =
-                  onThisComputerPi &&
-                  sameLocalPiModel(item.model.pi_model, updated.runtime.model);
-                return {
-                  ...item,
-                  used_by: matches
-                    ? [
-                        ...without,
-                        {
-                          agent_id: updated.agent_management_id,
-                          name: updated.actor.display_name,
-                        },
-                      ]
-                    : without,
-                };
-              },
-            ),
+            models: current.models.map((item) => {
+              const without = item.used_by.filter(
+                (user) => user.agent_id !== updated.agent_management_id,
+              );
+              const matches =
+                onThisComputerPi &&
+                sameLocalPiModel(item.model.pi_model, updated.runtime.model);
+              return {
+                ...item,
+                used_by: matches
+                  ? [
+                      ...without,
+                      {
+                        agent_id: updated.agent_management_id,
+                        name: updated.actor.display_name,
+                      },
+                    ]
+                  : without,
+              };
+            }),
           };
         },
       );
@@ -1691,9 +1598,6 @@ function Library({
     },
   });
   const { mutateAsync: applyAgentAssignment } = assignMutation;
-  const assigningAgentId = assignMutation.isPending
-    ? assignMutation.variables?.agent.actorId
-    : undefined;
   const sending = useMutationState({
     filters: { mutationKey, status: "pending" },
     select: (mutation) =>
@@ -1736,7 +1640,6 @@ function Library({
       (!pendingLoadInFlight &&
         (target.status === "failed" ||
           target.status === "available" ||
-          target.status === "download_only" ||
           target.status === "unavailable"))
     ) {
       setPendingSwitch(null);
@@ -2000,65 +1903,37 @@ function Library({
     !isModelSelected(entry);
 
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
-    const selectedId = selectedVariants[group.key];
-    const entry =
-      (selectedId
-        ? group.variants.find((variant) => variant.model.id === selectedId)
-        : undefined) ?? group.defaultEntry;
+    const entry = group.defaultEntry;
     const modelId = entry.model.id;
     const selectedForAgents = isModelSelected(entry);
     const canUseForAgents = canUseModelForAgents(entry);
+    // Only an engine update blocked on the driver offers it, in the details.
     const driverReason: DriverUpdateReason | undefined =
-      entry.status === "unavailable" &&
-      entry.model.availability.reason?.code === "DRIVER_UPDATE_REQUIRED"
-        ? entry.model.availability.reason
-        : entry.model.engine_update?.available &&
-            !entry.model.engine_update.upgradeable &&
-            entry.model.engine_update.blocked_reason ===
-              "cuda_driver_update_required"
-          ? {}
-          : undefined;
+      entry.model.engine_update?.available &&
+      !entry.model.engine_update.upgradeable &&
+      entry.model.engine_update.blocked_reason === "cuda_driver_update_required"
+        ? {}
+        : undefined;
     return (
       <ModelRow
-        anotherMeChatHref={anotherMeChatHref}
         assignableAgents={assignableAgents}
-        assigningAgentId={assigningAgentId}
         computer={computer}
         disabled={offline || readOnly || switching || busy(modelId)}
         entry={entry}
-        expanded={expandedKey === group.key}
+        expanded={expandedKeys.has(group.key)}
         inSpotlight={inSpotlight}
-        isLocalDesktop={isLocalDesktop}
         key={group.key}
-        onAssignAgent={
-          entry.model.pi_model && canSwitchAgents
-            ? (agent) =>
-                assignMutation.mutate({
-                  agent,
-                  piModel: entry.model.pi_model!,
-                })
-            : undefined
-        }
         onCancel={() => act({ action: "cancel", modelId })}
         onCancelEngineUpgrade={() => act({ action: "cancel", modelId })}
         onDownload={() => act({ action: "download", modelId })}
-        onForceLoad={() => act({ action: "load", force: true, modelId })}
         onLoad={() => load(entry)}
-        onRecheck={!offline && !readOnly ? onRefresh : undefined}
         onRemove={() => setDialog({ kind: "remove", modelId })}
-        onSelectVariant={
-          group.variants.length > 1
-            ? (nextModelId) =>
-                setSelectedVariants((current) => ({
-                  ...current,
-                  [group.key]: nextModelId,
-                }))
-            : undefined
-        }
         onToggle={() =>
-          setExpandedKey((current) =>
-            current === group.key ? null : group.key,
-          )
+          setExpandedKeys((current) => {
+            const next = new Set(current);
+            if (!next.delete(group.key)) next.add(group.key);
+            return next;
+          })
         }
         onUnload={() => unload(entry)}
         onUpdateDriver={
@@ -2075,12 +1950,9 @@ function Library({
         onUseForAgents={
           canUseForAgents ? () => switchForAgents(entry) : undefined
         }
-        rechecking={rechecking}
         requested={requests.get(modelId)}
         selectedForAgents={selectedForAgents}
-        showEngineBadge={sections.showEngineBadge}
         switchingForAgents={switchingModelId === modelId}
-        variants={group.variants}
         view={view}
       />
     );
@@ -2092,26 +1964,26 @@ function Library({
   }
 
   const showSpotlight = !blocker && !spotlightDismissed;
-  const spotlightEntry = sections.spotlight
-    ? ((selectedVariants[sections.spotlight.key]
-        ? sections.spotlight.variants.find(
-            (variant) =>
-              variant.model.id === selectedVariants[sections.spotlight!.key],
-          )
-        : undefined) ?? sections.spotlight.defaultEntry)
-    : undefined;
-  const spotlightNode = showSpotlight ? (
-    <FeaturedModelSpotlight
-      model={spotlightEntry?.model}
-      onDismiss={handleDismissSpotlight}
-    >
-      {sections.spotlight ? renderModelGroup(sections.spotlight, true) : null}
-    </FeaturedModelSpotlight>
-  ) : sections.spotlight ? (
-    <div className="overflow-hidden rounded-2xl bg-card shadow-sm">
-      {renderModelGroup(sections.spotlight, false)}
-    </div>
-  ) : null;
+  const spotlightNode =
+    showSpotlight && !sections.featuredInstalled ? (
+      <FeaturedModelSpotlight onDismiss={handleDismissSpotlight}>
+        {sections.spotlight ? renderModelGroup(sections.spotlight, true) : null}
+      </FeaturedModelSpotlight>
+    ) : null;
+  // Without its card the featured model is listed like any other: in the
+  // Market, or among the models this computer cannot use.
+  const looseFeatured = spotlightNode ? undefined : sections.spotlight;
+  const featuredBlocked =
+    looseFeatured?.defaultEntry.status === "unavailable" &&
+    blockedReason(looseFeatured.defaultEntry.model) !== "disk";
+  const marketGroups =
+    looseFeatured && !featuredBlocked
+      ? [looseFeatured, ...sections.market]
+      : sections.market;
+  const blockedGroups =
+    looseFeatured && featuredBlocked
+      ? [looseFeatured, ...sections.blocked]
+      : sections.blocked;
 
   return (
     <>
@@ -2594,67 +2466,80 @@ function Library({
             </>
           ) : (
             <section aria-label={t(m.title)} className="mt-6 grid gap-6">
-              {sections.spotlightPosition === "top" ? spotlightNode : null}
-              {sections.onComputer.length > 0 ? (
+              {sections.myModels.length > 0 ? (
                 <div className="grid gap-2">
                   <h2 className="px-1 text-xs font-medium text-muted-foreground">
-                    {t(m.sectionOnComputer)}
+                    {t(m.sectionMyModels)}
                   </h2>
                   <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
-                    {sections.onComputer.map((group) =>
-                      renderModelGroup(group),
-                    )}
+                    {sections.myModels.map((group) => renderModelGroup(group))}
                   </div>
                 </div>
               ) : null}
-              {availableCatalog.length > 0 || showVoiceModels ? (
-                <div className="grid gap-4">
+              {spotlightNode ||
+              marketGroups.length > 0 ||
+              blockedGroups.length > 0 ? (
+                <div className="grid gap-2">
                   <h2 className="px-1 text-xs font-medium text-muted-foreground">
-                    {t(m.sectionAvailable)}
+                    {t(m.sectionModelMarket)}
                   </h2>
-                  {showVoiceModels ? (
-                    <>
-                      {availableCatalog.length > 0 ? (
-                        <div className="grid gap-2">
-                          <h3 className="px-1 text-xs font-medium text-muted-foreground">
-                            {t(m.sectionMainModel)}
-                          </h3>
-                          <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
-                            {availableCatalog.map((group) =>
-                              renderModelGroup(group),
-                            )}
-                          </div>
-                        </div>
-                      ) : null}
-                      <div className="grid gap-4">
-                        <VoiceLocalModelsSection
-                          compact
-                          computerId={computerId}
-                          computerName={name}
-                          computerOffline={offline}
-                          headingLevel="h3"
-                          onSwitchToCloud={onSwitchToCloud}
-                          tenantId={tenantId}
-                        />
-                        <VoiceLocalTtsModelsSection
-                          computerId={computerId}
-                          computerName={name}
-                          computerOffline={offline}
-                          headingLevel="h3"
-                          tenantId={tenantId}
-                        />
-                      </div>
-                    </>
-                  ) : (
+                  {spotlightNode}
+                  {marketGroups.length > 0 ? (
                     <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
-                      {availableCatalog.map((group) => renderModelGroup(group))}
+                      {marketGroups.map((group) => renderModelGroup(group))}
                     </div>
-                  )}
+                  ) : null}
+                  {blockedGroups.length > 0 ? (
+                    <div className="grid gap-2">
+                      <button
+                        aria-expanded={blockedOpen}
+                        className="flex w-fit items-center gap-1 rounded-md px-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => setBlockedOpen((open) => !open)}
+                        type="button"
+                      >
+                        <Icon
+                          className={cn(
+                            "transition-transform duration-150 motion-reduce:transition-none",
+                            blockedOpen && "rotate-90",
+                          )}
+                          icon={ArrowRight01Icon}
+                          size={14}
+                        />
+                        {t(m.sectionBlocked, {
+                          count: blockedGroups.length,
+                        })}
+                      </button>
+                      <AutoHeight open={blockedOpen}>
+                        <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+                          {blockedGroups.map((group) =>
+                            renderModelGroup(group),
+                          )}
+                        </div>
+                      </AutoHeight>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
-              {sections.spotlightPosition === "afterAvailable"
-                ? spotlightNode
-                : null}
+              {showVoiceModels ? (
+                <div className="grid gap-4">
+                  <VoiceLocalModelsSection
+                    compact
+                    computerId={computerId}
+                    computerName={name}
+                    computerOffline={offline}
+                    headingLevel="h2"
+                    onSwitchToCloud={onSwitchToCloud}
+                    tenantId={tenantId}
+                  />
+                  <VoiceLocalTtsModelsSection
+                    computerId={computerId}
+                    computerName={name}
+                    computerOffline={offline}
+                    headingLevel="h2"
+                    tenantId={tenantId}
+                  />
+                </div>
+              ) : null}
             </section>
           )}
         </>
@@ -2662,7 +2547,6 @@ function Library({
 
       {dialog?.kind === "advanced" ? (
         <AdvancedDialog
-          isLocalDesktop={isLocalDesktop}
           onClose={() => setDialog(null)}
           tenantId={tenantId}
           view={view}
@@ -2728,9 +2612,6 @@ function Library({
               unloadFirst,
             });
           }}
-          onRecheck={!offline && !readOnly ? onRefresh : undefined}
-          rechecking={rechecking}
-          showEngineBadge={sections.showEngineBadge}
           switchSource={
             dialog?.kind === "makeRoom" && Boolean(dialog.switchSource)
           }
@@ -2746,7 +2627,6 @@ function Library({
           onConfirm={() =>
             act({ action: "unload", modelId: dialogEntry.model.id })
           }
-          showEngineBadge={sections.showEngineBadge}
           view={view}
         />
       ) : null}
@@ -2759,7 +2639,6 @@ function Library({
           onConfirm={() =>
             act({ action: "remove", modelId: dialogEntry.model.id })
           }
-          showEngineBadge={sections.showEngineBadge}
           view={view}
         />
       ) : null}

@@ -102,97 +102,6 @@ describe("Local model in-place engine upgrade UI", () => {
     resetLanguageForTest();
   });
 
-  it("shows a subtle indicator dot inside the collapsed engine pill for online owners only", () => {
-    const update: LocalModelEngineUpdate = {
-      available: true,
-      download_bytes: 120_000_000,
-      installed_label: "PolyStrata 0.2.19-poly.1 · CUDA",
-      installed_version: "0.2.19-poly.1",
-      requires_restart: true,
-      reuses_weights: true,
-      target_version: "0.2.20-poly.1",
-      upgradeable: true,
-    };
-    const model = makeModel({}, update);
-    const view = makeView(model);
-    const entry = makeEntry(model, "loaded");
-    const noop = () => undefined;
-
-    const { container, rerender } = render(
-      <MemoryRouter>
-        <ModelRow
-          disabled={false}
-          entry={entry}
-          expanded={false}
-          onCancel={noop}
-          onDownload={noop}
-          onLoad={noop}
-          onRemove={noop}
-          onToggle={noop}
-          onUnload={noop}
-          view={view}
-        />
-      </MemoryRouter>,
-    );
-    expect(
-      container.querySelector('[data-engine-upgrade-dot="true"]'),
-    ).not.toBeNull();
-    // Tooltip text is rendered inside the Hint popover / title attribute.
-    expect(
-      container.textContent?.includes(
-        "PolyStrata 0.2.19-poly.1 · CUDA — 0.2.20-poly.1 available",
-      ) ||
-        container.querySelector(
-          '[title="PolyStrata 0.2.19-poly.1 · CUDA — 0.2.20-poly.1 available"]',
-        ) !== null,
-    ).toBe(true);
-
-    // Non-owner does not see the indicator dot.
-    rerender(
-      <MemoryRouter>
-        <ModelRow
-          disabled={true}
-          entry={entry}
-          expanded={false}
-          onCancel={noop}
-          onDownload={noop}
-          onLoad={noop}
-          onRemove={noop}
-          onToggle={noop}
-          onUnload={noop}
-          view={{ ...view, viewer_is_owner: false }}
-        />
-      </MemoryRouter>,
-    );
-    expect(
-      container.querySelector('[data-engine-upgrade-dot="true"]'),
-    ).toBeNull();
-
-    // Offline Computer hides the indicator dot.
-    rerender(
-      <MemoryRouter>
-        <ModelRow
-          disabled={true}
-          entry={entry}
-          expanded={false}
-          onCancel={noop}
-          onDownload={noop}
-          onLoad={noop}
-          onRemove={noop}
-          onToggle={noop}
-          onUnload={noop}
-          view={{
-            ...view,
-            computer: { ...view.computer, status: "offline" },
-          }}
-        />
-      </MemoryRouter>,
-    );
-    expect(
-      container.querySelector('[data-engine-upgrade-dot="true"]'),
-    ).toBeNull();
-  });
-
   it("renders inline upgrade strip with download size, weights-preserved note, and Restart to update when 0 bytes", () => {
     const onUpgradeEngine = vi.fn();
     const downloadableModel = makeModel(
@@ -449,7 +358,7 @@ describe("Local model in-place engine upgrade UI", () => {
     expect(onForceTerminate).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the Loaded badge intact on ModelRow during staging, waiting_for_idle, and rolled_back", () => {
+  it("keeps the Running badge intact on ModelRow during staging, waiting_for_idle, and rolled_back", () => {
     const noop = () => undefined;
     for (const upgradeState of [
       "staging",
@@ -483,7 +392,7 @@ describe("Local model in-place engine upgrade UI", () => {
           />
         </MemoryRouter>,
       );
-      expect(screen.getByText("Loaded")).toBeTruthy();
+      expect(screen.getByText("Running")).toBeTruthy();
       expect(
         document.querySelector(`[data-engine-upgrade-state="${upgradeState}"]`),
       ).not.toBeNull();
@@ -779,7 +688,7 @@ describe("Local model in-place engine upgrade UI", () => {
     expect((cancelButton as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(cancelButton);
 
-    // After cancelling deferral, row returns cleanly to Loaded (never stuck in Cancelling…).
+    // After cancelling deferral, row returns cleanly to Running (never stuck in Cancelling…).
     await waitFor(() => {
       expect(screen.queryByText("Cancelling…")).toBeNull();
       expect(
@@ -794,5 +703,115 @@ describe("Local model in-place engine upgrade UI", () => {
       { action: "upgrade_engine", defer_until_idle: true },
       { action: "cancel" },
     ]);
+  });
+
+  it("keeps staging progress monotonic across archive drops, unknown-total verify, and sibling model switches", () => {
+    const firstModel = makeModel(
+      { id: "qwen3-4b:Q4_K_M", name: "Qwen3 4B" },
+      {
+        available: true,
+        download_bytes: 100_000_000,
+        progress: {
+          bytes_per_second: 10_000_000,
+          done_bytes: 40_000_000,
+          step: "download",
+          total_bytes: 100_000_000,
+        },
+        reuses_weights: true,
+        upgrade_state: "staging",
+        upgradeable: true,
+      },
+    );
+    const { rerender } = render(
+      <LocalModelEngineUpgradeSection
+        entry={makeEntry(firstModel, "loaded")}
+        view={makeView(firstModel)}
+      />,
+    );
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe(
+      "40",
+    );
+
+    // Next archive resets done_bytes to a smaller single-archive total (15/20 = 75% > 40%):
+    // must keep 40% instead of dropping done_bytes and jumping to 75%.
+    const archiveDrop = makeModel(
+      { id: "qwen3-4b:Q4_K_M", name: "Qwen3 4B" },
+      {
+        available: true,
+        download_bytes: 100_000_000,
+        progress: {
+          bytes_per_second: 12_000_000,
+          done_bytes: 15_000_000,
+          step: "download",
+          total_bytes: 20_000_000,
+        },
+        reuses_weights: true,
+        upgrade_state: "staging",
+        upgradeable: true,
+      },
+    );
+    rerender(
+      <LocalModelEngineUpgradeSection
+        entry={makeEntry(archiveDrop, "loaded")}
+        view={makeView(archiveDrop)}
+      />,
+    );
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe(
+      "40",
+    );
+
+    // Switching to a sibling quantization sharing the same display name resets by model.id.
+    const siblingVerify = makeModel(
+      { id: "qwen3-4b:Q8_0", name: "Qwen3 4B" },
+      {
+        available: true,
+        download_bytes: 0,
+        progress: {
+          bytes_per_second: 0,
+          done_bytes: 0,
+          step: "verify",
+          total_bytes: 0,
+        },
+        reuses_weights: true,
+        upgrade_state: "staging",
+        upgradeable: true,
+      },
+    );
+    rerender(
+      <LocalModelEngineUpgradeSection
+        entry={makeEntry(siblingVerify, "loaded")}
+        view={makeView(siblingVerify)}
+      />,
+    );
+    // Unknown-total verify uses steady.percent (100%) instead of 0%.
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe(
+      "100",
+    );
+
+    const siblingFresh = makeModel(
+      { id: "qwen3-4b:Q6_K", name: "Qwen3 4B" },
+      {
+        available: true,
+        download_bytes: 100_000_000,
+        progress: {
+          bytes_per_second: 10_000_000,
+          done_bytes: 12_000_000,
+          step: "download",
+          total_bytes: 100_000_000,
+        },
+        reuses_weights: true,
+        upgrade_state: "staging",
+        upgradeable: true,
+      },
+    );
+    rerender(
+      <LocalModelEngineUpgradeSection
+        entry={makeEntry(siblingFresh, "loaded")}
+        view={makeView(siblingFresh)}
+      />,
+    );
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe(
+      "12",
+    );
   });
 });

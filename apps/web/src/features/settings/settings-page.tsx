@@ -6,6 +6,7 @@ import {
   ArrowRight01Icon,
   EyeIcon,
   Idea01Icon,
+  Key01Icon,
   KeyboardIcon,
   LaptopIcon,
   Mic01Icon,
@@ -199,6 +200,11 @@ export function SettingsLayout() {
               icon={<Icon icon={Mic01Icon} size={14} />}
               label={t(settingsMessages.voice)}
               to="voice"
+            />
+            <SettingsLink
+              icon={<Icon icon={Key01Icon} size={14} />}
+              label={t(settingsMessages.services)}
+              to="services"
             />
             <SettingsLink
               icon={<Icon icon={Activity01Icon} size={14} />}
